@@ -199,6 +199,8 @@ expect Clipboard: Error ERR_ACCESS_DENIED clipboard ""
 expect Clipboard denied: 7 of 7
 expect Picker: Error ERR_ACCESS_DENIED picker ""
 expect Picker files: Error ERR_ACCESS_DENIED picker ""
+expect FileDialog open: Error ERR_ACCESS_DENIED picker ""
+expect FileDialog save: Error ERR_ACCESS_DENIED picker ""
 expect Open: Error ERR_ACCESS_DENIED openUrl "https://example.com/docs"
 expect App settings: Error ERR_ACCESS_DENIED application ""
 expect Image size: Error ERR_ACCESS_DENIED network "https://example.com/a.png"
@@ -209,6 +211,7 @@ expect WebSocket credentials: Error ERR_ACCESS_DENIED network "ws://example.com/
 expect Global WebSocket: error,1006,false
 covers [nsh] Clipboard
 covers [nsh] Picker
+covers [nsh/desktop] FileDialog
 covers [nsh] openUrl
 covers [nsh/mobile] AppSettings
 covers [nsh] Image
@@ -329,3 +332,39 @@ frame id:split-sidebar 0 0 240 300
 frame id:split-content 0 0 260 300
 covers [props] SplitView.sidebarWidth
 covers [props] SplitView.contentWidth
+# view-drag-and-drop
+tap id:case-view-drag-and-drop
+# A click is a press: no drag starts under the slop.
+tap id:press
+expect Log: press
+# Past the slop, over the top of the destination that takes the value: it
+# enters, hears where the pointer is and is flagged; the preview shows. The
+# release drops there.
+touch start id:press 10 10
+touch move 14 10
+touch move 40 70
+expect Preview 7
+expect Log: press enter top
+style id:takes backgroundColor #ff0000ff
+touch move 40 130
+expect Log: press enter top bottom
+touch end
+absent Preview 7
+expect Log: press enter top bottom drop:7
+nostyle id:takes backgroundColor
+# Over the destination that takes it, then on to the one that refuses it:
+# the first hears it leave, the second nothing, and the release drops
+# nothing.
+touch start id:press 10 10
+touch move 14 10
+touch move 40 70
+touch move 40 200
+touch end
+expect Log: press enter top bottom drop:7 enter top leave
+covers [props] dragValue
+covers [props] dragPreview
+covers [props] canDrop
+covers [events] onDragEnter
+covers [events] onDragOver
+covers [events] onDragLeave
+covers [events] onDrop

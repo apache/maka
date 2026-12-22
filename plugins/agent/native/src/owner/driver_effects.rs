@@ -91,8 +91,8 @@ impl OriginalBatch {
         at: UnixMillis,
         record_host_return: bool,
     ) -> Result<Self, RunError> {
-        let classified_error = record_host_return
-            .then(|| crate::tools::workspace_operation_is_error(&reply))
+        let recovered = record_host_return
+            .then(|| crate::tools::recovered_operation(&reply))
             .flatten();
         let (stored, content) = maka_agent_state::operation::prepare_reply(reply.clone()).await?;
         let mut changes = vec![
@@ -112,8 +112,9 @@ impl OriginalBatch {
             ),
         ];
         let mut contents: Vec<ContentBlob> = content.into_iter().collect();
-        if let Some(is_error) = classified_error {
-            let blob = maka_agent_state::operation::recovered_host_return(&stored, is_error)?;
+        if let Some((is_error, projection)) = recovered {
+            let blob =
+                maka_agent_state::operation::recovered_host_return(&stored, is_error, projection)?;
             changes.push(Change::new(
                 Fact::HostToolResultRecorded {
                     tool: key.clone(),

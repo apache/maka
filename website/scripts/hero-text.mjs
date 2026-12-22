@@ -23,7 +23,7 @@
  * site test recomputes it, so committed heroes cannot outlive their copy.
  */
 const hidden =
-  /<h1 class="display">.*?<\/h1>|<p class="lede">.*?<\/p>|<div class="cta">.*?<\/div>|<div class="fine">.*?<\/div>/gsu;
+  /<div class="eyebrow">.*?<\/div>|<h1 class="display">.*?<\/h1>|<p class="lede">.*?<\/p>|<div class="cta">.*?<\/div>|<div class="fine">.*?<\/div>|<div class="stage-bar">.*?<\/div>/gsu;
 
 const entities = {
   '&amp;': '&',
@@ -34,8 +34,6 @@ const entities = {
   '&nbsp;': ' ',
 };
 
-// The social preview image keeps the headline above the scene, so it has
-// this on top of what the social preview has.
 export function headlineText(html) {
   const [, headline] = html.match(/<h1 class="display">(.*?)<\/h1>/su) ?? [];
   if (!headline) throw new Error('no hero headline in the page');
@@ -46,7 +44,7 @@ const text = (html) =>
   html
     .replace(/<[^>]+>/gu, ' ')
     .replace(/&[a-z#0-9]+;/gu, (entity) => entities[entity] ?? entity)
-    .replace(/\s+/gu, ' ')
+    .replace(/s+/gu, ' ')
     .trim();
 
 export function heroText(html) {

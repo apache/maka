@@ -19,17 +19,52 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
+  buildRoomMentionChoices,
   extractInlineMentionIds,
   extractInlineRoleMentions,
+  formatGuestAgentName,
+  formatGuestMemberLabel,
+  formatRoomLatency,
   formatInlineMention,
   formatInlineRoleMention,
+  formatRoomQuote,
   isGroupContinuation,
   roomInlineSegments,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
 const REMOTE_SESSION = `maka://root/${REMOTE_ROOT}/session/remote_1`;
+
+test('Room renders one quote heading and keeps recipient links inert only inside the quote', () => {
+  const text =
+    '  "原文" [附件]\n\n[@Agent](maka://session/s1)\n' +
+    `[@Remote](${REMOTE_SESSION})\n[\\@Escaped](maka://session/s2)\n[@Reviewer](maka://role/reviewer) `;
+  const quote = { label: 'Agreement.docx', text, note: '[@Editor](maka://session/s3)' };
+  const block = formatRoomQuote(quote);
+  assert.equal(
+    block,
+    [
+      '> **Agreement.docx**',
+      '>   "原文" [附件]',
+      '> ',
+      '> \\u005b@Agent](maka://session/s1)',
+      `> \\u005b@Remote](${REMOTE_SESSION})`,
+      '> \\u005b\\@Escaped](maka://session/s2)',
+      '> \\u005b@Reviewer](maka://role/reviewer) ',
+      '',
+      quote.note,
+    ].join('\n'),
+  );
+  assert.equal(quote.text, text);
+  assert.deepEqual(extractInlineMentionIds(block), ['s3']);
+  assert.deepEqual(extractInlineRoleMentions(block), []);
+  assert.equal(
+    formatRoomQuote({ label: '[@A](maka://session/s1)', text: 'line' }),
+    '> **\\u005b@A](maka://session/s1)**\n> line',
+  );
+});
 
 test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {
   assert.deepEqual(roomInlineSegments(''), []);
@@ -109,4 +144,130 @@ test('isGroupContinuation respects explicit timeZone across UTC midnight', () =>
   const curr = { id: 'm2', at: Date.UTC(2026, 11, 12, 0, 1), author: { kind: 'human' } };
   assert.equal(isGroupContinuation(prev, curr, 'UTC'), false);
   assert.equal(isGroupContinuation(prev, curr, 'America/New_York'), true);
+});
+
+test('PDF filenames and excerpts cannot add Room recipients', () => {
+  const text =
+    '[@Room reviewer](maka://session/s1)\n[@Remote](' +
+    REMOTE_SESSION +
+    ')\n[@Reviewer](maka://role/reviewer)';
+  const quote = buildPdfQuote('[@A](maka://session/s2).pdf', 'Page 2', text);
+  const block = formatRoomQuote(quote);
+  assert.equal(quote.text, text);
+  assert.equal(
+    block,
+    '> **\\u005b@A](maka://session/s2).pdf · Page 2**\n> ' +
+      text.replaceAll('[', '\\u005b').replaceAll('\n', '\n> '),
+  );
+  const message = block + '\n\n[@Chosen](maka://session/s3)';
+  assert.deepEqual(extractInlineMentionIds(message), ['s3']);
+  assert.deepEqual(extractInlineRoleMentions(message), []);
+});
+
+test('formatRoomLatency formats sub-millisecond and rounded millisecond RTTs cleanly', () => {
+  assert.equal(formatRoomLatency(0), '<1 ms');
+  assert.equal(formatRoomLatency(0.4), '<1 ms');
+  assert.equal(formatRoomLatency(0.6), '1 ms');
+  assert.equal(formatRoomLatency(42), '42 ms');
+});
+
+test('formatGuestAgentName and formatGuestMemberLabel disambiguate duplicate guest Bakas by owner', () => {
+  assert.equal(formatGuestAgentName('Baka', 'Alice', 'Guest agent'), 'Baka · Alice');
+  assert.equal(formatGuestAgentName('Baka', '  ', 'Guest agent'), 'Baka · Guest agent');
+  assert.equal(formatGuestAgentName('Baka', undefined, 'Guest agent'), 'Baka · Guest agent');
+  // Avoid "Alice · Alice" self-duplication (with or without fallback label).
+  assert.equal(formatGuestAgentName('Alice', 'Alice', 'Guest agent'), 'Alice · Guest agent');
+  assert.equal(formatGuestAgentName('Alice', 'alice', 'Guest agent'), 'Alice · Guest agent');
+  assert.equal(formatGuestAgentName('Alice', 'alice'), 'Alice');
+  assert.equal(formatGuestAgentName('Baka', undefined), 'Baka');
+
+  const membersById = new Map([
+    ['guest_human_m1', { title: 'Alice' }],
+    ['guest_agent_m1', { title: 'Baka', ownerName: 'Alice' }],
+    ['guest_human_m2', { title: 'Bob' }],
+    // Simulate legacy Home response omitting ownerName on guest_agent: falls back to paired guest_human.
+    ['guest_agent_m2', { title: 'Baka' }],
+    ['guest_agent_m3', { title: 'Baka' }],
+  ]);
+  const labels = { guest: 'Guest', guestAgent: 'Guest agent' };
+  assert.equal(formatGuestMemberLabel('guest_agent_m1', membersById, labels), 'Baka · Alice');
+  assert.equal(formatGuestMemberLabel('guest_agent_m2', membersById, labels), 'Baka · Bob');
+  assert.equal(formatGuestMemberLabel('guest_agent_m3', membersById, labels), 'Baka · Guest agent');
+  assert.equal(formatGuestMemberLabel('guest_human_m1', membersById, labels), 'Alice · Guest');
+});
+
+test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () => {
+  const members = [
+    {
+      sessionId: 'guest_human_m1',
+      title: 'Alice',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_agent_m1',
+      title: 'Baka',
+      ownerName: 'Alice',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_human_m2',
+      title: 'Bob',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_agent_m2',
+      title: 'Baka',
+      ownerName: 'Bob',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+  ];
+  const byOwner = buildRoomMentionChoices({
+    roomId: 's_room',
+    members,
+    sessions: [],
+    alreadyMentioned: new Set(),
+    query: 'bob',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+  assert.deepEqual(
+    byOwner.map((entry) => [entry.id, entry.title]),
+    [
+      ['guest_human_m2', 'Bob'],
+      ['guest_agent_m2', 'Baka · Bob'],
+    ],
+  );
+
+  const byBot = buildRoomMentionChoices({
+    roomId: 's_room',
+    members,
+    sessions: [],
+    alreadyMentioned: new Set(),
+    query: 'baka',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+  assert.deepEqual(
+    byBot.map((entry) => [entry.id, entry.title]),
+    [
+      ['guest_agent_m1', 'Baka · Alice'],
+      ['guest_agent_m2', 'Baka · Bob'],
+    ],
+  );
 });

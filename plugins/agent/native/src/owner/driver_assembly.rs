@@ -20,7 +20,7 @@ use super::*;
 use maka_agent_authority::permissions::Access;
 use maka_agent_engine::{DriverExit, cleanup::Evidence};
 use maka_agent_facts::durable::*;
-use maka_agent_facts::execution::ToolMode;
+use maka_agent_facts::execution::{CodeLanguage, ToolMode};
 use maka_agent_state::fold::RunView;
 use serde::de::DeserializeOwned;
 
@@ -333,6 +333,7 @@ impl Owner {
         let catalog = live_tools.excluding(&excluded);
         let always_visible: Vec<_> = [
             bot::SEND_USER,
+            bot::DISMISS_CHOICE,
             bot::SLEEP,
             super::image_generation::NAME,
             super::video_view::NAME,
@@ -364,6 +365,7 @@ impl Owner {
                     claim.clone(),
                     stage.clone(),
                     diagnostic.clone(),
+                    &self.revision.activation,
                     UnixMillis(now().try_into().expect("Unix milliseconds")),
                 )
                 .await
@@ -444,7 +446,7 @@ impl Owner {
                 let (preview_sender, preview) = tokio::sync::watch::channel(None);
                 let mut original_external_effects = None;
                 let work_cancellation = cancellation.child_token();
-                let language = basis.model.as_ref().map(|model| model.code_language).unwrap_or_default();
+                let language = basis.model.as_ref().map_or(CodeLanguage::JavaScript, |model| model.code_language);
                 let mode = basis.model.as_ref().map(|model| model.tool_mode).unwrap_or_default();
                 let uses_maka_tools = basis.model.is_some() || basis.executor.as_ref().is_some_and(|executor| executor.selection.executor == "external");
                 let cells_enabled = uses_maka_tools && mode == ToolMode::CodeMode;
@@ -488,7 +490,7 @@ impl Owner {
                     }
                     (None, Some(accepted)) => {
                         preflight_cells = cells.clone();
-                        if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view, cells.as_deref()).await? {
+                        if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view).await? {
                             return Ok(exit);
                         }
                         let mut backend = match self.executors.restore(accepted) {
@@ -538,16 +540,20 @@ impl Owner {
                         let effects = driver_external_effects::NativeExternalEffects::new(self.clone(), access.clone(), claim.clone(), cleanup.clone(), workers.clone(), cells.clone())?;
                         original_external_effects = Some(effects.clone());
                         if accepted.selection.executor == "external" {
-                            let current = access.live_configuration().await?;
-                            let tools = super::access::RunAccess::select_live_tools(&catalog, &current, view.spec.tool_discovery);
-                            let loaded = maka_tools::availability::LoadedTools::new(state.cells().reader(
-                                view.spec.session_id.clone(), tokio::runtime::Handle::current(),
-                            ));
-                            backend.bind_host_tools(crate::executor::external::HostTools {
-                                availability: maka_tools::availability::Availability::new(tools, loaded),
-                                code_language: language,
-                                effects: Arc::new(effects),
-                            });
+                            if view.external.as_ref().is_some_and(|task| task.admitted) {
+                                access.observation_configuration().await?;
+                            } else {
+                                let current = access.live_configuration().await?;
+                                let tools = super::access::RunAccess::select_live_tools(&catalog, &current, view.spec.tool_discovery);
+                                let loaded = maka_tools::availability::LoadedTools::new(state.cells().reader(
+                                    view.spec.session_id.clone(), tokio::runtime::Handle::current(),
+                                ));
+                                backend.bind_host_tools(crate::executor::external::HostTools {
+                                    availability: maka_tools::availability::Availability::new(tools, loaded),
+                                    code_language: language,
+                                    effects: Arc::new(effects),
+                                });
+                            }
                         }
                         let inputs = driver_executor_inputs::NativeInputs::new(self.clone(), access.clone(), claim.clone()).map_err(|error| RunError::InvalidInput(error.to_string()))?;
                         let instructions: Option<SystemPrompt> = self.run_content(view.run, &view.spec.system_prompt).await?;

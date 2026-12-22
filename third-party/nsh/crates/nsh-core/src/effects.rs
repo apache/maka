@@ -1059,6 +1059,50 @@ pub struct WindowsBackdrop {
     pub material: WindowsBackdropMaterial,
 }
 
+/// The macOS-only props of a view a component builds for the app
+/// (`popupMacos={{ backdrop }}` on `nsh/base`'s popups), in TypeScript
+/// the `MacOSProps` a view's `macos={{…}}` takes: what the component
+/// passes on to that view.
+///
+/// Fields may be added as views take more macOS props: start with
+/// [`Self::default`] and set what it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct MacOsViewProps {
+    /// The view's material (`backdrop`): [`MacOsBackdrop`].
+    pub backdrop: Option<MacOsBackdrop>,
+}
+
+impl MacOsViewProps {
+    /// These props with the view's material.
+    pub fn backdrop(mut self, backdrop: MacOsBackdrop) -> Self {
+        self.backdrop = Some(backdrop);
+        self
+    }
+}
+
+/// The Windows-only props of a view a component builds for the app
+/// (`popupWindows={{ backdrop }}` on `nsh/base`'s popups), in TypeScript
+/// the `WindowsProps` a view's `windows={{…}}` takes: what the component
+/// passes on to that view.
+///
+/// Fields may be added as views take more Windows props: start with
+/// [`Self::default`] and set what it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct WindowsViewProps {
+    /// The system backdrop under the view (`backdrop`): [`WindowsBackdrop`].
+    pub backdrop: Option<WindowsBackdrop>,
+}
+
+impl WindowsViewProps {
+    /// These props with the system backdrop under the view.
+    pub fn backdrop(mut self, backdrop: WindowsBackdrop) -> Self {
+        self.backdrop = Some(backdrop);
+        self
+    }
+}
+
 /// The material of a [`WindowsBackdrop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
 #[non_exhaustive]
@@ -1076,9 +1120,10 @@ pub enum WindowsBackdropMaterial {
 /// yet to define backdrop refraction (w3c/svgwg#1142) -- so this follows
 /// React Native's `expo-glass-effect` instead.
 ///
-/// Drawn on iOS 26 and later. Earlier iOS, and every other platform, draw
-/// the view's `backdropFilter` as before, so give a glass view a blur to
-/// fall back to.
+/// Drawn on iOS 26 and macOS 26 and later, and on Android 13 and later as
+/// a glass material of NSH's own (a runtime shader over the blurred
+/// backdrop). Earlier systems, and every other platform, draw the view's
+/// `backdropFilter` as before, so give a glass view a blur to fall back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlassEffect {
     /// No glass: `backdropFilter` alone decides what is drawn behind.
@@ -1112,10 +1157,10 @@ impl GlassEffect {
 
     /// This glass, reacting to presses (`"regular interactive"`): the native
     /// material swells and highlights under the finger or pointer on iOS 26
-    /// and macOS 27 and later, as SwiftUI's `Glass.interactive()`.
-    /// Interactive glass clips its content to the glass shape regardless of
-    /// `overflow`. No effect on earlier systems and other platforms, nor on
-    /// [`GlassEffect::None`].
+    /// and macOS 27 and later, as SwiftUI's `Glass.interactive()`, and NSH's
+    /// material does on Android 13 and later. Interactive glass clips its
+    /// content to the glass shape regardless of `overflow`. No effect on
+    /// earlier systems and other platforms, nor on [`GlassEffect::None`].
     pub fn interactive(self) -> Glass {
         Glass {
             effect: self,

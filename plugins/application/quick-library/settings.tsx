@@ -30,9 +30,9 @@ import {
   SettingsSection,
   settingsInset,
 } from '../../../products/maka/workbench/app/SettingsPage';
-import { SettingsField } from '../../../products/maka/workbench/app/SettingsField';
+import { SettingsEditor, SettingsField } from '../../../products/maka/workbench/app/SettingsField';
 import { tr } from '../../../products/maka/workbench/app/locale';
-import { C, fontSizes } from '../../../products/maka/workbench/app/ui';
+import { C, compact, fontSizes, fontWeights } from '../../../products/maka/workbench/app/ui';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 import {
   availableSearchPresets,
@@ -175,19 +175,36 @@ function Section(props: {
           value={draft()!.name}
           change={(name) => edit({ name })}
         />
-        <SettingsField
-          label={section.value()}
-          multiline={section.kind !== 'link'}
-          placeholder={
-            draft()!.searchEngine
-              ? 'example.com/search?q={query}'
-              : section.kind === 'link'
-                ? 'example.com'
-                : undefined
+        <If
+          when={section.kind === 'link'}
+          else={
+            <View style={{ gap: 8 }}>
+              <Text
+                style={{
+                  color: C.secondary,
+                  fontSize: fontSizes.secondary,
+                  fontWeight: fontWeights.medium,
+                }}
+              >
+                {section.value()}
+              </Text>
+              <View style={{ height: compact() ? 96 : 120 }}>
+                <SettingsEditor
+                  label={section.value()}
+                  value={draft()!.value}
+                  change={(value) => edit({ value })}
+                />
+              </View>
+            </View>
           }
-          value={draft()!.value}
-          change={(value) => edit({ value })}
-        />
+        >
+          <SettingsField
+            label={section.value()}
+            placeholder={draft()!.searchEngine ? 'example.com/search?q={query}' : 'example.com'}
+            value={draft()!.value}
+            change={(value) => edit({ value })}
+          />
+        </If>
         <If when={showAliasField()}>
           <SettingsField
             label={tr('Alias')}

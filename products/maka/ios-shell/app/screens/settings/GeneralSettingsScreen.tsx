@@ -24,6 +24,7 @@ import { InsetGroup, GroupRow } from '../../ui';
 import { readGeneral, saveInstructions, savePreference } from '../../state/settings/general';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import type { SettingsPreferencesMutation } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import { DictationSetting } from './DictationSetting';
 import {
   SettingChoice,
   SettingField,
@@ -145,6 +146,7 @@ export function GeneralSettingsScreen(props: SettingsPageProps) {
           }
         />
       </InsetGroup>
+      <DictationSetting rootId={props.rootId} active={props.active} />
       <InsetGroup>
         <SettingSwitch
           title={tr('Workspace instructions')}

@@ -26,6 +26,10 @@ pub struct PeerRootSummary {
     pub root_id: String,
     pub name: String,
     pub online: bool,
+    /// When this peer is an explicit model-share source, carries the provider's
+    /// underlying Root ID for picker deduplication only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying_root_id: Option<String>,
 }
 
 /// An explicit Root route captured by a trusted embedding. The implementation
@@ -56,6 +60,213 @@ pub trait RootRouter: Send + Sync {
         attachments: Attachments,
         mutation: Option<uuid::Uuid>,
     ) -> BoxFuture<'a, std::result::Result<Value, RootCallError>>;
+
+    /// Open an authenticated bidirectional stream to a registered channel on a peer Root.
+    fn open_stream<'a>(
+        &'a self,
+        _root: &'a str,
+        _channel: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<RootStream, RootCallError>> {
+        Box::pin(async {
+            Err(RootCallError::Unavailable(
+                "Root streaming is unavailable on this router".into(),
+            ))
+        })
+    }
+}
+
+pub trait RootStreamIo:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
+{
+}
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> RootStreamIo for S {}
+
+pub type RootStream = Box<dyn RootStreamIo>;
+
+/// Target capability requested by a remote inference stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShareTarget {
+    Model {
+        connection_id: String,
+        model_id: String,
+    },
+    External {
+        runtime: String,
+    },
+}
+
+/// RAII handle binding a live remote inference execution to a model share's runtime state.
+pub struct ModelShareExecutionGuard {
+    token: tokio_util::sync::CancellationToken,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ModelShareExecutionGuard {
+    pub fn new(
+        token: tokio_util::sync::CancellationToken,
+        on_drop: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            token,
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+
+    pub fn token(&self) -> &tokio_util::sync::CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for ModelShareExecutionGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.on_drop.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Live authorization owner for a single cross-server model share on the provider Host.
+pub trait ModelShareLease: Send + Sync {
+    fn share_id(&self) -> &str;
+
+    /// Current authoritative scope if the share is active and unexpired; None if revoked or expired.
+    fn current_scope(&self) -> Option<maka_agent_facts::configuration::policy::ShareScope>;
+
+    /// Change counter watch driving catalog updates (never relied on for hard execution cancellation).
+    fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64>;
+
+    /// Atomically verify admission against the live share state and register a cancellable execution.
+    fn register_execution(
+        &self,
+        target: ShareTarget,
+        parent_cancel: tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<ModelShareExecutionGuard, String>;
+}
+
+/// Authenticated peer identity delivered to a registered Root stream handler.
+#[derive(Clone)]
+pub enum RootStreamPeer {
+    Server {
+        root_id: String,
+        co_located: bool,
+    },
+    ModelShare {
+        share_id: String,
+        lease: Arc<dyn ModelShareLease>,
+    },
+}
+
+impl std::fmt::Debug for RootStreamPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Server {
+                root_id,
+                co_located,
+            } => f
+                .debug_struct("RootStreamPeer::Server")
+                .field("root_id", root_id)
+                .field("co_located", co_located)
+                .finish(),
+            Self::ModelShare { share_id, .. } => f
+                .debug_struct("RootStreamPeer::ModelShare")
+                .field("share_id", share_id)
+                .finish(),
+        }
+    }
+}
+
+impl RootStreamPeer {
+    /// Stable provider-side isolation key for conversation caches, external sessions, and scratch dirs.
+    pub fn isolation_key(&self) -> String {
+        match self {
+            Self::Server { root_id, .. } => root_id.clone(),
+            Self::ModelShare { share_id, .. } => format!("share:{share_id}"),
+        }
+    }
+}
+
+pub type RootStreamHandler = Arc<
+    dyn Fn(
+            RootStreamPeer,
+            RootStream,
+            tokio_util::sync::CancellationToken,
+        ) -> BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
+
+#[derive(Default)]
+pub struct RootStreamRegistry {
+    next_id: std::sync::atomic::AtomicU64,
+    handlers: tokio::sync::watch::Sender<BTreeMap<String, (u64, RootStreamHandler)>>,
+}
+
+impl RootStreamRegistry {
+    pub fn register(
+        self: &Arc<Self>,
+        channel: impl Into<String>,
+        handler: RootStreamHandler,
+    ) -> RootStreamRegistration {
+        let channel = channel.into();
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.handlers.send_modify(|handlers| {
+            handlers.insert(channel.clone(), (id, handler));
+        });
+        RootStreamRegistration {
+            registry: self.clone(),
+            channel,
+            id,
+        }
+    }
+
+    pub fn get(&self, channel: &str) -> Option<RootStreamHandler> {
+        self.handlers
+            .borrow()
+            .get(channel)
+            .map(|(_, handler)| handler.clone())
+    }
+}
+
+pub struct RootStreamRegistration {
+    registry: Arc<RootStreamRegistry>,
+    channel: String,
+    id: u64,
+}
+
+impl RootStreamRegistration {
+    pub fn replaced(&self) -> impl Future<Output = bool> + Send + use<> {
+        let mut handlers = self.registry.handlers.subscribe();
+        let channel = self.channel.clone();
+        let id = self.id;
+        async move {
+            handlers
+                .wait_for(|handlers| {
+                    handlers
+                        .get(&channel)
+                        .is_some_and(|(current, _)| *current != id)
+                })
+                .await
+                .is_ok()
+        }
+    }
+}
+
+impl Drop for RootStreamRegistration {
+    fn drop(&mut self) {
+        self.registry.handlers.send_if_modified(|handlers| {
+            if handlers
+                .get(&self.channel)
+                .is_some_and(|(id, _)| *id == self.id)
+            {
+                handlers.remove(&self.channel);
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 /// Methods published to directory Host peers by the trusted embedding.
@@ -82,6 +293,7 @@ pub struct NativeContext {
     pub(super) persistence: Option<NativePersistence>,
     pub(super) services: NativeServices,
     pub(super) root_router: Option<Arc<dyn RootRouter>>,
+    pub(super) root_streams: Option<Arc<RootStreamRegistry>>,
     pub(super) active_packages:
         tokio::sync::watch::Receiver<Arc<BTreeMap<PackageRef, Arc<maka_packages::Package>>>>,
 }
@@ -102,6 +314,17 @@ impl NativeContext {
     /// An embedding may supply routes to other admitted Roots.
     pub fn root_router(&self) -> Option<Arc<dyn RootRouter>> {
         self.root_router.clone()
+    }
+
+    /// Register a handler for authenticated bidirectional streams opened by peer Roots.
+    pub fn register_root_stream(
+        &self,
+        channel: impl Into<String>,
+        handler: RootStreamHandler,
+    ) -> Option<RootStreamRegistration> {
+        self.root_streams
+            .as_ref()
+            .map(|registry| registry.register(channel, handler))
     }
 
     /// Ephemeral applications have no persistence.
@@ -141,18 +364,27 @@ impl NativePersistence {
     }
 }
 
-/// Atomic snapshot of active dynamic import bindings together with the set of
-/// declared dynamic imports that still have a non-disabled local target starting.
+/// Structural identity of a local dynamic-import target still starting up.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SettlingTarget {
+    pub instance: InstanceId,
+    pub path: Vec<String>,
+    pub package_id: String,
+    pub export: String,
+}
+
+/// Atomic snapshot of active dynamic import bindings together with the
+/// non-disabled local targets still starting for each declared dynamic import.
 #[derive(Default)]
 pub struct DynamicImportsSnapshot {
     bindings: BTreeMap<String, Vec<Binding>>,
-    settling: std::collections::BTreeSet<String>,
+    settling: BTreeMap<String, Vec<SettlingTarget>>,
 }
 
 impl DynamicImportsSnapshot {
     pub(super) fn new(
         bindings: BTreeMap<String, Vec<Binding>>,
-        settling: std::collections::BTreeSet<String>,
+        settling: BTreeMap<String, Vec<SettlingTarget>>,
     ) -> Self {
         Self { bindings, settling }
     }
@@ -162,14 +394,20 @@ impl DynamicImportsSnapshot {
     }
 
     pub fn is_settling(&self, import: &str) -> bool {
-        self.settling.contains(import)
+        self.settling
+            .get(import)
+            .is_some_and(|targets| !targets.is_empty())
+    }
+
+    pub fn settling_targets(&self, import: &str) -> &[SettlingTarget] {
+        self.settling.get(import).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub(super) fn bindings_map(&self) -> &BTreeMap<String, Vec<Binding>> {
         &self.bindings
     }
 
-    pub(super) fn settling_set(&self) -> &std::collections::BTreeSet<String> {
+    pub(super) fn settling_map(&self) -> &BTreeMap<String, Vec<SettlingTarget>> {
         &self.settling
     }
 }

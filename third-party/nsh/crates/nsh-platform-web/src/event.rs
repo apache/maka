@@ -111,6 +111,37 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
                 &value,
             ))
         }
+        // `{ position, pagePosition, modifiers, button, nativeButton? }`, as
+        // handlers get it.
+        EventKind::AuxClick => {
+            let (position, page_position, modifiers) = pointer_at(&value);
+            let button = match value.get("button").and_then(|v| v.as_str())? {
+                "right" => nsh_core::AuxClickButton::Right,
+                "middle" => nsh_core::AuxClickButton::Middle,
+                "back" => nsh_core::AuxClickButton::Back,
+                "forward" => nsh_core::AuxClickButton::Forward,
+                "other" => {
+                    let n = value.get("nativeButton").and_then(|v| {
+                        v.as_u64().or_else(|| {
+                            let f = v.as_f64()?;
+                            (f.is_finite()
+                                && f >= 0.0
+                                && f.fract() == 0.0
+                                && f <= f64::from(u32::MAX))
+                            .then_some(f as u64)
+                        })
+                    })?;
+                    nsh_core::AuxClickButton::Other(u32::try_from(n).ok()?)
+                }
+                _ => return None,
+            };
+            EventPayload::AuxClick(nsh_core::AuxClickEvent::new(
+                position,
+                page_position,
+                modifiers,
+                button,
+            ))
+        }
         EventKind::ContextMenu
         | EventKind::Press
         | EventKind::LongPress

@@ -28,9 +28,10 @@ pub mod wsl;
 use futures_util::StreamExt as _;
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::host::Client as HostClient;
-use nsh_updater::install::Staged;
+use nsh_updater::install::{Installation as Package, Staged};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -39,7 +40,162 @@ use std::{
 use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
-pub use nsh_updater::install::{Installation, Staged as StagedUpdate};
+#[derive(Clone, Debug)]
+pub struct Installation {
+    package: Package,
+    root: PathBuf,
+    executable: PathBuf,
+    original: std::sync::Arc<same_file::Handle>,
+}
+
+impl Installation {
+    fn open(root: PathBuf, executable: &Path) -> Result<Self, Error> {
+        let package = Package::directory(&root, executable)
+            .ok_or_else(|| Error::NotInstallable("invalid installation directory".into()))?;
+        Ok(Self {
+            package,
+            root,
+            executable: executable.to_owned(),
+            original: std::sync::Arc::new(same_file::Handle::from_path(executable)?),
+        })
+    }
+
+    pub fn can_install(&self) -> bool {
+        self.package.can_install()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn check_installable(&self) -> Result<(), Error> {
+        self.require_dedicated()?;
+        if !self.can_install() {
+            return Err(Error::NotInstallable(
+                "Read-only Maka installation. Update using the account that owns the installation."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_dedicated(&self) -> Result<(), Error> {
+        let root = self.root();
+        #[cfg(target_os = "macos")]
+        if root.extension().is_some_and(|ext| ext == "app") {
+            if !Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--deep"])
+                .arg(root)
+                .status()?
+                .success()
+            {
+                return Err(Error::NotInstallable(
+                    "Updates require an intact signed Maka.app bundle.".into(),
+                ));
+            }
+            return Ok(());
+        }
+        #[cfg(windows)]
+        let binaries = [
+            "maka.exe",
+            "maka-desktop-shell.exe",
+            "maka-python-worker.exe",
+            "maka-service.exe",
+        ];
+        #[cfg(not(windows))]
+        let binaries = ["maka", "maka-desktop-shell", "maka-python-worker"];
+        if !binaries.iter().all(|name| root.join(name).is_file()) {
+            return Err(Error::NotInstallable("Incomplete Maka installation. Install the full distribution in a dedicated directory.".into()));
+        }
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let packaged = binaries.contains(&name.as_ref())
+                || matches!(
+                    name.as_ref(),
+                    "LICENSE" | "NOTICE" | "DISCLAIMER" | "THIRD_PARTY_NOTICES.txt"
+                )
+                || (!cfg!(windows) && matches!(name.as_ref(), "maka.png" | "install.sh"))
+                || (cfg!(windows)
+                    && (matches!(
+                        name.as_ref(),
+                        "unins000.exe" | "unins000.dat" | "unins000.msg"
+                    ) || name.starts_with(".nsh-updater-old-")));
+            if !packaged || !entry.file_type()?.is_file() {
+                return Err(Error::NotInstallable("Mixed installation directory. Move Server state and other extra files outside the Maka installation before updating.".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<maka_event_log::root::FileLease, Error> {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(
+            self.root.file_name().ok_or_else(|| {
+                Error::NotInstallable("missing installation directory name".into())
+            })?,
+        );
+        name.push(".update.lock");
+        let lease = maka_event_log::root::FileLease::acquire(&self.root.with_file_name(name))
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    Error::NotInstallable(
+                        "Another update is committing this Maka installation.".into(),
+                    )
+                } else {
+                    Error::Io(error)
+                }
+            })?;
+        self.verify_identity()?;
+        Ok(lease)
+    }
+
+    fn verify_identity(&self) -> Result<(), Error> {
+        if *self.original != same_file::Handle::from_path(&self.executable)? {
+            return Err(Error::NotInstallable(
+                "installation changed; restart before updating".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct StagedUpdate {
+    installation: Installation,
+    staged: Staged,
+}
+
+pub struct LockedUpdate {
+    update: StagedUpdate,
+    lease: maka_event_log::root::FileLease,
+}
+
+impl StagedUpdate {
+    pub async fn lock(self) -> Result<LockedUpdate, Error> {
+        tokio::task::spawn_blocking(move || {
+            if !self.staged.scratch_dir().is_dir() {
+                return Err(Error::NotInstallable(
+                    "Staged update files are no longer on disk; download the update again.".into(),
+                ));
+            }
+            let lease = self.installation.lock()?;
+            self.installation.require_dedicated()?;
+            Ok(LockedUpdate {
+                update: self,
+                lease,
+            })
+        })
+        .await
+        .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+    }
+
+    fn replace(self) -> Result<PathBuf, Error> {
+        self.installation.require_dedicated()?;
+        self.staged.finish().map_err(Error::from)
+    }
+}
 
 /// Application identifier shared across desktop bundles and `latest.json`.
 pub const APP_ID: &str = "org.apache.maka.desktop";
@@ -161,6 +317,11 @@ impl BuildInfo {
 
 /// Upper bound on persisted/displayed release notes payload size.
 pub const MAX_RELEASE_NOTES_BYTES: usize = 32 * 1024;
+/// Upper bound on localized highlight entries accepted from an update manifest or local cache.
+pub const MAX_LOCALIZED_HIGHLIGHTS_ENTRIES: usize = 16;
+// Bounded total manifest / GitHub Release API read cap; localized manifests must stay within
+// this envelope (note: 16 entries x 32 KiB worst-case exceeds 256 KiB, so oversized manifests
+// fail closed at the bounded stream cap rather than allocating unbounded memory).
 const MAX_RELEASE_API_BYTES: usize = 256 * 1024;
 
 /// Update offered for this machine and channel.
@@ -171,6 +332,8 @@ pub struct AvailableUpdate {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlights: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights_localized: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_url: Option<String>,
     pub url: String,
@@ -184,6 +347,8 @@ pub struct AvailableUpdate {
 pub struct FetchedReleaseNotes {
     pub version: String,
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights_localized: Option<BTreeMap<String, String>>,
     pub url: Option<String>,
 }
 
@@ -282,9 +447,24 @@ pub fn is_safe_github_release_url(raw: &str, repo: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
+fn strip_unsafe_control_chars(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw
+        .bytes()
+        .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+    {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    std::borrow::Cow::Owned(
+        raw.chars()
+            .filter(|&ch| !ch.is_ascii_control() || matches!(ch, '\n' | '\r' | '\t'))
+            .collect(),
+    )
+}
+
 /// Normalizes and bounds release notes text to `MAX_RELEASE_NOTES_BYTES` on a UTF-8 boundary.
 pub fn truncate_release_notes(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let cleaned = strip_unsafe_control_chars(raw);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -297,6 +477,50 @@ pub fn truncate_release_notes(raw: &str) -> Option<String> {
     }
     let sliced = trimmed[..end].trim_end();
     (!sliced.is_empty()).then(|| sliced.to_owned())
+}
+
+/// Normalizes a BCP 47 locale tag via `maka-i18n`, rejecting POSIX `.charset`/`@modifier` suffixes.
+pub fn normalize_locale_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.contains(['.', '@']) {
+        return None;
+    }
+    maka_i18n::normalize_bcp47(trimmed)
+}
+
+fn sanitize_localized_pairs<'a>(
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (key, value) in pairs {
+        let Some(locale) = normalize_locale_tag(key) else {
+            continue;
+        };
+        let Some(cleaned) = truncate_release_notes(value) else {
+            continue;
+        };
+        if out.len() >= MAX_LOCALIZED_HIGHLIGHTS_ENTRIES && !out.contains_key(&locale) {
+            continue;
+        }
+        out.insert(locale, cleaned);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Sanitizes an optional localized highlights map: validates/normalizes BCP 47 keys,
+/// bounds each entry to `MAX_RELEASE_NOTES_BYTES`, and caps entry count.
+pub fn sanitize_highlights_localized(
+    raw: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    sanitize_localized_pairs(raw.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
+
+fn parse_highlights_localized_value(value: &serde_json::Value) -> Option<BTreeMap<String, String>> {
+    let map = value.as_object()?;
+    sanitize_localized_pairs(
+        map.iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.as_str(), s))),
+    )
 }
 
 fn is_valid_github_repo(repo: &str) -> bool {
@@ -404,8 +628,7 @@ fn installation_root_and_rel(exe: &Path) -> Result<(PathBuf, PathBuf), Error> {
 
 pub fn installation_for_executable(exe: &Path) -> Result<Installation, Error> {
     let (root, _) = installation_root_and_rel(exe)?;
-    Installation::directory(&root, exe)
-        .ok_or_else(|| Error::NotInstallable("installation directory is not valid".into()))
+    Installation::open(root, exe)
 }
 
 /// Resolves the current running process's self-updatable installation.
@@ -579,19 +802,21 @@ pub async fn check_with_config(
         .filter(|repo| is_valid_github_repo(repo))
         .or_else(|| repo_from_github_url(&manifest_url));
     let extras = parse_manifest_highlights(&manifest_bytes, &available.version, repo_hint);
-    let (highlights, release_url) = match extras {
+    let (highlights, highlights_localized, release_url) = match extras {
         ManifestHighlightsLookup::Matched {
             highlights,
+            highlights_localized,
             release_url,
-        } => (highlights, release_url),
+        } => (highlights, highlights_localized, release_url),
         ManifestHighlightsLookup::VersionMismatch | ManifestHighlightsLookup::Unavailable => {
-            (None, None)
+            (None, None, None)
         }
     };
     Ok(Some(AvailableUpdate {
         version: available.version,
         notes: available.notes,
         highlights,
+        highlights_localized,
         release_url,
         url: available.url,
         sha256: available.sha256,
@@ -622,30 +847,45 @@ struct ManifestHighlightsPayload {
     #[serde(default)]
     version: Option<String>,
     #[serde(default)]
-    highlights: Option<String>,
+    highlights: Option<serde_json::Value>,
     #[serde(default)]
-    release_url: Option<String>,
+    highlights_localized: Option<serde_json::Value>,
+    #[serde(default)]
+    release_url: Option<serde_json::Value>,
 }
 
+const RELEASE_NOTES_ZH_CN_HEADING: &str = "## Notes (简体中文)";
 const RELEASE_NOTES_END_HEADINGS: &[&str] = &[
+    RELEASE_NOTES_ZH_CN_HEADING,
+    "## Downloads",
+    "## Install (Current Nightly)",
+    "## Previous Nightly",
+    "## Apache Incubator Disclaimer",
+];
+const RELEASE_NOTES_ZH_CN_END_HEADINGS: &[&str] = &[
+    "## Notes",
     "## Downloads",
     "## Install (Current Nightly)",
     "## Previous Nightly",
     "## Apache Incubator Disclaimer",
 ];
 
-/// Extracts only the user-facing `## Notes` section produced by `nightly-manifest.mjs`,
-/// preserving user `## ` subheadings and stopping only at subsequent template sections
-/// outside fenced code blocks.
-fn extract_user_notes_section(body: &str) -> Option<String> {
+/// Extracts a named top-level `## ` section produced by `nightly-manifest.mjs`,
+/// preserving nested headings and fenced code blocks until one of `end_headings`
+/// appears outside a code fence.
+fn extract_markdown_section(
+    body: &str,
+    start_heading: &str,
+    end_headings: &[&str],
+) -> Option<String> {
     let normalized = body.replace("\r\n", "\n");
-    let mut in_notes = false;
+    let mut in_section = false;
     let mut active_fence: Option<(char, usize)> = None;
     let mut lines = Vec::new();
     for line in normalized.lines() {
         let trimmed = line.trim();
         if let Some((fence_char, fence_len)) = active_fence {
-            if in_notes {
+            if in_section {
                 lines.push(line);
             }
             let close_len = trimmed
@@ -661,27 +901,39 @@ fn extract_user_notes_section(body: &str) -> Option<String> {
             let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
             if len >= 3 && (first == '~' || !trimmed[len..].contains('`')) {
                 active_fence = Some((first, len));
-                if in_notes {
+                if in_section {
                     lines.push(line);
                 }
                 continue;
             }
         }
-        if !in_notes {
-            if trimmed == "## Notes" {
-                in_notes = true;
+        if !in_section {
+            if trimmed == start_heading {
+                in_section = true;
             }
             continue;
         }
-        if RELEASE_NOTES_END_HEADINGS.contains(&trimmed) {
+        if end_headings.contains(&trimmed) {
             break;
         }
         lines.push(line);
     }
-    if !in_notes {
+    if !in_section {
         return None;
     }
     truncate_release_notes(&lines.join("\n"))
+}
+
+fn extract_user_notes_section(body: &str) -> Option<String> {
+    extract_markdown_section(body, "## Notes", RELEASE_NOTES_END_HEADINGS)
+}
+
+fn extract_zh_cn_notes_section(body: &str) -> Option<String> {
+    extract_markdown_section(
+        body,
+        RELEASE_NOTES_ZH_CN_HEADING,
+        RELEASE_NOTES_ZH_CN_END_HEADINGS,
+    )
 }
 
 fn parse_github_release_notes(
@@ -690,16 +942,22 @@ fn parse_github_release_notes(
     repo: &str,
 ) -> Option<FetchedReleaseNotes> {
     let payload: GitHubReleasePayload = serde_json::from_slice(bytes).ok()?;
-    let notes = payload
+    let notes = payload.body.as_deref().and_then(extract_user_notes_section);
+    let highlights_localized = payload
         .body
         .as_deref()
-        .and_then(extract_user_notes_section)?;
+        .and_then(extract_zh_cn_notes_section)
+        .map(|zh| BTreeMap::from([("zh-CN".to_owned(), zh)]));
+    if notes.is_none() && highlights_localized.is_none() {
+        return None;
+    }
     let url = payload
         .html_url
         .filter(|candidate| is_safe_github_release_url(candidate, repo));
     Some(FetchedReleaseNotes {
         version: version.to_owned(),
-        notes,
+        notes: notes.unwrap_or_default(),
+        highlights_localized,
         url,
     })
 }
@@ -708,6 +966,7 @@ fn parse_github_release_notes(
 enum ManifestHighlightsLookup {
     Matched {
         highlights: Option<String>,
+        highlights_localized: Option<BTreeMap<String, String>>,
         release_url: Option<String>,
     },
     VersionMismatch,
@@ -730,14 +989,25 @@ fn parse_manifest_highlights(
     }
     let highlights = payload
         .highlights
-        .as_deref()
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
         .and_then(truncate_release_notes);
-    let release_url = payload.release_url.filter(|candidate| match repo {
-        Some(expected_repo) => is_safe_github_release_url(candidate, expected_repo),
-        None => is_safe_https_url(candidate),
-    });
+    let highlights_localized = payload
+        .highlights_localized
+        .as_ref()
+        .and_then(parse_highlights_localized_value);
+    let release_url = payload
+        .release_url
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .filter(|candidate| match repo {
+            Some(expected_repo) => is_safe_github_release_url(candidate, expected_repo),
+            None => is_safe_https_url(candidate),
+        })
+        .map(str::to_owned);
     ManifestHighlightsLookup::Matched {
         highlights,
+        highlights_localized,
         release_url,
     }
 }
@@ -817,25 +1087,24 @@ pub async fn fetch_release_notes(
     {
         match parse_manifest_highlights(&manifest_bytes, version, Some(repo)) {
             ManifestHighlightsLookup::Matched {
-                highlights: Some(notes),
+                highlights,
+                highlights_localized,
                 release_url,
             } => {
-                return Ok(Some(FetchedReleaseNotes {
-                    version: version.to_owned(),
-                    notes,
-                    url: Some(release_url.unwrap_or(fallback_url)),
-                }));
-            }
-            ManifestHighlightsLookup::Matched {
-                highlights: None, ..
-            }
-            | ManifestHighlightsLookup::VersionMismatch => {
+                if highlights.is_some() || highlights_localized.is_some() {
+                    return Ok(Some(FetchedReleaseNotes {
+                        version: version.to_owned(),
+                        notes: highlights.unwrap_or_default(),
+                        highlights_localized,
+                        url: Some(release_url.unwrap_or(fallback_url)),
+                    }));
+                }
                 // Routine nightly builds without highlights stay silent rather than surfacing boilerplate.
                 if info.channel == Channel::Nightly {
                     return Ok(None);
                 }
             }
-            ManifestHighlightsLookup::Unavailable => {
+            ManifestHighlightsLookup::VersionMismatch | ManifestHighlightsLookup::Unavailable => {
                 if info.channel == Channel::Nightly {
                     return Ok(None);
                 }
@@ -960,36 +1229,65 @@ where
     Ok(final_path)
 }
 
-/// Unpacks and verifies `archive` beside `installation` without modifying
-/// the installed files yet. Runs blocking filesystem/codesign work off the
-/// async executor.
-pub async fn stage(installation: Installation, archive: PathBuf) -> Result<Staged, Error> {
-    tokio::task::spawn_blocking(move || installation.stage(&archive))
-        .await
-        .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
-        .map_err(Error::from)
-}
-
-/// Swaps a verified staged update into place off the async executor.
-pub async fn finish(staged: Staged) -> Result<PathBuf, Error> {
-    finish_with_guard(staged, ()).await
-}
-
-/// Swaps a verified staged update into place off the async executor while
-/// keeping `guard` (such as a `RootLease` or launch lock) alive inside the
-/// blocking thread until `staged.finish()` actually returns, even if the
-/// awaiting future is cancelled.
-pub async fn finish_with_guard<G: Send + 'static>(
-    staged: Staged,
-    guard: G,
-) -> Result<PathBuf, Error> {
+pub async fn unpack_host(
+    root: PathBuf,
+    binary: &'static str,
+    archive: PathBuf,
+) -> Result<Staged, Error> {
     tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        staged.finish()
+        let package = Package::directory(&root, &root.join(binary))
+            .ok_or_else(|| Error::NotInstallable("invalid Host archive layout".into()))?;
+        Ok(package.stage(&archive)?)
     })
     .await
     .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
-    .map_err(Error::from)
+}
+
+/// Unpacks and verifies `archive` beside `installation` without modifying
+/// the installed files yet. Runs blocking filesystem/codesign work off the
+/// async executor.
+pub async fn stage(installation: Installation, archive: PathBuf) -> Result<StagedUpdate, Error> {
+    tokio::task::spawn_blocking(move || {
+        let staged = installation.package.stage(&archive)?;
+        Ok(StagedUpdate {
+            installation,
+            staged,
+        })
+    })
+    .await
+    .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+}
+
+/// Swaps a verified staged update into place off the async executor.
+pub async fn finish(staged: StagedUpdate) -> Result<PathBuf, Error> {
+    tokio::task::spawn_blocking(move || {
+        let _lease = staged.installation.lock()?;
+        staged.replace()
+    })
+    .await
+    .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+}
+
+impl LockedUpdate {
+    pub fn unlock(self) -> StagedUpdate {
+        self.update
+    }
+
+    /// Swaps a verified staged update into place off the async executor while
+    /// keeping `guard` (such as a `RootLease` or launch lock) alive inside the
+    /// blocking thread until `staged.finish()` actually returns, even if the
+    /// awaiting future is cancelled.
+    pub async fn finish_with_guard<G: Send + 'static>(self, guard: G) -> Result<PathBuf, Error> {
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let lease = self.lease;
+            lease.validate()?;
+            self.update.installation.verify_identity()?;
+            self.update.replace()
+        })
+        .await
+        .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+    }
 }
 
 /// Exclusive writer lease on a State Root held across installation file swaps
@@ -1562,6 +1860,7 @@ mod tests {
             version: "0.2.0-nightly.20261121.3".into(),
             notes: None,
             highlights: None,
+            highlights_localized: None,
             release_url: None,
             url: format!("{base}/bad.tar.gz"),
             sha256: Some("0".repeat(64)),
@@ -1591,25 +1890,70 @@ mod tests {
         assert!(install.can_install());
     }
 
-    #[cfg(unix)]
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn shared_bin_directories_are_not_replaceable() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["maka", "maka-desktop-shell", "maka-python-worker"] {
+            std::fs::write(
+                dir.path()
+                    .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+                b"fixture",
+            )
+            .unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::write(dir.path().join("maka-service.exe"), b"fixture").unwrap();
+        let installation = installation_for_executable(
+            &dir.path()
+                .join(format!("maka{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
+        installation.require_dedicated().unwrap();
+        std::fs::write(dir.path().join("start-server.sh"), b"custom script").unwrap();
+        assert!(installation.require_dedicated().is_err());
+    }
+
+    #[test]
+    fn installation_rejects_concurrent_and_superseded_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Maka");
+        std::fs::create_dir(&root).unwrap();
+        let launcher = root.join("maka");
+        let shell = root.join("shell");
+        std::fs::write(&launcher, b"launcher").unwrap();
+        std::fs::write(&shell, b"shell").unwrap();
+        let server = Installation::open(root.clone(), &launcher).unwrap();
+        let desktop = Installation::open(root, &shell).unwrap();
+        let lease = server.lock().unwrap();
+        assert!(desktop.lock().is_err());
+        std::fs::rename(&shell, shell.with_extension("old")).unwrap();
+        std::fs::write(&shell, b"replacement").unwrap();
+        drop(lease);
+        assert!(matches!(desktop.lock(), Err(Error::NotInstallable(_))));
+    }
+
     #[tokio::test]
     async fn stage_and_finish_replaces_directory_from_tar_gz_archive() {
         use flate2::{Compression, write::GzEncoder};
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::env::consts::EXE_SUFFIX;
 
         let temp = tempfile::tempdir().unwrap();
         let installed = temp.path().join("maka");
         std::fs::create_dir_all(&installed).unwrap();
-        let exe = installed.join("maka-desktop-shell");
+        let exe = installed.join(format!("maka-desktop-shell{EXE_SUFFIX}"));
+        let cli = installed.join(format!("maka{EXE_SUFFIX}"));
         std::fs::write(&exe, b"#!/bin/sh\necho old\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(installed.join("maka"), b"#!/bin/sh\necho old-cli\n").unwrap();
-        std::fs::set_permissions(
-            installed.join("maka"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-
+        std::fs::write(&cli, b"#!/bin/sh\necho old-cli\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [&exe, &cli] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        #[cfg(windows)]
+        std::fs::write(installed.join("maka-service.exe"), b"service").unwrap();
         let archive_path = temp.path().join("maka-new.tar.gz");
         {
             let file = std::fs::File::create(&archive_path).unwrap();
@@ -1617,10 +1961,13 @@ mod tests {
             let mut builder = tar::Builder::new(encoder);
             for (name, bytes) in [
                 (
-                    "maka/maka-desktop-shell",
+                    format!("maka/maka-desktop-shell{EXE_SUFFIX}"),
                     b"#!/bin/sh\necho new\n".as_slice(),
                 ),
-                ("maka/maka", b"#!/bin/sh\necho new-cli\n".as_slice()),
+                (
+                    format!("maka/maka{EXE_SUFFIX}"),
+                    b"#!/bin/sh\necho new-cli\n".as_slice(),
+                ),
             ] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(bytes.len() as u64);
@@ -1631,15 +1978,43 @@ mod tests {
             builder.into_inner().unwrap().finish().unwrap();
         }
 
-        let install = Installation::directory(&installed, &exe).unwrap();
+        let install = Installation::open(installed.clone(), &exe).unwrap();
+        std::fs::write(
+            installed.join(format!("maka-python-worker{EXE_SUFFIX}")),
+            b"worker",
+        )
+        .unwrap();
+        let contender = stage(install.clone(), archive_path.clone()).await.unwrap();
+        let locked = stage(install.clone(), archive_path.clone())
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .unwrap();
+        assert!(matches!(
+            contender.lock().await,
+            Err(Error::NotInstallable(_))
+        ));
+        assert!(temp.path().join(".maka.update.lock").is_file());
+        let state = installed.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let db = state.join("server.sqlite");
+        std::fs::write(&db, b"live server data").unwrap();
+        assert!(matches!(
+            locked.finish_with_guard(()).await,
+            Err(Error::NotInstallable(_))
+        ));
+        assert_eq!(std::fs::read(&db).unwrap(), b"live server data");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho old\n");
+        std::fs::remove_dir_all(state).unwrap();
+
+        let stale = stage(install.clone(), archive_path.clone()).await.unwrap();
         let staged = stage(install, archive_path).await.unwrap();
         let replaced_exe = finish(staged).await.unwrap();
         assert_eq!(replaced_exe, exe);
+        assert!(matches!(finish(stale).await, Err(Error::NotInstallable(_))));
         assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho new\n");
-        assert_eq!(
-            std::fs::read(installed.join("maka")).unwrap(),
-            b"#!/bin/sh\necho new-cli\n"
-        );
+        assert_eq!(std::fs::read(&cli).unwrap(), b"#!/bin/sh\necho new-cli\n");
     }
 
     #[tokio::test]
@@ -1774,6 +2149,7 @@ mod tests {
             version: "0.2.0-nightly.99".into(),
             notes: None,
             highlights: None,
+            highlights_localized: None,
             release_url: None,
             url: format!("http://{addr}/maka.tar.gz"),
             sha256: Some("0".repeat(64)),
@@ -1892,6 +2268,7 @@ mod tests {
             ),
             ManifestHighlightsLookup::Matched {
                 highlights: None,
+                highlights_localized: None,
                 release_url: Some("https://github.com/apache/maka/releases/tag/nightly".into()),
             }
         );
@@ -1908,6 +2285,35 @@ mod tests {
             parse_manifest_highlights(release_with_highlights, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
                 highlights: Some("- Faster startup\n- Improved workspace preview".into()),
+                highlights_localized: None,
+                release_url: Some(
+                    "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
+                ),
+            }
+        );
+
+        // Release manifest with localized highlights normalizes keys and filters malformed entries.
+        let bilingual_release = r####"{
+            "id": "org.apache.maka.desktop",
+            "version": "0.4.0",
+            "highlights": "- Faster startup",
+            "highlightsLocalized": {
+                "zh_cn": "### 更新亮点\n\n- 启动更快\u0000",
+                "bad key!": "- ignored",
+                "ja": "   ",
+                "fr": 42
+            },
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"####
+            .as_bytes();
+        assert_eq!(
+            parse_manifest_highlights(bilingual_release, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: Some("- Faster startup".into()),
+                highlights_localized: Some(BTreeMap::from([(
+                    "zh-CN".into(),
+                    "### 更新亮点\n\n- 启动更快".into(),
+                )])),
                 release_url: Some(
                     "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
                 ),
@@ -1934,9 +2340,157 @@ mod tests {
             parse_manifest_highlights(untrusted_url, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
                 highlights: Some("- Fix crash".into()),
+                highlights_localized: None,
                 release_url: None,
             }
         );
+
+        // Non-string highlights values (array/object/etc.) yield None without dropping a valid releaseUrl.
+        let array_highlights = br###"{
+            "version": "0.4.0",
+            "highlights": ["Faster startup", "Improved PDF preview"],
+            "highlightsLocalized": ["not", "an", "object"],
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(array_highlights, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: None,
+                highlights_localized: None,
+                release_url: Some(
+                    "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
+                ),
+            }
+        );
+
+        let malformed_highlights = br###"{
+            "version": "0.4.0",
+            "highlights": { "unexpected": true },
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(malformed_highlights, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: None,
+                highlights_localized: None,
+                release_url: Some(
+                    "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
+                ),
+            }
+        );
+
+        // Malformed releaseUrl yields None without dropping valid highlights.
+        let malformed_release_url = br###"{
+            "version": "0.4.0",
+            "highlights": "- Fix crash",
+            "releaseUrl": 12345
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(malformed_release_url, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: Some("- Fix crash".into()),
+                highlights_localized: None,
+                release_url: None,
+            }
+        );
+    }
+
+    #[test]
+    fn available_update_deserializes_legacy_and_localized_payloads() {
+        let legacy_json = r###"{
+            "version": "0.3.1",
+            "notes": "Bug fixes",
+            "url": "https://github.com/apache/maka/releases/download/v0.3.1/Maka.tar.gz",
+            "sha256": null,
+            "size": 1024
+        }"###;
+        let parsed: AvailableUpdate = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(parsed.version, "0.3.1");
+        assert_eq!(parsed.notes.as_deref(), Some("Bug fixes"));
+        assert_eq!(parsed.highlights, None);
+        assert_eq!(parsed.highlights_localized, None);
+        assert_eq!(parsed.release_url, None);
+        let serialized_legacy = serde_json::to_value(&parsed).expect("serialize legacy");
+        assert!(serialized_legacy.get("highlightsLocalized").is_none());
+
+        let localized_json = r###"{
+            "version": "0.4.0",
+            "notes": "Apache Maka 0.4.0",
+            "highlights": "- Faster startup",
+            "highlightsLocalized": { "zh-CN": "- 启动更快" },
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating",
+            "url": "https://github.com/apache/maka/releases/download/v0.4.0-incubating/Maka.tar.gz",
+            "sha256": null,
+            "size": 2048
+        }"###;
+        let parsed_localized: AvailableUpdate =
+            serde_json::from_str(localized_json).expect("localized json");
+        assert_eq!(
+            parsed_localized.highlights_localized,
+            Some(BTreeMap::from([("zh-CN".into(), "- 启动更快".into())]))
+        );
+    }
+
+    #[test]
+    fn parse_github_release_notes_extracts_bilingual_sections_separately() {
+        let bilingual_body = r####"{
+            "body": "## Release Info\n- **Version**: `0.4.0`\n\n## Notes\n\n### Highlights\n\n- Faster startup\n\n## Notes (简体中文)\n\n### 更新亮点\n\n- 启动速度提升\n\n## Downloads\n| macOS |",
+            "html_url": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"####
+            .as_bytes();
+        let parsed =
+            parse_github_release_notes(bilingual_body, "0.4.0", "apache/maka").expect("parsed");
+        assert_eq!(parsed.notes, "### Highlights\n\n- Faster startup");
+        assert_eq!(
+            parsed.highlights_localized,
+            Some(BTreeMap::from([(
+                "zh-CN".into(),
+                "### 更新亮点\n\n- 启动速度提升".into(),
+            )]))
+        );
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating")
+        );
+    }
+
+    #[test]
+    fn sanitize_highlights_localized_caps_entry_count_and_truncates_oversized_utf8() {
+        let mut many = BTreeMap::new();
+        for i in 0..(MAX_LOCALIZED_HIGHLIGHTS_ENTRIES + 5) {
+            let tag = format!("en-{}", 100 + i);
+            many.insert(tag, format!("- Item {i}"));
+        }
+        // POSIX charset/modifier suffixes are rejected as manifest locale keys.
+        many.insert("zh_CN.UTF-8".into(), "- rejected posix".into());
+        many.insert("de_DE@euro".into(), "- rejected modifier".into());
+
+        let sanitized = sanitize_highlights_localized(&many).expect("sanitized");
+        assert_eq!(sanitized.len(), MAX_LOCALIZED_HIGHLIGHTS_ENTRIES);
+        assert!(!sanitized.contains_key("zh-CN"));
+        assert!(!sanitized.contains_key("de-DE"));
+
+        // >32 KiB multi-byte Chinese highlights truncate cleanly on a UTF-8 char boundary without panic.
+        let oversized_zh = "你".repeat(MAX_RELEASE_NOTES_BYTES);
+        let payload = serde_json::json!({
+            "version": "0.4.0",
+            "highlightsLocalized": {
+                "zh-CN": oversized_zh,
+            },
+        });
+        let bytes = serde_json::to_vec(&payload).expect("serialize payload");
+        match parse_manifest_highlights(&bytes, "0.4.0", Some("apache/maka")) {
+            ManifestHighlightsLookup::Matched {
+                highlights_localized: Some(map),
+                ..
+            } => {
+                let truncated = map.get("zh-CN").expect("zh-CN entry");
+                assert!(truncated.len() <= MAX_RELEASE_NOTES_BYTES);
+                assert!(!truncated.is_empty());
+                assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+            }
+            other => panic!("expected matched localized highlights, got {other:?}"),
+        }
     }
 
     #[test]

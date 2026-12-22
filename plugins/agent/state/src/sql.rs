@@ -148,7 +148,7 @@ fn column_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(index)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
-fn now() -> Result<UnixMillis, StoreError> {
+pub(crate) fn now() -> Result<UnixMillis, StoreError> {
     let value = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| invalid("clock precedes epoch"))?
@@ -3045,7 +3045,6 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
     }
     crate::cells::rebuild_run(c, run)?;
     crate::artifacts::rebuild(c, run)?;
-    crate::computer::pin_run(c, run)?;
     // Session history has its own ordered rebuild; do not append its prefix again here.
     let mut after = 0;
     loop {
@@ -3108,6 +3107,28 @@ pub(crate) fn latest(c: &Connection, session: String) -> Result<Option<RunId>, S
         .query_row([session], |r| r.get(0))
         .optional()?;
     run.map(identity).transpose()
+}
+pub(crate) fn latest_runs(
+    c: &Connection,
+    sessions: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, crate::store::LatestRun>, StoreError> {
+    let mut query = c.prepare_cached(
+        "SELECT run, terminal FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+    )?;
+    let mut found = std::collections::BTreeMap::new();
+    for session in sessions {
+        let row: Option<(String, Option<String>)> = query
+            .query_row([&session], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((run, terminal)) = row {
+            let run = identity(run)?;
+            let terminal = terminal
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+            found.insert(session, crate::store::LatestRun { run, terminal });
+        }
+    }
+    Ok(found)
 }
 pub(crate) fn latest_is_active(c: &Connection, session: String) -> Result<bool, StoreError> {
     let active: Option<bool> = c
@@ -3713,6 +3734,12 @@ mod external_steering_index {
             "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
         );
         assert_indexed(
+            "run_stopped_at",
+            crate::session_history::RUN_STOPPED_AT_SQL,
+            params!["r1", 1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
             "final_attempt_at",
             crate::session_history::source_tree::FINAL_ATTEMPT_AT_SQL,
             params!["r1", "owner", "s1", 100i64, 1i64],
@@ -3754,6 +3781,119 @@ mod external_steering_index {
             params![1i64, "r1", 100i64],
             "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
         );
+        assert_indexed(
+            "bot_run_slept_indexed",
+            crate::session_history::source_tree::BOT_RUN_SLEPT_INDEXED_SQL,
+            params!["r1", 100i64, 1i64],
+            "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
+        );
+        assert_indexed(
+            "bot_run_slept_legacy",
+            crate::session_history::source_tree::BOT_RUN_SLEPT_LEGACY_SQL,
+            params!["r1", 100i64, 1i64],
+            "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
+        );
+        assert!(
+            !crate::session_history::source_tree::TRANSCRIPT_CELL_SQL.contains("maka_content_text")
+                && !crate::session_history::source_tree::TRANSCRIPT_CELL_SQL.contains("contents"),
+            "TRANSCRIPT_CELL_SQL must rely on indexed transcript_visible metadata without decompressing Cell BLOBs"
+        );
+        let cell_plan = explain(
+            &format!(
+                "SELECT d.sequence, d.ordinal, h.fact_id
+                 FROM agent_recall_messages d INDEXED BY agent_recall_turn
+                 JOIN agent_session_history h
+                   ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+                 WHERE d.namespace_id=?1 AND d.turn=?2 AND d.sequence<=?3 AND d.run=?4
+                   AND d.transcript_visible=1{}
+                 ORDER BY d.sequence ASC, d.ordinal ASC LIMIT 1",
+                crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
+            ),
+            params![1i64, "t1", 100i64, "r1"],
+        );
+        assert!(
+            !cell_plan
+                .iter()
+                .any(|d| d.contains("agent_facts") || d.contains("contents")),
+            "completed bot cell summary query must not read agent_facts or contents BLOBs: {cell_plan:?}"
+        );
+        assert!(
+            !crate::session_history::source_tree::COMPLETED_WORK_AGGREGATE_SQL
+                .contains("maka_content_text")
+                && !crate::session_history::source_tree::COMPLETED_WORK_AGGREGATE_SQL
+                    .contains("contents"),
+            "COMPLETED_WORK_AGGREGATE_SQL must stay pure metadata with zero BLOB decompression"
+        );
+        let aggregate_plan = explain(
+            crate::session_history::source_tree::COMPLETED_WORK_AGGREGATE_SQL,
+            params![1i64, "t1", 100i64, "r1", "a1"],
+        );
+        assert!(
+            !aggregate_plan.iter().any(|d| d.contains("SCALAR SUBQUERY")
+                || d.contains("agent_facts")
+                || d.contains("contents")
+                || d.starts_with("SCAN agent_session_history")
+                || d.starts_with("SCAN h")),
+            "ordinary completed-work aggregate must not run correlated scalar subqueries or read BLOBs: {aggregate_plan:?}"
+        );
+        let phase_plan = explain(
+            crate::session_history::source_tree::BOT_TURN_ASSISTANT_PHASE_SQL,
+            params![1i64, "t1", 100i64, "r1", "a1"],
+        );
+        assert!(
+            !phase_plan.iter().any(|d| d.contains("SCALAR SUBQUERY")
+                || d.starts_with("SCAN agent_session_history")
+                || d.starts_with("SCAN h")),
+            "bot assistant commentary check must be a single-pass indexed join without correlated subqueries: {phase_plan:?}"
+        );
+        for (name, predicate, turns_json) in [
+            (
+                "LIVE_POSITIONS_CHAT_SQL",
+                crate::session_history::source_tree::LIVE_POSITIONS_CHAT_SQL,
+                None::<&str>,
+            ),
+            (
+                "LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL",
+                crate::session_history::source_tree::LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL,
+                Some(r#"["t1"]"#),
+            ),
+        ] {
+            let plan = explain(
+                &format!(
+                    "SELECT d.run,d.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal
+                     FROM agent_recall_messages d
+                     JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+                     WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3
+                       AND (d.sequence,d.ordinal)<=(?4,?5) AND d.internal=0{}{predicate}
+                       AND ?7 IS NULL AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL
+                     ORDER BY d.sequence DESC,d.ordinal DESC LIMIT ?6",
+                    crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
+                ),
+                params![
+                    1i64,
+                    100i64,
+                    0i64,
+                    100i64,
+                    0i64,
+                    32i64,
+                    None::<&str>,
+                    None::<&str>,
+                    None::<i64>,
+                    None::<i64>,
+                    turns_json
+                ],
+            );
+            assert!(
+                !plan.iter().any(|d| d.contains("SCAN agent_recall_messages")
+                    || d.contains("SCAN rm")
+                    || d.contains("SCAN nu")
+                    || d.contains("SCAN agent_session_history")
+                    || d.contains("SCAN h")
+                    || d.contains("agent_facts")
+                    || d.contains("contents")),
+                "{name} must stay indexed without table scans or BLOB reads: {plan:?}"
+            );
+        }
 
         // Verify PRAGMA foreign_keys = ON DELETE FROM agent_run_specs checks
         // agent_session_history(run) via index rather than scanning the table.

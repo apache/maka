@@ -32,14 +32,24 @@ import { historyAddressKey } from './chat';
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 
 type Local = { location: { kind: 'local'; url: string } };
-type Remote = { location: { kind: 'remote'; source: AgentAttachmentImageSource } };
+type WorkspaceFile = { kind: 'workspace'; path: string };
+type PreviewSource = AgentAttachmentImageSource | WorkspaceFile;
+type Page = Omit<AgentAttachmentImagePage, 'source'> & { source: PreviewSource };
+type Remote = { location: { kind: 'remote'; source: PreviewSource } };
 type Attachment = (Local | Remote) & { info: AttachmentInfo };
 type Gallery = { items: readonly Attachment[]; index: number };
-type ReplyImage = {
-  location: { kind: 'remote'; source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }> };
+type Unresolved = {
+  location: {
+    kind: 'remote';
+    source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }> | WorkspaceFile;
+  };
   info?: never;
 };
-type Preview = (Attachment | ReplyImage) & { draftKey?: number; gallery?: Gallery };
+type Preview = (Attachment | Unresolved) & {
+  draftKey?: number;
+  gallery?: Gallery;
+  zoomSource?: string;
+};
 type PreviewState =
   | { kind: 'loading' | 'failed'; request: Preview }
   | { kind: 'ready'; request: Preview & Attachment; url: string };
@@ -49,15 +59,19 @@ function isRemote(preview: Preview): preview is Preview & Remote {
 }
 
 const maxPreviewBytes = 32 * 1024 * 1024;
-function pageLimit(info: AttachmentInfo) {
-  return isPreviewableImage(info.mimeType) ? 32 * 1024 : 256 * 1024;
+function pageLimit(source: PreviewSource, info?: AttachmentInfo) {
+  return source.kind === 'workspace' || (info && !isPreviewableImage(info.mimeType))
+    ? 256 * 1024
+    : 32 * 1024;
 }
 const digestFormat = /^sha256:[a-f0-9]{64}$/;
 const maxCacheBytes = 48 * 1024 * 1024;
 const maxCacheEntries = 24;
 
-function sourceKey(source: AgentAttachmentImageSource, fenced = true) {
+function sourceKey(source: PreviewSource, fenced = true) {
   switch (source.kind) {
+    case 'workspace':
+      return [source.kind, source.path];
     case 'uploaded':
     case 'artifact':
       return [source.kind, source.id];
@@ -102,7 +116,7 @@ type Download = {
     digest: string;
     mimeType: string;
     bytes: Uint8Array<ArrayBuffer>;
-    hash: ReturnType<typeof crypto.createHash>;
+    hash?: ReturnType<typeof crypto.createHash>;
   };
 };
 
@@ -113,12 +127,7 @@ function releaseDownload(download: Download) {
   download.data = undefined;
 }
 
-function decodePage(
-  page: AgentAttachmentImagePage,
-  source: string,
-  offset: number,
-  info: AttachmentInfo,
-) {
+function decodePage(page: Page, source: string, offset: number, info: AttachmentInfo) {
   if (
     page.kind !== 'ready' ||
     JSON.stringify(sourceKey(page.source)) !== source ||
@@ -130,12 +139,16 @@ function decodePage(
     page.totalBytes !== info.bytes ||
     !digestFormat.test(page.digest) ||
     !page.data.length ||
-    page.data.length > Math.ceil(pageLimit(info) / 3) * 4
+    page.data.length > Math.ceil(pageLimit(page.source, info) / 3) * 4
   ) {
     throw new Error('Invalid attachment page');
   }
   const chunk = atob(page.data);
-  if (!chunk.length || chunk.length > pageLimit(info) || chunk.length > page.totalBytes - offset) {
+  if (
+    !chunk.length ||
+    chunk.length > pageLimit(page.source, info) ||
+    chunk.length > page.totalBytes - offset
+  ) {
     throw new Error('Invalid attachment chunk length');
   }
   return { page, chunk };
@@ -143,7 +156,7 @@ function decodePage(
 
 function acceptPage(
   download: Download,
-  input: AgentAttachmentImagePage,
+  input: Page,
   source: string,
   offset: number,
   info: AttachmentInfo,
@@ -153,7 +166,8 @@ function acceptPage(
     digest: page.digest,
     mimeType: page.mimeType,
     bytes: new Uint8Array(page.totalBytes),
-    hash: crypto.createHash('sha256'),
+    // Workspace versions identify a file snapshot, not a hash of its contents.
+    hash: page.source.kind === 'workspace' ? undefined : crypto.createHash('sha256'),
   });
   if (
     page.digest !== data.digest ||
@@ -164,25 +178,28 @@ function acceptPage(
   }
   for (let i = 0; i < chunk.length; i++) data.bytes[offset + i] = chunk.charCodeAt(i);
   const end = offset + chunk.length;
-  data.hash.update(data.bytes.subarray(offset, end));
+  data.hash?.update(data.bytes.subarray(offset, end));
   return end;
 }
 
 async function queryPage(
   rootId: string,
   sessionId: string,
-  source: AgentAttachmentImageSource,
+  source: PreviewSource,
   epoch: number,
   offset: number,
   info: AttachmentInfo | undefined,
   expectedVersion?: string,
-): Promise<AgentAttachmentImagePage> {
-  if (info && !isPreviewableImage(info.mimeType)) {
+): Promise<Page> {
+  if (source.kind === 'workspace' || (info && !isPreviewableImage(info.mimeType))) {
     const page = await attachmentRange(rootId, epoch, {
       sessionId,
-      path: { attachment: source },
+      path:
+        source.kind === 'workspace'
+          ? { bytesBase64: Buffer.from(source.path).toString('base64') }
+          : { attachment: source },
       offset,
-      limit: pageLimit(info),
+      limit: pageLimit(source, info),
       expectedVersion,
     });
     return {
@@ -214,16 +231,16 @@ function replyImageInfo(
 async function readAttachment(
   rootId: string,
   sessionId: string,
-  source: AgentAttachmentImageSource,
+  source: PreviewSource,
   info: AttachmentInfo,
-  first: AgentAttachmentImagePage,
+  first: Page,
   download: Download,
   epoch: number,
   current: () => boolean,
 ) {
   const expectedSource = JSON.stringify(sourceKey(source));
   let offset = 0;
-  const pageBytes = pageLimit(info);
+  const pageBytes = pageLimit(source, info);
   let pages = 0;
   let shortened = false;
   let batch = [first];
@@ -233,7 +250,7 @@ async function readAttachment(
       offset = acceptPage(download, page, expectedSource, offset, info);
       const { bytes, digest, mimeType, hash } = download.data!;
       if (offset === bytes.length) {
-        if ('sha256:' + hash.digest('hex') !== digest)
+        if (hash && 'sha256:' + hash.digest('hex') !== digest)
           throw new Error('Attachment digest mismatch');
         return new Blob([bytes], { type: mimeType });
       }
@@ -327,7 +344,7 @@ export function createAttachmentPreview(
   };
   type Row = {
     epoch: number;
-    source: ReplyImage['location']['source'];
+    source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }>;
     listeners: Set<(entry?: Entry) => void>;
     bytes: number;
     failed: boolean;
@@ -337,7 +354,7 @@ export function createAttachmentPreview(
   const durations = new Map<string, Promise<number | undefined>>();
   let cachedBytes = 0;
   const state = signal<PreviewState | null>(null);
-  const keyFor = (source: AgentAttachmentImageSource) =>
+  const keyFor = (source: PreviewSource) =>
     JSON.stringify([rootId, sessionId, ...sourceKey(source, false)]);
 
   const evict = (key: string) => {
@@ -465,26 +482,28 @@ export function createAttachmentPreview(
     return image;
   }
 
-  function start(
-    key: string,
-    source: AgentAttachmentImageSource,
-    epoch: number,
-    preview?: Preview,
-  ) {
+  function start(key: string, source: PreviewSource, epoch: number, preview?: Preview) {
     const job: Read = { key, preview };
     reading = job;
     job.done = load(job, source, epoch);
     return job.done;
   }
 
-  async function load(job: Read, source: AgentAttachmentImageSource, epoch: number) {
+  async function load(job: Read, source: PreviewSource, epoch: number) {
     const { key } = job;
     const current = () => reading === job && !job.abandoned && active() && generation() === epoch;
     const expectedSource = JSON.stringify(sourceKey(source));
     try {
       const input = await queryPage(rootId, sessionId, source, epoch, 0, job.preview?.info);
       if (!current()) return;
-      const info = job.preview?.info ?? replyImageInfo(input);
+      const info =
+        source.kind === 'workspace'
+          ? {
+              name: source.path.slice(source.path.lastIndexOf('/') + 1),
+              mimeType: input.mimeType,
+              bytes: input.totalBytes,
+            }
+          : (job.preview?.info ?? replyImageInfo(input));
       const { page } = decodePage(input, expectedSource, 0, info);
       const row = rows.get(key);
       if (row) row.bytes = info.bytes;
@@ -534,7 +553,7 @@ export function createAttachmentPreview(
       if (row) row.failed = false;
       if (job.preview)
         state.set({
-          request: { ...job.preview, info: job.preview.info ?? info },
+          request: { ...job.preview, info },
           kind: 'ready',
           url: entry.url,
         });
@@ -572,7 +591,7 @@ export function createAttachmentPreview(
       const cached = preview.info
         ? verifiedEntry(key, JSON.stringify(sourceKey(source)), preview.info)
         : entry;
-      if (cached) {
+      if (cached && source.kind !== 'workspace') {
         if (reading?.preview) cancelDownload();
         cache.delete(key);
         cache.set(key, cached);

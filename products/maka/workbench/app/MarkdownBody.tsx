@@ -19,7 +19,6 @@
 
 import type { JSX } from 'nsh';
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
-import { TextView } from 'nsh/base';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
 import { hasTextPrefix, messageBytes, type Row } from './history';
@@ -27,13 +26,15 @@ import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockL
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
 import { SpecView, markdownExtensions } from './SpecView';
+import { RoomInviteCard, withRoomInvitations } from './RoomInviteCard';
 import { ThemeCard } from './ThemeCard';
 import { SourceText } from './SourceText';
-import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
+import { MessageTextView } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
 import { splitSpecMarkdown } from './spec/session.ts';
+import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
 import {
   C,
@@ -120,11 +121,13 @@ export function MarkdownBody(props: {
     for (const ids of segmentMatches.values()) for (const id of ids) matched.add(id);
     props.onMarksMatch?.(matched);
   };
-  const segments = computed(() => {
+  const segments = computed<ReturnType<typeof withRoomInvitations>>(() => {
     const text = rawMarkdown();
-    return props.interactiveBlocks === false
-      ? [{ kind: 'markdown' as const, key: 'markdown', text, start: 0 }]
-      : splitSpecMarkdown(text);
+    const parts =
+      props.interactiveBlocks === false
+        ? [{ kind: 'markdown' as const, key: 'markdown', text, start: 0 }]
+        : splitSpecMarkdown(text);
+    return text.includes('maka://room-invite/v1?') ? withRoomInvitations(parts) : parts;
   });
   const markers = computed(() => {
     const citations = props.citations?.();
@@ -203,11 +206,22 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
+              let sawStreaming = isStreaming();
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
               });
               const atSegment = () => segmentMarkers().get(seg().key);
               const initialSeg = seg();
+              if (initialSeg.kind === 'invitation') {
+                return (
+                  <RoomInviteCard
+                    uri={(() => {
+                      const s = seg();
+                      return s.kind === 'invitation' ? s.uri : '';
+                    })()}
+                  />
+                );
+              }
               const toc =
                 initialSeg.kind === 'markdown'
                   ? props.bindToc?.(initialSeg.key, initialSeg.start)
@@ -224,7 +238,7 @@ export function MarkdownBody(props: {
                 <If
                   when={seg().kind === 'spec'}
                   else={
-                    <TextView
+                    <MessageTextView
                       ref={toc ? (node) => toc.onRef(node) : undefined}
                       onHeadingsChange={toc ? (event) => toc.onHeadingsChange(event) : undefined}
                       onVisibleBlocksChange={
@@ -277,13 +291,25 @@ export function MarkdownBody(props: {
                         streaming: props.interactiveBlocks !== false,
                         preserveLineBreaks: true,
                       }}
+                      streamReveal={(() => {
+                        if (props.text !== undefined || props.interactiveBlocks === false)
+                          return undefined;
+                        const active = isStreaming();
+                        if (active) sawStreaming = true;
+                        if (!sawStreaming) return undefined;
+                        const r = props.row();
+                        const thinking = r.field === 'thinking' || r.role === 'thinking';
+                        return {
+                          ...(thinking ? THINKING_STREAM_PRESET : CHAT_STREAM_PRESET),
+                          active,
+                        };
+                      })()}
                       labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
                       onScrollIntent={props.userScroll}
                       onParseError={({ reason }) => failure.set(reason)}
-                      contextMenu={textViewLinkContextMenu({ selection: props.selection })}
-                      onContextMenuSelect={(event) =>
-                        handleTextViewLinkContextMenuSelect(event, { selection: props.selection })
-                      }
+                      sessionId={props.sessionId}
+                      streaming={isStreaming()}
+                      selection={props.selection}
                       onLinkPress={(event) => {
                         const owns = makeLinkGuard();
                         const target = event.target;

@@ -1,5 +1,4 @@
 {
-  "page.lede": "透過 Bot API 長輪詢連接 Telegram 機械人。Bot Token 僅儲存在加密保險庫內，未知發送者須經審批後方會將訊息轉交助手。",
   "section.addAccount": "新增 Telegram 機械人",
   "section.editAccount": "編輯 Telegram 機械人",
   "section.accounts": "已連接機械人",
@@ -7,7 +6,6 @@
   "section.pendingPairingsNote": "新發送者的訊息會先暫停，等待你批准或拒絕。",
   "section.reviewedPairings": "已批准與已拒絕發送者",
   "account.defaultLabel": "Telegram 機械人",
-  "account.chatScopeDescription": "預設僅回應私訊。切換為支援群組 @提及 後，可在群組中 @機械人 或回覆機械人時觸發。",
   "account.testButton": "測試連接",
   "account.addButton": "新增機械人",
   "account.verifyButton": "驗證連接",
@@ -25,9 +23,7 @@
   "pairing.approveButton": "批准",
   "pairing.revokeButton": "撤銷批准",
   "pairing.approvedBadge": "已批准",
-  "pairing.pendingBadge": "待審批",
   "pairing.emptyPending": "目前沒有待審批的發送者。",
-  "pairing.emptyReviewed": "目前沒有已批准或已拒絕的發送者。",
   "pairing.proactiveNote": "定時任務、目標及後台工作的結果亦會發送到這個對話。",
   "pairing.proactiveAccessibility": "向 {senderId} 發送主動訊息",
   "error.loadFailed": "無法載入 Telegram 機械人列表。",

@@ -17,16 +17,28 @@
  * under the License.
  */
 
-import { mount, signal, Text, View } from 'nsh';
+import { cleanup, mount, signal, Text, View } from 'nsh';
 import { Button } from '../../app/ui';
 import type { UiContributionRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { CurrentFile } from '../../app/CurrentFile';
 import { createHost, HostProvider, type Host } from '../../app/host';
 import { createResources } from '../../app/stage/resources';
+import { StageOverlays } from '../../app/stage/ResourcePane';
+import { createPreviewDialog, Workbench } from '../../app/Workbench';
 
+const fixtureModule = {
+  module: 'ui.js',
+  configuration: {},
+  definitionBasis: 'fixture',
+  bindingBasis: 'fixture',
+  imports: {},
+  contributions: {},
+};
 const stageContribution: UiContributionRef = {
+  key: 'artideck-ui/artideck',
   instance: {
-    instance: 'artideck-ui',
+    ...fixtureModule,
+    instance: ['artideck-ui'],
     path: ['artideck-ui'],
     package: { id: 'community.artideck', revision: 'rev-1' },
   },
@@ -43,8 +55,10 @@ const stageContribution: UiContributionRef = {
 };
 
 const workspaceStageContribution: UiContributionRef = {
+  key: 'workspace-files-ui/files',
   instance: {
-    instance: 'workspace-files-ui',
+    ...fixtureModule,
+    instance: ['workspace-files-ui'],
     path: ['workspace-files-ui'],
     package: { id: 'maka.agent.workspace-files', revision: 'rev-1' },
   },
@@ -76,8 +90,11 @@ const idleStream = () => {
 const DOC_ATTACHMENT_ID = 'attachment-0123456789abcdef0123456789abcdef';
 const LOCKED_DOC_ATTACHMENT_ID = 'attachment-encrypted0000000000000000000000';
 
+let releaseCheck: (() => void) | undefined;
+let hold = false;
 const host = createHost({
   state: () => 'connected',
+  pdfViewerUrl: async () => 'http://127.0.0.1:1/v/test-token/index.html',
   assetUri: (uri: string) => uri,
   markdownLink: (target: string) => {
     if (target.startsWith('attachment:')) {
@@ -90,6 +107,48 @@ const host = createHost({
   },
   pathLabel: (p: unknown) => (typeof p === 'string' ? p : 'file'),
   async query(_endpoint: string, method: string, input: Record<string, unknown>) {
+    if (method === 'readFileRange') {
+      if ((input.path as { absolute?: string }).absolute === '/tmp/shared.pdf') {
+        if (input.sessionId !== 'session-a') return { kind: 'absent' };
+        return {
+          kind: 'ready',
+          version: 'shared',
+          totalBytes: 8,
+          offset: 0,
+          bytesRead: input.limit === 1 ? 1 : 8,
+          eof: input.limit !== 1,
+          dataBase64: input.limit === 1 ? 'JQ==' : 'JVBERi0xLjc=',
+          mimeType: 'application/pdf',
+        };
+      }
+      if (hold)
+        await new Promise<void>((resolve) => {
+          releaseCheck = resolve;
+        });
+      return { kind: 'ready', version: 'v1' };
+    }
+    if (method === 'previewSpreadsheet') {
+      return {
+        kind: 'ready',
+        version: 'v1',
+        fileBytes: 1024,
+        sheets: ['Sales'],
+        totalSheets: 1,
+        sheetsTruncated: false,
+        activeSheet: 'Sales',
+        activeSheetIndex: 0,
+        headers: ['A'],
+        rowOffset: 0,
+        totalRows: 1,
+        totalCols: 1,
+        rowsTruncated: false,
+        colsTruncated: false,
+        omittedRows: 0,
+        omittedCols: 0,
+        cellsTruncated: false,
+        rows: [['APAC']],
+      };
+    }
     if (method === 'attachmentDescriptor') {
       if (input.id === DOC_ATTACHMENT_ID) {
         return {
@@ -110,11 +169,27 @@ const host = createHost({
       return null;
     }
     if (method === 'readDocxPreview') {
+      if (
+        (input.path as { absolute?: string }).absolute === '/tmp/shared.docx' &&
+        input.sessionId === 'session-a'
+      ) {
+        return {
+          kind: 'ready',
+          version: 'shared',
+          rangeVersion: 'shared-range',
+          bytes: 1024,
+          paragraphCount: 1,
+          wordCount: 2,
+          truncated: false,
+          markdown: 'Payment terms',
+        };
+      }
       const path = input.path as { attachment?: { id?: string } } | undefined;
       if (path?.attachment?.id === DOC_ATTACHMENT_ID) {
         return {
           kind: 'ready',
           version: 'sha256:' + 'a'.repeat(64),
+          rangeVersion: 'sha256:' + 'a'.repeat(64),
           bytes: 2048,
           title: 'Attachment Spec',
           author: 'Maka',
@@ -200,11 +275,186 @@ function App() {
     const tab = resources.activeTab();
     return tab?.kind === 'file' ? tab.model : null;
   };
-  return (
+  const inWorkbench = signal(false);
+  const withCard = signal(false);
+  const card = {
+    render: () => {
+      admitted.set(['session-a']);
+      cleanup(() => admitted.set([]));
+      return <Text>Side question</Text>;
+    },
+  };
+  const leaveResult = signal('');
+  const visible = signal(true);
+  const sides = [
+    {
+      render: () => (
+        <View>
+          <Text>Receiving session</Text>
+          <Button
+            onPress={async () => {
+              if (await resources.confirmLeaveSession('session-a')) lastOpened.set('leaving');
+            }}
+          >
+            Prepare to leave
+          </Button>
+          <If when={lastOpened() === 'leaving'}>
+            <Text>Ready to leave</Text>
+          </If>
+        </View>
+      ),
+    },
+  ];
+  const closePreview = resources.closePreview;
+  const dialog = createPreviewDialog({
+    shown: () => inWorkbench() && resources.shown(),
+    suppressed: () => false,
+    focused: resources.focused,
+    close: closePreview,
+  });
+  const openWorkbook = () => {
+    admitted.set(['session-a']);
+    resources.openFileRaw({
+      sessionId: 'session-a',
+      path: { absolute: '/tmp/report.xlsx' },
+      title: 'report.xlsx',
+      parent: null,
+    });
+  };
+  const Controls = () => (
     <HostProvider value={host}>
-      <View style={{ width: '100%', height: '100%', gap: 4 }}>
+      <View
+        style={{
+          width: '100%',
+          height: '100%',
+          gap: 4,
+          flexDirection: 'column',
+          display: visible() ? 'flex' : 'none',
+        }}
+      >
         <Text>{`state:${summary()}`}</Text>
         <Text>{`handoff:${handoffSummary()}`}</Text>
+        <If when={activeFileModel()?.selectionQuestion}>
+          <Button
+            onPress={async () => {
+              let latest = false;
+              const first = resources.confirmLeaveSession('session-a', () => !latest);
+              latest = true;
+              const second = resources.confirmLeaveSession('session-a', () => latest);
+              leaveResult.set((await Promise.all([first, second])).join(','));
+            }}
+          >
+            Switch twice
+          </Button>
+          <Button
+            onPress={async () => {
+              let current = true;
+              const leaving = resources.confirmLeaveSession('session-a', () => current);
+              current = false;
+              leaveResult.set((await leaving) ? 'Left workspace' : 'Cancelled navigation');
+            }}
+          >
+            Supersede switch
+          </Button>
+          <Text>{leaveResult()}</Text>
+          <Button
+            onPress={async () => {
+              visible.set(false);
+              resources.openOverlay(() => (
+                <View style={{ position: 'absolute', top: 0, left: 0 }}>
+                  <Text>Hidden preview overlay</Text>
+                </View>
+              ));
+              const left = await resources.confirmLeaveSession('session-a');
+              leaveResult.set(left ? 'Left workspace' : 'Retained workspace');
+              visible.set(true);
+            }}
+          >
+            Leave hidden workspace
+          </Button>
+          <Button
+            onPress={() => {
+              hold = true;
+            }}
+          >
+            Delay verification
+          </Button>
+          <Button
+            onPress={async () => {
+              const leaving = resources.confirmLeaveSession('session-a');
+              hold = false;
+              releaseCheck?.();
+              if (await leaving) lastOpened.set('left');
+            }}
+          >
+            Leave and retain pane
+          </Button>
+          <Button
+            onPress={async () => {
+              if (await resources.confirmLeaveSession('session-a')) {
+                admitted.set(['session-b']);
+                lastOpened.set('switched');
+              }
+            }}
+          >
+            Switch to B
+          </Button>
+        </If>
+        <View style={{ flexDirection: 'row' }}>
+          <Button onPress={openWorkbook}>Open Workbook</Button>
+          <Button
+            onPress={() => {
+              inWorkbench.set(true);
+              resources.openFileRaw({
+                sessionId: 'session-a',
+                path: { absolute: '/tmp/shared.pdf' },
+                title: 'shared.pdf',
+                parent: null,
+              });
+            }}
+          >
+            Open PDF in Workbench
+          </Button>
+          <Each of={['docx', 'pdf']}>
+            {(extension) => (
+              <Button
+                onPress={() =>
+                  resources.openFileRaw(
+                    {
+                      sessionId: 'session-a',
+                      path: { absolute: '/tmp/shared.' + extension() },
+                      title: 'shared.' + extension(),
+                      parent: null,
+                    },
+                    undefined,
+                    'session-b',
+                  )
+                }
+              >
+                {'Shared ' + extension().toUpperCase()}
+              </Button>
+            )}
+          </Each>
+        </View>
+        <Button
+          onPress={() => {
+            withCard.set(true);
+            inWorkbench.set(true);
+            openWorkbook();
+          }}
+        >
+          Open with side card
+        </Button>
+        <View
+          role="button"
+          accessibilityLabel="Open in Workbench"
+          onPress={() => {
+            inWorkbench.set(true);
+            openWorkbook();
+          }}
+        >
+          <Text>Open in Workbench</Text>
+        </View>
         <Button
           onPress={() => {
             const ok = resources.openPluginStage(stageContribution, {
@@ -370,21 +620,80 @@ function App() {
         >
           Open Encrypted Docx Attachment Link
         </Button>
-        <Each of={activeFileModel() ? [activeFileModel()!] : []} key={(m) => m.target.title}>
-          {(m) => (
-            <View style={{ flex: 1, minHeight: 160 }}>
+        <Each of={activeFileModel() ? [activeFileModel()!] : []} key={(m) => m}>
+          {(m) => {
+            const tab = resources.activeTab()!;
+            return (
+              <View style={{ flex: 1, minHeight: 160 }}>
+                <CurrentFile
+                  model={m()}
+                  openImageViewer={() => {}}
+                  selectionAsk={{
+                    mode: () => 'send',
+                    deliver: (quote, text, mode) =>
+                      resources.deliverPrompt(tab.sessionId!, { quotes: [quote], text }, mode),
+                  }}
+                  canAsk={() => true}
+                  onAsk={(quote) =>
+                    resources.deliverPrompt('session-b', { quotes: [quote] }, 'insert')
+                  }
+                />
+              </View>
+            );
+          }}
+        </Each>
+      </View>
+      <StageOverlays resources={resources} visible={visible} />
+    </HostProvider>
+  );
+  return (
+    <If when={inWorkbench()} else={<Controls />}>
+      <HostProvider value={host}>
+        <Workbench
+          expanded={() => false}
+          sidebarWidth={() => 0}
+          setSidebarWidth={() => {}}
+          previewShown={resources.shown}
+          previewFullscreen={resources.fullscreen}
+          sides={() => (withCard() ? [] : sides)}
+          card={() => (withCard() ? card : null)}
+          preferredSide={() =>
+            resources.selectionConversation()?.sessionId === 'session-a' ? 0 : -1
+          }
+          previewDialog={dialog}
+          closePreview={closePreview}
+          navigation={() => null}
+          preview={(docked) => (
+            <View style={{ flex: 1 }}>
+              <Text>{docked ? 'Docked workbook' : 'Workbook dialog'}</Text>
+              <Text>{delivered()}</Text>
+              <If when={docked} else={<Button onPress={closePreview}>Close preview</Button>}>
+                <Button onPress={() => resources.setFullscreen(!resources.fullscreen())}>
+                  {resources.fullscreen() ? 'Restore workbook' : 'Fullscreen workbook'}
+                </Button>
+              </If>
               <CurrentFile
-                model={m()}
-                canAsk={() => true}
-                onAsk={(quote) => {
-                  resources.deliverPrompt('session-b', { quotes: [quote] }, 'insert');
+                model={activeFileModel()!}
+                openImageViewer={() => {}}
+                selectionAsk={{
+                  insideDialog: !docked,
+                  mode: () => 'send',
+                  deliver: (quote, text, mode) =>
+                    resources.deliverPrompt('session-a', { quotes: [quote], text }, mode),
+                  get viewChat() {
+                    return resources.fullscreen()
+                      ? () => resources.setFullscreen(false)
+                      : undefined;
+                  },
                 }}
               />
             </View>
           )}
-        </Each>
-      </View>
-    </HostProvider>
+        >
+          <Button onPress={() => {}}>Conversation</Button>
+        </Workbench>
+      </HostProvider>
+    </If>
   );
 }
 

@@ -30,6 +30,7 @@ import type { ImagePreview } from './ImageThumbnail';
 import { currentLocale, tr } from './locale';
 import { mix, readable } from './look';
 import { MessageRow, type MessageViewState } from './MessageRow';
+import type { MessageSenders } from './messageSenders';
 import { formatCompactCount, formatCount, formatDecimal } from './numberFormat';
 import { turnOutcome, type ToolRowTiming, type TurnPresentation } from './processGroups';
 import type { ToolActivity } from './toolActivity';
@@ -69,6 +70,7 @@ import {
   radius,
   stateLayer,
   textTooltip,
+  fontSizes,
 } from './ui';
 
 type KindVisual = {
@@ -229,8 +231,8 @@ function KindBadge(props: { kind(): TrajectoryRecordKind | 'request'; dimmed?: (
     >
       <Text
         style={{
-          fontSize: terminal ? 11 : 10.5,
-          lineHeight: terminal ? 16 : 14,
+          fontSize: fontSizes.caption,
+          lineHeight: 16,
           fontWeight: fontWeights.semibold,
           color: fg(),
           ...ellipsis,
@@ -288,8 +290,8 @@ function ToolbarPill(props: {
       <Icon name={props.icon} size={12} color={fg()} />
       <Text
         style={{
-          fontSize: 11.5,
-          lineHeight: platform.idiom === 'terminal' ? 16 : 15,
+          fontSize: fontSizes.small,
+          lineHeight: 16,
           fontWeight: pressed() || accent() ? fontWeights.medium : fontWeights.regular,
           color: fg(),
           ...ellipsis,
@@ -422,8 +424,8 @@ export function TrajectoryToolbar(props: {
           autoCorrect={false}
           style={{
             ...inputTextStyle,
-            fontSize: 11.5,
-            lineHeight: desktop ? 15 : 16,
+            fontSize: fontSizes.small,
+            lineHeight: 16,
             flex: 1,
             minWidth: 0,
             height: desktop ? 22 : 16,
@@ -999,7 +1001,7 @@ export function TrajectoryTurn(props: {
           <Text
             style={{
               ...codeTextStyle,
-              fontSize: 10,
+              fontSize: fontSizes.micro,
               lineHeight: desktop ? 13 : 16,
               fontWeight: fontWeights.semibold,
               color: dimText() ? C.muted : active() ? C.accentText : C.secondary,
@@ -1010,7 +1012,7 @@ export function TrajectoryTurn(props: {
         </View>
         <Text
           style={{
-            fontSize: 12,
+            fontSize: fontSizes.small,
             lineHeight: 16,
             fontWeight: fontWeights.medium,
             color: dimText() ? C.muted : C.text,
@@ -1023,7 +1025,7 @@ export function TrajectoryTurn(props: {
         </Text>
         <If when={props.collapsed() && props.recordCount() > 0}>
           <Text
-            style={{ fontSize: 11, lineHeight: desktop ? 14 : 16, color: C.muted, flexShrink: 0 }}
+            style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted, flexShrink: 0 }}
           >
             {'… ' + tr('{count} records', { count: props.recordCount() })}
           </Text>
@@ -1041,8 +1043,8 @@ export function TrajectoryTurn(props: {
               />
               <Text
                 style={{
-                  fontSize: 11,
-                  lineHeight: desktop ? 14 : 16,
+                  fontSize: fontSizes.caption,
+                  lineHeight: 16,
                   color: dimText() ? C.muted : outcome() === 'failed' ? C.danger : C.muted,
                 }}
               >
@@ -1054,8 +1056,8 @@ export function TrajectoryTurn(props: {
             <Text
               style={{
                 ...codeTextStyle,
-                fontSize: 11,
-                lineHeight: desktop ? 14 : 16,
+                fontSize: fontSizes.caption,
+                lineHeight: 16,
                 color: C.muted,
               }}
             >
@@ -1234,7 +1236,7 @@ export function TrajectoryRequest(props: {
           <Text
             style={{
               ...codeTextStyle,
-              fontSize: 10,
+              fontSize: fontSizes.micro,
               lineHeight: desktop ? 13 : 16,
               color: dimText() ? C.muted : isError() ? C.danger : C.muted,
               flexShrink: 1,
@@ -1257,8 +1259,8 @@ export function TrajectoryRequest(props: {
           <Text
             style={{
               ...codeTextStyle,
-              fontSize: 11,
-              lineHeight: desktop ? 14 : 16,
+              fontSize: fontSizes.caption,
+              lineHeight: 16,
               color: dimText() ? C.muted : C.secondary,
               flexShrink: 1,
               minWidth: 0,
@@ -1270,8 +1272,8 @@ export function TrajectoryRequest(props: {
           <If when={Boolean(props.request().finished?.diagnostic)}>
             <Text
               style={{
-                fontSize: 11,
-                lineHeight: desktop ? 14 : 16,
+                fontSize: fontSizes.caption,
+                lineHeight: 16,
                 color: dimText() ? C.muted : isError() ? C.danger : C.warning,
                 flex: 1,
                 minWidth: 0,
@@ -1287,8 +1289,8 @@ export function TrajectoryRequest(props: {
             <Text
               style={{
                 ...codeTextStyle,
-                fontSize: 10.5,
-                lineHeight: desktop ? 14 : 16,
+                fontSize: fontSizes.caption,
+                lineHeight: 16,
                 color: C.muted,
               }}
             >
@@ -1299,8 +1301,8 @@ export function TrajectoryRequest(props: {
             <Text
               style={{
                 ...codeTextStyle,
-                fontSize: 10.5,
-                lineHeight: desktop ? 14 : 16,
+                fontSize: fontSizes.caption,
+                lineHeight: 16,
                 color: dimText() ? C.muted : isError() ? C.danger : C.muted,
               }}
             >
@@ -1346,8 +1348,8 @@ function Inspector(props: {
         </If>
         <Text
           style={{
-            fontSize: 12.5,
-            lineHeight: 17,
+            fontSize: fontSizes.secondary,
+            lineHeight: 18,
             fontWeight: fontWeights.semibold,
             ...ellipsis,
             color: C.text,
@@ -1361,8 +1363,8 @@ function Inspector(props: {
           <Text
             style={{
               ...codeTextStyle,
-              fontSize: 11,
-              lineHeight: 14,
+              fontSize: fontSizes.caption,
+              lineHeight: 16,
               color: props.subtitleColor?.() ?? C.muted,
               flexShrink: 0,
             }}
@@ -1408,7 +1410,7 @@ function Inspector(props: {
                 >
                   <Text
                     style={{
-                      fontSize: 12,
+                      fontSize: fontSizes.small,
                       lineHeight: 16,
                       fontWeight: active() ? fontWeights.medium : fontWeights.regular,
                       color: active() ? C.accentText : C.muted,
@@ -1453,14 +1455,16 @@ function MetricRow(props: { label: string; value: string | number; accent?: stri
         paddingVertical: 3,
       }}
     >
-      <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>{props.label}</Text>
+      <Text style={{ fontSize: fontSizes.small, lineHeight: 16, color: C.muted }}>
+        {props.label}
+      </Text>
       <If
         when={typeof props.value === 'number'}
         else={
           <Text
             style={{
               ...codeTextStyle,
-              fontSize: 12,
+              fontSize: fontSizes.small,
               lineHeight: 16,
               color: props.accent ?? C.text,
               userSelect: 'text',
@@ -1473,7 +1477,12 @@ function MetricRow(props: { label: string; value: string | number; accent?: stri
         <TokenCount
           label={props.label}
           value={props.value as number}
-          style={{ ...codeTextStyle, fontSize: 12, lineHeight: 16, color: props.accent ?? C.text }}
+          style={{
+            ...codeTextStyle,
+            fontSize: fontSizes.small,
+            lineHeight: 16,
+            color: props.accent ?? C.text,
+          }}
         />
       </If>
     </View>
@@ -1494,8 +1503,8 @@ function InspectorSection(props: { title: string; children: JSX.Element }) {
     >
       <Text
         style={{
-          fontSize: 11,
-          lineHeight: 14,
+          fontSize: fontSizes.caption,
+          lineHeight: 16,
           fontWeight: fontWeights.semibold,
           color: C.secondary,
           marginBottom: 2,
@@ -1619,7 +1628,7 @@ export function TrajectoryRequestInspector(props: {
           <Text
             style={{
               ...codeTextStyle,
-              fontSize: 12,
+              fontSize: fontSizes.small,
               lineHeight: 16,
               color: C.text,
               flex: 1,
@@ -1649,7 +1658,7 @@ export function TrajectoryRequestInspector(props: {
             <Text
               style={{
                 ...codeTextStyle,
-                fontSize: 11.5,
+                fontSize: fontSizes.small,
                 lineHeight: 16,
                 color: isError() ? C.danger : C.warning,
                 userSelect: 'text',
@@ -1880,7 +1889,7 @@ export function TrajectoryRecord(props: {
                 <Text
                   style={{
                     ...codeTextStyle,
-                    fontSize: 10,
+                    fontSize: fontSizes.micro,
                     lineHeight: desktop ? 13 : 16,
                     color: C.muted,
                   }}
@@ -1953,7 +1962,7 @@ export function TrajectoryRecord(props: {
           <Text
             style={{
               ...(isTool() ? codeTextStyle : {}),
-              fontSize: isTool() ? 12 : 12.5,
+              fontSize: isTool() ? fontSizes.small : fontSizes.secondary,
               lineHeight: 16,
               fontWeight: isTool() ? fontWeights.medium : fontWeights.regular,
               color: dimText()
@@ -1975,8 +1984,8 @@ export function TrajectoryRecord(props: {
             <Text
               style={{
                 ...codeTextStyle,
-                fontSize: 11.5,
-                lineHeight: desktop ? 15 : 16,
+                fontSize: fontSizes.small,
+                lineHeight: 16,
                 color: dimText() ? C.muted : C.secondary,
                 flex: 1,
                 minWidth: 0,
@@ -1996,12 +2005,12 @@ export function TrajectoryRecord(props: {
                 minWidth: 0,
               }}
             >
-              <Text style={{ fontSize: 11, lineHeight: desktop ? 14 : 16, color: C.muted }}>→</Text>
+              <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>→</Text>
               <Text
                 style={{
                   ...codeTextStyle,
-                  fontSize: 11.5,
-                  lineHeight: desktop ? 15 : 16,
+                  fontSize: fontSizes.small,
+                  lineHeight: 16,
                   color: dimText()
                     ? C.muted
                     : inlineResult()!.tone === 'danger'
@@ -2033,7 +2042,7 @@ export function TrajectoryRecord(props: {
               <Text
                 style={{
                   ...codeTextStyle,
-                  fontSize: 10,
+                  fontSize: fontSizes.micro,
                   lineHeight: desktop ? 13 : 16,
                   color: C.muted,
                 }}
@@ -2046,8 +2055,8 @@ export function TrajectoryRecord(props: {
         <Text
           style={{
             ...codeTextStyle,
-            fontSize: 11,
-            lineHeight: desktop ? 14 : 16,
+            fontSize: fontSizes.caption,
+            lineHeight: 16,
             color: C.muted,
             flexShrink: 0,
           }}
@@ -2065,6 +2074,7 @@ export function TrajectoryRecord(props: {
 }
 
 export function TrajectoryInspector(props: {
+  senders: MessageSenders;
   row(): Row;
   rowId: string;
   timing?: () => ToolRowTiming | undefined;
@@ -2152,14 +2162,14 @@ export function TrajectoryInspector(props: {
               <Each of={metaRows()} key={(entry) => entry.label}>
                 {(entry) => (
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                    <Text style={{ fontSize: 11, lineHeight: 14, color: C.muted }}>
+                    <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                       {entry().label}
                     </Text>
                     <Text
                       style={{
                         ...codeTextStyle,
-                        fontSize: 11,
-                        lineHeight: 14,
+                        fontSize: fontSizes.caption,
+                        lineHeight: 16,
                         color: C.text,
                         userSelect: 'text',
                       }}
@@ -2177,6 +2187,7 @@ export function TrajectoryInspector(props: {
             sessionId={props.sessionId}
             through={props.through}
             viewState={viewState}
+            senders={props.senders}
             previewImage={props.previewImage}
             previewTerminal={props.previewTerminal}
             openLink={props.openLink}
@@ -2217,8 +2228,8 @@ export function TrajectoryInspector(props: {
               <Text
                 style={{
                   ...codeTextStyle,
-                  fontSize: 11.5,
-                  lineHeight: 17,
+                  fontSize: fontSizes.small,
+                  lineHeight: 18,
                   color: C.text,
                   userSelect: 'text',
                 }}

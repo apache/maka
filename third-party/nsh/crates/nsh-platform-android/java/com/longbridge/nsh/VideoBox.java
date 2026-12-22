@@ -41,6 +41,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private boolean framed;
     private boolean prepared;
     private boolean paused, muted, repeat;
+    /** Deleted, still drawn while its page leaves ({@link #silence}): it tells the app nothing more. */
+    private boolean silenced;
     /** The `paused` prop last configured (the controller plays and pauses without it). */
     private boolean pausedProp;
     private float volume = 1, rate = 1;
@@ -125,7 +127,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         MediaPlayer p = new MediaPlayer();
         player = p;
         p.setOnPreparedListener(mp -> {
-            if (mp != player) return;
+            if (mp != player || silenced) return;
             prepared = true;
             // A paused player draws nothing until it seeks: show the first frame.
             if (paused) mp.seekTo(0);
@@ -139,7 +141,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             fit();
         });
         p.setOnCompletionListener(mp -> {
-            if (mp != player) return;
+            if (mp != player || silenced) return;
             mounter.event(id, Native.END);
             if (repeat) {
                 mp.seekTo(0);
@@ -159,7 +161,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             return false;
         });
         p.setOnErrorListener((mp, what, extra) -> {
-            if (mp == player) {
+            if (mp == player && !silenced) {
                 mounter.eventMap(id, Native.ERROR, new String[] {"message"},
                         new Object[] {"media error " + what + " (" + extra + ")"});
             }
@@ -398,6 +400,28 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         hasFocus = false;
         AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
         if (manager != null) manager.abandonAudioFocusRequest(focusRequest);
+    }
+
+    /**
+     * Deleted while its page still shows leaving ({@link Mounter#dropKept}): it stays drawn until it is taken down,
+     * stopped on the frame it shows and silent, as the app is done with it. One still loading stays as it is.
+     */
+    void silence() {
+        silenced = true;
+        removeCallbacks(progress);
+        paused = true;
+        muted = true;
+        repeat = false;
+        if (controller != null) {
+            controller.hide();
+            controller = null;
+        }
+        MediaPlayer p = player;
+        if (p != null && prepared) {
+            p.setVolume(0, 0);
+            if (p.isPlaying()) p.pause();
+        }
+        updateFocus();
     }
 
     void destroy() {

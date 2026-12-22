@@ -166,9 +166,12 @@ impl Owner {
     async fn tick_goal(self: &Arc<Self>, mut saved: Saved<BackgroundGrant>) -> Result<(), String> {
         let session = saved.goal.session_id.clone();
         if let Some(pending) = saved.goal.pending.clone() {
+            let superseded = pending.superseded();
             let (run, managed) = match pending {
-                Pending::Existing { run, managed } => (run, managed),
-                Pending::Dispatch { request } => {
+                Pending::Existing { run, managed } | Pending::SupersededRun { run, managed } => {
+                    (run, managed)
+                }
+                Pending::Dispatch { request } | Pending::SupersededDispatch { request } => {
                     let key = request.operation_id.clone();
                     let message_id = format!("m_{key}");
                     match self
@@ -179,10 +182,21 @@ impl Owner {
                         .map_err(reason)?
                     {
                         MessageResolution::Delivered { run, shared } => {
-                            saved.goal.pending = Some(Pending::Existing {
-                                run,
-                                managed: !shared,
+                            saved.goal.pending = Some(if superseded {
+                                Pending::SupersededRun {
+                                    run,
+                                    managed: !shared,
+                                }
+                            } else {
+                                Pending::Existing {
+                                    run,
+                                    managed: !shared,
+                                }
                             });
+                            return self.goals.save(saved).await;
+                        }
+                        MessageResolution::Cancelled | MessageResolution::Missing if superseded => {
+                            saved.goal.pending = None;
                             return self.goals.save(saved).await;
                         }
                         MessageResolution::Cancelled => {
@@ -192,7 +206,7 @@ impl Owner {
                             return self.goals.save(saved).await;
                         }
                         MessageResolution::Pending => {
-                            if saved.goal.status != Status::Active {
+                            if superseded || saved.goal.status != Status::Active {
                                 let _ordered = self.runs.ordered(&session).await;
                                 let queue = self.durable.queue();
                                 // Re-observe after obtaining the admission order, before retracting.
@@ -286,7 +300,7 @@ impl Owner {
             if let Some(terminal) = view.terminal.clone() {
                 let failure = if terminal == Terminal::Failed {
                     // A new iteration follows the same settlement rules as any follow-up.
-                    if view.blocks_followup() {
+                    if self.followup_blocked(&view).await? {
                         return Ok(());
                     }
                     Some(self.iteration_failure(&view).await?)

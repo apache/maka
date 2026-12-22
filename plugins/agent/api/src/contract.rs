@@ -75,16 +75,17 @@ mod compaction;
 pub use compaction::*;
 mod system_prompt;
 pub use system_prompt::*;
+mod room_invites;
+pub use room_invites::*;
 mod session_tools;
 pub use session_tools::*;
 
 mod interaction;
 pub use interaction::*;
-mod computer_apps;
-pub use computer_apps::*;
 mod permissions;
 pub use maka_agent_facts::configuration::ModelSelection;
 pub use maka_agent_facts::message::WithdrawalResult;
+pub use maka_sandbox::workspace::HostCapabilities;
 pub use permissions::*;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -202,7 +203,7 @@ pub enum ToolResult {
     Json,
     /// A subscription that streams image data and can return JSON at completion.
     Image,
-    /// Session-owned Computer REPL output, retained with its original receipt.
+    /// Session-owned Computer output, retained with its original receipt.
     Computer,
 }
 
@@ -366,6 +367,8 @@ pub enum SessionKind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentCreate")]
 pub struct Create {
+    #[serde(default = "HostCapabilities::all")]
+    pub host_capabilities: HostCapabilities,
     /// Immutable memory privacy boundary; descendants inherit it.
     #[serde(default)]
     pub incognito: bool,
@@ -511,6 +514,8 @@ pub struct Workspace {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentMetadata")]
 pub struct Metadata {
+    #[serde(default)]
+    pub host_capabilities: Option<HostCapabilities>,
     /// Omission preserves the conversation's position in the catalog.
     #[serde(default)]
     pub pinned: Option<bool>,
@@ -649,6 +654,10 @@ pub use maka_agent_facts::executor::BackendPreference;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentModelChoice")]
 pub struct ModelChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     /// Provider preset behind this connection, independent of its editable display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
@@ -714,8 +723,14 @@ pub struct ModelRead {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "AgentModelResult")]
 pub enum ModelResult {
-    Ready { choice: Box<ModelChoice> },
-    Unavailable { message: String },
+    Ready {
+        choice: Box<ModelChoice>,
+    },
+    Unavailable {
+        message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        temporary: bool,
+    },
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -950,6 +965,10 @@ pub struct DataSource {
 #[schemars(rename = "AgentSession")]
 pub struct Session {
     #[serde(default)]
+    pub host_capabilities: HostCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<HostCapabilities>,
+    #[serde(default)]
     pub incognito: bool,
     pub kind: SessionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1168,7 +1187,16 @@ pub enum DeliveryFact {
         attempt_id: maka_agent_facts::durable::ModelAttemptId,
         /// The model/executor completed; this says nothing about tool business success.
         completed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
     },
+    /// Primary streaming transport fell back to HTTP for subsequent attempts in this run.
+    TransportFallback {
+        step_id: maka_agent_facts::durable::StepId,
+        attempt_id: maka_agent_facts::durable::ModelAttemptId,
+    },
+    /// Stop or cancellation was requested for this run.
+    StopRequested,
     PartCommitted {
         step_id: maka_agent_facts::durable::StepId,
         attempt_id: maka_agent_facts::durable::ModelAttemptId,
@@ -1352,6 +1380,16 @@ pub struct Run {
     pub run_id: maka_agent_facts::durable::RunId,
     pub turn_id: String,
     pub state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RunRecovery>,
+}
+/// Live recovery state while an active run is retrying after an interruption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentRunRecovery")]
+pub enum RunRecovery {
+    Interrupted,
+    TransportFallback,
 }
 /// Execution kind frozen at admission, independent of the next-turn preference.
 #[derive(Clone, Copy, Debug, Serialize, JsonSchema, Deserialize)]
@@ -1406,9 +1444,6 @@ pub enum DeliveryPage {
     },
     Interactions {
         pending: PendingInteractions,
-    },
-    ComputerApps {
-        apps: ComputerApps,
     },
 }
 
@@ -1696,6 +1731,10 @@ pub struct History {
     pub view: maka_agent_ports::session::history::HistoryView,
     #[serde(default)]
     pub thought: Option<Cursor>,
+    /// Sequence fence at which the caller's tail WorkGroup was last summarized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub work_through: Option<u64>,
 }
 pub use maka_agent_ports::session::history::Position as HistoryPosition;
 pub use maka_agent_ports::session::history::Prompt as HistoryPrompt;
@@ -1726,6 +1765,8 @@ pub struct HistoryLandmarks {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentHistoryLandmark")]
 pub struct HistoryLandmark {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_reply: Option<RoomReply>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
     pub imported_turn: Option<maka_agent_facts::history_snapshot::ImportedTurnOrdinal>,
     pub order: HistoryOrder,
@@ -2123,6 +2164,13 @@ pub enum RoomManageAction {
     DeleteMessage {
         message_id: String,
     },
+    RenameGuestMember {
+        membership_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2163,6 +2211,12 @@ pub enum RoomManageResult {
     },
     MessageUpdated {
         message: Box<RoomMessage>,
+    },
+    GuestMemberRenamed {
+        membership_id: String,
+        human_display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
     },
 }
 
@@ -2563,6 +2617,10 @@ pub fn contract() -> Contract {
                     method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
                 ),
                 (
+                    "dismissBotChoice".into(),
+                    method::<BotChoiceDismiss, BotChoiceDismissResult>(MethodMode::Mutation),
+                ),
+                (
                     "botOutbox".into(),
                     method::<BotOutboxRead, BotOutbox>(MethodMode::Query),
                 ),
@@ -2665,6 +2723,15 @@ pub fn contract() -> Contract {
                     "history".into(),
                     method::<History, HistoryPage>(MethodMode::Query),
                 ),
+                ("roomInvites".into(), method::<RoomStateRead, RoomInvites>(MethodMode::Query)),
+                ("createRoomInvite".into(), method::<CreateRoomInvite, RoomInviteCreated>(MethodMode::Mutation)),
+                ("revokeRoomInvite".into(), method::<RevokeRoomInvite, bool>(MethodMode::Mutation)),
+                ("previewRoomInvite".into(), method::<PreviewRoomInvite, RoomInvitePreview>(MethodMode::Query)),
+                ("joinRoom".into(), method::<JoinRoom, RoomJoined>(MethodMode::Mutation)),
+                ("leaveRoom".into(), method::<RoomStateRead, bool>(MethodMode::Mutation)),
+                ("joinedRooms".into(), method::<JoinedRoomsRead, JoinedRooms>(MethodMode::Query)),
+                ("roomPost".into(), method::<PostToRoom, SendResult>(MethodMode::Mutation)),
+                ("watchRoom".into(), method::<RoomStateRead, RoomWatermark>(MethodMode::Subscription)),
                 (
                     "roomState".into(),
                     method::<RoomStateRead, RoomStateView>(MethodMode::Query),
@@ -2999,14 +3066,6 @@ pub fn contract() -> Contract {
                 ),
                 ("stop".into(), method::<Stop, Stopped>(MethodMode::Mutation)),
                 (
-                    "computerApps".into(),
-                    method::<SessionRead, ComputerApps>(MethodMode::Query),
-                ),
-                (
-                    "stopComputerApp".into(),
-                    method::<StopComputerApp, Stopped>(MethodMode::Mutation),
-                ),
-                (
                     "markRead".into(),
                     method::<MarkRead, MarkReadResult>(MethodMode::Mutation),
                 ),
@@ -3165,4 +3224,12 @@ mod compatibility_tests {
             .check_accepts(&current)
             .expect("older full Agent@1 import snapshot must accept additive output field");
     }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentRoomReply")]
+pub struct RoomReply {
+    pub session_id: String,
+    pub message_id: String,
 }

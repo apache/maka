@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
+import { batch, cleanup, computed, effect, platform, signal, untracked } from 'nsh';
 import type { Host } from './host';
 import type {
   AgentFileEntry,
@@ -28,7 +28,9 @@ import type {
 type FileReadPath = ServiceMethods['agent']['readFile']['input']['path'];
 type DiskFileReadPath = ServiceMethods['agent']['resolveRevealTarget']['input']['path'];
 import { basenameLabel, parentPathOf } from './reviewState';
-import type { TreeItem } from 'nsh/base';
+import type { TreeEntry, TreeItem } from 'nsh/base';
+import { externalBasename, treeFileActions } from './fileActions';
+export { externalBasename };
 import { pathTree } from './fileTreePaths';
 import { watchDirectory } from './workspaceDirectory';
 import { createText, errorText } from './text';
@@ -61,13 +63,6 @@ export function filePathKey(path: FileReadPath): string {
   if (isWorkspacePath(path)) return `ws:${path.bytesBase64}`;
   if (isExternalFilePath(path)) return `ext:${path.absolute}`;
   return `att:${JSON.stringify(path.attachment)}`;
-}
-
-export function externalBasename(absolute: string): string {
-  const trimmed = absolute.replace(/[\/]+$/, '');
-  if (!trimmed) return absolute;
-  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
 }
 
 export type WorkspaceFileTarget = {
@@ -239,6 +234,14 @@ export function createWorkspaceFiles(
     sessionId: options.sessionId,
     query,
     open,
+    actions(entry: TreeEntry) {
+      return treeFileActions(
+        host,
+        platform.idiom,
+        () => (options.active() ? options.sessionId() : null),
+        entry,
+      );
+    },
     note: (id: string) => (filtering() ? undefined : browse().notes.get(id)),
     items: () => (filtering() ? results().items : browse().items),
     expanded: () =>

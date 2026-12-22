@@ -26,6 +26,7 @@ import {
   Overlay,
   Scroll,
   signal,
+  Storage,
   Text,
   View,
   windowSize,
@@ -65,13 +66,14 @@ import {
   restoreSend,
   pendingSends,
   type SendOperation,
+  type Output,
 } from './host';
 import { createAttachmentDraft } from './attachmentDraft';
 import { projectComposerAttachments } from './composerSession';
 import { createComposerPaste } from './composerPaste';
 import { DraftAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
-import { SkillInput } from './SkillInput';
+import { RichInput } from './RichInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
 import { isObservationCancelled } from './text';
@@ -108,8 +110,9 @@ import {
   formatInlineMention,
   formatInlineRoleMention,
   formatRoomPreviewText,
+  formatRoomQuote,
   replaceInlineRoleMention,
-  roomAuthorSession,
+  roomAuthorMember,
   roomMemberId,
   roomAvatarColor,
   roomAvatarInitial,
@@ -132,6 +135,8 @@ export type RoomComposerPromptAction = {
 
 export type RoomComposerHandle = {
   flush(): Promise<void>;
+  hasUnsavedDraft(): boolean;
+  mention(id: string): void;
   reply(message: AgentRoomMessage): void;
   deliverPrompt(action: RoomComposerPromptAction): boolean;
 };
@@ -146,6 +151,7 @@ function choiceSection(entry: RoomMentionChoice): MentionSection {
 }
 
 export function RoomComposer(props: {
+  guest?: Output<'agent', 'joinedRooms'>['rooms'][number];
   sessionId: string;
   workspacePath?(): string | undefined;
   activeStageContext?(sessionId: string): StageActiveContext | null;
@@ -167,7 +173,9 @@ export function RoomComposer(props: {
   attach(handle: RoomComposerHandle | null): void;
 }) {
   const host = useHost();
-  const client = host.session(props.sessionId);
+  const guest = props.guest;
+  const client = guest ? null : host.session(props.sessionId);
+  const draftKey = guest && 'maka.room.draft.' + guest.membershipId;
   const text = signal('');
   // Extra explicit mentions (e.g. from reply) in addition to inline [@Title](maka://session/<id>) tokens.
   const extraMentions = signal<string[]>([]);
@@ -198,6 +206,7 @@ export function RoomComposer(props: {
   let revision = 0;
   let dirty = false;
   let saving: Promise<void> | null = null;
+  let posting: Promise<void> | null = null;
   let searchGeneration = 0;
   let pickerScroll: ScrollRef | undefined;
   let pickerScrollY = 0;
@@ -205,27 +214,31 @@ export function RoomComposer(props: {
   const rowBounds = new Map<string, { y: number; height: number }>();
 
   const describe = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
-  const attachments = createAttachmentDraft({
-    sessionId: props.sessionId,
-    client,
-    changed,
-    focus: () => editor()?.focus(),
-  });
-  const projection = projectComposerAttachments(attachments, host);
-  const pasteOwner = {
+  const attachments =
+    client &&
+    createAttachmentDraft({
+      sessionId: props.sessionId,
+      client,
+      changed,
+      focus: () => editor()?.focus(),
+    });
+  const projection = attachments && projectComposerAttachments(attachments, host);
+  const pasteOwner = projection && {
     sessionId: props.sessionId,
     draft: text,
     editable: () => ready() && !busy() && pending() === null,
     attachments: projection,
   };
-  const paste = createComposerPaste({
-    owner: () => pasteOwner,
-    active: () => true,
-    editor,
-    selection,
-    composing: () => editor()?.composing() ?? false,
-    dismiss: () => dismissPicker(),
-  });
+  const paste =
+    pasteOwner &&
+    createComposerPaste({
+      owner: () => pasteOwner,
+      active: () => true,
+      editor,
+      selection,
+      composing: () => editor()?.composing() ?? false,
+      dismiss: () => dismissPicker(),
+    });
 
   // Single source of truth for effective mentions: inline tokens in text + explicit extra chips.
   const effectiveMentions = () => {
@@ -250,7 +263,6 @@ export function RoomComposer(props: {
     text: text(),
     mentions: effectiveMentions(),
     replyTo: replyTo(),
-    ...attachments.snapshot(),
   });
 
   function changed() {
@@ -269,9 +281,16 @@ export function RoomComposer(props: {
         dirty = false;
         const edit = snapshot();
         try {
-          const saved = await saveDraft(client, revision, edit);
-          revision = saved.revision;
-          attachments.saved(edit);
+          if (draftKey) {
+            if (edit.text || edit.replyTo || edit.mentions.length)
+              await Storage.setItem(draftKey, JSON.stringify(edit));
+            else await Storage.removeItem(draftKey);
+          } else {
+            const files = attachments!.snapshot();
+            const saved = await saveDraft(client!, revision, { ...edit, ...files });
+            revision = saved.revision;
+            attachments!.saved(files);
+          }
         } catch (reason) {
           dirty = true;
           throw reason;
@@ -298,26 +317,35 @@ export function RoomComposer(props: {
     }
     if (!alive) return;
     hydrationPending = false;
-    void attachments.start();
+    void attachments?.start();
   };
 
   const restore = async () => {
-    const [draft, operations] = await Promise.all([loadDraft(client), pendingSends(client)]);
-    if (!alive) return;
-    revision = draft.revision;
-    const inlineIds = new Set(extractInlineMentionIds(draft.text));
-    const extras = (draft.mentions ?? []).filter((id) => !inlineIds.has(id));
-    batch(() => {
-      text.set(draft.text);
-      extraMentions.set(extras);
-      replyTo.set(draft.replyTo ?? null);
-      attachments.restore(draft.attachments);
-      pending.set(operations[0] ?? null);
+    if (draftKey) {
+      const raw = await Storage.getItem(draftKey);
+      if (!alive) return;
+      if (raw) applyText(JSON.parse(raw));
       ready.set(true);
-    });
-    void props.resolveNames(draft.mentions ?? []).catch(() => {});
+    } else {
+      const [draft, operations] = await Promise.all([loadDraft(client!), pendingSends(client!)]);
+      if (!alive) return;
+      batch(() => {
+        applyDraft(draft);
+        pending.set(operations[0] ?? null);
+        ready.set(true);
+      });
+      void props.resolveNames(draft.mentions ?? []).catch(() => {});
+    }
     await hydrateRestoredDraft();
   };
+  function applyText(draft: { text: string; mentions?: string[]; replyTo?: string | null }) {
+    const inlineIds = new Set(extractInlineMentionIds(draft.text));
+    text.set(draft.text);
+    extraMentions.set((draft.mentions ?? []).filter((id) => !inlineIds.has(id)));
+    replyTo.set(draft.replyTo ?? null);
+    if (!draft.replyTo) replyQuote.set(null);
+  }
+
   void restore().catch((reason) => {
     if (alive) error.set(describe(reason));
   });
@@ -338,33 +366,31 @@ export function RoomComposer(props: {
   };
 
   const formatRoomPromptBlock = (action: RoomComposerPromptAction): string => {
-    const parts: string[] = [];
-    for (const quote of action.quotes ?? []) {
-      const header = quote.label ? `> **${quote.label}**\n` : '';
-      const quoted = quote.text
-        .split(/\r?\n/)
-        .map((line) => `> ${line}`)
-        .join('\n');
-      const block = quote.note ? `${header}${quoted}\n\n${quote.note}` : `${header}${quoted}`;
-      parts.push(block);
-    }
+    const parts = action.quotes?.map(formatRoomQuote) ?? [];
     if (action.text?.trim()) parts.push(action.text.trim());
     return parts.join('\n\n');
   };
 
   const handle: RoomComposerHandle = {
-    flush,
+    flush: () => posting ?? flush(),
+    hasUnsavedDraft: () => dirty || saving !== null || posting !== null,
+    mention(id) {
+      if (!ready() || busy() || pending()) return;
+      addExtraMention(id);
+      editor()?.focus();
+    },
     reply(message) {
-      if (!ready()) return;
+      if (!ready() || busy() || pending()) return;
       replyTo.set(message.id);
       replyQuote.set(message);
-      const sender = roomAuthorSession(message);
-      if (sender) addExtraMention(sender);
+      const sender = roomAuthorMember(message, Boolean(guest));
+      if (sender && (!guest || props.members().some((member) => roomMemberId(member) === sender)))
+        addExtraMention(sender);
       changed();
       editor()?.focus();
     },
     deliverPrompt(action) {
-      if (!ready() || busy() || pending() !== null) return false;
+      if (!attachments || !ready() || busy() || pending() !== null) return false;
       const incoming = formatRoomPromptBlock(action);
       const fileList = action.files ?? [];
       if (!incoming && fileList.length === 0) return false;
@@ -409,6 +435,7 @@ export function RoomComposer(props: {
   };
   let roleWatch: { close(): Promise<void> } | null = null;
   void (async () => {
+    if (guest) return;
     let reconnects = 0;
     while (alive) {
       let stream: Awaited<ReturnType<typeof host.subscribe<'agent', 'watchRoles'>>> | null = null;
@@ -461,27 +488,24 @@ export function RoomComposer(props: {
   });
 
   const refreshPending = async () => {
+    if (!client) return;
     const operations = await pendingSends(client);
     if (alive) pending.set(operations[0] ?? null);
   };
 
-  const applyDraft = (draft: Awaited<ReturnType<typeof loadDraft>>) => {
-    const inlineIds = new Set(extractInlineMentionIds(draft.text));
+  function applyDraft(draft: Awaited<ReturnType<typeof loadDraft>>) {
     batch(() => {
       revision = draft.revision;
-      text.set(draft.text);
-      extraMentions.set((draft.mentions ?? []).filter((id) => !inlineIds.has(id)));
-      replyTo.set(draft.replyTo ?? null);
-      if (!draft.replyTo) replyQuote.set(null);
+      applyText(draft);
       delivery.set('steer');
-      attachments.restore(draft.attachments);
+      attachments!.restore(draft.attachments);
     });
-  };
+  }
 
   const reloadDraft = async () => {
     // Typing kept during a failed confirm must be saved before the reload reads the draft back.
     await flush();
-    const draft = await loadDraft(client);
+    const draft = await loadDraft(client!);
     if (alive) applyDraft(draft);
   };
 
@@ -489,7 +513,11 @@ export function RoomComposer(props: {
     const result = roomResult<AgentSendResult>(reply);
     if (result.kind !== 'posted')
       throw new Error(result.kind === 'rejected' ? result.reason : result.kind);
-    if (reload) await reloadDraft();
+    if (guest) {
+      batch(() => applyText({ text: '' }));
+      dirty = true;
+      await flush();
+    } else if (reload) await reloadDraft();
     if (!alive) return;
     batch(() => {
       pending.set(null);
@@ -583,6 +611,12 @@ export function RoomComposer(props: {
     }
   };
 
+  const postGuest = async () => {
+    await flush();
+    const { reply } = await host.control('roomPost', { sessionId: props.sessionId, ...snapshot() });
+    await accept(reply);
+  };
+
   const send = async () => {
     if (!canSend()) return;
     busy.set(true);
@@ -591,7 +625,15 @@ export function RoomComposer(props: {
       id: 'sending',
       sequence: 0,
       at: Date.now(),
-      author: { kind: 'human' },
+      author: guest
+        ? {
+            kind: 'guest_human',
+            membershipId: guest.membershipId,
+            displayName:
+              props.members().find((m) => m.sessionId === `guest_human_${guest.membershipId}`)
+                ?.title || guest.name,
+          }
+        : { kind: 'human' },
       content: { text: text(), attachments: [] },
       replyTo: replyTo(),
       mentions: [],
@@ -603,6 +645,11 @@ export function RoomComposer(props: {
     };
     show();
     try {
+      if (!client) {
+        posting = postGuest();
+        await posting;
+        return;
+      }
       await materializeRoleMentions();
       show();
       await flush();
@@ -627,6 +674,7 @@ export function RoomComposer(props: {
       if (alive) error.set(describe(reason));
       await refreshPending();
     } finally {
+      posting = null;
       if (alive) {
         batch(() => {
           busy.set(false);
@@ -639,7 +687,7 @@ export function RoomComposer(props: {
 
   const recover = async () => {
     const original = pending();
-    if (!original || busy()) return;
+    if (!client || !original || busy()) return;
     busy.set(true);
     error.set('');
     try {
@@ -676,7 +724,7 @@ export function RoomComposer(props: {
   // into the editor, merged with anything typed since.
   const editPending = async () => {
     const original = pending();
-    if (!original || busy()) return;
+    if (!client || !original || busy()) return;
     busy.set(true);
     try {
       await flush();
@@ -696,7 +744,7 @@ export function RoomComposer(props: {
 
   const removePending = async () => {
     const original = pending();
-    if (!original || busy()) return;
+    if (!client || !original || busy()) return;
     busy.set(true);
     try {
       await dismissSend(client, original.id);
@@ -753,7 +801,7 @@ export function RoomComposer(props: {
     choice.set(0);
     // Sessions are filtered by the Host, unlike local members and roles.
     choices.set([]);
-    if (!opened) {
+    if (!opened || guest) {
       searching.set(false);
       pickerScrollY = 0;
       pickerViewportHeight = 0;
@@ -977,7 +1025,7 @@ export function RoomComposer(props: {
     return counts;
   };
 
-  const attachmentBlock = () => attachments.blocked();
+  const attachmentBlock = () => attachments?.blocked() ?? null;
   const attachmentWarning = () => {
     const block = attachmentBlock();
     return block?.kind === 'draft' ? block.message : '';
@@ -988,7 +1036,7 @@ export function RoomComposer(props: {
     !confirming() &&
     pending() === null &&
     attachmentBlock() === null &&
-    (Boolean(text().trim()) || attachments.ids().length > 0);
+    (Boolean(text().trim()) || Boolean(attachments?.ids().length));
 
   const streamError = () => props.streamError?.() ?? '';
   const waiting = () => props.waitingMembers?.() ?? [];
@@ -1441,6 +1489,7 @@ export function RoomComposer(props: {
                 {(id) => (
                   <Button
                     accessibilityLabel={tr('Remove mention {name}', { name: props.name(id()) })}
+                    disabled={busy() || pending() !== null}
                     onPress={() => removeMention(id())}
                     style={{
                       flexDirection: 'row',
@@ -1481,13 +1530,14 @@ export function RoomComposer(props: {
             </View>
           </If>
 
-          <DraftAttachments
-            draft={projection}
-            preview={props.preview}
-            openAttachment={props.openAttachment}
-          />
-
-          <SkillInput
+          <If when={projection}>
+            <DraftAttachments
+              draft={projection!}
+              preview={props.preview}
+              openAttachment={props.openAttachment}
+            />
+          </If>
+          <RichInput
             ref={(node) => editor.set(node)}
             testID="room-message-input"
             accessibilityLabel={tr('Message room')}
@@ -1511,31 +1561,33 @@ export function RoomComposer(props: {
               else if (!pickerOpen() || !searching()) void send();
             }}
             onEscape={() => dismissPicker()}
-            onPaste={(event) => paste.paste(pasteOwner, event)}
-            onFileDrop={(event) => paste.drop(pasteOwner, event)}
+            onPaste={paste ? (event) => paste.paste(pasteOwner!, event) : undefined}
+            onFileDrop={paste ? (event) => paste.drop(pasteOwner!, event) : undefined}
             onFocus={() => {
               if (choosing()) dismissPicker();
               editorFocused.set(true);
-              paste.focus(pasteOwner);
+              paste?.focus(pasteOwner!);
             }}
             onBlur={() => {
               editorFocused.set(false);
-              paste.blur(pasteOwner);
+              paste?.blur(pasteOwner!);
             }}
           />
 
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Button
-              accessibilityLabel={tr('Attach files…')}
-              onPress={() =>
-                attachments.open({ owner: props.sessionId, value: !attachments.picker() })
-              }
-              disabled={!ready() || busy() || pending() !== null}
-              style={controlStyle()}
-              focusVisibleStyle={controlFocusStyle()}
-            >
-              <Icon name="plus" color={C.secondary} />
-            </Button>
+            <If when={attachments}>
+              <Button
+                accessibilityLabel={tr('Attach files…')}
+                onPress={() =>
+                  attachments!.open({ owner: props.sessionId, value: !attachments!.picker() })
+                }
+                disabled={!ready() || busy() || pending() !== null}
+                style={controlStyle()}
+                focusVisibleStyle={controlFocusStyle()}
+              >
+                <Icon name="plus" color={C.secondary} />
+              </Button>
+            </If>
             <Button
               accessibilityLabel={tr('Mention a session')}
               onPress={openPicker}
@@ -1547,7 +1599,7 @@ export function RoomComposer(props: {
                 @
               </Text>
             </Button>
-            <If when={hasBusyTarget()}>
+            <If when={!guest && hasBusyTarget()}>
               <Button
                 accessibilityLabel={
                   delivery() === 'queue' ? tr('Queue delivery') : tr('Steer delivery')

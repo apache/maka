@@ -515,7 +515,6 @@ export function SettingsLede(props: { children: string }) {
     <Text
       style={{
         ...captionTextStyle,
-        lineHeight: terminal ? 16 : 20,
         color: C.muted,
         paddingHorizontal: inset,
       }}
@@ -592,7 +591,6 @@ export function SettingsSection(props: {
               <Text
                 style={{
                   ...captionTextStyle,
-                  lineHeight: terminal ? 16 : 18,
                   color: C.muted,
                 }}
               >
@@ -982,7 +980,7 @@ export function SettingsSelect(props: {
             {props.preview}
             <Text
               style={[
-                { ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text, minWidth: 0 },
+                { ...captionTextStyle, color: C.text, minWidth: 0 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -993,7 +991,6 @@ export function SettingsSelect(props: {
                 style={[
                   {
                     ...captionTextStyle,
-                    lineHeight: 20,
                     color: C.muted,
                     flexShrink: 1,
                     minWidth: 0,
@@ -1289,6 +1286,7 @@ export function SettingsSearch(props: {
 
 /** A typed value in a row: label on the left, the field filling the right. */
 export function SettingsInput(props: {
+  ref?: (node: InputRef) => void;
   label: string;
   description?: string;
   stacked?: boolean;
@@ -1377,6 +1375,7 @@ export function SettingsInput(props: {
               ref={(node) => {
                 focus.ref?.(node);
                 input = node;
+                props.ref?.(node);
               }}
               accessibilityLabel={props.label}
               autoFocus={!touch && props.autoFocus}
@@ -1419,6 +1418,7 @@ export function SettingsInput(props: {
               ref={(node) => {
                 focus.ref?.(node);
                 input = node;
+                props.ref?.(node);
               }}
               accessibilityLabel={props.label}
               autoFocus={!touch && props.autoFocus}

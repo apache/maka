@@ -1457,6 +1457,44 @@ fn log_of(batch: &MountBatch) -> Option<String> {
     texts(batch).into_iter().find(|t| t.starts_with("log "))
 }
 
+const DIALOG_ZOOM_OWNERSHIP: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Dialog } from "nsh/base";
+const nativeZoom = signal<boolean | undefined>();
+const failed = signal(false);
+mount(() => (
+  <Dialog onOpen={(event) => nativeZoom.set(event?.iosZoomTransition === true)}>
+    <Text>{nativeZoom() === undefined ? "pending" : nativeZoom() ? "native" : "fallback"}</Text>
+    <Text onPress={() => failed.set(true)}>{failed() ? "failed" : "ready"}</Text>
+  </Dialog>
+));
+"#;
+
+#[test]
+fn dialog_show_reports_the_installed_zoom_for_the_presentation() {
+    let (engine, rx) = start_app(DIALOG_ZOOM_OWNERSHIP);
+    let control = engine.control();
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let modal = modal_of(&first).expect("a dialog");
+    let ready = text_id(&first, "ready").unwrap();
+    let shown = |zoom| {
+        EventPayload::Map(vec![(
+            "iosZoomTransition",
+            nsh_core::PayloadValue::Bool(zoom),
+        )])
+    };
+    control.dispatch_event(modal, EventKind::Show, EventPayload::None);
+    next(&rx, |b| texts(b).iter().any(|t| t == "fallback"));
+    control.dispatch_event(modal, EventKind::Show, shown(true));
+    next(&rx, |b| texts(b).iter().any(|t| t == "native"));
+    control.dispatch_event(ready, EventKind::Press, EventPayload::None);
+    let failed = next(&rx, |b| texts(b).iter().any(|t| t == "failed"));
+    assert!(!texts(&failed).iter().any(|t| t == "fallback"));
+    control.dispatch_event(modal, EventKind::Show, shown(false));
+    next(&rx, |b| texts(b).iter().any(|t| t == "fallback"));
+}
+
 /// A dialog reports the user's attempts (`onCancel`) and, when its
 /// `closeOn*` flag let it close natively, `onOpenChange(false, reason)`.
 #[test]
@@ -1801,6 +1839,62 @@ fn pages_keep_or_pop_by_their_flags() {
     );
 }
 
+/// Native stacks choose a pop's animation from the page going away.
+/// A change in the same press must reach them before that page leaves.
+#[test]
+fn a_pop_uses_the_animation_set_in_the_same_turn() {
+    let (engine, rx) = start_app(
+        r#"import { effect, mount, signal, Text } from "nsh";
+import { NavPage, NavStack, createNavStack } from "nsh/base";
+
+const nav = createNavStack(["home", "detail"]);
+const animation = signal<"slide" | "fade">("slide");
+const status = signal("home");
+let observed = "";
+effect(() => { observed = status(); });
+
+function back() {
+  status.set("pending");
+  animation.set("fade");
+  nav.pop();
+  status.set(observed === "pending" ? "early" : "batched");
+}
+
+mount(() => (
+  <NavStack state={nav} style={{ flex: 1 }}>
+    {(route) => (
+      <NavPage title={route} animation={nav.routes().includes(route) ? animation() : "none"}>
+        <Text onPress={back}>{route === "home" ? status() : route}</Text>
+      </NavPage>
+    )}
+  </NavStack>
+));
+"#,
+    );
+    let first = next(&rx, |b| text_id(b, "detail").is_some());
+    let (detail, _) = titles(&first)
+        .into_iter()
+        .find(|(_, title)| title == "detail")
+        .unwrap();
+    engine.control().dispatch_event(
+        text_id(&first, "detail").unwrap(),
+        EventKind::Press,
+        EventPayload::None,
+    );
+    let leaves = |item: &MountItem| matches!(item, MountItem::Remove { id } | MountItem::Delete { id } if *id == detail);
+    let batch = next(&rx, |b| b.items.iter().any(leaves));
+    assert!(text_id(&batch, "batched").is_some(), "{:?}", texts(&batch));
+    let leaving = batch.items.iter().position(leaves).unwrap();
+    assert!(
+        batch.items[..leaving].iter().any(|item| {
+            matches!(item, MountItem::ScreenConfig { id, config }
+                if *id == detail && config.animation == nsh_core::ScreenAnimation::Fade)
+        }),
+        "page {detail}: {:?}",
+        batch.items
+    );
+}
+
 const PAGE_HEADER_ITEMS: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 
@@ -1868,7 +1962,7 @@ mount(() => (
 /// Trailing `ios.headerRightItems` reach the platform in the screen's
 /// config; presses and menu selections report the root's `Menu` event
 /// with the items' ids. Re-binding (same keys) assigns new ids; stale
-/// ones no longer run.
+/// press ids no longer run.
 #[test]
 fn pages_report_trailing_header_item_presses_and_menu_selections() {
     let (engine, rx) = start_app(PAGE_HEADER_ITEMS);
@@ -1960,7 +2054,7 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
     };
     assert_ne!(new_edit_id, edit_id);
     assert_ne!(reinstate_id, suspend_id);
-    // Stale ids from the previous binding do nothing.
+    // The previous press target is stale even while its menu is retained.
     control.dispatch_event(
         nsh_core::ROOT_ID,
         EventKind::Menu,

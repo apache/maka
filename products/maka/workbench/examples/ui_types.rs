@@ -17,20 +17,23 @@
  * under the License.
  */
 
-//! Generates a fresh TypeScript project checking the real workbench sources.
+//! Generates or checks the TypeScript project for the real workbench and UI plugin sources.
 //!
-//! Pass a task-private output directory outside the checkout. It must not exist.
-//! The entry and permission components use the current NSH and Host declarations.
+//! Use `--write` to refresh the checked-in declarations under `products/maka/workbench`,
+//! `--check` to verify they match current NSH and Host bindings, or pass a fresh OUTPUT_DIR.
 
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
     fmt, fs, io,
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: cargo run -p maka-workbench --example ui_types -- OUTPUT_DIR\n\
-OUTPUT_DIR must not exist; choose a task-private directory outside the checkout";
+const USAGE: &str = "usage: cargo run -p maka-workbench --example ui_types -- (--write | --check | OUTPUT_DIR)\n\
+  --write     Refresh products/maka/workbench/.nsh and products/maka/workbench/tsconfig.json\n\
+  --check     Verify checked-in workbench UI declarations match current Rust bindings\n\
+  OUTPUT_DIR  Write a fresh standalone project to a non-existent directory";
 const SOURCES: &[&str] = &[
     "products/maka/ios-shell/app/Entry.tsx",
     "products/maka/ios-shell/app/native.d.ts",
@@ -38,21 +41,21 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/app/Bootstrap.tsx",
     "products/maka/workbench/app/ComputerPermissionSetupEntry.tsx",
     "products/maka/workbench/app/App.tsx",
-    "products/maka/workbench/app/ComputerAppControls.tsx",
-    "products/maka/workbench/app/ComputerAppRequest.tsx",
     "products/maka/workbench/app/CapabilityRequest.tsx",
     "products/maka/workbench/tests/fixtures/current-file-reveal.tsx",
     "products/maka/workbench/tests/fixtures/csv-table-viewer.tsx",
     "products/maka/workbench/tests/fixtures/docx-document-viewer.tsx",
     "products/maka/workbench/tests/fixtures/spreadsheet-viewer.tsx",
+    "products/maka/workbench/tests/fixtures/room-split.tsx",
     "products/maka/workbench/tests/fixtures/pdf-viewer.tsx",
     "products/maka/workbench/tests/fixtures/composer-completion.tsx",
     "products/maka/workbench/tests/fixtures/computer-stage.tsx",
-    "products/maka/workbench/tests/fixtures/general-dictation-settings.tsx",
+    "products/maka/workbench/tests/fixtures/dictation-settings-page.tsx",
     "products/maka/workbench/tests/fixtures/inline-dictation.tsx",
     "products/maka/workbench/tests/fixtures/messages-dock.tsx",
     "products/maka/workbench/tests/fixtures/discovery.tsx",
     "products/maka/workbench/tests/fixtures/local-day-clock.tsx",
+    "products/maka/workbench/tests/fixtures/reply-footer-timestamp.tsx",
     "products/maka/workbench/tests/fixtures/selection-context-copy.tsx",
     "products/maka/workbench/tests/fixtures/stage-quotes.tsx",
     "products/maka/workbench/tests/fixtures/model-select.tsx",
@@ -61,6 +64,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/connection-models.tsx",
     "products/maka/workbench/tests/fixtures/channels-settings-hub.tsx",
     "products/maka/workbench/tests/fixtures/quick-fallbacks.tsx",
+    "products/maka/workbench/tests/fixtures/quick-launcher-split-layout.tsx",
     "products/maka/workbench/tests/fixtures/quick-settings.tsx",
     "products/maka/workbench/tests/fixtures/quick-tool-registry.tsx",
     "products/maka/workbench/tests/fixtures/settings-journal.tsx",
@@ -70,9 +74,11 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/sidebar-hover-peek.tsx",
     "products/maka/workbench/tests/fixtures/sidebar-row-stability.tsx",
     "products/maka/workbench/tests/fixtures/subagent-panel-menu.tsx",
-    "products/maka/workbench/tests/fixtures/skill-input.tsx",
-    "products/maka/workbench/tests/fixtures/skill-input-height.tsx",
+    "products/maka/workbench/tests/fixtures/rich-input.tsx",
+    "products/maka/workbench/tests/fixtures/rich-input-height.tsx",
     "products/maka/workbench/tests/fixtures/composer-selection.tsx",
+    "products/maka/workbench/tests/fixtures/prompt-dialogs.tsx",
+    "products/maka/workbench/tests/fixtures/interaction-question-stepper.tsx",
     "products/maka/workbench/tests/fixtures/role-select.tsx",
     "products/maka/workbench/tests/fixtures/role-settings.tsx",
     "products/maka/workbench/tests/fixtures/mermaid-view.tsx",
@@ -83,6 +89,8 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/sidebar-relative-time.tsx",
     "products/maka/workbench/tests/fixtures/turn-usage.tsx",
     "products/maka/workbench/tests/fixtures/tool-image-gallery.tsx",
+    "products/maka/workbench/tests/fixtures/whats-new.tsx",
+    "products/maka/workbench/tests/fixtures/plugin-error-escape-hatch.tsx",
     "products/maka/terminal-shell/tests/real_host/permission_preview.tsx",
     "plugins/agent/conversations/ui/index.tsx",
     "plugins/agent/composer/ui/index.tsx",
@@ -101,32 +109,92 @@ const SOURCES: &[&str] = &[
     "plugins/application/symbols/ui.tsx",
     "plugins/workspace/workspace-files/ui/index.tsx",
     "skills/maka-plugin-authoring/assets/starter/ui.tsx",
+    "plugins/application/stage-browser/ui/index.tsx",
     "skills/maka-plugin-authoring/assets/composer-ui/index.tsx",
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    let Some(output) = args.next() else {
+    let Some(arg) = args.next() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     };
     if args.next().is_some() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
-    if output == "--help" || output == "-h" {
+    if arg == "--help" || arg == "-h" {
         println!("{USAGE}");
         return Ok(());
     }
-    let output = PathBuf::from(output);
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let workbench = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = workbench.join("../../..");
+    if arg == "--write" || arg == "--check" {
+        for name in SOURCES {
+            let path = repo.join(name);
+            if !path.is_file() {
+                return Err(FileError::new(
+                    "resolve source",
+                    &path,
+                    io::Error::new(io::ErrorKind::NotFound, "source file not found"),
+                )
+                .into());
+            }
+        }
+        let include: Vec<String> = SOURCES
+            .iter()
+            .map(|name| format!("../../../{name}"))
+            .collect();
+        let expected = build_project_files("../../../packages/plugin-sdk/src/index.ts", &include)?;
+        if arg == "--write" {
+            let nsh_dir = workbench.join(".nsh");
+            if nsh_dir.exists() {
+                fs::remove_dir_all(&nsh_dir)
+                    .map_err(|source| FileError::new("clean .nsh directory", &nsh_dir, source))?;
+            }
+            for (rel, contents) in &expected {
+                write(&workbench.join(rel), contents)?;
+            }
+            println!("{}", workbench.join("tsconfig.json").display());
+            return Ok(());
+        }
+        verify_project_files(workbench, &expected)?;
+        println!(
+            "Workbench UI declarations are up to date ({} files).",
+            expected.len()
+        );
+        return Ok(());
+    }
+
+    let output = PathBuf::from(arg);
     let sources = SOURCES
         .iter()
         .map(|name| {
             let path = repo.join(name);
             path.canonicalize()
-                .map_err(|source| FileError::new("resolve source", &path, source))
+                .map_err(|source| FileError::new("resolve source", &path, source))?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| {
+                    FileError::new(
+                        "resolve source",
+                        &path,
+                        io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 source path"),
+                    )
+                })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let sources = serde_json::to_value(sources)?;
+    let sdk_path = repo
+        .join("packages/plugin-sdk/src/index.ts")
+        .canonicalize()
+        .map_err(|source| FileError::new("resolve plugin-sdk", &repo, source))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| {
+            FileError::new(
+                "resolve plugin-sdk",
+                &repo,
+                io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 plugin-sdk path"),
+            )
+        })?;
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|source| FileError::new("create parent", parent, source))?;
@@ -135,6 +203,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir(&output)
         .map_err(|source| FileError::new("create fresh output", &output, source))?;
 
+    let files = build_project_files(&sdk_path, &sources)?;
+    for (rel, contents) in &files {
+        write(&output.join(rel), contents)?;
+    }
+    println!("{}", output.join("tsconfig.json").display());
+    Ok(())
+}
+
+fn build_project_files(
+    plugin_sdk_entry: &str,
+    sources: &[String],
+) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn Error>> {
     let base = nsh_base::registry();
     let ui_sets: Vec<_> = base
         .sets()
@@ -158,35 +238,130 @@ fn main() -> Result<(), Box<dyn Error>> {
         nsh_bundler::translations_declaration(&Default::default()),
     ));
 
-    let types = output.join(".nsh/types");
+    let mut files = BTreeMap::new();
     for (name, contents) in definitions {
-        write(&types.join(name), contents.as_bytes())?;
+        files.insert(
+            format!(".nsh/types/{name}"),
+            normalize_generated_text(&contents),
+        );
     }
-    write(
-        &output.join(".nsh/tsconfig.json"),
-        nsh_bundler::TSCONFIG_BASE.as_bytes(),
-    )?;
-    // Keep NSH's generated declarations in `files`.
-    let config = serde_json::json!({
-        "extends": "./.nsh/tsconfig.json",
-        "compilerOptions": {
-            "skipLibCheck": false,
-            "resolveJsonModule": true,
-            "allowImportingTsExtensions": true,
-            "paths": {
-                "nsh": ["./.nsh/types/nsh/index.d.ts"],
-                "nsh/*": ["./.nsh/types/nsh/*.d.ts"],
-                "*": ["./.nsh/types/*.d.ts"],
-                "@maka-agent/plugin-sdk": [repo.join("packages/plugin-sdk/src/index.ts").canonicalize()?],
+    files.insert(
+        ".nsh/tsconfig.json".to_owned(),
+        normalize_generated_text(nsh_bundler::TSCONFIG_BASE),
+    );
+    files.insert(
+        "tsconfig.json".to_owned(),
+        render_tsconfig(plugin_sdk_entry, sources)?,
+    );
+    Ok(files)
+}
+
+fn render_tsconfig(plugin_sdk_entry: &str, sources: &[String]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"extends\": \"./.nsh/tsconfig.json\",\n");
+    out.push_str("  \"compilerOptions\": {\n");
+    out.push_str("    \"skipLibCheck\": false,\n");
+    out.push_str("    \"resolveJsonModule\": true,\n");
+    out.push_str("    \"allowImportingTsExtensions\": true,\n");
+    out.push_str("    \"paths\": {\n");
+    out.push_str("      \"nsh\": [\"./.nsh/types/nsh/index.d.ts\"],\n");
+    out.push_str("      \"nsh/*\": [\"./.nsh/types/nsh/*.d.ts\"],\n");
+    out.push_str("      \"*\": [\"./.nsh/types/*.d.ts\"],\n");
+    out.push_str(&format!(
+        "      \"@maka-agent/plugin-sdk\": [{}]\n",
+        serde_json::to_string(plugin_sdk_entry)?
+    ));
+    out.push_str("    }\n");
+    out.push_str("  },\n");
+    out.push_str("  \"include\": [\n");
+    for (index, source) in sources.iter().enumerate() {
+        let comma = if index + 1 < sources.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {}{}\n",
+            serde_json::to_string(source)?,
+            comma
+        ));
+    }
+    out.push_str("  ]\n");
+    out.push_str("}\n");
+    Ok(out.into_bytes())
+}
+
+fn verify_project_files(
+    workbench: &Path,
+    expected: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), Box<dyn Error>> {
+    let mut drifted = Vec::new();
+    for (rel, want) in expected {
+        let path = workbench.join(rel);
+        match fs::read(&path) {
+            Ok(actual) if actual == *want => {}
+            Ok(_) => drifted.push(format!("modified: {rel}")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                drifted.push(format!("missing: {rel}"));
             }
-        },
-        "include": sources,
-    });
-    let mut config = serde_json::to_vec_pretty(&config)?;
-    config.push(b'\n');
-    write(&output.join("tsconfig.json"), &config)?;
-    println!("{}", output.join("tsconfig.json").display());
+            Err(err) => return Err(FileError::new("read generated file", &path, err).into()),
+        }
+    }
+    let nsh_dir = workbench.join(".nsh");
+    if nsh_dir.exists() {
+        let mut actual_nsh = Vec::new();
+        collect_files(&nsh_dir, workbench, &mut actual_nsh)?;
+        for rel in actual_nsh {
+            if !expected.contains_key(&rel) {
+                drifted.push(format!("unexpected: {rel}"));
+            }
+        }
+    }
+    if !drifted.is_empty() {
+        return Err(io::Error::other(format!(
+            "Checked-in workbench UI TypeScript declarations are out of date ({}):\n  {}\nRun: cargo run --locked -p maka-workbench --example ui_types -- --write",
+            drifted.len(),
+            drifted.join("\n  ")
+        ))
+        .into());
+    }
     Ok(())
+}
+
+fn collect_files(dir: &Path, base: &Path, out: &mut Vec<String>) -> Result<(), FileError> {
+    let entries =
+        fs::read_dir(dir).map_err(|source| FileError::new("read directory", dir, source))?;
+    for entry in entries {
+        let entry = entry.map_err(|source| FileError::new("read directory entry", dir, source))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, base, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|_| {
+                    FileError::new(
+                        "strip prefix",
+                        &path,
+                        io::Error::other("path outside workbench root"),
+                    )
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_generated_text(contents: &str) -> Vec<u8> {
+    let mut lines: Vec<&str> = contents
+        .lines()
+        .map(|line| line.trim_end_matches([' ', '\t']))
+        .collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out.into_bytes()
 }
 
 fn write(path: &Path, contents: &[u8]) -> Result<(), FileError> {

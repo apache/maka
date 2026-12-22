@@ -46,12 +46,22 @@ export type ParseCsvOptions = {
 
 export type ParsedCsv = {
   readonly delimiter: CsvDelimiter;
+  readonly headerRow: string[];
   readonly headers: string[];
   readonly rows: string[][];
   readonly columnCount: number;
   readonly rowCount: number;
   readonly truncated: CsvTruncationInfo | null;
+  readonly truncatedColumnsByRow?: ReadonlyMap<number, ReadonlySet<number>>;
 };
+
+export function csvGridRowCount(data: ParsedCsv): number {
+  return data.headerRow.length ? data.rowCount + 1 : 0;
+}
+
+export function csvGridRow(data: ParsedCsv, index: number): string[] | undefined {
+  return index === 0 && data.headerRow.length ? data.headerRow : data.rows[index - 1];
+}
 
 // Calibrated against QuickJS (no JIT): keeps even manual opt-in Table parsing sub-second while
 // CurrentFile defaults files > 2 MiB to the virtualized source editor.
@@ -313,6 +323,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
   if (totalLines === 0) {
     return {
       delimiter,
+      headerRow: [],
       headers: [],
       rows: [],
       columnCount: 0,
@@ -330,6 +341,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
   let field = '';
   let fieldTruncated = false;
   let truncatedCells = 0;
+  const truncatedColumnsByRow = new Map<number, Set<number>>();
   let state: ParserState = 'field_start';
   let pendingCr = false;
   let recordHasContent = false;
@@ -366,6 +378,10 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
     if (currentRecordCols < maxCols) {
       if (fieldTruncated) {
         truncatedCells += 1;
+        const row = stateBox.header === null ? 0 : rows.length + 1;
+        const columns = truncatedColumnsByRow.get(row);
+        if (columns) columns.add(currentRecordCols);
+        else truncatedColumnsByRow.set(row, new Set([currentRecordCols]));
         currentRecord.push(truncateFieldText(field, maxFieldChars));
       } else {
         currentRecord.push(field);
@@ -542,6 +558,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
   if (headerRow === null || maxObservedCols === 0) {
     return {
       delimiter,
+      headerRow: [],
       headers: [],
       rows: [],
       columnCount: 0,
@@ -556,6 +573,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
   const headers: string[] = new Array(columnCount);
   for (let i = 0; i < columnCount; i++) {
     const raw = headerRow[i] ?? '';
+    headerRow[i] = raw;
     headers[i] = raw.trim().length > 0 ? raw : emptyColumnTitle(i);
   }
 
@@ -604,11 +622,13 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
 
   return {
     delimiter,
+    headerRow,
     headers,
     rows,
     columnCount,
     rowCount: rows.length,
     truncated,
+    truncatedColumnsByRow,
   };
 }
 

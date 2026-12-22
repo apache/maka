@@ -38,6 +38,7 @@ pub mod dock;
 pub mod editor;
 #[cfg(feature = "emoji-picker")]
 mod emoji_picker;
+mod fold;
 mod hover_card;
 mod keys;
 mod link;
@@ -121,9 +122,10 @@ pub use crate::emoji_picker::{
 };
 #[cfg(feature = "term")]
 pub use crate::term::{
-    Terminal, TerminalApi, TerminalColor, TerminalCursor, TerminalElement, TerminalEmulator,
-    TerminalEmulatorEvent, TerminalEmulatorFactory, TerminalEvent, TerminalLine, TerminalModes,
-    TerminalProps, TerminalRun, TerminalSize, TerminalStyle, VtEmulator, terminal,
+    Terminal, TerminalAnsi, TerminalApi, TerminalColor, TerminalCursor, TerminalElement,
+    TerminalEmulator, TerminalEmulatorEvent, TerminalEmulatorFactory, TerminalEvent, TerminalLine,
+    TerminalModes, TerminalPalette, TerminalProps, TerminalRun, TerminalSize, TerminalStyle,
+    VtEmulator, terminal,
 };
 pub use crate::{
     accordion::{
@@ -254,11 +256,11 @@ pub use crate::{
     tabs::{Tab, TabElement, TabEvent, TabProps, Tabs, TabsElement, TabsProps, tab, tabs},
     text_view::{
         CodeHighlighter, MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins,
-        TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewClasses,
-        TextViewCodeAction, TextViewCodeActionEvent, TextViewContextMenuSelectEvent,
-        TextViewElement, TextViewEvent, TextViewHeading, TextViewHeadingsEvent,
-        TextViewImageContext, TextViewImageFlow, TextViewImageLink, TextViewLabels,
-        TextViewLinkPressEvent, TextViewLinkTarget, TextViewLinks, TextViewMark,
+        StreamEffect, StreamReveal, StreamUnit, TextSelectionFormat, TextSelectionOptions,
+        TextView, TextViewApi, TextViewClasses, TextViewCodeAction, TextViewCodeActionEvent,
+        TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewHeading,
+        TextViewHeadingsEvent, TextViewImageContext, TextViewImageFlow, TextViewImageLink,
+        TextViewLabels, TextViewLinkPressEvent, TextViewLinkTarget, TextViewLinks, TextViewMark,
         TextViewMarkPressEvent, TextViewMarksMatchEvent, TextViewMath, TextViewMenuItem,
         TextViewPart, TextViewParts, TextViewProps, TextViewRange, TextViewScrollToBlockOptions,
         TextViewSelectionEvent, TextViewStyles, TextViewTaskPressEvent, TextViewVisibleBlocksEvent,
@@ -285,15 +287,18 @@ pub use crate::{
         toolbar_group, toolbar_separator,
     },
     tooltip::{Tooltip, TooltipElement, TooltipEvent, TooltipProps, tooltip},
-    tree::{Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeProps, tree},
+    tree::{
+        Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeItemPress, TreeProps, tree,
+    },
 };
 #[cfg(feature = "editor")]
 pub use crate::{
     diff::{
-        DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffFileStatus, DiffHunk, DiffHunkBounds,
-        DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange, DiffSeparator, DiffSide,
-        DiffStats, DiffStatsOptions, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement,
-        DiffViewEvent, DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
+        DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffFileStatus, DiffHunk,
+        DiffHunkBounds, DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange,
+        DiffRevealOptions, DiffSeparator, DiffSide, DiffStats, DiffStatsOptions, DiffView,
+        DiffViewApi, DiffViewClasses, DiffViewElement, DiffViewEvent, DiffViewPart, DiffViewProps,
+        DiffViewStyles, DiffVisibleLines, DiffVisibleRange, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
@@ -335,7 +340,7 @@ pub fn registry_of(parts: impl IntoIterator<Item = parts::Part>) -> Registry {
 
 /// The parts [`registry_of`] makes `nsh/base` of. Each registers one
 /// component, or a few that go together, with its classes and modules;
-/// [`core`](parts::core) the controls every app has. A runtime built with
+/// [`core`](parts::core) the common controls. A runtime built with
 /// some of them carries the code of those only, the components' own
 /// dependencies included (Markdown's parser with `TextView`, ropey with
 /// the `Editor`).
@@ -399,6 +404,68 @@ pub mod parts {
         ("term", term),
     ];
 
+    // Native and TSX hosts register the whole group. A Rust web app
+    // needs only the families it makes by name. Derive their registration,
+    // gate names and lookup from the same list, keeping function pointers
+    // out of the lookup so it cannot pull a control into the main module.
+    macro_rules! controls {
+        ($($part:ident => [$($ty:ident),+]),+ $(,)?) => {
+            fn register_controls(registry: &mut Registry) {
+                $($part(registry);)+
+            }
+
+            $(
+                fn $part(registry: &mut Registry) {
+                    $(registry.register::<$ty>();)+
+                }
+            )+
+
+            #[cfg(all(target_arch = "wasm32", feature = "web-gates"))]
+            mod web_controls {
+                $(
+                    #[unsafe(export_name = concat!("nsh_part_", stringify!($part)))]
+                    extern "C" fn $part() {
+                        crate::web_gates::add(super::$part);
+                    }
+                )+
+            }
+
+            /// The Rust web runtime's gate for a control in [`fn@core`].
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "web-gates")))]
+            #[doc(hidden)]
+            pub fn web_control_part(name: &str) -> Option<&'static str> {
+                match name {
+                    $($(stringify!($ty))|+ => Some(stringify!($part)),)+
+                    _ => None,
+                }
+            }
+
+            #[cfg(test)]
+            pub(super) const CONTROL_PARTS: &[(&str, Part)] = &[
+                $((stringify!($part), $part),)+
+            ];
+        };
+    }
+
+    controls! {
+        accordion => [Accordion, AccordionItem, AccordionHeader, AccordionTrigger, AccordionPanel],
+        avatar => [Avatar, AvatarGroup],
+        button => [Button],
+        link => [Link],
+        checkbox => [Checkbox],
+        collapsible => [Collapsible],
+        pagination => [Pagination],
+        radio => [Radio, RadioGroup],
+        slider => [Slider],
+        scrollbar => [Scrollbar],
+        switch => [Switch],
+        progress => [Progress],
+        tabs => [Tab, Tabs],
+        toggle => [Toggle, ToggleGroup],
+        title_bar => [TitleBar],
+        toolbar => [Toolbar, ToolbarGroup, ToolbarSeparator],
+    }
+
     /// The controls every app may use: buttons, links, checkboxes, radios,
     /// switches, toggles, toolbars, sliders, scroll bars, paginations,
     /// tabs, collapsibles, accordions, avatars, progress and system
@@ -406,35 +473,10 @@ pub mod parts {
     /// pickers, the command palette and toasts are parts of their own, so a
     /// web runtime linked for an app leaves out those it does not use.
     pub fn core(registry: &mut Registry) {
+        register_controls(registry);
         registry
-            .register::<Accordion>()
-            .register::<AccordionItem>()
-            .register::<AccordionHeader>()
-            .register::<AccordionTrigger>()
-            .register::<AccordionPanel>()
-            .register::<Avatar>()
-            .register::<AvatarGroup>()
-            .register::<Button>()
-            .register::<Link>()
-            .register::<Checkbox>()
-            .register::<Collapsible>()
-            .register::<Pagination>()
-            .register::<Radio>()
-            .register::<RadioGroup>()
-            .register::<Slider>()
-            .register::<Scrollbar>()
             .module::<Scrollbar>()
             .scrollbars_from(crate::scrollbar::built_in)
-            .register::<Switch>()
-            .register::<Progress>()
-            .register::<Tab>()
-            .register::<Tabs>()
-            .register::<Toggle>()
-            .register::<ToggleGroup>()
-            .register::<TitleBar>()
-            .register::<Toolbar>()
-            .register::<ToolbarGroup>()
-            .register::<ToolbarSeparator>()
             .module::<AlertDialog>();
     }
 
@@ -506,7 +548,7 @@ pub mod parts {
     /// data (fetched by the web runtime the first time a picker shows).
     #[cfg(feature = "emoji-picker")]
     pub fn emoji_picker(registry: &mut Registry) {
-        registry.register::<EmojiPicker>();
+        registry.register::<EmojiPicker>().provides("emoji-picker");
     }
 
     /// `Carousel` and its parts.
@@ -546,13 +588,16 @@ pub mod parts {
     /// The `Editor`: a code editor.
     #[cfg(feature = "editor")]
     pub fn editor(registry: &mut Registry) {
-        registry.register::<Editor>();
+        registry.register::<Editor>().provides("editor");
     }
 
     /// `DiffView`: the changes between two texts or of a patch.
     #[cfg(feature = "editor")]
     pub fn diff(registry: &mut Registry) {
-        registry.register::<DiffView>().module::<DiffView>();
+        registry
+            .register::<DiffView>()
+            .module::<DiffView>()
+            .provides("diff");
     }
 
     /// `RichEditor`, with its schema, session and plugin classes and its
@@ -561,12 +606,13 @@ pub mod parts {
     pub fn rich_editor(registry: &mut Registry) {
         registry.register::<rich_editor::view::RichEditor>();
         rich_editor::js::register(registry);
+        registry.provides("rich-editor");
     }
 
     /// `Terminal`.
     #[cfg(feature = "term")]
     pub fn term(registry: &mut Registry) {
-        registry.register::<crate::Terminal>();
+        registry.register::<crate::Terminal>().provides("term");
     }
 
     /// `DataTable`.
@@ -603,7 +649,7 @@ pub mod parts {
     /// Charts' parts, a module of their own: `nsh/base/plot`.
     #[cfg(feature = "plot")]
     pub fn plot(registry: &mut Registry) {
-        registry.submodule(plot::registry());
+        registry.submodule(plot::registry()).provides("plot");
     }
 }
 
@@ -614,6 +660,27 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_item_declares_keywords() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        let item = declarations
+            .split_once("export interface SelectItem")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(item.contains("keywords?: (string)[];"), "{item}");
+        let entry = declarations
+            .split_once("export interface SelectEntry")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(!entry.contains("keywords"), "{entry}");
+    }
+
     /// A `ToggleGroup` may leave its axis out, keeping both pairs of arrow
     /// keys and no orientation: the generated declaration says so.
     #[test]
@@ -915,8 +982,8 @@ pub fn part_of_component(name: &str) -> Option<&'static str> {
         .map(|(_, part)| *part)
 }
 
-/// One `nsh_part_<name>` export per part but the core, for the web runtime
-/// of a Rust app (feature `web-gates`): the app makes the components of a
+/// One `nsh_part_<name>` export per part, with the core split into control
+/// families ([`parts::core`]). A Rust web app makes the components of a
 /// part by name, and the part's code is only reachable from its gate, so
 /// `nsh package` keeps it in a side module the page loads the first time
 /// one of them mounts. The gate adds the part to [`gated_parts`].
@@ -926,13 +993,22 @@ mod web_gates {
 
     use crate::parts::{self, Part};
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static GATED: RefCell<Vec<Part>> = const { RefCell::new(Vec::new()) };
     }
 
     /// The parts whose gates ran, in order.
     pub fn gated_parts() -> Vec<Part> {
         GATED.with(|g| g.borrow().clone())
+    }
+
+    pub(super) fn add(part: Part) {
+        GATED.with(|g| {
+            let mut gated = g.borrow_mut();
+            if !gated.iter().any(|p| std::ptr::fn_addr_eq(*p, part)) {
+                gated.push(part);
+            }
+        });
     }
 
     macro_rules! gates {
@@ -942,13 +1018,7 @@ mod web_gates {
             #[unsafe(no_mangle)]
             #[allow(unreachable_pub)]
             pub extern "C" fn $export() {
-                GATED.with(|g| {
-                    let mut gated = g.borrow_mut();
-                    let part = parts::$name as Part;
-                    if !gated.iter().any(|p| std::ptr::fn_addr_eq(*p, part)) {
-                        gated.push(part);
-                    }
-                });
+                add(parts::$name);
             }
             )*
         };
@@ -984,7 +1054,100 @@ mod web_gates {
 pub use web_gates::gated_parts;
 
 #[cfg(test)]
+mod provided_parts {
+    use nsh_core::element::Registry;
+
+    /// The optional parts `set` and its submodules provide, sorted.
+    fn provided(set: &Registry) -> Vec<&'static str> {
+        let mut parts: Vec<_> = set
+            .sets()
+            .into_iter()
+            .flat_map(|s| s.provided().iter().copied())
+            .collect();
+        parts.sort();
+        parts
+    }
+
+    /// The whole set provides the parts of the features this build has.
+    #[test]
+    fn the_set_provides_the_parts_built_in() {
+        let mut built: Vec<&str> = [
+            ("diff", cfg!(feature = "editor")),
+            ("editor", cfg!(feature = "editor")),
+            ("emoji-picker", cfg!(feature = "emoji-picker")),
+            ("plot", cfg!(feature = "plot")),
+            ("rich-editor", cfg!(feature = "rich-editor")),
+            ("term", cfg!(feature = "term")),
+        ]
+        .into_iter()
+        .filter_map(|(part, on)| on.then_some(part))
+        .collect();
+        built.sort();
+        assert_eq!(provided(&crate::registry()), built);
+        assert!(
+            provided(&crate::registry_of([
+                crate::parts::core as crate::parts::Part
+            ]))
+            .is_empty()
+        );
+    }
+
+    /// `Editor` and `DiffView` are parts of their own, which a runtime
+    /// may register one without the other: each reports only itself.
+    #[cfg(feature = "editor")]
+    #[test]
+    fn the_editor_and_the_diff_view_are_reported_apart() {
+        use crate::parts::{Part, core, diff, editor};
+        assert_eq!(
+            provided(&crate::registry_of([core as Part, editor])),
+            ["editor"]
+        );
+        assert_eq!(
+            provided(&crate::registry_of([core as Part, diff])),
+            ["diff"]
+        );
+        assert_eq!(
+            provided(&crate::registry_of([core as Part, diff, editor])),
+            ["diff", "editor"]
+        );
+    }
+}
+
+#[cfg(test)]
 mod component_parts {
+    #[test]
+    fn rust_web_control_gates_cover_the_core_without_registering_it_at_startup() {
+        use crate::parts::{CONTROL_PARTS, Part, core, web_control_part};
+
+        let bare = crate::registry_of([]);
+        assert!(bare.tokens(None).unwrap().is_ok());
+        assert!(bare.specs().is_empty());
+        assert!(bare.module_specs().is_empty());
+
+        let mut controls = Vec::new();
+        for &(part, register) in CONTROL_PARTS {
+            let set = crate::registry_of([register]);
+            assert!(set.module_specs().is_empty());
+            for spec in set.specs() {
+                assert_eq!(web_control_part(&spec.export), Some(part));
+                assert_eq!(crate::part_of_component(&spec.export), None);
+                controls.push(spec.name);
+            }
+        }
+        let mut expected: Vec<_> = crate::registry_of([core as Part])
+            .specs()
+            .iter()
+            .map(|spec| spec.name)
+            .collect();
+        controls.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(controls, expected);
+        assert_eq!(web_control_part("Button"), Some("button"));
+        assert_eq!(web_control_part("AccordionItem"), Some("accordion"));
+        assert_eq!(web_control_part("AlertDialog"), None);
+        assert_eq!(web_control_part("Select"), None);
+    }
+
     /// [`super::COMPONENT_PARTS`] names every component each part
     /// registers besides the core's, and no other.
     #[test]

@@ -158,13 +158,12 @@ function TurnHeadingList(props: TurnHeadingListProps) {
     if (!list || index < 0 || frame < ROW_HEIGHT || hovered) return;
     const start = index * ROW_HEIGHT;
     const current = untracked(scrollOffset);
-    if (start < current || start + ROW_HEIGHT > current + frame) {
-      list.scrollToIndex({
-        index,
-        viewPosition: start <= current ? 0 : 1,
-        animated: false,
-      });
-    }
+    // NSH can deliver onScroll after the next heading change. Supersede any
+    // in-flight scroll even when the last reported viewport contains this row.
+    list.scrollToOffset({
+      offset: Math.min(start, Math.max(current, start + ROW_HEIGHT - frame, 0)),
+      animated: false,
+    });
   });
 
   const surface = () => (props.floating ? C.floating : C.panel);

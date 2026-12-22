@@ -232,7 +232,7 @@ impl Owner {
                 let Some(view) = self.latest_session_run(&input.session_id).await? else {
                     return rejected(QueueRejection::NotRunning);
                 };
-                if view.blocks_followup()
+                if self.followup_blocked(&view).await?
                     || promotion.as_ref().is_some_and(|control| control.compacting)
                     || !same_execution(&targets[0].0.request.spec, &view.spec)
                 {

@@ -1,5 +1,5 @@
-//! The text inside a view with an `href` (`nsh-base`'s `Link`), drawn
-//! as OSC 8 hyperlinks.
+//! OSC 8 hyperlinks for views and inline spans with an `href`
+//! (`nsh-base`'s `Link` and the links in a `TextView`).
 //!
 //! The painted buffer keeps plain symbols: every pass that reads it
 //! (selection, search, the agent's screen, tests) and ratatui's diff see
@@ -10,7 +10,7 @@
 //! terminal backend ([`crate::MeasuredBackend`]) wraps each such Cell it is
 //! handed in its own link: `ESC ] 8 ; id=… ; URL ESC \`, the symbol, then
 //! `ESC ] 8 ; ; ESC \`. Each Cell opens and closes its link, as the diff
-//! redraws single Cells; the Cells of one link share its view's `id`, so a
+//! redraws single Cells; the Cells of one link share its node's `id`, so a
 //! terminal treats them as one link.
 
 use std::{collections::HashMap, sync::Arc};
@@ -27,7 +27,7 @@ pub(crate) type Painted = HashMap<usize, (Arc<str>, Arc<str>)>;
 /// The linked Cells of the last frame, by position: the opening sequence.
 pub(crate) type Links = HashMap<(u16, u16), Arc<str>>;
 
-/// The sequence that opens a link to `href` for the view `node`, or none
+/// The sequence that opens a link to `href` for the view or span `node`, or none
 /// when `href` is no URL the app could open (`check_url`: a path of the
 /// app's, `#anchor`, or one with whitespace or a control character, which
 /// could end the sequence and start another). Characters outside ASCII are

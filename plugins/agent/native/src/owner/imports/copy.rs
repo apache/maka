@@ -74,12 +74,7 @@ impl Owner {
                 let source = match (&input, &reader) {
                     (CopySource::External(selection), Some(reader)) => {
                         maka_agent_facts::import::Source {
-                            adapter: match &reader.source.location {
-                                ImportLocation::Codex { .. } => "codex",
-                                ImportLocation::ClaudeCode { .. } => "claude-code",
-                                ImportLocation::OpenCode { .. } => "opencode",
-                            }
-                            .into(),
+                            adapter: super::adapter_name(&reader.source.location).into(),
                             session_id: selection.entry.session_id.clone(),
                         }
                     }
@@ -230,6 +225,8 @@ impl Owner {
             labels,
             workspace: binding,
             permissions,
+            host_capabilities: maka_sandbox::workspace::HostCapabilities::ALL,
+            host_capability_ceiling: None,
             native_access_before_external,
             boundary_revision: 0,
         };

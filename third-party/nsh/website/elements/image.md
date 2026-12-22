@@ -176,5 +176,7 @@ None of its own.
   downloaded once.
 - iOS plays animated images as a keyframe animation (up to 600 frames); a tinted animated image shows its first frame.
 - On macOS, GIF and WebP animations honor the file's loop count and stay on the last frame when playback ends.
+- On Android the image releases its placeholder when the fade ends, even if another page covers it or the app
+  goes into the background. The loaded image stays available when you return.
 - Android plays animated images from API 28 (`AnimatedImageDrawable`) and GIFs from API 26, uncached and unblurred.
 - On Android borders are drawn above the image, as on iOS.

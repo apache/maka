@@ -20,9 +20,12 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         let source = "src/attachments/document_scan.m";
+        println!("cargo:rerun-if-changed=src/refresh.m");
+        println!("cargo:rustc-link-lib=framework=BackgroundTasks");
         println!("cargo:rerun-if-changed={source}");
         cc::Build::new()
             .file(source)
+            .file("src/refresh.m")
             .flag("-fobjc-arc")
             .compile("maka_document_scan");
         println!("cargo:rustc-link-lib=framework=VisionKit");
@@ -40,6 +43,8 @@ fn main() {
     let entries = [("app/Entry.tsx", "ios-shell")];
     for (entry, name) in entries {
         println!("cargo:rerun-if-changed={entry}");
+        let mut ios = nsh_core::element::Registry::ui_set("maka/ios");
+        ios.native_values(&["iosDictation"]);
         let module = maka_ui_build::compile_cached_with_modules(
             std::path::Path::new(entry),
             &output.join(name),
@@ -48,6 +53,7 @@ fn main() {
             vec![
                 nsh_system_controls::registry().into(),
                 nsh_extra::registry().into(),
+                ios.into(),
             ],
         )
         .unwrap_or_else(|error| panic!("bundle {entry}: {error}"));

@@ -607,7 +607,7 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
     [
         (
             GET,
-            "Read current whitelisted desktop Quick Tools settings (toolsEnabled, launcherShortcut, command shortcuts/aliases, clipboardHistoryLimit, quickQaSyncQuestions, and screenshot color/size/pictureBoxes) along with the client revision, connectedClients list, and available commands. Returns available: false when no Maka desktop app is connected.",
+            "Read current whitelisted desktop Quick Tools settings (toolsEnabled, launcherShortcut, command shortcuts/aliases, clipboardHistoryLimit, quickQaSyncQuestions, and screenshot color/size/pictureBoxes) along with the client revision, connectedClients list, and available commands. Call this before answering questions about desktop Quick Tools settings instead of guessing. Returns available: false when no Maka desktop app is connected.",
             schema_for::<GetInput>(),
             ToolSemantics::Parallel,
         ),

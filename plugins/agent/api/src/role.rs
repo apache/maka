@@ -198,7 +198,13 @@ pub enum RoleWorkspace {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum RoleBackend {
     Model {
-        /// Connection slug (preferred for portability) or connection ID.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "hostRootId"
+        )]
+        host_root_id: Option<String>,
+        /// Connection slug (preferred for local portability) or connection ID.
         connection: String,
         #[serde(rename = "modelId")]
         model_id: String,
@@ -227,6 +233,8 @@ pub struct RoleBackendDisplay {
     pub label: String,
     pub source_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
@@ -247,6 +255,8 @@ pub enum RoleAvailability {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoleSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<maka_sandbox::workspace::HostCapabilities>,
     pub slug: RoleSlug,
     pub location: RoleLocation,
     pub scope: RoleScope,
@@ -307,6 +317,8 @@ pub struct RoleRead {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoleSave {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<maka_sandbox::workspace::HostCapabilities>,
     pub slug: RoleSlug,
     pub location: RoleLocation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +405,8 @@ pub enum AgentRoleToolAction {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentRoleToolInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<maka_sandbox::workspace::HostCapabilities>,
     pub action: AgentRoleToolAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<RoleSlug>,

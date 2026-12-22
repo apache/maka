@@ -117,6 +117,8 @@ async fn start(
         limits: Default::default(),
         web_origins: Vec::new(),
         web_limits: Default::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: false,
     })
@@ -605,16 +607,17 @@ async fn verify_v5_default_host_name_repair() {
         .revision;
     server.shutdown().await.unwrap();
 
-    // Roll back only the v6 ledger row so cold reopen executes migration 0006 through MakaServer::bind.
     let db_path = state_dir.join("server.sqlite");
     tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute("ALTER TABLE hosts DROP COLUMN authorization_id", [])
+            .unwrap();
         let deleted = conn
-            .execute("DELETE FROM _sqlx_migrations WHERE version = 6", [])
+            .execute("DELETE FROM _sqlx_migrations WHERE version IN (6, 7)", [])
             .unwrap();
         assert_eq!(
-            deleted, 1,
-            "expected migration 0006 in ledger before rollback"
+            deleted, 2,
+            "expected migrations 0006 and 0007 in ledger before rollback"
         );
     })
     .await
@@ -642,6 +645,11 @@ async fn verify_v5_default_host_name_repair() {
         .expect("custom host after migration 0006");
     assert_eq!(custom_after.display_name, "Compat Custom Host");
     assert_eq!(custom_after.revision, custom_rev_before);
+    let legacy_id = legacy_after.authorization_id.as_deref().unwrap();
+    let custom_id = custom_after.authorization_id.as_deref().unwrap();
+    assert!(!uuid::Uuid::parse_str(legacy_id).unwrap().is_nil());
+    assert!(!uuid::Uuid::parse_str(custom_id).unwrap().is_nil());
+    assert_ne!(legacy_id, custom_id);
     reopened.shutdown().await.unwrap();
 }
 
@@ -682,6 +690,8 @@ pub(super) async fn reopen(
     assert_eq!(host.root_id.as_str(), fixture.root_id);
     assert_eq!(host.peer_id.as_str(), fixture.peer_id);
     assert_eq!(host.display_name, "Compat Host");
+    let authorization = host.authorization_id.as_deref().unwrap();
+    assert!(!uuid::Uuid::parse_str(authorization).unwrap().is_nil());
     assert_eq!(
         membership["relayUrls"],
         serde_json::to_value(&host.relay_urls).unwrap()
@@ -779,7 +789,17 @@ pub(super) async fn verify_live(
             let directory = client.directory(ADMIN).await.unwrap();
             let host = &directory.hosts[0];
             if host.online && host.relay_urls == health.relay_urls {
-                assert_eq!(host.capabilities, ["native-peer"]);
+                assert_eq!(
+                    host.capabilities,
+                    [
+                        "native-peer".to_owned(),
+                        format!(
+                            "maka-version:{}",
+                            maka_updater::BuildInfo::current().version
+                        ),
+                        format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+                    ]
+                );
                 assert!(directory.directory_revision > fixture.revision);
                 if let Some(url) = &fixture.alternate_url {
                     let data = tokio::fs::read(dirs.root.join("maka-server.json"))
@@ -804,6 +824,10 @@ pub(super) async fn verify_live(
     let root: RegisteredRootId = fixture.root_id.parse().unwrap();
     tokio::time::timeout(Duration::from_secs(45), async {
         let expected = format!("Pre-upgrade turn complete {}.", manifest.nonce);
+        let filter = MirrorSessionFilter {
+            root_id: Some(root.clone()),
+            ..Default::default()
+        };
         loop {
             let search = client
                 .mirror_search(ADMIN, &manifest.room_pre_message, None)
@@ -832,31 +856,21 @@ pub(super) async fn verify_live(
                         .iter()
                         .any(|message| message.body_text == manifest.room_pre_message)
                 );
-                let sessions = client
-                    .mirror_sessions(
-                        ADMIN,
-                        &MirrorSessionFilter {
-                            root_id: Some(root),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                if let Some(side) = &manifest.side_session_id {
-                    assert!(
-                        sessions
-                            .sessions
-                            .iter()
-                            .any(|entry| entry.session.session_id == *side)
-                    );
+                let sessions = client.mirror_sessions(ADMIN, &filter).await.unwrap();
+                if manifest.side_session_id.as_ref().is_none_or(|side| {
+                    sessions
+                        .sessions
+                        .iter()
+                        .any(|entry| entry.session.session_id == *side)
+                }) {
+                    break;
                 }
-                break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("reopened Host did not mirror historical Room and Agent text");
+    .expect("reopened Host did not mirror historical Room, Agent text and expected side session");
 }
 
 pub(super) async fn verify_continuation(

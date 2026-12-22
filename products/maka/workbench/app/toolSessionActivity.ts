@@ -258,7 +258,7 @@ const interactionLabels: Record<string, MessageKey> = {
   permissions: 'Permissions',
   form: 'Form',
   client_capability: 'Capability approval',
-  computer_app: 'Computer access',
+  historical: 'Approval',
   system_permission: 'System permission',
 };
 
@@ -289,7 +289,7 @@ function interaction(value: unknown): ToolSection[] | null {
   const questions = Array.isArray(request.questions) ? request.questions : [];
   const answers = Array.isArray(outcome?.answers) ? outcome.answers : [];
   const permissionRequest = record(request.request);
-  const application = record(request.display)?.name ?? request.application;
+  const application = request.application;
   const state = !outcome
     ? 'Waiting for input'
     : outcome.kind === 'closure'
@@ -303,7 +303,10 @@ function interaction(value: unknown): ToolSection[] | null {
     ...status(state, decision === 'deny' ? 'warning' : undefined),
     ...section('Request', label ? tr(label) : undefined),
     ...section('Application', application),
-    ...section('Details', permissionRequest?.reason ?? request.message ?? request.toolName),
+    ...section(
+      'Details',
+      permissionRequest?.reason ?? request.message ?? request.toolName ?? request.summary,
+    ),
     ...section('Requested command', record(permissionRequest?.command)?.command, 'code'),
     ...(state === 'Allowed' ? section('Decision', approvalDecision(outcome?.decision)) : []),
     ...questions.flatMap((question, index) => [
@@ -357,7 +360,254 @@ const queueKinds: Record<string, MessageKey> = {
   followup: 'Queued follow-up',
 };
 
+const roleLocationLabels: Record<string, MessageKey> = {
+  'project:maka': 'Project (.maka/agents)',
+  'project:agents': 'Project (.agents/agents)',
+  'user:maka': 'Personal (~/.maka/agents)',
+  'user:agents': 'Personal (~/.agents/agents)',
+};
+
+function roleLocationLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return Object.hasOwn(roleLocationLabels, value)
+    ? tr(roleLocationLabels[value as keyof typeof roleLocationLabels])
+    : value;
+}
+
+function roleBackendLabel(backendDisplay: unknown, backend: unknown): string | undefined {
+  const display = record(backendDisplay);
+  if (display && typeof display.label === 'string' && display.label.trim()) {
+    return [
+      display.label,
+      display.hostName,
+      display.sourceName,
+      display.thinkingLevel,
+      display.serviceTier,
+    ]
+      .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+      .join(' · ');
+  }
+  const raw = record(backend);
+  if (!raw) return undefined;
+  if (raw.kind === 'model') {
+    const modelId =
+      typeof raw.modelId === 'string' && raw.modelId.trim() ? raw.modelId.trim() : undefined;
+    const connection =
+      typeof raw.connection === 'string' && raw.connection.trim()
+        ? raw.connection.trim()
+        : undefined;
+    const target = modelId && connection ? `${modelId} (${connection})` : (modelId ?? connection);
+    return [target, raw.thinkingLevel, raw.serviceTier]
+      .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+      .join(' · ');
+  }
+  if (raw.kind === 'executor') {
+    const sel = record(raw.selection);
+    const settings = record(sel?.settings);
+    const primary = settings?.model ?? settings?.runtime ?? sel?.executor;
+    const runtime =
+      typeof settings?.runtime === 'string' && settings.runtime !== primary
+        ? settings.runtime
+        : undefined;
+    return [primary, runtime, settings?.thinkingLevel]
+      .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+      .join(' · ');
+  }
+  return undefined;
+}
+
+function roleBoundariesLabel(input: Record<string, unknown>): string | undefined {
+  const parts: string[] = [];
+  if (input.permissions === 'read_only') parts.push(tr('Read-only'));
+  else if (input.permissions === 'workspace_write') parts.push(tr('Workspace write'));
+  const workspace = input.workspace ?? input.workspaceMode;
+  if (workspace === 'worktree') parts.push(tr('Worktree'));
+  if (Array.isArray(input.skills)) {
+    const skills = input.skills.filter(
+      (item): item is string => typeof item === 'string' && item.trim() !== '',
+    );
+    if (skills.length) parts.push(`${tr('Skills')}: ${skills.join(', ')}`);
+  }
+  if (input.enabled === false) parts.push(tr('Disabled'));
+  if (input.overridden === true) parts.push(tr('Overridden by project role'));
+  const availability = record(input.availability);
+  if (availability?.kind === 'backendUnavailable') parts.push(tr('Model or runtime unavailable'));
+  else if (availability?.kind === 'thinkingLevelUnavailable')
+    parts.push(tr('Reasoning effort unavailable'));
+  return parts.length ? parts.join(' · ') : undefined;
+}
+
+function roleTitleLine(name: unknown, slug: unknown): string {
+  const n = typeof name === 'string' && name.trim() ? name.trim() : '';
+  const sl = typeof slug === 'string' && slug.trim() ? slug.trim() : '';
+  if (n && sl && n !== sl) return `${n} (@${sl})`;
+  return n || sl;
+}
+
+function roleDetailSections(raw: unknown, savedStatus?: MessageKey): ToolSection[] | null {
+  const detail = record(raw);
+  const summary = record(detail?.summary);
+  if (!detail || !summary || typeof summary.slug !== 'string') return null;
+  const rows: ToolSection[] = [];
+  if (savedStatus) rows.push({ label: tr('Status'), text: tr(savedStatus), tone: 'added' });
+  const heading = [
+    roleTitleLine(summary.name, summary.slug),
+    typeof summary.path === 'string' && summary.path.trim()
+      ? summary.path.trim()
+      : roleLocationLabel(summary.location),
+  ]
+    .filter(Boolean)
+    .join('\n');
+  if (heading) rows.push({ label: tr('Role'), text: heading });
+  rows.push(...section('Description', summary.description));
+  const backend = roleBackendLabel(summary.backendDisplay, summary.backend);
+  if (backend) rows.push({ label: tr('Role backend'), text: backend });
+  const boundaries = roleBoundariesLabel(summary);
+  if (boundaries) rows.push({ label: tr('Boundaries & skills'), text: boundaries });
+  const availability = record(summary.availability);
+  if (availability?.kind === 'invalidFile' && typeof availability.message === 'string') {
+    rows.push({ label: tr('Error'), text: availability.message, tone: 'error' });
+  }
+  if (typeof detail.instruction === 'string' && detail.instruction.trim()) {
+    rows.push({
+      label: tr('Role instruction'),
+      text: detail.instruction,
+      style: 'code',
+      fold: true,
+    });
+  }
+  return rows;
+}
+
+const agentRoleArguments = fromRecord((input, { returned }) => {
+  switch (input.action) {
+    case 'list':
+      return [];
+    case 'read':
+    case 'delete':
+      if (returned) return [];
+      return [
+        ...section('Role', input.slug, 'code'),
+        ...section('Location', roleLocationLabel(input.location)),
+      ];
+    case 'save': {
+      if (returned) return [];
+      const rows: ToolSection[] = [
+        ...section('Role', roleTitleLine(input.name, input.slug)),
+        ...section('Renamed from', input.renameFrom, 'code'),
+        ...section('Location', roleLocationLabel(input.location)),
+        ...section('Description', input.description),
+        ...section('Role backend', roleBackendLabel(undefined, input.backend)),
+        ...section('Boundaries & skills', roleBoundariesLabel(input)),
+      ];
+      if (typeof input.instruction === 'string' && input.instruction.trim()) {
+        rows.push({
+          label: tr('Role instruction'),
+          text: input.instruction,
+          style: 'code',
+          fold: true,
+        });
+      }
+      return rows;
+    }
+    default:
+      return null;
+  }
+});
+
+const agentRoleResult = fromRecord((output) => {
+  if (output.kind === 'listed') {
+    if (!Array.isArray(output.roles)) return null;
+    if (output.roles.length === 0) {
+      return [{ label: tr('Roles'), text: tr('No roles yet.') }];
+    }
+    const lines: string[] = [];
+    const errors: ToolSection[] = [];
+    for (const item of output.roles) {
+      const role = record(item);
+      if (!role || typeof role.slug !== 'string') return null;
+      const headline = roleTitleLine(role.name, role.slug);
+      const loc =
+        typeof role.path === 'string' && role.path.trim()
+          ? role.path.trim()
+          : roleLocationLabel(role.location);
+      const backend = roleBackendLabel(role.backendDisplay, role.backend);
+      const boundaries = roleBoundariesLabel(role);
+      const line = [headline, loc, backend, boundaries].filter(Boolean).join(' · ');
+      lines.push(line);
+      const availability = record(role.availability);
+      if (availability?.kind === 'invalidFile' && typeof availability.message === 'string') {
+        errors.push({
+          label: `${tr('Error')} · ${role.slug}`,
+          text: availability.message,
+          tone: 'error',
+        });
+      }
+    }
+    return [
+      { label: tr('{count} roles', { count: lines.length }), text: lines.join('\n') },
+      ...errors,
+    ];
+  }
+  if (output.kind === 'read') {
+    if (output.role === null || output.role === undefined) {
+      return [{ label: tr('Role'), text: tr('Role not found'), tone: 'warning' }];
+    }
+    return roleDetailSections(output.role);
+  }
+  if (output.kind === 'result') {
+    const res = record(output.result);
+    if (!res || typeof res.kind !== 'string') return null;
+    switch (res.kind) {
+      case 'saved':
+        return roleDetailSections(res.role, 'Role saved');
+      case 'deleted':
+        return [
+          {
+            label: tr('Role deleted'),
+            text: [res.slug, roleLocationLabel(res.location)]
+              .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+              .join(' · '),
+          },
+        ];
+      case 'notFound':
+        return [{ label: tr('Role'), text: tr('Role not found'), tone: 'warning' }];
+      case 'conflict':
+        return status('This role changed on disk.', 'warning');
+      case 'slugConflict':
+        return status('A role with this slug already exists in this location.', 'warning');
+      case 'invalidInput':
+        return [
+          {
+            label: tr('Error'),
+            text: tr('Invalid role field: {field}', {
+              field: typeof res.field === 'string' ? res.field : '',
+            }),
+            tone: 'error',
+          },
+        ];
+      case 'locationUnavailable':
+        return status('Role location is unavailable', 'warning');
+      case 'permissionDenied':
+        return status('Permission denied for this role location.', 'error');
+      case 'backendUnavailable':
+        return status('Selected model is unavailable', 'warning');
+      case 'thinkingLevelUnavailable':
+        return status('Reasoning effort unavailable', 'warning');
+      default:
+        return null;
+    }
+  }
+  return null;
+});
+
 export const sessionToolPresentations: Record<string, ActivityPresentation> = {
+  'maka.agent.Agent@1/agentRole': {
+    title: () => tr('Manage agent roles'),
+    icon: 'user',
+    arguments: agentRoleArguments,
+    result: agentRoleResult,
+  },
   'maka.agent.Agent@1/models': {
     title: () => tr('Find available models'),
     icon: 'search',

@@ -408,7 +408,12 @@ export const inputTextStyle = {
   fontSize: isTouchIdiom() ? 16 : fontSizes.body,
   lineHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 22 : 20,
 };
-export const captionTextStyle = { fontSize: fontSizes.secondary, lineHeight: 16 };
+export const captionTextStyle = {
+  fontSize: fontSizes.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+};
+/** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
+export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 export const codeTextStyle = {
   fontFamily: 'monospace',
   fontSize: fontSizes.secondary,
@@ -424,7 +429,7 @@ export const controlStyle = () =>
   ({
     minHeight: isTouchIdiom() ? 36 : 32,
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
     borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
     justifyContent: 'center',
   }) as const;
@@ -459,6 +464,10 @@ export const composerToolbarControlStyle = () =>
         paddingHorizontal: 6,
         paddingVertical: 0,
       } as const);
+/** Leading icon/mark/chevron slot width shared by desktop stream rows. */
+export const DISCLOSURE_LEADING_SLOT = 16;
+/** Gap between the leading slot and label lane on desktop stream rows. */
+export const DISCLOSURE_GAP = 8;
 /**
  * Horizontal padding of the disclosure rows in a turn (status, process group,
  * thinking, tool). The desktop gives them one value so their chevrons and
@@ -471,7 +480,7 @@ export const disclosureInset = (terminal: number) => (platform.idiom === 'termin
  * cell layout.
  */
 export const disclosureContentInset = (terminal: number) =>
-  platform.idiom === 'terminal' ? terminal : 24;
+  platform.idiom === 'terminal' ? terminal : DISCLOSURE_LEADING_SLOT + DISCLOSURE_GAP;
 /**
  * A switch or action row among labelled text fields. On the desktop it gets the
  * fields' box, so its inset text lines up with the text typed in them.
@@ -706,7 +715,7 @@ export const floatingStyle = () => ({
 export const menuRowStyle = () => ({
   minHeight: 32,
   paddingHorizontal: 8,
-  paddingVertical: 8,
+  paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
   borderRadius: radius(8),
   flexDirection: 'row' as const,
   alignItems: 'center' as const,
@@ -715,7 +724,10 @@ export const menuRowStyle = () => ({
 });
 /** Hover and keyboard focus look alike in a menu: one row is current. */
 export const menuRowHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
-export const menuDetailTextStyle = { fontSize: fontSizes.small, lineHeight: 16 };
+export const menuDetailTextStyle = {
+  fontSize: fontSizes.small,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+};
 export const menuLabelStyle = () => ({
   ...sectionHeaderTextStyle(),
   paddingHorizontal: 8,
@@ -831,6 +843,8 @@ export function ActionButton(props: {
   ref?: (node: ViewRef) => void;
   label: string;
   accessibilityLabel?: string;
+  onPressDown?: () => void;
+  onPressUp?: () => void;
   onPress(): void;
   disabled?: boolean;
   selected?: boolean;
@@ -870,6 +884,8 @@ export function ActionButton(props: {
       }
       disabled={props.disabled}
       selected={props.selected}
+      onPressDown={props.onPressDown}
+      onPressUp={props.onPressUp}
       onPress={props.onPress}
       style={{
         ...controlStyle(),
@@ -1016,6 +1032,8 @@ export function Disclosure(props: {
   reserveChevron?: boolean;
   /** On the desktop, what the row is, in place of the chevron. */
   icon?: Parameters<typeof Icon>[0]['name'];
+  /** Optional desktop-only vertical optical nudge inside the 16×16 leading icon slot. */
+  iconOffsetY?: number;
   /**
    * On the desktop, when there is no mark or icon: `'blank'` keeps the icon's
    * 16 pt place empty instead of a chevron; `'none'` omits the leading slot.
@@ -1063,21 +1081,42 @@ export function Disclosure(props: {
           // The row spans its container; the chevron and label start at its edge.
           justifyContent: 'flex-start',
           alignItems: 'center',
-          gap: 8,
+          gap: DISCLOSURE_GAP,
         }}
         hoverStyle={quietHoverStyle()}
         activeStyle={quietActiveStyle()}
         focusStyle={quietFocusStyle()}
       >
-        <If when={leading() === 'mark'}>{props.mark?.()}</If>
-        <If when={leading() === 'icon'}>
-          <Icon name={props.icon!} color={C.secondary} />
-        </If>
-        <If when={leading() === 'chevron'}>
-          <DisclosureChevron open={props.open} />
-        </If>
-        <If when={leading() === 'blank'}>
-          <View style={{ width: 16, height: 16 }} />
+        <If when={leading() !== 'none'}>
+          <View
+            style={
+              platform.idiom === 'terminal'
+                ? { flexShrink: 0 }
+                : {
+                    width: DISCLOSURE_LEADING_SLOT,
+                    height: DISCLOSURE_LEADING_SLOT,
+                    flexShrink: 0,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }
+            }
+          >
+            <If when={leading() === 'mark'}>{props.mark?.()}</If>
+            <If when={leading() === 'icon'}>
+              <View
+                style={
+                  platform.idiom !== 'terminal' && !isTouchIdiom() && props.iconOffsetY
+                    ? { transform: [{ translateY: props.iconOffsetY }] }
+                    : undefined
+                }
+              >
+                <Icon name={props.icon!} color={C.secondary} />
+              </View>
+            </If>
+            <If when={leading() === 'chevron'}>
+              <DisclosureChevron open={props.open} />
+            </If>
+          </View>
         </If>
         {props.children}
       </Button>
@@ -1413,7 +1452,7 @@ export function Header(props: {
                 minWidth: 0,
                 flexShrink: 1,
               },
-              { numberOfLines: 1 },
+              singleLineText,
             ]}
           >
             {workspaceName()}
@@ -1447,7 +1486,7 @@ export function Header(props: {
                 minWidth: 0,
                 flexShrink: 1,
               },
-              { numberOfLines: 1 },
+              singleLineText,
             ]}
           >
             {props.role!.name}

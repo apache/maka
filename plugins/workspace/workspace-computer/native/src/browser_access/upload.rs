@@ -189,7 +189,6 @@ impl Access {
             &configuration,
             cancellation,
             upload,
-            Some(&self.cell),
         )
         .await?;
         self.current_upload(request, cancellation).await
@@ -200,7 +199,7 @@ impl Access {
         request: BrowserUploadRequest,
         cancellation: CancellationToken,
     ) -> Result<Vec<BrowserUploadFile>, ToolError> {
-        let capturer = self.preparation.input_resources.clone().ok_or_else(|| {
+        let capturer = self.input_resources.clone().ok_or_else(|| {
             failed("Browser file upload requires original Host resource capture custody")
         })?;
         let configuration = self.approve_upload(&request, &cancellation).await?;

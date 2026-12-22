@@ -19,7 +19,7 @@
 
 //! Explicit service-to-tool projection. Imports describe bindings, not grants.
 
-mod computer;
+pub(crate) mod computer;
 pub(crate) mod image;
 pub(crate) mod shell;
 pub(crate) mod title;
@@ -372,7 +372,9 @@ impl ResultErrorContract {
     }
 }
 
-pub(crate) fn workspace_operation_is_error(reply: &OperationReply) -> Option<bool> {
+pub(crate) fn recovered_operation(
+    reply: &OperationReply,
+) -> Option<(bool, maka_agent_facts::tool_output::OperationProjection)> {
     let Receipt::Recorded {
         outcome:
             OperationOutcome::Returned {
@@ -383,8 +385,14 @@ pub(crate) fn workspace_operation_is_error(reply: &OperationReply) -> Option<boo
     else {
         return None;
     };
+    if computer::is_call(reply) {
+        return Some(computer::recovered(value));
+    }
     let contract = ResultErrorContract::for_recovery_contract(&reply.reference.contract)?;
-    Some(contract.is_error(&reply.reference.method, value))
+    Some((
+        contract.is_error(&reply.reference.method, value),
+        maka_agent_facts::tool_output::OperationProjection::Result,
+    ))
 }
 
 struct PreparedServiceTool {
@@ -676,8 +684,9 @@ pub(crate) fn catalog(
                         Group::History,
                         Some(AutomationOperation::SessionRead),
                     ),
+                    "agentRole" => (Some(Kind::AgentRole), Group::Sessions, None),
                     "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
-                    | "saveRole" | "deleteRole" | "agentRole" => (None, Group::Sessions, None),
+                    | "saveRole" | "deleteRole" => (None, Group::Sessions, None),
                     _ => (None, Group::Other, None),
                 }
             } else if contract == &process_contract {
@@ -701,13 +710,17 @@ pub(crate) fn catalog(
                 (None, Group::Other, None)
             };
             if !method.resources.is_empty()
+                || (contract == &computer_contract && selection.result != ToolResult::Computer)
                 || match selection.result {
                     ToolResult::Json => method.mode == MethodMode::Subscription,
                     ToolResult::Image => method.mode != MethodMode::Subscription,
                     ToolResult::Computer => {
                         method.mode != MethodMode::Mutation
                             || contract != &computer_contract
-                            || selection.nestable
+                            || !matches!(
+                                (selection.name.as_str(), selection.method.as_str()),
+                                ("Desktop", "desktop") | ("Browser", "browser")
+                            )
                     }
                 }
             {
@@ -805,9 +818,12 @@ pub(crate) fn catalog(
                 services: selected.services(&services)?,
                 selected: selected.clone(),
                 target,
-                computer: binding.contract().name == computer_contract.name
-                    && binding.contract().version == 1,
-                network_ceiling: selection.input == ToolInput::Web || contract == &process_contract,
+                computer: contract == &computer_contract,
+                network_ceiling: if contract == &computer_contract {
+                    selection.method == "browser"
+                } else {
+                    selection.input == ToolInput::Web || contract == &process_contract
+                },
                 file_ceiling: contract == &file_contract
                     || (contract == &process_contract
                         && matches!(selection.method.as_str(), "execute" | "writeStdin")),
@@ -846,8 +862,8 @@ pub(crate) fn catalog(
                     description,
                     input_schema,
                     output_schema: match selection.result {
-                        ToolResult::Json => Some(method.output.as_ref().clone()),
-                        ToolResult::Image | ToolResult::Computer => None,
+                        ToolResult::Json | ToolResult::Computer => Some(method.output.as_ref().clone()),
+                        ToolResult::Image => None,
                     },
                     freeform: None,
                 },
@@ -969,6 +985,10 @@ impl ToolPreparer for Service {
             }
             let confirmation_input = input.clone();
             let input = input_projection.decode(input)?;
+            if selection.result == ToolResult::Computer {
+                maka_workspace_api::computer::validate(&name, &input)
+                    .map_err(|message| ToolRejection::InvalidInput { message })?;
+            }
             let title = selection
                 .title
                 .clone()
@@ -977,9 +997,10 @@ impl ToolPreparer for Service {
                         shell::title(&input)
                     } else if selection.input == ToolInput::Skill {
                         maka_skills_api::model_title(&selection.method, &input)
+                    } else if selection.result == ToolResult::Computer {
+                        Some(computer::title(&selection.method, &input))
                     } else {
-                        (selection.result == ToolResult::Computer)
-                            .then(|| computer::title(&selection.method, &input))
+                        None
                     }
                 })
                 .or_else(|| default_title.and_then(|kind| kind.render(&input)));
@@ -1253,7 +1274,7 @@ impl Service {
                                     });
                                 }
                                 if selection.result == ToolResult::Computer {
-                                    computer::project(&access, reply, language).await
+                                    computer::project(reply, language)
                                 } else {
                                     mutation_result(
                                         reply,
@@ -1398,7 +1419,7 @@ impl maka_tools::request::RequestBinding for SkillBinding {
     }
 }
 
-const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading.";
+const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading. When the user references local workspace paths or Stage selections, delegate reading or editing them to a worker via SessionCreate + SessionSend.";
 
 struct ReadResourceBinding {
     service: Service,
@@ -1504,6 +1525,8 @@ mod tests {
                 value: payload.clone(),
             },
         );
+        let workspace_operation_is_error =
+            |reply: &OperationReply| recovered_operation(reply).map(|(error, _)| error);
         assert_eq!(workspace_operation_is_error(&failed_shell), Some(true));
         assert_eq!(
             workspace_operation_is_error(&op_reply(
@@ -1530,7 +1553,7 @@ mod tests {
         assert_eq!(
             workspace_operation_is_error(&op_reply(
                 &computer,
-                "evaluate",
+                "desktop",
                 OperationCleanup::Confirmed,
                 OperationResult::Success {
                     value: serde_json::json!({"kind": "failed", "message": "boom"})
@@ -1560,7 +1583,12 @@ mod tests {
         .expect("decode");
         let restored = resolve_reply(recorded.clone(), Some(offloaded)).expect("resolve");
 
-        let host_blob = recovered_host_return(&recorded, true).expect("host blob");
+        let host_blob = recovered_host_return(
+            &recorded,
+            true,
+            maka_agent_facts::tool_output::OperationProjection::Result,
+        )
+        .expect("host blob");
         let host_ret: ToolReturn<StoredToolResult> =
             serde_json::from_slice(host_blob.memory_bytes().expect("bytes")).expect("decode");
         let StoredToolResult::Operation(op) = host_ret.body else {
@@ -1575,7 +1603,12 @@ mod tests {
             }
         );
 
-        let cell_blob = recovered_cell_return(&recorded, true).expect("cell blob");
+        let cell_blob = recovered_cell_return(
+            &recorded,
+            true,
+            maka_agent_facts::tool_output::OperationProjection::Result,
+        )
+        .expect("cell blob");
         let cell_ret: ToolReturn<StoredOperationReturn> =
             serde_json::from_slice(cell_blob.memory_bytes().expect("bytes")).expect("decode");
         let resolved_cell = cell_ret.body.resolve(restored).expect("resolve cell");

@@ -21,7 +21,7 @@ mod document_scan;
 
 use crate::{
     bridge::AttachmentHost,
-    media::{self, MediaPick, Playback},
+    media::{self, MediaPick},
 };
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
@@ -43,7 +43,8 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SIZE: nsh_core::ByteSize = nsh_core::ByteSize::mib(16);
+pub(crate) const MAX_BYTES: usize = MAX_SIZE.bytes() as usize;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PickedBlob(ImageData);
@@ -113,6 +114,29 @@ impl Drop for UploadAttempt {
 }
 
 #[nsh_core::element::class]
+struct DocumentPreview {
+    name: String,
+    cancel: CancellationToken,
+}
+
+impl Drop for DocumentPreview {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[nsh_core::element::class]
+impl DocumentPreview {
+    pub fn present(&self, blob: PickedBlob) -> Later<()> {
+        Later::new(media::preview_document(
+            blob.0,
+            self.name.clone(),
+            self.cancel.clone(),
+        ))
+    }
+}
+
+#[nsh_core::element::class]
 struct IosAttachments {
     host: Option<AttachmentHost>,
     scan: Option<CancellationToken>,
@@ -157,8 +181,15 @@ impl IosAttachments {
         Later::new(media::pick(camera, limit))
     }
 
-    pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
-        Later::new(media::playback(blob.0, mime_type))
+    pub fn document_preview(
+        &self,
+        mime_type: String,
+        name: String,
+    ) -> Option<Instance<DocumentPreview>> {
+        Some(Instance::new(DocumentPreview {
+            name: media::document_name(&mime_type, &name)?,
+            cancel: CancellationToken::new(),
+        }))
     }
 
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
@@ -272,7 +303,7 @@ impl IosAttachments {
         sys: System,
         format: String,
         text: String,
-    ) -> Result<Later<()>, JsError> {
+    ) -> Result<Later<bool>, JsError> {
         if !sys.access.allows_share() {
             return Err(JsError::access_denied(
                 "Sharing is not granted",
@@ -292,7 +323,7 @@ impl IosAttachments {
     }
 }
 
-async fn share_document(name: &'static str, text: String) -> std::io::Result<()> {
+async fn share_document(name: &'static str, text: String) -> std::io::Result<bool> {
     // Only this newly written file can reach the sheet. JS never supplies or receives a path.
     let (dir, path) = blocking(move || {
         let mut builder = tempfile::Builder::new();
@@ -310,7 +341,9 @@ async fn share_document(name: &'static str, text: String) -> std::io::Result<()>
     .await??;
     let result = share::show(ShareRequest::new().file(path)).await;
     blocking(move || dir.close()).await??;
-    result.map(|_| ()).map_err(std::io::Error::other)
+    result
+        .map(|outcome| outcome.action == share::ShareAction::Shared)
+        .map_err(std::io::Error::other)
 }
 
 fn status(kind: &str) -> Value {

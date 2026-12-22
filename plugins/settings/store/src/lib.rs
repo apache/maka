@@ -34,13 +34,14 @@ pub use effect_snapshot::{ConnectionObservation, UsageFingerprint, UsageObservat
 pub use mcp_trust::ProjectMcpDecision;
 pub mod model_catalog;
 pub mod model_fetch;
+pub mod model_shares;
 pub mod network;
 pub mod oauth;
 pub mod onboarding;
 pub mod plugin_authorization;
 mod plugin_credentials;
 mod policy;
-pub use policy::MemoryAuthority;
+pub use policy::{DictationCatalogSnapshot, MemoryAuthority};
 pub mod pricing;
 pub mod projection;
 pub mod public_catalog;

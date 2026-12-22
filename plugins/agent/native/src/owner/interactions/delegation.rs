@@ -236,7 +236,9 @@ impl Owner {
             }));
         }
         if let Some(execution) = scope.identity.agent() {
-            if matches!(record.request, InteractionRequest::SessionApproval { .. }) {
+            if matches!(record.request, InteractionRequest::SessionApproval { .. })
+                || matches!(&record.request, InteractionRequest::ServiceApproval { tool_name, .. } if matches!(tool_name.as_str(), "Desktop" | "Browser"))
+            {
                 return Ok(NativeMutation::Returned(InteractionResult::Rejected {
                     reason: InteractionRejection::HumanActionRequired,
                 }));
@@ -344,10 +346,6 @@ impl Owner {
                 | InteractionAnswer::Permissions {
                     decision: PermissionDecision::Deny,
                 }
-                | InteractionAnswer::ComputerApp {
-                    decision: maka_agent_facts::interaction::ComputerAppDecision::Deny,
-                }
-                | InteractionAnswer::ComputerAppCancel {}
                 | InteractionAnswer::SystemPermissionCancel {},
             ) => Ok(true),
             (
@@ -420,8 +418,20 @@ impl Owner {
                     decision: Decision::Allow,
                 },
             ) => {
-                if parent.permissions.access == WorkspaceAccess::DangerFullAccess {
-                    return Ok(true);
+                use maka_agent_facts::interaction::GrantCapability;
+                match target.capability {
+                    GrantCapability::Browser
+                    | GrantCapability::BrowserHistory
+                    | GrantCapability::BrowserDownload
+                    | GrantCapability::BrowserUpload
+                        if !parent.allows_tool("Browser") =>
+                    {
+                        return Ok(false);
+                    }
+                    GrantCapability::ComputerAudio if !parent.allows_tool("Desktop") => {
+                        return Ok(false);
+                    }
+                    _ => {}
                 }
                 access.fresh().await?;
                 let granted = self
@@ -432,14 +442,6 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(granted.is_some_and(|grant| grant.basis == Some(parent.permission_basis())))
             }
-            (
-                InteractionRequest::ComputerApp { .. },
-                InteractionAnswer::ComputerApp {
-                    decision:
-                        maka_agent_facts::interaction::ComputerAppDecision::Once
-                        | maka_agent_facts::interaction::ComputerAppDecision::Session,
-                },
-            ) => Ok(parent.permissions.access == WorkspaceAccess::DangerFullAccess),
             (InteractionRequest::Question { .. }, InteractionAnswer::Question { .. })
             | (InteractionRequest::Form { .. }, InteractionAnswer::Form { .. }) => Ok(true),
             _ => Ok(false),

@@ -18,7 +18,11 @@
  */
 
 use super::{Deployment, HostError, Role, arguments, label, xml};
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    path::Path,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{RPC_E_CHANGED_MODE, VARIANT_BOOL},
@@ -70,55 +74,13 @@ impl Service {
         let name = label(deployment, role);
         let args = arguments(deployment, role)?;
         let windowless = super::super::package::windowless(&deployment.executable)?;
-        let windowless = windowless
-            .to_str()
-            .ok_or("service executable must be UTF-8")?;
-        if windowless.chars().any(char::is_control) {
-            return Err("service paths cannot contain control characters".into());
-        }
-        let executable = xml(windowless);
+        let executable = task_command(&windowless)?;
         let args = xml(&args[1..]
             .iter()
             .map(|arg| quote(arg))
             .collect::<Vec<_>>()
             .join(" "));
-        let principal = xml(&user);
-        let trigger = if role == Role::Updater {
-            "<CalendarTrigger><Repetition><Interval>PT10M</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>2000-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>".to_owned()
-        } else {
-            format!(
-                "<LogonTrigger><Enabled>true</Enabled><UserId>{principal}</UserId></LogonTrigger>"
-            )
-        };
-        let lifetime = if role == Role::Updater {
-            "<ExecutionTimeLimit>PT10M</ExecutionTimeLimit>"
-        } else {
-            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>5</Count></RestartOnFailure>"
-        };
-        let definition = format!(
-            concat!(
-                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
-                "<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">",
-                "<RegistrationInfo><Description>{name}</Description></RegistrationInfo>",
-                "<Triggers>{trigger}</Triggers>",
-                "<Principals><Principal id=\"Maka\"><UserId>{principal}</UserId><LogonType>InteractiveToken</LogonType>",
-                "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>",
-                "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
-                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
-                "<AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>",
-                "<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>",
-                "<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>",
-                "<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled>",
-                "{lifetime}</Settings>",
-                "<Actions Context=\"Maka\"><Exec><Command>{executable}</Command><Arguments>{args}</Arguments></Exec></Actions></Task>"
-            ),
-            name = name,
-            principal = principal,
-            trigger = trigger,
-            lifetime = lifetime,
-            executable = executable,
-            args = args
-        );
+        let definition = build_definition(&name, &user, role, &executable, &args);
         Ok(Self {
             folder,
             scheduler,
@@ -165,6 +127,15 @@ impl Service {
                     std::thread::sleep(Duration::from_millis(25));
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub fn finish_update(&self) -> Result<(), HostError> {
+        if self.task()?.is_some() {
+            // SAFETY: ownership was verified on this COM apartment. DeleteTask
+            // removes future triggers without stopping the running instance.
+            unsafe { self.folder.DeleteTask(&BSTR::from(&self.name), 0)? };
         }
         Ok(())
     }
@@ -254,6 +225,73 @@ impl Service {
     }
 }
 
+fn task_command(path: &Path) -> Result<String, HostError> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // Preserve `\\?\` when the simplified spelling would reach Windows's legacy
+    // MAX_PATH limit (260 UTF-16 code units including the trailing NUL).
+    const MAX_PATH_CHARS: usize = 259;
+    let simplified = match maka_sandbox::policy_path_from_resolved(path) {
+        Ok(simplified) if simplified.as_os_str().encode_wide().count() <= MAX_PATH_CHARS => {
+            simplified
+        }
+        _ => Cow::Borrowed(path),
+    };
+    let text = simplified
+        .to_str()
+        .ok_or("service executable must be UTF-8")?;
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|character| character.is_control() || character == '"')
+        || text.ends_with('\\')
+    {
+        return Err(
+            "service executable path cannot be empty, end with a backslash, or contain control characters or quotes"
+                .into(),
+        );
+    }
+    Ok(xml(&format!("\"{text}\"")))
+}
+
+fn build_definition(name: &str, user: &str, role: Role, executable: &str, args: &str) -> String {
+    let principal = xml(user);
+    let trigger = if role == Role::Updater {
+        "<CalendarTrigger><Repetition><Interval>PT10M</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>2000-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>".to_owned()
+    } else {
+        format!("<LogonTrigger><Enabled>true</Enabled><UserId>{principal}</UserId></LogonTrigger>")
+    };
+    let lifetime = if role == Role::Updater {
+        "<ExecutionTimeLimit>PT16M</ExecutionTimeLimit>"
+    } else {
+        "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>5</Count></RestartOnFailure>"
+    };
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
+            "<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">",
+            "<RegistrationInfo><Description>{name}</Description></RegistrationInfo>",
+            "<Triggers>{trigger}</Triggers>",
+            "<Principals><Principal id=\"Maka\"><UserId>{principal}</UserId><LogonType>InteractiveToken</LogonType>",
+            "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>",
+            "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>",
+            "<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>",
+            "<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>",
+            "<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled>",
+            "{lifetime}</Settings>",
+            "<Actions Context=\"Maka\"><Exec><Command>{executable}</Command><Arguments>{args}</Arguments></Exec></Actions></Task>"
+        ),
+        name = name,
+        principal = principal,
+        trigger = trigger,
+        lifetime = lifetime,
+        executable = executable,
+        args = args
+    )
+}
+
 fn quote(value: &str) -> String {
     let mut result = String::from("\"");
     let mut slashes = 0;
@@ -298,6 +336,95 @@ impl Drop for Apartment {
         if self.0 {
             // SAFETY: paired with successful initialization on this thread.
             unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::{Win32::System::TaskScheduler::IExecAction, core::Interface};
+
+    #[test]
+    fn task_command_strips_verbatim_prefix_and_quotes_spaces() {
+        let verbatim = Path::new(r"\\?\C:\Users\Alice Smith\AppData\Local\maka.service.exe");
+        assert_eq!(
+            task_command(verbatim).unwrap(),
+            r"&quot;C:\Users\Alice Smith\AppData\Local\maka.service.exe&quot;"
+        );
+
+        let unc = Path::new(r"\\?\UNC\server\share\A & B\maka.service.exe");
+        assert_eq!(
+            task_command(unc).unwrap(),
+            r"&quot;\\server\share\A &amp; B\maka.service.exe&quot;"
+        );
+
+        let plain = Path::new(r"C:\Maka\maka.service.exe");
+        assert_eq!(
+            task_command(plain).unwrap(),
+            r"&quot;C:\Maka\maka.service.exe&quot;"
+        );
+    }
+
+    #[test]
+    fn task_command_preserves_verbatim_prefix_at_or_above_max_path() {
+        let long_body = format!(r"C:\Users\Alice Smith\{}\maka.service.exe", "a".repeat(240));
+        assert!(long_body.encode_utf16().count() >= 260);
+        let verbatim = format!(r"\\?\{long_body}");
+        assert_eq!(
+            task_command(Path::new(&verbatim)).unwrap(),
+            format!("&quot;{verbatim}&quot;")
+        );
+    }
+
+    #[test]
+    fn task_command_rejects_invalid_command_paths() {
+        for invalid in [
+            "",
+            "C:\\Users\\Alice\nSmith\\maka.service.exe",
+            r#"C:\Users\Alice"Smith\maka.service.exe"#,
+            r"C:\Users\Alice Smith\",
+        ] {
+            assert!(task_command(Path::new(invalid)).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn task_scheduler_accepts_quoted_command_xml_with_spaces() {
+        let _apartment = Apartment::open().unwrap();
+        let command = task_command(Path::new(
+            r"\\?\C:\Users\Alice Smith\AppData\Local\maka.service.exe",
+        ))
+        .unwrap();
+        let args = xml(&["host", "service-run", "--root-id", "root-1"]
+            .into_iter()
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(" "));
+        let xml_text = build_definition(
+            "org.apache.maka.host.test",
+            r"DOMAIN\Alice Smith",
+            Role::Host,
+            &command,
+            &args,
+        );
+        // SAFETY: COM apartment is initialized above and all interfaces stay on this thread.
+        unsafe {
+            let scheduler: ITaskService =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).unwrap();
+            let empty = VARIANT::default();
+            scheduler.Connect(&empty, &empty, &empty, &empty).unwrap();
+            let definition = scheduler.NewTask(0).unwrap();
+            definition.SetXmlText(&BSTR::from(&xml_text)).unwrap();
+            let actions = definition.Actions().unwrap();
+            let action = actions.get_Item(1).unwrap();
+            let exec: IExecAction = action.cast().unwrap();
+            let mut path = BSTR::new();
+            exec.Path(&mut path).unwrap();
+            assert_eq!(
+                path.to_string(),
+                r#""C:\Users\Alice Smith\AppData\Local\maka.service.exe""#
+            );
         }
     }
 }

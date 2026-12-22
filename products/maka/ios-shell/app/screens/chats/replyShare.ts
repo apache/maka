@@ -21,11 +21,18 @@ import { iosAttachments } from 'maka/host';
 import { AlertDialog, TextView } from 'nsh/base';
 import { Share } from 'nsh-extra';
 import { tr } from '../../locale';
-import { historyTurnKey, isCompleteHistoryRow, type HistoryRow } from '../../state/chat';
+import { historyTurnKey } from '../../state/historyTurns';
+import { isCompleteHistoryRow, type HistoryRow } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { literalText, projectBody, type BodyFormat } from './bodyExport';
 
-export async function shareBodyMenu(title: string, content: (format: BodyFormat) => string) {
+export async function shareBodyMenu(
+  title: string,
+  current: () => boolean,
+  content: (format: BodyFormat) => string | undefined,
+  preview?: () => void,
+) {
+  if (!current()) return false;
   try {
     const { action } = await AlertDialog.show({
       presentation: 'actionSheet',
@@ -34,22 +41,25 @@ export async function shareBodyMenu(title: string, content: (format: BodyFormat)
         { id: 'share', label: tr('Share text') },
         { id: 'md', label: tr('Export Markdown (.md)') },
         { id: 'txt', label: tr('Export plain text (.txt)') },
+        ...(preview ? [{ id: 'image', label: tr('Preview full reply as image') }] : []),
         { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
       ],
     });
-    if (action !== 'share' && action !== 'md' && action !== 'txt') return;
+    if (!current()) return false;
+    if (action === 'image') {
+      preview?.();
+      return false;
+    }
+    if (action !== 'share' && action !== 'md' && action !== 'txt') return false;
     const text = content(action === 'share' ? 'txt' : action);
+    if (text === undefined) return false;
     if (!text.trim()) showToast(tr('No text to share.'));
-    else if (action === 'share') await Share.show({ text });
-    else await iosAttachments.exportText(action, text);
+    else if (action === 'share') return (await Share.show({ text })).action === 'shared';
+    else return await iosAttachments.exportText(action, text);
   } catch {
-    showToast(tr('Could not share text.'));
+    if (current()) showToast(tr('Could not share text.'));
   }
-}
-
-export function shareSelection(text: string) {
-  if (!text.trim()) return;
-  return shareBodyMenu(tr('Share or export selection…'), (format) => literalText(text, format));
+  return false;
 }
 
 export function isFinalBody({ first }: HistoryRow) {
@@ -63,7 +73,12 @@ export function isFinalBody({ first }: HistoryRow) {
   );
 }
 
-export function replyShare(bodies: readonly HistoryRow[]) {
+export interface ExportMessage {
+  id: string;
+  rows: readonly HistoryRow[];
+}
+
+export function finalReply(bodies: readonly HistoryRow[]): ExportMessage | undefined {
   const rows = bodies.filter(isFinalBody);
   if (!rows.length) return;
   const turn = historyTurnKey(rows[0].first);
@@ -72,16 +87,47 @@ export function replyShare(bodies: readonly HistoryRow[]) {
     !rows.every((row) => historyTurnKey(row.first) === turn && isCompleteHistoryRow(row))
   )
     return;
-  if (!rows.some((row) => row.text.trim())) return;
+  if (!rows.some((row) => /\S/.test(row.text))) return;
+  return { id: turn, rows };
+}
+
+export function withinPreviewBudget(rows: readonly HistoryRow[]) {
+  let remaining = 16 * 1024;
+  for (const row of rows) {
+    remaining -= row.text.length;
+    if (remaining < 0) return false;
+  }
+  return true;
+}
+
+export function projectReply(rows: readonly HistoryRow[], format: BodyFormat) {
+  return rows
+    .map((row) => projectBody(TextView.parse(row.text).blocks, format))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export function replyShare(
+  reply: ExportMessage,
+  begin: () => () => boolean,
+  preview: (rows: readonly HistoryRow[]) => void,
+) {
   return {
-    id: 'share:' + turn,
-    onSelect: () =>
-      shareBodyMenu(tr('Share or export full reply…'), (format) =>
-        rows
-          .map((row) => projectBody(TextView.parse(row.text).blocks, format))
-          .filter(Boolean)
-          .join('\n\n'),
-      ),
+    id: 'share:' + reply.id,
+    async onSelect() {
+      await shareBodyMenu(
+        tr('Share or export full reply…'),
+        begin(),
+        (format) => projectReply(reply.rows, format),
+        () => preview(reply.rows),
+      );
+    },
+    onSelection(text: string) {
+      if (text.trim())
+        return shareBodyMenu(tr('Share or export selection…'), begin(), (format) =>
+          literalText(text, format),
+        );
+    },
   };
 }
 

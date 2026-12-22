@@ -85,12 +85,11 @@ const distributionInputs = [
   'scripts/rust/migration-lock.mjs',
   'scripts/rust/migrations.lock.json',
 ];
-const bundledSkillInputs = [
+const skillInputs = [
   'skills/maka-generative-ui',
   'skills/maka-plugin-authoring',
   'skills/maka-theme',
 ];
-const skillInputs = [...bundledSkillInputs, 'platform/computer-use/skills'];
 const externalCodexFixture = 'products/maka/cli/tests/support/external_codex_cli.mjs';
 const externalAgentFixture = 'products/maka/terminal-shell/tests/support/external-agent-cli.mjs';
 const desktopInputs = [
@@ -107,13 +106,7 @@ export const productConsumers = [
   'maka-desktop-shell',
   'maka-ui-build',
 ];
-const skillConsumers = [
-  'maka-skills',
-  'maka-skills-native',
-  'maka-cli',
-  'maka-terminal-shell',
-  'maka-computer-use',
-];
+const skillConsumers = ['maka-skills', 'maka-skills-native', 'maka-cli', 'maka-terminal-shell'];
 const distributionConsumers = [
   'maka-cli',
   'maka-desktop-shell',
@@ -160,10 +153,13 @@ export const suites = {
           'scripts/rust/package-ios.mjs',
           'plugins/agent/conversations/navigationTriggers.ts',
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
+          'plugins/shared/userMessagePreview.ts',
           'products/maka/workbench/app/composerCommands.ts',
           'products/maka/workbench/app/history.ts',
+          'products/maka/workbench/app/messageExportSelectionCore.ts',
           'products/maka/workbench/app/promptHistory.ts',
           'products/maka/workbench/app/promptTemplatesCore.ts',
+          'products/maka/workbench/app/queueOrder.ts',
           'products/maka/workbench/app/roomMessage.ts',
           'products/maka/workbench/app/scopedRoots.ts',
           'products/maka/workbench/app/skillMessageCore.ts',
@@ -182,16 +178,7 @@ export const suites = {
   bridge: {
     workspace: 'root',
     packages: ['maka-cli', 'maka-computer-use'],
-    cargoArgs: [
-      '--locked',
-      '-p',
-      'maka-computer-use',
-      '--no-default-features',
-      '--lib',
-      '--test',
-      'integration',
-    ],
-    extraInputs: ['platform/computer-use/skills'],
+    cargoArgs: ['--locked', '-p', 'maka-computer-use', '--no-default-features', '--lib'],
   },
   desktop: {
     workspace: 'root',
@@ -428,7 +415,7 @@ export const suites = {
     cargoArgs: ['--locked', '-p', 'maka-skills-native', '--lib'],
     targetArgs: ['--lib'],
     filter: 'package(=maka-skills-native) & kind(lib)',
-    extraInputs: [...bundledSkillInputs, ...sharedProductContractInputs],
+    extraInputs: [...skillInputs, ...sharedProductContractInputs],
   },
   'windows-ci': {
     workspace: 'root',
@@ -534,10 +521,10 @@ export const suites = {
     filter:
       'package(=maka-computer-use) & kind(lib) & (' +
       [
-        'test(macos::controller::tests::)',
+        'test(browser::steps::tests::)',
         'test(macos::tcc::tests::)',
         'test(system_permission::process::tests::)',
-        'test(desktop::worker::macos::tests::)',
+        'test(desktop::worker::tests::)',
       ].join(' | ') +
       ')',
   },

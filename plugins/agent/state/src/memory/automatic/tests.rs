@@ -195,7 +195,8 @@ fn indexed_guard(db: &Connection, work: &Work) -> Result<Guard, StoreError> {
         &serde_json::to_string(&cut.owner)?,
         &cut.session,
         Some(cut.through_sequence),
-    )?;
+    )
+    .map_err(crate::recall::index::CatchUpError::into_store)?;
     tx.commit()?;
     Ok(Guard {
         cut: cut.clone(),
@@ -616,6 +617,7 @@ fn inherited_memory_resumes_after_a_temporary_executor_without_replaying_history
     external.memory_admission = maka_agent_facts::memory::MemoryAdmission::Excluded;
     external.backend = BackendSpec::Executor {
         selection: maka_agent_facts::executor::Selection {
+            host_root_id: None,
             executor: "external".into(),
             settings: Default::default(),
         },

@@ -139,10 +139,10 @@ define_class!(
     /// there a press on the app's own views was lost. The key window hands such a press on to
     /// the content under it, so this window does too: what the title bar
     /// would only take to make the window key goes to the content's view at
-    /// that point, as do its drags and release. From macOS 27 the strip of
-    /// a hidden title bar over the content (the frame above its content
-    /// layout rectangle) needs it too, where AppKit hits the app's own view
-    /// and still gives the press only to a view that is a key stop.
+    /// that point, as do its drags and release. Hits inside the content (in a
+    /// hidden title bar's strip on macOS 27+) need no special hand-on here
+    /// because every window root accepts first responder (`NshView::acceptsFirstResponder`)
+    /// and answers `false` to `mouseDownCanMoveWindow`.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -222,11 +222,8 @@ impl NshWindow {
     }
 
     /// The content's view under left press `event` when, in this window
-    /// that is not key, AppKit would not give it to the app's own view:
-    /// either a view outside the content that does not accept the first
-    /// mouse (a toolbar the title bar has), or, from macOS 27, the title
-    /// bar's strip over the content (a hidden title bar's), where AppKit
-    /// takes a press for the title bar's own unless its view is a key stop.
+    /// that is not key, AppKit would give it to a view outside the content
+    /// that does not accept the first mouse (a toolbar the title bar has).
     fn title_bar_press_target(&self, event: &NSEvent) -> Option<Retained<NSView>> {
         if self.isKeyWindow() {
             return None;
@@ -237,13 +234,7 @@ impl NshWindow {
         let at = event.locationInWindow();
         // The frame view's superview is none: it takes window points.
         let hit = frame.hitTest(at)?;
-        if hit.isDescendantOf(&content) {
-            // The title bar is the frame above the content layout rectangle.
-            let layout = self.contentLayoutRect();
-            if at.y < layout.origin.y + layout.size.height {
-                return None;
-            }
-        } else if hit.acceptsFirstMouse(Some(event)) {
+        if hit.isDescendantOf(&content) || hit.acceptsFirstMouse(Some(event)) {
             return None;
         }
         content.hitTest(frame.convertPoint_fromView(at, None))
@@ -391,8 +382,7 @@ pub(crate) struct Held {
     resizable: Cell<bool>,
     minimizable: Cell<bool>,
     closable: Cell<bool>,
-    /// The window shows through (`transparent`, or a `backdrop`): nothing
-    /// is painted behind the root.
+    /// Whether the app asked for a transparent window (`transparent`).
     transparent: Cell<bool>,
     /// Its backdrop under the root.
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
@@ -448,9 +438,15 @@ impl Held {
         // `serial` stays: a queued reply may belong to the old app.
     }
 
-    /// Whether nothing is painted behind the root.
-    pub(crate) fn transparent(&self) -> bool {
-        self.transparent.get()
+    /// Whether a backdrop view sits under the root.
+    pub(crate) fn has_backdrop(&self) -> bool {
+        self.backdrop.borrow().is_some()
+    }
+
+    /// Whether nothing is painted behind the root on its container layer
+    /// (`transparent`, or a `backdrop` view sits there instead).
+    pub(crate) fn shows_through(&self) -> bool {
+        self.transparent.get() || self.has_backdrop()
     }
 }
 
@@ -543,6 +539,29 @@ pub(crate) fn visible_container(surface: &Surface) -> Option<Retained<NSView>> {
         .or_else(|| normal().next())
         .or_else(|| windows.values().find(|w| w.window.isVisible()))
         .map(|w| w.container.clone())
+}
+
+/// How far a hidden title bar reaches down window `id`'s root (`ROOT_ID`
+/// for the main window), in points: the strip where an unclaimed press
+/// drags the window (`input::window_drag`). Zero under the system's title
+/// bar.
+pub(crate) fn hidden_title_bar_top(surface: &Surface, id: NodeId) -> f32 {
+    if id == ROOT_ID {
+        return surface.environment.get().title_bar.top.0;
+    }
+    surface
+        .windows
+        .try_borrow()
+        .ok()
+        .and_then(|windows| {
+            let w = windows.get(&id)?;
+            Some(
+                crate::chrome::title_bar_area(&w.held.title_bar, &w.window)
+                    .top
+                    .0,
+            )
+        })
+        .unwrap_or(0.0)
 }
 
 /// How far a hidden title bar reaches down `container` (a container of
@@ -902,11 +921,11 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
 }
 
 pub(crate) fn awaiting_first_frame(surface: &Surface, window: &NSWindow) -> bool {
-    surface.windows.try_borrow().is_ok_and(|windows| {
-        windows
-            .values()
-            .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
-    })
+    surface
+        .windows
+        .borrow()
+        .values()
+        .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
 }
 
 /// The window of root view `root` as a root node id.
@@ -1014,7 +1033,7 @@ fn apply(
         let content_size =
             was_deferred.then(|| window.contentRectForFrameRect(window.frame()).size);
         let hidden = held.title_bar.style.get() == TitleBarStyle::Hidden;
-        window.setStyleMask(style_mask(&StyleInputs {
+        let mask = style_mask(&StyleInputs {
             kind,
             frame: held.frame.get(),
             title_bar_hidden: hidden,
@@ -1022,7 +1041,9 @@ fn apply(
             minimizable: held.minimizable.get(),
             closable: held.closable.get(),
             activate: held.activate.get(),
-        }));
+        });
+        // Only AppKit may change FullScreen, during a full screen transition.
+        window.setStyleMask(mask | (window.styleMask() & NSWindowStyleMask::FullScreen));
         if let Some(size) = content_size {
             window.setContentSize(size);
         }
@@ -1267,6 +1288,46 @@ fn backdrop_of(material: NSVisualEffectMaterial) -> Backdrop {
     }
 }
 
+/// What a window's `transparent` and `backdrop` attributes ask of its
+/// `NSWindow` and the root container's layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowLook {
+    /// `NSWindow.isOpaque`: false only when the window itself is
+    /// `transparent`. `NSVisualEffectView` with `BehindWindow` blends
+    /// through an opaque window on its own, whereas clearing the window
+    /// for a backdrop makes a standard title bar transparent behind the
+    /// traffic lights and title.
+    window_opaque: bool,
+    /// Clear `NSWindow.backgroundColor` to `clearColor` (else keep or
+    /// restore an opaque window background).
+    clear_window_background: bool,
+    /// Paint `surface.background` on the root container's layer behind the
+    /// root (skipped when transparent or covered by a backdrop view).
+    paint_container_background: bool,
+}
+
+fn window_look(transparent: bool, backdrop: Backdrop) -> WindowLook {
+    let has_backdrop = backdrop != Backdrop::None;
+    WindowLook {
+        window_opaque: !transparent,
+        clear_window_background: transparent,
+        paint_container_background: !transparent && !has_backdrop,
+    }
+}
+
+/// Keeps `color` only when it is fully opaque: an embedded surface's
+/// transparent fallback (`rgba(0, 0, 0, 0)`) must never clear an opaque
+/// `NSWindow`'s background color.
+fn opaque_surface_color(color: Option<nsh_core::Color>) -> Option<nsh_core::Color> {
+    color.filter(|c| c.0 & 0xff == 0xff)
+}
+
+/// The opaque `NSWindow` background color for `surface`: its opaque surface
+/// background when it has one, else AppKit's standard window background.
+fn window_background(color: Option<nsh_core::Color>) -> Retained<NSColor> {
+    opaque_surface_color(color).map_or_else(NSColor::windowBackgroundColor, ns_color)
+}
+
 /// The window's background: transparent and its backdrop.
 fn set_look(
     surface: &Surface,
@@ -1276,9 +1337,10 @@ fn set_look(
     transparent: bool,
     backdrop: Backdrop,
 ) {
-    let see_through = transparent || backdrop != Backdrop::None;
-    held.transparent.set(see_through);
-    window.setOpaque(!see_through);
+    let look = window_look(transparent, backdrop);
+    let was_opaque = window.isOpaque();
+    held.transparent.set(transparent);
+    window.setOpaque(look.window_opaque);
     // The root's container: the view the root and the backdrop are in.
     let root = if id == ROOT_ID {
         Some(surface.root.clone())
@@ -1290,16 +1352,17 @@ fn set_look(
             .and_then(|w| w.get(&id).map(|w| w.view.clone()))
     };
     let container = root.as_ref().and_then(|r| crate::view::superview(r.ns()));
-    if see_through {
+    if look.clear_window_background {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
-        if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
-            crate::surface::quiet(|| layer.setBackgroundColor(None));
-        }
-    } else if let Some(color) = surface.background.get() {
-        window.setBackgroundColor(Some(&ns_color(color)));
-        if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
-            crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
-        }
+    } else {
+        window.setBackgroundColor(Some(&window_background(surface.background.get())));
+    }
+    if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
+        let cg = look
+            .paint_container_background
+            .then(|| opaque_surface_color(surface.background.get()).map(crate::text::cg_color))
+            .flatten();
+        crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
     }
     let mut effect = held.backdrop.borrow_mut();
     match (material(backdrop), container) {
@@ -1335,6 +1398,9 @@ fn set_look(
                 view.removeFromSuperview();
             }
         }
+    }
+    if was_opaque != look.window_opaque && window.isVisible() {
+        window.invalidateShadow();
     }
 }
 
@@ -1406,6 +1472,94 @@ fn apply_waiting(surface: &Rc<Surface>) {
     }
 }
 
+/// Computes the resized frame for `WindowRequest::SetContentSize`.
+///
+/// Only axes explicitly requested (`Some`) are resized and clamped. When height
+/// is requested, the height is clamped to `[min_h, max_h]` and to the screen's
+/// `visibleFrame` height (without violating `min_h` on very short screens). The
+/// top-left corner stays anchored whenever the resized window fits above
+/// `visible.origin.y`; otherwise `origin.y` shifts upward smoothly into
+/// `[visible.origin.y, (visible_top - height).max(visible.origin.y)]` so the
+/// bottom of the window (such as QuickFooter) stays visible above the Dock.
+fn clamp_content_resize_frame(
+    current: NSRect,
+    requested_width: Option<f64>,
+    requested_height: Option<f64>,
+    min_size: NSSize,
+    max_size: NSSize,
+    visible: Option<NSRect>,
+) -> NSRect {
+    let min_w = if min_size.width.is_finite() && min_size.width > 0.0 {
+        min_size.width
+    } else {
+        0.0
+    };
+    let min_h = if min_size.height.is_finite() && min_size.height > 0.0 {
+        min_size.height
+    } else {
+        0.0
+    };
+    let max_w = if max_size.width.is_finite() && max_size.width > 0.0 {
+        max_size.width.max(min_w)
+    } else {
+        f64::INFINITY
+    };
+    let max_h = if max_size.height.is_finite() && max_size.height > 0.0 {
+        max_size.height.max(min_h)
+    } else {
+        f64::INFINITY
+    };
+
+    let width = match requested_width {
+        Some(req_w) => {
+            let safe_w = if req_w.is_finite() && req_w >= 0.0 {
+                req_w
+            } else {
+                current.size.width.max(0.0)
+            };
+            safe_w.clamp(min_w, max_w)
+        }
+        None => current.size.width,
+    };
+
+    let (height, origin_y) = match requested_height {
+        Some(req_h) => {
+            let safe_h = if req_h.is_finite() && req_h >= 0.0 {
+                req_h
+            } else {
+                current.size.height.max(0.0)
+            };
+            let mut height = safe_h.clamp(min_h, max_h);
+            let top = current.origin.y + current.size.height;
+            let origin_y = if let Some(visible) = visible
+                && visible.origin.y.is_finite()
+                && visible.size.height.is_finite()
+                && visible.size.height > 0.0
+            {
+                if visible.size.height >= min_h {
+                    height = height.min(visible.size.height);
+                } else {
+                    height = min_h;
+                }
+                let visible_top = visible.origin.y + visible.size.height;
+                let desired_y = top - height;
+                let max_y = (visible_top - height).max(visible.origin.y);
+                desired_y.clamp(visible.origin.y, max_y)
+            } else {
+                // Cocoa's origin is the bottom left corner: the top left stays anchored.
+                top - height
+            };
+            (height, origin_y)
+        }
+        None => (current.size.height, current.origin.y),
+    };
+
+    NSRect::new(
+        NSPoint::new(current.origin.x, origin_y),
+        NSSize::new(width, height),
+    )
+}
+
 /// Carries out `request` to window `id`.
 fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
     let Some(window) = window_of(surface, id) else {
@@ -1442,13 +1596,39 @@ fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
             if let Some(height) = height {
                 content.size.height = f64::from(height.0);
             }
-            let size = window.frameRectForContentRect(content).size;
-            // Cocoa's origin is the bottom left corner: the top left stays.
-            let origin = NSPoint::new(
-                frame.origin.x,
-                frame.origin.y + frame.size.height - size.height,
+            let requested = window.frameRectForContentRect(content).size;
+            let frame_limit = |size: NSSize| {
+                window
+                    .frameRectForContentRect(NSRect::new(NSPoint::new(0.0, 0.0), size))
+                    .size
+            };
+            let min_size = frame_limit(window.contentMinSize());
+            let max_content = window.contentMaxSize();
+            let max_width =
+                if max_content.width.is_finite() && max_content.width < f64::from(f32::MAX) {
+                    frame_limit(NSSize::new(max_content.width, 0.0)).width
+                } else {
+                    f64::INFINITY
+                };
+            let max_height =
+                if max_content.height.is_finite() && max_content.height < f64::from(f32::MAX) {
+                    frame_limit(NSSize::new(0.0, max_content.height)).height
+                } else {
+                    f64::INFINITY
+                };
+            let visible = window
+                .screen()
+                .or_else(|| NSScreen::mainScreen(mtm))
+                .map(|screen| screen.visibleFrame());
+            let target = clamp_content_resize_frame(
+                frame,
+                width.map(|_| requested.width),
+                height.map(|_| requested.height),
+                min_size,
+                NSSize::new(max_width, max_height),
+                visible,
             );
-            window.setFrame_display(NSRect::new(origin, size), true);
+            window.setFrame_display(target, true);
         }
         WindowRequest::SetPlacement(placement) => {
             with_target_watch(surface, id, |watch| {
@@ -1479,7 +1659,6 @@ fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
 /// `id` is ordered out, one in full screen once it has left full screen
 /// ([`crate::window_state::hide`]), so its space does not stay behind.
 pub(crate) fn hide(surface: &Surface, id: NodeId, window: &NSWindow) {
-    crate::input::window_hidden(surface, id);
     if let Some(w) = surface.windows.borrow().get(&id) {
         w.showing.set(Showing::Done);
     }
@@ -2537,6 +2716,18 @@ fn main_close_press(surface: &Surface, reason: CloseReason) -> bool {
     if held.pending_close.get().is_some() {
         return false;
     }
+    // The engine thread is gone, so it cannot emit Quit or answer a confirm.
+    // Close on the main thread anyway: a last window must end the process
+    // here, including when close would only have hidden a live engine.
+    if !surface.engine_running() {
+        let key = surface.key();
+        held.pending_close.set(Some((held.serial.get(), true)));
+        DispatchQueue::main().exec_async(move || {
+            let _ = crate::app::close_main_window(key);
+            crate::app::engine_thread_lost();
+        });
+        return false;
+    }
     if crate::app::ask_main_window_quit(surface.key(), held.close_on_press.get()) {
         return false;
     }
@@ -2560,8 +2751,6 @@ fn main_close_press(surface: &Surface, reason: CloseReason) -> bool {
         });
     });
     if !sent.get() {
-        // No app to decide against closing: `closeOnPress` is the app's say.
-        held.pending_close.set(Some((serial, true)));
         // Out of windowShouldClose: before the close's own callbacks run.
         DispatchQueue::main().exec_async(move || complete_close(key, serial));
     } else if close {
@@ -2846,14 +3035,17 @@ pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&objc2_app_ki
 /// root, as the main window does behind its root, but for those that show
 /// through.
 pub(crate) fn set_background(surface: &Surface, color: nsh_core::Color) {
-    let ns = ns_color(color);
+    let ns = window_background(Some(color));
+    let cg = opaque_surface_color(Some(color)).map(crate::text::cg_color);
     let Ok(windows) = surface.windows.try_borrow() else {
         return;
     };
     for w in windows.values().filter(|w| !w.held.transparent.get()) {
         w.window.setBackgroundColor(Some(&ns));
-        if let Some(layer) = w.container.layer() {
-            crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
+        if !w.held.has_backdrop()
+            && let Some(layer) = w.container.layer()
+        {
+            crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
         }
     }
 }
@@ -2995,27 +3187,19 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
             let (key, id) = *self.ivars();
-            let (blur, pointer_id) = Surface::with_key(key)
-                .map(|surface| {
-                    (
-                        pending_blur(&surface, id),
-                        crate::input::pointer_id_for_root(&surface, id),
-                    )
-                })
-                .unwrap_or((None, None));
+            let Some(surface) = Surface::with_key(key) else {
+                return;
+            };
+            let Some(blur) = pending_blur(&surface, id) else {
+                return;
+            };
             // After AppKit picked the next key window.
             DispatchQueue::main().exec_async(move || {
                 crate::popup::resign_key_unfocused();
-                let surface = Surface::with_key(key);
-                if let (Some(surface), Some(pointer_id)) = (surface.as_ref(), pointer_id) {
-                    crate::input::cancel_resigned_pointer(surface, id, pointer_id);
+                if let Some(surface) = Surface::with_key(key) {
+                    resigned_key(&surface, blur);
                 }
-                if let Some(blur) = blur {
-                    if let Some(surface) = surface.as_ref() {
-                        resigned_key(surface, blur);
-                    }
-                    crate::app::sync_window_active(key);
-                }
+                crate::app::sync_window_active(key);
             });
         }
     }
@@ -3321,6 +3505,66 @@ mod tests {
     }
 
     #[test]
+    fn window_look_keeps_backdrop_windows_opaque_and_clears_only_the_container() {
+        assert_eq!(
+            window_look(false, Backdrop::None),
+            WindowLook {
+                window_opaque: true,
+                clear_window_background: false,
+                paint_container_background: true,
+            }
+        );
+        for backdrop in [
+            Backdrop::Window,
+            Backdrop::Sidebar,
+            Backdrop::Popover,
+            Backdrop::Hud,
+        ] {
+            assert_eq!(
+                window_look(false, backdrop),
+                WindowLook {
+                    window_opaque: true,
+                    clear_window_background: false,
+                    paint_container_background: false,
+                },
+                "{backdrop:?} without transparent"
+            );
+            assert_eq!(
+                window_look(true, backdrop),
+                WindowLook {
+                    window_opaque: false,
+                    clear_window_background: true,
+                    paint_container_background: false,
+                },
+                "{backdrop:?} with transparent"
+            );
+        }
+        assert_eq!(
+            window_look(true, Backdrop::None),
+            WindowLook {
+                window_opaque: false,
+                clear_window_background: true,
+                paint_container_background: false,
+            }
+        );
+    }
+
+    #[test]
+    fn opaque_surface_color_rejects_transparent_fallbacks() {
+        assert_eq!(opaque_surface_color(None), None);
+        assert_eq!(
+            opaque_surface_color(Some(nsh_core::Color::rgba(0, 0, 0, 0))),
+            None
+        );
+        assert_eq!(
+            opaque_surface_color(Some(nsh_core::Color::rgba(255, 255, 255, 128))),
+            None
+        );
+        let solid = nsh_core::Color::rgba(10, 10, 10, 255);
+        assert_eq!(opaque_surface_color(Some(solid)), Some(solid));
+    }
+
+    #[test]
     fn focus_takes_the_keyboard_where_show_asks_for_it() {
         // An inactive app, in front of the user, the window one that
         // activates it: `focus()` takes the keyboard, `show()` asks.
@@ -3598,5 +3842,142 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_leaves_unrequested_axes_untouched() {
+        let visible = NSRect::new(NSPoint::new(0.0, 40.0), NSSize::new(1440.0, 835.0));
+        // Even if the window currently extends below visible.origin.y, a width-only
+        // resize (height = None) must never alter height or origin.y.
+        let current = NSRect::new(NSPoint::new(380.0, 10.0), NSSize::new(680.0, 400.0));
+        let width_only = clamp_content_resize_frame(
+            current,
+            Some(520.0),
+            None,
+            NSSize::new(200.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(visible),
+        );
+        assert_eq!(width_only.origin.x, 380.0);
+        assert_eq!(width_only.origin.y, 10.0);
+        assert_eq!(width_only.size.width, 520.0);
+        assert_eq!(width_only.size.height, 400.0);
+
+        // Height-only resize (width = None) must preserve current width.
+        let height_only = clamp_content_resize_frame(
+            NSRect::new(NSPoint::new(380.0, 400.0), NSSize::new(720.0, 300.0)),
+            None,
+            Some(420.0),
+            NSSize::new(200.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(visible),
+        );
+        assert_eq!(height_only.size.width, 720.0);
+        assert_eq!(height_only.size.height, 420.0);
+        assert_eq!(height_only.origin.y, 280.0);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_keeps_top_anchored_when_space_is_ample() {
+        let visible = NSRect::new(NSPoint::new(0.0, 40.0), NSSize::new(1440.0, 835.0));
+        let current = NSRect::new(NSPoint::new(380.0, 400.0), NSSize::new(680.0, 300.0));
+        // top = 700, visible = [40, 875] -> 480 fits cleanly below top.
+        let result = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(480.0),
+            NSSize::new(200.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(visible),
+        );
+        assert_eq!(result.origin.x, 380.0);
+        assert_eq!(result.size.width, 680.0);
+        assert_eq!(result.size.height, 480.0);
+        assert_eq!(result.origin.y + result.size.height, 700.0);
+        assert_eq!(result.origin.y, 220.0);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_shifts_up_smoothly_at_bottom_to_preserve_full_height() {
+        let visible = NSRect::new(NSPoint::new(0.0, 48.0), NSSize::new(1440.0, 820.0));
+        let current = NSRect::new(NSPoint::new(380.0, 240.0), NSSize::new(680.0, 260.0));
+        // top = 500, requested height = 560 -> keeping top would put bottom at -60 (< 48).
+        // Shifting origin.y up to visible.origin.y (48) preserves the full 560pt height
+        // (so QuickFooter is not clipped) while staying inside visible_top (868).
+        let result = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(560.0),
+            NSSize::new(0.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(visible),
+        );
+        assert_eq!(result.size.height, 560.0);
+        assert_eq!(result.origin.y, 48.0);
+        assert!(result.origin.y + result.size.height <= visible.origin.y + visible.size.height);
+
+        // When requested height exceeds the entire visible screen height, clamp to visible height.
+        let capped = clamp_content_resize_frame(
+            current,
+            None,
+            Some(1400.0),
+            NSSize::new(0.0, 100.0),
+            NSSize::new(f64::INFINITY, f64::INFINITY),
+            Some(visible),
+        );
+        assert_eq!(capped.size.height, 820.0);
+        assert_eq!(capped.origin.y, 48.0);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_preserves_min_height_on_screen_shorter_than_min() {
+        // Screen visible height (150) is smaller than min_h (220): must keep min_h
+        // without jumping or collapsing below min_h, and never panic on clamp bounds.
+        let short_visible = NSRect::new(NSPoint::new(0.0, 40.0), NSSize::new(1280.0, 150.0));
+        let current = NSRect::new(NSPoint::new(300.0, 50.0), NSSize::new(680.0, 140.0));
+        let result = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(400.0),
+            NSSize::new(200.0, 220.0),
+            NSSize::new(680.0, 560.0),
+            Some(short_visible),
+        );
+        assert_eq!(result.size.height, 220.0);
+        assert_eq!(result.origin.y, 40.0);
+
+        // NaN / negative inputs must remain finite and respect min_h.
+        let safe = clamp_content_resize_frame(
+            current,
+            Some(f64::NAN),
+            Some(-50.0),
+            NSSize::new(200.0, 220.0),
+            NSSize::new(680.0, 560.0),
+            Some(short_visible),
+        );
+        assert!(safe.size.width.is_finite() && safe.size.width >= 200.0);
+        assert_eq!(safe.size.height, 220.0);
+        assert!(safe.origin.y.is_finite());
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_supports_negative_secondary_display_coordinates() {
+        // Secondary display positioned below/left of primary display in Cocoa coordinates.
+        let secondary = NSRect::new(NSPoint::new(-1440.0, -900.0), NSSize::new(1440.0, 860.0));
+        let current = NSRect::new(NSPoint::new(-1060.0, -650.0), NSSize::new(680.0, 250.0));
+        // top = -400, requested height = 560 -> desired_y = -960 (< -900), shifts up to -900.
+        let result = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(560.0),
+            NSSize::new(200.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(secondary),
+        );
+        assert_eq!(result.origin.x, -1060.0);
+        assert_eq!(result.size.height, 560.0);
+        assert_eq!(result.origin.y, -900.0);
+        assert_eq!(result.origin.y + result.size.height, -340.0);
+        assert!(result.origin.y + result.size.height <= secondary.origin.y + secondary.size.height);
     }
 }

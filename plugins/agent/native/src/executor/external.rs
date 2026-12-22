@@ -50,8 +50,12 @@ const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
 const SESSION_TITLE_VERSION: u32 = 7;
-pub(crate) use history::Inputs;
-pub(crate) use tools::{HostEffects, HostTools};
+pub(crate) use attachments::{
+    MaterializedFile, Materials, append_file_summary, prepare as prepare_attachments,
+    remove_materialized_dir,
+};
+pub(crate) use history::{HistoryDelivery, Inputs};
+pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 
 /// Observation addresses from the original runtime acknowledgement. None is a
 /// permission to submit another prompt or reconstruct a lost process owner.
@@ -1022,6 +1026,150 @@ impl External {
             .await
             .map_err(|e| Error::Provider(e.to_string()))?;
         endpoint.bind(tools, directory)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "remote turn binds scratch cwd, remote MCP proxy, output sink, steering queue, and isolated TaskOwner"
+    )]
+    pub(crate) async fn execute_remote(
+        self: &Arc<Self>,
+        source_root: &str,
+        session_id: &str,
+        runtime_name: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        launch_cwd: &str,
+        message: String,
+        instructions: Option<String>,
+        images: Vec<Value>,
+        files: Vec<Value>,
+        proxy: tools::RemoteToolProxy,
+        output: Arc<dyn OutputSink>,
+        steering_notify: Arc<tokio::sync::Notify>,
+        steering_queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        isolated: maka_process::isolated::TaskOwner,
+        cancellation: CancellationToken,
+    ) -> Result<Outcome, Error> {
+        let runtime = self.require_runtime(Some(runtime_name))?;
+        let config = &self.commands[&runtime];
+        let conversation_key = format!("remote:{source_root}:{session_id}");
+        let endpoint = mcp::Endpoint::open(conversation_key.clone()).await?;
+        endpoint.local_addr().await?;
+        let mcp_dir = isolated.inputs().join("mcp");
+        tokio::fs::create_dir_all(&mcp_dir)
+            .await
+            .map_err(|e| Error::Provider(e.to_string()))?;
+        let bridge = endpoint.bind_remote(proxy, mcp_dir)?;
+        let command_basis = runtime::command_basis(config, launch_cwd)?;
+        let synthetic_request = Request {
+            task_id: maka_agent_facts::durable::ExternalTaskId::new(),
+            language: maka_agent_facts::language::Language::default(),
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: conversation_key.clone(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+                turn_id: Uuid::new_v4().to_string(),
+            },
+            conversation_key: conversation_key.clone(),
+            content: maka_agent_facts::input::MessageInput {
+                preparation: Vec::new(),
+                text: message.clone(),
+                display_text: None,
+                attachments: None,
+                quotes: None,
+                directory_references: None,
+                inline_references: None,
+                stage_context: None,
+                turn_recommendations: None,
+            },
+            cwd: launch_cwd.to_owned(),
+            instructions: instructions.clone(),
+            settings: maka_agent_facts::executor::Settings {
+                model: model.clone(),
+                thinking_level: effort
+                    .as_deref()
+                    .and_then(|e| maka_agent_facts::executor::Effort::try_from(e.to_owned()).ok()),
+                runtime: Some(runtime_name.to_owned()),
+            },
+        };
+        struct EphemeralBinding(CancellationToken);
+        impl TaskBinding for EphemeralBinding {
+            fn observation_retired(&self) -> CancellationToken {
+                self.0.clone()
+            }
+            fn owner_stop(&self) -> CancellationToken {
+                self.0.clone()
+            }
+            fn admitted_steering_batches(&self) -> BoxFuture<'_, Result<u64, Error>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn stop_requested(&self) -> BoxFuture<'_, Result<bool, Error>> {
+                let cancelled = self.0.is_cancelled();
+                Box::pin(async move { Ok(cancelled) })
+            }
+            fn closed(&self, _outcome: Outcome) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn cleanup(&self, _cleanup: OperationCleanup) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn bound(&self, _binding: NativeBinding) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let binding: Arc<dyn TaskBinding> = Arc::new(EphemeralBinding(cancellation.clone()));
+        let mut journal = journal::ProtocolSession::load(
+            self.sessions.clone(),
+            &synthetic_request,
+            binding,
+            command_basis,
+            &isolated,
+            cancellation.clone(),
+        )
+        .await?;
+        let mut steering =
+            steering::Steering::remote(cancellation.clone(), steering_notify, steering_queue);
+        let mut native_request = serde_json::json!({
+            "kind": "execute",
+            "runtime": runtime_name,
+            "cwd": launch_cwd,
+            "remote": true,
+            "message": message,
+            "images": images,
+            "files": files,
+            "tools": bridge.definitions(),
+        })
+        .as_object()
+        .expect("remote worker request")
+        .clone();
+        if let Some(model) = model.as_deref() {
+            native_request.insert("model".into(), model.into());
+        }
+        if let Some(effort) = effort.as_deref() {
+            native_request.insert("effort".into(), effort.into());
+        }
+        if let Some(instructions) = instructions.as_deref() {
+            native_request.insert("instructions".into(), instructions.into());
+        }
+        if let Some(resume) = journal.native_session() {
+            native_request.insert("resume".into(), resume.into());
+        }
+        let result = runtime::execute(
+            runtime,
+            self,
+            launch_cwd,
+            native_request.into(),
+            &mut journal,
+            output,
+            bridge.clone(),
+            &mut steering,
+            None,
+            isolated,
+        )
+        .await;
+        let _ = bridge.close().await;
+        let _ = endpoint.finish().await;
+        result
     }
     pub async fn remove_sessions(&self, sessions: &[String]) -> Result<(), String> {
         let selected = self
@@ -2254,7 +2402,18 @@ mod probe_swr_tests {
             .await
             .unwrap();
         assert!(refreshing);
-        assert!(vals.is_empty());
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "model-5");
+        let (updated, refreshing, _) = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!refreshing);
+        assert_eq!(updated[0]["models"]["models"][0]["id"], "new-model");
         let usage = ext2
             .usage_limits(
                 env.cwd.clone(),

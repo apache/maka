@@ -50,7 +50,7 @@ function dependencies(native) {
 const bridge = dependencies(false);
 assert(bridge.has('maka-computer-use'), 'bridge build must retain Computer Use');
 for (const name of [
-  'cua-driver-sdk',
+  'cua-driver-core',
   'platform-linux',
   'platform-macos',
   'platform-windows',
@@ -59,7 +59,7 @@ for (const name of [
   assert(!bridge.has(name), `bridge build must not compile native desktop dependency: ${name}`);
 
 const native = dependencies(true);
-assert(native.has('cua-driver-sdk'), 'default CLI build must retain the native SDK');
+assert(native.has('cua-driver-core'), 'default CLI build must retain the native driver');
 const platform = { linux: 'platform-linux', darwin: 'platform-macos', win32: 'platform-windows' }[
   process.platform
 ];

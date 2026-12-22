@@ -31,9 +31,10 @@
 //! other, none moved by a transform or made on its own) is not walked whole
 //! for each scroll: culling notes its children's tops and bottoms and which
 //! of them are made, and looks only at those within reach of its viewport
-//! and those made ([`Column`]). What may move the content or make views
-//! elsewhere (an op, a layout, a frame set) raises `cull_epoch`, and the
-//! columns are found again.
+//! and those made ([`Column`]). Each cached column is invalidated locally
+//! when that parent's child list or a direct child's culling-relevant state
+//! changes, so unrelated ops or relayouts elsewhere in the tree keep the
+//! cached column intact.
 //!
 //! Culled views have frames as made ones do, which `onLayout` and
 //! `measure()` read, and keep them as made ones do while nothing in them is
@@ -75,7 +76,8 @@ const LEAD_MAX: f32 = 8.0;
 /// [`Column`]: fewer are walked as quickly.
 const COLUMN_MIN: usize = 64;
 
-/// A parent's children as culling found them, as of a `cull_epoch`.
+/// A parent's children as culling found them, invalidated locally on
+/// structural or direct-child changes.
 pub(super) enum Column {
     /// Not one below/beside the other, or one of them shows or is made on its
     /// own: walked whole.
@@ -124,7 +126,36 @@ const RECLAIM_MAX_NODES: usize = 200;
 /// How high a placeholder is until rows rendered beside it give its size.
 const PLACEHOLDER_HEIGHT: f32 = 44.0;
 
+/// How a parent lays out the rows rendered beside its placeholders
+/// ([`Core::size_placeholders`]).
+#[derive(Clone, Copy)]
+enum Rendered {
+    /// In its flow, this wide and high on average.
+    Flow(f32, f32),
+    /// All placed absolutely.
+    Placed,
+}
+
 impl<M: TextEngine> Core<M> {
+    /// Invalidates the cached [`Column`] for `parent`, if any.
+    #[inline]
+    pub(super) fn invalidate_column(&mut self, parent: Key) {
+        if !self.columns.is_empty() {
+            self.columns.remove(&parent);
+        }
+    }
+
+    /// Invalidates the cached [`Column`] for `key`'s parent, if any.
+    #[inline]
+    pub(super) fn invalidate_parent_column(&mut self, key: Key) {
+        if !self.columns.is_empty() {
+            let parent = self.nodes[key as usize].parent;
+            if parent != NO_KEY {
+                self.columns.remove(&parent);
+            }
+        }
+    }
+
     /// The scroll view that culls the children of `parent` (`parent`
     /// itself, or the nearest scroll view around it), when there is one.
     pub(super) fn cull_scope(&self, parent: Key) -> Option<Key> {
@@ -276,6 +307,12 @@ impl<M: TextEngine> Core<M> {
             frame,
         } = self.frame_geometry(key, layout, &unrounded, origin, ratio, true);
         let frame = if hidden {
+            // As `Core::emit_frames_in` does for a made cell: a cell waiting
+            // to be made (`pace.rs`) gets its views' frames back when its
+            // list places it.
+            if self.nodes[key as usize].kind == Kind::Cell {
+                self.nodes[key as usize].relaid = true;
+            }
             Bounds::default()
         } else {
             // A scroll view's content size, sent with the frame when it is
@@ -294,13 +331,21 @@ impl<M: TextEngine> Core<M> {
         };
         let node = &mut self.nodes[key as usize];
         if node.frame != frame {
-            let resized = node.frame.size != frame.size;
-            let has_fractions = node.view_style.transform.has_fractions();
+            let (resized, has_fractions, parent, id, has_layout_event) = (
+                node.frame.size != frame.size,
+                node.view_style.transform.has_fractions(),
+                node.parent,
+                node.id,
+                node.events.contains(EventKind::Layout),
+            );
             node.frame = frame;
             self.cull_epoch += 1;
-            if node.events.contains(EventKind::Layout) {
+            if parent != NO_KEY {
+                self.invalidate_column(parent);
+            }
+            if has_layout_event {
                 self.events.push(crate::element::JsEvent::Event(
-                    node.id,
+                    id,
                     EventKind::Layout,
                     crate::ops::EventPayload::Layout(frame),
                 ));
@@ -360,6 +405,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.culls_content = enabled;
+        self.columns.clear();
         // Off: what is culled is made. On again: what went far away while
         // it was off is given up (the scroll views stay in `culling`).
         if !self.culling.is_empty() {
@@ -450,14 +496,12 @@ impl<M: TextEngine> Core<M> {
             self.cull_settled_reclaim_epoch = self.reclaim_epoch;
             self.cull_settled_holders.clear();
             self.cull_settled_holders.extend_from_slice(&holders);
-            if self.columns_epoch == self.cull_epoch {
-                for column in self.columns.values_mut() {
-                    if let Column::Stacked {
-                        made, active_made, ..
-                    } = column
-                    {
-                        *active_made = *made;
-                    }
+            for column in self.columns.values_mut() {
+                if let Column::Stacked {
+                    made, active_made, ..
+                } = column
+                {
+                    *active_made = *made;
                 }
             }
         }
@@ -476,7 +520,7 @@ impl<M: TextEngine> Core<M> {
             // In a long column/row, walk only the disjoint ranges of active
             // made children outside `far` and children within reach of `far`.
             let walk = self.column_walk(parent, (px, py), (ex, ey), far, scroll_horizontal);
-            if self.columns_epoch == self.cull_epoch
+            if matches!(walk, ColumnWalk::Ranges { .. })
                 && let Some(Column::Stacked { made, .. }) = self.columns.get(&parent)
             {
                 let p = &mut self.nodes[parent as usize];
@@ -691,13 +735,12 @@ impl<M: TextEngine> Core<M> {
         if !self.culls_content || self.nodes[parent as usize].children.len() < COLUMN_MIN {
             return ColumnWalk::Full;
         }
-        if self.columns_epoch != self.cull_epoch {
-            self.columns.clear();
-            self.columns_epoch = self.cull_epoch;
-        }
         if !self.columns.contains_key(&parent) {
             let column = self.find_column(parent, scroll_horizontal);
             self.columns.insert(parent, column);
+        } else {
+            #[cfg(all(test, debug_assertions))]
+            self.debug_verify_column(parent, scroll_horizontal);
         }
         let Some(Column::Stacked {
             horizontal,
@@ -799,6 +842,53 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    /// Verifies in debug tests that the cached [`Column`] for `parent` matches
+    /// a fresh scan of `parent`'s children.
+    #[cfg(all(test, debug_assertions))]
+    fn debug_verify_column(&self, parent: Key, scroll_horizontal: bool) {
+        let cached = self.columns.get(&parent).expect("column just populated");
+        let fresh = self.find_column(parent, scroll_horizontal);
+        match (cached, &fresh) {
+            (Column::Walked, Column::Walked) => {}
+            (
+                Column::Stacked {
+                    horizontal: ch,
+                    starts: cs,
+                    ends: ce,
+                    made: cm,
+                    active_made: cam,
+                },
+                Column::Stacked {
+                    horizontal: fh,
+                    starts: fs,
+                    ends: fe,
+                    made: fm,
+                    ..
+                },
+            ) => {
+                debug_assert_eq!(ch, fh, "cached column axis diverged for parent {parent}");
+                debug_assert_eq!(cs, fs, "cached column starts diverged for parent {parent}");
+                debug_assert_eq!(ce, fe, "cached column ends diverged for parent {parent}");
+                if fm.0 < fm.1 {
+                    debug_assert!(
+                        cm.0 <= fm.0 && cm.1 >= fm.1,
+                        "cached column made {cm:?} missed created span {fm:?} for parent {parent}"
+                    );
+                }
+                let children = &self.nodes[parent as usize].children;
+                for (i, &child) in children.iter().enumerate() {
+                    if self.nodes[child as usize].created && !self.cull_settled.contains(&child) {
+                        debug_assert!(
+                            cam.0 <= i && i < cam.1,
+                            "cached column active_made {cam:?} missed active created child {i} for parent {parent}"
+                        );
+                    }
+                }
+            }
+            _ => panic!("cached column variant diverged for parent {parent}"),
+        }
+    }
+
     /// Updates `made` and `active_made` for a [`Column::Stacked`] parent after
     /// its walked ranges and settle pass finish.
     fn note_column_made(
@@ -808,9 +898,6 @@ impl<M: TextEngine> Core<M> {
         last: usize,
         ranges: &[(usize, usize)],
     ) {
-        if self.columns_epoch != self.cull_epoch {
-            return;
-        }
         if !matches!(self.columns.get(&parent), Some(Column::Stacked { .. })) {
             return;
         }
@@ -961,7 +1048,8 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         cx.deferred = false;
-        if !std::mem::take(&mut cx.estimated) {
+        let estimated_at = std::mem::take(&mut cx.estimated_at);
+        if estimated_at == 0 {
             return;
         }
         cx.cache = None;
@@ -973,11 +1061,17 @@ impl<M: TextEngine> Core<M> {
         // a final layout, laid out again with the rest.
         let attachments =
             !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
+        let commit_seq = self.measure_cache.commit_seq;
         let measure = super::leaf_measure(&self.text_engine, &mut self.measure_cache);
         if attachments || !self.layout.measures_as_before(layout, measure) {
             self.layout.mark_dirty(layout);
             self.needs_layout = true;
-            self.resize_settling = true;
+            // Only an estimate committed in an earlier batch was shown on
+            // screen; a brand-new text held back and realized in the same
+            // commit must not anchor against Round 1's transient estimate.
+            if estimated_at < commit_seq {
+                self.resize_settling = true;
+            }
         }
     }
 
@@ -1170,6 +1264,9 @@ impl<M: TextEngine> Core<M> {
         // The overlays in it go out of the view, shown or not.
         self.queue_overlays_in(key, true);
         for &k in order.iter().rev() {
+            if !self.columns.is_empty() {
+                self.columns.remove(&k);
+            }
             let node = &mut self.nodes[k as usize];
             node.created = false;
             node.culled = true;
@@ -1187,6 +1284,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.cull_reclaim_order = order;
         self.cull_reclaim_stack = stack;
+        if !self.cull_walking {
+            self.invalidate_parent_column(key);
+        }
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
     }
@@ -1199,7 +1299,10 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.placeholder = true;
-        self.placeholders.push((key, node.id, None));
+        let id = node.id;
+        let born = self.measure_cache.commit_seq;
+        self.placeholders.push((key, id, None));
+        self.placeholder_born.insert(id, born);
         if let Some(layout) = node.layout {
             let mut style = self.layout.style(layout).clone();
             style.size.height = taffy::Dimension::length(PLACEHOLDER_HEIGHT);
@@ -1248,9 +1351,29 @@ impl<M: TextEngine> Core<M> {
         });
     }
 
+    /// Whether placeholder `id` was created in an earlier commit and
+    /// therefore had its estimated height shown before being replaced.
+    /// Removes the record as the placeholder is torn down.
+    pub(super) fn take_placeholder_from_earlier_commit(&mut self, id: crate::NodeId) -> bool {
+        self.placeholder_born
+            .remove(&id)
+            .is_none_or(|born| born < self.measure_cache.commit_seq)
+    }
+
     /// Sizes each placeholder as the rows rendered beside it are on
     /// average (as lists estimate rows not measured); whether any changed
     /// (then laid out again).
+    ///
+    /// A placeholder stands in the flow of its parent for its row. Rows
+    /// placed absolutely (the window a virtualized view renders of a long
+    /// list) leave no flow to estimate them in: their placeholders would
+    /// stack at the top of the parent, far from where their rows go, and
+    /// a viewport scrolled away from there would never ask for them. A
+    /// placeholder whose rendered siblings are all absolutely placed asks
+    /// for its row now instead. A virtualized view hands its `each` only
+    /// the rows near its viewport, so that makes a few rows; an `each` of
+    /// a whole long list placed absolutely makes all its rows at once, as
+    /// without culling.
     ///
     /// Rows that share the room their placeholders leave them (a row of
     /// views that grow into it) are sized by them in turn: sized 8, the
@@ -1260,8 +1383,9 @@ impl<M: TextEngine> Core<M> {
     /// layout, and culling, which waits for placeholders to settle
     /// (`Core::commit_round`), would never look.
     pub(super) fn size_placeholders(&mut self) -> bool {
-        let mut sizes: Vec<(Key, Option<(f32, f32)>)> = Vec::new();
+        let mut sizes: Vec<(Key, Option<Rendered>)> = Vec::new();
         let mut changed = false;
+        let mut settle_anchor = false;
         let mut i = 0;
         while i < self.placeholders.len() {
             let (key, id, before) = self.placeholders[i];
@@ -1272,6 +1396,7 @@ impl<M: TextEngine> Core<M> {
                 .is_some_and(|n| n.id == id && n.placeholder)
             {
                 self.rust_rows.remove(&id);
+                self.placeholder_born.remove(&id);
                 self.placeholders.swap_remove(i);
                 continue;
             }
@@ -1290,8 +1415,13 @@ impl<M: TextEngine> Core<M> {
                     size
                 }
             };
-            let Some((width, height)) = size else {
-                continue;
+            let (width, height) = match size {
+                Some(Rendered::Flow(width, height)) => (width, height),
+                Some(Rendered::Placed) => {
+                    self.ask_row(key);
+                    continue;
+                }
+                None => continue,
             };
             let style = self.layout.style(layout);
             let settled = |size: taffy::Size<taffy::Dimension>| {
@@ -1313,20 +1443,29 @@ impl<M: TextEngine> Core<M> {
             };
             self.layout.set_style(layout, style);
             changed = true;
+            settle_anchor |= self
+                .placeholder_born
+                .get(&id)
+                .is_none_or(|&born| born < self.measure_cache.commit_seq);
         }
         if changed {
             self.needs_layout = true;
             self.placeholders_resized = true;
-            // What the scroll views show stays where it is.
-            self.resize_settling = true;
+            // What the scroll views show stays where it is when previously
+            // committed placeholders settle to their siblings' average size.
+            if settle_anchor {
+                self.resize_settling = true;
+            }
         }
         changed
     }
 
-    /// The average size of the children of `parent` in its flow that are
-    /// not placeholders, when it has any.
-    fn rendered_size(&self, parent: Key) -> Option<(f32, f32)> {
+    /// How `parent` lays out the children rendered in it that are not
+    /// placeholders: the average size of those in its flow, or that all
+    /// of them are placed absolutely; `None` without any.
+    fn rendered_size(&self, parent: Key) -> Option<Rendered> {
         let (mut width, mut height, mut count) = (0.0f32, 0.0f32, 0u32);
+        let mut placed = false;
         for &child in &self.nodes[parent as usize].children {
             let node = &self.nodes[child as usize];
             let Some(layout) = node.layout else { continue };
@@ -1334,8 +1473,11 @@ impl<M: TextEngine> Core<M> {
                 || node.is_layout_root()
                 || node.is_overlay()
                 || self.layout.displays_none(layout)
-                || self.layout.style(layout).position == Position::Absolute
             {
+                continue;
+            }
+            if self.layout.style(layout).position == Position::Absolute {
+                placed = true;
                 continue;
             }
             let size = self.layout.unrounded_layout(layout).size;
@@ -1343,12 +1485,14 @@ impl<M: TextEngine> Core<M> {
             height += size.height;
             count += 1;
         }
-        (count > 0).then(|| {
-            (
+        if count > 0 {
+            Some(Rendered::Flow(
                 (width / count as f32).round(),
                 (height / count as f32).round(),
-            )
-        })
+            ))
+        } else {
+            placed.then_some(Rendered::Placed)
+        }
     }
 }
 
@@ -1387,5 +1531,361 @@ impl super::ScrollState {
             false => 0.0,
         };
         Lead(along(self.step.0, w), along(self.step.1, h))
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    use std::{
+        hint::black_box,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::{
+        AttributedText, StyleValue, TextLayout,
+        geometry::{Points, Size, point, px},
+        ops::{NodeId, Op, Tag},
+        style::{Style, StylePatch},
+    };
+
+    const ROOT_ID: NodeId = 1;
+
+    struct BenchText;
+
+    impl TextEngine for BenchText {
+        type Prepared = ();
+
+        fn prepare(&self, _: &AttributedText) {}
+
+        fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+            Size::new(px(48.0), px(16.0))
+        }
+
+        fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    fn style_op(id: NodeId, pairs: &[(&str, StyleValue<'_>)]) -> Op {
+        let mut style = Box::<Style>::default();
+        let mut patch = StylePatch::default();
+        for &(k, v) in pairs {
+            patch.set(&mut style, k, v).unwrap();
+        }
+        Op::SetStyle { id, style, patch }
+    }
+
+    fn apply(c: &mut Core<BenchText>, ops: Vec<Op>) {
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+    }
+
+    fn build_culled_column(rows: u32) -> (Core<BenchText>, NodeId, NodeId, NodeId, NodeId) {
+        let mut c = Core::new(BenchText, Size::new(px(400.0), px(800.0)));
+        let header_id: NodeId = 2;
+        let header_text_id: NodeId = 3;
+        let scroll_id: NodeId = 4;
+        let wrapper_id: NodeId = 5;
+        let mut ops = vec![
+            Op::Create {
+                id: header_id,
+                tag: Tag::View,
+            },
+            style_op(
+                header_id,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: header_id,
+                before: None,
+            },
+            Op::CreateText {
+                id: header_text_id,
+                text: "100.00".into(),
+            },
+            Op::Insert {
+                parent: header_id,
+                child: header_text_id,
+                before: None,
+            },
+            Op::Create {
+                id: scroll_id,
+                tag: Tag::Scroll,
+            },
+            style_op(
+                scroll_id,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(760.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: scroll_id,
+                before: None,
+            },
+            Op::Create {
+                id: wrapper_id,
+                tag: Tag::View,
+            },
+            style_op(
+                wrapper_id,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(rows as f32 * 40.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: scroll_id,
+                child: wrapper_id,
+                before: None,
+            },
+        ];
+        let first_row_id: NodeId = 10;
+        for i in 0..rows {
+            let row = 10 + i;
+            ops.push(Op::Create {
+                id: row,
+                tag: Tag::View,
+            });
+            ops.push(style_op(
+                row,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: wrapper_id,
+                child: row,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let _ = c.commit();
+        (c, header_id, header_text_id, scroll_id, first_row_id)
+    }
+
+    fn bench_case(name: &str, iters: u32, mut f: impl FnMut(u32)) {
+        for i in 0..16 {
+            f(i);
+        }
+        let mut samples = [Duration::ZERO; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for i in 0..iters {
+                f(i);
+            }
+            *sample = start.elapsed() / iters;
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "{name}: min / median {} / {} ns",
+            samples[0].as_nanos(),
+            samples[3].as_nanos(),
+        );
+    }
+
+    /// Verifies that unrelated ops and relayouts keep a long culled column's
+    /// cached [`Column`] intact, while direct-child frame, structure, transform,
+    /// and sticky changes invalidate it and match fresh scans.
+    #[test]
+    fn column_cache_survives_unrelated_updates_and_invalidates_locally() {
+        let rows = 128u32;
+        let (mut c, header, header_text, scroll, first_row) = build_culled_column(rows);
+        let wrapper_key = c.key(5).unwrap();
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(1200.0)), 0);
+        let _ = c.commit();
+        assert!(matches!(
+            c.columns.get(&wrapper_key),
+            Some(Column::Stacked {
+                horizontal: false,
+                ..
+            })
+        ));
+        let ptr_before = match c.columns.get(&wrapper_key) {
+            Some(Column::Stacked { starts, .. }) => starts.as_ptr(),
+            _ => unreachable!(),
+        };
+
+        // Unrelated text update + scroll must keep the exact same cached Vec allocation.
+        c.apply(Op::SetText {
+            id: header_text,
+            text: "102.50".into(),
+        })
+        .unwrap();
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(1240.0)), 0);
+        let _ = c.commit();
+        let ptr_after_text = match c.columns.get(&wrapper_key) {
+            Some(Column::Stacked { starts, .. }) => starts.as_ptr(),
+            _ => unreachable!(),
+        };
+        assert_eq!(ptr_before, ptr_after_text);
+
+        // Unrelated header relayout + scroll must also keep the cached column intact.
+        c.apply(style_op(
+            header,
+            &[
+                ("width", StyleValue::Number(360.0)),
+                ("height", StyleValue::Number(40.0)),
+            ],
+        ))
+        .unwrap();
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(1280.0)), 0);
+        let _ = c.commit();
+        let ptr_after_relayout = match c.columns.get(&wrapper_key) {
+            Some(Column::Stacked { starts, .. }) => starts.as_ptr(),
+            _ => unreachable!(),
+        };
+        assert_eq!(ptr_before, ptr_after_relayout);
+
+        // Direct child transform breaks plain stacking: must invalidate to Walked.
+        c.apply(style_op(
+            first_row,
+            &[
+                ("width", StyleValue::Number(400.0)),
+                ("height", StyleValue::Number(40.0)),
+                ("transform", StyleValue::Str("translateY(10px)")),
+            ],
+        ))
+        .unwrap();
+        assert!(!c.columns.contains_key(&wrapper_key));
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(1320.0)), 0);
+        let _ = c.commit();
+        assert!(matches!(c.columns.get(&wrapper_key), Some(Column::Walked)));
+
+        // Clearing the transform restores Stacked on the next cull pass.
+        c.apply(style_op(
+            first_row,
+            &[
+                ("width", StyleValue::Number(400.0)),
+                ("height", StyleValue::Number(40.0)),
+            ],
+        ))
+        .unwrap();
+        assert!(!c.columns.contains_key(&wrapper_key));
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(1360.0)), 0);
+        let _ = c.commit();
+        assert!(matches!(
+            c.columns.get(&wrapper_key),
+            Some(Column::Stacked { .. })
+        ));
+
+        // Direct child resize invalidates the cached column and updates its geometry.
+        c.apply(style_op(
+            first_row,
+            &[
+                ("width", StyleValue::Number(400.0)),
+                ("height", StyleValue::Number(60.0)),
+            ],
+        ))
+        .unwrap();
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(1400.0)), 0);
+        let _ = c.commit();
+        match c.columns.get(&wrapper_key) {
+            Some(Column::Stacked { ends, .. }) => assert_eq!(ends[0], 60.0),
+            _ => panic!("expected Stacked column after resize"),
+        }
+
+        // Toggling content culling off and back on must not leave stale `made` spans.
+        c.set_content_culling(false);
+        let _ = c.commit();
+        c.set_content_culling(true);
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(0.0)), 0);
+        let _ = c.commit();
+        assert!(matches!(
+            c.columns.get(&wrapper_key),
+            Some(Column::Stacked { .. })
+        ));
+    }
+
+    /// `cargo test --release -p nsh-core --lib bench_cull_local_invalidation -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_cull_local_invalidation() {
+        let rows = 20_000u32;
+
+        // 1. Unrelated header text tick + scroll step on a 20k culled column.
+        {
+            let (mut c, _header, header_text, scroll, _first_row) = build_culled_column(rows);
+            let mut y = 2000.0f32;
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+            let _ = c.commit();
+            bench_case("unrelated_text_and_scroll_20k", 200, |i| {
+                y = if y > 20_000.0 { 2000.0 } else { y + 10.0 };
+                let text = if i % 2 == 0 { "101.25" } else { "101.30" };
+                c.apply(Op::SetText {
+                    id: header_text,
+                    text: text.into(),
+                })
+                .unwrap();
+                c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+                black_box(c.commit());
+            });
+        }
+
+        // 2. Unrelated header relayout (width toggle) + scroll step on a 20k culled column.
+        {
+            let (mut c, header, _header_text, scroll, _first_row) = build_culled_column(rows);
+            let mut y = 2000.0f32;
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+            let _ = c.commit();
+            bench_case("unrelated_relayout_and_scroll_20k", 200, |i| {
+                y = if y > 20_000.0 { 2000.0 } else { y + 10.0 };
+                let w = if i % 2 == 0 { 380.0 } else { 400.0 };
+                c.apply(style_op(
+                    header,
+                    &[
+                        ("width", StyleValue::Number(w)),
+                        ("height", StyleValue::Number(40.0)),
+                    ],
+                ))
+                .unwrap();
+                c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+                black_box(c.commit());
+            });
+        }
+
+        // 3. Control: pure scroll step with no ops.
+        {
+            let (mut c, _header, _header_text, scroll, _first_row) = build_culled_column(rows);
+            let mut y = 2000.0f32;
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+            let _ = c.commit();
+            bench_case("scroll_only_control_20k", 200, |_| {
+                y = if y > 20_000.0 { 2000.0 } else { y + 10.0 };
+                c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+                black_box(c.commit());
+            });
+        }
+
+        // 4. Control: genuine column child resize + scroll.
+        {
+            let (mut c, _header, _header_text, scroll, first_row) = build_culled_column(rows);
+            let mut y = 2000.0f32;
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+            let _ = c.commit();
+            bench_case("column_row_resize_control_20k", 50, |i| {
+                y = if y > 20_000.0 { 2000.0 } else { y + 10.0 };
+                let h = if i % 2 == 0 { 42.0 } else { 40.0 };
+                c.apply(style_op(
+                    first_row,
+                    &[
+                        ("width", StyleValue::Number(400.0)),
+                        ("height", StyleValue::Number(h)),
+                    ],
+                ))
+                .unwrap();
+                c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+                black_box(c.commit());
+            });
+        }
     }
 }

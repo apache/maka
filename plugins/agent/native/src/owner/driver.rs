@@ -828,7 +828,7 @@ impl NativeDriver {
             });
         }
         if matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. })
-            && !catalog.direct_only().names().contains(&tool.call.name)
+            && !catalog.is_direct_only(&tool.call.name)
         {
             return Err(ToolRejection::Unavailable);
         }
@@ -1043,6 +1043,9 @@ impl DriverPorts for NativeDriver {
             self.resume_after_checkpoint(view, baseline, target).await
         }
         .boxed()
+    }
+    fn external_activation(&self) -> Option<&str> {
+        Some(&self.owner.revision.activation)
     }
     fn external(&self) -> Option<Arc<dyn ExternalPorts>> {
         match &self.backend {
@@ -1642,8 +1645,11 @@ impl DriverPorts for NativeDriver {
             Ok(reply)
         })
     }
-    fn classify_recovered_operation(&self, reply: &OperationReply) -> Option<bool> {
-        crate::tools::workspace_operation_is_error(reply)
+    fn classify_recovered_operation(
+        &self,
+        reply: &OperationReply,
+    ) -> Option<(bool, maka_agent_facts::tool_output::OperationProjection)> {
+        crate::tools::recovered_operation(reply)
     }
     fn cancel_live(&self, run: RunId) {
         if run == self.access.execution().run_id {

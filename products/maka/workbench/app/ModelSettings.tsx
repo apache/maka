@@ -38,6 +38,7 @@ import {
   type JSX,
 } from 'nsh';
 import { TitleBar } from 'nsh/base';
+import { supportsDictation } from './dictationPreferences';
 import type {
   UiContext,
   UiContributionRef,
@@ -70,6 +71,7 @@ import {
   encodeChannelSearchTarget,
   isChannelSettingsContribution,
 } from './channelSettingsCore';
+import { parseImportSettingsPage } from './importConversationCore';
 import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
@@ -101,6 +103,7 @@ import {
 
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
+  dictation: 'mic',
   connections: 'cpu',
   memory: 'thinking',
   roles: 'bot',
@@ -110,6 +113,7 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   [CHANNELS_SETTINGS_ID]: 'conversation',
   network: 'globe',
   storage: 'folder',
+  imports: 'download',
   'remote-access': 'inspector',
   plugins: 'app',
   'system-permissions': 'shield',
@@ -153,8 +157,13 @@ export function ModelSettings(props: {
           !quickTool(item) &&
           !isChannelSettingsContribution(item) &&
           (localTarget ||
-            (item.id !== 'remote-access' && item.id !== 'system-permissions') ||
+            (item.id !== 'remote-access' &&
+              item.id !== 'system-permissions' &&
+              item.id !== 'dictation') ||
             !sameValue(item.instance.instance, props.context.instance)) &&
+          (item.id !== 'dictation' ||
+            !sameValue(item.instance.instance, props.context.instance) ||
+            supportsDictation()) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),
@@ -243,6 +252,10 @@ export function ModelSettings(props: {
   const anchor = signal<AnchorRequest | null>(null);
   const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
   const setAnchorHighlight = (id: string | null) => (id ? highlight(id) : anchor.set(null));
+  const initialAnchor = parseImportSettingsPage(props.input.page)
+    ? undefined
+    : props.input.page?.split('#')[1];
+  if (initialAnchor) highlight(initialAnchor);
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
     pages().flatMap((item) => {
@@ -371,7 +384,7 @@ export function ModelSettings(props: {
               >
                 <Text
                   style={[
-                    { ...captionTextStyle, lineHeight: terminal ? 16 : 18, color: C.text },
+                    { ...captionTextStyle, color: C.text },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >
@@ -404,24 +417,31 @@ export function ModelSettings(props: {
     untracked(() => {
       const requestedPage = props.input.page;
       if (!requestedPage || !alive || busy()) return;
+      const importTarget = parseImportSettingsPage(requestedPage);
+      const [requestedBase, requestedFragment] = requestedPage.split('#');
       const targetRoute = {
         instance: props.context.instance,
-        id:
-          requestedPage === 'external-agents'
+        id: importTarget
+          ? 'imports'
+          : requestedBase === 'external-agents'
             ? 'connections'
-            : requestedPage === 'tray-menu'
+            : requestedBase === 'tray-menu'
               ? 'general'
-              : requestedPage,
+              : requestedBase!,
       };
       const target = resolveSettingsPage(pages(), targetRoute, (item) =>
         matches(item, targetRoute),
       );
       if (!target) return;
       const from = contributed()?.key ?? null;
-      if (requestedPage === 'tray-menu') {
+      if (requestedPage === 'tray-menu' || importTarget || requestedFragment) {
         const targetRow: SearchDestination = {
           page: target.key,
-          id: 'tray-menu',
+          id: importTarget
+            ? requestedPage
+            : requestedPage === 'tray-menu'
+              ? 'tray-menu'
+              : requestedFragment!,
           title: '',
           group: '',
           keywords: [],
@@ -497,6 +517,7 @@ export function ModelSettings(props: {
   const title = () =>
     page()?.title() ?? (contributed() ? contributionTitle(contributed()!) : tr('Settings'));
   const action = () => page()?.action?.() ?? null;
+  const secondaryAction = () => page()?.secondaryAction?.() ?? null;
   const SETTINGS_NOTICE_TOAST_ID = 'settings.notice';
   let lastNotice = '';
   effect(() => {
@@ -549,7 +570,6 @@ export function ModelSettings(props: {
         style={[
           {
             ...captionTextStyle,
-            lineHeight: terminal ? 16 : 20,
             color: C.secondary,
             ...(fullWidth ? { flex: 1, minWidth: 0 } : {}),
           },
@@ -607,7 +627,6 @@ export function ModelSettings(props: {
                 minWidth: 0,
                 flexShrink: 1,
                 ...captionTextStyle,
-                lineHeight: terminal ? 16 : 20,
                 fontWeight: contributed()?.key === item().key ? fontWeights.medium : undefined,
                 color: contributed()?.key === item().key ? C.text : C.secondary,
               },
@@ -812,6 +831,14 @@ export function ModelSettings(props: {
             >
               {title()}
             </Text>
+            <If when={secondaryAction()}>
+              <SettingsButton
+                label={secondaryAction()!.label}
+                tone="quiet"
+                disabled={operations.busy() || busy() || secondaryAction()!.disabled}
+                onPress={() => secondaryAction()?.run()}
+              />
+            </If>
             <If when={action()}>
               <SettingsButton
                 label={action()!.label}

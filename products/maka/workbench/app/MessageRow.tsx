@@ -18,6 +18,7 @@
  */
 
 import { messageDateTime, messageTime } from './localDayClock';
+import { isValidMessageTimestamp } from './messageTimeCore';
 import { tr } from './locale';
 import { CompactionDivider, NoteDivider } from './CompactionDivider';
 import { cleanup, computed, effect, inputAction, signal, Text, View } from 'nsh';
@@ -47,6 +48,8 @@ import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
+import { isInvitationOnly } from './RoomInviteCard';
+import { formatGuestAgentName } from './roomMessage';
 import { UserMessageBody } from './UserMessageBody';
 import {
   durations,
@@ -292,7 +295,7 @@ export function MessageRow({
   /** Quotes a selected passage and focuses its inline comment editor. */
   commentMessage?(quote: QuoteRef): boolean;
   /** Starts a side question from a selected passage of an assistant reply. */
-  askSelection?(row: Row, passage: string): boolean | void;
+  askSelection?(row: Row, passage: string, anchorTop?: number): boolean | void;
   /** Whether a side question can currently be started from this assistant reply. */
   canAskSelection?(row: Row): boolean;
   /** Monotonic counter bumped when the transcript scrolls, dismissing stale floating overlays. */
@@ -410,15 +413,24 @@ export function MessageRow({
               const roomName = rawOrigin.rootId
                 ? remoteLabel(rawOrigin.rootId, rawOrigin.sessionId)
                 : sessionTitle(rawOrigin.sessionId, senders);
-              if (rawOrigin.author.kind === 'human') {
+              if (rawOrigin.author.kind === 'human' || rawOrigin.author.kind === 'remote_human') {
                 return tr('From room human', { room: roomName });
               }
+              const sender =
+                rawOrigin.author.kind === 'guest_human'
+                  ? rawOrigin.author.displayName
+                  : rawOrigin.author.kind === 'guest_agent'
+                    ? formatGuestAgentName(
+                        rawOrigin.author.displayName,
+                        rawOrigin.author.ownerName,
+                        tr('Guest agent'),
+                      )
+                    : rawOrigin.author.kind === 'remote'
+                      ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
+                      : sessionTitle(rawOrigin.author.execution.sessionId, senders);
               return tr('From room agent', {
                 room: roomName,
-                sender:
-                  rawOrigin.author.kind === 'remote'
-                    ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
-                    : sessionTitle(rawOrigin.author.execution.sessionId, senders),
+                sender,
               });
             }
             return senderLabel(sender()!, senders);
@@ -617,10 +629,23 @@ export function MessageRow({
         const compact = () => thinking() || isTool();
         const user = () => row().role === 'user';
         const summary = () => `${tr('Thinking')}${preview() ? ` · ${preview()}` : ''}`;
-        const timestamp = () => {
+        const timestamp = computed(() => {
           const value = row().timestamp;
-          return typeof value === 'number' ? messageTime(value) : '';
+          return isValidMessageTimestamp(value) ? messageTime(value) : '';
+        });
+        const timestampTooltip = () => {
+          const value = row().timestamp;
+          return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
         };
+        const showReplyTimestamp = () =>
+          !(compactChat && replyActions() && finalActions) &&
+          (replyActions() || quickDetails()) &&
+          isValidMessageTimestamp(row().timestamp);
+        const replyFooterText = computed(() =>
+          [showReplyTimestamp() ? timestamp() : '', quickDetails() ? replyDetails(row()) : '']
+            .filter(Boolean)
+            .join(' · '),
+        );
         // On the desktop a message's actions show while the pointer is on it or
         // the keyboard focus is in them; its context menu has the same commands.
         const menu = platform.idiom === 'terminal' || compact() ? undefined : createMessageMenu();
@@ -637,7 +662,9 @@ export function MessageRow({
         }
         const revealed =
           menu && !isTouchIdiom()
-            ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+            ? reduceMotion()
+              ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 ease-[cubic-bezier(0,0,0.2,1)]'
             : undefined;
         const toggleSource = () =>
           inputAction(setSourceMode, { sessionId, key: rowKey(row()), value: !sourceMode() });
@@ -766,7 +793,18 @@ export function MessageRow({
                 <If
                   when={compact()}
                   else={
-                    <View style={{ gap: compactChat ? 0 : 8 }}>
+                    <View
+                      class={
+                        highlighted && !reduceMotion()
+                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+                          : undefined
+                      }
+                      style={{
+                        gap: compactChat ? 0 : 8,
+                        borderRadius: radius(12),
+                        backgroundColor: highlighted?.() ? layered(C.sheet, 'selected') : undefined,
+                      }}
+                    >
                       <If
                         when={sourceMode()}
                         else={
@@ -903,9 +941,14 @@ export function MessageRow({
                                   onPress={toggleSource()}
                                 />
                               </If>
-                              <If when={quickDetails()}>
-                                <Text style={{ color: C.muted, ...captionTextStyle }}>
-                                  {replyDetails(row())}
+                              <If when={replyFooterText()}>
+                                <Text
+                                  tooltip={textTooltip(() =>
+                                    showReplyTimestamp() ? timestampTooltip() : undefined,
+                                  )}
+                                  style={{ color: C.muted, ...menuDetailTextStyle, flexShrink: 1 }}
+                                >
+                                  {replyFooterText()}
                                 </Text>
                               </If>
                             </View>
@@ -935,7 +978,7 @@ export function MessageRow({
                         <Disclosure
                           label={summary()}
                           tooltip={summary()}
-                          leading="none"
+                          leading={platform.idiom === 'terminal' ? 'none' : 'blank'}
                           foldable={detailed()}
                           open={expanded() && detailed()}
                           onPress={inputAction(setExpanded, {
@@ -1070,7 +1113,12 @@ export function MessageRow({
                       style={{
                         alignSelf: compactChat ? 'center' : 'flex-end',
                         maxWidth: '78%',
-                        width: userPresentation().kind === 'markdown' ? '78%' : undefined,
+                        width:
+                          userPresentation().kind === 'markdown'
+                            ? isInvitationOnly(row().text)
+                              ? 352
+                              : '78%'
+                            : undefined,
                         paddingHorizontal: 16,
                         paddingVertical: compactChat ? 10 : 16,
                         gap: 8,
@@ -1150,12 +1198,7 @@ export function MessageRow({
                     >
                       <If when={timestamp()}>
                         <Text
-                          tooltip={textTooltip(() => {
-                            const value = row().timestamp;
-                            return typeof value === 'number' && Number.isFinite(value)
-                              ? messageDateTime(value)
-                              : undefined;
-                          })}
+                          tooltip={textTooltip(timestampTooltip)}
                           style={{ color: C.muted, ...menuDetailTextStyle }}
                         >
                           {timestamp()}
@@ -1243,7 +1286,7 @@ export function MessageRow({
                 }
                 onAsk={
                   askSelection && row().role === 'assistant' && canAskSelection?.(row()) !== false
-                    ? (passage) => askSelection(row(), passage)
+                    ? (passage, anchorTop) => askSelection(row(), passage, anchorTop)
                     : undefined
                 }
               />

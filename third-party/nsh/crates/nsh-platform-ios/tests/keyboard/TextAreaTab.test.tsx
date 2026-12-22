@@ -7,6 +7,8 @@ test("Tab and Shift+Tab leave a text area without typing a tab", async () => {
   const app = await open("./TextAreaTab.tsx");
   await app.type("id:area", "hi");
   await app.waitFor("text:focus:area");
+  await app.waitFor('text:area:"hi"');
+  await app.waitFor("text:marked:false");
   await app.keyboard.press("tab");
   await app.waitFor("text:focus:after");
   expect(app.shows('text:area:"hi"')).toBe(true);

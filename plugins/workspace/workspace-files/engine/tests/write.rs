@@ -168,16 +168,115 @@ async fn write_contract_authority_bounds_and_inode() {
             .is_err()
     );
     let bypass = MutationExecutor::new(&root, WriteScope::Unrestricted, coordinator).unwrap();
-    // Canonical path avoids macOS's /var alias, since write paths refuse symlinks.
     bypass
         .invoke(
             "Write".into(),
-            json!({"path":outside.path().canonicalize().unwrap(),"content":"bypass"}),
+            json!({"path":outside.path(),"content":"bypass"}),
             CancellationToken::new(),
         )
         .await
         .unwrap();
     assert_eq!(fs::read(outside.path()).unwrap(), b"bypass");
+    bypass
+        .invoke(
+            "Edit".into(),
+            json!({"path":outside.path(),"old_string":"bypass","new_string":"edited"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::read(outside.path()).unwrap(), b"edited");
+
+    #[cfg(unix)]
+    {
+        let ext = tempfile::tempdir().unwrap();
+        let ext_real = ext.path().canonicalize().unwrap().join("real");
+        let ext_link = ext.path().canonicalize().unwrap().join("link");
+        fs::create_dir(&ext_real).unwrap();
+        symlink(&ext_real, &ext_link).unwrap();
+        let ext_target = ext_link.join("note.txt");
+        bypass
+            .invoke(
+                "Write".into(),
+                json!({"path":ext_target,"content":"hello"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        bypass
+            .invoke(
+                "Edit".into(),
+                json!({"path":ext_target,"old_string":"hello","new_string":"world"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(ext_real.join("note.txt")).unwrap(),
+            "world"
+        );
+
+        symlink(ext_real.join("note.txt"), ext_real.join("leaf-link.txt")).unwrap();
+        for rejected in [
+            json!({"path":ext_link.join("leaf-link.txt"),"content":"no"}),
+            json!({"path":"dir-link/file","content":"no"}),
+            json!({"path":"../outside","content":"no"}),
+        ] {
+            assert!(
+                bypass
+                    .invoke("Write".into(), rejected, CancellationToken::new())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("maka-unrestricted-tmp-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let tmp_file = tmp_dir.path().join("sample.txt");
+        bypass
+            .invoke(
+                "Write".into(),
+                json!({"path":tmp_file,"content":"alpha\n"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        bypass
+            .invoke(
+                "Edit".into(),
+                json!({"path":tmp_file,"old_string":"alpha","new_string":"beta"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        bypass
+            .invoke(
+                "apply_patch".into(),
+                json!({"patch": format!(
+                    "*** Begin Patch\n*** Update File: {}\n@@\n-beta\n+gamma\n*** End Patch",
+                    tmp_file.display()
+                )}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&tmp_file).unwrap(), "gamma\n");
+        assert!(
+            bypass
+                .invoke(
+                    "Write".into(),
+                    json!({"path":"/tmp","content":"no"}),
+                    CancellationToken::new()
+                )
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[test]

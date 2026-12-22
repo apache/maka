@@ -173,6 +173,18 @@ pub enum RemoteClientError {
     NoNativeRoute,
 }
 
+impl RemoteClientError {
+    pub fn is_stream_budget_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(source)
+                if source
+                    .downcast_ref::<maka_remote_transport::StreamBudgetExhausted>()
+                    .is_some()
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDeploymentRef {
@@ -236,6 +248,8 @@ pub(crate) struct PeerPairingReceipt {
 #[derive(Deserialize)]
 struct WireConnected {
     version: u32,
+    #[serde(default)]
+    update_supported: bool,
     epoch: Uuid,
     session: Uuid,
     source: RemoteDeploymentRef,
@@ -637,6 +651,7 @@ impl RemoteHostConnection {
                 client_instance,
                 epoch: connected.epoch,
                 session: connected.session,
+                update_supported: connected.update_supported,
                 source: connected.source,
                 consumers: Arc::new(connected.consumers),
                 endpoints: Arc::new(connected.catalogue.endpoints),
@@ -651,6 +666,7 @@ impl RemoteHostConnection {
 #[derive(Clone)]
 pub struct RemoteCallHandle {
     link: Link,
+    update_supported: bool,
     client_instance: Arc<str>,
     epoch: Uuid,
     session: Uuid,
@@ -660,6 +676,10 @@ pub struct RemoteCallHandle {
 }
 
 impl RemoteCallHandle {
+    pub fn epoch(&self) -> Uuid {
+        self.epoch
+    }
+
     pub fn root_id(&self) -> &str {
         &self.source.state_domain
     }
@@ -675,6 +695,10 @@ impl RemoteCallHandle {
 
     pub fn client_instance(&self) -> Arc<str> {
         self.client_instance.clone()
+    }
+
+    pub fn supports_host_update(&self) -> bool {
+        self.is_authenticated_peer() && self.update_supported
     }
 
     pub fn is_authenticated_peer(&self) -> bool {
@@ -1307,6 +1331,11 @@ impl RemoteHostConnection {
                 "unexpected anchor response".into(),
             )),
         }
+    }
+
+    /// Immediately close the underlying peer transport without waiting on the anchor.
+    pub fn abort(self) {
+        self.handle.link.close();
     }
 
     /// Gracefully detach this remote session without stopping the Host.

@@ -854,7 +854,6 @@ fn persistent_repl_does_not_starve_host_blocking_work() {
             .await
             .unwrap();
         assert!(matches!(first, CellResult::Success { .. }), "{first:?}");
-        // Computer Use creates the next cell store on this same Host pool.
         let store = tokio::task::spawn_blocking(CellStore::temporary);
         let next = tokio::time::timeout(Duration::from_secs(5), async {
             let output = CellContext::new(store.await.unwrap().unwrap(), vec![]).unwrap();
@@ -1034,7 +1033,8 @@ async fn settled_outcome_unknown_preserves_repl_bindings_while_unconfirmed_clean
 }
 
 struct ConcurrentOutcomeThenCleanup {
-    first_done: CancellationToken,
+    second_started: CancellationToken,
+    context: CellContext,
     calls: AtomicUsize,
 }
 impl ToolExecutor for ConcurrentOutcomeThenCleanup {
@@ -1043,15 +1043,19 @@ impl ToolExecutor for ConcurrentOutcomeThenCleanup {
     }
     fn invoke(&self, _: String, _: Value, _: CancellationToken) -> ToolFuture {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
-        let first_done = self.first_done.clone();
+        let second_started = self.second_started.clone();
+        let context = self.context.clone();
         Box::pin(async move {
             if n == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                first_done.cancel();
+                second_started.cancelled().await;
                 Err(ToolError::OutcomeUnknown("first unknown".into()))
             } else {
-                first_done.cancelled().await;
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                second_started.cancel();
+                context.yielded().await;
+                assert!(matches!(
+                    context.failure(),
+                    Some(ToolError::OutcomeUnknown(_))
+                ));
                 Err(ToolError::CleanupUnconfirmed(
                     "later cleanup failure".into(),
                 ))
@@ -1063,8 +1067,10 @@ impl ToolExecutor for ConcurrentOutcomeThenCleanup {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_cleanup_failure_after_outcome_unknown_still_closes_repl() {
     let repl = Repl::new(BOOTSTRAP, CellLimits::default()).unwrap();
+    let context = context();
     let executor = Arc::new(ConcurrentOutcomeThenCleanup {
-        first_done: CancellationToken::new(),
+        second_started: CancellationToken::new(),
+        context: context.clone(),
         calls: AtomicUsize::new(0),
     });
     let result = repl
@@ -1072,7 +1078,7 @@ async fn concurrent_cleanup_failure_after_outcome_unknown_still_closes_repl() {
             "await Promise.allSettled([invoke(), invoke()]);".into(),
             executor,
             CancellationToken::new(),
-            context(),
+            context,
             Duration::from_secs(2),
         )
         .await;

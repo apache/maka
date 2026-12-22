@@ -29,17 +29,19 @@ import {
   Text,
   View,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { Input, Select } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
 import type {
   AgentRecallPage,
   AgentRecallPassage,
-  AgentSession,
   HistoryRowAddress,
   RecallQuery,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import { recallDestination, type RecallResult as Result } from './sidebarMultiComputer';
 import { useHost } from './host';
+import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText, errorText, renderText, UiError, type UiText } from './text';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -52,6 +54,9 @@ import {
   compact,
   controlHoverStyle,
   controlStyle,
+  floatingStyle,
+  menuRowStyle,
+  stateLayer,
   inputBorderRadius,
   layered,
   lineWidth,
@@ -63,11 +68,9 @@ import {
 } from './ui';
 
 export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
-export type RecallTarget = {
-  sessionId: string;
-  anchor?: RecallAnchor;
-};
+export type RecallTarget = ReturnType<typeof recallDestination>;
 type Request = {
+  rootId: string;
   id: number;
   terms: RecallQuery['terms'];
   /** The one conversation searched, or null for all of them. */
@@ -75,16 +78,14 @@ type Request = {
   signature: string;
   stream: { next(): Promise<AgentRecallPage | null>; close(): Promise<void> } | null;
   closing: Promise<void> | null;
+  reading: boolean;
 };
-type Answer = { request: Request; page: AgentRecallPage };
+type Answer = { request: Request; results: Result[]; gaps: string[] };
 type SearchState =
   | { kind: 'empty' }
   | { kind: 'loading'; request: Request }
   | { kind: 'failed'; request: Request; error: UiText }
-  | { kind: 'ready'; request: Request; page: AgentRecallPage };
-type Result =
-  | { kind: 'title'; session: AgentSession }
-  | { kind: 'passage'; passage: AgentRecallPassage };
+  | ({ kind: 'ready' } & Answer);
 type Row =
   | {
       id: string;
@@ -98,6 +99,7 @@ type Row =
   | { id: string; kind: 'gap'; reason: string };
 type Selection = { request: number; index: number };
 const SEARCH_PAUSE_MS = 250;
+const LEADING_TITLES = 3;
 
 function excerptRuns(passage: AgentRecallPassage) {
   const runs: { text: string; matched: boolean }[] = [];
@@ -113,14 +115,32 @@ function excerptRuns(passage: AgentRecallPassage) {
 }
 
 export function RecallSearch(props: {
+  fleet?: WorkspaceBrowserFleet;
+  initialRootId?: string;
   origin: string | null;
   /** Start in the origin conversation only; the dialog can widen the search. */
   within?: boolean;
   open(origin: string | null, target: RecallTarget): Promise<boolean | void>;
+  onImport?(): void;
   close(): void;
 }) {
   const host = useHost();
   const origin = props.origin;
+  const fleet = props.fleet;
+  const rootId = signal(props.initialRootId ?? host.rootId);
+  const computers = computed(
+    () =>
+      fleet
+        ?.roots()
+        .filter(
+          (root) =>
+            root.rootId === rootId() || (root.connected && root.endpoints.includes('agent')),
+        )
+        .map((root) => ({
+          value: root.rootId,
+          title: root.rootId === fleet.localRootId ? tr('This computer') : root.name,
+        })) ?? [],
+  );
   const query = signal('');
   const within = signal(props.within === true && origin !== null);
   const state = signal<SearchState>({ kind: 'empty' });
@@ -163,23 +183,7 @@ export function RecallSearch(props: {
     const current = state();
     return current.kind === 'ready' ? current : null;
   });
-  const results = computed<Result[]>(() => {
-    const current = answer();
-    return current
-      ? [
-          // Within one conversation a title match only names the open one.
-          ...(current.request.sessionId === null ? current.page.titles : []).map(
-            (session): Result => ({ kind: 'title', session }),
-          ),
-          ...current.page.passages.map(
-            (passage): Result => ({
-              kind: 'passage',
-              passage,
-            }),
-          ),
-        ]
-      : [];
-  });
+  const results = () => answer()?.results ?? [];
   const rows = computed<Row[]>(() => {
     const current = answer();
     if (!current) return [];
@@ -194,7 +198,7 @@ export function RecallSearch(props: {
           within: current.request.sessionId !== null,
         }),
       ),
-      ...current.page.gaps.map(
+      ...current.gaps.map(
         (reason, index): Row => ({
           id: `${current.request.id}:gap:${index}`,
           kind: 'gap',
@@ -204,22 +208,37 @@ export function RecallSearch(props: {
     ];
   });
   const index = () => Math.min(selected(), Math.max(0, results().length - 1));
-  const partial = () => {
-    const current = state();
-    return current.kind === 'ready' && (!current.page.complete || current.page.gaps.length > 0);
-  };
+  const partial = () => Boolean(answer()?.gaps.length);
   const read = async (request: Request) => {
+    if (request.reading || request.closing) return;
+    request.reading = true;
     try {
-      request.stream = await host.subscribe('agent', 'recall', {
-        terms: request.terms,
-        session_id: request.sessionId,
-      });
+      const input = { terms: request.terms, session_id: request.sessionId };
+      if (!request.stream) {
+        const source =
+          request.rootId === host.rootId ? host : await fleet!.recall!.resolveHost(request.rootId);
+        if (!alive || wanted !== request) return;
+        request.stream = await source.subscribe('agent', 'recall', input);
+      }
       if (!alive || wanted !== request) return;
       const page = await request.stream.next();
       if (!alive || wanted !== request) return;
       if (page === null) throw new UiError('Conversation search ended without a result.');
-      state.set({ kind: 'ready', request, page });
-      if (page.titles.length || page.passages.length || page.gaps.length)
+      const previous = answer();
+      const titles =
+        request.sessionId === null
+          ? page.titles.map((session): Result => ({ kind: 'title', session }))
+          : [];
+      const items = [
+        ...(previous?.results ?? []),
+        ...titles.slice(0, LEADING_TITLES),
+        ...page.passages.map((passage): Result => ({ kind: 'passage', passage })),
+        ...titles.slice(LEADING_TITLES),
+      ];
+      if (page.complete || page.gaps.length) void release(request);
+      request.reading = false;
+      state.set({ kind: 'ready', request, results: items, gaps: page.gaps });
+      if (!previous && (items.length || page.gaps.length))
         list?.scrollToIndex({ index: 0, animated: false });
     } catch (reason) {
       if (alive && wanted === request)
@@ -228,21 +247,35 @@ export function RecallSearch(props: {
           request,
           error: errorText(reason, 'Could not search conversations.'),
         });
-    } finally {
       await release(request);
+    } finally {
+      if (!alive || wanted !== request) await release(request);
     }
   };
-  const search = (text: string, retry = false) => {
+  const loadMore = () => {
+    const current = answer();
+    if (current && wanted === current.request) void read(current.request);
+  };
+  const search = (text: string, immediate = false) => {
     if (!alive || opening()) return;
     const [first, ...rest] = text.trim().split(/\s+/);
     const terms: RecallQuery['terms'] | null = first ? [first, ...rest] : null;
     const sessionId = within() ? origin : null;
-    const signature = JSON.stringify([terms, sessionId]);
+    const signature = JSON.stringify([rootId(), terms, sessionId]);
     query.set(text);
-    if (!retry && signature === wanted?.signature) return;
+    if (!immediate && signature === wanted?.signature) return;
     cancel();
     wanted = terms
-      ? { id: ++sequence, terms, sessionId, signature, stream: null, closing: null }
+      ? {
+          id: ++sequence,
+          rootId: rootId(),
+          terms,
+          sessionId,
+          signature,
+          stream: null,
+          closing: null,
+          reading: false,
+        }
       : null;
     batch(() => {
       state.set(wanted ? { kind: 'loading', request: wanted } : { kind: 'empty' });
@@ -256,7 +289,7 @@ export function RecallSearch(props: {
           timer = undefined;
           if (alive && wanted === request) void read(request);
         },
-        retry ? 0 : SEARCH_PAUSE_MS,
+        immediate ? 0 : SEARCH_PAUSE_MS,
       );
     }
   };
@@ -284,17 +317,7 @@ export function RecallSearch(props: {
       return;
     const result = results()[selection.index];
     if (!result) return;
-    const target: RecallTarget =
-      result.kind === 'title'
-        ? { sessionId: result.session.id }
-        : {
-            sessionId: result.passage.session.id,
-            anchor: {
-              messageId: result.passage.anchorMessageId,
-              position: result.passage.anchorPosition,
-              through: result.passage.through,
-            },
-          };
+    const target = recallDestination(current.request.rootId, result);
     batch(() => {
       selected.set(selection.index);
       opening.set(true);
@@ -331,8 +354,54 @@ export function RecallSearch(props: {
   };
   return (
     <ModalDialog size="form" launcher onCancel={close} style={{ maxWidth: 640, flex: 1, gap: 12 }}>
+      <If when={Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId)}>
+        <Select
+          accessibilityLabel={tr('Computers')}
+          value={rootId()}
+          items={computers()}
+          style={{ alignSelf: 'flex-start', maxWidth: '100%' }}
+          offset={4}
+          popupStyle={{ ...floatingStyle(), minWidth: 220, maxHeight: 280, padding: 4 }}
+          trigger={
+            <View
+              style={{ ...menuRowStyle(), backgroundColor: C.cardRaised }}
+              hoverStyle={controlHoverStyle()}
+              focusVisibleStyle={quietFocusStyle()}
+            >
+              <Icon
+                name={rootId() === fleet?.localRootId ? 'app' : 'globe'}
+                color={C.muted}
+                size={14}
+              />
+              <Text style={{ ...captionTextStyle, color: C.text, flexShrink: 1, numberOfLines: 1 }}>
+                {computers().find((item) => item.value === rootId())?.title ?? tr('Offline')}
+              </Text>
+              <Icon name="down" color={C.muted} size={14} />
+            </View>
+          }
+          itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+          renderItem={(item) => (
+            <View style={menuRowStyle()}>
+              <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+              <If when={item.value === rootId()}>
+                <Icon name="check" color={C.accentText} size={14} />
+              </If>
+            </View>
+          )}
+          disabled={opening()}
+          onChange={({ value }) => {
+            if (value === null || value === rootId() || opening()) return;
+            batch(() => {
+              rootId.set(value);
+              within.set(false);
+              search(query(), true);
+            });
+            input?.focus();
+          }}
+        />
+      </If>
       <If
-        when={origin !== null}
+        when={origin !== null && rootId() === host.rootId}
         else={
           <Text style={{ ...captionTextStyle, color: C.muted }}>
             {tr('Search every conversation you can read, including archived conversations.')}
@@ -416,6 +485,7 @@ export function RecallSearch(props: {
         else={
           <List
             each={rows()}
+            onLoadMore={loadMore}
             estimatedItemSize={128}
             ref={(node) => {
               list = node;
@@ -563,6 +633,46 @@ export function RecallSearch(props: {
           }
           onDismiss={openError() ? () => openError.set('') : undefined}
         />
+      </If>
+      <If
+        when={
+          Boolean(props.onImport) &&
+          rootId() === host.rootId &&
+          !within() &&
+          (state().kind === 'empty' || rows().length === 0)
+        }
+      >
+        <View
+          style={{
+            borderTopWidth: lineWidth(),
+            borderTopColor: C.lineSoft,
+            paddingTop: 8,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+          }}
+        >
+          <Button
+            testID="recall-import-conversation"
+            surface="subtle"
+            accessibilityLabel={tr('Import from Claude Code, Codex, OpenCode, or Antigravity…')}
+            disabled={opening()}
+            onPress={() => props.onImport?.()}
+            style={{
+              height: 30,
+              paddingHorizontal: 8,
+              borderRadius: radius(8),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <Icon name="download" size={14} color={C.muted} />
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              {tr('Import from Claude Code, Codex, OpenCode, or Antigravity…')}
+            </Text>
+          </Button>
+        </View>
       </If>
     </ModalDialog>
   );

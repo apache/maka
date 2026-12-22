@@ -33,11 +33,7 @@ import { Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
 import { ChoiceIndicator } from '../ChoiceIndicator';
 import { Icon } from '../Icon';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from '../codeBlockLook';
-import {
-  handleTextViewLinkContextMenuSelect,
-  LinkContextMenu,
-  textViewLinkContextMenu,
-} from '../LinkContextMenu';
+import { LinkContextMenu, MessageTextView } from '../LinkContextMenu';
 import { tr } from '../locale';
 import { MarkdownImageView } from '../MarkdownImage';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
@@ -478,12 +474,12 @@ function renderMarkdown(ctx: SpecElementRenderContext): JSX.Element {
   const runtime = useSpecRuntime();
   const content = () => String(ctx.props().content ?? '');
   return (
-    <TextView
+    <MessageTextView
       markdown={content()}
       selectable
       options={{ preserveLineBreaks: true }}
-      contextMenu={textViewLinkContextMenu({ canOpen: Boolean(runtime.openLink) })}
-      onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
+      sessionId={runtime.sessionId}
+      canOpen={Boolean(runtime.openLink)}
       onLinkPress={(e) => {
         const target = e.target;
         if (runtime.openLink && (!target || target.isLive())) {
@@ -2878,6 +2874,7 @@ function renderLink(ctx: SpecElementRenderContext): JSX.Element {
     <LinkContextMenu
       style={{ alignSelf: 'flex-start' }}
       url={href}
+      sessionId={runtime.sessionId}
       onOpen={runtime.openLink ? open : undefined}
       trigger={
         <Button

@@ -41,6 +41,8 @@ const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionSummary")]
 pub struct SessionSummary {
+    #[serde(default)]
+    pub host_capabilities: super::HostCapabilities,
     pub id: String,
     pub kind: SessionKind,
     pub title: String,
@@ -89,6 +91,7 @@ impl From<Session> for SessionSummary {
             backend: session.backend,
             has_system_prompt: session.has_system_prompt,
             permissions: session.permissions,
+            host_capabilities: session.host_capabilities,
             labels: session.labels,
             pinned: session.pinned,
             archived: session.archived,
@@ -462,6 +465,12 @@ pub struct SessionForkFrom {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionCreateInput")]
 pub struct SessionCreateInput {
+    /// Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.
+    #[serde(
+        default = "super::HostCapabilities::all",
+        skip_serializing_if = "super::HostCapabilities::is_all"
+    )]
+    pub host_capabilities: super::HostCapabilities,
     /// Root that will own the new Session. Workspace paths are resolved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_root: Option<String>,
@@ -576,6 +585,21 @@ pub struct SessionStopOutput {
 )]
 #[schemars(rename = "AgentSessionManageAction")]
 pub enum SessionManageAction {
+    CreateRoomInvite {
+        mode: InviteMode,
+        max_uses: u32,
+        expires_at_ms: u64,
+    },
+    RevokeRoomInvite {
+        invite_id: String,
+    },
+    LeaveRoom,
+    JoinRoom {
+        uri: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_display_name: Option<String>,
+    },
     Update {
         #[serde(default)]
         title: Option<String>,
@@ -629,7 +653,9 @@ pub enum SessionManageAction {
         source_high_water: Option<u64>,
     },
     /// Update a Room's topic / shared goal statement.
-    RoomTopic { topic: String },
+    RoomTopic {
+        topic: String,
+    },
     /// Add or remove Agent conversations in a Room's member roster.
     RoomMembers {
         #[serde(default)]
@@ -646,19 +672,27 @@ pub enum SessionManageAction {
         add: Option<bool>,
     },
     /// Pin or unpin an important Room message.
-    RoomPin { message_id: String, pinned: bool },
+    RoomPin {
+        message_id: String,
+        pinned: bool,
+    },
     /// Edit a Room message you posted.
-    RoomEdit { message_id: String, text: String },
+    RoomEdit {
+        message_id: String,
+        text: String,
+    },
     /// Retract (soft-delete) a Room message you posted.
-    RoomDelete { message_id: String },
+    RoomDelete {
+        message_id: String,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionManageInput")]
 pub struct SessionManageInput {
-    #[schemars(length(min = 1))]
-    pub session_id: String,
+    /// Required except for join_room, which defaults to the caller.
+    pub session_id: Option<String>,
     pub action: SessionManageAction,
 }
 
@@ -671,12 +705,47 @@ pub struct SessionManageInput {
 )]
 #[schemars(rename = "AgentSessionManageOutput")]
 pub enum SessionManageOutput {
-    Updated { session: Box<SessionSummary> },
-    Removed { session_id: String },
-    QueueEdited { result: QueueMutationResult },
-    ContinuationStarted { execution: Box<Execution> },
-    ContinuationRejected { reason: ContinuationRejection },
-    RoomUpdated { result: RoomManageResult },
-    RevisionConflict { expected: u64, actual: u64 },
-    Rejected { reason: Rejection },
+    RoomInviteCreated {
+        invite_id: String,
+        uri: String,
+    },
+    RoomInviteRevoked,
+    RoomJoined {
+        session_id: String,
+        membership_id: String,
+    },
+    RoomLeft,
+    Updated {
+        session: Box<SessionSummary>,
+    },
+    Removed {
+        session_id: String,
+    },
+    QueueEdited {
+        result: QueueMutationResult,
+    },
+    ContinuationStarted {
+        execution: Box<Execution>,
+    },
+    ContinuationRejected {
+        reason: ContinuationRejection,
+    },
+    RoomUpdated {
+        result: RoomManageResult,
+    },
+    RevisionConflict {
+        expected: u64,
+        actual: u64,
+    },
+    Rejected {
+        reason: Rejection,
+    },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentRoomInviteMode")]
+pub enum InviteMode {
+    Collaborate,
+    ChatOnly,
 }

@@ -1,7 +1,7 @@
 ---
 title: 布局
 description: 默认纵向排列的 Flexbox、CSS 网格、尺寸与百分比、宽高比、绝对定位、用 onLayout 测量、响应式布局以及从右到左布局，用 TSX 和 Rust 编写。
-order: 34
+order: 50
 group: ui
 demo: guide-layout
 ---
@@ -62,7 +62,7 @@ view()
 | `alignContent` | 换行容器中各行的对齐 | |
 | `flexWrap` | `"nowrap"`、`"wrap"`、`"wrap-reverse"` | `.flex_wrap()` |
 | `flex` | 单个数字的简写（见下文） | `.flex_1()`、`.flex_auto()`、`.flex_none()` |
-| `flexGrow`、`flexShrink`、`flexBasis` | 与 CSS 相同 | `.flex_grow(n)`、`.flex_shrink(n)`、`.flex_shrink_0()`、`.basis(length)` |
+| `flexGrow`、`flexShrink`、`flexBasis` | 与 CSS 相同 | `.flex_grow(n)`、`.flex_shrink(n)`、`.flex_shrink_0()`、`.flex_shrink_1()`、`.basis(length)` |
 | `gap`、`rowGap`、`columnGap` | 子元素之间的间距 | `.gap(length)`、`.gap_y(length)`、`.gap_x(length)`，以及刻度方法 `.gap_2()`、`.gap_x_4()` 等 |
 
 `flex-start` 和 `flex-end` 跟随 flex 方向；`start` 和 `end` 与 CSS 一样跟随书写方向（从右到左时，`start` 是右侧），`self-start` / `self-end` 跟随子元素自身的方向。
@@ -91,6 +91,8 @@ view()
 
 由于最小尺寸默认为 0，行内 `flex: 1` 的文字会收缩并换行，而不会把兄弟元素挤出去。`minWidth: "auto"` / `minHeight: "auto"`（`min-w-auto` / `min-h-auto`，Rust 中为 `.min_w(auto())`）是 CSS 的自动最小尺寸：收缩的元素停在内容的最小尺寸，文字即最长的单词，与 Web 一致。
 
+由于 `flexShrink` 默认为 0，横向行中的子元素会保持内容宽度并溢出，而不会自动收缩。需要按兄弟元素剩余空间收缩的子项，应设置 `flexShrink: 1`（`shrink`，Rust 中为 `.flex_shrink_1()`）或 `flex: 1`；嵌套在横向行内的 `flexWrap: "wrap"` 子行也是如此，否则它会保持未换行时的宽度而不会在外层行内折行（换行后独占一行时也可用 `maxWidth: "100%"`，Rust 中为 `.max_w_full()` 限制宽度）。
+
 > [!NOTE]
 > 无论在样式、类（`flex`）还是 Rust（`.flex()`）中，`display: "flex"` 都表示横向，除非设置了方向：`{ display: "flex", flexDirection: "column" }`、`flex flex-col`、`.flex().flex_col()`。未设置 `display` 的视图无需任何设置就是纵向。
 
@@ -99,7 +101,7 @@ view()
 | 属性 | 取值 | Rust |
 |---|---|---|
 | `width`、`height` | 点、相对父元素的百分比（`"50%"`）或 `"auto"` | `.w(px(120.0))`、`.h(relative(0.5))`、`.w_full()`、`.size(px(44.0))`、刻度方法 `.w_10()` 等 |
-| `minWidth`、`maxWidth`、`minHeight`、`maxHeight` | 点或百分比；`minWidth` / `minHeight` 还可以是 `"auto"`，即内容的最小尺寸 | `.min_w(..)`、`.max_w(..)`、`.min_h(..)`、`.max_h(..)` |
+| `minWidth`、`maxWidth`、`minHeight`、`maxHeight` | 点或百分比；`minWidth` / `minHeight` 还可以是 `"auto"`，即内容的最小尺寸 | `.min_w(..)`、`.max_w(..)`、`.max_w_full()`、`.min_h(..)`、`.max_h(..)`、`.max_h_full()` |
 | `aspectRatio` | 宽除以高：`1`、`16 / 9` | `.aspect_ratio(16.0 / 9.0)`、`.aspect_square()` |
 | `padding`、`paddingHorizontal`、`paddingVertical`、`paddingTop` 等 | 点或百分比 | `.p(..)`、`.px(..)`、`.py(..)`、`.pt(..)` 等，以及刻度方法 `.p_4()`、`.px_2()` 等 |
 | `margin`、`marginHorizontal`、`marginVertical`、`marginTop` 等 | 点、百分比或 `"auto"` | `.m(..)`、`.mx(..)`、`.my(..)`、`.mt(..)` 等，`.mx(auto())` |

@@ -179,10 +179,7 @@ impl WindowsNative {
         f: impl FnOnce(&Rc<Surface>) -> R + Send + 'static,
     ) -> Option<R> {
         self.on_main(move |s| {
-            let active = crate::window::foreground();
-            let _root = crate::window::app_window_root(active)
-                .filter(|_| crate::window::surface_of(active).is_some_and(|w| Rc::ptr_eq(&w, s)))
-                .and_then(|id| crate::app_window::enter(s, id));
+            let _root = focused_window_id(s).and_then(|id| crate::app_window::enter(s, id));
             f(s)
         })
     }
@@ -400,8 +397,10 @@ impl Native for WindowsNative {
     }
 
     fn focused(&self) -> Option<NodeId> {
-        self.in_focused(|s| crate::text_input::focused(s).map(|view| view.id()))
-            .flatten()
+        self.in_focused(|s| {
+            crate::text_input::focused_in(s, s.input_root().id()).map(|view| view.id())
+        })
+        .flatten()
     }
 
     fn paste(&self, content: &nsh_core::PasteEvent) -> Result<(), String> {
@@ -429,6 +428,11 @@ impl Native for WindowsNative {
         Ok(())
     }
 
+    fn press_button(&self, at: Point<Points>, button: nsh_core::MouseButton) -> Result<(), String> {
+        self.click(at, CLICK, mouse_button_index(button));
+        Ok(())
+    }
+
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
         let path = path.to_vec();
         self.on_main(move |s| crate::chrome::choose_open_menu(s, &path))
@@ -444,6 +448,26 @@ impl Native for WindowsNative {
         let (x, y) = (at.x.0, at.y.0);
         self.in_target(move |s| synth::pointer(s, PointerKind::Move, x, y, 0, 0))
             .ok_or_else(|| self.gone())
+    }
+
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (at.x.0, at.y.0);
+        let (dx, dy) = (delta.x.0, delta.y.0);
+        self.in_target(move |s| {
+            crate::input::wheel(
+                s,
+                WheelEvent {
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    precise: true,
+                    modifiers: synth::held_keys(),
+                    time: s.clock(),
+                },
+            );
+        })
+        .ok_or_else(|| self.gone())
     }
 
     fn press_keys(&self, keys: &str) -> Result<(), String> {
@@ -478,7 +502,7 @@ impl Native for WindowsNative {
         // the navigation does. In a focused field it only leaves it, so
         // then once more.
         self.in_focused(|s| {
-            if crate::text_input::focused(s).is_some() {
+            if crate::text_input::focused_in(s, s.input_root().id()).is_some() {
                 synth::press(s, VK_ESCAPE, Modifiers::default());
             }
             synth::press(s, VK_ESCAPE, Modifiers::default());
@@ -574,6 +598,24 @@ impl Native for WindowsNative {
     }
 }
 
+/// The app window whose root `agent::in_focused` enters (`None` for the
+/// surface's own root): the foreground window when it belongs to `surface`,
+/// else — when another app has the foreground (e.g. `nsh test --attach`) or a
+/// background host has no key window — the focused field's window (keeping a
+/// root field on `ROOT_ID`) or a visible focusable app window.
+fn focused_window_id(surface: &Rc<Surface>) -> Option<NodeId> {
+    let active = crate::window::foreground();
+    if crate::window::surface_of(active).is_some_and(|w| Rc::ptr_eq(&w, surface)) {
+        return crate::window::app_window_root(active);
+    }
+    if let Some(view) = crate::text_input::focused(surface) {
+        let id = crate::app_window::window_of(surface, &view);
+        return (id != ROOT_ID).then_some(id);
+    }
+    crate::app_window::activation_target(surface, surface.hwnd())
+        .and_then(crate::window::app_window_root)
+}
+
 /// Activates the window whose root node is `window`, as pressing in it does
 /// (in a background app: it gets the keyboard, nothing comes to the
 /// foreground).
@@ -592,6 +634,18 @@ fn activate(surface: &Surface, window: NodeId) {
         return;
     }
     crate::window::set_foreground(hwnd);
+}
+
+/// Maps a `MouseButton` to the Windows pointer button index used by
+/// [`crate::synth`] and [`crate::input`].
+fn mouse_button_index(button: nsh_core::MouseButton) -> u8 {
+    match button {
+        nsh_core::MouseButton::Left => 0,
+        nsh_core::MouseButton::Right => 1,
+        nsh_core::MouseButton::Middle => 2,
+        nsh_core::MouseButton::Back => 3,
+        nsh_core::MouseButton::Forward => 4,
+    }
 }
 
 /// The box `(x, y, width, height)` of a view (in its coordinates) in the
@@ -621,4 +675,140 @@ fn mapped_bounds(
         point(Points(x0), Points(y0)),
         Size::new(Points(x1 - x0), Points(y1 - y0)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        Command, InputConfig, MountItem, ROOT_ID, ViewKind,
+        desktop::{DesktopCommand, OpenWindow, WindowOptions},
+    };
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    use super::{focused_window_id, mouse_button_index};
+
+    #[test]
+    fn mouse_button_index_matches_windows_pointer_indices() {
+        use nsh_core::MouseButton;
+        assert_eq!(mouse_button_index(MouseButton::Left), 0);
+        assert_eq!(mouse_button_index(MouseButton::Right), 1);
+        assert_eq!(mouse_button_index(MouseButton::Middle), 2);
+        assert_eq!(mouse_button_index(MouseButton::Back), 3);
+        assert_eq!(mouse_button_index(MouseButton::Forward), 4);
+    }
+
+    #[test]
+    fn focused_window_id_respects_surfaces_foreground_and_falls_back_when_unfocused() {
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+
+            let open_window = |id: u32| {
+                let mut opts = OpenWindow::default();
+                opts.options = WindowOptions::new(format!("win-{id}"));
+                let mut m = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Command {
+                        id,
+                        command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                            opts,
+                        )))),
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+                m.end_batch(surface);
+            };
+
+            open_window(7);
+            open_window(8);
+            {
+                let mut m = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id: 9,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 9,
+                        before: None,
+                    },
+                    MountItem::Create {
+                        id: 10,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: 7,
+                        child: 10,
+                        before: None,
+                    },
+                    MountItem::Create {
+                        id: 11,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: 8,
+                        child: 11,
+                        before: None,
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+                m.end_batch(surface);
+            }
+
+            // Hidden app windows and no focused field -> no app window is entered.
+            assert_eq!(focused_window_id(surface), None);
+
+            // Once window 7 is visible, fallback picks it when no field is focused.
+            let hwnd_a = crate::app_window::hwnd_of(surface, 7).unwrap();
+            // SAFETY: show window 7 without activating so activation_target sees it.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd_a,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+                );
+            }
+            assert_eq!(focused_window_id(surface), Some(7));
+
+            // A focused field on the surface's own root stays on ROOT_ID (`None`) even while
+            // a visible app window is open.
+            let root_input = surface.view(9).unwrap();
+            let input_a = surface.view(10).unwrap();
+            let input_b = surface.view(11).unwrap();
+            crate::text_input::config(surface, &root_input, &InputConfig::default());
+            crate::text_input::config(surface, &input_a, &InputConfig::default());
+            crate::text_input::config(surface, &input_b, &InputConfig::default());
+            crate::text_input::focus(&root_input);
+            assert_eq!(focused_window_id(surface), None);
+
+            // Focus an input in window 8 while no window of this surface is foreground -> follows
+            // the focused field's window (e.g. `nsh test --attach` with another app active).
+            crate::text_input::focus(&input_b);
+            assert_eq!(focused_window_id(surface), Some(8));
+
+            // When one of this surface's own windows IS foreground (window 7), stay in window 7
+            // instead of falling back to window 8's focused field.
+            crate::window::set_foreground(hwnd_a);
+            assert_eq!(focused_window_id(surface), Some(7));
+
+            crate::text_input::stopped(surface);
+            crate::app_window::close_all(surface);
+            // SAFETY: destroying the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
+    }
 }

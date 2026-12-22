@@ -39,8 +39,11 @@
 //! in [`crate::ViewProps::scroll_edge_element`], only while it is a
 //! rendered scroll view.
 //!
-//! Nothing runs while no view names another: the pass returns at once on
-//! an empty `relators`.
+//! A custom image's pressable wrapper yields its accessibility and keyboard
+//! focus to controls in the rendered content. JS can supply that content
+//! after the first commit, or the renderer can change it later.
+//!
+//! The pass returns at once on an empty `relators`.
 
 use std::sync::Arc;
 
@@ -48,7 +51,7 @@ use rustc_hash::FxHashMap;
 
 use super::{Core, Key, Kind, dirty};
 use crate::{
-    NodeId, ScrollEdgeElement,
+    AccessibilityRole, EventKind, NodeId, ScrollEdgeElement,
     element::{ElementTarget, ScrollEdgeTarget},
     text::TextEngine,
 };
@@ -87,6 +90,7 @@ impl Relators {
             own_description: None,
             tooltip: false,
             own_label: None,
+            fallback_image_button: None,
             scroll_edge: None,
         });
         self.index.insert(key, i);
@@ -121,6 +125,8 @@ struct Relator {
     tooltip: bool,
     /// Its own `accessibilityLabel`, while `tooltip` is set.
     own_label: Option<Arc<str>>,
+    /// The alt text of an image whose renderer can supply its own controls.
+    fallback_image_button: Option<Arc<str>>,
     /// Its `ios={{ scrollEdgeElement }}`.
     scroll_edge: Option<ScrollEdgeTarget>,
 }
@@ -131,6 +137,7 @@ impl Relator {
             && self.controls.is_empty()
             && self.described_by.is_none()
             && !self.tooltip
+            && self.fallback_image_button.is_none()
             && self.scroll_edge.is_none()
     }
 }
@@ -171,6 +178,74 @@ impl<M: TextEngine> Core<M> {
         if self.relators.get(key).is_some_and(Relator::is_empty) {
             self.relators.remove(key);
             self.apply_relations(key, Resolved::default(), &[]);
+        }
+    }
+
+    pub(super) fn set_fallback_image_button(&mut self, key: Key, alt: Option<Arc<str>>) {
+        if let Some(r) = self.relator(key, alt.is_some()) {
+            r.fallback_image_button = alt;
+            if r.fallback_image_button.is_none() {
+                // Clear the derived props before the new element's own
+                // props apply (the image may now be in a link).
+                self.apply_image_button(key, None);
+                self.drop_cleared(key);
+            }
+        }
+    }
+
+    fn has_accessible_control(&self, key: Key) -> bool {
+        self.nodes[key as usize].children.iter().any(|&child| {
+            let node = &self.nodes[child as usize];
+            let props = node.props.as_deref();
+            if node.is_overlay()
+                || node.spare
+                || node.left_behind
+                || node.layout.is_some_and(|l| self.layout.displays_none(l))
+                || props.is_some_and(|p| p.accessibility.hidden)
+            {
+                return false;
+            }
+            // accessible=false skips the view, not its children.
+            let control = node.kind == Kind::Input
+                || node.events.contains(EventKind::Press)
+                || node.events.contains(EventKind::LongPress)
+                || props.is_some_and(|p| {
+                    p.focusable == Some(true)
+                        || p.accessibility.role.is_control()
+                        || matches!(
+                            p.accessibility.role,
+                            AccessibilityRole::Search | AccessibilityRole::Textbox
+                        )
+                        || !p.accessibility.actions.is_empty()
+                });
+            (control && props.and_then(|p| p.accessibility.accessible) != Some(false))
+                || self.has_accessible_control(child)
+        })
+    }
+
+    fn apply_image_button(&mut self, key: Key, alt: Option<Arc<str>>) {
+        // Clearing the explicit role matters too: AppKit and ARIA still
+        // expose an explicit button even when accessible is false.
+        let (role, label, enabled) = match alt {
+            Some(_) if self.has_accessible_control(key) => {
+                (AccessibilityRole::None, None, Some(false))
+            }
+            Some(alt) => (AccessibilityRole::ImageButton, Some(alt), None),
+            None => (AccessibilityRole::None, None, None),
+        };
+        let props = self.nodes[key as usize].props.get_or_insert_default();
+        let a = &mut props.accessibility;
+        if a.role != role
+            || a.label != label
+            || a.accessible != enabled
+            || props.focusable != enabled
+        {
+            a.role = role;
+            a.label = label;
+            a.accessible = enabled;
+            props.focusable = enabled;
+            self.mark(key, dirty::VIEW_PROPS);
+            self.sync_grid_role(key);
         }
     }
 
@@ -371,6 +446,9 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             let resolved = self.resolved_relator(r);
+            if r.fallback_image_button.is_some() {
+                self.apply_image_button(key, r.fallback_image_button.clone());
+            }
             self.apply_relations(key, resolved, &targets);
         }
     }

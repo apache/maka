@@ -63,23 +63,43 @@ public final class SafeInsetsTest {
 
         // API 28-29: hidden status bar with top notch.
         same("API 28-29 hidden status bar with top notch",
-                SafeInsets.merge(0, 0, 48, 0, 84, 0, 0, 0),
+                SafeInsets.legacy(0, 0, 48, 0, 84, 0, 0, 0, Integer.MAX_VALUE),
                 84, 0, 48, 0);
 
         // API 28-29: landscape left cutout with right 3-button navigation bar.
         same("API 28-29 landscape left cutout and right nav bar",
-                SafeInsets.merge(0, 126, 0, 0, 0, 0, 0, 96),
+                SafeInsets.legacy(0, 126, 0, 0, 0, 0, 0, 96, Integer.MAX_VALUE),
                 0, 126, 0, 96);
 
         // API 28-29: device without cutout (null DisplayCutout -> zeros).
         same("API 28-29 without cutout",
-                SafeInsets.merge(72, 0, 48, 0, 0, 0, 0, 0),
+                SafeInsets.legacy(72, 0, 48, 0, 0, 0, 0, 0, Integer.MAX_VALUE),
                 72, 0, 48, 0);
 
         // API 28-29: distinct values per edge with mixed winners.
         same("API 28-29 edge-wise max preserves top, right, bottom, left order",
-                SafeInsets.merge(10, 200, 30, 400, 100, 20, 300, 40),
+                SafeInsets.legacy(10, 200, 30, 400, 100, 20, 300, 40, Integer.MAX_VALUE),
                 100, 200, 300, 400);
+
+        // An Android dialog reports the keyboard separately. Limit only
+        // the system inset, even if the cutout is taller than the bar.
+        same("legacy dialog with keyboard and right cutout",
+                SafeInsets.legacy(0, 0, 840, 0, 0, 92, 0, 0, 48),
+                0, 92, 48, 0);
+        same("legacy dialog with keyboard and bottom cutout",
+                SafeInsets.legacy(0, 0, 840, 0, 0, 0, 86, 0, 48),
+                0, 0, 86, 0);
+        same("legacy dialog with hidden bars and a left cutout",
+                SafeInsets.legacy(0, 0, 0, 0, 0, 0, 0, 110, 48),
+                0, 0, 0, 110);
+
+        int[] notch = SafeInsets.merge(48, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0);
+        check("dialog below the status bar keeps the rest of a taller notch",
+                SafeInsets.modalTop(notch[0], 48) == 48);
+        check("sheet at the window edge keeps the whole notch",
+                SafeInsets.modalTop(notch[0], 0) == 96);
+        check("dialog below the status bar leaves no second gap",
+                SafeInsets.modalTop(48, 48) == 0);
 
         // Navigation screen top safe-area inset below its header.
         check("opaque header reports 0 top inset",

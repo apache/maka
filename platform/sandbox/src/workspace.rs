@@ -40,6 +40,50 @@ pub struct BindingStamp {
     pub permission_epoch: u64,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostCapabilities {
+    pub desktop: bool,
+    pub browser: bool,
+}
+
+impl HostCapabilities {
+    pub const NONE: Self = Self {
+        desktop: false,
+        browser: false,
+    };
+
+    pub const ALL: Self = Self {
+        desktop: true,
+        browser: true,
+    };
+
+    pub const fn all() -> Self {
+        Self::ALL
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.desktop && self.browser
+    }
+
+    pub fn intersect(self, ceiling: Self) -> Self {
+        Self {
+            desktop: self.desktop && ceiling.desktop,
+            browser: self.browser && ceiling.browser,
+        }
+    }
+
+    pub fn is_subset_of(self, ceiling: Self) -> bool {
+        self.intersect(ceiling) == self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.desktop && !self.browser
+    }
+}
+
 /// Captured authority, never silently upgraded by resolving a current binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

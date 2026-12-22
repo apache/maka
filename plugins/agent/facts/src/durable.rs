@@ -159,6 +159,11 @@ pub struct RunSpec {
     pub workspace: String,
     pub permission_basis: PermissionBasis,
     pub permission_ceiling: maka_sandbox::Permissions,
+    #[serde(
+        default,
+        skip_serializing_if = "maka_sandbox::workspace::HostCapabilities::is_empty"
+    )]
+    pub host_capabilities: maka_sandbox::workspace::HostCapabilities,
     /// Inherited network ceiling for separately approved Host requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_approval_ceiling: Option<maka_sandbox::Network>,
@@ -881,6 +886,9 @@ impl RunSpec {
     /// the Run can do nothing the message's own Run could not.
     pub fn accepts_steering_from(&self, request: &RunSpec) -> Result<bool, maka_sandbox::Error> {
         Ok(self.permission_basis == request.permission_basis
+            && self
+                .host_capabilities
+                .is_subset_of(request.host_capabilities)
             && self.workspace == request.workspace
             && request
                 .permission_ceiling

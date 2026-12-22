@@ -430,6 +430,10 @@ impl PanGate {
         self.ivars().activation.set(activation);
     }
 
+    pub(crate) fn activation(&self) -> PanActivation {
+        self.ivars().activation.get()
+    }
+
     /// Whether `other` is the pan of a scroll view around the view, or of
     /// one inside it that cannot scroll along the gate's one axis: until
     /// the gate decides, the finger's movement is the gate's to judge.
@@ -610,6 +614,10 @@ impl ActivatedPan {
         // and outlives the recognizer (the mounter keeps both).
         unsafe { msg_send![super(this), initWithTarget: target, action: action] }
     }
+
+    pub(crate) fn activation(&self) -> PanActivation {
+        self.ivars().activation.get()
+    }
 }
 
 /// Whether `scroll` scrolls, or bounces, horizontally (else vertically).
@@ -620,9 +628,11 @@ fn scrolls_along(scroll: &UIScrollView, horizontal: bool) -> bool {
         scroll.adjustedContentInset(),
     );
     if horizontal {
-        scroll.alwaysBounceHorizontal() || content.width + inset.left + inset.right > bounds.width
+        (scroll.bounces() && scroll.alwaysBounceHorizontal())
+            || content.width + inset.left + inset.right > bounds.width
     } else {
-        scroll.alwaysBounceVertical() || content.height + inset.top + inset.bottom > bounds.height
+        (scroll.bounces() && scroll.alwaysBounceVertical())
+            || content.height + inset.top + inset.bottom > bounds.height
     }
 }
 

@@ -203,9 +203,9 @@
 
 THIRD-PARTY COMPONENTS
 
-Playwright browser injected script and keyboard data (Apache License 2.0)
+Playwright US keyboard data (Apache License 2.0)
 
-third-party/playwright contains the injected script and US keyboard data from
+third-party/playwright contains US keyboard data from
 playwright-core 1.58.2, revision ce480a952553175eae75342aad2c5e86cdf2cbba.
 Source: https://github.com/microsoft/playwright
 Copyright (c) Microsoft Corporation
@@ -410,20 +410,154 @@ third-party/nsh contains NSH initially imported from
 https://github.com/M4n5ter/nsh at revision
 de176695240d550f2b303643b8019146c7989e7f and synchronized with
 https://github.com/longbridge/nsh through revision
-5d7c37b268119ba23f282ad4245dc8bb477836a0.
+f8a22fdf3201f2e95e7190604a991b509adf8dcb.
 Copyright 2026 Longbridge <https://longbridge.com>.
 Original license texts, the complete source inventory and local integration
 changes are recorded in third-party/nsh/{LICENSE-APACHE,upstream.json,SOURCE.md}.
-The snapshot preserves the separate licenses for its bundled icy_sixel
-sources, LLRT type definitions, browser polyfills, and sound fixtures.
+The snapshot also bundles the following third-party components under their
+respective licenses (full license texts are preserved at the listed paths):
+- Emoji picker data (third-party/nsh/crates/nsh-base/src/emoji_picker/emoji.tsv):
+  generated from emojibase-data (MIT License, Copyright (c) 2017-2019 Miles
+  Johnson) and Unicode CLDR data (Unicode License v3, Copyright © 1991-2026
+  Unicode, Inc.); full texts in
+  third-party/nsh/crates/nsh-base/src/emoji_picker/emoji.LICENSE.txt.
+- icy_sixel sources (third-party/nsh/third-party/icy_sixel): Apache License 2.0
+  OR MIT License; full texts in
+  third-party/nsh/third-party/icy_sixel/{LICENSE-APACHE,LICENSE-MIT}.
+- LLRT type definitions (third-party/nsh/crates/nsh-js/third_party/llrt-types):
+  Apache License 2.0; full text in
+  third-party/nsh/crates/nsh-js/third_party/llrt-types/LICENSE.
+- Browser polyfills (base64-js, ieee754, buffer, path-browserify in
+  third-party/nsh/crates/nsh-platform-web/{third_party/browser-buffer,third_party/browser-path,web/browser}):
+  MIT License and BSD-3-Clause License; full texts in
+  third-party/nsh/crates/nsh-platform-web/third_party/browser-buffer/LICENSES.txt,
+  third-party/nsh/crates/nsh-platform-web/third_party/browser-path/LICENSE, and
+  third-party/nsh/crates/nsh-platform-web/web/browser/LICENSES.txt.
+- cuelume 0.2.8 sound fixtures (third-party/nsh/examples/gallery/sounds/*.wav
+  and third-party/nsh/website/public/sounds/*.wav): MIT License, Copyright (c)
+  2026 Daniel Belyi; full texts in
+  third-party/nsh/examples/gallery/sounds/LICENSE and
+  third-party/nsh/website/public/sounds/LICENSE.
+- NsMetry JavaScript SDK (third-party/nsh/website/src/lib/nsmetry, from
+  https://github.com/huacnlee/nsmetry at revision 35f6d75): MIT License; full
+  text in third-party/nsh/website/src/lib/nsmetry/LICENSE.
+- RichEditor kernel and extensions (third-party/nsh/crates/nsh-base/src/rich_editor/):
+  Rust port of ProseMirror (https://prosemirror.net; prosemirror-model,
+  -transform, -state, -commands, -schema-list, -history, -keymap, -inputrules,
+  -gapcursor, -dropcursor, -tables, and -search; MIT License) and Tiptap
+  (https://tiptap.dev; @tiptap/core, @tiptap/extension-table, and starter
+  extensions; MIT License). Full MIT license texts follow below.
+- Plot layouts and axis ticks (third-party/nsh/crates/nsh-base/src/plot/):
+  - Sankey layout (plot/sankey/layout.rs, ported via gpui-base from d3-sankey):
+    BSD-3-Clause License, Copyright 2015, Mike Bostock.
+  - Axis ticks (plot/axis.rs, from d3-array) and squarified treemap layout
+    (plot/treemap/layout.rs, from d3-hierarchy): ISC License, Copyright
+    2010-2023 Mike Bostock / Copyright 2010-2021 Mike Bostock.
+  Full BSD-3-Clause and ISC license texts follow below.
+- Android TLS certificate verifier
+  (third-party/nsh/crates/nsh-platform-android/java/org/rustls/platformverifier/CertificateVerifier.java):
+  Java port of rustls-platform-verifier-android 0.2.0
+  (https://github.com/rustls/rustls-platform-verifier), Copyright (c) the
+  rustls-platform-verifier authors, dual-licensed under MIT OR Apache License
+  2.0 (used under Apache License 2.0; full text at the top of this file).
 Category B SIL OFL-1.1 font binaries are excluded from the ASF source tree;
 when building convenience binaries with math rendering enabled, nsh-base packs
 the KaTeX fonts at build time from the external katex npm package (their SIL
 OFL-1.1 license text is preserved in
 third-party/nsh/crates/nsh-base/fonts/katex.LICENSE.txt for binary notices).
-The vendored NsMetry JavaScript SDK from
-https://github.com/huacnlee/nsmetry at revision 35f6d75 retains its MIT
-license in third-party/nsh/website/src/lib/nsmetry/LICENSE.
+
+ProseMirror (MIT License)
+
+Copyright (C) 2015-2017 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+Copyright (C) 2015-2016 by Marijn Haverbeke <marijnh@gmail.com> and others (prosemirror-tables)
+Copyright (C) 2024 by Marijn Haverbeke <marijn@haverbeke.berlin> and others (prosemirror-search)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+Tiptap (MIT License)
+
+Copyright (c) 2025, Tiptap GmbH
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+d3-sankey (BSD-3-Clause License)
+
+Copyright 2015, Mike Bostock
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the author nor the names of contributors may be used to
+  endorse or promote products derived from this software without specific prior
+  written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+d3-array and d3-hierarchy (ISC License)
+
+Copyright 2010-2023 Mike Bostock (d3-array)
+Copyright 2010-2021 Mike Bostock (d3-hierarchy)
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 
 third-party/nsh-system-controls contains nsh-system-controls 0.2.0
 (Apache License 2.0) from https://crates.io/crates/nsh-system-controls/0.2.0
@@ -447,6 +581,9 @@ https://github.com/helix-editor/termina at revision
 Original MIT and MPL license texts, the Crossterm and TermWiz MIT notices,
 finite source hashes and the bounded CSI input modifications are preserved in
 third-party/termina/{LICENSE-MIT,LICENSE-MPL,README.md,upstream.json,SOURCE.md}.
+third-party/termina/src/base64.rs also includes code derived from rust-base64
+under the MIT License (Copyright (c) 2015 Alice Maz; full MIT license text is
+preserved at the top of third-party/termina/src/base64.rs).
 
 gix-index long-path source (adapted, Apache License 2.0 OR MIT)
 
@@ -476,16 +613,18 @@ products/maka/workbench/scripts/material-symbols.mjs, which lists the selected
 icons. Icon.tsx fills these paths on their 960-unit grid, with a custom unread
 dot.
 
-Lucide Workbench icons (ISC and MIT)
+Lucide icons (ISC and MIT)
 
-products/maka/workbench/app/lucide.ts contains selected geometry (git-branch,
-which has no Material Symbols counterpart) from lucide-static
-1.61.0 (https://www.npmjs.com/package/lucide-static/v/1.61.0), generated by
-products/maka/workbench/scripts/lucide.py from icon-nodes.json. Icon.tsx
-strokes these on the original 24-point grid.
-The data generator and Canvas renderer are adapted from the NSH Gallery
-(third-party/nsh/examples/gallery/scripts/lucide.py and icons.tsx; see NSH
-upstream records).
+Icon geometry from lucide-static 1.61.0
+(https://www.npmjs.com/package/lucide-static/v/1.61.0) is included in:
+- products/maka/workbench/app/lucide.ts (git-branch, generated by
+  products/maka/workbench/scripts/lucide.py; rendered by Icon.tsx on the
+  original 24-point grid; generator and Canvas renderer adapted from NSH
+  Gallery third-party/nsh/examples/gallery/scripts/lucide.py and icons.tsx).
+- third-party/nsh/examples/gallery/lucide.ts (110 icons generated from
+  lucide-static 1.61.0, alongside 6 NSH-drawn table icons).
+- third-party/nsh/crates/nsh-base/src/data_table/view.rs (Lucide chevron
+  geometry).
 
 ISC License
 

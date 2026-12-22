@@ -16,7 +16,7 @@ use nsh_core::{
         PropError, Reactive, Renderer, Ret, ScrollIntent, StyleRefinement, TsTypes, ViewableItems,
         desktop::{MenuItem, popup_menu_at},
     },
-    geometry::{Length, Percentage},
+    geometry::{Edges, Length, Percentage},
     keymap::Modifiers,
     prelude::*,
 };
@@ -111,7 +111,9 @@ pub struct TextViewProps {
     /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
     /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
     /// the app's, shown everywhere in the view. Every choice is reported
-    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own.
+    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own;
+    /// `linkSchemes` restricts an item to links with one of those schemes,
+    /// `"path"` matching paths.
     /// The default is the link's two items; `[]` leaves every right click
     /// to the platform. Whether the text outside links listens (an item
     /// that is not a link's) is read when the view is made.
@@ -135,6 +137,9 @@ pub struct TextViewProps {
     /// Shown inline at the end of the last block (a streaming reply's
     /// caret).
     pub streaming_caret: Prop<Option<Slot>>,
+    /// Paced streaming reveal settings (buffer cadence + visual transition).
+    #[prop(default)]
+    pub stream_reveal: Prop<Option<super::stream::StreamReveal>>,
     /// Shows a custom node (an extension's or the document's): `node.name`
     /// tells which. Without it, a custom node shows its content.
     pub render_custom: Prop<Option<Renderer<CustomNode>>>,
@@ -295,6 +300,10 @@ pub struct TextViewMenuItem {
     /// link-only.
     #[prop(default)]
     pub link_only: bool,
+    /// Restricts this item to links with one of these URI schemes.
+    /// `"path"` matches links without a scheme, including Windows drive paths.
+    #[prop(skip_none)]
+    pub link_schemes: Option<Vec<SharedString>>,
 }
 
 impl TextViewMenuItem {
@@ -311,6 +320,7 @@ impl TextViewMenuItem {
             id: id.into(),
             label: None,
             link_only: false,
+            link_schemes: None,
         }
     }
 
@@ -330,6 +340,35 @@ impl TextViewMenuItem {
     /// Whether this item appears only when right-clicking a link.
     fn of_link(&self) -> bool {
         self.link_only || self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+    }
+
+    fn visible_for(&self, url: Option<&str>) -> bool {
+        let Some(schemes) = &self.link_schemes else {
+            return url.is_some() || !self.of_link();
+        };
+        let Some(url) = url.map(str::trim) else {
+            return false;
+        };
+        if url.is_empty() || url.starts_with(['#', '?']) {
+            return false;
+        }
+        // `None`: a path (no scheme), matched by `"path"`.
+        let scheme = match url.split_once(':') {
+            Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
+            Some((name, _))
+                if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        };
+        schemes.iter().any(|s| match scheme {
+            Some(scheme) => s.as_ref() != "path" && s.eq_ignore_ascii_case(scheme),
+            None => s.as_ref() == "path",
+        })
     }
 }
 
@@ -535,6 +574,13 @@ impl TextViewApi {
         true
     }
 
+    /// Last laid-out top of a heading block in this document, in points.
+    /// None before layout, for other blocks, or in virtualized documents
+    /// (use `scrollToBlock` there).
+    pub fn heading_offset(&self, block_index: u32) -> Option<Points> {
+        self.blocks.borrow().get(&(block_index as usize))?.heading_y
+    }
+
     /// Scrolls the scroll views around the view so `range` of its plain
     /// text (`TextView.plainText`, as `searchMatches`) shows in their
     /// middle, from the next frame on, so a `currentSearchMatch` set just
@@ -564,7 +610,7 @@ impl TextViewApi {
                 let block = document.with_untracked(|d| {
                     super::search::block_at_blocks(&d.document.blocks, range.start)
                 })?;
-                blocks.borrow().get(&block).copied()
+                blocks.borrow().get(&block).map(|row| row.root)
             });
             if let Some(target) = target {
                 target.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
@@ -601,7 +647,12 @@ type Found = Rc<std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>>;
 
 /// The rows a view shows, by their block's place: what `revealRange`
 /// brings into view for a range outside the search matches.
-type Rows = Rc<std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>>;
+type Rows = Rc<RefCell<std::collections::HashMap<usize, MountedRow>>>;
+
+struct MountedRow {
+    root: ElementRef,
+    heading_y: Option<Points>,
+}
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -762,8 +813,25 @@ pub struct TextViewCodeActionEvent {
 #[component(methods = TextViewApi)]
 pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElement {
     let plugins = use_context::<MarkdownPlugins>().unwrap_or_default();
-    let parsed = super::parse::document(props, plugins.clone(), cx);
+    let stream = super::stream::StreamController::new(props.markdown, props.stream_reveal);
+    let parsed = super::parse::document(props, stream.markdown, plugins.clone(), cx);
     let source_document = parsed.document;
+    let was_announced = std::cell::Cell::new(false);
+    effect({
+        let announced = stream.announced;
+        move || {
+            let now = announced.get();
+            if now && !was_announced.replace(now) {
+                let text = source_document.with_untracked(|p| p.document.plain_text());
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    announce_for_accessibility(trimmed.to_owned());
+                }
+            } else if !now {
+                was_announced.set(false);
+            }
+        }
+    });
     #[derive(Clone, Copy)]
     struct DisplayDocument {
         source: Signal<Projection>,
@@ -871,7 +939,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let has_text_menu = computed(move || {
         props
             .context_menu
-            .with(|items| items.iter().any(|item| !item.of_link()))
+            .with(|items| items.iter().any(|item| item.visible_for(None)))
     });
     dynamic(move || {
         parsed.track_source();
@@ -895,22 +963,89 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .collect::<Vec<_>>()
             })
         });
+        // Virtualize in parent-viewport mode only when source-addressed reading
+        // or explicit list content styling is active; plain TextViews keep
+        // regular flex-column layout so they size naturally inside shrink-to-fit
+        // (e.g. `align-items: flex-start`) containers as upstream does.
+        let virtualized =
+            props.source_id.with(Option::is_some) || props.content_style.with(Option::is_some);
+        let block_offsets = computed(move || {
+            document.with(|d| {
+                let mut out = Vec::with_capacity(d.blocks.len() + 1);
+                let mut acc = 0usize;
+                out.push(0);
+                for b in &d.blocks {
+                    acc += super::stream::block_char_count(b);
+                    out.push(acc);
+                }
+                out
+            })
+        });
+        effect({
+            let stream = stream.clone();
+            move || {
+                source_document.with(|_| ());
+                let total = block_offsets.with(|o| o.last().copied().unwrap_or(0));
+                let pending = parsed.pending.get();
+                stream.sync_document(total, pending);
+            }
+        });
+
+        let first_active_block = computed({
+            let stream = stream.clone();
+            move || {
+                stream.frame.get()?;
+                let settled = stream.settled_before();
+                block_offsets.with(|offsets| {
+                    let count = offsets.len().saturating_sub(1);
+                    if count == 0 {
+                        return None;
+                    }
+                    let idx = offsets[1..].partition_point(|&end| end <= settled);
+                    (idx < count).then_some(idx)
+                })
+            }
+        });
+        let row_stream = stream.clone();
         let render_row = move |item: ReadSignal<DocumentRow>,
                                plugins: Rc<MarkdownPlugins>,
                                choices: BlockChoices,
                                found: Found,
                                blocks: Rows| {
-            let cx = Cx::read(&props, cx, plugins, parsed, choices, math_loaded, found);
+            let mut cx = Cx::read(
+                &props,
+                cx,
+                plugins,
+                parsed,
+                choices,
+                math_loaded,
+                found,
+                row_stream.clone(),
+            );
             match item.get_untracked() {
-                DocumentRow::Block(_, index, _) => {
+                DocumentRow::Block(_, index, initial) => {
+                    let heading = !virtualized && matches!(*initial, Block::Heading { .. });
                     let root = element_ref();
-                    blocks.borrow_mut().insert(index, root);
+                    blocks.borrow_mut().insert(
+                        index,
+                        MountedRow {
+                            root,
+                            heading_y: None,
+                        },
+                    );
+                    let rows = blocks.clone();
                     cleanup(move || {
-                        let mut blocks = blocks.borrow_mut();
-                        if blocks.get(&index) == Some(&root) {
+                        let mut blocks = rows.borrow_mut();
+                        if blocks.get(&index).is_some_and(|row| row.root == root) {
                             blocks.remove(&index);
                         }
                     });
+                    cx.stream_active = Some(computed(move || {
+                        first_active_block.get().is_some_and(|first| index >= first)
+                    }));
+                    cx.stream_block_start = Some(computed(move || {
+                        block_offsets.with(|offsets| offsets.get(index).copied().unwrap_or(0))
+                    }));
                     let last = computed(move || visible.with(|v| v.last() == Some(&index)));
                     let before = computed(move || {
                         let prev = visible.with(|v| {
@@ -928,6 +1063,15 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     view()
                         .__pass_position(true)
                         .element_ref(&root)
+                        .when(heading, |v| {
+                            v.on_layout(move |frame: &Bounds<Points>| {
+                                if let Some(row) = blocks.borrow_mut().get_mut(&index)
+                                    && row.root == root
+                                {
+                                    row.heading_y = Some(frame.origin.y);
+                                }
+                            })
+                        })
                         .child(cx.block(block, index.to_string(), last, before))
                         .into_element()
                 }
@@ -948,12 +1092,6 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         let row_found = row_found.clone();
         let row_blocks = row_blocks.clone();
         let reported = reported.clone();
-        // Virtualize in parent-viewport mode only when source-addressed reading
-        // or explicit list content styling is active; plain TextViews keep
-        // regular flex-column layout so they size naturally inside shrink-to-fit
-        // (e.g. `align-items: flex-start`) containers as upstream does.
-        let virtualized =
-            props.source_id.with(Option::is_some) || props.content_style.with(Option::is_some);
         if virtualized {
             let count = computed(move || {
                 visible.with(Vec::len) + document.with(|d| usize::from(!d.footnotes.is_empty()))
@@ -983,6 +1121,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 let choices = choices.clone();
                 let found = row_found.clone();
                 let blocks = row_blocks.clone();
+                let render_row = render_row.clone();
                 each(rows, DocumentRow::key, move |item, _| {
                     // A cell follows Position. This owner instead follows the
                     // logical block, so its old callbacks cannot address a row
@@ -1090,6 +1229,13 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             .text_color(move || theme().foreground)
             // Parent mode contributes these mounted texts to the surrounding
             // reader and selection area; it owns no independent scroll offset.
+            .accessibility_state({
+                let busy = stream.busy;
+                move || AccessibilityState {
+                    busy: busy.get(),
+                    ..AccessibilityState::default()
+                }
+            })
             .selectable(props.selectable)
             .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
                 *reported.borrow_mut() = Reported {
@@ -1141,6 +1287,23 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .text_size(px(BODY_SIZE))
                 .line_height(px(BODY_SIZE * BODY_LINE))
                 .text_color(move || theme().foreground)
+                .accessibility_state({
+                    let busy = stream.busy;
+                    move || AccessibilityState {
+                        busy: busy.get(),
+                        ..AccessibilityState::default()
+                    }
+                })
+                .accessibility_live_region({
+                    let announced = stream.announced;
+                    move || {
+                        if announced.get() {
+                            nsh_core::LiveRegion::Polite
+                        } else {
+                            nsh_core::LiveRegion::None
+                        }
+                    }
+                })
                 .selectable(props.selectable)
                 .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
                     *reported.borrow_mut() = Reported {
@@ -1268,6 +1431,15 @@ impl BlockChoices {
             .filter(|choice| Some(&choice.owners) == owners.as_ref())
             .map_or(initial, |choice| choice.value);
         signal(initial)
+    }
+
+    fn has(&self, path: &str) -> bool {
+        let address = self.address(path);
+        let owners = self.document.with_untracked(|d| choice_owners(d, &address));
+        self.values
+            .borrow()
+            .get(&address)
+            .is_some_and(|choice| Some(&choice.owners) == owners.as_ref())
     }
 
     fn set(&self, path: &str, value: bool) {
@@ -1430,6 +1602,24 @@ impl std::fmt::Debug for CodeHighlighter {
 }
 
 /// What the blocks of one run are made with: the props read.
+#[derive(Clone, Copy)]
+enum InheritedDone {
+    Static(bool),
+    Reactive(Memo<bool>),
+}
+
+impl InheritedDone {
+    fn reset_nested<E: Styled>(self, el: E) -> E {
+        match self {
+            Self::Static(false) => el,
+            Self::Static(true) => el.text_color(move || theme().foreground).no_underline(),
+            Self::Reactive(done) => el.style_when(done, |s| {
+                s.text_color(move || theme().foreground).no_underline()
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Cx {
     selectable: bool,
@@ -1457,7 +1647,7 @@ struct Cx {
     list_depth: std::cell::Cell<u8>,
     /// Inside a checked task item's content: its muted, struck-through
     /// style is inherited, so the items nested in it reset it.
-    in_done: std::cell::Cell<bool>,
+    in_done: InheritedDone,
     /// The line height of the text being made, which images in it are
     /// sized by.
     line: std::cell::Cell<f32>,
@@ -1470,9 +1660,15 @@ struct Cx {
     scope: Scope<TextViewEvent>,
     /// The texts holding search matches (`revealRange`).
     found: Found,
+    stream: super::stream::StreamController,
+    stream_active: Option<Memo<bool>>,
+    stream_block_start: Option<Memo<usize>>,
+    stream_frame: Option<super::stream::RevealFrame>,
+    stream_offset: std::cell::Cell<usize>,
 }
 
 impl Cx {
+    #[allow(clippy::too_many_arguments)]
     fn read(
         props: &TextViewProps,
         scope: Scope<TextViewEvent>,
@@ -1481,6 +1677,7 @@ impl Cx {
         choices: BlockChoices,
         math_loaded: Signal<bool>,
         found: Found,
+        stream: super::stream::StreamController,
     ) -> Self {
         Self {
             selectable: props.selectable.get(),
@@ -1502,14 +1699,43 @@ impl Cx {
             highlighter: use_context::<CodeHighlighter>(),
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
-            in_done: std::cell::Cell::new(false),
+            in_done: InheritedDone::Static(false),
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
             has_context_menu: !props.context_menu.get_untracked().is_empty(),
             scope,
             found,
+            stream,
+            stream_active: None,
+            stream_block_start: None,
+            stream_frame: None,
+            stream_offset: std::cell::Cell::new(0),
         }
+    }
+
+    fn refresh(&self) -> Self {
+        let mut next = Self::read(
+            &self.props,
+            self.scope,
+            self.plugins.clone(),
+            self.source,
+            self.choices.clone(),
+            self.math_loaded,
+            self.found.clone(),
+            self.stream.clone(),
+        );
+        next.stream_active = self.stream_active;
+        next.stream_block_start = self.stream_block_start;
+        next.stream_frame = self.stream_frame;
+        next.stream_offset = std::cell::Cell::new(self.stream_offset.get());
+        next
+    }
+
+    fn active_reveal_frame(&self) -> Option<super::stream::RevealFrame> {
+        self.stream_active
+            .and_then(|active| active.get().then(|| self.stream.frame.get()))
+            .flatten()
     }
 
     /// `tex` typeset, when it can be now.
@@ -1742,15 +1968,7 @@ impl Cx {
                 let cx = self.clone();
                 let key = key.clone();
                 return dynamic(move || {
-                    let current = Cx::read(
-                        &cx.props,
-                        cx.scope,
-                        cx.plugins.clone(),
-                        cx.source,
-                        cx.choices.clone(),
-                        cx.math_loaded,
-                        cx.found.clone(),
-                    );
+                    let mut current = cx.refresh();
                     if !is_terminal()
                         && cx.props.options.get().streaming
                         && current.render_table_actions.is_none()
@@ -1758,9 +1976,14 @@ impl Cx {
                     {
                         return current.streaming_grid(block, &key, tail, columns, align);
                     }
-                    let mut current = current;
                     current.list_depth = std::cell::Cell::new(cx.list_depth.get());
                     current.line = std::cell::Cell::new(cx.line.get());
+                    current.stream_frame = cx.active_reveal_frame();
+                    if current.stream_frame.is_some() {
+                        current
+                            .stream_offset
+                            .set(cx.stream_block_start.map_or(0, |s| s.get()));
+                    }
                     let el = current.leaf(&block.get(), &key, tail.get(), before.get());
                     if tail.get() && current.caret.is_some() && !current.caret_placed.get() {
                         view()
@@ -1809,27 +2032,11 @@ impl Cx {
                 });
                 return dynamic(move || {
                     if let Some(shape) = list_shape.get() {
-                        let current = Cx::read(
-                            &cx.props,
-                            cx.scope,
-                            cx.plugins.clone(),
-                            cx.source,
-                            cx.choices.clone(),
-                            cx.math_loaded,
-                            cx.found.clone(),
-                        );
+                        let current = cx.refresh();
                         return current.streaming_list(block, &key, tail, shape);
                     }
                     if should_defer.get() {
-                        let current = Cx::read(
-                            &cx.props,
-                            cx.scope,
-                            cx.plugins.clone(),
-                            cx.source,
-                            cx.choices.clone(),
-                            cx.math_loaded,
-                            cx.found.clone(),
-                        );
+                        let current = cx.refresh();
                         if let Some(list) = current.deferred_list(block, &key, tail.get(), &shown) {
                             return list;
                         }
@@ -1841,6 +2048,18 @@ impl Cx {
             Block::List { .. } => return self.list(block, key, tail),
             Block::Details { open, .. } => {
                 let shown = self.choices.signal(&key, open);
+                let prop_open = computed(move || match block.get() {
+                    Block::Details { open, .. } => open,
+                    _ => unreachable!(),
+                });
+                let sync_choices = self.choices.clone();
+                let sync_key = key.clone();
+                effect(move || {
+                    let open = prop_open.get();
+                    if !sync_choices.has(&sync_key) {
+                        shown.set(open);
+                    }
+                });
                 let choices = self.choices.clone();
                 let choice_key = key.clone();
                 let children = computed(move || match block.get() {
@@ -1878,15 +2097,33 @@ impl Cx {
                             ),
                         )
                         .child(dynamic(move || match block.get() {
-                            Block::Details { summary, .. } => summary_cx
-                                .paragraph(&summary, &summary_key, false)
-                                .into_element(),
+                            Block::Details { summary, .. } => {
+                                let mut cur = summary_cx.clone();
+                                cur.stream_frame = summary_cx.active_reveal_frame();
+                                if cur.stream_frame.is_some() {
+                                    cur.stream_offset
+                                        .set(summary_cx.stream_block_start.map_or(0, |s| s.get()));
+                                }
+                                cur.paragraph(&summary, &summary_key, false).into_element()
+                            }
                             _ => unreachable!(),
                         })),
                     )
                     .child(dynamic(move || {
                         shown.get().then(|| {
-                            cx.blocks(
+                            let mut body_cx = cx.clone();
+                            if let Some(parent_start) = cx.stream_block_start {
+                                body_cx.stream_block_start = Some(computed(move || {
+                                    let summary_len = block.with(|b| match b {
+                                        Block::Details { summary, .. } => {
+                                            super::stream::inlines_char_count(summary)
+                                        }
+                                        _ => 0,
+                                    });
+                                    parent_start.get() + summary_len
+                                }));
+                            }
+                            body_cx.blocks(
                                 view().flex_col().gap(px(BLOCK_GAP)),
                                 children,
                                 key.clone(),
@@ -1907,17 +2144,15 @@ impl Cx {
         }
         let cx = self.clone();
         dynamic(move || {
-            let mut current = Cx::read(
-                &cx.props,
-                cx.scope,
-                cx.plugins.clone(),
-                cx.source,
-                cx.choices.clone(),
-                cx.math_loaded,
-                cx.found.clone(),
-            );
+            let mut current = cx.refresh();
             current.list_depth = std::cell::Cell::new(cx.list_depth.get());
             current.line = std::cell::Cell::new(cx.line.get());
+            current.stream_frame = cx.active_reveal_frame();
+            if current.stream_frame.is_some() {
+                current
+                    .stream_offset
+                    .set(cx.stream_block_start.map_or(0, |s| s.get()));
+            }
             let el = current.leaf(&block.get(), &key, tail.get(), before.get());
             if tail.get() && current.caret.is_some() && !current.caret_placed.get() {
                 view()
@@ -2118,6 +2353,18 @@ impl Cx {
                 .filter(|(_, b)| !terminal || !blank_in_terminal(b))
                 .collect::<Vec<_>>()
         });
+        let child_offsets = computed(move || {
+            blocks.with(|list| {
+                let mut out = Vec::with_capacity(list.len() + 1);
+                let mut acc = 0usize;
+                out.push(0);
+                for b in list {
+                    acc += super::stream::block_char_count(b);
+                    out.push(acc);
+                }
+                out
+            })
+        });
         let cx = self.clone();
         let empty_caret_cx = self.clone();
         column
@@ -2132,12 +2379,15 @@ impl Cx {
                     });
                     let last =
                         computed(move || tail.get() && index.get() + 1 == rows.with(Vec::len));
-                    let el = cx.block(
-                        block,
-                        format!("{key}.{}", item.get_untracked().0),
-                        last,
-                        before,
-                    );
+                    let raw_index = item.get_untracked().0;
+                    let mut child_cx = cx.clone();
+                    if let Some(parent_start) = cx.stream_block_start {
+                        child_cx.stream_block_start = Some(computed(move || {
+                            parent_start.get()
+                                + child_offsets.with(|o| o.get(raw_index).copied().unwrap_or(0))
+                        }));
+                    }
+                    let el = child_cx.block(block, format!("{key}.{raw_index}"), last, before);
                     let list_depth = cx.list_depth.get();
                     view()
                         .flex_col()
@@ -2152,15 +2402,7 @@ impl Cx {
             .child(dynamic(move || {
                 (tail.get() && rows.with(Vec::is_empty))
                     .then(|| {
-                        let current = Cx::read(
-                            &empty_caret_cx.props,
-                            empty_caret_cx.scope,
-                            empty_caret_cx.plugins.clone(),
-                            empty_caret_cx.source,
-                            empty_caret_cx.choices.clone(),
-                            empty_caret_cx.math_loaded,
-                            empty_caret_cx.found.clone(),
-                        );
+                        let current = empty_caret_cx.refresh();
                         current
                             .caret
                             .is_some()
@@ -2210,7 +2452,7 @@ impl Cx {
             .child(inside);
         let mut item_cx = self.clone();
         item_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
-        item_cx.in_done = std::cell::Cell::new(done);
+        item_cx.in_done = InheritedDone::Static(done);
         let all_static = item.children.iter().all(|b| {
             matches!(
                 b,
@@ -2270,18 +2512,13 @@ impl Cx {
             let last_memo = computed(move || last);
             item_cx.blocks(container, children_memo, item_key.to_owned(), last_memo)
         };
-        let row = view()
-            .flex_row()
-            .when(self.in_done.get(), |v| {
-                v.text_color(move || theme().foreground).no_underline()
-            })
-            .map(|v| {
-                if task {
-                    v.gap(px(8.0)).ps(px(1.5))
-                } else {
-                    v.ps(px(LIST_INDENT))
-                }
-            });
+        let row = self.in_done.reset_nested(view().flex_row()).map(|v| {
+            if task {
+                v.gap(px(8.0)).ps(px(1.5))
+            } else {
+                v.ps(px(LIST_INDENT))
+            }
+        });
         self.part(row, Part::ListItem)
             .child(before)
             .child(self.part(content, Part::ListItemContent))
@@ -2334,6 +2571,44 @@ impl Cx {
                 cache.borrow_mut().update(items, last)
             })
         });
+        let item_offsets = computed(move || {
+            block.with(|b| match b {
+                Block::List { items, .. } => {
+                    let mut out = Vec::with_capacity(items.len() + 1);
+                    let mut acc = 0usize;
+                    out.push(0);
+                    for it in items {
+                        acc += it
+                            .children
+                            .iter()
+                            .map(super::stream::block_char_count)
+                            .sum::<usize>();
+                        out.push(acc);
+                    }
+                    out
+                }
+                _ => vec![0],
+            })
+        });
+        let first_active_item = computed({
+            let cx = self.clone();
+            move || {
+                if !cx.stream_active.is_some_and(|a| a.get()) {
+                    return None;
+                }
+                cx.stream.frame.get()?;
+                let base = cx.stream_block_start.map_or(0, |s| s.get());
+                let settled = cx.stream.settled_before().saturating_sub(base);
+                item_offsets.with(|offsets| {
+                    let count = offsets.len().saturating_sub(1);
+                    if count == 0 {
+                        return None;
+                    }
+                    let idx = offsets[1..].partition_point(|&end| end <= settled);
+                    (idx < count).then_some(idx)
+                })
+            }
+        });
         let key = key.to_owned();
         let depth = self.list_depth.get();
         let cx = self.clone();
@@ -2341,14 +2616,30 @@ impl Cx {
             items,
             |r| r.index,
             move |item, _| {
+                let r_index = item.with_untracked(|r| r.index);
+                let item_active = computed(move || {
+                    first_active_item
+                        .get()
+                        .is_some_and(|first| r_index >= first)
+                });
                 let cx = cx.clone();
                 let key = key.clone();
                 dynamic(move || {
+                    let mut item_cx = cx.clone();
+                    if item_active.get() {
+                        item_cx.stream_frame = cx.stream.frame.get();
+                        let base = cx.stream_block_start.map_or(0, |s| s.get());
+                        let start =
+                            base + item_offsets.with(|o| o.get(r_index).copied().unwrap_or(0));
+                        item_cx.stream_offset.set(start);
+                    } else {
+                        item_cx.stream_frame = None;
+                    }
                     item.with(|r| {
                         if r.tail {
-                            cx.caret_placed.set(false);
+                            item_cx.caret_placed.set(false);
                         }
-                        let el = cx.list_static_item(
+                        let el = item_cx.list_static_item(
                             shape,
                             &r.item,
                             r.index,
@@ -2357,12 +2648,12 @@ impl Cx {
                             &format!("{key}.{}", r.index),
                             r.tail,
                         );
-                        if r.tail && cx.caret.is_some() && !cx.caret_placed.get() {
+                        if r.tail && item_cx.caret.is_some() && !item_cx.caret_placed.get() {
                             return view()
                                 .flex_col()
                                 .__pass_position(true)
                                 .child(el)
-                                .child(cx.caret_after(cx.chrome(text("")), true))
+                                .child(item_cx.caret_after(item_cx.chrome(text("")), true))
                                 .into_element();
                         }
                         el.into_element()
@@ -2526,16 +2817,16 @@ impl Cx {
                 |(i, item): &(usize, ListItem)| (*i, item.checked.is_some()),
                 move |item, index| {
                     let key = format!("{key}.{}", item.get_untracked().0);
-                    let checked = item.get_untracked().1.checked;
-                    let task = checked.is_some();
-                    let done = checked == Some(true);
+                    let task = item.get_untracked().1.checked.is_some();
+                    let done = task.then(|| computed(move || item.get().1.checked == Some(true)));
                     let terminal = is_terminal();
                     let children = computed(move || item.get().1.children);
                     let last =
                         computed(move || tail.get() && index.get() + 1 == items.with(Vec::len));
                     let mut child_cx = cx.clone();
                     child_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
-                    child_cx.in_done = std::cell::Cell::new(done);
+                    child_cx.in_done =
+                        done.map_or(InheritedDone::Static(false), InheritedDone::Reactive);
                     let address = task.then(|| cx.choices.address(&key));
                     let marker_cx = cx.clone();
                     let marker = dynamic(move || {
@@ -2574,32 +2865,29 @@ impl Cx {
                                     _ => ITEM_GAP,
                                 })
                             })
-                            .when(done, |v| {
-                                v.text_color(move || theme().muted_foreground)
-                                    .line_through()
-                                    .text_decoration_color(move || {
-                                        theme().muted_foreground.opacity(0.6)
-                                    })
+                            .when_some(done, |v, done| {
+                                v.style_when(done, |s| {
+                                    s.text_color(move || theme().muted_foreground)
+                                        .line_through()
+                                        .text_decoration_color(move || {
+                                            theme().muted_foreground.opacity(0.6)
+                                        })
+                                })
                             })
                             .child(inside),
                         children,
                         key,
                         last,
                     );
-                    let row = view()
-                        .flex_row()
-                        .when(cx.in_done.get(), |v| {
-                            v.text_color(move || theme().foreground).no_underline()
-                        })
-                        .map(|v| {
-                            if terminal {
-                                v
-                            } else if task {
-                                v.gap(px(8.0)).ps(px(1.5))
-                            } else {
-                                v.ps(px(LIST_INDENT))
-                            }
-                        });
+                    let row = cx.in_done.reset_nested(view().flex_row()).map(|v| {
+                        if terminal {
+                            v
+                        } else if task {
+                            v.gap(px(8.0)).ps(px(1.5))
+                        } else {
+                            v.ps(px(LIST_INDENT))
+                        }
+                    });
                     cx.part(row, Part::ListItem)
                         .child(before)
                         .child(cx.part(content, Part::ListItemContent))
@@ -2608,15 +2896,7 @@ impl Cx {
             .child(dynamic(move || {
                 (tail.get() && items.with(Vec::is_empty))
                     .then(|| {
-                        let current = Cx::read(
-                            &empty_caret_cx.props,
-                            empty_caret_cx.scope,
-                            empty_caret_cx.plugins.clone(),
-                            empty_caret_cx.source,
-                            empty_caret_cx.choices.clone(),
-                            empty_caret_cx.math_loaded,
-                            empty_caret_cx.found.clone(),
-                        );
+                        let current = empty_caret_cx.refresh();
                         current
                             .caret
                             .is_some()
@@ -2872,10 +3152,10 @@ impl Cx {
                         .into_element();
                 }
                 let h = Heading::of(*level);
-                let el = self
-                    .with_line(h.size * h.line, || {
-                        aligned(self.paragraph(content, key, tail), *align)
-                    })
+                let el = self.with_line(h.size * h.line, || {
+                    aligned(self.paragraph(content, key, tail), *align)
+                });
+                let el = el
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(h.size))
                     .line_height(px(h.size * h.line))
@@ -3134,15 +3414,7 @@ impl Cx {
         )
         .child(header)
         .child(dynamic(move || {
-            let cx = Cx::read(
-                &cx.props,
-                cx.scope,
-                cx.plugins.clone(),
-                cx.source,
-                cx.choices.clone(),
-                cx.math_loaded,
-                cx.found.clone(),
-            );
+            let cx = cx.refresh();
             let (body, wrap, is_tail) = if let Some(shape) = code_shape.get() {
                 let body = Self::streaming_code_body(code, streamed_code);
                 (cx.source_live(body, code), shape.wrap, shape.last)
@@ -3221,15 +3493,7 @@ impl Cx {
     ) -> AnyElement {
         let cx = self.clone();
         dynamic(move || {
-            let cx = Cx::read(
-                &cx.props,
-                cx.scope,
-                cx.plugins.clone(),
-                cx.source,
-                cx.choices.clone(),
-                cx.math_loaded,
-                cx.found.clone(),
-            );
+            let cx = cx.refresh();
             let code = code.get();
             let body = cx.code_body(&code, &key);
             let body = cx.caret_after(
@@ -3439,6 +3703,10 @@ impl Cx {
             })
             .into_element()
         };
+        // The button looks 24 x 24; its press area reaches the
+        // accessibility floor around it: 44 points on touch, 28 for a
+        // pointer. Slop never takes a press from a neighbor's frame.
+        let slop = px(if is_desktop() { 2.0 } else { 10.0 });
         view()
             .flex_row()
             .gap(px(4.0))
@@ -3446,6 +3714,7 @@ impl Cx {
             .h(px(24.0))
             .px(px(5.0))
             .rounded(px(6.0))
+            .hit_slop(Edges::all(slop))
             .items_center()
             .justify_center()
             .hover(|s| s.bg(theme().foreground.opacity(0.08)))
@@ -3864,7 +4133,15 @@ impl Cx {
                         .into_element()
                 }
             }
-            Inline::Text { text: t } => text(t.clone()).into_element(),
+            Inline::Text { text: t } => {
+                if let Some(frame) = self.stream_frame {
+                    let offset = self.stream_offset.get();
+                    self.stream_offset.set(offset + t.chars().count());
+                    super::stream::render_stream_text(&self.stream, frame, offset, t)
+                } else {
+                    text(t.clone()).into_element()
+                }
+            }
             Inline::Strong { content } => self
                 .part(
                     self.span(content, key).font_weight(FontWeight::SEMIBOLD),
@@ -3943,12 +4220,29 @@ impl Cx {
             Inline::Small { content } => self
                 .part(self.span(content, key).text_size(px(13.0)), Part::Small)
                 .into_element(),
-            Inline::Code { code } => self
-                .part(code_span(text(code.clone())), Part::Code)
-                .into_element(),
-            Inline::Keyboard { text: keys } => self
-                .part(code_span(text(keys.clone())), Part::Keyboard)
-                .into_element(),
+            Inline::Code { code } => {
+                let inner = if let Some(frame) = self.stream_frame {
+                    let offset = self.stream_offset.get();
+                    self.stream_offset.set(offset + code.chars().count());
+                    text("").child(super::stream::render_stream_text(
+                        &self.stream,
+                        frame,
+                        offset,
+                        code,
+                    ))
+                } else {
+                    text(code.clone())
+                };
+                self.part(code_span(inner), Part::Code).into_element()
+            }
+            Inline::Keyboard { text: keys } => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset
+                        .set(self.stream_offset.get() + keys.chars().count());
+                }
+                self.part(code_span(text(keys.clone())), Part::Keyboard)
+                    .into_element()
+            }
             Inline::Link {
                 url,
                 title,
@@ -4032,45 +4326,62 @@ impl Cx {
                     .into_element()
             }
             Inline::Image(image) => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset.set(self.stream_offset.get() + 1);
+                }
                 let link = self.link.borrow().clone();
                 self.image(image, link, ImageFlow::Inline(self.line.get()), key)
             }
-            Inline::Math { tex } => match &self.render_math {
-                Some(render) => render
-                    .render(
-                        format!("math:{key}"),
-                        TextViewMath {
-                            tex: tex.clone().into(),
-                            display: false,
-                        },
-                    )
-                    .into_element(),
-                // A terminal reads the formula as text (`16.7 ms`), not
-                // its source.
-                None if is_terminal() => self
-                    .part(text(super::tex_text::tex_text(tex)), Part::Math)
-                    .into_element(),
-                // Typeset in the line, its middle on the text's; a copy
-                // of the text keeps its source in place.
-                None => match self.formula(tex, false, BODY_SIZE) {
-                    Some(formula) => self
-                        .part(
-                            view()
-                                .flex_row()
-                                .align_middle()
-                                .label(tex.clone())
-                                .copy_text(format!("${tex}$"))
-                                .child(formula),
-                            Part::Math,
+            Inline::Math { tex } => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset
+                        .set(self.stream_offset.get() + tex.chars().count());
+                }
+                match &self.render_math {
+                    Some(render) => render
+                        .render(
+                            format!("math:{key}"),
+                            TextViewMath {
+                                tex: tex.clone().into(),
+                                display: false,
+                            },
                         )
                         .into_element(),
-                    None => self
-                        .part(code_span(text(tex.clone())), Part::Math)
+                    // A terminal reads the formula as text (`16.7 ms`), not
+                    // its source.
+                    None if is_terminal() => self
+                        .part(text(super::tex_text::tex_text(tex)), Part::Math)
                         .into_element(),
-                },
-            },
-            Inline::Break => text("\n").into_element(),
+                    // Typeset in the line, its middle on the text's; a copy
+                    // of the text keeps its source in place.
+                    None => match self.formula(tex, false, BODY_SIZE) {
+                        Some(formula) => self
+                            .part(
+                                view()
+                                    .flex_row()
+                                    .align_middle()
+                                    .label(tex.clone())
+                                    .copy_text(format!("${tex}$"))
+                                    .child(formula),
+                                Part::Math,
+                            )
+                            .into_element(),
+                        None => self
+                            .part(code_span(text(tex.clone())), Part::Math)
+                            .into_element(),
+                    },
+                }
+            }
+            Inline::Break => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset.set(self.stream_offset.get() + 1);
+                }
+                text("\n").into_element()
+            }
             Inline::FootnoteReference { label, index } => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset.set(self.stream_offset.get() + 1);
+                }
                 let url = SharedString::from(format!("#footnote-{label}"));
                 let target = element_ref();
                 // A terminal has one text size: the number in brackets,
@@ -4093,6 +4404,9 @@ impl Cx {
                 .into_element()
             }
             Inline::Custom(node) => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset.set(self.stream_offset.get() + 1);
+                }
                 if let Some(el) = self.plugins.render(node) {
                     return self.attachment(el, &node.source);
                 }
@@ -4215,31 +4529,25 @@ impl Cx {
             AccessibilityRole::ImageButton
         };
         if let Some(render) = &self.render_image {
-            // The renderer names its controls. Grouping them under the alt text hides them from screen readers.
             let el = render.render(format!("image:{key}"), InContext(image.clone(), context));
-            if let ImageFlow::Block(width) = flow {
-                return view()
-                    .w(move || width.get())
-                    .items_start()
-                    .when(is_link, |v| {
-                        v.role(role)
-                            .focusable(true)
-                            .element_ref(&target)
-                            .label(SharedString::from(image.alt.clone()))
-                            .on_press(press)
-                            .when_some(link_menu.clone(), |v, menu| v.on_context_menu(menu))
-                    })
-                    .child(el.w_full().when(!is_link, |el| {
-                        el.accessible(false)
-                            .label(SharedString::from(image.alt.clone()))
-                    }))
-                    .when_some(hint, |v, hint| v.child(hint.0))
-                    .into_element();
-            }
-            return el
-                .accessible(false)
-                .label(SharedString::from(image.alt.clone()))
-                .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+            let wrapper = if is_link {
+                view()
+                    .role(role)
+                    .focusable(true)
+                    .element_ref(&target)
+                    .label(SharedString::from(image.alt.clone()))
+            } else {
+                view().__fallback_image_button(&image.alt)
+            };
+            let wrapper = match flow {
+                ImageFlow::Block(width) => wrapper.w(move || width.get()),
+                ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)),
+            };
+            return wrapper
+                .on_press(press)
+                .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                .child(el)
+                .when_some(hint, |v, hint| v.child(hint.0))
                 .into_element();
         }
         // A source no image loads from (an email's `cid:` part the app
@@ -4433,9 +4741,9 @@ fn has_link_url(url: &str) -> bool {
 }
 
 /// What a right click shows of `items_prop`: over the link to `url`, every
-/// item; outside links, all but the link's. None when that is nothing, so
-/// the platform's own menu shows. Items are read untracked at click time so
-/// reactive label or selection changes never re-render the document.
+/// item visible for `url`; outside links, only non-link items. Items are read
+/// untracked at click time so reactive label or selection changes never
+/// re-render the document.
 fn context_menu_handler(
     items_prop: Prop<Vec<TextViewMenuItem>>,
     url: Option<SharedString>,
@@ -4443,18 +4751,19 @@ fn context_menu_handler(
     links: TextViewLinks,
 ) -> impl Fn(&ContextMenuEvent) + Clone + 'static {
     move |e: &ContextMenuEvent| {
-        let items: Vec<TextViewMenuItem> = items_prop
+        let items: Vec<_> = items_prop
             .get_untracked()
             .into_iter()
-            .filter(|item| url.is_some() || !item.of_link())
+            .filter(|item| item.visible_for(url.as_deref()))
+            .map(|item| (item.id, item.label))
             .collect();
         if items.is_empty() {
             return;
         }
         let menu = items
             .iter()
-            .map(|item| {
-                let id = item.id.clone();
+            .map(|(item_id, label)| {
+                let id = item_id.clone();
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
@@ -4473,13 +4782,13 @@ fn context_menu_handler(
                         },
                     ));
                 };
-                let entry = match &*item.id {
+                let entry = match item_id.as_ref() {
                     TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
                     TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
                     TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
                     other => MenuItem::new(other),
                 };
-                let entry = match &item.label {
+                let entry = match label {
                     Some(label) => entry.label(label.to_string()),
                     None => entry,
                 };
@@ -4984,10 +5293,23 @@ impl ShownRuns {
 /// column and re-place every cell of every row. These tracks change only
 /// when the estimates do.
 fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
+    if floors.is_empty() {
+        return SharedString::from("");
+    }
+    // `Part::TableGrid` draws a 1 pt left border (`border_l_1`), so its
+    // content box is 1 pt narrower than its `min_w` (`rems(floors.sum())`).
+    // Reserve that 1 pt out of the track floors (and floor to 0.01 pt
+    // instead of rounding up) so the tracks never push the grid 1 pt past
+    // its own `min_w` and spuriously overflow `Part::TableScroll`.
+    let share = 1.0 / floors.len() as f32;
     floors
         .iter()
         .zip(widths)
-        .map(|(f, w)| format!("minmax({f:.2}rem, {:.2}fr)", w.max(*f).max(1.0)))
+        .map(|(f, w)| {
+            let floor =
+                (((*f * nsh_core::geometry::REM_SIZE.0 - share).max(0.0)) * 100.0).floor() / 100.0;
+            format!("minmax({floor:.2}px, {:.2}fr)", w.max(*f).max(1.0))
+        })
         .collect::<Vec<_>>()
         .join(" ")
         .into()
@@ -5359,6 +5681,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn context_menu_link_schemes() {
+        let mut item = TextViewMenuItem::new("custom");
+        assert!(item.visible_for(None));
+        assert!(!TextViewMenuItem::new("openLink").visible_for(None));
+        assert!(TextViewMenuItem::new("copyLink").visible_for(Some("#heading")));
+        item.link_schemes = Some(vec!["path".into(), "file".into(), "app+doc".into()]);
+        assert!(!item.visible_for(None));
+        for url in [
+            "docs/a.md",
+            "src/main.rs:42",
+            "/tmp/a",
+            r"C:\a",
+            "D:/a",
+            "FILE:///a",
+            "app+doc:1",
+        ] {
+            assert!(item.visible_for(Some(url)), "{url}");
+        }
+        for url in [
+            "",
+            " #heading",
+            "?q=1",
+            "https://x",
+            "mailto:a",
+            "data:text",
+            "app+doc2:x",
+            "path:x",
+        ] {
+            assert!(!item.visible_for(Some(url)), "{url}");
+        }
+        item.link_schemes = Some(vec![]);
+        assert!(!item.visible_for(Some("docs/a.md")));
+    }
+
+    #[test]
     fn streaming_table_retains_completed_cells_and_restores_column_floors() {
         let cell =
             |text: &str| super::super::TableCell::new(vec![Inline::Text { text: text.into() }]);
@@ -5386,10 +5743,11 @@ mod tests {
 
     #[test]
     fn table_tracks_share_the_spare_width_by_estimated_content() {
-        // Flexible shares, so measuring a cell again cannot move a column.
+        // Flexible shares, so measuring a cell again cannot move a column;
+        // 1 pt is reserved across the floors for `TableGrid`'s left border.
         assert_eq!(
             grid_tracks(&[10.0, 4.0], &[24.0, 0.5]),
-            "minmax(10.00rem, 24.00fr) minmax(4.00rem, 4.00fr)"
+            "minmax(159.50px, 24.00fr) minmax(63.50px, 4.00fr)"
         );
     }
 

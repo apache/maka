@@ -18,12 +18,13 @@
  */
 
 //! Presentation of one original Host PTY stream. No PTY, IO or control authority.
+use super::terminal_osc::{OscEvent, OscMetadata, OscScanner};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use maka_plugin_core::terminal::{
     TerminalSize,
     display::{Assembly, Display, Part},
 };
-use maka_process::terminal::{Screen, display::Viewport};
+use maka_process::terminal::{Screen, display::View};
 use maka_workspace_api::terminal::OutputEvent as Output;
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
@@ -35,6 +36,110 @@ pub struct TerminalGrid {
     content: Content,
     after: u64,
     transfer: Option<Assembly>,
+    osc: OscScanner,
+    meta: OscMetadata,
+    rev: u64,
+}
+
+impl TerminalGrid {
+    pub(super) fn view(&self) -> View<'_> {
+        match &self.content {
+            Content::Live(live) => View::Live(&live.screen),
+            Content::Settled(display) => View::Settled(display),
+        }
+    }
+
+    pub(super) fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub(super) fn prompt_lines(&self) -> &[usize] {
+        &self.meta.prompt_lines
+    }
+
+    pub(super) fn clear_local(&mut self) {
+        if let Content::Live(live) = &mut self.content {
+            live.screen.clear_display_and_history();
+            self.meta.clear_positions();
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    fn apply_osc_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let Content::Live(live) = &mut self.content else {
+            return Ok(());
+        };
+        let mut write_err: Option<String> = None;
+        let osc = &mut self.osc;
+        let meta = &mut self.meta;
+        osc.scan_segments(bytes, |slice, event| {
+            if write_err.is_some() {
+                return;
+            }
+            let cap = maka_plugin_core::terminal::history_rows(live.screen.size().cols());
+            let prev_hist = live.screen.history_size();
+            let prev_alt = View::Live(&live.screen).is_alternate_screen();
+            if let Err(err) = live.write(slice, false) {
+                write_err = Some(err);
+                return;
+            }
+            let view = View::Live(&live.screen);
+            let new_hist = view.history_size();
+            if !prev_alt
+                && !view.is_alternate_screen()
+                && cap > 0
+                && prev_hist >= cap
+                && new_hist >= cap
+            {
+                let lf = slice.iter().filter(|&&b| b == b'\n').count();
+                if lf > 0 {
+                    meta.shift_lines(lf);
+                }
+            }
+            let Some(event) = event else {
+                return;
+            };
+            let abs_line = view.history_size() + usize::from(view.cursor().y);
+            match event {
+                OscEvent::Title(title) => meta.title = title,
+                OscEvent::Cwd(cwd) => meta.cwd = cwd,
+                OscEvent::Hyperlink(_) => {}
+                OscEvent::PromptStart => {
+                    meta.command_running = false;
+                    meta.record_prompt(abs_line);
+                }
+                OscEvent::PromptEnd => {}
+                OscEvent::CommandStart => {
+                    meta.command_running = true;
+                }
+                OscEvent::CommandEnd(code) => {
+                    meta.command_running = false;
+                    meta.last_exit_code = code;
+                    meta.command_done_seq = meta.command_done_seq.wrapping_add(1);
+                }
+                OscEvent::Bell => {
+                    meta.bell_seq = meta.bell_seq.wrapping_add(1);
+                }
+            }
+        });
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn apply_response(&self, status: Status) -> JsonValue {
+        json!({
+            "after": self.after,
+            "status": status.name(),
+            "title": self.meta.title,
+            "cwd": self.meta.cwd,
+            "commandRunning": self.meta.command_running,
+            "lastExitCode": self.meta.last_exit_code,
+            "commandDoneSeq": self.meta.command_done_seq,
+            "bellSeq": self.meta.bell_seq,
+        })
+    }
 }
 
 enum Content {
@@ -108,13 +213,23 @@ impl TerminalGrid {
             content: Content::Live(Box::new(Live::new(size))),
             after: 0,
             transfer: None,
+            osc: OscScanner::default(),
+            meta: OscMetadata::default(),
+            rev: 0,
         })
     }
 
     /// Begin replaying a different original stream from sequence zero.
     pub fn reset(&mut self, size: JsonValue) -> Result<(), String> {
+        let next_rev = self.rev.wrapping_add(1);
         *self = Self::new(size)?;
+        self.rev = next_rev;
         Ok(())
+    }
+
+    /// Clear local display and scrollback history.
+    pub fn clear(&mut self) {
+        self.clear_local();
     }
 
     /// Apply the unwrapped original watchOutput event; duplicates never repeat text.
@@ -123,20 +238,23 @@ impl TerminalGrid {
         if self.transfer.is_some() {
             return Err("A retained terminal display is being received".into());
         }
-        let Content::Live(live) = &mut self.content else {
-            return Err(
-                "A retained display is not a parser checkpoint; reset before raw replay".into(),
-            );
+        let current_status = match &self.content {
+            Content::Live(live) => live.status,
+            Content::Settled(_) => {
+                return Err(
+                    "A retained display is not a parser checkpoint; reset before raw replay".into(),
+                );
+            }
         };
-        let terminal_duplicate = match (&event, live.status) {
+        let terminal_duplicate = match (&event, current_status) {
             (Output::Closed { after, .. }, Status::Closed) => *after == self.after,
             (Output::Unavailable { .. }, Status::Unavailable) => true,
             _ => false,
         };
         if terminal_duplicate {
-            return Ok(json!({"after": self.after, "status": live.status.name()}));
+            return Ok(self.apply_response(current_status));
         }
-        if live.status != Status::Live {
+        if current_status != Status::Live {
             return Err("Terminal output ended; reset before starting another stream".into());
         }
         let closed = matches!(&event, Output::Closed { .. });
@@ -155,9 +273,12 @@ impl TerminalGrid {
                     if bytes.is_empty() {
                         return Err("Empty terminal Data event".into());
                     }
-                    live.geometry(initial_size, size)?;
-                    live.write(&bytes, false)?;
+                    if let Content::Live(live) = &mut self.content {
+                        live.geometry(initial_size, size)?;
+                    }
+                    self.apply_osc_bytes(&bytes)?;
                     self.after = sequence;
+                    self.rev = self.rev.wrapping_add(1);
                 }
             }
             Output::Resize {
@@ -167,8 +288,11 @@ impl TerminalGrid {
             } => {
                 validate_sequence(sequence, false)?;
                 if sequence > self.after {
-                    live.geometry(initial_size, size)?;
+                    if let Content::Live(live) = &mut self.content {
+                        live.geometry(initial_size, size)?;
+                    }
                     self.after = sequence;
+                    self.rev = self.rev.wrapping_add(1);
                 }
             }
             Output::Pending {
@@ -185,54 +309,26 @@ impl TerminalGrid {
                 if after != self.after {
                     return Err("Terminal output cursor does not match the applied stream".into());
                 }
-                live.geometry(initial_size, size)?;
-                if closed {
-                    live.write(&[], true)?;
-                    live.status = Status::Closed;
+                if let Content::Live(live) = &mut self.content {
+                    live.geometry(initial_size, size)?;
+                    if closed {
+                        live.write(&[], true)?;
+                        live.status = Status::Closed;
+                    }
+                }
+                self.rev = self.rev.wrapping_add(1);
+            }
+            Output::Unavailable { .. } => {
+                if let Content::Live(live) = &mut self.content {
+                    live.status = Status::Unavailable;
                 }
             }
-            Output::Unavailable { .. } => live.status = Status::Unavailable,
         }
-        Ok(json!({"after": self.after, "status": live.status.name()}))
-    }
-
-    /// The grid's current total rows (history + screen).
-    pub fn total_rows(&self) -> usize {
-        match &self.content {
-            Content::Live(live) => {
-                live.screen.history_size() + usize::from(live.screen.size().rows())
-            }
-            Content::Settled(display) => {
-                display.scrollback.len() + usize::from(display.metadata.size.rows())
-            }
-        }
-    }
-
-    /// Capture only the requested physical rows. Offset zero follows the bottom;
-    /// positive offsets scroll upward. A taller presentation fits the current
-    /// original PTY height until its own resize is observed in the raw stream.
-    pub fn display(&self, offset: u32, rows: u16) -> Result<JsonValue, String> {
-        let (viewport, status) = match &self.content {
-            Content::Live(live) => (
-                live.screen.viewport(
-                    offset as usize,
-                    usize::from(rows.min(live.screen.size().rows())),
-                )?,
-                live.status.name(),
-            ),
-            Content::Settled(display) => (
-                Viewport::from_display(
-                    display,
-                    offset as usize,
-                    usize::from(rows.min(display.metadata.size.rows())),
-                )?,
-                "settled",
-            ),
+        let status = match &self.content {
+            Content::Live(live) => live.status,
+            Content::Settled(_) => Status::Closed,
         };
-        let mut value = serde_json::to_value(viewport).map_err(|error| error.to_string())?;
-        value["after"] = json!(self.after);
-        value["status"] = json!(status);
-        Ok(value)
+        Ok(self.apply_response(status))
     }
 
     /// Receive the original readDisplay parts privately. Only a complete End
@@ -271,6 +367,8 @@ impl TerminalGrid {
                 .and_then(Assembly::finish)
                 .map(|display| {
                     self.content = Content::Settled(Box::new(display));
+                    self.meta.clear_positions();
+                    self.rev = self.rev.wrapping_add(1);
                     true
                 }),
         };

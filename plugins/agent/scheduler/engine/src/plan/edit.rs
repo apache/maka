@@ -45,10 +45,10 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
             };
         }
         if let Some(schedule) = patch.schedule {
+            next.reset_script_errors();
             if next.task.schedule != schedule {
                 next.condition_matched = false;
                 next.last_dedupe_key = None;
-                next.consecutive_errors = 0;
                 if !matches!(schedule, Schedule::Script { .. }) {
                     next.script_state = None;
                 }
@@ -120,6 +120,12 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
         }
         next
     }
+    fn reset_script_errors(&mut self) {
+        if self.consecutive_errors > 0 {
+            self.consecutive_errors = 0;
+            self.task.last_error = None;
+        }
+    }
     pub fn resume(&self, now: i64) -> Result<Self, Error> {
         if self.task.status != Status::Paused {
             return Err(invalid("only paused tasks can resume"));
@@ -138,8 +144,11 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
             next.task.next_fire_at = None;
         } else {
             next.task.status = Status::Active;
+            let was_errored = next.consecutive_errors > 0;
+            next.reset_script_errors();
             if next.pending.is_none()
-                && (next.task.next_fire_at.is_none()
+                && (was_errored
+                    || next.task.next_fire_at.is_none()
                     || (next.misfire == Misfire::Skip
                         && next.task.next_fire_at.is_some_and(|at| at < now)))
             {

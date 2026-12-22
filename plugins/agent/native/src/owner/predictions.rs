@@ -62,6 +62,7 @@ fn follows_current_backend_expectation(
     match (preference, expected) {
         (
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
@@ -69,7 +70,8 @@ fn follows_current_backend_expectation(
             },
             PredictionBackendExpectation::Model(model),
         ) => {
-            *connection_id == model.binding.connection_id
+            *host_root_id == model.binding.host_root_id
+                && *connection_id == model.binding.connection_id
                 && *model_id == model.binding.model
                 && *service_tier == model.service_tier
                 && *thinking_level == model.thinking_level

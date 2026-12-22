@@ -53,16 +53,19 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 pub use wsl::{
     BoxFuture, CloseFuture, WslConnectOptions, WslConnection, WslDistroEntry, WslEnvironment,
-    WslEnvironmentState, WslProgress, WslProvider,
+    WslEnvironmentState, WslProgress, WslProvider, WslTargetSnapshot,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
+
+const READ_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 const CONTROL_METHODS: &[&str] = &[
     "saveFile",
@@ -78,9 +81,14 @@ const CONTROL_METHODS: &[&str] = &[
     "markRead",
     "markBotRead",
     "respondBotChoice",
+    "dismissBotChoice",
     "roomManage",
+    "createRoomInvite",
+    "revokeRoomInvite",
+    "joinRoom",
+    "leaveRoom",
+    "roomPost",
     "stop",
-    "stopComputerApp",
     "respond",
     "requestSystemPermission",
     "editQueue",
@@ -128,7 +136,7 @@ impl ServiceOwner {
         serde_json::json!({"kind":kind,"owner":self})
     }
 }
-const SETTINGS_METHODS: [&str; 12] = [
+const SETTINGS_METHODS: [&str; 18] = [
     "create",
     "update",
     "remove",
@@ -141,6 +149,12 @@ const SETTINGS_METHODS: [&str; 12] = [
     "updateNetwork",
     "channelSave",
     "storageCleanup",
+    "createModelShareInvite",
+    "reissueModelShareInvite",
+    "updateModelShare",
+    "revokeModelShare",
+    "connectModelShare",
+    "removeModelShareSource",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {
     (endpoint == "settings" && SETTINGS_METHODS.contains(&method))
@@ -183,7 +197,6 @@ fn control_correlation(method: &str, input: &Value, owner: &ServiceOwner) -> Res
         "stop" => Some("runId"),
         "continueRun" => Some("sourceRunId"),
         "respond" | "requestSystemPermission" => Some("requestId"),
-        "stopComputerApp" => Some("operationId"),
         _ => None,
     };
     if let Some(key) = key {
@@ -325,6 +338,132 @@ struct State {
     call: LocalCall,
     phase: Phase,
 }
+fn cleanup_read_request(client: &Client, request: &Arc<Request>) {
+    request.stop.cancel();
+    request.end_observation();
+    let disconnected = if let Ok(mut state) = request.state.try_lock() {
+        state.call.disconnect();
+        if !state.call.cleanup_confirmed() {
+            state.phase = Phase::Interrupted;
+        }
+        true
+    } else {
+        false
+    };
+    let removed = if let Ok(mut requests) = client.0.requests.try_lock() {
+        requests.remove(&request.id);
+        true
+    } else {
+        false
+    };
+    client.0.requests_changed.notify_waiters();
+    if !disconnected || !removed {
+        let client = client.clone();
+        let request = request.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut state = request.state.lock().await;
+                state.call.disconnect();
+                if !state.call.cleanup_confirmed() {
+                    state.phase = Phase::Interrupted;
+                }
+                client.release_if_clean(&request, &state).await;
+            });
+        }
+    }
+}
+struct ReadRequestGuard {
+    client: Client,
+    request: Option<Arc<Request>>,
+}
+impl ReadRequestGuard {
+    fn new(client: Client, request: Arc<Request>) -> Self {
+        Self {
+            client,
+            request: Some(request),
+        }
+    }
+    fn disarm(&mut self) {
+        self.request = None;
+    }
+}
+impl Drop for ReadRequestGuard {
+    fn drop(&mut self) {
+        if let Some(request) = self.request.take() {
+            cleanup_read_request(&self.client, &request);
+        }
+    }
+}
+fn cleanup_scope_read_requests(root: &Client) {
+    let mut stack = vec![root.clone()];
+    while let Some(client) = stack.pop() {
+        if let Ok(requests) = client.0.requests.try_lock() {
+            let reads: Vec<_> = requests
+                .values()
+                .filter(|request| request.operation.is_none())
+                .cloned()
+                .collect();
+            drop(requests);
+            for request in reads {
+                cleanup_read_request(&client, &request);
+            }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client_for_task = client.clone();
+            handle.spawn(async move {
+                let reads: Vec<_> = client_for_task
+                    .0
+                    .requests
+                    .lock()
+                    .await
+                    .values()
+                    .filter(|request| request.operation.is_none())
+                    .cloned()
+                    .collect();
+                for request in reads {
+                    cleanup_read_request(&client_for_task, &request);
+                }
+            });
+        }
+        if let Ok(children) = client.0.children.try_lock() {
+            stack.extend(children.values().cloned());
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client_for_task = client.clone();
+            handle.spawn(async move {
+                let children: Vec<_> = client_for_task
+                    .0
+                    .children
+                    .lock()
+                    .await
+                    .values()
+                    .cloned()
+                    .collect();
+                for child in children {
+                    cleanup_scope_read_requests(&child);
+                }
+            });
+        }
+    }
+}
+struct ScopeReadsGuard {
+    client: Option<Client>,
+}
+impl ScopeReadsGuard {
+    fn new(client: Client) -> Self {
+        Self {
+            client: Some(client),
+        }
+    }
+    fn disarm(&mut self) {
+        self.client = None;
+    }
+}
+impl Drop for ScopeReadsGuard {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            cleanup_scope_read_requests(&client);
+        }
+    }
+}
 enum Drained {
     Finished {
         reply: Box<OperationReply>,
@@ -399,7 +538,7 @@ impl Client {
             children: Mutex::new(BTreeMap::new()),
             requests_changed: Notify::new(),
             shutdown: self.0.shutdown.child_token(),
-            opening_stop: CancellationToken::new(),
+            opening_stop: self.0.opening_stop.child_token(),
             openings: Arc::default(),
         }));
         let owner = self.0.host.lock().await;
@@ -430,6 +569,13 @@ impl Client {
 
     pub fn source(&self) -> &DeploymentRef {
         &self.0.source
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        if self.0.opening_stop.is_cancelled() || self.0.shutdown.is_cancelled() {
+            return false;
+        }
+        self.0.host.lock().await.is_ready()
     }
 
     /// Read the descriptor captured by this original Host connection.
@@ -507,8 +653,10 @@ impl Client {
         input: Value,
         resources: Attachments,
         mutation: Option<(Uuid, std::fs::File)>,
-    ) -> Result<(Arc<Request>, Description)> {
+    ) -> Result<(Arc<Request>, Option<ReadRequestGuard>, Description)> {
         let (opened, opening) = tokio::sync::oneshot::channel();
+        let read_cancel = mutation.is_none().then(CancellationToken::new);
+        let _read_cancel_guard = read_cancel.as_ref().map(|token| token.clone().drop_guard());
         {
             let host = self.0.host.lock().await;
             if self.0.opening_stop.is_cancelled() {
@@ -520,25 +668,59 @@ impl Client {
             let mut ticket = self.0.openings.reserve().map_err(error)?;
             ticket.start();
             let client = self.clone();
-            // The scope retains physical opening work even if its caller disappears.
+            let task_read_cancel = read_cancel.clone();
+            // Mutations retain physical opening work even if their caller disappears;
+            // read-only openings cancel promptly and release their channel via ReadRequestGuard.
             tokio::spawn(async move {
                 let result = tokio::select! {
                     biased;
                     () = client.0.opening_stop.cancelled() => Err("client scope is closing".into()),
+                    () = async {
+                        match &task_read_cancel {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => Err("client read opening cancelled".into()),
                     result = call => result,
                 };
                 let result = match (result, mutation) {
-                    (Ok(call), mutation) => {
-                        let (operation, preparation) = match mutation {
-                            Some((operation, preparation)) => (Some(operation), Some(preparation)),
-                            None => (None, None),
-                        };
+                    (Ok(mut call), None) => {
+                        let mut requests = client.0.requests.lock().await;
+                        if client.0.opening_stop.is_cancelled()
+                            || task_read_cancel
+                                .as_ref()
+                                .is_some_and(CancellationToken::is_cancelled)
+                        {
+                            drop(requests);
+                            call.disconnect();
+                            Err("client read opening cancelled".into())
+                        } else {
+                            let request = Arc::new(Request {
+                                id: Uuid::new_v4(),
+                                opened_generation,
+                                operation: None,
+                                observation_ended: AtomicBool::new(false),
+                                preparation: std::sync::Mutex::new(None),
+                                stop: CancellationToken::new(),
+                                state: Mutex::new(State {
+                                    call,
+                                    phase: Phase::New,
+                                }),
+                            });
+                            requests.insert(request.id, request.clone());
+                            drop(requests);
+                            let guard =
+                                Some(ReadRequestGuard::new(client.clone(), request.clone()));
+                            Ok((request, guard, description))
+                        }
+                    }
+                    (Ok(call), Some((operation, preparation))) => {
                         let request = Arc::new(Request {
                             id: Uuid::new_v4(),
                             opened_generation,
-                            operation,
+                            operation: Some(operation),
                             observation_ended: AtomicBool::new(false),
-                            preparation: std::sync::Mutex::new(preparation),
+                            preparation: std::sync::Mutex::new(Some(preparation)),
                             stop: CancellationToken::new(),
                             state: Mutex::new(State {
                                 call,
@@ -554,11 +736,13 @@ impl Client {
                             .lock()
                             .await
                             .insert(request.id, request.clone());
-                        Ok((request, description))
+                        Ok((request, None, description))
                     }
                     (Err(error), _) => Err(error),
                 };
-                if let Err(Ok((request, _))) = opened.send(result) {
+                if let Err(Ok((request, _guard, _))) = opened.send(result)
+                    && request.operation.is_some()
+                {
                     request.end_observation();
                     client.0.requests_changed.notify_waiters();
                 }
@@ -581,7 +765,12 @@ impl Client {
             request.end_observation();
             self.0.requests_changed.notify_waiters();
         }
-        if state.call.cleanup_confirmed() {
+        if state.call.cleanup_confirmed()
+            || (request.operation.is_none()
+                && (matches!(state.phase, Phase::Complete | Phase::Interrupted)
+                    || request.observation_ended.load(Ordering::Acquire)
+                    || state.call.is_disconnected()))
+        {
             self.0.requests.lock().await.remove(&request.id);
         }
     }
@@ -636,9 +825,10 @@ impl Client {
         Ok(drained)
     }
     pub async fn query(&self, endpoint: &str, method: &str, input: Value) -> Result<Value> {
-        let (request, _) = self
+        let (request, guard, _) = self
             .open(endpoint, method, input, Attachments::new(), None)
             .await?;
+        let mut guard = guard.expect("read-only open returns a ReadRequestGuard");
         let mut state = request.state.lock().await;
         let result = tokio::select! {
             biased;
@@ -653,9 +843,17 @@ impl Client {
             } => result,
         };
         if result.is_err() {
-            let _ = state.call.close().await;
+            let _ = state.call.close_timeout(READ_DRAIN_TIMEOUT).await;
+        } else if !state.call.cleanup_confirmed() {
+            state.call.disconnect();
         }
+        state.phase = if state.call.cleanup_confirmed() {
+            Phase::Complete
+        } else {
+            Phase::Interrupted
+        };
         self.release_if_clean(&request, &state).await;
+        guard.disarm();
         result
     }
     /// Reserve an attempt before opening it. An existing ID is recovery-only,
@@ -730,7 +928,7 @@ impl Client {
             "request": {"endpoint": operation.endpoint, "method": operation.method, "input": input},
             "resources": {"descriptors": descriptors, "reacquisition": reacquisition},
         });
-        let (request, description) = self
+        let (request, _, description) = self
             .open(
                 &operation.endpoint,
                 &operation.method,
@@ -815,6 +1013,23 @@ impl Client {
                     return Err("settings mutation does not accept resources".into());
                 }
                 _ => return Err(format!("settings {label} credential action is invalid")),
+            }
+        } else if endpoint == "settings" && method == "connectModelShare" {
+            if resources.len() != 1
+                || !resources.get("ticket").is_some_and(|ticket| {
+                    let bytes = ticket.bytes();
+                    ticket.resource_type() == text_resource_type()
+                        && ticket.encoding() == ResourceEncoding::Utf8
+                        && bytes > 0
+                        && ticket.read(0..bytes).is_ok_and(|value| {
+                            value.len() == bytes && std::str::from_utf8(&value).is_ok()
+                        })
+                })
+            {
+                return Err(
+                    "settings model share connect requires one nonempty UTF-8 ticket resource"
+                        .into(),
+                );
             }
         } else if endpoint == "decisions_api" && method == "credential" {
             match input.get("change").and_then(Value::as_str) {
@@ -979,7 +1194,7 @@ impl Client {
         // Some controls are scoped to the Host, rather than a Session.
         let session_id = if matches!(
             method,
-            "create" | "openBot" | "schedule" | "project" | "changeSessionGroup"
+            "create" | "openBot" | "joinRoom" | "schedule" | "project" | "changeSessionGroup"
         ) {
             None
         } else {
@@ -1495,9 +1710,10 @@ impl Client {
         method: &str,
         input: Value,
     ) -> Result<Subscription> {
-        let (request, _) = self
+        let (request, guard, _) = self
             .open(endpoint, method, input, Attachments::new(), None)
             .await?;
+        let mut guard = guard.expect("read-only open returns a ReadRequestGuard");
         let mut state = request.state.lock().await;
         let result = tokio::select! {
             biased;
@@ -1512,10 +1728,16 @@ impl Client {
             } => result,
         };
         if result.is_err() {
-            let _ = state.call.close().await;
+            let _ = state.call.close_timeout(READ_DRAIN_TIMEOUT).await;
+            state.phase = if state.call.cleanup_confirmed() {
+                Phase::Complete
+            } else {
+                Phase::Interrupted
+            };
         }
         self.release_if_clean(&request, &state).await;
         drop(state);
+        guard.disarm();
         result?;
         Ok(Subscription {
             client: self.clone(),
@@ -1525,29 +1747,79 @@ impl Client {
     pub async fn pending_requests(&self) -> usize {
         self.0.requests.lock().await.len()
     }
+    async fn drain_read_request(&self, state: &mut State, timeout: Duration) -> Result<()> {
+        state.phase = Phase::Interrupted;
+        let result = state.call.drain_timeout(timeout).await;
+        if state.call.cleanup_confirmed() {
+            state.phase = Phase::Complete;
+        }
+        result.map(|_| ())
+    }
+    async fn drain_reads_concurrently(&self, reads: Vec<Arc<Request>>, timeout: Duration) {
+        for request in &reads {
+            request.stop.cancel();
+        }
+        if reads.is_empty() {
+            return;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for request in reads {
+            let client = self.clone();
+            tasks.spawn(async move {
+                let mut guard = ReadRequestGuard::new(client.clone(), request.clone());
+                let mut state = request.state.lock().await;
+                let _ = client.drain_read_request(&mut state, timeout).await;
+                client.release_if_clean(&request, &state).await;
+                guard.disarm();
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+    fn retire_boxed(
+        self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        Box::pin(async move { self.retire().await })
+    }
     /// Retire captured bindings without cancelling accepted mutations. Read calls
     /// stop immediately; original mutations retain this session until they settle.
     pub async fn retire(&self) -> Result<()> {
+        let mut reads_guard = ScopeReadsGuard::new(self.clone());
         self.0.opening_stop.cancel();
-        let reads: Vec<_> = {
+        let (reads, children): (Vec<_>, Vec<_>) = {
             let _host = self.0.host.lock().await;
             self.0.openings.settle().await.map_err(error)?;
-            self.0
+            let reads = self
+                .0
                 .requests
                 .lock()
                 .await
                 .values()
                 .filter(|request| request.operation.is_none())
                 .cloned()
-                .collect()
+                .collect();
+            let children = self.0.children.lock().await.values().cloned().collect();
+            (reads, children)
         };
-        for request in &reads {
-            request.stop.cancel();
-        }
-        for request in reads {
-            let mut state = request.state.lock().await;
-            let _ = self.drain_request(&request, &mut state).await;
-            self.release_if_clean(&request, &state).await;
+        self.drain_reads_concurrently(reads, READ_DRAIN_TIMEOUT)
+            .await;
+        if !children.is_empty() {
+            let mut child_retires = tokio::task::JoinSet::new();
+            for child in children {
+                child_retires.spawn(async move {
+                    let _ = child.retire_boxed().await;
+                });
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    () = self.0.shutdown.cancelled() => break,
+                    next = child_retires.join_next() => {
+                        if next.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         loop {
             let changed = self.0.requests_changed.notified();
@@ -1562,7 +1834,9 @@ impl Client {
                 () = self.0.shutdown.cancelled() => break,
             }
         }
-        self.close().await
+        let closed = self.close().await;
+        reads_guard.disarm();
+        closed
     }
 
     /// Request cancellation and drain this exact session. A recovered business
@@ -1578,6 +1852,7 @@ impl Client {
     }
 
     async fn close_session(&self, quit_ephemeral: bool) -> Result<()> {
+        let mut reads_guard = ScopeReadsGuard::new(self.clone());
         self.0.opening_stop.cancel();
         self.0.shutdown.cancel();
         let mut host = self.0.host.lock().await;
@@ -1585,17 +1860,22 @@ impl Client {
             request.stop.cancel();
         }
         self.0.openings.settle().await.map_err(error)?;
+        let requests: Vec<_> = self.0.requests.lock().await.values().cloned().collect();
+        let (reads, mutations): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .partition(|request| request.operation.is_none());
+        self.drain_reads_concurrently(reads, READ_DRAIN_TIMEOUT)
+            .await;
         let children: Vec<_> = self.0.children.lock().await.values().cloned().collect();
         for child in &children {
             let _ = Box::pin(child.close()).await;
         }
-        let requests: Vec<_> = self.0.requests.lock().await.values().cloned().collect();
-        for request in &requests {
+        for request in &mutations {
             request.stop.cancel();
         }
         // Closing the anchor revokes transport reply delivery. Drain original
         // Calls first so their business receipts survive session shutdown.
-        for request in requests {
+        for request in mutations {
             let mut state = request.state.lock().await;
             let _ = self.drain_request(&request, &mut state).await;
             self.release_if_clean(&request, &state).await;
@@ -1617,6 +1897,7 @@ impl Client {
         {
             owner.children.lock().await.remove(id);
         }
+        reads_guard.disarm();
         Ok(())
     }
 }
@@ -1956,6 +2237,11 @@ pub struct Subscription {
     client: Client,
     request: Arc<Request>,
 }
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        cleanup_read_request(&self.client, &self.request);
+    }
+}
 impl Subscription {
     pub async fn next(&self) -> Result<Option<SubscriptionEvent>> {
         let mut state = self.request.state.lock().await;
@@ -1981,10 +2267,12 @@ impl Subscription {
             } => result,
         };
         if result.is_err() {
-            let _ = state.call.close().await;
+            let _ = state.call.close_timeout(READ_DRAIN_TIMEOUT).await;
         }
         state.phase = if state.call.cleanup_confirmed() {
             Phase::Complete
+        } else if result.is_err() || state.call.is_disconnected() {
+            Phase::Interrupted
         } else {
             Phase::Streaming
         };
@@ -1994,7 +2282,12 @@ impl Subscription {
     pub async fn close(&self) -> Result<()> {
         self.request.stop.cancel();
         let mut state = self.request.state.lock().await;
-        let result = state.call.close().await;
+        let result = state.call.close_timeout(READ_DRAIN_TIMEOUT).await;
+        state.phase = if state.call.cleanup_confirmed() {
+            Phase::Complete
+        } else {
+            Phase::Interrupted
+        };
         self.client.release_if_clean(&self.request, &state).await;
         result
     }
@@ -2048,6 +2341,7 @@ mod tests {
         .unwrap();
         let connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session,
             source: DeploymentRef {
@@ -2148,6 +2442,7 @@ mod tests {
         .unwrap();
         let connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session,
             source: DeploymentRef {
@@ -2313,6 +2608,7 @@ mod tests {
         .unwrap();
         let root_connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session: root_session,
             source: source.clone(),
@@ -2336,6 +2632,7 @@ mod tests {
         .unwrap();
         let ui_connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session: ui_session,
             source: source.clone(),
@@ -2494,5 +2791,1059 @@ mod tests {
             *sessions,
             vec![root_session, root_session, root_session, ui_session]
         );
+    }
+
+    #[tokio::test]
+    async fn settings_mutation_model_share_validates_ticket_attachment_and_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let source = DeploymentRef {
+            state_domain: "2".repeat(64),
+            deployment,
+            revision: 1,
+        };
+        let settings_contract: maka_plugin_core::contract::Contract =
+            serde_json::from_value(json!({
+                "name": "maka.settings.Settings",
+                "version": 1,
+                "transport": "remote",
+                "interface": {
+                    "kind": "service",
+                    "methods": {
+                        "createModelShareInvite": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "progress": { "type": "object" },
+                            "resources": {}
+                        },
+                        "reissueModelShareInvite": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "progress": { "type": "object" },
+                            "resources": {}
+                        },
+                        "updateModelShare": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "resources": {}
+                        },
+                        "revokeModelShare": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "resources": {}
+                        },
+                        "connectModelShare": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "resources": {
+                                "ticket": {
+                                    "type": { "name": "maka.text.utf8", "version": 1 },
+                                    "optional": false
+                                }
+                            }
+                        },
+                        "removeModelShareSource": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "resources": {}
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "settings": {
+                    "provider": provider,
+                    "export": "Settings",
+                    "contract": settings_contract,
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source: source.clone(),
+            consumers: BTreeMap::from([
+                ("receipts".into(), consumer.clone()),
+                ("settings".into(), consumer),
+            ]),
+            catalogue,
+            ui: None,
+        };
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+            for _ in 0..6 {
+                let mut call_conn = wire::Reader::new(listener.accept().await.unwrap());
+                let call_open: Opening = call_conn.read().await.unwrap();
+                assert!(matches!(call_open.request, Request::Call { session: s } if s == session));
+                wire::write(&mut call_conn.inner, &Response::Accepted)
+                    .await
+                    .unwrap();
+            }
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let ticket_attachment = |value: &str| {
+            Attachments::from([(
+                "ticket".into(),
+                Arc::new(Utf8Secret(value.to_owned())) as Arc<dyn ReadResource>,
+            )])
+        };
+
+        // connectModelShare rejects missing ticket, empty ticket, or wrong slot name.
+        for bad in [
+            Attachments::new(),
+            ticket_attachment(""),
+            channel_save_secret("maka://model/wrong-slot"),
+        ] {
+            assert!(
+                client
+                    .settings_mutation(
+                        Uuid::new_v4(),
+                        "settings",
+                        "connectModelShare",
+                        json!({}),
+                        bad,
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Non-ticket model share mutations reject stray attachments.
+        for method in [
+            "createModelShareInvite",
+            "reissueModelShareInvite",
+            "updateModelShare",
+            "revokeModelShare",
+            "removeModelShareSource",
+        ] {
+            assert!(
+                client
+                    .settings_mutation(
+                        Uuid::new_v4(),
+                        "settings",
+                        method,
+                        json!({}),
+                        ticket_attachment("maka://model/unexpected"),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Valid calls open cleanly on all 6 model share mutations.
+        for (method, resources) in [
+            ("createModelShareInvite", Attachments::new()),
+            ("reissueModelShareInvite", Attachments::new()),
+            ("updateModelShare", Attachments::new()),
+            ("revokeModelShare", Attachments::new()),
+            (
+                "connectModelShare",
+                ticket_attachment("maka://model/valid-ticket"),
+            ),
+            ("removeModelShareSource", Attachments::new()),
+        ] {
+            let op_id = Uuid::new_v4();
+            let mutation = client
+                .settings_mutation(op_id, "settings", method, json!({}), resources)
+                .await
+                .unwrap_or_else(|err| panic!("valid {method} must open cleanly: {err}"));
+            drop(mutation);
+            client.abandon_unprepared(op_id).await.unwrap();
+        }
+
+        server.await.unwrap();
+    }
+
+    fn read_and_subscribe_catalogue() -> (
+        Uuid,
+        Uuid,
+        DeploymentRef,
+        BTreeMap<String, InstanceId>,
+        Catalogue,
+    ) {
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let events_contract: maka_plugin_core::contract::Contract = serde_json::from_value(json!({
+            "name": "maka.test.Events",
+            "version": 1,
+            "transport": "remote",
+            "interface": {
+                "kind": "service",
+                "methods": {
+                    "ping": {
+                        "mode": "query",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {}
+                    },
+                    "watch": {
+                        "mode": "subscription",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "events": {
+                    "provider": provider,
+                    "export": "Events",
+                    "contract": events_contract,
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let source = DeploymentRef {
+            state_domain: "0".repeat(64),
+            deployment,
+            revision: 1,
+        };
+        let consumers = BTreeMap::from([
+            ("receipts".into(), consumer.clone()),
+            ("events".into(), consumer),
+        ]);
+        (epoch, session, source, consumers, catalogue)
+    }
+
+    #[tokio::test]
+    async fn read_only_requests_do_not_leak_on_unconfirmed_failure() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source,
+            consumers,
+            catalogue,
+            ui: None,
+        };
+
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            // 1) Query channel: accept, reserve, then drop without cleanup ack.
+            let mut q = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = q.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+            wire::write(&mut q.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            let _open: Value = q.read().await.unwrap();
+            let _desc: Value = q.read().await.unwrap();
+            wire::write(&mut q.inner, &Reply::Ready).await.unwrap();
+            drop(q);
+
+            // 2) Subscription channel: accept, subscribe, then drop on first Pull.
+            let mut sub = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = sub.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+            wire::write(&mut sub.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            let _open: Value = sub.read().await.unwrap();
+            let _desc: Value = sub.read().await.unwrap();
+            wire::write(&mut sub.inner, &Reply::Ready).await.unwrap();
+            wire::write(&mut sub.inner, &Reply::Subscribed)
+                .await
+                .unwrap();
+            let pull: Value = sub.read().await.unwrap();
+            assert_eq!(pull["kind"], "pull");
+            drop(sub);
+
+            // 3) Aborted open(): hold before sending Accepted so caller drops query()
+            // first; read_cancel must immediately cancel the opening task and drop the stream.
+            let mut aborted = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = aborted.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+            let mut buf = [0u8; 1];
+            let eof = tokio::time::timeout(Duration::from_secs(2), aborted.inner.read(&mut buf))
+                .await
+                .expect("aborted read open must cancel its opening task and drop its channel")
+                .unwrap();
+            assert_eq!(eof, 0);
+
+            let control: SessionControl = anchor.read().await.unwrap();
+            assert!(matches!(control, SessionControl::Close));
+            wire::write(&mut anchor.inner, &Response::Closed)
+                .await
+                .unwrap();
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        assert!(client.query("events", "ping", json!({})).await.is_err());
+        assert_eq!(
+            client.pending_requests().await,
+            0,
+            "failed unconfirmed query must be removed from requests"
+        );
+
+        let sub = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(client.pending_requests().await, 1);
+        assert!(sub.next().await.is_err());
+        assert_eq!(
+            client.pending_requests().await,
+            0,
+            "failed unconfirmed subscription must be removed from requests"
+        );
+
+        // Start a query and drop it while open() is still waiting on Accepted.
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            client.query("events", "ping", json!({})),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            client.pending_requests().await,
+            0,
+            "aborted read open must not leak into requests"
+        );
+
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retire_drains_stalled_read_streams_concurrently_within_timeout() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source,
+            consumers,
+            catalogue,
+            ui: None,
+        };
+
+        let eof_count = Arc::new(AtomicUsize::new(0));
+        let server_eof_count = eof_count.clone();
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            let mut stalled_tasks = Vec::new();
+            for _ in 0..3 {
+                let mut stream = wire::Reader::new(listener.accept().await.unwrap());
+                let opening: Opening = stream.read().await.unwrap();
+                assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+                wire::write(&mut stream.inner, &Response::Accepted)
+                    .await
+                    .unwrap();
+                let _open: Value = stream.read().await.unwrap();
+                let _desc: Value = stream.read().await.unwrap();
+                wire::write(&mut stream.inner, &Reply::Ready).await.unwrap();
+                wire::write(&mut stream.inner, &Reply::Subscribed)
+                    .await
+                    .unwrap();
+                let counter = server_eof_count.clone();
+                stalled_tasks.push(tokio::spawn(async move {
+                    let cancel: Value = stream.read().await.unwrap();
+                    assert_eq!(cancel["kind"], "cancel");
+                    // Intentionally stall without replying; client must drop stream on timeout.
+                    let mut buf = [0u8; 1];
+                    let n = stream.inner.read(&mut buf).await.unwrap();
+                    assert_eq!(n, 0);
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }));
+            }
+
+            let control: SessionControl = anchor.read().await.unwrap();
+            assert!(matches!(control, SessionControl::Close));
+            wire::write(&mut anchor.inner, &Response::Closed)
+                .await
+                .unwrap();
+
+            for task in stalled_tasks {
+                task.await.unwrap();
+            }
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let _s1 = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        let _s2 = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        let _s3 = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(client.pending_requests().await, 3);
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(6), client.retire())
+            .await
+            .expect("retire must not hang on stalled read streams")
+            .expect("retire must complete session close");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(5500),
+            "3 stalled read streams must drain concurrently (~3s), not serially (~9s): {elapsed:?}"
+        );
+        assert_eq!(client.pending_requests().await, 0);
+        server.await.unwrap();
+        assert_eq!(eof_count.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test]
+    async fn dropped_read_query_after_open_immediately_releases_stream_and_request() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source,
+            consumers,
+            catalogue,
+            ui: None,
+        };
+
+        let query_in_flight = Arc::new(Notify::new());
+        let server_query_in_flight = query_in_flight.clone();
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            let mut q = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = q.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+            wire::write(&mut q.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            let _open: Value = q.read().await.unwrap();
+            let _desc: Value = q.read().await.unwrap();
+            // Linux can report ECONNRESET instead of EOF if the peer drops with unread Ready bytes.
+            server_query_in_flight.notify_one();
+            let mut buf = [0u8; 1];
+            let eof = tokio::time::timeout(Duration::from_secs(2), q.inner.read(&mut buf))
+                .await
+                .expect("dropping in-flight query must drop underlying channel immediately")
+                .unwrap();
+            assert_eq!(eof, 0);
+
+            let mut sub = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = sub.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+            wire::write(&mut sub.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            let _open: Value = sub.read().await.unwrap();
+            let _desc: Value = sub.read().await.unwrap();
+            wire::write(&mut sub.inner, &Reply::Ready).await.unwrap();
+            wire::write(&mut sub.inner, &Reply::Subscribed)
+                .await
+                .unwrap();
+            let eof = tokio::time::timeout(Duration::from_secs(2), sub.inner.read(&mut buf))
+                .await
+                .expect("dropping Subscription without close() must drop underlying channel")
+                .unwrap();
+            assert_eq!(eof, 0);
+
+            let control: SessionControl = anchor.read().await.unwrap();
+            assert!(matches!(control, SessionControl::Close));
+            wire::write(&mut anchor.inner, &Response::Closed)
+                .await
+                .unwrap();
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        {
+            let query_fut = client.query("events", "ping", json!({}));
+            tokio::pin!(query_fut);
+            tokio::select! {
+                _ = &mut query_fut => panic!("server never replied to query"),
+                () = query_in_flight.notified() => {}
+            }
+            assert_eq!(client.pending_requests().await, 1);
+        }
+        assert_eq!(
+            client.pending_requests().await,
+            0,
+            "dropped in-flight query must immediately release requests entry"
+        );
+
+        let sub = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(client.pending_requests().await, 1);
+        drop(sub);
+        assert_eq!(
+            client.pending_requests().await,
+            0,
+            "dropped Subscription must immediately release requests entry"
+        );
+
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_retire_still_disconnects_stalled_read_streams() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source,
+            consumers,
+            catalogue,
+            ui: None,
+        };
+
+        let eof_count = Arc::new(AtomicUsize::new(0));
+        let server_eof_count = eof_count.clone();
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            let mut stalled_tasks = Vec::new();
+            for _ in 0..3 {
+                let mut stream = wire::Reader::new(listener.accept().await.unwrap());
+                let opening: Opening = stream.read().await.unwrap();
+                assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+                wire::write(&mut stream.inner, &Response::Accepted)
+                    .await
+                    .unwrap();
+                let _open: Value = stream.read().await.unwrap();
+                let _desc: Value = stream.read().await.unwrap();
+                wire::write(&mut stream.inner, &Reply::Ready).await.unwrap();
+                wire::write(&mut stream.inner, &Reply::Subscribed)
+                    .await
+                    .unwrap();
+                let counter = server_eof_count.clone();
+                stalled_tasks.push(tokio::spawn(async move {
+                    let cancel: Value = stream.read().await.unwrap();
+                    assert_eq!(cancel["kind"], "cancel");
+                    // Stall forever; outer timeout aborting retire() must still drop channel.
+                    let mut buf = [0u8; 1];
+                    let n =
+                        tokio::time::timeout(Duration::from_secs(2), stream.inner.read(&mut buf))
+                            .await
+                            .expect("server must observe EOF even when retire() is cancelled early")
+                            .unwrap();
+                    assert_eq!(n, 0);
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }));
+            }
+
+            for task in stalled_tasks {
+                task.await.unwrap();
+            }
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let _s1 = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        let _s2 = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        let _s3 = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(client.pending_requests().await, 3);
+
+        // Preempt retire() well before inner 3s drain_timeout expires.
+        let timed_out = tokio::time::timeout(Duration::from_millis(120), client.retire()).await;
+        assert!(timed_out.is_err());
+
+        server.await.unwrap();
+        assert_eq!(eof_count.load(Ordering::Acquire), 3);
+        assert_eq!(
+            client.pending_requests().await,
+            0,
+            "cancelled retire() must still evict all read requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_parent_close_while_blocked_still_disconnects_parent_and_child_reads() {
+        use maka_host_runtime::application::host::protocol::UiConnection;
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let (epoch, root_session, source, consumers, catalogue) = read_and_subscribe_catalogue();
+        let ui_session = Uuid::new_v4();
+        let ui_instance: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+
+        let root_connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session: root_session,
+            source: source.clone(),
+            consumers: consumers.clone(),
+            catalogue: catalogue.clone(),
+            ui: None,
+        };
+        let ui_connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session: ui_session,
+            source: source.clone(),
+            consumers,
+            catalogue,
+            ui: Some(UiConnection {
+                instance: ui_instance.clone(),
+                imports: BTreeMap::from([("events".into(), vec!["events".into()])]),
+            }),
+        };
+
+        let server = tokio::spawn(async move {
+            let mut root_anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = root_anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut root_anchor.inner, &Response::Connected(root_connected))
+                .await
+                .unwrap();
+
+            // Parent idle subscription (stalls on Cancel so close() can be preempted).
+            let mut parent_sub = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = parent_sub.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == root_session));
+            wire::write(&mut parent_sub.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            let _open: Value = parent_sub.read().await.unwrap();
+            let _desc: Value = parent_sub.read().await.unwrap();
+            wire::write(&mut parent_sub.inner, &Reply::Ready)
+                .await
+                .unwrap();
+            wire::write(&mut parent_sub.inner, &Reply::Subscribed)
+                .await
+                .unwrap();
+
+            // Bind UI child whose anchor will stall on SessionControl::Close.
+            let mut ui_anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = ui_anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::ConnectUi { .. }));
+            wire::write(&mut ui_anchor.inner, &Response::Connected(ui_connected))
+                .await
+                .unwrap();
+
+            // Child idle subscription (also stalls on Cancel).
+            let mut child_sub = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = child_sub.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == ui_session));
+            wire::write(&mut child_sub.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            let _open: Value = child_sub.read().await.unwrap();
+            let _desc: Value = child_sub.read().await.unwrap();
+            wire::write(&mut child_sub.inner, &Reply::Ready)
+                .await
+                .unwrap();
+            wire::write(&mut child_sub.inner, &Reply::Subscribed)
+                .await
+                .unwrap();
+
+            // Wait for EOF on both parent and child read streams even after parent.close()
+            // is cancelled early while blocked.
+            let parent_eof = tokio::spawn(async move {
+                let _ = parent_sub.read::<Value>().await;
+                let mut buf = [0u8; 1];
+                let n =
+                    tokio::time::timeout(Duration::from_secs(2), parent_sub.inner.read(&mut buf))
+                        .await
+                        .expect(
+                            "parent idle subscription must observe EOF when close() is cancelled",
+                        )
+                        .unwrap();
+                assert_eq!(n, 0);
+            });
+            let child_eof = tokio::spawn(async move {
+                let _ = child_sub.read::<Value>().await;
+                let mut buf = [0u8; 1];
+                let n = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    child_sub.inner.read(&mut buf),
+                )
+                .await
+                .expect("child idle subscription must observe EOF when parent close() is cancelled")
+                .unwrap();
+                assert_eq!(n, 0);
+            });
+
+            parent_eof.await.unwrap();
+            child_eof.await.unwrap();
+            drop((ui_anchor, root_anchor));
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let _parent_sub = client
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        let (ui_child, _) = client.bind_ui(source, ui_instance).await.unwrap();
+        let _child_sub = ui_child
+            .subscribe("events", "watch", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(client.pending_requests().await, 1);
+        assert_eq!(ui_child.pending_requests().await, 1);
+
+        // Preempt parent.close() early; ScopeReadsGuard must still disconnect both scopes' reads.
+        let timed_out = tokio::time::timeout(Duration::from_millis(120), client.close()).await;
+        assert!(timed_out.is_err());
+
+        server.await.unwrap();
+        assert_eq!(client.pending_requests().await, 0);
+        assert_eq!(ui_child.pending_requests().await, 0);
+    }
+
+    #[tokio::test]
+    async fn transient_call_channel_drop_before_accepted_does_not_poison_healthy_client() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source,
+            consumers,
+            catalogue,
+            ui: None,
+        };
+
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            // 1) First Call channel drops before Response::Accepted while anchor stays healthy.
+            let mut dropped_call = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = dropped_call.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+            drop(dropped_call);
+
+            // 2) Subsequent Call on the same healthy Client must still succeed.
+            let mut ok_call = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = ok_call.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == session));
+            wire::write(&mut ok_call.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            let _open: Value = ok_call.read().await.unwrap();
+            let _desc: Value = ok_call.read().await.unwrap();
+            wire::write(&mut ok_call.inner, &Reply::Ready)
+                .await
+                .unwrap();
+            wire::write(
+                &mut ok_call.inner,
+                &Reply::Finished {
+                    result: Ok(json!({ "ok": true })),
+                    cleanup: Ok(()),
+                },
+            )
+            .await
+            .unwrap();
+
+            let control: SessionControl = anchor.read().await.unwrap();
+            assert!(matches!(control, SessionControl::Close));
+            wire::write(&mut anchor.inner, &Response::Closed)
+                .await
+                .unwrap();
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        assert!(client.query("events", "ping", json!({})).await.is_err());
+        assert!(
+            client.is_alive().await,
+            "single Call channel EOF before Accepted must not poison healthy HostClient anchor"
+        );
+        let value = client.query("events", "ping", json!({})).await.unwrap();
+        assert_eq!(value, json!({ "ok": true }));
+
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_parent_close_aborts_ui_child_inflight_read_open() {
+        use maka_host_runtime::application::host::protocol::UiConnection;
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let (epoch, root_session, source, consumers, catalogue) = read_and_subscribe_catalogue();
+        let ui_session = Uuid::new_v4();
+        let ui_instance: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+
+        let root_connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session: root_session,
+            source: source.clone(),
+            consumers: consumers.clone(),
+            catalogue: catalogue.clone(),
+            ui: None,
+        };
+        let ui_connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session: ui_session,
+            source: source.clone(),
+            consumers,
+            catalogue,
+            ui: Some(UiConnection {
+                instance: ui_instance.clone(),
+                imports: BTreeMap::from([("events".into(), vec!["events".into()])]),
+            }),
+        };
+
+        let call_arrived = Arc::new(Notify::new());
+        let release_anchors = Arc::new(Notify::new());
+        let server_call_arrived = call_arrived.clone();
+        let server_release_anchors = release_anchors.clone();
+        let server = tokio::spawn(async move {
+            let mut root_anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = root_anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut root_anchor.inner, &Response::Connected(root_connected))
+                .await
+                .unwrap();
+
+            let mut ui_anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = ui_anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::ConnectUi { .. }));
+            wire::write(&mut ui_anchor.inner, &Response::Connected(ui_connected))
+                .await
+                .unwrap();
+
+            // UI child subscribe() Call channel: hold without sending Accepted until
+            // parent close() cancels opening_stop -> must abort and close immediately.
+            let mut ui_call = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = ui_call.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Call { session: s } if s == ui_session));
+            server_call_arrived.notify_one();
+
+            let mut buf = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(2), ui_call.inner.read(&mut buf))
+                .await
+                .expect("parent close() must abort UI child in-flight read open and drop stream")
+                .unwrap();
+            assert_eq!(n, 0);
+
+            // Keep anchors open so parent close() blocks until the test cancels it early.
+            server_release_anchors.notified().await;
+            drop((ui_anchor, root_anchor));
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+        let (ui_child, _) = client.bind_ui(source, ui_instance).await.unwrap();
+
+        let sub_child = ui_child.clone();
+        let sub_task =
+            tokio::spawn(async move { sub_child.subscribe("events", "watch", json!({})).await });
+        tokio::time::timeout(Duration::from_secs(2), call_arrived.notified())
+            .await
+            .expect("UI child subscribe opening must reach Host");
+
+        // Start parent close() and preempt it early while child anchor stalls on Close.
+        let timed_out = tokio::time::timeout(Duration::from_millis(80), client.close()).await;
+        assert!(timed_out.is_err());
+
+        let sub_res = tokio::time::timeout(Duration::from_secs(2), sub_task)
+            .await
+            .expect("UI child subscribe must terminate when parent cancels opening_stop")
+            .unwrap();
+        assert!(sub_res.is_err());
+
+        release_anchors.notify_one();
+        server.await.unwrap();
+        assert_eq!(ui_child.pending_requests().await, 0);
+        assert_eq!(client.pending_requests().await, 0);
     }
 }

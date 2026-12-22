@@ -39,11 +39,7 @@ import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
 import { SideNotes } from '../../app/SideQuestionCard';
-import {
-  canAskDraftQuotes,
-  isRunningQuote,
-  resolveDraftQuotesAnchor,
-} from '../../app/sideQuestionAnchors';
+import { isRunningQuote } from '../../app/sideQuestionAnchors';
 import { DraftQuotes } from '../../../../../plugins/agent/composer/ui/DraftQuotes';
 import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
@@ -83,8 +79,7 @@ const ROOM_PLAIN_TEXT =
   'Room one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty';
 const ROOM_AGENT_TEXT =
   'Agent **bold** mercury venus earth mars jupiter saturn uranus neptune pluto ceres eris haumea makemake mercury venus earth mars jupiter saturn uranus neptune';
-const BOT_TEXT =
-  'Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango nectarine orange papaya quince raspberry strawberry tangerine';
+const BOT_TEXT = 'Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
@@ -281,20 +276,6 @@ mount(() => {
   const botActionState = signal('idle');
   const botOpenedSide = signal('none');
   const botDraftQuotes = signal<QuoteRef[]>([]);
-  const botAnchorRows = [
-    {
-      position: { kind: 'live' as const, sequence: 1, fact: 'bf1', itemIndex: 0 },
-      field: 'body',
-      turnId: 't0',
-      messageId: 'u0',
-    },
-    {
-      position: { kind: 'live' as const, sequence: 2, fact: 'bf2', itemIndex: 0 },
-      field: 'tool_result',
-      turnId: 't1',
-      messageId: 'b1',
-    },
-  ];
   const botSideQuestions = [
     {
       id: 'side-matched',
@@ -627,7 +608,7 @@ mount(() => {
               }),
             );
           } else {
-            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Maka' }));
+            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Baka' }));
           }
         }
         return resolved;
@@ -645,9 +626,9 @@ mount(() => {
 
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
+        <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
         <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
           <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
-          <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
           <Button
             accessibilityLabel="Toggle bot side notes"
             onPress={() => botShowSideNotes.set(!botShowSideNotes())}
@@ -812,7 +793,7 @@ mount(() => {
             canAskSelection={() =>
               assistantSideEnabled() &&
               !botDraftQuotes().some((q) =>
-                isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+                isRunningQuote(q, 's1', [], botActiveTurn() ? 't1' : null),
               )
             }
             multiSelect={batchExport.selection}
@@ -832,7 +813,7 @@ mount(() => {
                   canAsk: () =>
                     assistantSideEnabled() &&
                     !botDraftQuotes().some((q) =>
-                      isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+                      isRunningQuote(q, 's1', [], botActiveTurn() ? 't1' : null),
                     ),
                   ask: (_row, passage) => {
                     if (rejectAssistantAsk()) return false;
@@ -941,24 +922,6 @@ mount(() => {
               removeQuote: (index) =>
                 botDraftQuotes.set(botDraftQuotes().filter((_, i) => i !== index)),
               setQuoteNote: () => true,
-              canAskSideWithQuotes: () =>
-                canAskDraftQuotes(
-                  botDraftQuotes(),
-                  's1',
-                  botAnchorRows,
-                  botActiveTurn() ? 't1' : null,
-                ),
-              askSideWithQuotes: () => {
-                const anchor = resolveDraftQuotesAnchor(
-                  botDraftQuotes(),
-                  's1',
-                  botAnchorRows,
-                  botActiveTurn() ? 't1' : null,
-                  (positions) => positions.at(-1)!,
-                );
-                if (anchor && anchor.kind === 'live')
-                  botActionState.set(`draft-ask:${anchor.fact}`);
-              },
             }}
             focusEditor={() => primaryInput?.focus()}
           />

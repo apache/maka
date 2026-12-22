@@ -28,6 +28,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -38,7 +39,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { licenseLines } from '../asf-license-headers.mjs';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
-import { buildCli, rustTarget, stageDesktopBundle } from './build-cli.mjs';
+import { buildCli, rustTarget, signDesktopBundle, stageDesktopBundle } from './build-cli.mjs';
 import { buildV8 } from './build-v8.mjs';
 import { updaterArchiveMap } from './nightly-manifest.mjs';
 import { packV8 } from './v8-prebuilt.mjs';
@@ -122,12 +123,14 @@ export function localLinuxInstallScript(channel = 'nightly') {
     isRelease
       ? 'Comment=Apache Maka (incubating)'
       : 'Comment=Apache Maka (incubating) Nightly developer build',
-    'Exec=$INSTALL_DIR/maka-desktop-shell',
+    'Exec="$INSTALL_DIR/maka-desktop-shell" %u',
+    'MimeType=x-scheme-handler/maka;',
     'Icon=org.apache.maka.desktop',
     'Terminal=false',
     'Categories=Development;Utility;',
     'StartupWMClass=org.apache.maka.desktop',
     'EOF',
+    'if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true; fi',
     isRelease
       ? 'echo "Installed Apache Maka (incubating) to $INSTALL_DIR"'
       : 'echo "Installed Maka (unofficial nightly build) to $INSTALL_DIR"',
@@ -250,12 +253,14 @@ export function renderInstallScript({
     isRelease
       ? 'Comment=Apache Maka (incubating)'
       : 'Comment=Apache Maka (incubating) Nightly developer build',
-    'Exec=${INSTALL_DIR}/maka-desktop-shell',
+    'Exec="${INSTALL_DIR}/maka-desktop-shell" %u',
+    'MimeType=x-scheme-handler/maka;',
     'Icon=org.apache.maka.desktop',
     'Terminal=false',
     'Categories=Development;Utility;',
     'StartupWMClass=org.apache.maka.desktop',
     'EOF',
+    '  if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true; fi',
     '',
     isRelease
       ? '  echo "Installed Apache Maka (incubating) to ${INSTALL_DIR}"'
@@ -450,11 +455,28 @@ async function createMacDmg(appBundlePath, dmgPath, volumeName = 'Maka Nightly')
   }
 }
 
-function notarizeAndStapleMac(dmgPath, appBundlePath) {
-  const key = process.env.APPLE_API_KEY;
-  const keyId = process.env.APPLE_API_KEY_ID;
-  const issuer = process.env.APPLE_API_ISSUER;
-  const identity = process.env.MAKA_CODESIGN_IDENTITY;
+function signMacDmg(dmgPath, identity) {
+  execFileSync(
+    '/usr/bin/codesign',
+    [
+      '--force',
+      '--sign',
+      identity,
+      '--timestamp',
+      '--identifier',
+      'org.apache.maka.desktop.dmg',
+      dmgPath,
+    ],
+    { stdio: 'inherit' },
+  );
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', dmgPath], { stdio: 'inherit' });
+}
+
+function notarizeAndStapleMac(dmgPath, appBundlePath, env = process.env) {
+  const key = env.APPLE_API_KEY;
+  const keyId = env.APPLE_API_KEY_ID;
+  const issuer = env.APPLE_API_ISSUER;
+  const identity = env.MAKA_CODESIGN_IDENTITY;
   if (!key || !keyId || !issuer || !identity || identity === '-') {
     return false;
   }
@@ -481,6 +503,88 @@ function notarizeAndStapleMac(dmgPath, appBundlePath) {
   // ensures the updater .tar.gz carries an offline notarization ticket too.
   execFileSync('/usr/bin/xcrun', ['stapler', 'staple', appBundlePath], { stdio: 'inherit' });
   return true;
+}
+
+export async function signMacReleaseArtifacts({
+  directory,
+  version,
+  channel = 'release',
+  target = 'darwin-arm64',
+  requireNotarization = false,
+  signBundle = signDesktopBundle,
+  createDmg = createMacDmg,
+  signDmg = signMacDmg,
+  notarize = notarizeAndStapleMac,
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  if (platform !== 'darwin') {
+    throw new Error('macOS release signing requires macOS (darwin)');
+  }
+  assertChannel(channel, version);
+  const info = NIGHTLY_TARGETS[target];
+  if (!info || info.os !== 'darwin') {
+    throw new Error('Unsupported macOS target: ' + target);
+  }
+  const identity = env.MAKA_CODESIGN_IDENTITY?.trim();
+  if (!identity || !/Developer ID/u.test(identity)) {
+    throw new Error('MAKA_CODESIGN_IDENTITY must be a Developer ID signing identity');
+  }
+  const notaryVars = [
+    env.APPLE_API_KEY?.trim(),
+    env.APPLE_API_KEY_ID?.trim(),
+    env.APPLE_API_ISSUER?.trim(),
+  ];
+  const hasAnyNotary = notaryVars.some(Boolean);
+  const hasAllNotary = notaryVars.every(Boolean);
+  if ((requireNotarization || hasAnyNotary) && !hasAllNotary) {
+    throw new Error(
+      'Notarization requires all three of APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER',
+    );
+  }
+
+  const outDir = resolve(directory);
+  const { archiveName, installerName } = artifactNames(target, channel, version);
+  const tarPath = join(outDir, archiveName);
+  const dmgPath = join(outDir, installerName);
+  if (!existsSync(tarPath)) {
+    throw new Error('Missing macOS archive to sign: ' + tarPath);
+  }
+
+  const stage = await mkdtemp(join(outDir, '.maka-mac-sign-'));
+  try {
+    execFileSync('/usr/bin/tar', ['-xzf', tarPath, '-C', stage], { stdio: 'inherit' });
+    const appPath = join(stage, 'Maka.app');
+    if (!existsSync(appPath)) {
+      throw new Error('Expected Maka.app inside ' + tarPath);
+    }
+
+    await signBundle(appPath, {
+      identity,
+      executables: ['maka', 'maka-python-worker'],
+    });
+
+    const stagedDmg = join(stage, installerName);
+    const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
+    await createDmg(appPath, stagedDmg, volumeName);
+    await signDmg(stagedDmg, identity);
+    const notarized = hasAllNotary ? notarize(stagedDmg, appPath, env) : false;
+    if (requireNotarization && !notarized) {
+      throw new Error('macOS notarization did not complete');
+    }
+
+    const stagedTar = join(stage, archiveName);
+    execFileSync('/usr/bin/tar', ['-czf', stagedTar, '-C', stage, 'Maka.app'], {
+      env: { ...env, COPYFILE_DISABLE: '1' },
+      stdio: 'inherit',
+    });
+
+    await rename(stagedDmg, dmgPath);
+    await rename(stagedTar, tarPath);
+    return { archivePath: tarPath, installerPath: dmgPath, notarized };
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
 }
 
 export async function packageNightly({
@@ -533,6 +637,10 @@ export async function packageNightly({
         const dmgPath = join(outDir, installerName);
         const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
         await createMacDmg(appPath, dmgPath, volumeName);
+        const dmgIdentity = process.env.MAKA_CODESIGN_IDENTITY?.trim();
+        if (dmgIdentity && /Developer ID/u.test(dmgIdentity)) {
+          signMacDmg(dmgPath, dmgIdentity);
+        }
         notarizeAndStapleMac(dmgPath, appPath);
         produced.push(dmgPath);
       }
@@ -1390,9 +1498,33 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     });
     await writeFile(outPath, script, 'utf8');
     await chmod(outPath, 0o755);
+  } else if (command === 'sign-macos') {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        dir: { type: 'string' },
+        version: { type: 'string' },
+        channel: { type: 'string' },
+        target: { type: 'string' },
+        'require-notarization': { type: 'boolean' },
+      },
+    });
+    if (!values.dir || !values.version) {
+      throw new Error(
+        'usage: package-nightly.mjs sign-macos --dir <dir> --version <v> [--channel <release|nightly>] [--require-notarization]',
+      );
+    }
+    const result = await signMacReleaseArtifacts({
+      directory: values.dir,
+      version: values.version,
+      channel: values.channel ?? 'release',
+      target: values.target ?? 'darwin-arm64',
+      requireNotarization: Boolean(values['require-notarization']),
+    });
+    console.log(JSON.stringify(result, null, 2));
   } else {
     throw new Error(
-      'usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm|render-install-script> ...',
+      'usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm|render-install-script|sign-macos> ...',
     );
   }
 }

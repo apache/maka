@@ -1,7 +1,7 @@
 ---
 title: 构建平台
 description: 把 Native Shell 应用带到你自己的平台：后端要实现的引擎、挂载批次、文本与输入，nsh 命令行的外部 target，以及作为完整案例的微信小程序平台。
-order: 17
+order: 120
 group: platforms
 ---
 

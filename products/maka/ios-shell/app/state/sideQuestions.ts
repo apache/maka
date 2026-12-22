@@ -32,7 +32,9 @@ import { compareHistoryRows, type DraftQuote, type SideAnchor } from './chat';
 import { activeHostInfo } from './hostPool';
 import type { ScopedSession, watchSideQuestions } from './sessions';
 
-export type SideDraftSource = { kind: 'row'; anchor: SideAnchor } | { kind: 'tray' };
+export type SideDraftSource =
+  | { kind: 'row'; anchor: SideAnchor; preview: string }
+  | { kind: 'tray' };
 
 export interface SideDraftRequest {
   main: ScopedSession;

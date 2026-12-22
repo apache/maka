@@ -27,6 +27,7 @@ import {
   Scroll,
   signal,
   Text,
+  untracked,
   View,
   WebView,
   type WebViewRef,
@@ -35,6 +36,8 @@ import { Input } from 'nsh/base';
 import { InlineCallout } from '../Feedback';
 import type { FileView } from '../host';
 import { Icon } from '../Icon';
+import type { FileActions } from '../fileActions';
+import { fileActionItems, revealLabel, runFileAction } from '../FileActionMenu';
 import { tr } from '../locale';
 import { hasOpenModalSurface } from '../ModalDialog';
 import { formatCount } from '../numberFormat';
@@ -71,6 +74,8 @@ import {
   type PdfViewerErrorCode,
   type PdfZoomMode,
 } from './pdfTransport';
+import { createPdfAsk } from './PdfSelectionAsk';
+import type { SelectionAsk } from './SelectionAsk';
 
 export type PdfFileView = Extract<FileView, { kind: 'pdf' }>;
 
@@ -79,15 +84,12 @@ export type PdfViewerModelState =
   | { kind: 'loading' }
   | { kind: string };
 
-export type PdfViewerModel = {
+export type PdfViewerModel = FileActions & {
   target: { title: string };
   externalPath?: string;
   state?: () => PdfViewerModelState;
   stale(): boolean;
-  revision(): number;
   refresh(): void;
-  reveal?: () => Promise<void>;
-  openInDefaultApp?: () => Promise<void>;
   readRange?: PdfRangeReader;
   pdfViewerUrl?: () => Promise<string>;
   pdfViewerOrigin?: () => Promise<string>;
@@ -183,6 +185,25 @@ function ExternalPathLabel(props: { path?: string }) {
   );
 }
 
+function PdfFileActions(props: { model: PdfViewerModel }) {
+  return (
+    <Each of={fileActionItems(props.model)} key={(item) => item.id}>
+      {(item) => (
+        <Button
+          accessibilityLabel={item().label}
+          style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
+          hoverStyle={controlHoverStyle()}
+          activeStyle={quietActiveStyle()}
+          focusStyle={controlFocusStyle()}
+          onPress={() => item().onSelect()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{item().label}</Text>
+        </Button>
+      )}
+    </Each>
+  );
+}
+
 function PdfSummaryCard(props: {
   model: PdfViewerModel;
   pdf: () => PdfFileView;
@@ -264,34 +285,7 @@ function PdfSummaryCard(props: {
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reload')}</Text>
               </Button>
             </If>
-            <If when={Boolean(props.model.openInDefaultApp)}>
-              <Button
-                accessibilityLabel={tr('Open in default app')}
-                style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
-                hoverStyle={controlHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={controlFocusStyle()}
-                onPress={() => void props.model.openInDefaultApp?.()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {tr('Open in default app')}
-                </Text>
-              </Button>
-            </If>
-            <If when={Boolean(props.model.reveal)}>
-              <Button
-                accessibilityLabel={tr('Reveal in file manager')}
-                style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
-                hoverStyle={controlHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={controlFocusStyle()}
-                onPress={() => void props.model.reveal?.()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {tr('Reveal in file manager')}
-                </Text>
-              </Button>
-            </If>
+            <PdfFileActions model={props.model} />
           </View>
         </View>
       </View>
@@ -330,6 +324,7 @@ function errorCopy(error: ViewerErrorState): {
 export function PdfViewer(props: {
   model: PdfViewerModel;
   pdf: () => PdfFileView;
+  ask: SelectionAsk;
   askButton?: JSX.Element;
 }) {
   if (platform.idiom === 'terminal') {
@@ -360,7 +355,7 @@ export function PdfViewer(props: {
   let findInputRef: InputRef | undefined;
   let activeDocId = 0;
   let sourceGeneration = 0;
-  let lastResetKey = '';
+  let openedPdf: PdfFileView | null = null;
   let activeBridge: PdfRangeBridge | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -369,6 +364,19 @@ export function PdfViewer(props: {
     webViewRef.postMessage(JSON.stringify(payload));
   };
 
+  const ask = createPdfAsk(
+    props.ask,
+    () =>
+      viewerError() ||
+      versionMismatch() ||
+      source().kind === 'error' ||
+      source().kind === 'unavailable'
+        ? null
+        : props.pdf(),
+    postToViewer,
+    () => webViewRef?.focus(),
+  );
+
   const currentThemePalette = () => ({
     background: C.background,
     surface: C.surface,
@@ -376,7 +384,6 @@ export function PdfViewer(props: {
     muted: C.muted,
     border: C.line,
     accent: C.accent,
-    selection: stateLayer('selected'),
     isDark: isDark(),
   });
 
@@ -486,15 +493,12 @@ export function PdfViewer(props: {
   effect(() => {
     const ready = webReady();
     const pdf = props.pdf();
-    const rev = model.revision();
-    const resetKey = `${rev}:${pdf.version}:${pdf.totalBytes}`;
-    if (resetKey !== lastResetKey) {
-      lastResetKey = resetKey;
-      viewerError.set(null);
-      versionMismatch.set(false);
-      loadingDoc.set(true);
+    if (!ready) {
+      openedPdf = null;
+      return;
     }
-    if (!ready) return;
+    if (openedPdf === pdf || (model.state && model.state() !== pdf)) return;
+    openedPdf = pdf;
 
     disposeBridge();
     activeDocId += 1;
@@ -540,7 +544,7 @@ export function PdfViewer(props: {
       docId,
       totalBytes: pdf.totalBytes,
       initialChunkBase64: pdf.initialChunkBase64,
-      theme: currentThemePalette(),
+      theme: untracked(currentThemePalette),
     });
   });
 
@@ -588,8 +592,18 @@ export function PdfViewer(props: {
           void activeBridge.handleRangeRequest(parsed);
         }
         return;
+      case 'selection_start':
+      case 'selection':
+      case 'blocked':
+      case 'clear':
+      case 'dock':
+      case 'open_ask':
+        ask.handle(parsed);
+        return;
       case 'loaded':
-        if (parsed.docId !== activeDocId) return;
+        if (parsed.docId !== activeDocId || !loadingDoc() || viewerError()) return;
+        if (!openedPdf || openedPdf !== props.pdf()) return;
+        ask.loaded(parsed.docId, openedPdf, parsed.pageCount);
         loadingDoc.set(false);
         viewerError.set(null);
         pageCount.set(parsed.pageCount);
@@ -599,9 +613,8 @@ export function PdfViewer(props: {
         zoomMode.set(parsed.zoomMode);
         return;
       case 'page_change':
-        if (parsed.docId !== activeDocId) return;
+        if (parsed.docId !== activeDocId || parsed.pageCount !== pageCount()) return;
         currentPage.set(parsed.currentPage);
-        pageCount.set(parsed.pageCount);
         pageDraft.set(String(parsed.currentPage));
         return;
       case 'scale_change':
@@ -713,6 +726,9 @@ export function PdfViewer(props: {
         <View
           onFocusIn={() => containerFocused.set(true)}
           onFocusOut={() => containerFocused.set(false)}
+          onMouseUp={(event) => {
+            if (event.button === 'left') ask.finishSelection();
+          }}
           style={{ flex: 1, minHeight: 0, gap: 6 }}
         >
           <If when={Boolean(model.externalPath)}>
@@ -839,7 +855,7 @@ export function PdfViewer(props: {
               </Button>
             </View>
 
-            <View style={{ flex: 1, minWidth: 8 }} />
+            {ask.toolbar()}
 
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
               <Text style={{ ...captionTextStyle, color: C.muted, paddingRight: 4 }}>
@@ -856,20 +872,22 @@ export function PdfViewer(props: {
               <If when={Boolean(model.reveal)}>
                 <ToolbarIconButton
                   icon="folder"
-                  label={tr('Reveal in file manager')}
-                  onPress={() => void model.reveal?.()}
+                  label={revealLabel()}
+                  onPress={() => void runFileAction('reveal', model.reveal!)}
                 />
               </If>
               <If when={Boolean(model.openInDefaultApp)}>
                 <ToolbarIconButton
                   icon="expand"
                   label={tr('Open in default app')}
-                  onPress={() => void model.openInDefaultApp?.()}
+                  onPress={() => void runFileAction('openInDefaultApp', model.openInDefaultApp!)}
                 />
               </If>
             </View>
           </View>
 
+          {ask.editor.viewChat()}
+          {ask.message()}
           <If when={finding()}>
             <View
               style={{
@@ -961,7 +979,10 @@ export function PdfViewer(props: {
             <If
               when={activeError() !== null}
               else={
-                <View style={{ flex: 1, minHeight: 0 }}>
+                <View
+                  style={{ flex: 1, minHeight: 0 }}
+                  onLayout={({ bounds }) => ask.resize(bounds.size.width, bounds.size.height)}
+                >
                   <If when={source().kind === 'src'}>
                     <WebView
                       ref={(node) => {
@@ -994,6 +1015,8 @@ export function PdfViewer(props: {
                       onError={handleWebViewError}
                     />
                   </If>
+                  {ask.floating()}
+                  {ask.editor.panel()}
                   <If
                     when={
                       (loadingDoc() || source().kind === 'loading' || modelLoading()) &&
@@ -1054,10 +1077,18 @@ export function PdfViewer(props: {
                 >
                   {errorCopy(activeError()!).text}
                 </Text>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                    justifyContent: 'center',
+                  }}
+                >
                   <Button
                     accessibilityLabel={tr('Reload PDF')}
-                    style={[controlStyle(), { paddingHorizontal: 12, paddingVertical: 6 }]}
+                    style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
                     hoverStyle={controlHoverStyle()}
                     activeStyle={quietActiveStyle()}
                     focusStyle={controlFocusStyle()}
@@ -1065,20 +1096,7 @@ export function PdfViewer(props: {
                   >
                     <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reload')}</Text>
                   </Button>
-                  <If when={Boolean(model.openInDefaultApp)}>
-                    <Button
-                      accessibilityLabel={tr('Open in default app')}
-                      style={[controlStyle(), { paddingHorizontal: 12, paddingVertical: 6 }]}
-                      hoverStyle={controlHoverStyle()}
-                      activeStyle={quietActiveStyle()}
-                      focusStyle={controlFocusStyle()}
-                      onPress={() => void model.openInDefaultApp?.()}
-                    >
-                      <Text style={{ ...captionTextStyle, color: C.text }}>
-                        {tr('Open in default app')}
-                      </Text>
-                    </Button>
-                  </If>
+                  <PdfFileActions model={model} />
                 </View>
               </View>
             </If>

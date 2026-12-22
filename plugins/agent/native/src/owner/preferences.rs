@@ -31,6 +31,12 @@ impl Owner {
         &self,
         backend: &BackendPreference,
     ) -> Result<bool, String> {
+        if backend.host_root_id().is_some() {
+            return Ok(matches!(
+                self.model(backend, &self.stop).await?,
+                ModelResult::Ready { .. }
+            ));
+        }
         Ok(match backend {
             BackendPreference::Model {
                 connection_id,
@@ -204,6 +210,7 @@ impl Owner {
                 let accepted = crate::model::AcceptedModel::from_backend(&backend, &bytes)
                     .map_err(|error| error.to_string())?;
                 BackendPreference::Model {
+                    host_root_id: accepted.binding.host_root_id,
                     connection_id: accepted.binding.connection_id,
                     model_id: accepted.binding.model,
                     service_tier: accepted.service_tier,

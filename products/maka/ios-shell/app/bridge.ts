@@ -29,6 +29,8 @@ import { tr } from './locale';
 export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
 
 export interface SavedHostItem {
+  pairingId?: string;
+  serverBinding?: string | null;
   rootId: string;
   hostName: string;
   platform?: HostPlatform | null;
@@ -39,7 +41,11 @@ export interface SavedHostItem {
   relays?: { url: string; quicPort: number | null }[];
 }
 
+export type DictationBasis =
+  ServiceMethods['settings']['dictationConnections']['output'][number]['basis'];
+
 export interface ActiveHostInfo {
+  dictation?: DictationBasis | null;
   rootId: string;
   hostName: string;
   epoch: string;
@@ -87,7 +93,6 @@ export interface HostStateSnapshot {
   } | null;
   hosts: SavedHostItem[];
   connections: Record<string, HostConnectionState>;
-  pendingPairUri?: string;
 }
 
 export interface InvalidName {
@@ -98,7 +103,9 @@ export interface InvalidName {
 
 type NameEditOutcome = { kind: 'saved'; snapshot: HostStateSnapshot } | InvalidName;
 
-export interface BootstrapSnapshot extends HostStateSnapshot {}
+export interface BootstrapSnapshot extends HostStateSnapshot {
+  pendingUri?: string;
+}
 
 export interface ParsedTicketInfo {
   pairingId: number;
@@ -136,6 +143,7 @@ interface SubscriptionEndedPayload {
 
 import type {
   AgentModelChoice,
+  AgentSessionPage,
   AgentGoalChange,
   AgentGoalRead,
   AgentGoalResult,
@@ -191,6 +199,17 @@ export type {
 } from '../../../../packages/plugin-sdk/src/generated/methods';
 
 /* ---- Low-level nsh/host transport ---- */
+
+export function takeSessionHead() {
+  return host.call('ios.takeSessionHead', {}) as Promise<
+    {
+      rootId: string;
+      peerId: string;
+      generation: number | null;
+      page: AgentSessionPage;
+    }[]
+  >;
+}
 
 export function bootstrap(): Promise<BootstrapSnapshot> {
   return host.call('ios.bootstrap', {}) as Promise<BootstrapSnapshot>;
@@ -260,6 +279,14 @@ export function removeHost(rootId: string): Promise<HostStateSnapshot> {
 
 export function networkChange(): Promise<unknown> {
   return host.call('ios.networkChange', {});
+}
+
+export function setDictation(rootId: string, generation: number, basis: DictationBasis | null) {
+  return host.call(
+    'ios.setDictation',
+    { rootId, generation, basis },
+    { timeout: 0 },
+  ) as Promise<HostStateSnapshot>;
 }
 
 export function renameHost(rootId: string, hostName: string): Promise<NameEditOutcome> {
@@ -470,20 +497,6 @@ export function onHostState(listener: (state: HostStateSnapshot) => void): () =>
     if (payload && typeof payload === 'object') {
       listener(payload as unknown as HostStateSnapshot);
     }
-  });
-}
-
-export interface OperationRecovery {
-  rootId: string;
-  session: string;
-  settled: number;
-  pending: number;
-  error?: string;
-}
-
-export function onOperationRecovery(listener: (status: OperationRecovery) => void): () => void {
-  return host.on('ios.operationRecovery', (data) => {
-    if (data && typeof data === 'object') listener(data as unknown as OperationRecovery);
   });
 }
 

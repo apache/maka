@@ -393,6 +393,7 @@ impl Owner {
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
         let (model, executor, input_modalities) = match selection {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
@@ -403,6 +404,7 @@ impl Owner {
                     self.catalog.clone(),
                     self.credentials.clone(),
                     ModelSelection {
+                        host_root_id,
                         connection_id,
                         model_id,
                         service_tier,
@@ -737,7 +739,11 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let delivery = delivery.unwrap_or(SendDelivery::Steer);
+        let delivery = if matches!(origin, Some(MessageOrigin::Room { .. })) && self.bot.is(&id) {
+            SendDelivery::Queue
+        } else {
+            delivery.unwrap_or(SendDelivery::Steer)
+        };
         if !unprepared.has_content() {
             return Err("agent_message_invalid".into());
         }
@@ -773,7 +779,9 @@ impl Owner {
                 }));
             }
         }
-        if latest.as_ref().is_some_and(|view| view.blocks_followup()) {
+        if let Some(view) = &latest
+            && self.followup_blocked(view).await?
+        {
             return Ok(PreparedSend::Returned(SendResult::Rejected {
                 session_id: id,
                 reason: SendRejection::OriginalOperationUnsettled,
@@ -951,7 +959,9 @@ impl Owner {
                     }));
                 }
             }
-            if latest.as_ref().is_some_and(|view| view.blocks_followup()) {
+            if let Some(view) = &latest
+                && self.followup_blocked(view).await?
+            {
                 return Ok(PreparedSend::Returned(SendResult::Rejected {
                     session_id: id,
                     reason: SendRejection::OriginalOperationUnsettled,

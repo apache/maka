@@ -1,7 +1,7 @@
 ---
 title: OTA 更新
 description: "把打包应用的 TSX 作为签名包下发，iOS 和 Android 也适用，无需构建新应用：密钥、从 CI 发布、应用内流程、试运行与回滚。"
-order: 20.7
+order: 30
 group: delivery
 ---
 
@@ -28,7 +28,9 @@ OTA（over-the-air，空中下发）更新把打包应用的 TSX 作为[签名�
 | 超出已安装应用声明的[能力](./sandbox-and-capabilities.md) | | 需要：包最多获得已安装应用的能力 |
 | `nsh.json` 的 `"updater"`：清单来源、信任的根密钥 | | 需要 |
 
-每个包都写明能运行它的最低 NSH 运行时（`minRuntime`），默认是发布它的 `nsh` 的版本；运行时更旧的应用不会收到它。请用构建线上应用时的 `nsh` 版本发布 OTA 版本；如果 TSX 只用了旧运行时已有的功能，也可以用 `--min-runtime` 发布（见[哪些运行时能运行包](./signed-packages.md#哪些运行时能运行包)）。应用需要更新的运行时时，请发布新的应用构建；下文的应用会先检查包，没有包时再检查新应用。
+每个包都写明能运行它的最低 NSH 运行时（`minRuntime`），默认是发布它的 `nsh` 的版本；运行时更旧的应用不会收到它。请用构建线上应用时的 `nsh` 版本发布 OTA 版本；如果 TSX 只用了旧运行时已有的功能，也可以用 `--min-runtime` 发布（见[哪些运行时能运行包](./signed-packages.md#哪些运行时能运行包)）。包还会写明它导入的 Rust nshm（版本取 `nsh.lock` 锁定的版本）和它需要的运行时部件（见[包需要的原生代码](./signed-packages.md#包需要的原生代码)）：链接的该 nshm 版本更旧的应用不会收到它。应用需要更新的运行时时，请发布新的应用构建；下文的应用会先检查包，没有包时再检查新应用。
+
+包还可以写明它[需要的原生代码](./signed-packages.md#包需要的原生代码)：某个最低版本的 Rust nshm，以及 `plot` 这类可选的运行时部件。构建里没有这些的应用同样不会收到这个包，所以需要更新 nshm 的版本只会送到链接了它的应用构建。
 
 ## 一次性设置
 
@@ -103,6 +105,10 @@ if (await checkForPackage({ url })) {
 
 `allowHttp` 只对运行时指定的更新源生效；`"url"`、`"github"` 和 `"channels"` 仍然只能是 HTTPS。
 
+### 由服务端选择包
+
+服务端如果为每个应用挑选包，而不是给所有应用同一份清单，也可以做出与应用相同的选择。应用的 Rust 端有它的宿主描述（所在平台 crate 的 `host_profile()`）：运行时版本、链接的 Rust nshm 及其版本，以及运行时部件。宿主描述可以序列化为 JSON，应用随请求发送，服务端只提供它满足的包。用 Rust 写的服务端把它解析为 `nsh_updater::HostProfile`，再用 `HostProfile::check(&entry.requirements())` 与条目比较，这正是应用和它的启动器使用的规则。应用仍会检查收到的包，所以服务端选错了，也只是提供不了应用能运行的包。
+
 ### CI 密钥
 
 把发布密钥、它的证书和清单密钥存为发布仓库的 secret：
@@ -146,6 +152,22 @@ nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.m
   }
 }
 ```
+
+包需要 Rust nshm 或运行时部件时，条目里也会带上它们，名称和结构与包头相同（不需要时省略）：
+
+```json
+"package": {
+  "version": "1.2.1",
+  "build": 13,
+  "url": "com.example.notes-13.nshpkg",
+  "sha256": "9f2c…",
+  "minRuntime": "0.4.0",
+  "requires": { "acme-ui": { "version": "0.3.0" }, "acme-charts": { "version": "1.1.0", "optional": true } },
+  "parts": ["plot"]
+}
+```
+
+只有应用全部满足时，`checkForPackage()` 才会提供这个包，比较方式与应用运行包之前检查包本身相同。一份清单只提供一个包，所以运行不了它的应用在出现它能运行的版本之前什么也收不到。没有 `requires` 和 `parts` 的条目两者都不需要：加入这两个字段之前写的清单依然有效，更旧的运行时会忽略它们，只比较 `minRuntime`。
 
 包的 `url` 是它的文件名，与清单放在一起；`--base-url` 可以放到别处。在 GitHub 上用这个 Release 自己的 `releases/download/<tag>`，这样发布新版本后地址不会跟着移动。只有包的版本不传压缩包也不传 `--link`，所以 `checkForUpdate` 在其中找不到新应用。一个版本也可以两者都有：`nsh update-manifest *.tar.gz *.zip --package … --link ios=…`（见[应用更新](./app-updates.md#发布新版本)）。
 
@@ -318,6 +340,9 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 1. 如果 `trying.nshpkg` 还在，说明上次启动没能证明运行正常：应用在试运行期间崩溃或被强制结束。它会被删除。
 2. `next.nshpkg` 会再验证一次：由某个根密钥认证的发布密钥签名、未被吊销、属于本应用、适用于当前运行时、构建号高于应用自带的构建号，并且不低于之前接受过的任何构建号。通过后它变成 `trying.nshpkg` 并开始试运行；被拒绝则删除。
 3. 否则，如果 `current.nshpkg` 仍能通过验证且构建号高于应用自带的构建号，就运行它；否则删除它。
+
+   需要应用当前构建所没有的[原生代码](./signed-packages.md#包需要的原生代码)（某个 nshm、它的更新版本、某个运行时部件）
+   的包，在这两步中都不会运行，但会保留下来：应用之后的构建也许能运行它。
 4. 否则运行应用构建时自带的代码。
 
 应用总能启动：包有任何问题都会记录到日志，然后按顺序运行下一个选择。
@@ -326,7 +351,7 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 
 ### 试运行
 
-试运行中的包从第一帧起运行 10 秒，或用户在此之前退出应用，就算运行正常。它随后成为 `current.nshpkg`，其构建号被记录为已接受。如果它的代码加载失败（例如模块顶层抛出异常），或它的 VM 被停止（超出内存或时间限制），就算失败：包被删除，下次启动运行之前的版本。试运行期间崩溃或被强制结束会留下 `trying.nshpkg`，下次启动时被删除。之后才抛出的错误（例如在事件处理函数中）照常报告，不会结束试运行。
+试运行中的包从第一帧起运行 10 秒，且应用代码和界面线程仍有响应，或用户在此之前退出应用，就算运行正常。它随后成为 `current.nshpkg`，其构建号被记录为已接受。如果它的代码加载失败（例如模块顶层抛出异常），或它的 VM 被停止（超出内存或时间限制），就算失败：包被删除，下次启动运行之前的版本。试运行期间崩溃或被强制结束会留下 `trying.nshpkg`，下次启动时被删除。界面失去响应时也一样：包不会被证明运行正常，应用结束后，下次启动运行之前的版本。之后才抛出的错误（例如在事件处理函数中）照常报告，不会结束试运行。
 
 ### 回滚保护
 
@@ -340,6 +365,7 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 - 清单里没有 `"package"`：给 `nsh update-manifest` 传 `--package`。
 - 包的构建号不高于应用正在运行的代码：`runningPackage()` 的构建号，否则是应用自带的 `build`。
 - 它的 `minRuntime` 比应用的运行时新：用构建应用时的 `nsh` 发布，或发布新应用。
+- 应用的构建缺少包需要的原生代码：没有链接某个 nshm、链接的版本更旧或不兼容，或构建时没带某个运行时部件。应用会记录一条警告，写明缺什么：``updates: not offering com.example.notes build 13: this host cannot run the package: …``。请发布新的应用构建，或按线上应用已有的原生代码发布包。
 - GitHub 上该版本是 draft 或 prerelease，或者最新的版本里没有包。
 
 清单无法获取、没有用 `publicKey` 对应的密钥签名，或属于其他应用时，它会像 `checkForUpdate` 一样 reject。
@@ -359,6 +385,8 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 | `its build 13 is not newer than the app's 13` | 调高 `build` |
 | `it is com.example.other, the app is com.example.notes` | 这是其他应用的包 |
 | `the package needs runtime 0.5.0 or newer; this runtime is 0.4.0` | 为旧运行时发布，或发布新应用 |
+| ``this host cannot run the package: it needs `…` 0.4.0 or a compatible newer version; …`` | 应用的构建缺少包需要的[原生代码](./signed-packages.md#包需要的原生代码)（某个 nshm 或它的更新版本）：发布新应用，或在 `nsh.lock` 锁定应用的版本后构建包 |
+| ``this host cannot run the package: it needs the runtime part `…`, which the host was built without`` | 应用构建时没有带上这个运行时部件：发布新应用 |
 
 被拒绝的包不会留下任何文件，应用继续运行原来的代码。下载中途中断则会按包保留分片文件，下次调用 `downloadPackage()` 时从断点继续。
 
@@ -366,12 +394,14 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 
 启动器会在终端或平台日志中记录原因：macOS 和 iOS 上是统一日志，以应用的 id 为子系统（“控制台”应用，或
 `log stream --predicate 'subsystem == "com.example.notes"'`；参见[打包应用的日志](./dev-server-and-debugging.md#a-packaged-apps-logs)），
-Android 上是 `adb logcat`。下面前三行是警告，每个平台都会记录；最后一行是 info 日志，在 Android 上记录：
+Android 上是 `adb logcat`。下面前四行是警告，每个平台都会记录；最后一行是 info 日志，在 Android 上记录。应用当前构建无法运行的包
+（第四行，或 `the installed package does not run on this build`）会被保留，不会删除：
 
 ```text
 updates: downloaded package refused: …
 updates: the package started last never ran 10s without a fatal error; it is deleted and the app goes back
 updates: the installed package does not run: its build 13 is not newer than the app's 20
+updates: the downloaded package does not run on this build: this host cannot run the package: …
 running package com.example.notes 1.2.1 (build 13), shipped build 12
 ```
 

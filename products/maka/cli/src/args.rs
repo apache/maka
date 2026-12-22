@@ -19,7 +19,7 @@
 
 use clap::{Args, Parser, Subcommand};
 use maka_host_runtime::HostError;
-use std::{future::Future, path::PathBuf, pin::Pin, process::ExitCode};
+use std::{future::Future, io::IsTerminal, path::PathBuf, pin::Pin, process::ExitCode};
 
 use crate::{candidate, code, serve};
 
@@ -33,6 +33,8 @@ pub(super) struct Cli {
     timeout_ms: Option<u64>,
     #[arg(long, hide = true)]
     operation_worker: bool,
+    #[arg(long, hide = true)]
+    operation_stdout_tty: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -45,6 +47,8 @@ enum Command {
     TerminalShell(crate::terminal_args::Args),
     /// Run a headless Agent prompt, or continue, wait on or answer its Session.
     Run(crate::run::Args),
+    /// Invite people to a Room, join one or leave it.
+    Room(crate::room::Args),
     /// Run or inspect one bounded Cloud Session activation.
     #[command(subcommand)]
     Activation(crate::activation::Command),
@@ -93,6 +97,11 @@ enum HostCommand {
     Init(crate::initialize::Init),
     /// Enroll a State Root with a self-hosted Maka Server.
     Join(crate::server::HostJoin),
+    /// Disconnect a State Root from its joined external Maka Server.
+    Leave(crate::server::HostLeave),
+    /// Show, set, or clear persistent Public Relay settings for remote access.
+    #[command(subcommand)]
+    Relay(crate::host_relay::HostRelay),
     /// Install this native executable as the root's managed Host.
     Install(crate::deployment::Install),
     /// Install or reuse native code, activate it, and optionally prepare Desktop pairing.
@@ -150,6 +159,57 @@ pub(super) struct Root {
 }
 
 #[derive(Args)]
+pub(super) struct OptionalRoot {
+    /// Native State Root (defaults to this account's Maka runtime-host-rust directory).
+    #[arg(long, value_name = "DIRECTORY")]
+    pub(super) root: Option<PathBuf>,
+}
+
+impl OptionalRoot {
+    pub(super) async fn resolve(&self) -> Result<PathBuf, HostError> {
+        match &self.root {
+            Some(root) => Ok(root.clone()),
+            None => tokio::task::spawn_blocking(default_root_dir).await?,
+        }
+    }
+}
+
+pub(super) fn shell_quote_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+pub(super) fn root_flag_suffix(explicit_root: Option<&std::path::Path>) -> String {
+    match explicit_root {
+        Some(root) => format!(" --root {}", shell_quote_arg(&root.display().to_string())),
+        None => String::new(),
+    }
+}
+
+pub(super) fn default_root_dir() -> Result<PathBuf, HostError> {
+    Ok(maka_event_log::root::RootNamespaces::for_current_account()?
+        .ownership
+        .parent()
+        .ok_or("missing account data directory")?
+        .join("runtime-host-rust"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputMode {
+    Json,
+    Human,
+}
+
+impl OutputMode {
+    pub(super) fn resolve(json: bool, stdout_tty: bool) -> Self {
+        if json || !stdout_tty {
+            Self::Json
+        } else {
+            Self::Human
+        }
+    }
+}
+
+#[derive(Args)]
 struct Log {
     #[arg(long, value_name = "DIRECTORY")]
     root: PathBuf,
@@ -164,6 +224,14 @@ struct Log {
 impl Cli {
     pub(super) fn is_terminal_shell(&self) -> bool {
         self.command.is_none() || matches!(self.command, Some(Command::TerminalShell(_)))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn is_host_service(&self) -> bool {
+        matches!(
+            self.command,
+            Some(Command::Host(HostCommand::ServiceRun(_)))
+        )
     }
 
     pub(super) fn is_relay(&self) -> bool {
@@ -183,6 +251,7 @@ impl Cli {
                     | Command::Code(_)
                     | Command::Acp(_)
                     | Command::Run(_)
+                    | Command::Room(_)
                     | Command::Activation(_)
             )
         )
@@ -205,13 +274,14 @@ impl Cli {
             | HostCommand::Connect(_) | HostCommand::Ensure(_))
             && !matches!(command, HostCommand::Logs(logs) if logs.follow));
         if finite {
-            let default = if matches!(
-                &self.command,
-                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_)))
-            ) {
-                15_000
-            } else {
-                180_000
+            let default = match &self.command {
+                Some(Command::Host(
+                    HostCommand::Status(_)
+                    | HostCommand::Logs(_)
+                    | HostCommand::Relay(crate::host_relay::HostRelay::Show(_)),
+                )) => 15_000,
+                Some(Command::Host(HostCommand::AutoUpdate(_))) => 900_000,
+                _ => 180_000,
             };
             let timeout = std::time::Duration::from_millis(self.timeout_ms.unwrap_or(default));
             if !self.operation_worker {
@@ -253,6 +323,7 @@ impl Cli {
 
     // Keep dispatch out of the poll stack shared with the selected command.
     fn execute(self) -> CommandFuture {
+        let stdout_tty = self.operation_stdout_tty || std::io::stdout().is_terminal();
         let Some(command) = self.command else {
             return command_exit(async move {
                 self.terminal
@@ -268,17 +339,18 @@ impl Cli {
                 command_exit(async move { args.run().await.map_err(Into::into) })
             }
             Command::Run(args) => Box::pin(args.run()),
+            Command::Room(args) => command_exit(args.run()),
             Command::Activation(args) => Box::pin(args.run()),
             Command::Application(args) => command_exit(args.run()),
             Command::Relay(args) => command_exit(args.run()),
-            Command::Server(args) => command_exit(args.run()),
+            Command::Server(args) => command_exit(args.run(stdout_tty)),
             Command::Sandbox(args) => Box::pin(args.run(self.timeout_ms)),
             Command::Host(HostCommand::Fetch(args)) => command_exit(args.run()),
-            Command::Host(HostCommand::Access(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Access(args)) => command_exit(args.run(stdout_tty)),
             Command::Host(HostCommand::Candidate(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Ensure(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Install(args)) => command_exit(args.run()),
-            Command::Host(HostCommand::Setup(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Setup(args)) => command_exit(args.run(stdout_tty)),
             Command::Host(HostCommand::Activate(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Connect(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Update(args)) => command_exit(args.run()),
@@ -296,7 +368,9 @@ impl Cli {
                 command_exit(args.run(crate::deployment::ControlAction::Uninstall))
             }
             Command::Host(HostCommand::Init(args)) => command_exit(args.run()),
-            Command::Host(HostCommand::Join(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Join(args)) => command_exit(args.run(stdout_tty)),
+            Command::Host(HostCommand::Leave(args)) => command_exit(args.run(stdout_tty)),
+            Command::Host(HostCommand::Relay(args)) => command_exit(args.run(stdout_tty)),
             Command::Host(HostCommand::Serve(args)) => command_exit(args.run()),
             Command::Host(HostCommand::ServiceRun(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Status(args)) => command_exit(args.run()),
@@ -403,9 +477,9 @@ enum BrowserCommand {
         /// Browser extension provider adapter (defaults to maka).
         #[arg(long, value_enum)]
         provider: Option<BrowserProvider>,
-        /// Installed Chrome/Chromium extension ID (32-character a-p string).
+        /// Installed Chrome/Chromium extension ID (32-character a-p string; defaults to the official Chrome Web Store ID for maka).
         #[arg(long)]
-        extension_id: String,
+        extension_id: Option<String>,
         /// Configure on-demand ChatGPT host handoff instead of static registration.
         #[arg(long)]
         on_demand: bool,
@@ -442,13 +516,18 @@ impl BrowserCommand {
                 if on_demand && provider != Some(BrowserProvider::Chatgpt) {
                     return Err("--on-demand requires --provider chatgpt".into());
                 }
+                if provider == Some(BrowserProvider::Chatgpt) && extension_id.is_none() {
+                    return Err("--provider chatgpt requires --extension-id".into());
+                }
                 args.push("install".into());
                 if let Some(provider) = provider {
                     args.push("--provider".into());
                     args.push(provider.as_str().into());
                 }
-                args.push("--extension-id".into());
-                args.push(extension_id.into());
+                if let Some(extension_id) = extension_id {
+                    args.push("--extension-id".into());
+                    args.push(extension_id.into());
+                }
                 if on_demand {
                     args.push("--on-demand".into());
                     if let Some(browser) = browser {
@@ -507,5 +586,123 @@ impl crate::terminal_args::Args {
             &[("--no-pixels", self.no_pixels)],
         )
         .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_mode_preserves_json_when_non_tty_or_explicit_flag() {
+        assert_eq!(OutputMode::resolve(false, false), OutputMode::Json);
+        assert_eq!(OutputMode::resolve(true, false), OutputMode::Json);
+        assert_eq!(OutputMode::resolve(true, true), OutputMode::Json);
+        assert_eq!(OutputMode::resolve(false, true), OutputMode::Human);
+    }
+
+    #[tokio::test]
+    async fn optional_root_defaults_to_account_runtime_host_rust_dir() {
+        let default_dir = default_root_dir().unwrap();
+        assert_eq!(
+            default_dir.file_name().and_then(|n| n.to_str()),
+            Some("runtime-host-rust")
+        );
+        let omitted = OptionalRoot { root: None };
+        assert_eq!(omitted.resolve().await.unwrap(), default_dir);
+
+        let explicit = OptionalRoot {
+            root: Some(PathBuf::from("/tmp/custom-maka-root")),
+        };
+        assert_eq!(
+            explicit.resolve().await.unwrap(),
+            PathBuf::from("/tmp/custom-maka-root")
+        );
+    }
+
+    #[test]
+    fn remote_host_commands_accept_omitted_and_explicit_root() {
+        for args in [
+            &["maka", "host", "serve"][..],
+            &["maka", "host", "serve", "--root", "/tmp/r"][..],
+            &[
+                "maka",
+                "host",
+                "join",
+                "--invite-link",
+                "maka://server/v1?url=https://a&invite=t",
+            ][..],
+            &[
+                "maka",
+                "host",
+                "join",
+                "--invite-link",
+                "maka://server/v1?url=https://a&invite=t",
+                "--root",
+                "/tmp/r",
+            ][..],
+            &["maka", "host", "leave"][..],
+            &["maka", "host", "leave", "--root", "/tmp/r", "--json"][..],
+            &["maka", "host", "relay", "show"][..],
+            &[
+                "maka", "host", "relay", "show", "--root", "/tmp/r", "--json",
+            ][..],
+            &[
+                "maka",
+                "host",
+                "relay",
+                "set",
+                "https://relay.example.com",
+                "--relay-only",
+            ][..],
+            &[
+                "maka",
+                "host",
+                "relay",
+                "set",
+                "https://relay.example.com",
+                "--root",
+                "/tmp/r",
+                "--quic-port",
+                "7842",
+            ][..],
+            &["maka", "host", "relay", "clear"][..],
+            &["maka", "host", "relay", "clear", "--root", "/tmp/r"][..],
+            &["maka", "host", "access", "invite"][..],
+            &[
+                "maka", "host", "access", "invite", "--root", "/tmp/r", "--json",
+            ][..],
+            &["maka", "host", "access", "peers"][..],
+            &[
+                "maka", "host", "access", "peers", "--root", "/tmp/r", "--json",
+            ][..],
+            &["maka", "host", "access", "revoke", "--peer-id", "abc"][..],
+            &[
+                "maka",
+                "host",
+                "access",
+                "revoke",
+                "--peer-id",
+                "abc",
+                "--root",
+                "/tmp/r",
+            ][..],
+            &["maka", "host", "access", "prepare", "--principal", "alice"][..],
+            &[
+                "maka",
+                "host",
+                "access",
+                "prepare",
+                "--principal",
+                "alice",
+                "--root",
+                "/tmp/r",
+            ][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_ok(),
+                "expected CLI args to parse: {args:?}"
+            );
+        }
     }
 }

@@ -107,7 +107,6 @@ pub enum InteractionKind {
     Form,
     Permissions,
     ClientCapability,
-    ComputerApp,
     SystemPermission,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

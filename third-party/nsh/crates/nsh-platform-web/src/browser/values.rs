@@ -21,13 +21,17 @@ pub(super) fn invoke(op: u32, a: u32, b: u32, c: u32, number: f64) -> f64 {
 pub(super) struct Value(pub u32);
 impl Clone for Value {
     fn clone(&self) -> Self {
-        invoke(16, self.0, 0, 0, 0.0);
+        if self.0 >= 4 {
+            invoke(16, self.0, 0, 0, 0.0);
+        }
         Self(self.0)
     }
 }
 impl Drop for Value {
     fn drop(&mut self) {
-        invoke(17, self.0, 0, 0, 0.0);
+        if self.0 >= 4 {
+            invoke(17, self.0, 0, 0, 0.0);
+        }
     }
 }
 impl Value {
@@ -37,7 +41,9 @@ impl Value {
         id
     }
     pub(super) fn borrowed(id: u32) -> Self {
-        invoke(16, id, 0, 0, 0.0);
+        if id >= 4 {
+            invoke(16, id, 0, 0, 0.0);
+        }
         Self(id)
     }
     pub(super) fn checked(id: f64) -> Result<Self, PropError> {
@@ -72,6 +78,32 @@ impl Value {
     }
     pub(super) fn string(s: &str) -> Result<Self, PropError> {
         Self::checked(invoke(19, 0, s.as_ptr() as u32, s.len() as u32, 0.0))
+    }
+    pub(super) fn from_json(json: &str) -> Result<Self, PropError> {
+        Self::checked(invoke(53, 0, json.as_ptr() as u32, json.len() as u32, 0.0))
+    }
+    pub(super) fn to_json_bytes(&self, max_entries: usize) -> Result<Vec<u8>, PropError> {
+        let mut buf: Vec<u8> = Vec::with_capacity(512);
+        let n = loop {
+            let n = invoke(
+                54,
+                self.0,
+                buf.as_mut_ptr() as u32,
+                buf.capacity() as u32,
+                max_entries as f64,
+            );
+            if n == EXCEPTION as f64 {
+                return Self::checked(n).map(|_| Vec::new());
+            }
+            if n >= 0.0 {
+                break host_len(n, buf.capacity())?;
+            }
+            buf.reserve_exact(-n as usize);
+        };
+        // SAFETY: `host_len` checked that `n` is at most `buf.capacity()`;
+        // the host wrote those first `n` UTF-8 JSON bytes in this call.
+        unsafe { buf.set_len(n) };
+        Ok(buf)
     }
     pub(super) fn bytes(bytes: &[u8]) -> Result<Self, PropError> {
         Self::checked(invoke(

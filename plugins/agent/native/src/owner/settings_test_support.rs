@@ -259,11 +259,12 @@ pub(crate) struct Boundary {
     revision: u64,
     access: String,
     bot: bool,
+    recall: bool,
     pub(crate) config: Arc<ConfigurationStore>,
     pub(crate) connection_id: String,
     pub(crate) deployment: Uuid,
     pub(crate) ws_path: String,
-    _mock: MockAiServer,
+    mock: MockAiServer,
     _temp: tempfile::TempDir,
 }
 
@@ -272,24 +273,55 @@ impl Boundary {
         Self::open_with(mock, bot, "danger_full_access", None).await
     }
 
+    pub(super) async fn shutdown(self) {
+        self.host.shutdown().await.expect("shutdown test host");
+        self.mock.shutdown().await;
+    }
+
+    pub(crate) async fn open_with_recall(mock: MockAiServer) -> Self {
+        Self::open_full(mock, false, "danger_full_access", None, None, false, true).await
+    }
+
     pub(crate) async fn open_with(
         mock: MockAiServer,
         bot: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
     ) -> Self {
-        Self::open_full(mock, bot, access, sandbox, None).await
+        Self::open_full(mock, bot, access, sandbox, None, false, false).await
     }
 
     pub(crate) async fn open_with_external(mock: MockAiServer, external: Option<Value>) -> Self {
-        Self::open_full(mock, false, "danger_full_access", None, external).await
+        Self::open_full(
+            mock,
+            false,
+            "danger_full_access",
+            None,
+            external,
+            false,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn open_bot_with_external(
         mock: MockAiServer,
         external: Option<Value>,
     ) -> Self {
-        Self::open_full(mock, true, "danger_full_access", None, external).await
+        Self::open_full(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            external,
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_scheduled_tasks(mock: MockAiServer) -> Self {
+        Self::open_full(mock, false, "danger_full_access", None, None, true, false).await
     }
 
     async fn open_full(
@@ -298,6 +330,8 @@ impl Boundary {
         access: &str,
         sandbox: Option<SandboxMode>,
         external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -422,8 +456,18 @@ impl Boundary {
 
         let deployment = Uuid::new_v4();
         let (store, state) = Self::open_state(root.clone()).await;
-        let (host, services) =
-            Self::activate(store, state, deployment, 0, access, bot, external).await;
+        let (host, services) = Self::activate(
+            store,
+            state,
+            deployment,
+            0,
+            access,
+            bot,
+            external,
+            scheduled_tasks,
+            recall,
+        )
+        .await;
         Self {
             services,
             host,
@@ -431,11 +475,12 @@ impl Boundary {
             revision: 1,
             access: access.into(),
             bot,
+            recall,
             config,
             connection_id: connection.connection_id,
             deployment,
             ws_path: ws_dir.to_string_lossy().into_owned(),
-            _mock: mock,
+            mock,
             _temp: temp,
         }
     }
@@ -457,6 +502,7 @@ impl Boundary {
         (store, state)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn activate(
         store: Arc<RootStore>,
         state: AgentStore,
@@ -465,6 +511,8 @@ impl Boundary {
         access: &str,
         bot: bool,
         external: Option<Value>,
+        scheduled_tasks: bool,
+        recall: bool,
     ) -> (Arc<Host>, NativeServices) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -542,6 +590,12 @@ impl Boundary {
         });
         if bot {
             values["bot"] = json!(true);
+        }
+        if scheduled_tasks {
+            values["scheduledTasks"] = json!(true);
+        }
+        if recall {
+            values["recall"] = json!(true);
         }
         if let Some(external) = external {
             values["external"] = external;
@@ -624,6 +678,32 @@ impl Boundary {
             .await;
     }
 
+    pub(crate) async fn reactivate_external_with_root_seed<T>(
+        &mut self,
+        external: Option<Value>,
+        seed: impl AsyncFnOnce(&Arc<RootStore>) -> T,
+    ) -> T {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        let seeded = seed(&store).await;
+        let (host, services) = Self::activate(
+            store,
+            state,
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.bot,
+            external,
+            false,
+            self.recall,
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
+        seeded
+    }
+
     pub(super) async fn reactivate_external_with_seed<T>(
         &mut self,
         external: Option<Value>,
@@ -641,6 +721,8 @@ impl Boundary {
             &self.access,
             self.bot,
             external,
+            false,
+            self.recall,
         )
         .await;
         self.revision += 1;
@@ -658,6 +740,13 @@ impl Boundary {
                 CancellationToken::new(),
             )
             .expect("user request")
+    }
+
+    pub(crate) async fn is_idle(&self, allow_observations: bool) -> bool {
+        self.host
+            .is_idle(allow_observations)
+            .await
+            .expect("host idle state")
     }
 
     pub(crate) async fn query(&self, method: &str, input: Value) -> Value {

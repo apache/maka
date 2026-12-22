@@ -49,6 +49,10 @@ pub(crate) struct ViewMenus {
     pub(crate) header_generation: u64,
     /// Settles the context menu shown, once the platform reports it closed.
     pub(crate) closed: Option<AnswerSlot<()>>,
+    /// The Dock menu's handlers.
+    pub(crate) dock: Vec<(u32, MenuHandler)>,
+    /// Counts the Dock menus set, as `app_generation`.
+    pub(crate) dock_generation: u64,
     /// The tray's menu handlers.
     pub(crate) tray: Vec<(u32, MenuHandler)>,
     /// The tray click's id and handler.
@@ -94,6 +98,7 @@ impl ViewMenus {
         self.app
             .iter()
             .chain(&self.popup)
+            .chain(&self.dock)
             .chain(&self.tray)
             .chain(self.header.iter().flat_map(|(_, handlers)| handlers))
             .find(|(i, _)| *i == id)

@@ -61,11 +61,15 @@ and original-request ownership model; no upstream implementation or tests are co
 ### Source archive non-text inventory
 
 - `assets/logo.png`: Product artwork reproduced by `scripts/generate-logo.py` from its vector geometry; Apache-2.0.
+- `assets/screenshots/*.png`: First-party Apache Maka product screenshots captured on an isolated local workspace (`maka-mock-ai`) for README documentation; Apache-2.0.
 - `products/maka/desktop-shell/maka.ico`: Windows multi-resolution icon derived from `assets/logo.png` in [#6446](https://github.com/apache/maka/pull/6446); seven PNG images at 16–256 pixels, embedded by `windows.rc`; Apache-2.0.
 - `products/maka/workbench/app/assets/maka.png`: Byte-identical copy of `assets/logo.png`, bundled with the workbench application's composer; Apache-2.0.
 - `website/src/assets/incubator.png`: Unmodified Apache Incubator trademark artwork from https://www.apache.org/logos/res/incubator/default.png.
 - `website/src/assets/social.en.png`: English website preview rendered by `website/scripts/social-preview.mjs`; includes the product mark and self-hosted OFL-1.1 fonts.
 - `website/src/assets/social.zh-CN.png`: Chinese website preview rendered by the same source and toolchain.
+- `website/src/assets/desktop-*.png`: First-party Apache Maka desktop screenshots captured locally for `maka.apache.org`; Apache-2.0.
+- `website/public/videos/*.mp4`: Nine first-party Apache Maka 1080p product showcase recordings (`01-baka-agent` through `09-settings-diff-detach`) captured locally for `maka.apache.org`; Apache-2.0.
+- `website/public/videos/*.webp`: Nine first-party Apache Maka 1600×900 WebP poster frames extracted from `website/public/videos/*.mp4`; Apache-2.0.
 - `third-party/nsh/crates/nsh-cli/tests/fixtures/*.mobileprovision`: Unmodified NSH CLI provisioning profile test fixtures from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-apple/tests/fixtures/primary-second.heic`: Unmodified NSH Apple HEIC image test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-ios/tests/paste/broken.png`: Unmodified NSH iOS paste corrupted-PNG test fixture from the pinned upstream snapshot; Apache-2.0.
@@ -74,7 +78,7 @@ and original-request ownership model; no upstream implementation or tests are co
 - `third-party/nsh/crates/nsh-platform-macos/tests/host/clip.mp4`: Unmodified NSH macOS video test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-macos/tests/native/window_escape.rs`: Unmodified NSH macOS Rust test containing a literal ASCII ESC (0x1b) character for escape-key testing; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-web/tests/video/clip.mp4`: Unmodified NSH web video test fixture from the pinned upstream snapshot; Apache-2.0.
-- `third-party/nsh/crates/nsh-platform-windows/src/text_input.rs`: Unmodified NSH Windows Rust source containing a literal NUL (0x00) character in a `trim_end_matches` call; Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-windows/src/text_input.rs`: Locally modified NSH Windows Rust source (from the pinned `longbridge/nsh` snapshot, containing a literal NUL (0x00) character in a `trim_end_matches` call); Apache-2.0.
 - `third-party/nsh/examples/gallery-rs/icon-macos.png`: Unmodified NSH example macOS application artwork; source and revision are recorded in `third-party/nsh/upstream.json`.
 - `third-party/nsh/examples/gallery-rs/icon.png`: Unmodified NSH example application artwork; source and revision are recorded in `third-party/nsh/upstream.json`.
 - `third-party/nsh/examples/gallery-rs/native/assets/bounce.gif`: Unmodified NSH gallery animation fixture from the same source snapshot.
@@ -87,7 +91,7 @@ and original-request ownership model; no upstream implementation or tests are co
 - `third-party/nsh/examples/gallery/sounds/*.wav`: Unmodified NSH gallery sound fixtures from the same source snapshot; their MIT license is preserved alongside them in `LICENSE`.
 - `third-party/nsh/examples/gallery/spinner.webp`: Unmodified NSH gallery animation fixture from the same source snapshot.
 - `third-party/nsh/examples/gallery/tests/fixtures/flag.png`: Unmodified NSH gallery image test fixture from the same source snapshot.
-- `third-party/nsh/tests/compat/cases/modules/sounds/click.wav`: Unmodified NSH audio compatibility fixture from the same source snapshot.
+- `third-party/nsh/tests/compat/cases/modules/sounds/click.wav`: Unmodified 0.1s synthetic silent WAV compatibility test fixture (8 kHz, 16-bit mono, all-zero PCM) authored in `longbridge/nsh` (`aabfdd1edc`); Apache-2.0.
 - `third-party/nsh/tests/compat/cases/props/images/flag.png`: Unmodified NSH image-scale compatibility fixture from the same source snapshot.
 - `third-party/nsh/tests/compat/cases/props/images/flag@2x.png`: Unmodified NSH image-scale compatibility fixture from the same source snapshot.
 - `third-party/nsh/tests/compat/cases/props/images/flag@3x.png`: Unmodified NSH image-scale compatibility fixture from the same source snapshot.

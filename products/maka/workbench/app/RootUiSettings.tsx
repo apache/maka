@@ -91,7 +91,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, lineHeight: 20, color: C.text }}>{title()}</Text>
+              <Text style={{ ...captionTextStyle, color: C.text }}>{title()}</Text>
               <Icon name="down" color={C.muted} size={14} />
             </Button>
           }

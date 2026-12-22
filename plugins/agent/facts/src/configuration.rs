@@ -107,6 +107,8 @@ pub struct ConnectionVersionBasis {
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     #[schemars(length(min = 1))]
     pub connection_id: String,

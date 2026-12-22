@@ -227,7 +227,7 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
   },
   {
     id: 'mermaid',
-    label: 'Mermaid Diagram',
+    label: 'Mermaid diagram',
     detail: 'Flowchart, sequence or architecture diagram',
     icon: 'children',
     keywords: 'mermaid diagram flowchart sequence architecture graph',

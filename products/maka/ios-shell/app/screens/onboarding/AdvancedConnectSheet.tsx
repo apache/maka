@@ -56,12 +56,15 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
   });
 
   const handlePaste = async () => {
-    hapticSelection();
     try {
+      const previous = uri();
       const text = await Clipboard.readText();
-      if (text) uri.set(text.trim());
-    } catch {
-      // Clipboard empty or denied.
+      if (!text || !isAdvancedSheetOpen() || uri() !== previous) return;
+      const next = text.trim();
+      hapticSelection(uri(), next);
+      uri.set(next);
+    } catch (cause) {
+      console.warn('Could not read clipboard', cause);
     }
   };
 
@@ -293,11 +296,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
         </InsetGroup>
 
         <If when={showAdvanced()}>
-          <InsetGroup
-            elevated
-            header={tr('Direct WebSocket')}
-            footer={tr('Connect directly to a Host exposing a WebSocket endpoint.')}
-          >
+          <InsetGroup elevated header={tr('Direct WebSocket')}>
             <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 4 }}>
               <Text style={{ ...type.caption, color: token('muted-foreground') }}>
                 {tr('Endpoint URL')}

@@ -24,10 +24,8 @@ function App() {
   const revision = signal(0);
   const events = signal<string[]>([]);
   const log = (line: string) => events.set([line, ...events()].slice(0, 4));
-  editor.on("revision", ({ revision: r }) => {
-    revision.set(r);
-    markdown.set(editor.getMarkdown());
-  });
+  editor.on("revision", ({ revision: r }) => revision.set(r));
+  editor.on("update", () => markdown.set(editor.getMarkdown()));
   editor.on("focus", () => log("focus"));
   editor.on("blur", () => log("blur"));
 

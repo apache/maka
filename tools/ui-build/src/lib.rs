@@ -210,6 +210,7 @@ fn compile_ui(
         "LiveImage",
         "MarkdownFileEditor",
         "TerminalGrid",
+        "TerminalView",
         "UploadIntake",
         "iosAttachments",
         "workbenchLocales",

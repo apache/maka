@@ -1,0 +1,729 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use maka_agent_facts::{
+    attachment::{AttachmentRef, StorageRef},
+    input::extract_room_session_references,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RoomRequest {
+    State,
+    Page {
+        position: RoomPosition,
+        through: Option<u64>,
+        limit: usize,
+    },
+    Search {
+        query: String,
+        limit: usize,
+    },
+    Post {
+        text: String,
+        mentions: Vec<String>,
+        reply_to: Option<String>,
+    },
+    React {
+        message_id: String,
+        emoji: String,
+        remove: bool,
+    },
+    Edit {
+        message_id: String,
+        text: String,
+    },
+    Delete {
+        message_id: String,
+    },
+    Attachment {
+        message_id: String,
+        attachment_id: String,
+    },
+    UpdateMemberName {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        membership_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct RoomProjection {
+    pub title: String,
+    pub topic: String,
+    pub members: Vec<ProjectedMember>,
+    pub items: Vec<ProjectedMessage>,
+    pub through: u64,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub pinned: Vec<ProjectedMessage>,
+    #[serde(skip)]
+    pub attachment: Option<(String, AttachmentRef)>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ProjectedMember {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedMessage {
+    pub id: String,
+    pub sequence: u64,
+    pub at: u64,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_owner_name: Option<String>,
+    pub text: String,
+    pub reply_to: Option<String>,
+    pub edited_at: Option<u64>,
+    pub deleted_at: Option<u64>,
+    pub mentions: Vec<String>,
+    pub deliveries: Vec<ProjectedDelivery>,
+    pub reactions: Vec<ProjectedReaction>,
+    pub attachments: Vec<ProjectedAttachment>,
+    pub pinned: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ProjectedReaction {
+    pub emoji: String,
+    pub actors: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ProjectedDelivery {
+    pub member: String,
+    pub state: DeliveryState,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Queued,
+    Working,
+    Waiting,
+    Replied,
+    Reacted,
+    Silent,
+    Failed,
+    Stopped,
+    Rejected,
+}
+
+struct Project {
+    store: RoomStore,
+    peer: String,
+    membership: String,
+    request: RoomRequest,
+}
+
+impl RoomStore {
+    pub async fn guest_post(
+        &self,
+        peer: String,
+        id: String,
+        agent: bool,
+        text: String,
+        mentions: Vec<String>,
+    ) -> Result<(String, RoomAuthor, Vec<String>, bool), StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        self.data
+            .query(super::invite::Read(move |db: &Connection| {
+                let m = super::invite::authorize(db, &owner, &peer, &id)?;
+                let names = roster(db, &owner, &m.room)?;
+                let targets = normalize_mentions(&m.room, &names, &text, &mentions)?;
+                let author = if agent {
+                    RoomAuthor::GuestAgent {
+                        membership_id: id,
+                        display_name: m.agent.ok_or(StoreError::SessionNotFound)?,
+                        owner_name: super::invite::non_empty_name(&m.name),
+                    }
+                } else {
+                    RoomAuthor::GuestHuman {
+                        membership_id: id,
+                        display_name: m.name,
+                    }
+                };
+                Ok((m.room, author, targets, m.chat_only))
+            }))
+            .await
+    }
+
+    pub async fn project(
+        &self,
+        peer_id: &str,
+        membership_id: &str,
+        request: RoomRequest,
+    ) -> Result<RoomProjection, StoreError> {
+        let project = Project {
+            store: self.clone(),
+            peer: peer_id.to_owned(),
+            membership: membership_id.to_owned(),
+            request,
+        };
+        match project.request {
+            RoomRequest::State
+            | RoomRequest::Page { .. }
+            | RoomRequest::Search { .. }
+            | RoomRequest::Attachment { .. } => self.data.query(project).await,
+            RoomRequest::Post { .. }
+            | RoomRequest::React { .. }
+            | RoomRequest::Edit { .. }
+            | RoomRequest::Delete { .. }
+            | RoomRequest::UpdateMemberName { .. } => self.data.write(project).await,
+        }
+    }
+}
+
+impl Query for Project {
+    type Output = RoomProjection;
+
+    fn execute(self, db: &Connection) -> Result<RoomProjection, StoreError> {
+        let owner = serde_json::to_string(&self.store.owner)?;
+        let member = super::invite::authorize(db, &owner, &self.peer, &self.membership)?;
+        let room = &member.room;
+        if let RoomRequest::Attachment {
+            message_id,
+            attachment_id,
+        } = self.request
+        {
+            let storage = visible_attachment(db, &owner, room, &message_id, &attachment_id)?;
+            return Ok(RoomProjection {
+                title: member.title,
+                topic: String::new(),
+                members: Vec::new(),
+                through: 0,
+                before: None,
+                after: None,
+                items: Vec::new(),
+                pinned: Vec::new(),
+                attachment: Some((message_id, storage)),
+            });
+        }
+        let mut view =
+            RoomProjection::load(db, &owner, room, member.title, roster(db, &owner, room)?)?;
+        let messages = match self.request {
+            RoomRequest::State => return Ok(view),
+            RoomRequest::Page {
+                position,
+                through,
+                limit,
+            } => {
+                let page = Page {
+                    owner: self.store.owner,
+                    session: room.clone(),
+                    through,
+                    position,
+                    limit: limit.min(100) as u32,
+                }
+                .execute(db)?;
+                view.through = page.through;
+                view.before = page.before;
+                view.after = page.after;
+                page.items
+            }
+            RoomRequest::Search { query, limit } => SearchQuery {
+                owner: self.store.owner,
+                session: room.clone(),
+                query,
+                limit: limit.min(100) as u32,
+            }
+            .execute(db)?
+            .into_iter()
+            .map(|hit| hit.message)
+            .collect(),
+
+            _ => unreachable!(),
+        };
+        view.items = messages
+            .into_iter()
+            .map(|message| project_message(room, message))
+            .collect();
+        Ok(view)
+    }
+}
+
+impl Statement for Project {
+    type Value = RoomProjection;
+    type Output = RoomProjection;
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<RoomProjection>, StoreError> {
+        let owner = serde_json::to_string(&self.store.owner)?;
+        let member = super::invite::authorize(db, &owner, &self.peer, &self.membership)?;
+        let room = &member.room;
+        if let RoomRequest::UpdateMemberName {
+            membership_id,
+            human_display_name,
+            agent_title,
+        } = &self.request
+        {
+            if let Some(target) = membership_id
+                && target != &self.membership
+            {
+                return Err(invalid("Guests can only rename their own membership"));
+            }
+            let (_, changed) = super::invite::rename_guest_membership_tx(
+                db,
+                &owner,
+                room,
+                &self.membership,
+                human_display_name.as_deref(),
+                agent_title.as_deref(),
+            )?;
+            let members = roster(db, &owner, room)?;
+            let view = RoomProjection::load(db, &owner, room, member.title, members)?;
+            return Ok(Prepared {
+                value: view,
+                changed,
+                notification: if changed {
+                    Notification::METADATA.with_sessions(Some(room.clone()))
+                } else {
+                    Notification::NONE
+                },
+            });
+        }
+        let members = roster(db, &owner, room)?;
+        let at = crate::sql::now()?;
+        let actor = RoomActor::GuestHuman {
+            membership_id: self.membership.clone(),
+        };
+        let prepared = match &self.request {
+            RoomRequest::Post {
+                text,
+                mentions,
+                reply_to,
+            } => {
+                if text.trim().is_empty() {
+                    return Err(invalid("Room post cannot be empty"));
+                }
+                self.store
+                    .post_statement(Post {
+                        session: room.clone(),
+                        id: format!("m_{}", uuid::Uuid::new_v4().simple()),
+                        at,
+                        author: RoomAuthor::GuestHuman {
+                            membership_id: self.membership.clone(),
+                            display_name: member.name,
+                        },
+                        content: text.clone().into(),
+                        reply_to: reply_to.clone(),
+                        mentions: normalize_mentions(room, &members, text, mentions)?,
+                        deliveries: Vec::new(),
+                        published_evidence: Vec::new(),
+                    })
+                    .execute(db)?
+            }
+            RoomRequest::React {
+                message_id,
+                emoji,
+                remove,
+            } => {
+                let reaction = self
+                    .store
+                    .react_statement(
+                        room.clone(),
+                        message_id.clone(),
+                        actor,
+                        emoji.clone(),
+                        Some(!remove),
+                        at,
+                    )
+                    .execute(db)?;
+                let message = Get {
+                    owner: self.store.owner.clone(),
+                    session: room.clone(),
+                    message_id: message_id.clone(),
+                }
+                .execute(db)?
+                .ok_or_else(|| invalid("Room message was not found"))?;
+                Prepared {
+                    value: message,
+                    changed: reaction.changed,
+                    notification: reaction.notification,
+                }
+            }
+            RoomRequest::Edit { message_id, text } => self
+                .store
+                .edit_message_statement(room.clone(), message_id.clone(), actor, text.clone(), at)
+                .execute(db)?,
+            RoomRequest::Delete { message_id } => self
+                .store
+                .delete_message_statement(room.clone(), message_id.clone(), actor, at)
+                .execute(db)?,
+            _ => unreachable!(),
+        };
+        let mut view = RoomProjection::load(db, &owner, room, member.title, members)?;
+        view.items.push(project_message(room, prepared.value));
+        Ok(Prepared {
+            value: view,
+            changed: prepared.changed,
+            notification: prepared.notification,
+        })
+    }
+
+    fn committed(value: RoomProjection) -> RoomProjection {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+fn participant_id(kind: &str, room: &str, address: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(room)
+        .chain_update([0])
+        .chain_update(address)
+        .finalize();
+    format!("{kind}_{}", hex::encode(&digest[..16]))
+}
+
+fn agent_id(room: &str, address: &str) -> String {
+    participant_id("agent", room, address)
+}
+
+fn actor_id(room: &str, actor: RoomActor) -> String {
+    match actor {
+        RoomActor::Human => "human".into(),
+        RoomActor::Session { session_id } => agent_id(room, &session_id),
+        RoomActor::GuestHuman { membership_id } => format!("guest_human_{membership_id}"),
+        RoomActor::GuestAgent { membership_id } => format!("guest_agent_{membership_id}"),
+    }
+}
+
+pub(super) fn visible_attachment(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+    message: &str,
+    attachment: &str,
+) -> Result<AttachmentRef, StoreError> {
+    get_raw(db, owner, room, message)?
+        .filter(|message| message.deleted_at.is_none())
+        .and_then(|message| message.content.attachments)
+        .into_iter()
+        .flatten()
+        .find(|file| attachment_key(room, file) == Some(attachment))
+        .ok_or_else(|| invalid("Room attachment is unavailable"))
+}
+
+fn attachment_key<'a>(room: &str, file: &'a AttachmentRef) -> Option<&'a str> {
+    match &file.storage_ref {
+        StorageRef::SessionFile {
+            session_id,
+            relative_path,
+        } if session_id == room => Some(relative_path),
+        _ => None,
+    }
+}
+
+fn project_message(room: &str, message: RoomMessage) -> ProjectedMessage {
+    let (author, author_name, author_owner_name) = match message.author {
+        RoomAuthor::Human => (actor_id(room, RoomActor::Human), None, None),
+        RoomAuthor::RemoteHuman { root_id } => {
+            (participant_id("human", room, &root_id), None, None)
+        }
+        RoomAuthor::Session { execution } => (agent_id(room, &execution.session_id), None, None),
+        RoomAuthor::Remote {
+            root_id,
+            session_id,
+        } => (
+            agent_id(room, &format!("maka://root/{root_id}/session/{session_id}")),
+            None,
+            None,
+        ),
+        RoomAuthor::GuestHuman {
+            membership_id,
+            display_name,
+        } => (
+            actor_id(room, RoomActor::GuestHuman { membership_id }),
+            Some(display_name),
+            None,
+        ),
+        RoomAuthor::GuestAgent {
+            membership_id,
+            display_name,
+            owner_name,
+        } => (
+            actor_id(room, RoomActor::GuestAgent { membership_id }),
+            Some(display_name),
+            owner_name,
+        ),
+    };
+    let mut item = ProjectedMessage {
+        id: message.id,
+        sequence: message.sequence,
+        at: message.at,
+        author,
+        author_name,
+        author_owner_name,
+        text: String::new(),
+        reply_to: message.reply_to,
+        edited_at: message.edited_at,
+        deleted_at: message.deleted_at,
+        mentions: Vec::new(),
+        deliveries: Vec::new(),
+        reactions: Vec::new(),
+        attachments: Vec::new(),
+        pinned: message.pinned,
+    };
+    if item.deleted_at.is_some() {
+        return item;
+    }
+    item.text = message.content.text;
+    item.mentions = message
+        .mentions
+        .into_iter()
+        .map(|id| member_id(room, &id))
+        .collect();
+    item.attachments = message
+        .content
+        .attachments
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let id = attachment_key(room, &file)?.to_owned();
+            Some(ProjectedAttachment {
+                id,
+                name: file.name,
+                mime_type: file.mime_type,
+                bytes: file.bytes,
+            })
+        })
+        .collect();
+    item.reactions = message
+        .reactions
+        .into_iter()
+        .map(|reaction| ProjectedReaction {
+            emoji: reaction.emoji,
+            actors: reaction
+                .actors
+                .into_iter()
+                .map(|actor| actor_id(room, actor))
+                .collect(),
+        })
+        .collect();
+    item.deliveries = message
+        .delivery_states
+        .into_iter()
+        .map(|delivery| ProjectedDelivery {
+            member: member_id(room, delivery.session_id()),
+            state: match delivery {
+                RoomDeliveryState::Queued { .. } => DeliveryState::Queued,
+                RoomDeliveryState::Working { .. } => DeliveryState::Working,
+                RoomDeliveryState::Waiting { .. } => DeliveryState::Waiting,
+                RoomDeliveryState::Replied { .. } => DeliveryState::Replied,
+                RoomDeliveryState::Reacted { .. } => DeliveryState::Reacted,
+                RoomDeliveryState::Silent { .. } => DeliveryState::Silent,
+                RoomDeliveryState::Failed { .. } => DeliveryState::Failed,
+                RoomDeliveryState::Stopped { .. } => DeliveryState::Stopped,
+                RoomDeliveryState::Rejected { .. } => DeliveryState::Rejected,
+            },
+        })
+        .collect();
+    item
+}
+
+fn member_id(room: &str, address: &str) -> String {
+    if address == "human"
+        || address.starts_with("guest_human_")
+        || address.starts_with("guest_agent_")
+    {
+        address.to_owned()
+    } else {
+        agent_id(room, address)
+    }
+}
+
+pub(super) struct RosterEntry {
+    pub(super) address: String,
+    pub(super) name: String,
+    pub(super) owner_name: Option<String>,
+}
+
+pub(super) fn roster(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+) -> Result<Vec<RosterEntry>, StoreError> {
+    let mut members = vec![RosterEntry {
+        address: "human".into(),
+        name: "Human".into(),
+        owner_name: None,
+    }];
+    let mut agents = db.prepare_cached(
+        "SELECT m.member_session, s.configuration->>'title'
+         FROM agent_room_members m JOIN session_control s ON s.id=m.member_session
+         WHERE m.owner=?1 AND m.session=?2 AND NOT EXISTS(
+             SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+         UNION ALL
+         SELECT 'maka://root/'||member_root||'/session/'||member_session, member_title
+         FROM agent_room_remote_members
+         WHERE owner=?1 AND session=?2 AND member_title IS NOT NULL
+         ORDER BY 1",
+    )?;
+    let mut rows = agents.query(params![owner, room])?;
+    while let Some(row) = rows.next()? {
+        members.push(RosterEntry {
+            address: row.get(0)?,
+            name: row.get(1)?,
+            owner_name: None,
+        });
+    }
+    let mut guests = db.prepare_cached(
+        "SELECT membership_id,human_display_name,agent_title FROM agent_room_memberships
+         WHERE owner=? AND room=? AND status='active' ORDER BY membership_id",
+    )?;
+    let mut rows = guests.query(params![owner, room])?;
+    while let Some(row) = rows.next()? {
+        let membership_id: String = row.get(0)?;
+        let human_name: String = row.get(1)?;
+        let owner_name = super::invite::non_empty_name(&human_name);
+        members.push(RosterEntry {
+            address: format!("guest_human_{membership_id}"),
+            name: human_name,
+            owner_name: None,
+        });
+        if let Some(name) = row.get(2)? {
+            members.push(RosterEntry {
+                address: format!("guest_agent_{membership_id}"),
+                name,
+                owner_name,
+            });
+        }
+    }
+    Ok(members)
+}
+
+impl RoomProjection {
+    fn load(
+        db: &Connection,
+        owner: &str,
+        room: &str,
+        title: String,
+        members: Vec<RosterEntry>,
+    ) -> Result<Self, StoreError> {
+        let members = members
+            .into_iter()
+            .map(|entry| ProjectedMember {
+                id: member_id(room, &entry.address),
+                name: entry.name,
+                owner_name: entry.owner_name,
+            })
+            .collect();
+        const MAX_PINNED_MESSAGES: u32 = 32;
+        const MAX_PINNED_PREVIEW_CHARS: usize = 512;
+        let mut pinned = load_pinned_messages(db, owner, room, Some(MAX_PINNED_MESSAGES))?;
+        enrich_messages(db, owner, room, &mut pinned)?;
+        Ok(Self {
+            title,
+            topic: db.query_row(
+                "SELECT topic FROM agent_rooms WHERE owner=? AND session=?",
+                params![owner, room],
+                |r| r.get(0),
+            )?,
+            members,
+            through: tail(db, owner, room)?,
+            before: None,
+            after: None,
+            items: Vec::new(),
+            pinned: pinned
+                .into_iter()
+                .map(|message| {
+                    let mut item = project_message(room, message);
+                    if item.text.chars().count() > MAX_PINNED_PREVIEW_CHARS {
+                        let truncated: String =
+                            item.text.chars().take(MAX_PINNED_PREVIEW_CHARS).collect();
+                        item.text = format!("{truncated}…");
+                    }
+                    item
+                })
+                .collect(),
+            attachment: None,
+        })
+    }
+}
+
+fn normalize_mentions(
+    room: &str,
+    members: &[RosterEntry],
+    text: &str,
+    mentions: &[String],
+) -> Result<Vec<String>, StoreError> {
+    let inline = extract_room_session_references(text);
+    let mut targets = mentions
+        .iter()
+        .map(String::as_str)
+        .chain(
+            inline
+                .iter()
+                .filter(|reference| reference.explicit_mention)
+                .map(|reference| reference.session_id.as_str()),
+        )
+        .peekable();
+    if targets.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let mut aliases = HashMap::new();
+    for entry in members {
+        aliases.insert(member_id(room, &entry.address), entry.address.as_str());
+        aliases.insert(entry.address.clone(), entry.address.as_str());
+    }
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for target in targets {
+        let target = target.trim();
+        let id = target.strip_prefix("maka://session/").unwrap_or(target);
+        let id = aliases
+            .get(id)
+            .copied()
+            .ok_or_else(|| invalid("Mention target is not a Room member"))?;
+        if seen.insert(id) {
+            normalized.push(id.to_owned());
+        }
+    }
+    Ok(normalized)
+}

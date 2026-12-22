@@ -133,7 +133,6 @@ test('an embedded product Markdown change selects its actual runtime consumers',
     'skills/maka-generative-ui/SKILL.md',
     'skills/maka-plugin-authoring/SKILL.md',
     'skills/maka-theme/SKILL.md',
-    'platform/computer-use/skills/computer.md',
   ]) {
     assert.equal(documentation(path), false);
     const plan = createPlan({
@@ -675,13 +674,20 @@ test('NSH native failures do not mask browser compilation or independent checks'
   });
   calls.length = 0;
   await assert.rejects(exec.verify('nsh'), /CI suites failed/);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
   assert(calls.some(({ args }) => args.includes('--doc') && args.includes('--no-fail-fast')));
   assert(calls.some(({ args }) => args.includes('text') && args.includes('--no-fail-fast')));
   assert(calls.some(({ args }) => args.includes('browser_bootstrap')));
-  assert(
-    calls.at(-1).args.includes('third-party/nsh/crates/nsh-platform-web/web/browser/dom.test.mjs'),
-  );
+  const web = 'third-party/nsh/crates/nsh-platform-web/web';
+  assert.deepEqual(calls.at(-2).args, [
+    '--test',
+    `${web}/nsh.test.mjs`,
+    `${web}/browser/dom.test.mjs`,
+    `${web}/mouse.test.mjs`,
+    `${web}/local-time.test.mjs`,
+    `${web}/touch-browser.test.mjs`,
+  ]);
+  assert.deepEqual(calls.at(-1).args, ['--test', `${web}/mouse-browser.test.mjs`]);
 });
 
 test('CI setup installs release tools and stages V8 archives via GitHub API with digest checks and 504 retries', async () => {
@@ -1240,7 +1246,34 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
-test('scheduled CI events plan full validation across all maintained workers', async () => {
+test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins without cargo', async () => {
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.check('typecheck-ts');
+  assert.deepEqual(calls, [
+    { exe: process.execPath, args: ['scripts/ui-button-imports.mjs'] },
+    {
+      exe: process.execPath,
+      args: [
+        'node_modules/typescript/bin/tsc',
+        '-p',
+        'packages/plugin-sdk/tsconfig.acceptance.json',
+      ],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json'],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/workbench/tsconfig.json'],
+    },
+  ]);
+});
+
+test('scheduled CI events plan full validation across all maintained workers', {
+  skip: !existsSync(join(root, '.git')) && 'planning reads the Git revision of a checkout',
+}, async () => {
   const planned = await planCi({ event: 'schedule' });
   assert.equal(planned.full, true);
   assert.equal(planned.baseline, null);
@@ -1264,6 +1297,7 @@ test('shared history and Room changes select iOS without selecting it for unrela
     return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
   };
   assert.ok(selectsIos('history.ts'));
+  assert.ok(selectsIos('queueOrder.ts'));
   assert.ok(selectsIos('roomMessage.ts'));
   assert.ok(selectsIos('skillTokenText.ts'));
   assert.equal(selectsIos('Conversation.tsx'), false);

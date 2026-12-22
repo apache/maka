@@ -164,7 +164,7 @@ export function CompactComposer(props: {
             <InlineCallout
               tone="warning"
               message={tr('No model is available')}
-              action={{ label: tr('Choose Model'), primary: true, onPress: props.chooseModel }}
+              action={{ label: tr('Choose model'), primary: true, onPress: props.chooseModel }}
             />
           </If>
         </View>

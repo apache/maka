@@ -104,3 +104,19 @@ test("a drag on a responder that lets native gestures in pops its page", async (
   await app.waitFor("text:depth:1");
   expect(app.shows("text:dismissed:1")).toBe(true);
 });
+
+test("a mid-page rightward drag on a horizontal panActivation pans instead of popping", async () => {
+  const app = await open("./App.tsx");
+  await app.press("text:Horizontal pan");
+  await app.waitFor("text:depth:2");
+  await app.wait(800);
+  await app.drag("id:horizontal-pan", { x: 220, y: 0 });
+  await app.waitFor("text:panned:1");
+  await app.wait(800);
+  expect(app.shows("text:depth:2")).toBe(true);
+  expect(app.shows("text:dismissed:0")).toBe(true);
+  // Leading-edge swipe still pops the page.
+  await swipe(app);
+  await app.waitFor("text:depth:1");
+  expect(app.shows("text:dismissed:1")).toBe(true);
+});

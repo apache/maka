@@ -19,7 +19,6 @@
 
 import { Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { windowSize } from 'nsh';
 import { draftFieldFocus } from './SettingsPage';
 import {
   C,
@@ -41,15 +40,17 @@ type SettingsInputProps = {
   readonly?: boolean;
   disabled?: boolean;
   autoFocus?: boolean;
+  selectedRange?: { start: number; end?: number };
   placeholder?: string;
 };
 
-const inputStyle = (disabled?: boolean) => ({
+export const settingsFieldInputStyle = (disabled?: boolean) => ({
   borderWidth: lineWidth(),
   borderColor: C.line,
   borderRadius: inputBorderRadius(),
   backgroundColor: C.background,
   color: disabled ? C.muted : C.text,
+  placeholderColor: C.muted,
   paddingHorizontal: 12,
   paddingVertical: 4,
   ...inputTextStyle,
@@ -63,6 +64,7 @@ export function SettingsEditor(props: SettingsInputProps) {
       {...focus}
       accessibilityLabel={props.label}
       autoFocus={props.autoFocus}
+      selectedRange={props.selectedRange}
       value={props.value}
       placeholder={props.placeholder}
       onChange={({ value }) => props.change(value)}
@@ -73,7 +75,7 @@ export function SettingsEditor(props: SettingsInputProps) {
       autoCapitalize="none"
       autoCorrect={false}
       style={{
-        ...inputStyle(props.disabled),
+        ...settingsFieldInputStyle(props.disabled),
         flex: 1,
         minHeight: inputTextStyle.lineHeight + 2 * (compact() ? 4 : 8) + 2,
       }}
@@ -86,7 +88,6 @@ export function SettingsField(
   props: SettingsInputProps & {
     hint?: string;
     masked?: boolean;
-    multiline?: boolean;
     error?: string;
   },
 ) {
@@ -106,22 +107,19 @@ export function SettingsField(
         {...focus}
         accessibilityLabel={props.label}
         autoFocus={props.autoFocus}
+        selectedRange={props.selectedRange}
         value={props.value}
         placeholder={props.placeholder}
         onChange={({ value }) => props.change(value)}
         onCompositionChange={({ composing }) => props.composing?.(composing)}
         masked={props.masked}
-        multiline={props.multiline}
         readonly={props.readonly || props.disabled}
         autoCapitalize="none"
         autoCorrect={false}
         style={{
-          ...inputStyle(props.disabled),
+          ...settingsFieldInputStyle(props.disabled),
           ...(props.error ? { borderColor: C.danger } : {}),
-          placeholderColor: C.muted,
-          height: props.multiline ? undefined : 32,
-          minHeight: props.multiline && !compact() ? 96 : 32,
-          maxHeight: props.multiline ? windowSize().height / 2 : undefined,
+          height: 32,
         }}
         focusStyle={{ borderColor: C.accent }}
       />
