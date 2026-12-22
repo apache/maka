@@ -1020,5 +1020,19 @@
   "{count} uses": "{count} 次使用",
   "{uses} · 24 hours": "{uses} · 24 小時內有效",
   "Enter a whole number between 1 and {max}.": "請輸入 1 到 {max} 之間的整數。",
-  "Maximum is {max} uses.": "最多支援 {max} 次使用。"
+  "Maximum is {max} uses.": "最多支援 {max} 次使用。",
+  "Room spaces": "房間空間",
+  "Loading room space…": "正在載入房間空間…",
+  "Back to chat": "返回聊天",
+  "Guest CAS": "訪客 CAS",
+  "Mounted spaces": "已掛載空間",
+  "Switch": "切換",
+  "Installed room plugins": "已安裝的房間外掛",
+  "No room plugins installed yet.": "尚未安裝任何房間外掛。",
+  "All installed room plugins are mounted in this room.": "所有已安裝的房間外掛皆已掛載到此房間。",
+  "Add to room": "新增到房間",
+  "Return": "返回",
+  "Return to {space}": "返回 {space}",
+  "Connection to room space closed.": "與房間空間的連線已中斷。",
+  "Room space is disconnected.": "房間空間已中斷連線。"
 }

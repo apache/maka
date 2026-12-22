@@ -1020,5 +1020,19 @@
   "{count} uses": "{count} utilizzi",
   "{uses} · 24 hours": "{uses} · 24 ore",
   "Enter a whole number between 1 and {max}.": "Inserisci un numero intero tra 1 e {max}.",
-  "Maximum is {max} uses.": "Il massimo è {max} utilizzi."
+  "Maximum is {max} uses.": "Il massimo è {max} utilizzi.",
+  "Room spaces": "Spazi della stanza",
+  "Loading room space…": "Caricamento spazio stanza…",
+  "Back to chat": "Torna alla chat",
+  "Guest CAS": "CAS ospite",
+  "Mounted spaces": "Spazi montati",
+  "Switch": "Passa a",
+  "Installed room plugins": "Plugin stanza installati",
+  "No room plugins installed yet.": "Nessun plugin stanza ancora installato.",
+  "All installed room plugins are mounted in this room.": "Tutti i plugin stanza installati sono già montati in questa stanza.",
+  "Add to room": "Aggiungi alla stanza",
+  "Return": "Torna",
+  "Return to {space}": "Torna a {space}",
+  "Connection to room space closed.": "Connessione allo spazio della stanza chiusa.",
+  "Room space is disconnected.": "Lo spazio della stanza è disconnesso."
 }

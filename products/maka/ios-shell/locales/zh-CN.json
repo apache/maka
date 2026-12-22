@@ -1020,5 +1020,19 @@
   "{count} uses": "{count} 次使用",
   "{uses} · 24 hours": "{uses} · 24 小时有效",
   "Enter a whole number between 1 and {max}.": "请输入 1 到 {max} 之间的整数。",
-  "Maximum is {max} uses.": "最多支持 {max} 次使用。"
+  "Maximum is {max} uses.": "最多支持 {max} 次使用。",
+  "Room spaces": "房间空间",
+  "Loading room space…": "正在加载房间空间…",
+  "Back to chat": "返回聊天",
+  "Guest CAS": "访客 CAS",
+  "Mounted spaces": "已挂载空间",
+  "Switch": "切换",
+  "Installed room plugins": "已安装的房间插件",
+  "No room plugins installed yet.": "尚未安装任何房间插件。",
+  "All installed room plugins are mounted in this room.": "所有已安装的房间插件都已挂载到此房间。",
+  "Add to room": "添加到房间",
+  "Return": "返回",
+  "Return to {space}": "返回 {space}",
+  "Connection to room space closed.": "与房间空间的连接已断开。",
+  "Room space is disconnected.": "房间空间已断开连接。"
 }

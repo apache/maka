@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, PLUGIN_SANDBOX_CSP, buildPluginSandboxSrcdoc, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, PLUGIN_SANDBOX_CSP, buildPluginSandboxSrcdoc, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -12013,4 +12013,283 @@ test("the deadline query waits for the engine call it was reached from (#6653)",
   // Outside any call it still runs at once.
   player.keepDeadline();
   assert.deepEqual(log, ["apply", "applied", "deadline", "deadline"]);
+});
+
+test("plugin surface op_frame resize calls child player.resized(w, h) and setUiScale propagates", () => {
+  const player = Object.create(Player.prototype);
+  const calls = [];
+  const child = Object.create(Player.prototype);
+  child.root = { clientWidth: 0, clientHeight: 0 };
+  child.size = [100, 100];
+  child.views = new Map();
+  child.wasm = {
+    nsh_resize: (w, h) => {
+      calls.push(["resize", w, h]);
+      return -1;
+    },
+  };
+  child.schedule = () => {};
+  child.environmentChanged = () => calls.push(["env"]);
+  const el = {
+    _id: 7,
+    _kind: "plugin",
+    _frame: [0, 0, 100, 100],
+    _plugin: { size: [100, 100], player: child },
+    classList: { toggle() {} },
+    style: {},
+    children: [],
+  };
+  player.views = new Map([[7, el]]);
+  player.pluginViews = new Set([el]);
+  player.placeFrame = () => {};
+  player.readingChanged = () => {};
+  player.environmentChanged = () => {};
+
+  player.endContent = () => {};
+  // Must call resized(w, h) without throwing TypeError (regression for missing .resize()).
+  player.op_f([0, 7, 0, 0, 320, 240]);
+  assert.deepEqual(el._plugin.size, [320, 240]);
+  assert.deepEqual(calls, [["resize", 320, 240], ["env"]]);
+
+  player.setUiScale(1.25);
+  assert.equal(child.uiScale, 1.25);
+  assert.deepEqual(calls.at(-1), ["env"]);
+});
+
+test("plugin surface validation/runtime failure does not infinite-loop across reconcile passes and accepts sha256: prefix", async () => {
+  const { player, sent } = fakePlayer();
+  const root = { contains: (node) => node === el };
+  const host = { textContent: "" };
+  const el = {
+    _id: 9,
+    _kind: "plugin",
+    _pluginHost: host,
+    _plugin: { gen: 0, running: false, dirty: false, failedKey: null, props: null, player: null, bridge: null },
+    isConnected: true,
+    parentNode: root,
+  };
+  player.root = root;
+  player.views = new Map([[9, el]]);
+  player.pluginViews = new Set([el]);
+  player.wasmModule = null;
+
+  let starts = 0;
+  const realStart = player.startPlugin.bind(player);
+  player.startPlugin = (node) => {
+    starts += 1;
+    return realStart(node);
+  };
+
+  // Mismatched hash fails once and sets failedKey; repeated reconciles must not restart.
+  player.op_plugin([0, 9, "mount(() => {});", "sha256:0000000000000000000000000000000000000000000000000000000000000000", -1, -1, -1]);
+  player.reconcilePlugins();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(starts, 1);
+  assert.equal(sent.filter(([name]) => name === "onError").length, 1);
+  assert.match(sent[0][1].message, /contentHash mismatch/);
+
+  player.reconcilePlugins();
+  player.reconcilePlugins();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(starts, 1, "reconcile must not spin in a restart loop after failure");
+
+  // Matching hash with optional sha256: prefix passes hash verification and only hits missing wasmBytes.
+  const src = "mount(() => {});";
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(src)));
+  const hex = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+  player.op_plugin([0, 9, src, `sha256:${hex}`, -1, -1, -1]);
+  player.reconcilePlugins();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(starts, 2);
+  assert.match(sent.at(-1)[1].message, /WebAssembly bytes are unavailable/);
+});
+
+test("plugin surface mounts opaque-origin sandbox iframe (no allow-same-origin), bridges MessageChannel FIFO/binary, and tears down cleanly", async () => {
+  assert.match(PLUGIN_SANDBOX_CSP, /default-src 'none'/);
+  assert.match(PLUGIN_SANDBOX_CSP, /connect-src 'none'/);
+  assert.match(PLUGIN_SANDBOX_CSP, /frame-src 'none'/);
+  const docHtml = buildPluginSandboxSrcdoc("tok-1");
+  assert.match(docHtml, /Content-Security-Policy/);
+
+  const { player, sent } = fakePlayer({
+    pluginRuntimeSources: { nsh: "", runtime: "", page: "", bootstrap: "", realm: "", loader: "" },
+  });
+  const scheduled = [];
+  const receivedMsg = [];
+  const receivedBin = [];
+  const decoder = new TextDecoder();
+  player.wasm.nsh_free = () => {};
+  player.wasm.nsh_set_dark = () => -1;
+  player.wasm.nsh_environment = () => -1;
+  player.wasm.nsh_event_plugin_message = (id, ptr, len) => {
+    receivedMsg.push([id, decoder.decode(new Uint8Array(player.wasm.memory.buffer, ptr, len))]);
+    return 11;
+  };
+  player.wasm.nsh_event_plugin_binary = (id, ptr, len) => {
+    receivedBin.push([id, Array.from(new Uint8Array(player.wasm.memory.buffer, ptr, len))]);
+    return 17;
+  };
+  player.schedule = (delay) => scheduled.push(delay);
+  const minimalWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  player.wasmBytes = minimalWasm.buffer;
+  player.dark = true;
+  player.uiScale = 1.5;
+
+  const winListeners = new Map();
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  let createdFrame = null;
+  let initPayload = null;
+  let initTransfer = null;
+  let childPort = null;
+  let frameRemoved = false;
+  let testEl = null;
+
+  globalThis.window = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, "iframe");
+      const attrs = new Map();
+      const frame = {
+        attrs,
+        style: {},
+        referrerPolicy: "",
+        srcdoc: "",
+        contentWindow: {
+          postMessage(data, targetOrigin, transfer) {
+            assert.equal(targetOrigin, "*");
+            initPayload = data;
+            initTransfer = transfer;
+            childPort = transfer[0];
+          },
+        },
+        setAttribute(k, v) { attrs.set(k, v); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        remove() { frameRemoved = true; },
+      };
+      createdFrame = frame;
+      return frame;
+    },
+  };
+
+  try {
+    const root = { contains: (node) => node === el };
+    const hostChildren = [];
+    const el = {
+      _id: 11,
+      _kind: "plugin",
+      _pluginHost: {
+        append(node) { hostChildren.push(node); },
+        set textContent(v) { if (v === "") hostChildren.length = 0; },
+      },
+      _plugin: { gen: 0, running: false, dirty: false, failedKey: null, props: null, frame: null, player: null, bridge: null, size: [320, 240] },
+      isConnected: true,
+      parentNode: root,
+    };
+    testEl = el;
+    player.root = root;
+    player.views = new Map([[11, el]]);
+    player.pluginViews = new Set([el]);
+
+    player.op_plugin([0, 11, "mount(() => {});", null, -1, -1, -1]);
+    player.reconcilePlugins();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.ok(createdFrame, "iframe must be created");
+    assert.equal(createdFrame.getAttribute("sandbox"), "allow-scripts", "must NOT include allow-same-origin");
+    assert.equal(createdFrame.referrerPolicy, "no-referrer");
+    assert.equal(hostChildren[0], createdFrame);
+
+    // Extract boot token from srcdoc and simulate iframe handshake.
+    const tokenMatch = createdFrame.srcdoc.match(/const TOKEN = ("[^"]+");/);
+    assert.ok(tokenMatch, "srcdoc must embed boot token");
+    const token = JSON.parse(tokenMatch[1]);
+    for (const fn of [...(winListeners.get("message") ?? [])]) {
+      fn({ source: createdFrame.contentWindow, data: { __nshPluginBoot: token } });
+    }
+    assert.ok(initPayload && childPort, "parent must transfer MessagePort and init payload on boot");
+    assert.equal("wasmModule" in initPayload, false, "must NOT clone WebAssembly.Module across agent clusters");
+    assert.ok(initPayload.wasmBytes instanceof ArrayBuffer, "must pass transferable wasmBytes ArrayBuffer");
+    assert.deepEqual(Array.from(new Uint8Array(initPayload.wasmBytes)), Array.from(minimalWasm));
+    assert.equal(initTransfer.length, 2);
+    assert.equal(initTransfer[1], initPayload.wasmBytes);
+    assert.notEqual(initPayload.wasmBytes, player.wasmBytes, "must transfer a copy so parent wasmBytes stays usable");
+    assert.equal(winListeners.get("message")?.size ?? 0, 0, "boot listener must unregister after handshake");
+
+    // Parent -> child messages, binary frames, resize, dark, uiScale travel over MessagePort in FIFO order.
+    const toChild = [];
+    childPort.onmessage = (e) => {
+      const d = e.data;
+      if (d.type === "binary") toChild.push(["binary", Array.from(new Uint8Array(d.buffer))]);
+      else toChild.push([d.type, d]);
+    };
+    el._plugin.bridge.deliverMessage({ seq: 1 });
+    el._plugin.bridge.deliverBinary(new Uint8Array([1, 2, 3]));
+    el._plugin.bridge.deliverMessage({ seq: 2 });
+    player.setDark(false);
+    player.setUiScale(1.25);
+
+    // Child -> parent ready, message, binary (returns pump delay 17).
+    childPort.postMessage({ type: "ready" });
+    childPort.postMessage({ type: "message", json: '{"ok":true}' });
+    const bin = new Uint8Array([9, 8, 7]);
+    childPort.postMessage({ type: "binary", buffer: bin.buffer }, [bin.buffer]);
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(toChild.slice(0, 5).map(([k]) => k), ["message", "binary", "message", "dark", "uiScale"]);
+    assert.deepEqual(toChild[1], ["binary", [1, 2, 3]]);
+    assert.deepEqual(sent.filter(([name]) => name === "onReady"), [["onReady", null]]);
+    assert.deepEqual(receivedMsg, [[11, '{"ok":true}']]);
+    assert.deepEqual(receivedBin, [[11, [9, 8, 7]]]);
+    assert.ok(scheduled.includes(11) && scheduled.includes(17), "both JSON and binary plugin events must schedule pump delay");
+
+    // Teardown sends dispose, closes port, and removes iframe.
+    player.teardownPlugin(el);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(frameRemoved, true);
+    assert.equal(toChild.at(-1)?.[0], "dispose");
+  } finally {
+    if (testEl) player.teardownPlugin(testEl);
+    childPort?.close();
+    globalThis.window = savedWindow;
+    globalThis.document = savedDocument;
+  }
+});
+
+test("pluginSandbox Player.stop() aborts listeners, disconnects observers, removes safeProbe, and clears Player.active", () => {
+  const child = Object.create(Player.prototype);
+  child.options = { pluginSandbox: true };
+  child.ac = new AbortController();
+  let observerDisconnected = false;
+  child.disposables = [() => { observerDisconnected = true; }];
+  let probeRemoved = false;
+  child.safeProbe = { remove: () => { probeRemoved = true; } };
+  let liveRemoved = false;
+  child.live = { remove: () => { liveRemoved = true; } };
+  child.fileOperations = new Map();
+  child.requests = new Map();
+  child.websockets = new Map();
+  child.wasm = { nsh_stop: () => {} };
+  child.mediaSessionDispose = () => {};
+  child.releaseClasses = () => {};
+  Player.active = child;
+
+  child.stop();
+
+  assert.equal(child.ac, null);
+  assert.equal(observerDisconnected, true);
+  assert.equal(probeRemoved, true);
+  assert.equal(liveRemoved, true);
+  assert.equal(Player.active, null);
+  assert.equal(child.trapped, true);
+  assert.equal(child.wasm, null);
+  assert.equal(child.takesKeys(), false);
 });

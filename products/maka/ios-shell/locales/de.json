@@ -1020,5 +1020,19 @@
   "{count} uses": "{count} Nutzungen",
   "{uses} · 24 hours": "{uses} · 24 Stunden",
   "Enter a whole number between 1 and {max}.": "Gib eine ganze Zahl zwischen 1 und {max} ein.",
-  "Maximum is {max} uses.": "Maximal {max} Nutzungen möglich."
+  "Maximum is {max} uses.": "Maximal {max} Nutzungen möglich.",
+  "Room spaces": "Raum-Spaces",
+  "Loading room space…": "Raum-Space wird geladen…",
+  "Back to chat": "Zurück zum Chat",
+  "Guest CAS": "Gast-CAS",
+  "Mounted spaces": "Eingebundene Spaces",
+  "Switch": "Wechseln",
+  "Installed room plugins": "Installierte Raum-Plugins",
+  "No room plugins installed yet.": "Noch keine Raum-Plugins installiert.",
+  "All installed room plugins are mounted in this room.": "Alle installierten Raum-Plugins sind bereits in diesem Raum eingebunden.",
+  "Add to room": "Zum Raum hinzufügen",
+  "Return": "Zurück",
+  "Return to {space}": "Zurück zu {space}",
+  "Connection to room space closed.": "Verbindung zum Raum-Space wurde getrennt.",
+  "Room space is disconnected.": "Raum-Space ist getrennt."
 }

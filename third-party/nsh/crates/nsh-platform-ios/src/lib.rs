@@ -85,6 +85,7 @@ mod native_view;
 mod navigation;
 mod net;
 mod picker;
+mod plugin_surface;
 mod presenting;
 mod press;
 mod scroll_edge;

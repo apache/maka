@@ -1032,3 +1032,156 @@ fn plugin_surface_rejects_oversized_binary_frames_before_copying() {
     )
     .unwrap();
 }
+
+#[test]
+fn plugin_surface_source_swap_restarts_vm_and_preserves_binary_bridge() {
+    let plugin_v1 = r#"
+        import { Text, View, mount } from 'nsh';
+        let counter = 0;
+        SpaceBridge.onBinary((bytes) => {
+            counter += 1;
+            SpaceBridge.postBinary(new Uint8Array([1, counter, bytes[0] ^ 0x11]));
+        });
+        SpaceBridge.postMessage({ version: 'v1' });
+        mount(() => View({ children: [Text({ children: 'plugin-v1' })] }));
+    "#;
+    let plugin_v2 = r#"
+        import { Text, View, mount } from 'nsh';
+        let counter = 0;
+        SpaceBridge.onBinary((bytes) => {
+            counter += 1;
+            SpaceBridge.postBinary(new Uint8Array([2, counter, bytes[0] ^ 0x22]));
+        });
+        SpaceBridge.postMessage({ version: 'v2' });
+        mount(() => View({ children: [Text({ children: 'plugin-v2' })] }));
+    "#;
+
+    let parent_source = format!(
+        r#"
+        import {{ PluginSurface, Text, View, mount, signal }} from 'nsh';
+        const V1 = {v1};
+        const V2 = {v2};
+
+        mount(() => {{
+            let refEl = null;
+            const useV2 = signal(false);
+            const seen = signal('init');
+            const binReply = signal('none');
+            return View({{
+                style: {{ flex: 1 }},
+                children: [
+                    Text({{ children: () => 'seen:' + seen() }}),
+                    Text({{ children: () => 'bin:' + binReply() }}),
+                    View({{
+                        testID: 'swap-source',
+                        onPress: () => useV2.set(true),
+                        children: [Text({{ children: 'Swap' }})],
+                    }}),
+                    PluginSurface({{
+                        ref: (el) => {{ refEl = el; }},
+                        get source() {{ return useV2() ? V2 : V1; }},
+                        style: {{ width: 220, height: 120 }},
+                        onMessage: (msg) => {{
+                            seen.set(msg.version);
+                            refEl?.postBinary(new Uint8Array([0x40]));
+                        }},
+                        onBinary: (bytes) => {{
+                            binReply.set(Array.from(bytes).join(','));
+                        }},
+                    }}),
+                ],
+            }});
+        }});
+        "#,
+        v1 = serde_json::to_string(plugin_v1).unwrap(),
+        v2 = serde_json::to_string(plugin_v2).unwrap(),
+    );
+
+    let mut app = start_parent(&parent_source);
+    app.wait_until(
+        "v1 plugin ready and binary echoed",
+        std::time::Duration::from_secs(3),
+        |screen| screen.texts().iter().any(|t| *t == "bin:1,1,81"),
+    )
+    .unwrap();
+
+    app.press("text:Swap").unwrap();
+    app.wait_until(
+        "v2 plugin started with fresh counter and binary echoed",
+        std::time::Duration::from_secs(3),
+        |screen| {
+            let texts = screen.texts();
+            texts.iter().any(|t| *t == "seen:v2") && texts.iter().any(|t| *t == "bin:2,1,98")
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn plugin_surface_propagates_environment_changes_preserving_child_window_size() {
+    let plugin_source = r#"
+        import { Text, View, colorScheme, locale, windowSize, effect, mount } from 'nsh';
+        effect(() => {
+            const win = windowSize();
+            SpaceBridge.postMessage({
+                scheme: colorScheme(),
+                locale: locale(),
+                w: Math.round(win.width),
+                h: Math.round(win.height),
+            });
+        });
+        mount(() => View({ children: [Text({ children: 'env-sync' })] }));
+    "#;
+
+    let parent_source = format!(
+        r#"
+        import {{ PluginSurface, Text, View, mount, signal }} from 'nsh';
+        const PLUGIN = {plugin};
+
+        mount(() => {{
+            const snapshot = signal('pending');
+            return View({{
+                style: {{ flex: 1 }},
+                children: [
+                    Text({{ children: () => 'env:' + snapshot() }}),
+                    PluginSurface({{
+                        source: PLUGIN,
+                        style: {{ width: 240, height: 150 }},
+                        onMessage: (m) => snapshot.set(`${{m.scheme}}|${{m.locale}}|${{m.w}}x${{m.h}}`),
+                    }}),
+                ],
+            }});
+        }});
+        "#,
+        plugin = serde_json::to_string(plugin_source).unwrap(),
+    );
+
+    let mut app = start_parent(&parent_source);
+    app.wait_until(
+        "initial plugin environment with child viewport size",
+        std::time::Duration::from_secs(3),
+        |screen| {
+            screen
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("env:") && t.ends_with("|240x150"))
+        },
+    )
+    .unwrap();
+
+    app.set_environment("dark mode", |env| {
+        env.color_scheme = nsh_core::platform::ColorScheme::Dark;
+    })
+    .unwrap();
+    app.wait_until(
+        "dark color scheme propagated while preserving 240x150 viewport",
+        std::time::Duration::from_secs(3),
+        |screen| {
+            screen
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("env:dark|") && t.ends_with("|240x150"))
+        },
+    )
+    .unwrap();
+}

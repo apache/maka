@@ -172,6 +172,7 @@ impl Mounter {
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
+        crate::native::end_batch(surface);
         // Overlays shown, moved or gone: their popup windows follow.
         crate::popup::sync(surface);
     }
@@ -259,6 +260,7 @@ impl Mounter {
                     crate::text_input::removing(surface, &view);
                     crate::input::removed(surface, &view);
                     crate::navigation::removing(surface, &view);
+                    crate::native::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
                     {
@@ -333,10 +335,13 @@ impl Mounter {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Scroll => crate::scroll::resized(surface, view),
                     ViewKind::Canvas if !same_size => view.changed(),
-                    ViewKind::WebView
-                    | ViewKind::Video
-                    | ViewKind::Native
-                    | ViewKind::PluginSurface => crate::native::resized(view),
+                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
+                        crate::native::resized(view)
+                    }
+                    ViewKind::PluginSurface => {
+                        crate::native::resized(view);
+                        crate::native::plugin_resized(surface, view);
+                    }
                     ViewKind::Image => {
                         crate::shader::resized(view);
                         crate::image::resized(surface, view);
@@ -748,6 +753,8 @@ impl Mounter {
             | Command::SendInput(_)
             | Command::PostMessage(_)
             | Command::Load(_)
+            | Command::PluginMessage(_)
+            | Command::PluginBinary(_)
             | Command::WebViewRequest(_)
             | Command::Seek(_)
             | Command::CaptureFrame { .. }
