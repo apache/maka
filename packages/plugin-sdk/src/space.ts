@@ -954,6 +954,20 @@ function createLocalRequests(
   };
 }
 
+function callListener<T>(listener: (value: T) => void, value: T): void {
+  try {
+    listener(value);
+  } catch (error) {
+    queueMicrotask(() => {
+      throw error;
+    });
+  }
+}
+
+function dispatchListeners<T>(listeners: ReadonlySet<(value: T) => void>, value: T): void {
+  for (const listener of Array.from(listeners)) callListener(listener, value);
+}
+
 export class SpaceClientBridge<View = unknown> {
   private readonly bridge: GlobalSpaceBridge;
   private readonly snapshotListeners = new Set<
@@ -985,7 +999,7 @@ export class SpaceClientBridge<View = unknown> {
     this.local = createLocalRequests(this.bridge, (raw) => this.handleMessage(raw));
     this.modelShare = this.local.modelShare;
     const unsubBin = this.bridge.onBinary((bytes) => {
-      for (const listener of this.binaryListeners) listener(bytes);
+      dispatchListeners(this.binaryListeners, bytes);
     });
     if (typeof unsubBin === 'function') this.unsubBinary = unsubBin;
   }
@@ -994,27 +1008,27 @@ export class SpaceClientBridge<View = unknown> {
     if (raw.type === 'media_event') {
       const event = raw.event as SpaceMediaEvent;
       if (event.type === 'audioLevel') {
-        for (const listener of this.levels) listener(event);
+        dispatchListeners(this.levels, event);
       } else if (event.type === 'tracksChanged') {
-        for (const listener of this.tracks) listener(event.tracks);
+        dispatchListeners(this.tracks, event.tracks);
       }
       return;
     }
     if (raw.type === 'snapshot') {
       const snap = raw as Extract<SpaceHostToGuestMessage<View>, { type: 'snapshot' }>;
       this.lastSnapshot = snap;
-      for (const listener of this.snapshotListeners) listener(snap);
+      dispatchListeners(this.snapshotListeners, snap);
       return;
     }
     if (raw.type === 'event') {
       const ev = raw as Extract<SpaceHostToGuestMessage<View>, { type: 'event' }>;
-      for (const listener of this.eventListeners) listener(ev);
+      dispatchListeners(this.eventListeners, ev);
       return;
     }
     if (raw.type === 'host_context' && typeof raw.locale === 'string') {
       const ctx = { type: 'host_context' as const, locale: raw.locale };
       this.lastHostContext = ctx;
-      for (const listener of this.hostContextListeners) listener(ctx);
+      dispatchListeners(this.hostContextListeners, ctx);
       return;
     }
     if (raw.type === 'action_result') {
@@ -1032,7 +1046,7 @@ export class SpaceClientBridge<View = unknown> {
           });
         }
       }
-      for (const listener of this.actionResultListeners) listener(res);
+      dispatchListeners(this.actionResultListeners, res);
     }
   }
 
@@ -1070,7 +1084,7 @@ export class SpaceClientBridge<View = unknown> {
     listener: (snapshot: Extract<SpaceHostToGuestMessage<View>, { type: 'snapshot' }>) => void,
   ): () => void {
     this.snapshotListeners.add(listener);
-    if (this.lastSnapshot) listener(this.lastSnapshot);
+    if (this.lastSnapshot) callListener(listener, this.lastSnapshot);
     return () => {
       this.snapshotListeners.delete(listener);
     };
@@ -1102,7 +1116,7 @@ export class SpaceClientBridge<View = unknown> {
     listener: (ctx: Extract<SpaceHostToGuestMessage<View>, { type: 'host_context' }>) => void,
   ): () => void {
     this.hostContextListeners.add(listener);
-    if (this.lastHostContext) listener(this.lastHostContext);
+    if (this.lastHostContext) callListener(listener, this.lastHostContext);
     return () => {
       this.hostContextListeners.delete(listener);
     };
