@@ -91,6 +91,11 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
     app.wait_for("text:Prompt template").unwrap();
     app.wait_for("text:Choices·2").unwrap();
     app.wait_for("text:Worker task").unwrap();
+    assert!(
+        app.screen()
+            .matches("label:Pinned prompt shortcuts · 2 pending choices · Active Baka tasks")
+            .unwrap()
+    );
 
     // Compact label only: no prompt summary text rendered in the pill.
     assert!(!app.screen().shows("Pick rollout strategy"));
@@ -98,7 +103,7 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
 
     let prompt_bounds = app
         .screen()
-        .layout("text:Prompt template")
+        .layout("role:button[/Prompt template/]")
         .unwrap()
         .unwrap()
         .bounds;
@@ -110,7 +115,7 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         .bounds;
     let worker_bounds = app
         .screen()
-        .layout("text:Worker task")
+        .layout("role:button[/Worker task/]")
         .unwrap()
         .unwrap()
         .bounds;
@@ -125,8 +130,8 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         "Choice pill should appear left of Worker pill: choice={choice_bounds:?}, worker={worker_bounds:?}"
     );
     assert!(
-        (prompt_bounds.origin.y.0 - choice_bounds.origin.y.0).abs() < 12.0
-            && (choice_bounds.origin.y.0 - worker_bounds.origin.y.0).abs() < 12.0,
+        (prompt_bounds.origin.y.0 - choice_bounds.origin.y.0).abs() < 1.0
+            && (choice_bounds.origin.y.0 - worker_bounds.origin.y.0).abs() < 1.0,
         "All pills should share one horizontal row"
     );
     // Compact pill dimensions: 28px tall on desktop, not stretched full width (viewport is 720px).
@@ -166,6 +171,11 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         .unwrap();
     app.wait_for("text:Choices·2").unwrap();
     app.wait_for("text:Worker task").unwrap();
+    assert!(
+        app.screen()
+            .matches("label:2 pending choices · Active Baka tasks")
+            .unwrap()
+    );
 
     let choice_first = app
         .screen()
@@ -175,7 +185,7 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         .bounds;
     let worker_second = app
         .screen()
-        .layout("text:Worker task")
+        .layout("role:button[/Worker task/]")
         .unwrap()
         .unwrap()
         .bounds;
@@ -189,12 +199,18 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         .unwrap();
     assert!(
         app.screen()
+            .matches("label:Pinned prompt shortcuts · 2 pending choices")
+            .unwrap(),
+        "Prompt+Choice bar should describe shortcuts and pending choices without active tasks"
+    );
+    assert!(
+        !app.screen()
             .matches("label:Baka shortcuts and active tasks")
             .unwrap()
     );
     let pc_prompt = app
         .screen()
-        .layout("text:Prompt template")
+        .layout("role:button[/Prompt template/]")
         .unwrap()
         .unwrap()
         .bounds;
@@ -205,19 +221,12 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         .unwrap()
         .bounds;
     assert!(pc_prompt.origin.x.0 < pc_choice.origin.x.0);
-    assert!((pc_prompt.origin.y.0 - pc_choice.origin.y.0).abs() < 12.0);
+    assert!((pc_prompt.origin.y.0 - pc_choice.origin.y.0).abs() < 1.0);
     // Divider (1px + marginHorizontal 2*2 + 2 gaps of 6 = 17px) separates Prompt pill from Choice pill.
-    let prompt_pill_right = app
-        .screen()
-        .layout("role:button[/Prompt template/]")
-        .unwrap()
-        .unwrap()
-        .bounds;
-    let gap_between =
-        pc_choice.origin.x.0 - (prompt_pill_right.origin.x.0 + prompt_pill_right.size.width.0);
+    let pc_gap = pc_choice.origin.x.0 - (pc_prompt.origin.x.0 + pc_prompt.size.width.0);
     assert!(
-        gap_between >= 14.0,
-        "Expected divider gap between Prompt and Choice pills, got {gap_between}"
+        (12.0..=22.0).contains(&pc_gap),
+        "Expected divider gap (12..=22px) between Prompt and Choice pills, got {pc_gap}"
     );
 
     // (d) Only Choice Pill visible: outer bar accessibilityLabel is "Jump to pending choice", compact width.
@@ -254,6 +263,11 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
     app.wait_for_gone("text:Choices·2", Duration::from_secs(2))
         .unwrap();
     assert!(!app.screen().matches("label:Choices·2").unwrap());
+    assert!(
+        app.screen()
+            .matches("label:Baka shortcuts and active tasks")
+            .unwrap()
+    );
     let pw_prompt = app
         .screen()
         .layout("role:button[/Prompt template/]")
@@ -262,16 +276,16 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         .bounds;
     let pw_worker = app
         .screen()
-        .layout("text:Worker task")
+        .layout("role:button[/Worker task/]")
         .unwrap()
         .unwrap()
         .bounds;
     assert!(pw_prompt.origin.x.0 < pw_worker.origin.x.0);
-    assert!((pw_prompt.origin.y.0 - pw_worker.origin.y.0).abs() < 12.0);
+    assert!((pw_prompt.origin.y.0 - pw_worker.origin.y.0).abs() < 1.0);
     let pw_gap = pw_worker.origin.x.0 - (pw_prompt.origin.x.0 + pw_prompt.size.width.0);
     assert!(
-        pw_gap >= 14.0 && pw_gap < 60.0,
-        "Expected divider without ghost choice pill node, got gap {pw_gap}"
+        (12.0..=22.0).contains(&pw_gap),
+        "Expected divider gap (12..=22px) without ghost choice pill node, got {pw_gap}"
     );
 
     // Single open choice: arrows disabled symmetrically, center click still jumps.
@@ -351,6 +365,16 @@ fn touch_idiom_aligns_pill_row_heights_and_36pt_choice_hit_targets() {
         .bounds;
 
     assert!(
+        prompt_pill.origin.x.0 < choice_pill.origin.x.0
+            && choice_pill.origin.x.0 < worker_pill.origin.x.0,
+        "Touch row order should be Prompt < Choice < Worker: prompt={prompt_pill:?}, choice={choice_pill:?}, worker={worker_pill:?}"
+    );
+    assert!(
+        (prompt_pill.origin.y.0 - choice_pill.origin.y.0).abs() < 1.0
+            && (choice_pill.origin.y.0 - worker_pill.origin.y.0).abs() < 1.0,
+        "Touch pills should align on one row"
+    );
+    assert!(
         (prompt_pill.size.height.0 - 36.0).abs() < 1.0,
         "Touch Prompt pill should be 36pt tall: {prompt_pill:?}"
     );
@@ -382,16 +406,55 @@ fn touch_idiom_aligns_pill_row_heights_and_36pt_choice_hit_targets() {
         .unwrap()
         .bounds;
 
+    // Inner buttons stretch to the full inner height (36 - 2 * borderWidth = 34pt) without overflowing the border.
     assert!(
-        prev_btn.size.height.0 >= 36.0 && prev_btn.size.width.0 >= 36.0,
-        "Touch prev arrow hit target should be 36x36pt: {prev_btn:?}"
+        (34.0..=36.0).contains(&prev_btn.size.height.0) && prev_btn.size.width.0 >= 36.0,
+        "Touch prev arrow hit target should fill inner height and be 36pt wide: {prev_btn:?}"
     );
     assert!(
-        center_btn.size.height.0 >= 36.0,
-        "Touch center jump button hit target should be 36pt tall: {center_btn:?}"
+        (34.0..=36.0).contains(&center_btn.size.height.0),
+        "Touch center jump button hit target should fill inner height: {center_btn:?}"
     );
     assert!(
-        next_btn.size.height.0 >= 36.0 && next_btn.size.width.0 >= 36.0,
-        "Touch next arrow hit target should be 36x36pt: {next_btn:?}"
+        (34.0..=36.0).contains(&next_btn.size.height.0) && next_btn.size.width.0 >= 36.0,
+        "Touch next arrow hit target should fill inner height and be 36pt wide: {next_btn:?}"
+    );
+}
+
+#[test]
+fn terminal_idiom_aligns_pill_row_heights_to_22px() {
+    let mut app = start_choice_pill_app("en", Idiom::Terminal);
+
+    app.wait_for("text:Prompt template").unwrap();
+    app.wait_for("text:Choices·2").unwrap();
+    app.wait_for("text:Worker task").unwrap();
+
+    let prompt_pill = app
+        .screen()
+        .layout("role:button[/Prompt template/]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let choice_pill = app
+        .screen()
+        .layout("label:Choices·2")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let worker_pill = app
+        .screen()
+        .layout("role:button[/Worker task/]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+
+    assert!(
+        (prompt_pill.size.height.0 - choice_pill.size.height.0).abs() < 1.0
+            && (choice_pill.size.height.0 - worker_pill.size.height.0).abs() < 1.0,
+        "Terminal pills should have identical height: prompt={prompt_pill:?}, choice={choice_pill:?}, worker={worker_pill:?}"
+    );
+    assert!(
+        (choice_pill.size.height.0 - 22.0).abs() < 1.0,
+        "Terminal Choice pill should be 22px tall: {choice_pill:?}"
     );
 }

@@ -31,7 +31,7 @@ import {
 } from 'nsh';
 import { ContextMenu, MenuItem, Tooltip } from 'nsh/base';
 import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { deriveBotChoiceViewportStrip } from './botChoicesCore';
+import { deriveBotChoiceViewportStrip, type BotChoiceViewportStripState } from './botChoicesCore';
 import type { ActiveWorker } from './botTranscriptCore';
 import {
   DEFAULT_VISIBLE_WORKER_PILLS,
@@ -222,14 +222,30 @@ export function BotWorkerPills(props: {
   });
 
   const pinned = () => props.pinnedTemplates?.() ?? [];
-  const hasChoicePill = computed(() => {
-    const cfg = props.choiceStrip;
-    if (!cfg) return false;
-    const snapshot = cfg.visibility();
-    if (!snapshot) return false;
-    return deriveBotChoiceViewportStrip(cfg.openChoices(), snapshot, cfg.lastFocusedKey?.() ?? null)
-      .visible;
+  const choiceStripConfig = props.choiceStrip;
+  const choiceStripState = computed<BotChoiceViewportStripState>(() => {
+    if (!choiceStripConfig) {
+      return deriveBotChoiceViewportStrip([], {
+        inChatView: true,
+        loadedEntryKeys: new Set(),
+        visibleRowKeys: new Set(),
+      });
+    }
+    const snapshot = choiceStripConfig.visibility();
+    if (!snapshot) {
+      return deriveBotChoiceViewportStrip([], {
+        inChatView: true,
+        loadedEntryKeys: new Set(),
+        visibleRowKeys: new Set(),
+      });
+    }
+    return deriveBotChoiceViewportStrip(
+      choiceStripConfig.openChoices(),
+      snapshot,
+      choiceStripConfig.lastFocusedKey?.() ?? null,
+    );
   });
+  const hasChoicePill = () => choiceStripState().visible;
   const hasPills = () => pinned().length > 0 || hasChoicePill() || props.workers().length > 0;
   const canSendPinned = () => props.canSendPinnedTemplate?.() ?? true;
   const canInsertPinned = () => props.canInsertPinnedTemplate?.() ?? true;
@@ -239,10 +255,17 @@ export function BotWorkerPills(props: {
     const hasPinned = pinned().length > 0;
     const hasWorkers = props.workers().length > 0;
     const hasChoice = hasChoicePill();
-    if (hasPinned && (hasWorkers || hasChoice)) return tr('Baka shortcuts and active tasks');
-    if (hasPinned) return tr('Pinned prompt shortcuts');
-    if (hasChoice && !hasWorkers) return tr('Jump to pending choice');
-    return tr('Active Baka tasks');
+    if (!hasChoice) {
+      if (hasPinned && hasWorkers) return tr('Baka shortcuts and active tasks');
+      if (hasPinned) return tr('Pinned prompt shortcuts');
+      return tr('Active Baka tasks');
+    }
+    if (!hasPinned && !hasWorkers) return tr('Jump to pending choice');
+    const parts: string[] = [];
+    if (hasPinned) parts.push(tr('Pinned prompt shortcuts'));
+    parts.push(tr('botChoice.pendingCount', { count: choiceStripState().openCount }));
+    if (hasWorkers) parts.push(tr('Active Baka tasks'));
+    return parts.join(' · ');
   };
 
   const hiddenCount = () => Math.max(0, props.workers().length - DEFAULT_VISIBLE_WORKER_PILLS);
@@ -459,14 +482,15 @@ export function BotWorkerPills(props: {
             <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>│</Text>
           </If>
         </If>
-        <If when={Boolean(props.choiceStrip)}>
+        {choiceStripConfig ? (
           <BotChoiceViewportStrip
-            openChoices={() => props.choiceStrip!.openChoices()}
-            visibility={() => props.choiceStrip!.visibility()}
-            lastFocusedKey={() => props.choiceStrip!.lastFocusedKey?.() ?? null}
-            onJumpChoice={(choice) => props.choiceStrip!.onJumpChoice(choice)}
+            strip={choiceStripState}
+            openChoices={() => choiceStripConfig.openChoices()}
+            visibility={() => choiceStripConfig.visibility()}
+            lastFocusedKey={() => choiceStripConfig.lastFocusedKey?.() ?? null}
+            onJumpChoice={(choice) => choiceStripConfig.onJumpChoice(choice)}
           />
-        </If>
+        ) : null}
         <Each of={visibleWorkers()} key={(worker) => worker.id}>
           {(worker) => {
             const initialId = worker().id;

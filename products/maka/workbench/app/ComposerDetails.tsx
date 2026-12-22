@@ -31,6 +31,7 @@ import {
 import {
   deriveBotChoiceViewportStrip,
   resolveBotChoiceStripStepTarget,
+  type BotChoiceViewportStripState,
   type BotChoiceVisibilitySnapshot,
   type BotOpenChoiceLike,
 } from './botChoicesCore';
@@ -411,10 +412,12 @@ export interface BotChoiceViewportStripProps {
   visibility(): BotChoiceVisibilitySnapshot | null;
   lastFocusedKey?(): string | null;
   onJumpChoice(choice: BotOpenChoiceLike): void;
+  strip?(): BotChoiceViewportStripState;
 }
 
 export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
   const strip = computed(() => {
+    if (props.strip) return props.strip();
     const snapshot = props.visibility();
     if (!snapshot) {
       return deriveBotChoiceViewportStrip([], {
@@ -433,7 +436,8 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
   const isTerminal = () => platform.idiom === 'terminal';
   const isTouch = () => !isTerminal() && isTouchIdiom();
   const canStep = () => strip().openCount > 1;
-  const controlSize = () => (isTerminal() ? 18 : isTouch() ? 36 : 22);
+  const controlSize = () => (isTerminal() ? 16 : 22);
+  const arrowWidth = () => (isTerminal() ? 16 : isTouch() ? 36 : 22);
   const pillLabel = () => tr('botChoice.pillCount', { count: strip().openCount });
   const pendingCountLabel = () => tr('botChoice.pendingCount', { count: strip().openCount });
   const jumpActive = () => {
@@ -467,7 +471,6 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
           alignItems: 'center',
           gap: isTerminal() ? 2 : isTouch() ? 0 : 1,
           flexShrink: 0,
-          overflow: isTouch() ? 'hidden' : undefined,
         }}
       >
         <Button
@@ -480,8 +483,8 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
           }
           onPress={() => stepChoice(-1)}
           style={{
-            width: controlSize(),
-            height: controlSize(),
+            width: arrowWidth(),
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
             borderRadius: radius(isTerminal() ? 4 : PILL),
             alignItems: 'center',
             justifyContent: 'center',
@@ -492,14 +495,14 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
-          <Icon name="send" size={12} color={canStep() ? C.secondary : C.muted} />
+          <Icon name="send" size={12} color={C.secondary} />
         </Button>
         <Button
           accessibilityLabel={pendingCountLabel()}
           tooltip={isTerminal() ? undefined : textTooltip(() => tr('Jump to pending choice'))}
           onPress={jumpActive}
           style={{
-            height: controlSize(),
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
             paddingHorizontal: isTerminal() ? 4 : isTouch() ? 8 : 4,
             borderRadius: radius(isTerminal() ? 4 : PILL),
             flexDirection: 'row',
@@ -531,8 +534,8 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
           }
           onPress={() => stepChoice(1)}
           style={{
-            width: controlSize(),
-            height: controlSize(),
+            width: arrowWidth(),
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
             borderRadius: radius(isTerminal() ? 4 : PILL),
             alignItems: 'center',
             justifyContent: 'center',
@@ -543,7 +546,7 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
-          <Icon name="latest" size={12} color={canStep() ? C.secondary : C.muted} />
+          <Icon name="latest" size={12} color={C.secondary} />
         </Button>
       </View>
     </If>
