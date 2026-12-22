@@ -610,6 +610,10 @@ function escapeMarkdownInline(text: string, lineStart: boolean): string {
   return out;
 }
 
+function longestBacktickRun(text: string): number {
+  return (text.match(/`+/g) ?? []).reduce((best, run) => Math.max(best, run.length), 0);
+}
+
 function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
   if (!Array.isArray(nodes)) return '';
   let out = '';
@@ -655,8 +659,10 @@ function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
     syncSpans(spans);
     const raw = node.text ?? '';
     if (isCode) {
-      const fence = raw.includes('`') ? '``' : '`';
-      out += `${fence}${raw}${fence}`;
+      const fence = '`'.repeat(longestBacktickRun(raw) + 1);
+      // CommonMark strips one space from each end of a non-blank span.
+      const pad = /^`|`$|^ [^]*[^ ][^]* $/.test(raw) ? ' ' : '';
+      out += `${fence}${pad}${raw}${pad}${fence}`;
     } else {
       out += escapeMarkdownInline(raw, out.length === 0 || out.endsWith('\n'));
     }
@@ -706,7 +712,7 @@ function serializeBlock(node: RichDocNode, indent = '', inContainer = false): st
         return `$$\n${raw.trim()}\n$$`;
       }
       const effectiveLang = lang === 'maka-math-dollar' ? 'math' : lang;
-      const fence = raw.includes('```') ? '````' : '```';
+      const fence = '`'.repeat(Math.max(2, longestBacktickRun(raw)) + 1);
       return `${indent}${fence}${effectiveLang}\n${indentLines(raw)}\n${indent}${fence}`;
     }
     case 'blockquote': {
