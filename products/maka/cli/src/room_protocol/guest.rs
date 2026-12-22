@@ -1843,10 +1843,10 @@ fn resolve_bootstrap_refreshed_routes(
 ) -> Result<RoomRoutes> {
     match refreshed {
         Some(routes) if !routes.relays.is_empty() => {
-            let downgrades_invite = invite_routes.would_downgrade_to_loopback(&routes);
-            let downgrades_current =
-                current_routes.is_some_and(|cur| cur.would_downgrade_to_loopback(&routes));
-            if downgrades_invite || downgrades_current {
+            // Only runs after bootstrap_ep connected to and verified home.peer_id over
+            // invite_routes: allow explicit loopback invites to migrate away from a prior
+            // LAN/remote route, while still rejecting loopback responses to remote invites.
+            if invite_routes.would_downgrade_to_loopback(&routes) {
                 log::warn!(
                     "Ignoring loopback-only refreshed routes for remote room membership {membership_id}"
                 );
@@ -1882,11 +1882,13 @@ fn resolve_redeem_routes_json(
                 log::warn!(
                     "Ignoring loopback-only member routes from redeem for remote room membership {membership_id}"
                 );
-                existing_link_routes
-                    .filter(|cur| !cur.is_loopback_only())
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(Into::into)
+                if let Some(cur) = existing_link_routes.filter(|cur| !cur.is_loopback_only()) {
+                    Ok(Some(serde_json::to_string(cur)?))
+                } else if invite_routes.has_grants() {
+                    Err("Room host returned loopback-only routes for an authenticated relay".into())
+                } else {
+                    Ok(None)
+                }
             } else {
                 routes.validate_member(local_pub)?;
                 Ok(Some(serde_json::to_string(&routes)?))
@@ -2204,6 +2206,111 @@ mod tests {
         assert_eq!(
             redeem_json.as_deref(),
             Some(serde_json::to_string(&valid_member).unwrap().as_str())
+        );
+    }
+
+    #[test]
+    fn bootstrap_refresh_allows_explicit_loopback_invite_migration_from_lan_route() {
+        let secret = maka_remote_pairing::RelaySecret::new("test-secret-0123456789abcdef").unwrap();
+        let local_peer = DeviceIdentity::generate().unwrap().public_key();
+        let exp = now_ms() / 1000 + 3600;
+        let lan_member_grant = secret
+            .mint_grant(
+                maka_remote_pairing::RelayGrantScope::RoomMember,
+                Some(local_peer),
+                exp,
+            )
+            .unwrap();
+        let loopback_invite_grant = secret
+            .mint_grant(maka_remote_pairing::RelayGrantScope::RoomInvite, None, exp)
+            .unwrap();
+        let loopback_member_grant = secret
+            .mint_grant(
+                maka_remote_pairing::RelayGrantScope::RoomMember,
+                Some(local_peer),
+                exp,
+            )
+            .unwrap();
+
+        let lan_current = routes_with("http://192.168.1.50:3340/", Some(lan_member_grant));
+        let loopback_invite = routes_with("http://127.0.0.1:3340/", Some(loopback_invite_grant));
+        let loopback_member = routes_with("http://127.0.0.1:3340/", Some(loopback_member_grant));
+
+        // When the user explicitly provides a loopback invite and bootstrap dial already
+        // connected to and verified the target Home, migration from LAN -> loopback succeeds.
+        let migrated = resolve_bootstrap_refreshed_routes(
+            "m-lan-to-loopback",
+            &local_peer,
+            &loopback_invite,
+            Some(&lan_current),
+            loopback_invite.stripped_grants(),
+            Some(loopback_member.clone()),
+        )
+        .unwrap();
+        assert_eq!(migrated, loopback_member);
+    }
+
+    #[test]
+    fn initial_redeem_rejects_loopback_routes_for_authenticated_invite() {
+        let secret = maka_remote_pairing::RelaySecret::new("test-secret-0123456789abcdef").unwrap();
+        let local_peer = DeviceIdentity::generate().unwrap().public_key();
+        let exp = now_ms() / 1000 + 3600;
+        let invite_grant = secret
+            .mint_grant(maka_remote_pairing::RelayGrantScope::RoomInvite, None, exp)
+            .unwrap();
+        let member_grant = secret
+            .mint_grant(
+                maka_remote_pairing::RelayGrantScope::RoomMember,
+                Some(local_peer),
+                exp,
+            )
+            .unwrap();
+
+        let auth_invite = routes_with("https://relay.example.com/", Some(invite_grant));
+        let open_remote_invite = routes_with("https://relay.example.com/", None);
+        let loopback_invite = routes_with("http://127.0.0.1:3340/", None);
+        let loopback_member = routes_with("http://127.0.0.1:3340/", Some(member_grant));
+        let loopback_plain = routes_with("http://127.0.0.1:3340/", None);
+
+        // First-time join over an authenticated relay (existing_link_routes = None) must fail
+        // rather than returning Ok(None) and activating grant-less pending_routes via COALESCE.
+        assert!(
+            resolve_redeem_routes_json(
+                "m-initial-auth",
+                &local_peer,
+                &auth_invite,
+                None,
+                Some(loopback_plain.clone()),
+            )
+            .is_err()
+        );
+
+        // First-time join over an open (grant-less) remote relay may still fall back to None
+        // so Change::Activate keeps the reachable open pending_routes.
+        assert_eq!(
+            resolve_redeem_routes_json(
+                "m-initial-open",
+                &local_peer,
+                &open_remote_invite,
+                None,
+                Some(loopback_plain),
+            )
+            .unwrap(),
+            None
+        );
+
+        // First-time join using an explicit loopback invite accepts validated loopback member routes.
+        assert_eq!(
+            resolve_redeem_routes_json(
+                "m-initial-loopback",
+                &local_peer,
+                &loopback_invite,
+                None,
+                Some(loopback_member.clone()),
+            )
+            .unwrap()
+            .as_deref(),
+            Some(serde_json::to_string(&loopback_member).unwrap().as_str())
         );
     }
 }
