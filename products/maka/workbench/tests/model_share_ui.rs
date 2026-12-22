@@ -22,7 +22,7 @@ use std::{path::Path, time::Duration};
 use nsh_core::{
     Size,
     element::Instance,
-    platform::{Environment, Idiom, Os},
+    platform::{ColorScheme, Environment, Idiom, Os},
     prelude::px,
 };
 
@@ -80,6 +80,7 @@ fn start_fixture() -> nsh_testing::Headless {
         environment: Environment {
             os: Os::MacOs,
             idiom: Idiom::Desktop,
+            color_scheme: ColorScheme::Dark,
             ..Environment::default()
         },
         ui_sets: sets,
@@ -104,9 +105,30 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
     assert!(app.shows("Shared · All models"));
     assert!(!app.shows("Shared from Alice Mac"));
 
+    // Opening Update share link renders the themed URI input against dark C.background.
+    app.press("role:button[Update link]").unwrap();
+    app.wait_for("text:Update share link").unwrap();
+    let uri_style = app
+        .screen()
+        .view_style("label:Share link")
+        .unwrap()
+        .expect("connect URI input style");
+    assert_eq!(uri_style.background_color, Some(0x1114_18ff));
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone("text:Update share link", Duration::from_secs(3))
+        .unwrap();
+
     // Click Share on the local OpenAI connection card -> opens Share modal preselecting it.
     app.press("role:button[Share OpenAI Primary]").unwrap();
     app.wait_for("text:Share models").unwrap();
+    app.wait_for("role:button[Never expires]").unwrap();
+    assert_eq!(app.screen().count("role:button[Never]").unwrap(), 0);
+    let note_style = app
+        .screen()
+        .view_style("label:Note (optional)")
+        .unwrap()
+        .expect("note input style");
+    assert_eq!(note_style.background_color, Some(0x1114_18ff));
 
     // Choose models expands GPT-5; Hide models collapses it cleanly.
     app.press("role:button[Choose models]").unwrap();
@@ -126,6 +148,12 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
     app.press("role:button[Create share link]").unwrap();
     app.wait_for("text:Share link ready").unwrap();
     app.wait_for("role:button[Copy link]").unwrap();
+    let readonly_link_style = app
+        .screen()
+        .view_style("label:Share link")
+        .unwrap()
+        .expect("readonly share link input style");
+    assert_eq!(readonly_link_style.background_color, None);
 
     // Deactivating clears the sensitive one-time link dialog immediately.
     app.press_keys(&["F8"]).unwrap();

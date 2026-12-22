@@ -44,6 +44,7 @@ import {
 } from './modelShareCore';
 import type { ModelShareSettingsOwner } from './modelShareState';
 import type { ModelSettingsOwner } from './settings';
+import { SettingsField, settingsFieldInputStyle } from './SettingsField';
 import { SettingsButton, SettingsConfirm, SettingsRow, SettingsSection } from './SettingsPage';
 import {
   bodyTextStyle,
@@ -523,6 +524,11 @@ export function ModelShareDialogs(props: {
                     fontFamily: 'monospace',
                     fontSize: fontSizes.secondary,
                     color: C.text,
+                    placeholderColor: C.muted,
+                    backgroundColor: 'transparent',
+                    borderWidth: 0,
+                    paddingHorizontal: 0,
+                    paddingVertical: 0,
                   }}
                 />
                 <Text style={{ ...captionTextStyle, color: C.muted }}>
@@ -622,7 +628,7 @@ export function ModelShareDialogs(props: {
           ];
           const expiryOptions = (): { value: ExpiryPreset; label: string }[] => {
             const base: { value: ExpiryPreset; label: string }[] = [
-              { value: 'never', label: tr('Never') },
+              { value: 'never', label: tr('Never expires') },
               { value: '24h', label: tr('24 hours') },
               { value: '7d', label: tr('7 days') },
               { value: '30d', label: tr('30 days') },
@@ -642,7 +648,10 @@ export function ModelShareDialogs(props: {
               <DialogHeader
                 title={draft().mode === 'create' ? tr('Share models') : tr('Edit share')}
               />
-              <Scroll style={{ maxHeight: 460 }} contentStyle={{ gap: 16 }}>
+              <Scroll
+                style={{ maxHeight: 460, flexShrink: 1, minHeight: 0 }}
+                contentStyle={{ gap: 16, paddingRight: terminal ? 0 : 12 }}
+              >
                 <View style={{ gap: 8 }}>
                   <Text
                     style={{
@@ -812,34 +821,13 @@ export function ModelShareDialogs(props: {
                   </If>
                 </View>
 
-                <View style={{ gap: 6 }}>
-                  <Text
-                    style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: C.secondary,
-                    }}
-                  >
-                    {tr('Note (optional)')}
-                  </Text>
-                  <Input
-                    accessibilityLabel={tr('Note (optional)')}
-                    value={draft().note}
-                    placeholder={tr('e.g. Teammate laptop')}
-                    readonly={submitting()}
-                    onChange={({ value }) => shares.updateDraft((d) => ({ ...d, note: value }))}
-                    style={{
-                      ...inputTextStyle,
-                      paddingHorizontal: terminal ? 0 : 12,
-                      paddingVertical: terminal ? 0 : 8,
-                      borderRadius: terminal ? 0 : radius(8),
-                      borderWidth: lineWidth(),
-                      borderColor: C.line,
-                      backgroundColor: C.card,
-                    }}
-                    focusStyle={{ borderColor: C.accent }}
-                  />
-                </View>
+                <SettingsField
+                  label={tr('Note (optional)')}
+                  value={draft().note}
+                  placeholder={tr('e.g. Teammate laptop')}
+                  disabled={submitting()}
+                  change={(value) => shares.updateDraft((d) => ({ ...d, note: value }))}
+                />
 
                 <View style={{ gap: 8 }}>
                   <Text
@@ -939,15 +927,13 @@ export function ModelShareDialogs(props: {
                     else shares.previewConnectNow();
                   }}
                   style={{
-                    ...inputTextStyle,
+                    ...settingsFieldInputStyle(dialog().connecting),
+                    ...(dialog().previewError ? { borderColor: C.danger } : {}),
                     fontFamily: 'monospace',
                     fontSize: fontSizes.secondary,
-                    paddingHorizontal: terminal ? 0 : 12,
-                    paddingVertical: terminal ? 0 : 8,
-                    borderRadius: terminal ? 0 : radius(8),
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
-                    backgroundColor: C.card,
+                    ...(terminal
+                      ? { paddingHorizontal: 0, paddingVertical: 0, height: 16 }
+                      : { height: 32 }),
                   }}
                   focusStyle={{ borderColor: C.accent }}
                 />
