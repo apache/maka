@@ -62,6 +62,8 @@ import {
   SideReactions,
 } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  decodeFilePath,
+  fileInvocation,
   interleavePeerGroups,
   matchesBotMentionQuery,
   sessionInvocation,
@@ -113,6 +115,7 @@ import {
   workspaceViewContract,
   settingsViewContract,
   type WorkspaceViewHandle,
+  type WorkspaceFileDropTarget,
   type ConversationShell,
   type ConversationNavigationInput,
   type ConversationSessionInput,
@@ -408,6 +411,7 @@ type Submission =
   | { kind: 'finishing'; attempt: SubmissionAttempt };
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
+  fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -787,7 +791,7 @@ export function createConversationUi(
   };
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
-  let editor: ComposerFocusHandle | undefined;
+  const composerEditor = signal<ComposerFocusHandle | null>(null);
   let focusStageDraft: (() => void) | null = null;
   const composerSession = computed(() => {
     const owner = handle();
@@ -803,7 +807,7 @@ export function createConversationUi(
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
     if (isTouchIdiom()) return;
-    (compactInput ?? editor)?.focus();
+    (compactInput ?? composerEditor())?.focus();
   };
   const browserFocused = signal(false);
   let alive = true;
@@ -2118,6 +2122,7 @@ export function createConversationUi(
     const botId = botSession();
     const owner = handle();
     if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    const editor = composerEditor();
     if (editor?.insertText) {
       void editor
         .insertText(content)
@@ -2158,12 +2163,41 @@ export function createConversationUi(
       },
     });
   };
-  let measureComposerCard: (() => Promise<ComposerDropBounds | null>) | null = null;
-  const draggedWorkerLabel = signal<string | null>(null);
+  const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
+  const draggedReferenceLabel = signal<string | null>(null);
   effect(() => {
     selected();
-    draggedWorkerLabel.set(null);
+    draggedReferenceLabel.set(null);
   });
+  const referenceTarget: WorkspaceFileDropTarget = {
+    async measure() {
+      try {
+        return (await measureComposerCard()?.()) ?? null;
+      } catch (reason) {
+        report(reason);
+        return null;
+      }
+    },
+    highlight: (label) => draggedReferenceLabel.set(label),
+    insert(path) {
+      const name = decodeFilePath(path);
+      if (name === null) {
+        error.set(tr('This file name cannot be inserted as text.'));
+        return;
+      }
+      void composerEditor()?.insertReference?.(fileInvocation(name)).catch(report);
+    },
+  };
+  const fileDropTarget = () =>
+    paneVisible() &&
+    !hasOpenModalSurface() &&
+    !reloading() &&
+    !automationsOpen() &&
+    composerSession()?.editable() &&
+    composerEditor()?.insertReference &&
+    measureComposerCard()
+      ? referenceTarget
+      : null;
   const openBotWorker = (workerId: string) => {
     const beside = shell()?.openBeside;
     if (beside) {
@@ -2181,6 +2215,7 @@ export function createConversationUi(
       return;
     }
     const token = workerReferenceToken(worker);
+    const editor = composerEditor();
     if (editor?.insertReference) {
       void editor
         .insertReference(token)
@@ -4041,6 +4076,7 @@ export function createConversationUi(
   return {
     sessionId: selected,
     viewing,
+    fileDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -4072,6 +4108,7 @@ export function createConversationUi(
         workspaceViewContract,
         {
           sessions: window.sessions,
+          fileDropTarget: window.fileDropTarget,
           directory: (id) => {
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
@@ -4803,11 +4840,9 @@ export function createConversationUi(
                     dropFiles = drop;
                   }}
                   fileDragging={fileDragging}
-                  measureComposerCard={(measure) => {
-                    measureComposerCard = measure;
-                  }}
+                  measureComposerCard={measureComposerCard.set}
                   dropHighlight={() => {
-                    const label = draggedWorkerLabel();
+                    const label = draggedReferenceLabel();
                     if (!label) return null;
                     return {
                       active: true,
@@ -4826,10 +4861,8 @@ export function createConversationUi(
                         open={openBotWorker}
                         reference={referenceBotWorker}
                         canReference={() => Boolean(handle()?.editable())}
-                        measureDropTarget={() =>
-                          measureComposerCard ? measureComposerCard() : Promise.resolve(null)
-                        }
-                        onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
+                        measureDropTarget={referenceTarget.measure}
+                        onDragOverTarget={referenceTarget.highlight}
                       />
                       <BotChoiceViewportStrip
                         openChoices={activeBotOpenChoices}
@@ -4862,8 +4895,13 @@ export function createConversationUi(
                   shelfStatus={shelfStatus}
                   attach={(node) => {
                     for (const unbind of unbindEditorKeys.splice(0)) unbind();
-                    editor = node;
+                    composerEditor.set(node);
                     bindKeys(node);
+                    cleanup(() => {
+                      if (composerEditor() !== node) return;
+                      composerEditor.set(null);
+                      for (const unbind of unbindEditorKeys.splice(0)) unbind();
+                    });
                   }}
                   commands={composerCommands}
                   role={
