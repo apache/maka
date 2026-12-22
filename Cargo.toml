@@ -288,11 +288,10 @@ opt-level = 3
 
 [profile.dist]
 inherits = "release"
-# Shipped release profile: optimize for compact binaries (npm/installer limits +
-# I-cache locality) and whole-program ThinLTO while staying within 7 GB macOS CI
-# runner memory. Kept separate from [profile.release] for fast local builds.
+# Forge maps thin and fat to whole-program LTO. The 7 GB macOS runner
+# also needs to skip the per-crate merge of codegen units.
 # Never set panic = "abort": catch_unwind is required across the workspace.
-opt-level = "s"
+opt-level = "z"
 lto = "thin"
 strip = "symbols"
 

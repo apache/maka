@@ -44,12 +44,7 @@ runs:
       with:
         node-version: "26"
 
-    - name: Update Rust
-      shell: bash
-      run: |
-        rustup update stable --no-self-update
-        rustup target add wasm32-unknown-unknown
-        rustup component add llvm-tools
+    - uses: ./.github/actions/setup-forge
 
     - uses: actions/setup-python@v7
       with:
@@ -204,6 +199,10 @@ runs:
         PACK_NPM: ${{ inputs.pack_npm }}
         RELEASE_VERSION: ${{ inputs.version }}
       run: |
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          export CARGO_PROFILE_DIST_LTO=off
+          export FORGE_LTO=0
+        fi
         npm_args=()
         if [[ "$PACK_NPM" == "true" ]]; then
           npm_args+=(--npm-output npm-out)

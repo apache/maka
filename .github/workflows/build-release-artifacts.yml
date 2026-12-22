@@ -73,10 +73,9 @@ jobs:
         with:
           node-version: "26"
 
-      - name: Update Rust and add Linux ARM64 target
-        run: |
-          rustup update stable --no-self-update
-          rustup target add aarch64-unknown-linux-gnu
+      - uses: ./.github/actions/setup-forge
+        with:
+          targets: aarch64-unknown-linux-gnu
 
       - uses: actions/setup-python@v7
         with:
