@@ -60,11 +60,11 @@ export type AttachmentInfo = Pick<AgentAttachment, 'name' | 'mimeType' | 'bytes'
 export type ReadyAttachment = AttachmentInfo & { id: string };
 export type PickerKind = 'photos' | 'camera' | 'files' | 'scan';
 type Local = { url: string; picker?: PickerKind | 'drop' };
-type ReplyImage = {
+type DraftImage = {
   rootId: string;
   sessionId: string;
   generation: number;
-  artifactId: string;
+  artifactId?: string;
   name: string;
   blob: Blob;
 };
@@ -662,8 +662,11 @@ export function createAttachmentComposer(
       picking.set(null);
     }
   };
-  const replyImageIssue = (image: ReplyImage) => {
-    if (items().some((item) => item.replyImageId === image.artifactId))
+  const draftImageIssue = (image: DraftImage) => {
+    if (
+      image.artifactId !== undefined &&
+      items().some((item) => item.replyImageId === image.artifactId)
+    )
       return tr('Already in draft');
     if (image.blob.size > maxBytes) return tr('{name} exceeds 16 MiB', { name: image.name });
     if (items().length >= attachmentLimit)
@@ -674,8 +677,8 @@ export function createAttachmentComposer(
     dropTarget,
     scanAvailable,
     picking: () => picking() !== null,
-    replyImageIssue,
-    addReplyImage(image: ReplyImage) {
+    draftImageIssue,
+    addDraftImage(image: DraftImage) {
       if (
         !active() ||
         !lease ||
@@ -683,7 +686,7 @@ export function createAttachmentComposer(
         image.rootId !== rootId ||
         image.sessionId !== sessionId ||
         image.generation !== generation() ||
-        replyImageIssue(image)
+        draftImageIssue(image)
       )
         return false;
       animateAttachmentChange();

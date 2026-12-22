@@ -31,16 +31,20 @@ use objc2_ui_kit::{
     UIViewController, UIViewControllerTransitionCoordinator,
     UIViewControllerTransitionCoordinatorContext,
 };
-use std::{cell::Cell, path::Path, ptr::NonNull};
+use std::{cell::Cell, fs::File, path::Path, ptr::NonNull};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 #[link(name = "QuickLook", kind = "framework")]
 unsafe extern "C" {}
 
+type EditedCopy = Result<Option<File>, JsError>;
+
 struct Item {
     url: Retained<NSURL>,
-    closed: Cell<Option<oneshot::Sender<()>>>,
+    editable: bool,
+    saved: Cell<EditedCopy>,
+    closed: Cell<Option<oneshot::Sender<EditedCopy>>>,
 }
 
 define_class!(
@@ -69,6 +73,21 @@ define_class!(
             false
         }
 
+        #[unsafe(method(previewController:editingModeForPreviewItem:))]
+        fn editing_mode(&self, _: &UIViewController, _: &AnyObject) -> isize {
+            // QLPreviewItemEditingModeCreateCopy; never update the input.
+            if self.ivars().editable { 2 } else { 0 }
+        }
+
+        #[unsafe(method(previewController:didSaveEditedCopyOfPreviewItem:atURL:))]
+        fn saved(&self, _: &UIViewController, _: &AnyObject, url: &NSURL) {
+            // Quick Look owns the temporary URL. Pin only the latest file before
+            // returning; the worker can read it even after UIKit unlinks it.
+            let result = url.path().ok_or_else(|| error("Missing Markup image"))
+                .and_then(|path| File::open(path.to_string()).map_err(error));
+            self.ivars().saved.set(result.map(Some));
+        }
+
         #[unsafe(method(previewControllerDidDismiss:))]
         fn closed(&self, _: &UIViewController) {
             self.finish();
@@ -84,7 +103,7 @@ define_class!(
 impl Source {
     fn finish(&self) {
         if let Some(done) = self.ivars().closed.take() {
-            let _ = done.send(());
+            let _ = done.send(self.ivars().saved.replace(Ok(None)));
         }
     }
 }
@@ -150,7 +169,8 @@ impl Presentation {
 fn present(
     mtm: MainThreadMarker,
     path: &Path,
-    closed: oneshot::Sender<()>,
+    editable: bool,
+    closed: oneshot::Sender<EditedCopy>,
     cancel: CancellationToken,
 ) -> Result<MainThreadBound<Presentation>, JsError> {
     let top = presenter(mtm)?;
@@ -166,6 +186,8 @@ fn present(
     };
     let source = Source::alloc(mtm).set_ivars(Item {
         url,
+        editable,
+        saved: Cell::new(Ok(None)),
         closed: Cell::new(Some(closed)),
     });
     // SAFETY: Source implements the required Quick Look selectors and lives through dismissal.
@@ -201,7 +223,11 @@ fn present(
     ))
 }
 
-pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Result<(), JsError> {
+pub(in crate::media) async fn show(
+    path: &Path,
+    editable: bool,
+    cancel: CancellationToken,
+) -> EditedCopy {
     let (tx, rx) = oneshot::channel();
     let (closed, mut dismissed) = oneshot::channel();
     let path = path.to_owned();
@@ -214,11 +240,11 @@ pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Re
             let _ = tx.send(Ok(None));
         } else {
             let mtm = MainThreadMarker::new().expect("main queue");
-            let _ = tx.send(present(mtm, &path, closed, pending).map(Some));
+            let _ = tx.send(present(mtm, &path, editable, closed, pending).map(Some));
         }
     });
     let Some(presentation) = rx.await.map_err(error)?? else {
-        return Ok(());
+        return Ok(None);
     };
     // Keep the weak UIKit data source and the staged file alive until either
     // UIKit's delegate or our programmatic dismissal signals completion.
@@ -241,5 +267,5 @@ pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Re
         let _ = released.send(());
     });
     release.await.map_err(error)?;
-    result.map_err(error)
+    result.map_err(error)?
 }

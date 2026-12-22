@@ -785,6 +785,8 @@
   "Could not preview document": "書類をプレビューできませんでした",
   "Could not play video": "ビデオを再生できませんでした",
   "Share or save": "共有または保存",
+  "Mark up a copy": "コピーにマークアップ",
+  "Could not add marked-up copy": "マークアップしたコピーを追加できませんでした",
   "Add to draft for editing": "下書きに追加して編集",
   "Already in draft": "下書きに追加済み",
   "Original image": "元の画像",
