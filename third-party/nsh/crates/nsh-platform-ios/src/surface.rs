@@ -286,6 +286,9 @@ define_class!(
         /// so this is how a VoiceOver user leaves it.
         #[unsafe(method(accessibilityPerformEscape))]
         fn accessibility_perform_escape(&self) -> bool {
+            if crate::navigation::escape_modal(self) {
+                return true.into();
+            }
             let shared = self
                 .ivars()
                 .running
