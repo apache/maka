@@ -60,7 +60,8 @@ import { sheetInsets } from '../../ui/SheetHeader';
 import { familyDetent, familyRows } from './familyRows';
 
 export type FamilyTarget =
-  { kind: 'parent'; id: string } | { kind: 'session'; session: AgentSession };
+  | { kind: 'parent'; id: string }
+  | { kind: 'session'; session: AgentSession };
 type Catalog = ReturnType<typeof watchRelatedSessions>;
 
 type Frame = ServiceMethods['agent']['watchWorkerProgress']['output'];
