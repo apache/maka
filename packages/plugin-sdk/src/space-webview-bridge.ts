@@ -17,6 +17,22 @@
  * under the License.
  */
 
+import type { GlobalSpaceBridge, SpaceModelShareClient } from './space.js';
+
+export interface SpaceWebViewBridge extends GlobalSpaceBridge {
+  readonly hostContext: SpaceWebViewHostContext;
+  readonly modelShare: SpaceModelShareClient;
+  ready(): void;
+  send(payload: unknown): void;
+  sendBinary(bytes: Uint8Array | ArrayBuffer): void;
+}
+
+declare global {
+  interface Window {
+    readonly SpaceBridge: SpaceWebViewBridge;
+  }
+}
+
 export const SPACE_WEB_SCHEME = 'maka-space';
 export const SPACE_BRIDGE_ENVELOPE_MARKER = '__makaSpaceBridge';
 
@@ -267,6 +283,8 @@ export function buildWebViewSpaceBridgeScript(initialContext: SpaceWebViewHostCo
     '      window.nsh.postMessage(serialized);',
     "    } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nsh && typeof window.webkit.messageHandlers.nsh.postMessage === 'function') {",
     '      window.webkit.messageHandlers.nsh.postMessage(serialized);',
+    "    } else if (obj.payload && obj.payload.type === 'model_share_request') {",
+    "      throw new Error('model_sharing_unavailable');",
     '    }',
     '  }',
     '  function makeEnvelope(kind, extra) {',
@@ -275,9 +293,43 @@ export function buildWebViewSpaceBridgeScript(initialContext: SpaceWebViewHostCo
     '    if (extra) Object.assign(env, extra);',
     '    return env;',
     '  }',
-    "  function send(payload) { postRaw(makeEnvelope('message', { payload: payload })); }",
+    '  function send(payload) {',
+    "    if (payload && payload.type === 'model_share_request') return sendShare(payload, null);",
+    "    postRaw(makeEnvelope('message', { payload: payload }));",
+    '  }',
     "  function sendBinary(input) { postRaw(makeEnvelope('binary', { data: encodeBase64(toUint8(input)) })); }",
     "  function ready() { if (readySent) return; readySent = true; postRaw(makeEnvelope('ready')); }",
+    '  var shareRequests = new Map();',
+    '  var shareSequence = 0;',
+    "  window.addEventListener('pagehide', function () {",
+    '    Array.from(shareRequests.keys()).forEach(function (requestId) {',
+    "      handleIncoming(makeEnvelope('message', { payload: { type: 'model_share_result', requestId: requestId, ok: false, error: 'model_sharing_unavailable' } }));",
+    '    });',
+    '  });',
+    '  function sendShare(payload, pending) {',
+    '    var command = payload.command;',
+    "    if (command.op === 'createInvite' || command.op === 'updateShareLimit') {",
+    "      ['tokenLimit', 'expiresAtMs'].forEach(function (key) {",
+    '        var value = command.input[key];',
+    "        if (value != null && (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0)) throw new Error(key + ' must be positive');",
+    '      });',
+    '    }',
+    '    shareRequests.set(payload.requestId, pending);',
+    '    try {',
+    "      postRaw(makeEnvelope('message', { payload: payload }));",
+    '    } catch (error) {',
+    '      shareRequests.delete(payload.requestId);',
+    '      throw error;',
+    '    }',
+    '  }',
+    '  function shareMethod(op) {',
+    '    return function (input) {',
+    "      var requestId = 'web_share_' + (++shareSequence);",
+    '      return new Promise(function (resolve, reject) {',
+    "        sendShare({ type: 'model_share_request', requestId: requestId, command: { op: op, input: input } }, { resolve: resolve, reject: reject });",
+    '      });',
+    '    };',
+    '  }',
     '  function onMessage(cb) {',
     "    if (typeof cb !== 'function') throw new TypeError('SpaceBridge.onMessage expects a function');",
     '    msgListeners.push(cb);',
@@ -305,6 +357,16 @@ export function buildWebViewSpaceBridgeScript(initialContext: SpaceWebViewHostCo
     '      return;',
     '    }',
     "    if (data.kind === 'message') {",
+    "      if (data.payload && data.payload.type === 'model_share_result') {",
+    '        var reply = data.payload;',
+    '        var pending = shareRequests.get(reply.requestId);',
+    '        if (!shareRequests.delete(reply.requestId)) return;',
+    '        if (pending) {',
+    '          if (reply.ok) pending.resolve(reply.data);',
+    '          else pending.reject(new Error(reply.error));',
+    '          return;',
+    '        }',
+    '      }',
     "      if (data.payload && typeof data.payload === 'object' && data.payload.type === 'host_context') {",
     "        if (typeof data.payload.locale === 'string') hostContext.locale = data.payload.locale;",
     "        if (typeof data.payload.theme === 'string') hostContext.theme = data.payload.theme;",
@@ -325,6 +387,14 @@ export function buildWebViewSpaceBridgeScript(initialContext: SpaceWebViewHostCo
     '  }',
     "  window.addEventListener('message', function (ev) { handleIncoming(ev && ev.data !== undefined ? ev.data : ev); });",
     '  var bridge = {',
+    '    modelShare: Object.freeze({',
+    "      listShareableModels: shareMethod('listShareableModels'),",
+    "      createInvite: shareMethod('createInvite'),",
+    "      updateShareLimit: shareMethod('updateShareLimit'),",
+    "      acceptInvite: shareMethod('acceptInvite'),",
+    "      listShares: shareMethod('listShares'),",
+    "      revokeShare: shareMethod('revokeShare'),",
+    '    }),',
     '    ready: ready,',
     '    send: send,',
     '    postMessage: send,',

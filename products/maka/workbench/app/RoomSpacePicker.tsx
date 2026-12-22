@@ -46,6 +46,7 @@ import type { Host } from './host';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { dispatchRoomModelShare } from './roomModelShare';
 import { RoomPluginSurface } from './RoomPluginSurface';
 import { SettingsSelect } from './SettingsPage';
 import { Input } from './Workbench';
@@ -53,6 +54,7 @@ import { currentLocale, tr } from './locale';
 import {
   CHAT_PACKAGE,
   createRoomMediaDispatcher,
+  isLocalSpaceMessage,
   decodeBase64Bytes,
   encodeBase64Bytes,
   hasChatSpace,
@@ -394,8 +396,7 @@ export function RoomSpaceStage(props: {
               connectError.set(null);
             });
           } else if (frame.kind === 'message') {
-            const type = (frame.payload as { type?: unknown } | null)?.type;
-            if (type === 'media_event' || type === 'media_result') continue;
+            if (isLocalSpaceMessage(frame.payload)) continue;
             if (!deliverMessage(frame.payload)) {
               queuedMessages.push(frame.payload);
             }
@@ -634,6 +635,9 @@ export function RoomSpaceStage(props: {
             if (mediaEnabled && activeToken) void forwardMediaEvents(activeToken);
             handleGuestMessage({ type: 'ready' });
           }}
+          onModelShare={(request) =>
+            dispatchRoomModelShare(props.host, request, () => untracked(token))
+          }
           onMessage={handleGuestMessage}
           onBinary={handleGuestBinary}
           onError={(message) => {

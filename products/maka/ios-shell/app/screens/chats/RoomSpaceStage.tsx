@@ -52,6 +52,8 @@ import {
   encodeBase64Bytes,
   flattenInstalledRoomSpaces,
   isChatPrimary,
+  isLocalSpaceMessage,
+  isRoomModelShareRequest,
   mountSpaceInLayout,
   normalizeRoomLayout,
   primarySpaceBinding,
@@ -518,6 +520,7 @@ export function IosRoomSpaceStage(props: {
           connectError.set(null);
         });
       } else if (frame.kind === 'message') {
+        if (isLocalSpaceMessage(frame.payload)) return;
         if (!deliverMessage(frame.payload)) {
           queuedMessages.push(frame.payload);
         }
@@ -596,6 +599,16 @@ export function IosRoomSpaceStage(props: {
   };
 
   const handlePluginMessage = (data: unknown) => {
+    if (isRoomModelShareRequest(data)) {
+      const result = {
+        type: 'model_share_result',
+        requestId: data.requestId,
+        ok: false,
+        error: 'model_sharing_unavailable',
+      };
+      if (!deliverMessage(result)) queuedMessages.push(result);
+      return;
+    }
     const currentToken = untracked(spaceToken);
     if (!currentToken) {
       const msg = tr('Room space is disconnected.');

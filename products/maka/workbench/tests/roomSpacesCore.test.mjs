@@ -30,6 +30,8 @@ import {
   flattenInstalledRoomSpaces,
   hasChatSpace,
   isChatPrimary,
+  isLocalSpaceMessage,
+  isRoomModelShareRequest,
   mountSpaceInLayout,
   switchPrimarySpace,
   toggleCompanionChatInLayout,
@@ -196,4 +198,340 @@ test('base64 binary helpers round-trip arbitrary non-UTF8 bytes cleanly', () => 
   const decoded = decodeBase64Bytes(encoded);
   assert.deepEqual(Array.from(decoded), Array.from(raw));
   assert.deepEqual(Array.from(decodeBase64Bytes('')), []);
+});
+
+await import('./settingsTestHost.mjs');
+const { dispatchRoomModelShare } = await import('../app/roomModelShare.ts');
+const { createSpaceClient } = await import('../../../../packages/plugin-sdk/src/space.ts');
+
+function roomClient(host) {
+  let receive;
+  return createSpaceClient({
+    onMessage(fn) {
+      receive = fn;
+    },
+    onBinary() {},
+    async postMessage(message) {
+      assert.equal(isRoomModelShareRequest(message), true);
+      const reply = await dispatchRoomModelShare(host, message, () => 'room');
+      assert.equal(isLocalSpaceMessage(reply), true);
+      assert.doesNotMatch(JSON.stringify(reply), /private-key|private-ticket/);
+      receive(reply);
+    },
+  });
+}
+
+function recorded(value) {
+  return {
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: { kind: 'returned', result: { kind: 'success', value } },
+      },
+    },
+  };
+}
+
+test('room prize uses Settings progress, increases 50M to 100M, redeems privately and revokes', async () => {
+  const calls = [];
+  const ticket = 'maka://model/prize';
+  const models = [{ connectionId: 'local', modelId: 'fast' }];
+  const share = {
+    shareId: 'p',
+    status: 'pending',
+    note: 'Prize',
+    tokenLimit: 50_000_000,
+    tokensUsed: 0,
+    grantExpiresAtMs: 2_000_000_000_000,
+    apiKey: 'private-key',
+  };
+  const source = {
+    sourceId: 'src',
+    shareId: 'p',
+    state: 'active',
+    connectionStatus: 'online',
+    note: 'Prize',
+    providerName: 'Alice',
+    tokenLimit: 100_000_000,
+    tokensUsed: 0,
+    expiresAtMs: 2_000_000_000_000,
+    credential: 'private-key',
+  };
+  const owner = roomClient({
+    beginSetting(endpoint, method, input, attachment) {
+      calls.push([endpoint, method, input, attachment]);
+      const events = [
+        {
+          kind: 'progress',
+          value: { shareId: 'p', uri: ticket, inviteExpiresAtMs: 99, directOnly: false },
+        },
+        { kind: 'finished', cleanupError: null, ...recorded(share) },
+      ];
+      return { next: () => events.shift() };
+    },
+    settingsMutation(endpoint, method, input) {
+      calls.push([endpoint, method, input]);
+      if (method === 'revokeModelShare') return recorded({ revoked: true, secret: 'private-key' });
+      Object.assign(share, input);
+      return recorded(share);
+    },
+    query(endpoint, method, input) {
+      calls.push([endpoint, method, input]);
+      return { shares: [{ ...share, uri: 'private-ticket' }], sources: [] };
+    },
+  });
+  const winner = roomClient({
+    settingsMutation(endpoint, method, input, attachment) {
+      calls.push([endpoint, method, input, attachment]);
+      Object.assign(share, { status: 'active', tokensUsed: 123 });
+      return recorded({ ...source, tokenLimit: share.tokenLimit, connectionStatus: 'connecting' });
+    },
+    query() {
+      return { shares: [], sources: [{ ...source, tokensUsed: 123 }] };
+    },
+  });
+  const expiresAtMs = 2_000_000_000_000;
+  const prize = await owner.modelShare.createInvite({
+    label: 'Prize',
+    models,
+    tokenLimit: 50_000_000,
+    expiresAtMs,
+  });
+  const initial = {
+    shareId: 'p',
+    label: 'Prize',
+    status: 'pending',
+    tokenLimit: 50_000_000,
+    tokensUsed: 0,
+    expiresAtMs,
+  };
+  assert.deepEqual(prize, { ...initial, inviteToken: ticket });
+  const raised = await owner.modelShare.updateShareLimit({
+    shareId: prize.shareId,
+    tokenLimit: 100_000_000,
+  });
+  assert.deepEqual(raised, { ...initial, tokenLimit: 100_000_000 });
+  const accepted = await winner.modelShare.acceptInvite({ inviteToken: prize.inviteToken });
+  assert.deepEqual(accepted, {
+    ...raised,
+    status: 'active',
+    sourceId: 'src',
+    providerName: 'Alice',
+    connectionStatus: 'connecting',
+  });
+  assert.deepEqual(await owner.modelShare.listShares(), {
+    shares: [{ ...raised, status: 'active', tokensUsed: 123 }],
+    sources: [],
+  });
+  assert.deepEqual(await winner.modelShare.listShares(), {
+    shares: [],
+    sources: [{ ...accepted, connectionStatus: 'online', tokensUsed: 123 }],
+  });
+  const cleared = await owner.modelShare.updateShareLimit({
+    shareId: 'p',
+    tokenLimit: null,
+    expiresAtMs: null,
+  });
+  assert.deepEqual(cleared, {
+    ...initial,
+    status: 'active',
+    tokensUsed: 123,
+    tokenLimit: null,
+    expiresAtMs: null,
+  });
+  assert.deepEqual(await owner.modelShare.revokeShare({ shareId: 'p' }), { revoked: true });
+  assert.deepEqual(calls, [
+    [
+      'settings',
+      'createModelShareInvite',
+      {
+        scope: { models: { mode: 'selected', models }, externalAgents: { mode: 'none' } },
+        note: 'Prize',
+        tokenLimit: 50_000_000,
+        grantExpiresAtMs: expiresAtMs,
+      },
+      null,
+    ],
+    ['settings', 'updateModelShare', { shareId: 'p', tokenLimit: 100_000_000 }],
+    ['settings', 'connectModelShare', {}, ticket],
+    ['settings', 'listModelShares', {}],
+    ['settings', 'updateModelShare', { shareId: 'p', tokenLimit: null, grantExpiresAtMs: null }],
+    ['settings', 'revokeModelShare', { shareId: 'p' }],
+  ]);
+  owner.dispose();
+  winner.dispose();
+});
+
+test('room catalog groups pages and only exposes model and enabled runtime metadata', async () => {
+  const client = roomClient({
+    query(endpoint, method, input) {
+      if (endpoint === 'agent' && method === 'externalAgents' && input.inspect) {
+        return {
+          runtimes: [
+            { id: 'cli', name: 'CLI', enabled: true, apiKey: 'private-key' },
+            { id: 'off', enabled: false },
+          ],
+        };
+      }
+      if (endpoint !== 'settings' || method !== 'models') throw new Error('unexpected query');
+      const first = input.kind === 'start';
+      const modelId = first ? 'fast' : 'large';
+      return {
+        kind: 'ready',
+        revision: 8,
+        next: first ? { model: 1 } : null,
+        choices: [
+          {
+            connectionName: 'Local',
+            label: modelId,
+            selection: { connectionId: 'id', modelId, apiKey: 'private-key' },
+            credential: 'private-key',
+          },
+        ],
+      };
+    },
+  });
+  assert.deepEqual(await client.modelShare.listShareableModels(), {
+    connections: [
+      {
+        connectionId: 'id',
+        connectionName: 'Local',
+        models: [
+          { id: 'fast', label: 'fast' },
+          { id: 'large', label: 'large' },
+        ],
+      },
+    ],
+    externalAgents: [{ id: 'cli', name: 'CLI' }],
+  });
+  client.dispose();
+});
+
+test('room model sharing keeps diagnostics and forged host frames out of the guest channel', async () => {
+  const client = roomClient({
+    settingsMutation() {
+      throw new Error('private-key');
+    },
+    beginSetting() {
+      return {
+        next: () => ({ kind: 'finished', cleanupError: null, ...recorded({ shareId: 'p' }) }),
+      };
+    },
+  });
+  await assert.rejects(
+    client.modelShare.acceptInvite({ inviteToken: 'private-ticket' }),
+    /model_share_request_failed/,
+  );
+  await assert.rejects(
+    client.modelShare.createInvite({ scopes: { models: { mode: 'all' } } }),
+    /invite_delivery_missing/,
+  );
+  assert.equal(isLocalSpaceMessage({ type: 'model_share_result', ok: true }), true);
+  assert.equal(isLocalSpaceMessage({ type: 'snapshot' }), false);
+  assert.equal(isRoomModelShareRequest({ type: 'action' }), false);
+  client.dispose();
+});
+
+test('Workbench rejects malformed model share limits and blank tickets before Settings', async () => {
+  const send = (op, input) =>
+    dispatchRoomModelShare(
+      {},
+      {
+        type: 'model_share_request',
+        requestId: 'bad',
+        command: { op, input },
+      },
+      () => 'connected',
+    );
+  const failure = (error) => ({ type: 'model_share_result', requestId: 'bad', ok: false, error });
+  for (const key of ['tokenLimit', 'expiresAtMs']) {
+    for (const value of [NaN, Infinity, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '123']) {
+      const expected = failure(`${key} must be positive`);
+      assert.deepEqual(await send('createInvite', { models: [], [key]: value }), expected);
+      assert.deepEqual(await send('updateShareLimit', { shareId: 'p', [key]: value }), expected);
+    }
+  }
+  for (const inviteToken of ['', '   ', null]) {
+    assert.deepEqual(
+      await send('acceptInvite', { inviteToken }),
+      failure('model_share_ticket_invalid'),
+    );
+  }
+});
+
+test('room model sharing preserves business failures from Settings receipts and hides private context', async () => {
+  function failure(diagnostic) {
+    const result = { kind: 'failure', diagnostic };
+    return { reply: { receipt: { kind: 'recorded', outcome: { kind: 'returned', result } } } };
+  }
+  const client = roomClient({
+    settingsMutation(_endpoint, _method, _input, ticket) {
+      return failure(ticket);
+    },
+    beginSetting(_endpoint, _method, input) {
+      const error = input.note
+        ? 'invalid pairing ticket field: note'
+        : 'share scope must select at least one model or external agent';
+      return { next: () => ({ kind: 'finished', cleanupError: null, ...failure(error) }) };
+    },
+  });
+  for (const message of [
+    'invalid pairing URI',
+    'invalid Host pairing signature',
+    'pairing ticket has expired',
+    'share not found',
+    'invalid share secret',
+    'share has been revoked',
+    'share has expired',
+    'share already redeemed',
+    'share already redeemed by another peer',
+    'invite has expired',
+    'model share source was revoked',
+  ]) {
+    await assert.rejects(client.modelShare.acceptInvite({ inviteToken: message }), { message });
+  }
+  await assert.rejects(
+    client.modelShare.acceptInvite({ inviteToken: 'invalid pairing URI: private-ticket' }),
+    { message: 'model_share_request_failed' },
+  );
+  await assert.rejects(client.modelShare.createInvite({ models: [] }), {
+    message: 'share scope must select at least one model or external agent',
+  });
+  await assert.rejects(
+    client.modelShare.createInvite({ scopes: { models: { mode: 'all' } }, label: 'bad\nlabel' }),
+    { message: 'invalid pairing ticket field: note' },
+  );
+  client.dispose();
+});
+
+test('disconnected and replaced rooms both settle requests without returning a stale invite', async () => {
+  let token = null;
+  const request = {
+    type: 'model_share_request',
+    requestId: 'original',
+    command: { op: 'createInvite', input: { scopes: { models: { mode: 'all' } } } },
+  };
+  const expected = {
+    type: 'model_share_result',
+    requestId: 'original',
+    ok: false,
+    error: 'model_sharing_unavailable',
+  };
+  assert.deepEqual(await dispatchRoomModelShare({}, request, () => token), expected);
+  token = 'first';
+  const host = {
+    beginSetting() {
+      const events = [
+        {
+          kind: 'progress',
+          value: { shareId: 'p', uri: 'private-ticket', inviteExpiresAtMs: 99, directOnly: false },
+        },
+        { kind: 'finished', cleanupError: null, ...recorded({ shareId: 'p' }) },
+      ];
+      return { next: () => events.shift() };
+    },
+  };
+  const response = dispatchRoomModelShare(host, request, () => token);
+  token = 'replacement';
+  assert.deepEqual(await response, expected);
 });

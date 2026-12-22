@@ -79,3 +79,19 @@ export function connectCounter(bridge: GlobalSpaceBridge) {
   });
   return client;
 }
+
+export async function award(bridge: GlobalSpaceBridge) {
+  const { modelShare } = createSpaceClient(bridge);
+  const { connections } = await modelShare.listShareableModels();
+  const [connection] = connections;
+  const invite = await modelShare.createInvite({
+    models: [{ connectionId: connection.connectionId, modelId: connection.models[0].id }],
+    tokenLimit: 50_000_000,
+  });
+  const updated = await modelShare.updateShareLimit({ shareId: invite.shareId, tokenLimit: null });
+  // @ts-expect-error Only creation returns a ticket.
+  updated.inviteToken;
+  // @ts-expect-error A prize requires an explicit selection.
+  await modelShare.createInvite({ label: 'prize' });
+  return window.SpaceBridge.modelShare.acceptInvite({ inviteToken: invite.inviteToken });
+}

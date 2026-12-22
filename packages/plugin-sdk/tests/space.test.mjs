@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createSpaceClient, defineSpace } from '../src/space.ts';
+import { createSpaceClient, createSpaceModelShareClient, defineSpace } from '../src/space.ts';
 
 function createPokerSpace() {
   return defineSpace({
@@ -412,4 +412,37 @@ test('binary policy consumes the last accepted command in a separate realm', () 
   const action = policy.__makaPolicyTick(host.__makaBinaryTick(new Uint8Array()));
   assert.deepEqual(host.__makaBinaryTick(action), new Uint8Array([7]));
   assert.equal(host.__makaHostCall('observe', { seatId: 'bot' }).view.position, 7);
+});
+
+test('standalone share client correlates replies, rejects errors and cancels pending requests on dispose', async () => {
+  let receive;
+  const requests = [];
+  const client = createSpaceModelShareClient({
+    postMessage: (message) => requests.push(message),
+    onMessage: (fn) => {
+      receive = fn;
+    },
+    onBinary() {},
+  });
+  const update = client.updateShareLimit({ shareId: 'p', tokenLimit: null });
+  const accept = client.acceptInvite({ inviteToken: 'expired' });
+  const [a, b] = requests;
+  assert.equal(a.type, 'model_share_request');
+  assert.deepEqual(a.command, {
+    op: 'updateShareLimit',
+    input: { shareId: 'p', tokenLimit: null },
+  });
+  receive({ type: 'model_share_result', requestId: b.requestId, ok: false, error: 'expired' });
+  receive({
+    type: 'model_share_result',
+    requestId: a.requestId,
+    ok: true,
+    data: { tokenLimit: null },
+  });
+  await assert.rejects(accept, /expired/);
+  assert.deepEqual(await update, { tokenLimit: null });
+  const list = client.listShares();
+  client.dispose();
+  await assert.rejects(list, /disposed/);
+  await assert.rejects(client.listShares(), /disposed/);
 });

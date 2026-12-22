@@ -71,6 +71,14 @@ On macOS, call `joinStage` from the user’s microphone button. Pass an ID from 
 
 Home forwards the Space’s active tracks to an existing Edge publication. The native host manages Edge routes and read-only audience joins. The plugin never handles grants, media packets or device buffers.
 
+## Room model sharing
+
+Mounted Workbench Spaces can use `createSpaceClient().modelShare`, `createSpaceModelShareClient()`, or `window.SpaceBridge.modelShare` in a WebView. No manifest capability or per-call prompt is required. Shares appear in Settings → Model Sharing. Dispose SDK clients when the Space closes.
+
+`listShareableModels()` returns connections and enabled external agents. Pass `models: [{ connectionId, modelId }]` or the Settings share scope as `scopes` to `createInvite`. Only creation returns the one-time `inviteToken`. Deliver it privately to the intended recipient for `acceptInvite({ inviteToken })`. Keep it out of shared state and logs.
+
+`updateShareLimit({ shareId, tokenLimit, expiresAtMs })` takes the total token budget and grant expiry in Unix milliseconds. Omit a field to keep it or pass `null` to remove the limit. `listShares()` reads current usage for shares and sources. `revokeShare({ shareId })` stops pending or active shares.
+
 ## Regenerating contracts
 
 After changing Rust wire types (`schemars`), regenerate and verify the SDK from [`maka-schema`](../../tools/schema/Cargo.toml) without building V8 or `maka-cli`:
