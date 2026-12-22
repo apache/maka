@@ -146,6 +146,7 @@ import {
   Button,
   bodyTextStyle,
   C,
+  dropdownMotionProps,
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
@@ -1545,6 +1546,7 @@ export function Launcher(props: {
                 margin={0}
                 placement="top"
                 align="end"
+                {...dropdownMotionProps('top', 'end')}
                 trigger={
                   <Button
                     accessibilityLabel={tr('Launcher actions')}

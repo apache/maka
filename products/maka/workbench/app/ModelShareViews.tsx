@@ -56,7 +56,6 @@ import {
   fontWeights,
   ink,
   inputTextStyle,
-  interactiveTransition,
   lineWidth,
   PILL,
   quietActiveStyle,
@@ -236,7 +235,6 @@ function CheckRow(props: {
           paddingVertical: terminal ? 2 : 6,
           paddingHorizontal: terminal ? 0 : 8,
           borderRadius: terminal ? 0 : radius(8),
-          ...interactiveTransition(),
         }}
         hoverStyle={quietHoverStyle()}
         activeStyle={quietActiveStyle()}

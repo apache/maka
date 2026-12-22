@@ -40,6 +40,7 @@ import {
   Button,
   C,
   captionTextStyle,
+  dropdownMotionProps,
   floatingStyle,
   layered,
   menuRowHoverStyle,
@@ -123,6 +124,10 @@ export function WorktreePicker(props: {
       align={props.align ?? (props.variant === 'card' ? 'end' : 'start')}
       offset={4}
       margin={8}
+      {...dropdownMotionProps(
+        'bottom',
+        props.align ?? (props.variant === 'card' ? 'end' : 'start'),
+      )}
       style={
         props.variant === 'card' ? { width: '100%', minWidth: 0 } : { minWidth: 0, flexShrink: 1 }
       }

@@ -27,6 +27,7 @@ import {
   platform,
   signal,
   Text,
+  untracked,
   View,
 } from 'nsh';
 import { Input, Select } from 'nsh/base';
@@ -54,6 +55,7 @@ import {
   compact,
   controlHoverStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   menuRowStyle,
   stateLayer,
@@ -311,7 +313,9 @@ export function RecallSearch(props: {
       viewPosition: delta > 0 ? 1 : 0,
     });
   };
+  const open = signal(true);
   const choose = async (selection: Selection) => {
+    if (!untracked(open)) return;
     const current = state();
     if (!alive || opening() || current.kind !== 'ready' || current.request.id !== selection.request)
       return;
@@ -333,6 +337,7 @@ export function RecallSearch(props: {
     }
   };
   const submit = () => {
+    if (!untracked(open)) return;
     const current = state();
     if (current.kind === 'loading' && timer !== undefined) {
       clearTimeout(timer);
@@ -343,7 +348,12 @@ export function RecallSearch(props: {
     if (current.kind === 'ready') void choose({ request: current.request.id, index: index() });
   };
   const close = () => {
-    if (alive) props.close();
+    if (!alive) return;
+    if (platform.idiom === 'terminal') {
+      props.close();
+      return;
+    }
+    if (untracked(open)) open.set(false);
   };
   const widen = (value: boolean) => {
     if (!alive || opening() || within() === value) return;
@@ -353,7 +363,16 @@ export function RecallSearch(props: {
     input?.focus();
   };
   return (
-    <ModalDialog size="form" launcher onCancel={close} style={{ maxWidth: 640, flex: 1, gap: 12 }}>
+    <ModalDialog
+      open={open()}
+      size="form"
+      launcher
+      onCancel={close}
+      onClose={() => {
+        if (alive) props.close();
+      }}
+      style={{ maxWidth: 640, flex: 1, gap: 12 }}
+    >
       <If when={Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId)}>
         <Select
           accessibilityLabel={tr('Computers')}
@@ -361,6 +380,7 @@ export function RecallSearch(props: {
           items={computers()}
           style={{ alignSelf: 'flex-start', maxWidth: '100%' }}
           offset={4}
+          {...dropdownMotionProps('bottom', 'start')}
           popupStyle={{ ...floatingStyle(), minWidth: 220, maxHeight: 280, padding: 4 }}
           trigger={
             <View

@@ -49,7 +49,7 @@ import {
   C,
   captionTextStyle,
   fontWeights,
-  interactiveTransition,
+  motion,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
@@ -85,7 +85,7 @@ function SearchPlaceholder() {
               alignItems: 'center',
               gap: 24,
               animationName: reduceMotion() ? 'none' : 'pulse',
-              animationDuration: 1500,
+              animationDuration: motion.pulse,
               animationTimingFunction: 'ease-in-out',
               animationIterationCount: 'infinite',
               animationFrameRate: 30,
@@ -238,7 +238,6 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                       : 'transparent',
                     justifyContent: 'center',
                     alignItems: 'center',
-                    ...interactiveTransition(),
                   }}
                   hoverStyle={
                     terminal

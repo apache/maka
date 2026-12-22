@@ -245,7 +245,7 @@ export function GroupRow(props: {
           accessibilityState={{ selected: props.selected }}
           accessibilityValue={value()}
           onPress={props.onPress}
-          class="active:bg-row-pressed transition-colors duration-150"
+          class="active:bg-row-pressed transition-colors duration-150 motion-reduce:transition-none"
           activeStyle={
             props.variant === 'glass' ? { backgroundColor: token('glass-action-bg') } : undefined
           }

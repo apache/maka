@@ -85,6 +85,7 @@ import {
   C,
   captionTextStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   Header,
   inputBorderRadius,
@@ -805,6 +806,7 @@ export function createRoomWorkspace(options: {
             <Menu
               align="start"
               offset={4}
+              {...dropdownMotionProps('bottom', 'start')}
               popupStyle={floatingStyle()}
               trigger={
                 <Button
@@ -1185,88 +1187,87 @@ export function createRoomWorkspace(options: {
         </Each>
       </View>
 
-      <If when={shown() && creating() && !choosingWorkspace()}>
-        <ModalDialog
-          size="form"
-          onOpen={() => createInput?.focus()}
-          onCancel={() => {
-            if (!createBusy()) creating.set(false);
-          }}
-        >
-          <DialogHeader title={tr('New room')} />
-          <View style={{ gap: 10 }}>
-            <Input
-              accessibilityLabel={tr('Room name')}
-              placeholder={tr('Room name')}
-              ref={(node) => {
-                createInput = node;
-              }}
-              value={createTitle()}
-              onChange={({ value }) => createTitle.set(value)}
-              onSubmit={() => void submitCreate()}
-              style={{
-                ...inputTextStyle,
-                color: C.text,
-                backgroundColor: C.raised,
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: inputBorderRadius(),
-                padding: 10,
-              }}
-              focusStyle={{ borderColor: C.accent }}
-            />
-            <Input
-              accessibilityLabel={tr('Room topic')}
-              placeholder={tr('Room topic (optional)')}
-              value={createTopic()}
-              onChange={({ value }) => createTopic.set(value)}
-              onSubmit={() => void submitCreate()}
-              style={{
-                ...captionTextStyle,
-                color: C.text,
-                backgroundColor: C.raised,
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: inputBorderRadius(),
-                padding: 10,
-              }}
-              focusStyle={{ borderColor: C.accent }}
-            />
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="folder" size={14} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
-                {createWorkspaceLabel() || tr('Choose workspace')}
+      <ModalDialog
+        open={shown() && creating() && !choosingWorkspace()}
+        size="form"
+        onOpen={() => createInput?.focus()}
+        onCancel={() => {
+          if (!createBusy()) creating.set(false);
+        }}
+      >
+        <DialogHeader title={tr('New room')} />
+        <View style={{ gap: 10 }}>
+          <Input
+            accessibilityLabel={tr('Room name')}
+            placeholder={tr('Room name')}
+            ref={(node) => {
+              createInput = node;
+            }}
+            value={createTitle()}
+            onChange={({ value }) => createTitle.set(value)}
+            onSubmit={() => void submitCreate()}
+            style={{
+              ...inputTextStyle,
+              color: C.text,
+              backgroundColor: C.raised,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
+              padding: 10,
+            }}
+            focusStyle={{ borderColor: C.accent }}
+          />
+          <Input
+            accessibilityLabel={tr('Room topic')}
+            placeholder={tr('Room topic (optional)')}
+            value={createTopic()}
+            onChange={({ value }) => createTopic.set(value)}
+            onSubmit={() => void submitCreate()}
+            style={{
+              ...captionTextStyle,
+              color: C.text,
+              backgroundColor: C.raised,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
+              padding: 10,
+            }}
+            focusStyle={{ borderColor: C.accent }}
+          />
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Icon name="folder" size={14} color={C.secondary} />
+            <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
+              {createWorkspaceLabel() || tr('Choose workspace')}
+            </Text>
+            <Button
+              accessibilityLabel={tr('Change workspace')}
+              onPress={() => choosingWorkspace.set(true)}
+              style={controlStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                {createWorkspace() ? tr('Change workspace') : tr('Choose workspace')}
               </Text>
-              <Button
-                accessibilityLabel={tr('Change workspace')}
-                onPress={() => choosingWorkspace.set(true)}
-                style={controlStyle()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.accentText }}>
-                  {createWorkspace() ? tr('Change workspace') : tr('Choose workspace')}
-                </Text>
-              </Button>
-            </View>
+            </Button>
           </View>
-          <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
-          </If>
-          <DialogFooter>
-            <ActionButton
-              label={tr('Cancel')}
-              tone="quiet"
-              onPress={() => creating.set(false)}
-              disabled={createBusy()}
-            />
-            <ActionButton
-              label={tr('New room')}
-              tone="primary"
-              onPress={() => void submitCreate()}
-              disabled={createBusy() || !createTitle().trim()}
-            />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+        </View>
+        <If when={error()}>
+          <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+        </If>
+        <DialogFooter>
+          <ActionButton
+            label={tr('Cancel')}
+            tone="quiet"
+            onPress={() => creating.set(false)}
+            disabled={createBusy()}
+          />
+          <ActionButton
+            label={tr('New room')}
+            tone="primary"
+            onPress={() => void submitCreate()}
+            disabled={createBusy() || !createTitle().trim()}
+          />
+        </DialogFooter>
+      </ModalDialog>
 
       <If when={shown() && creating() && choosingWorkspace()}>
         <WorkspacePicker
@@ -1287,53 +1288,52 @@ export function createRoomWorkspace(options: {
         />
       </If>
 
-      <If when={shown() && renaming()}>
-        <ModalDialog
-          size="form"
-          onOpen={() => renameInput?.focus()}
-          onCancel={() => {
-            if (!createBusy()) renaming.set(null);
+      <ModalDialog
+        open={shown() && Boolean(renaming())}
+        size="form"
+        onOpen={() => renameInput?.focus()}
+        onCancel={() => {
+          if (!createBusy()) renaming.set(null);
+        }}
+      >
+        <DialogHeader title={tr('Rename room')} />
+        <Input
+          accessibilityLabel={tr('Room name')}
+          ref={(node) => {
+            renameInput = node;
           }}
-        >
-          <DialogHeader title={tr('Rename room')} />
-          <Input
-            accessibilityLabel={tr('Room name')}
-            ref={(node) => {
-              renameInput = node;
-            }}
-            value={renameTitle()}
-            onChange={({ value }) => renameTitle.set(value)}
-            onSubmit={() => void rename()}
-            style={{
-              ...inputTextStyle,
-              color: C.text,
-              backgroundColor: C.raised,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
-              padding: 10,
-            }}
-            focusStyle={{ borderColor: C.accent }}
+          value={renameTitle()}
+          onChange={({ value }) => renameTitle.set(value)}
+          onSubmit={() => void rename()}
+          style={{
+            ...inputTextStyle,
+            color: C.text,
+            backgroundColor: C.raised,
+            borderWidth: lineWidth(),
+            borderColor: C.line,
+            borderRadius: inputBorderRadius(),
+            padding: 10,
+          }}
+          focusStyle={{ borderColor: C.accent }}
+        />
+        <If when={error()}>
+          <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+        </If>
+        <DialogFooter>
+          <ActionButton
+            label={tr('Cancel')}
+            tone="quiet"
+            onPress={() => renaming.set(null)}
+            disabled={createBusy()}
           />
-          <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
-          </If>
-          <DialogFooter>
-            <ActionButton
-              label={tr('Cancel')}
-              tone="quiet"
-              onPress={() => renaming.set(null)}
-              disabled={createBusy()}
-            />
-            <ActionButton
-              label={tr('Save')}
-              tone="primary"
-              onPress={() => void rename()}
-              disabled={createBusy() || !renameTitle().trim()}
-            />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+          <ActionButton
+            label={tr('Save')}
+            tone="primary"
+            onPress={() => void rename()}
+            disabled={createBusy() || !renameTitle().trim()}
+          />
+        </DialogFooter>
+      </ModalDialog>
 
       <If when={shown() && leaving()}>
         <ModalDialog
@@ -2949,37 +2949,35 @@ export function RoomTimeline(props: {
         />
       </If>
 
-      <If when={props.visible() && editingTopic()}>
-        <ModalDialog size="form" onCancel={() => editingTopic.set(false)}>
-          <DialogHeader title={tr('Edit room topic')} />
-          <Input
-            autoFocus={!isTouchIdiom()}
-            accessibilityLabel={tr('Room topic')}
-            placeholder={tr('Room topic (optional)')}
-            value={topicDraft()}
-            onChange={({ value }) => topicDraft.set(value)}
-            onSubmit={() => void saveTopic()}
-            style={{
-              ...inputTextStyle,
-              color: C.text,
-              backgroundColor: C.raised,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
-              padding: 10,
-            }}
-            focusStyle={{ borderColor: C.accent }}
-          />
-          <DialogFooter>
-            <ActionButton
-              label={tr('Cancel')}
-              tone="quiet"
-              onPress={() => editingTopic.set(false)}
-            />
-            <ActionButton label={tr('Save')} tone="primary" onPress={() => void saveTopic()} />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+      <ModalDialog
+        open={props.visible() && editingTopic()}
+        size="form"
+        onCancel={() => editingTopic.set(false)}
+      >
+        <DialogHeader title={tr('Edit room topic')} />
+        <Input
+          autoFocus={!isTouchIdiom()}
+          accessibilityLabel={tr('Room topic')}
+          placeholder={tr('Room topic (optional)')}
+          value={topicDraft()}
+          onChange={({ value }) => topicDraft.set(value)}
+          onSubmit={() => void saveTopic()}
+          style={{
+            ...inputTextStyle,
+            color: C.text,
+            backgroundColor: C.raised,
+            borderWidth: lineWidth(),
+            borderColor: C.line,
+            borderRadius: inputBorderRadius(),
+            padding: 10,
+          }}
+          focusStyle={{ borderColor: C.accent }}
+        />
+        <DialogFooter>
+          <ActionButton label={tr('Cancel')} tone="quiet" onPress={() => editingTopic.set(false)} />
+          <ActionButton label={tr('Save')} tone="primary" onPress={() => void saveTopic()} />
+        </DialogFooter>
+      </ModalDialog>
 
       <If when={props.visible() && viewer()}>
         <ImageViewer

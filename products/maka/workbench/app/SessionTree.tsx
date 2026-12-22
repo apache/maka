@@ -39,6 +39,7 @@ import {
   controlDisabledStyle,
   quietFocusStyle,
   radius,
+  dropdownMotionProps,
   textTooltip,
   floatingStyle,
 } from './ui';
@@ -349,6 +350,7 @@ export function SessionTree(props: {
                     disabled={!interactive() || !present()}
                     offset={4}
                     margin={8}
+                    {...dropdownMotionProps()}
                     popupStyle={floatingStyle()}
                     trigger={
                       <View
@@ -425,6 +427,7 @@ export function SessionTree(props: {
                           align="end"
                           offset={4}
                           margin={8}
+                          {...dropdownMotionProps('bottom', 'end')}
                           popupStyle={floatingStyle()}
                           trigger={
                             <Button

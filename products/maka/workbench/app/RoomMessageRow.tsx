@@ -79,6 +79,7 @@ import {
   captionTextStyle,
   controlFocusStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   inputTextStyle,
   isTouchIdiom,
@@ -270,6 +271,7 @@ export function RoomMessageRow(props: {
     <ContextMenu
       offset={4}
       margin={8}
+      {...dropdownMotionProps()}
       popupStyle={floatingStyle()}
       disabled={props.sending}
       onOpenChange={({ open }) => selection.holdForMenu(open)}
@@ -652,6 +654,7 @@ export function RoomMessageRow(props: {
           <ContextMenu
             offset={4}
             margin={8}
+            {...dropdownMotionProps()}
             popupStyle={floatingStyle()}
             disabled={props.sending || props.isEditing()}
             onOpenChange={({ open }) => selection.holdForMenu(open)}
@@ -802,6 +805,7 @@ export function RoomMessageRow(props: {
                             <Menu
                               offset={4}
                               margin={8}
+                              {...dropdownMotionProps()}
                               popupStyle={floatingStyle()}
                               trigger={
                                 <Button
@@ -959,6 +963,7 @@ export function RoomMessageRow(props: {
                             <Menu
                               offset={4}
                               margin={8}
+                              {...dropdownMotionProps()}
                               popupStyle={floatingStyle()}
                               trigger={
                                 <Button

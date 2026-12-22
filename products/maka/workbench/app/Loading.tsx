@@ -46,6 +46,7 @@ import { StreamText } from './StreamText';
 import {
   durations,
   easeOut,
+  motion,
   C,
   captionTextStyle,
   DISCLOSURE_GAP,
@@ -82,8 +83,8 @@ export function LoadingIndicator(props: { label?: string; size?: number; color?:
           style={{
             width: size,
             height: size,
-            animationName: reduceMotion() ? 'none' : 'spin',
-            animationDuration: 800,
+            animationName: 'spin',
+            animationDuration: motion.spin,
             animationTimingFunction: 'linear',
             animationIterationCount: 'infinite',
             animationFrameRate: 30,
@@ -159,7 +160,7 @@ export function SkeletonGroup(props: {
           style={[
             {
               animationName: reduceMotion() ? 'none' : 'pulse',
-              animationDuration: 2000,
+              animationDuration: motion.pulse,
               animationTimingFunction: 'ease-in-out',
               animationIterationCount: 'infinite',
               animationFrameRate: 24,
