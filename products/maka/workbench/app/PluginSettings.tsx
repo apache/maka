@@ -39,7 +39,6 @@ import {
 import { pluginDescription, pluginTitle, settingCaption } from './pluginSettingsState.ts';
 import type {
   MemberFields,
-  PluginAction,
   PluginEntryGroup,
   PluginSettingsOwner,
   PluginSettingsTab,
@@ -89,6 +88,15 @@ function PluginsLoadingOrProblem(props: { owner: PluginSettingsOwner }) {
 
 export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: QuickToolCheck }) {
   const owner = props.owner;
+  const detailKey = () => {
+    const activeEditor = owner.editor();
+    const detail = owner.detailFields();
+    return JSON.stringify([
+      activeEditor?.instance.instance ?? owner.selected()?.instance ?? null,
+      activeEditor?.path ?? (detail?.kind === 'nested' ? detail.page.path : []),
+      activeEditor?.field.key ?? null,
+    ]);
+  };
   return (
     <>
       <If
@@ -108,15 +116,7 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
               when={owner.tab() === 'marketplace'}
               else={
                 <If when={owner.inventory()} else={<PluginsLoadingOrProblem owner={owner} />}>
-                  <Each of={[owner.navigation()]} key={(identity) => identity}>
-                    {() => (
-                      <PluginList
-                        owner={owner}
-                        request={owner.action()}
-                        quickTool={props.quickTool}
-                      />
-                    )}
-                  </Each>
+                  <PluginList owner={owner} quickTool={props.quickTool} />
                 </If>
               }
             >
@@ -126,15 +126,12 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
         }
       >
         <If when={owner.inventory()} else={<PluginsLoadingOrProblem owner={owner} />}>
-          <Each of={[owner.navigation()]} key={(identity) => identity}>
-            {() => {
-              const request = owner.action();
-              return (
-                <If when={owner.editor()} else={<PluginDetail owner={owner} request={request} />}>
-                  <PluginField owner={owner} request={request} />
-                </If>
-              );
-            }}
+          <Each of={[detailKey()]} key={(identity) => identity}>
+            {() => (
+              <If when={owner.editor()} else={<PluginDetail owner={owner} />}>
+                <PluginField owner={owner} />
+              </If>
+            )}
           </Each>
         </If>
       </If>
@@ -166,11 +163,7 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
   );
 }
 
-function PluginList(props: {
-  owner: PluginSettingsOwner;
-  request: PluginAction;
-  quickTool: QuickToolCheck;
-}) {
+function PluginList(props: { owner: PluginSettingsOwner; quickTool: QuickToolCheck }) {
   const owner = props.owner;
   return (
     <SettingsBody>
@@ -187,7 +180,6 @@ function PluginList(props: {
       <SettingsAnchor id="maka-plugins">
         <PluginGroup
           owner={owner}
-          request={props.request}
           title={tr('Maka plugins')}
           groups={owner.filteredGroups().filter((group) => !group.members.some(props.quickTool))}
         />
@@ -195,7 +187,6 @@ function PluginList(props: {
       <SettingsAnchor id="quick-tools">
         <PluginGroup
           owner={owner}
-          request={props.request}
           title={tr('Quick tools')}
           note={tr(
             'Tools in the quick launcher. Their commands and settings are under Quick tools.',
@@ -214,7 +205,6 @@ function PluginList(props: {
 
 function PluginGroup(props: {
   owner: PluginSettingsOwner;
-  request: PluginAction;
   title: string;
   note?: string;
   groups: PluginEntryGroup[];
@@ -255,7 +245,7 @@ function PluginGroup(props: {
                 opens
                 disabled={owner.disabled()}
                 onPress={inputAction(owner.open, {
-                  request: props.request,
+                  request: owner.action(),
                   instance: primary().instance,
                 })}
               />
@@ -267,9 +257,8 @@ function PluginGroup(props: {
   );
 }
 
-function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction }) {
+function PluginDetail(props: { owner: PluginSettingsOwner }) {
   const owner = props.owner;
-  const request = props.request;
   const group = () => owner.selectedGroup()!;
   const plugin = () => group().primary;
   const members = () => group().members;
@@ -336,7 +325,10 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
           }
           checked={state().allEnabled}
           disabled={locked()}
-          onPress={inputAction(owner.toggle, { request, enabled: !state().allEnabled })}
+          onPress={inputAction(owner.toggle, {
+            request: owner.action(),
+            enabled: !state().allEnabled,
+          })}
         />
         <SettingsRow label={tr('Location')} description={locationText()} />
         <If when={installedVersion()}>
@@ -482,7 +474,7 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
                 each={page().fields}
                 keyExtractor={(field) => field.key}
                 estimatedItemSize={52}
-                onLoadMore={() => void owner.loadMore(request, targetInstance().instance)}
+                onLoadMore={() => void owner.loadMore(owner.action(), targetInstance().instance)}
               >
                 {(item) => (
                   <Each<SettingField> of={[item()]} key={(field) => field.key}>
@@ -511,12 +503,12 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
                           onPress={
                             isGroup
                               ? inputAction(owner.group, {
-                                  request,
+                                  request: owner.action(),
                                   key: field.key,
                                   instance: targetInstance().instance,
                                 })
                               : inputAction(owner.edit, {
-                                  request,
+                                  request: owner.action(),
                                   key: field.key,
                                   instance: targetInstance().instance,
                                 })
@@ -535,7 +527,7 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
         }}
       </Each>
       <If when={!allStructural() && !owner.detailFields() && !owner.loading()}>
-        <SettingsProblem retry={inputAction(owner.reload, request)} />
+        <SettingsProblem retry={inputAction(owner.reload, owner.action())} />
       </If>
       <If when={removable()}>
         <SettingsSection>
@@ -560,12 +552,12 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
   );
 }
 
-function PluginField(props: { owner: PluginSettingsOwner; request: PluginAction }) {
-  const owner = props.owner,
-    request = props.request;
+function PluginField(props: { owner: PluginSettingsOwner }) {
+  const owner = props.owner;
   const field = owner.editor()!.field;
   const value = () => owner.editor()?.value ?? null;
-  const change = (next: SettingValue | null) => owner.change({ request, value: next });
+  const change = (next: SettingValue | null) =>
+    owner.change({ request: owner.action(), value: next });
   const typed = () =>
     value()?.kind === 'text' || value()?.kind === 'number'
       ? (value() as { text: string }).text
@@ -592,7 +584,7 @@ function PluginField(props: { owner: PluginSettingsOwner; request: PluginAction 
           saveLabel={tr('Save Host plugin setting')}
           canSave={!owner.disabled()}
           busy={owner.busy()}
-          save={inputAction(owner.save, { request, value: value() })}
+          save={inputAction(owner.save, { request: owner.action(), value: value() })}
           cancel={owner.cancel}
         />
       }

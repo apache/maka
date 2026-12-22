@@ -417,7 +417,11 @@ export function createPluginSettings(
       if (alive && reading === generation) loading.set(false);
     }
   };
-  const readGroupFields = async (group: PluginEntryGroup, source: DeploymentRef) => {
+  const readGroupFields = async (
+    group: PluginEntryGroup,
+    source: DeploymentRef,
+    options?: { preserve?: boolean },
+  ) => {
     const configurable = group.members.filter((member) => !member.structural);
     if (configurable.length === 0) {
       batch(() => {
@@ -428,7 +432,7 @@ export function createPluginSettings(
     }
     const reading = ++generation;
     batch(() => {
-      detailFields.set(null);
+      if (!options?.preserve) detailFields.set(null);
       loading.set(true);
     });
     try {
@@ -452,11 +456,7 @@ export function createPluginSettings(
   const load = async (keep: InstanceId | null = selected()?.instance ?? null) => {
     if (!visible()) return;
     const reading = ++generation;
-    batch(() => {
-      inventory.set(null);
-      detailFields.set(null);
-      loading.set(true);
-    });
+    loading.set(true);
     try {
       const result = await readManagedInstances(host, () => visible() && reading === generation);
       if (!result || !visible() || reading !== generation) return;
@@ -471,7 +471,8 @@ export function createPluginSettings(
         selected.set(retainedGroup?.primary ?? retained);
         loading.set(false);
       });
-      if (retainedGroup) await readGroupFields(retainedGroup, source);
+      if (retainedGroup) await readGroupFields(retainedGroup, source, { preserve: true });
+      else detailFields.set(null);
     } catch (reason) {
       if (visible() && reading === generation) operations.report(reason);
     } finally {
