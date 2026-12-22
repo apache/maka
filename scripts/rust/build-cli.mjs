@@ -130,7 +130,11 @@ export async function compileCli({
     'maka-python-runtime',
   ];
   if (headless) args.push('--no-default-features', '--bin', 'maka', '--bin', 'maka-python-worker');
-  else if (!isRelease && triple === host)
+  else if (desktop && isRelease) {
+    args.push('--bin', 'maka', '--bin', 'maka-desktop-shell', '--bin', 'maka-python-worker');
+    if (triple.includes('-apple-darwin')) args.push('--bin', 'maka-host-shell');
+    if (triple.includes('-windows-')) args.push('--bin', 'maka-service');
+  } else if (!isRelease && triple === host)
     args.push(...developmentFeatures(env, platform, releaseName));
   if (profile) args.push('--profile', profile);
   else if (release) args.push('--release');
