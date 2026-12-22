@@ -870,7 +870,9 @@ export function ChatScreen(
   const composerText = () => (sideDraft ? sideDraft.text() : draft().input.text);
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
+  const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const quoteLimitReached = () => quotes().length >= quoteLimit;
+  const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
@@ -1758,7 +1760,7 @@ export function ChatScreen(
   const selection = createMessageSelection({
     previewImage,
     generation: selectionGeneration,
-    canQuote: () => mainDraft() && !ctrl.sending() && !quoteLimitReached(),
+    canQuote,
     quote: addReplies,
     turns,
     hasMoreBefore,
@@ -2031,7 +2033,6 @@ export function ChatScreen(
     }
     return dedupePromptHistory(entries);
   });
-  const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const suggestions = createSuggestions({
     rootId,
     sessionId,
@@ -2148,7 +2149,7 @@ export function ChatScreen(
         share={props.share}
         onSelectMessages={isFinalBody(props.row) ? props.onSelectMessages : undefined}
         selecting={selection.active()}
-        limitReached={quoteLimitReached()}
+        canQuote={canQuote()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
@@ -2498,7 +2499,7 @@ export function ChatScreen(
                   details={detailsAction(props.turn.key)}
                   selecting={selection.active()}
                   onSelectMessages={props.onSelectMessages}
-                  limitReached={quoteLimitReached()}
+                  canQuote={canQuote()}
                   onQuote={quoteMessage}
                 />
               </UserMessageBody>

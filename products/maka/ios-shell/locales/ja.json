@@ -448,6 +448,7 @@
   "Quote limit reached ({count})": "引用の上限に達しました（{count} 件）",
   "Quote line to chat": "この行をチャットに引用",
   "Quote line {line} to chat": "{line} 行目をチャットに引用",
+  "Quote selection": "選択範囲を引用",
   "Quoted {path}": "{path} を引用しました",
   "Quoted {path}:{line}": "{path}:{line} を引用しました",
   "Rate limited": "リクエスト上限に達しました",

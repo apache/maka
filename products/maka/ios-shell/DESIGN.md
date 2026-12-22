@@ -50,6 +50,7 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
 | Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
+| Quote selection | UIKit owns menu presentation, press, dismissal and Reduce Motion. Keep the selection in place while the existing quote tray updates immediately, without moving focus. |
 | Select messages | A two-finger vertical stroke adds crossed, eligible messages to the current selection. Checkboxes update immediately, including under Reduce Motion. Keep the Select messages menu and labeled checkboxes as the non-gesture path. |
 | Swipe to reply | A left pan moves the message and reveals local time at the touch height, even when quoting is unavailable. For eligible replies, reveal the arrow near 80 pt and tick once at that mark. Scale the arrow with the drag unless Reduce Motion is on. Release past that mark to quote or reply; retreat or cancel to dismiss. Spring home, or reset immediately under Reduce Motion. |
 | Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |

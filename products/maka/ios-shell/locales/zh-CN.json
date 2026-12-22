@@ -448,6 +448,7 @@
   "Quote limit reached ({count})": "已达引用上限（{count} 条）",
   "Quote line to chat": "引用此行到对话",
   "Quote line {line} to chat": "引用第 {line} 行到对话",
+  "Quote selection": "引用所选",
   "Quoted {path}": "已引用 {path}",
   "Quoted {path}:{line}": "已引用 {path}:{line}",
   "Rate limited": "请求频率受限",

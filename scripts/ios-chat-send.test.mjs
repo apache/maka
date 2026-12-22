@@ -379,6 +379,23 @@ function userChunk(messageId, sequence) {
   };
 }
 
+test('quoting an excerpt keeps the draft and resolves the exact source without sending', () => {
+  const f = fixture();
+  const source = { ...userChunk('original', 1), turnId: 'turn' };
+  const row = { key: 'row', first: source, last: source, text: source.text };
+  f.setDraft('root', 'test-session', 'unfinished');
+  f.appendDraftQuotes('root', 'test-session', [
+    { sourceKey: row.key, reference: f.historyQuote(row, 'ell') },
+  ]);
+  const draft = f.getDraft('root', 'test-session');
+  assert.equal(draft.input.text, 'unfinished');
+  assert.equal(draft.quotes[0].reference.text, 'ell');
+  const matches = sentQuoteSource(draft.quotes[0].reference, 'test-session');
+  assert.ok(matches(source));
+  assert.ok(!matches({ ...source, messageId: 'other' }));
+  assert.deepEqual(f.sends, []);
+});
+
 test('sent quote seek loads through duplicate text and stops on the original page', async () => {
   const f = fixture({ idle: true });
   const quote = { text: 'Hello', sourceMessageId: 'original', truncated: false };

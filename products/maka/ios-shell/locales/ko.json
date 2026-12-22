@@ -448,6 +448,7 @@
   "Quote limit reached ({count})": "인용 한도에 도달했습니다({count}개)",
   "Quote line to chat": "이 줄을 대화에 인용",
   "Quote line {line} to chat": "{line}번 줄을 대화에 인용",
+  "Quote selection": "선택 영역 인용",
   "Quoted {path}": "{path} 인용됨",
   "Quoted {path}:{line}": "{path}:{line} 인용됨",
   "Rate limited": "요청 한도 초과",
