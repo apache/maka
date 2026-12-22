@@ -1546,8 +1546,8 @@ export function RoomTimeline(props: {
   const highlightTick = signal(0);
   const reactionBursts = signal(new Map<string, number>());
   const ready = signal(false);
-  const showTimelineLoading = delayed(() => !ready(), LOADING_DELAY_MS);
   const error = signal('');
+  const showTimelineLoading = delayed(() => !ready() && !error(), LOADING_DELAY_MS);
   const streamBroken = signal(false);
   const guestLink = signal<RoomLink | null>(null);
   const loadingEarlier = signal(false);
@@ -2114,34 +2114,42 @@ export function RoomTimeline(props: {
   };
 
   let immediateRetry = true;
-  const start = async (force = false) => {
+  let startGeneration = 0;
+  const start = async (force = false, options?: { keepError?: boolean }) => {
+    if (stream && !force) return;
+    const generation = ++startGeneration;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
     }
     if (stream) {
-      if (!force) return;
       await closeStream();
+      if (!alive || generation !== startGeneration) return;
     }
-    error.set('');
-    streamBroken.set(false);
+    if (!options?.keepError) {
+      error.set('');
+      streamBroken.set(false);
+    }
     let retryNow = false;
+    let opened: { close(): Promise<void> } | null = null;
     try {
       // Subscribe and capture the baseline watch revision BEFORE reading history so any edit or
       // retraction committed around the initial read emits a newer revision on this same stream.
-      const opened = guest
+      const sub = guest
         ? await props.host.subscribe('agent', 'watchRoom', { sessionId: props.sessionId })
         : await props.host.subscribe('agent', 'watch', {
             sessionId: props.sessionId,
             after: 0,
           });
-      if (!alive) {
-        await opened.close();
+      opened = sub;
+      if (!alive || generation !== startGeneration) {
+        await sub.close().catch(() => {});
+        opened = null;
         return;
       }
-      stream = opened;
-      const first = await opened.next();
-      if (!alive) return;
+      stream = sub;
+      const first = await sub.next();
+      if (!alive || generation !== startGeneration) return;
       if (first === null)
         throw immediateRetry
           ? new Error('client subscription cancelled')
@@ -2163,7 +2171,7 @@ export function RoomTimeline(props: {
           return reconcileWatch(first);
         }
         const saved = !initialScrollDone ? await loadRoomReadingPosition(props.sessionId) : null;
-        if (!alive) return true;
+        if (!alive || generation !== startGeneration) return true;
         if (saved) {
           pendingRestore = saved;
           atEnd.set(false);
@@ -2224,19 +2232,22 @@ export function RoomTimeline(props: {
         };
         // Knowing the visit's read position before the first layout keeps the tail from flashing.
         const [page] = await Promise.all([loadInitialPage(), loadState(), boundaryReady]);
-        if (!alive) return true;
+        if (!alive || generation !== startGeneration) return true;
         if (!pendingRestore) initialScrollDone = true;
         publish(page, 'replace');
         watchState.revision = first.revision;
         await settleVisitLocked();
         return true;
       });
-      if (!initialOk && alive) throw new Error(tr('Live updates ended.'));
-      if (!alive) return;
+      if (!initialOk && alive && generation === startGeneration)
+        throw new Error(tr('Live updates ended.'));
+      if (!alive || generation !== startGeneration) return;
+      error.set('');
+      streamBroken.set(false);
       reconnectBackoff = 1000;
       for (;;) {
-        const update = await opened.next();
-        if (!alive) break;
+        const update = await sub.next();
+        if (!alive || generation !== startGeneration) break;
         if (update === null)
           throw immediateRetry
             ? new Error('client subscription cancelled')
@@ -2250,11 +2261,12 @@ export function RoomTimeline(props: {
             }
           }
           const ok = await runTimeline(() => reconcileWatch(update));
-          if (!ok && alive) throw new Error(tr('Live updates ended.'));
+          if (!ok && alive && generation === startGeneration)
+            throw new Error(tr('Live updates ended.'));
         }
       }
     } catch (reason) {
-      if (alive) {
+      if (alive && generation === startGeneration) {
         if (immediateRetry && isObservationCancelled(reason)) {
           immediateRetry = false;
           retryNow = true;
@@ -2266,14 +2278,22 @@ export function RoomTimeline(props: {
           const waitMs = reconnectBackoff;
           reconnectBackoff = Math.min(reconnectBackoff * 2, 10_000);
           reconnectTimer = setTimeout(() => {
-            if (alive) void start(true);
+            if (alive && generation === startGeneration) {
+              void start(true, { keepError: true });
+            }
           }, waitMs);
         }
       }
     } finally {
-      await closeStream();
+      if (generation === startGeneration) {
+        await closeStream();
+      } else if (opened) {
+        await opened.close().catch(() => {});
+      }
     }
-    if (retryNow && alive) void start(true);
+    if (retryNow && alive && generation === startGeneration) {
+      void start(true, { keepError: true });
+    }
   };
   void start();
 
