@@ -804,10 +804,10 @@ impl Projects {
         drop(snapshots);
         Ok(self.with_tool_providers(composed))
     }
-    /// Every server connection in this file layer and its parent file layers is usable,
-    /// and none of those layers has been superseded under its revision.
-    /// Installation servers below them change only by reactivation.
-    fn layers_available(&self, catalog: &Arc<Catalog>) -> bool {
+    /// Every server connection in this file layer and its parent file layers is usable
+    /// with the tools captured here, and none of those layers has been superseded under
+    /// its revision. Installation servers below them change only by reactivation.
+    fn layers_current(&self, catalog: &Arc<Catalog>) -> bool {
         let snapshots = self.snapshots.read().expect("MCP snapshots");
         let mut layer = Self::strip_plugin_overlay(catalog);
         while !Arc::ptr_eq(layer, &self.base) {
@@ -819,7 +819,7 @@ impl Projects {
             else {
                 return false;
             };
-            if !snapshot.servers.as_ref().is_none_or(Servers::available) {
+            if !snapshot.servers.as_ref().is_none_or(Servers::current) {
                 return false;
             }
             let Some(parent) = layer._parent.as_ref() else {
@@ -970,7 +970,7 @@ impl Projects {
             return Ok(Prepared::Ready(catalog));
         }
         if let Ok(catalog) = self.raw_catalog(Some(&proposal.revision))
-            && self.layers_available(&catalog)
+            && self.layers_current(&catalog)
         {
             self.publish_cached(&proposal, &catalog, proposal.epoch)
                 .await?;
@@ -1133,10 +1133,10 @@ impl Projects {
                     owner.verify_proposal_still_valid(&proposal).await?;
                     checked_epoch = current_epoch;
                 }
-                // A cached layer with a retired connection is reopened under the same
-                // revision. Its servers that are still connected keep their connection.
+                // A cached layer with a retired connection or changed tools is reopened under
+                // the same revision. Its servers that are still connected keep their connection.
                 if let Ok(catalog) = owner.raw_catalog(Some(&proposal.revision))
-                    && owner.layers_available(&catalog)
+                    && owner.layers_current(&catalog)
                 {
                     owner
                         .publish_cached(&proposal, &catalog, checked_epoch)
@@ -1172,7 +1172,7 @@ impl Projects {
                 let global = if proposal.global.path.is_none() {
                     owner.base.clone()
                 } else if let Some((_, catalog)) = &previous_global
-                    && owner.layers_available(catalog)
+                    && owner.layers_current(catalog)
                 {
                     catalog.clone()
                 } else {

@@ -800,6 +800,85 @@ async fn run_reuses_service_host_and_keeps_a_pending_permission_until_stopped() 
     let _ = drain.join();
 }
 
+/// A stdio MCP server whose `grow` tool adds the tool `grown` and announces the change.
+const GROWING_MCP_SERVER: &str = r#"
+require('fs').appendFileSync(process.argv[1], 'started\n');
+const tools = ['grow'];
+const send = (message) => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
+require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    const { protocolVersion } = params;
+    const capabilities = { tools: { listChanged: true } };
+    const serverInfo = { name: 'growing', version: '1' };
+    send({ id, result: { protocolVersion, capabilities, serverInfo } });
+  } else if (method === 'tools/list') {
+    send({ id, result: { tools: tools.map((name) => ({ name, inputSchema: { type: 'object' } })) } });
+  } else if (method === 'tools/call') {
+    if (params.name === 'grow') {
+      tools.push('grown');
+      send({ method: 'notifications/tools/list_changed' });
+    }
+    send({ id, result: { content: [{ type: 'text', text: `${params.name} answered` }] } });
+  }
+});
+"#;
+
+#[tokio::test]
+async fn run_keeps_the_mcp_server_that_changes_its_tools() {
+    let mock = start_mock_ai(|req, _| {
+        let answer = req
+            .messages
+            .iter()
+            .rfind(|message| matches!(message.role, NormalizedRole::Tool));
+        let (plan, finish) = match answer {
+            Some(answer) => (TurnPlan::new().push_text(&answer.text), FinishReason::Stop),
+            None => {
+                let prompt = req.raw_body["messages"].to_string();
+                let tool = if prompt.contains("Call grown") {
+                    "grown"
+                } else {
+                    "grow"
+                };
+                let code = format!("text(await tools.mcp__growing__{tool}({{}}));");
+                (
+                    TurnPlan::new().push_tool_call("call_mcp", "exec", json!({ "code": code })),
+                    FinishReason::ToolCalls,
+                )
+            }
+        };
+        plan.with_usage(Usage::new(100, 20)).finish(finish)
+    })
+    .await;
+
+    let mut env = TestEnv::new();
+    let starts = env.base_dir().join("mcp-starts.txt");
+    std::fs::create_dir_all(env.home.join(".maka")).unwrap();
+    let servers = json!({ "mcpServers": {
+        "growing": { "command": "node", "args": ["-e", GROWING_MCP_SERVER, &starts] }
+    }});
+    std::fs::write(env.home.join(".maka/mcp.json"), servers.to_string()).unwrap();
+    let root = env.init_root("root-mcp", &mock.base_url(), "danger-full-access");
+    let (mut serve_child, drain) = spawn_serve_host(&env, &root);
+
+    for tool in ["grow", "grown"] {
+        let mut cmd = env.maka_command();
+        cmd.args(["run", "--root"])
+            .arg(&root)
+            .arg("--workspace")
+            .arg(&env.workspace)
+            .arg(format!("Call {tool}"));
+        let out = run_cli(cmd, None).await;
+        let answer = text_stdout(&out);
+        assert!(answer.contains(&format!("{tool} answered")), "{answer}");
+    }
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\n");
+
+    assert!(env.retire(&root).status.success());
+    assert!(serve_child.wait().unwrap().success());
+    let _ = drain.join();
+}
+
 #[tokio::test]
 async fn run_wait_reports_the_failure_of_an_ended_run() {
     let mock = start_mock_ai(|_, _| {
