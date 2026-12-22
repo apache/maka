@@ -260,6 +260,34 @@ impl Decoder {
         }
     }
 }
+const STARTUP_EXCERPT_BYTES: usize = 4096;
+
+fn bounded_tail(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(STARTUP_EXCERPT_BYTES);
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    &text[start..]
+}
+
+/// Path on Claude's folder-trust screen. Older Claude Code printed
+/// `Permission Required: Accessing workspace:` above a bare path; newer
+/// versions print `Permission Required: Trust this folder?` above a selector
+/// (`> ` / `❯ `) and path.
+fn trust_screen_path(text: &str) -> Option<&str> {
+    let mut lines = text
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("Permission Required:"));
+    lines.next()?;
+    let line = lines.find(|line| !line.trim().is_empty())?.trim();
+    let path = line
+        .strip_prefix('>')
+        .or_else(|| line.strip_prefix('❯'))
+        .unwrap_or(line)
+        .trim();
+    (!path.is_empty()).then_some(path)
+}
+
 pub(super) fn text(prompt: &str) -> String {
     let mut out = String::with_capacity(prompt.len());
     let mut chars = prompt.chars().peekable();
@@ -311,12 +339,13 @@ fn startup<'a>(text: &str, cwd: &str) -> Result<Startup<'a>, Error> {
         return Err(Error::Invalid("Claude native login is required".into()));
     }
     if lower.contains("yes, i trust this folder") && lower.contains("enter y/n:") {
-        let path = text
-            .split("Permission Required: Accessing workspace:")
-            .nth(1)
-            .and_then(|s| s.lines().find(|line| !line.trim().is_empty()))
-            .map(str::trim);
-        if !path.is_some_and(|shown| same_workspace_path(shown, cwd)) {
+        let Some(shown) = trust_screen_path(text) else {
+            return Err(Error::Invalid(format!(
+                "Claude folder-trust screen not recognized. Recent terminal output:\n{}",
+                bounded_tail(text).trim()
+            )));
+        };
+        if !same_workspace_path(shown, cwd) {
             return Err(Error::Invalid(
                 "Claude requested trust outside this invocation's workspace".into(),
             ));
@@ -578,6 +607,50 @@ mod tests {
         let mut unix_scr = Screen::default();
         unix_dec.push(&mut unix_scr, b"line1\nline2\x1b[1Aignored\x1b[1B tail");
         assert_eq!(unix_scr.after(0), "line1\nline2 tail");
+    }
+
+    #[test]
+    fn startup_answers_both_claude_folder_trust_screen_layouts() {
+        let cwd = if cfg!(windows) {
+            r"C:\Users\Alice\Repo"
+        } else {
+            "/home/alice/repo"
+        };
+        let old = format!(
+            "Permission Required: Accessing workspace:\n{cwd}\nQuick safety check: Is this a project you created or one you trust?\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:"
+        );
+        let new = format!(
+            "Permission Required: Trust this folder?\n> {cwd}\nThis is your home folder, so Yes lasts for this session only.\nFiles here can run code without asking.\nLearn more: https://code.claude.com/docs/en/permissions\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:"
+        );
+        for screen in [old, new.clone(), new.replace("> ", "❯ ")] {
+            assert!(matches!(
+                startup(&screen, cwd).unwrap(),
+                Startup::Answer(b"y\r")
+            ));
+        }
+
+        let outside = format!(
+            "Permission Required: Trust this folder?\n> {}elsewhere\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:",
+            cwd
+        );
+        match startup(&outside, cwd) {
+            Err(Error::Invalid(message)) => {
+                assert_eq!(
+                    message,
+                    "Claude requested trust outside this invocation's workspace"
+                );
+            }
+            _ => panic!("expected workspace-boundary error"),
+        }
+
+        let unparsed = "y. Yes, I trust this folder\nn. No, exit\nEnter y/n:";
+        match startup(unparsed, cwd) {
+            Err(Error::Invalid(message)) => {
+                assert!(message.starts_with("Claude folder-trust screen not recognized"));
+                assert!(message.contains("Recent terminal output:"));
+            }
+            _ => panic!("expected unrecognized-screen error"),
+        }
     }
 
     #[test]
