@@ -366,18 +366,18 @@ enum Candidate {
     Batch(PathBuf),
 }
 
-fn configured_search_path(config: &NativeCommand) -> Option<std::ffi::OsString> {
+fn configured_env(config: &NativeCommand, name: &str) -> Option<std::ffi::OsString> {
     #[cfg(windows)]
-    let configured_path = config
+    let configured = config
         .env
         .iter()
-        .rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .rfind(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value);
     #[cfg(not(windows))]
-    let configured_path = config.env.get("PATH");
-    configured_path
+    let configured = config.env.get(name);
+    configured
         .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"))
+        .or_else(|| std::env::var_os(name))
 }
 
 pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
@@ -424,7 +424,7 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
     } else if executable.components().count() > 1 {
         add_candidates(std::path::Path::new(cwd).join(executable));
     } else {
-        let Some(search) = configured_search_path(config) else {
+        let Some(search) = configured_env(config, "PATH") else {
             return Resolution::Missing;
         };
         for directory in std::env::split_paths(&search) {
@@ -567,7 +567,7 @@ async fn resolve_windows_node_exe(
             return Some(sibling);
         }
     }
-    let search = configured_search_path(config)?;
+    let search = configured_env(config, "PATH")?;
     for directory in std::env::split_paths(&search) {
         if directory.as_os_str().is_empty() {
             continue;
@@ -594,11 +594,31 @@ pub(super) async fn command(
     Ok(resolve(config, cwd).await.require()?.command(cwd))
 }
 
+fn codex_no_proxy(mut exclusions: std::ffi::OsString) -> std::ffi::OsString {
+    if exclusions
+        .to_string_lossy()
+        .split(',')
+        .any(|entry| matches!(entry.trim(), "*" | "127.0.0.1"))
+    {
+        return exclusions;
+    }
+    if !exclusions.is_empty() {
+        exclusions.push(",");
+    }
+    exclusions.push("127.0.0.1");
+    exclusions
+}
+
 async fn foreground_codex(
     config: &NativeCommand,
     cwd: &str,
 ) -> Result<maka_process::Command, Error> {
     let mut command = command(config, cwd).await?;
+    // Codex can proxy the Host MCP handshake even with a Windows 127.* bypass rule.
+    let exclusions = configured_env(config, "NO_PROXY")
+        .or_else(|| configured_env(config, "no_proxy"))
+        .unwrap_or_default();
+    command.env("NO_PROXY", codex_no_proxy(exclusions));
     command.args(["app-server", "--listen", "stdio://"]);
     Ok(command)
 }
@@ -1766,6 +1786,21 @@ pub(super) fn string<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, Err
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::Invalid(format!("Native response missing {pointer}")))
+}
+
+#[test]
+fn codex_preserves_proxy_exclusions_and_bypasses_host_mcp_idempotently() {
+    for (original, expected) in [
+        ("", "127.0.0.1"),
+        ("example.org,10.0.0.0/8", "example.org,10.0.0.0/8,127.0.0.1"),
+        ("127.0.0.10", "127.0.0.10,127.0.0.1"),
+        ("example.org, 127.0.0.1 ", "example.org, 127.0.0.1 "),
+        ("*", "*"),
+    ] {
+        let exclusions = codex_no_proxy(original.into());
+        assert_eq!(exclusions, expected);
+        assert_eq!(codex_no_proxy(exclusions), expected);
+    }
 }
 
 #[cfg(all(test, windows))]
