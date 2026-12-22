@@ -514,6 +514,16 @@ export interface ImageStyle extends ViewStyle {
   imageRendering?: "auto" | "pixelated";
 }
 
+/** Per-VM resource limits for a `<PluginSurface>` sandbox. */
+export interface PluginSurfaceLimits {
+  /** QuickJS heap limit, in MiB (default 64, clamped 4..=256). */
+  heapMb?: number;
+  /** QuickJS stack limit, in KiB (default 512, clamped 64..=2048). */
+  stackKb?: number;
+  /** Per-call and load CPU budget, in milliseconds (clamped 10..=5000). */
+  cpuBudgetMs?: number;
+}
+
 /** A position, in points (`nsh_core::geometry::Point`). */
 export interface Point {
   x: number;
@@ -1645,7 +1655,7 @@ export interface ShaderFillHostProps {
   frameRate?: number;
   /** The device refused this fill's pipeline. Fires once for the current source. */
   onError?: (e: { message: string }) => void;
-  /** The first frame for the current source was drawn. Fires once for each source; not after a refusal (`onError`). */
+  /** The first frame for the current source was drawn, or the plugin surface finished loading its source. */
   onReady?: () => void;
 }
 
@@ -1669,6 +1679,24 @@ export interface OverlayHostProps {
   onCancel?: () => void;
   /** The core placed the overlay (again: the anchor moved, the overlay changed size, it went to the other side). */
   onPosition?: (e: OverlayPosition) => void;
+}
+
+/** The props of `<PluginSurface>`. */
+export interface PluginSurfaceHostProps {
+  /** JS source code compiled locally inside the guest sandbox. */
+  source?: string;
+  /** Optional 64-hex SHA-256 digest (optional `sha256:` prefix); when non-empty, verified against `source` and used for local compilation caching. */
+  contentHash?: string;
+  /** Per-VM memory, stack, and CPU time ceilings. */
+  limits?: PluginSurfaceLimits;
+  /** The plugin surface failed to compile, verify, or execute (including memory or CPU budget exhaustion). */
+  onError?: (e: { message: string }) => void;
+  /** The first frame for the current source was drawn, or the plugin surface finished loading its source. */
+  onReady?: () => void;
+  /** The plugin surface called `SpaceBridge.postMessage(data)`. */
+  onMessage?: (data: unknown) => void;
+  /** The plugin surface called `SpaceBridge.postBinary(bytes)`. */
+  onBinary?: (bytes: Uint8Array) => void;
 }
 
 /** A finger of a touch event (points). */
@@ -1875,4 +1903,32 @@ export interface VideoRef extends ViewRef {
 export interface NativeComponentRef extends ViewRef {
   /** Calls command `name` of a registered native component (`nativeComponent` of `nsh`) with `args` (any JSON value). */
   command(name: string, args?: unknown): void;
+}
+
+/** A `<PluginSurface>`'s ref. */
+export interface PluginSurfaceRef extends ViewRef {
+  /** `WebView`: sends `data` to the page (a `message` event on `window`). */
+  postMessage(data: string): void;
+  /** `PluginSurface`: sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding. */
+  postBinary(bytes: Uint8Array): void;
+}
+
+/** A `<PluginSurface>`'s ref. */
+export interface PluginSurfaceRef extends ViewRef {
+  /** Sends a JSON-compatible message to the plugin's `SpaceBridge.onMessage` listeners. */
+  postMessage(data: unknown): void;
+  /** Sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding. */
+  postBinary(bytes: Uint8Array): void;
+}
+
+/** Minimal controlled bridge injected as `globalThis.SpaceBridge` inside a `<PluginSurface>` sandbox. */
+export interface SpaceBridge {
+  /** Sends a JSON-compatible control message to the host `<PluginSurface>`'s `onMessage` callback. */
+  postMessage(data: unknown): void;
+  /** Sends raw binary bytes to the host `<PluginSurface>`'s `onBinary` callback without JSON encoding. */
+  postBinary(bytes: Uint8Array | ArrayBuffer): void;
+  /** Registers a listener for host messages and returns an unsubscribe function. */
+  onMessage(handler: (data: unknown) => void): () => void;
+  /** Registers a listener for host binary frames and returns an unsubscribe function. */
+  onBinary(handler: (bytes: Uint8Array) => void): () => void;
 }

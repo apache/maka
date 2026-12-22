@@ -779,6 +779,14 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
             "`Video`: captures a PNG frame (at `time` seconds on macOS/iOS/Web, or the currently decoded frame on Windows/Linux/Android) and reports it to `onFrameCapture`."
         ),
     ),
+    (
+        "postBinary",
+        1,
+        decl!("(bytes: Uint8Array): void"),
+        decl!(
+            "`PluginSurface`: sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding."
+        ),
+    ),
 ];
 
 /// A node method: `this` is the node, data the method's name.
@@ -806,6 +814,63 @@ unsafe extern "C" fn node_method(
     let Some(id) = node_id(cx, this) else {
         return throw_type(cx, "nsh: not a node");
     };
+    if name == "postMessage" && node_tag(cx, this) == Some(Tag::PluginSurface) {
+        let a0 = arg(argc, argv, 0);
+        let json = unsafe {
+            let js_cx = Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx));
+            let val = Value::from_raw(js_cx, qjs::JS_DupValue(cx, a0));
+            crate::protocol::to_json(&val)
+        };
+        return match json {
+            Ok(data) => dom(cx)
+                .push(
+                    cx,
+                    Op::Command {
+                        id,
+                        command: nsh_core::Command::PluginMessage(data),
+                    },
+                )
+                .err()
+                .unwrap_or(UNDEFINED),
+            Err(rquickjs::Error::Exception) => qjs::JS_EXCEPTION,
+            Err(e) => throw_type(cx, &format!("nsh: postMessage: {e}")),
+        };
+    }
+    if name == "postBinary" {
+        let a0 = arg(argc, argv, 0);
+        let bytes = match crate::web::js::buffer_source_bounded(
+            cx,
+            a0,
+            nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES,
+        ) {
+            None => {
+                return throw_type(
+                    cx,
+                    "nsh: postBinary: expected a Uint8Array, ArrayBufferView, or ArrayBuffer",
+                );
+            }
+            Some(Err(len)) => {
+                return throw_type(
+                    cx,
+                    &format!(
+                        "nsh: postBinary: frame of {len} bytes exceeds limit of {} bytes",
+                        nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES
+                    ),
+                );
+            }
+            Some(Ok(bytes)) => bytes,
+        };
+        return dom(cx)
+            .push(
+                cx,
+                Op::Command {
+                    id,
+                    command: nsh_core::Command::PluginBinary(bytes),
+                },
+            )
+            .err()
+            .unwrap_or(UNDEFINED);
+    }
     if name == "measure" {
         return crate::components::measure(cx, id);
     }
@@ -6261,11 +6326,36 @@ pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Optio
             unsafe { qjs::JS_FreeValue(cx, v) };
         }
     }
+    // A `<PluginSurface>` detached in the live JS DOM (even before its queued
+    // `Op::Remove` is committed to `Core`) must not receive stale bridge or
+    // lifecycle events while JS still holds a `ref`.
+    if matches!(
+        event,
+        EventKind::Message | EventKind::Binary | EventKind::Ready | EventKind::Error
+    ) && unsafe { (*p).tag == Some(Tag::PluginSurface) && !is_connected_to_root(p) }
+    {
+        return None;
+    }
     // SAFETY: live node data; a dup of the handler.
     unsafe { &(*p).handlers }
         .iter()
         .find(|&&(e, _)| e == event)
         .map(|&(_, h)| unsafe { qjs::JS_DupValue(cx, h) })
+}
+
+/// Whether `node` is currently connected to `ROOT_ID` in the live JS DOM.
+///
+/// # Safety
+/// `node` must be a live node pointer owned by the active JS context.
+unsafe fn is_connected_to_root(mut node: *mut NodeData) -> bool {
+    while !node.is_null() {
+        // SAFETY: live node pointers owned by this JS context.
+        if unsafe { (*node).id } == nsh_core::ROOT_ID {
+            return true;
+        }
+        node = unsafe { (*node).parent_ptr };
+    }
+    false
 }
 
 // --- The primitives as components -----------------------------------------------------

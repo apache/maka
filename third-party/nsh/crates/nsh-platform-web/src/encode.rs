@@ -859,6 +859,7 @@ fn kind_name(kind: ViewKind) -> &'static str {
         ViewKind::WebView => "web",
         ViewKind::Native => "native",
         ViewKind::Video => "video",
+        ViewKind::PluginSurface => "view",
     }
 }
 
@@ -1877,6 +1878,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .num(v.progress_interval_ms)
                     .end();
             }
+            NativeProps::PluginSurface(_) => {}
         },
         MountItem::Command { id, command } => encode_command(out, *id, command),
         MountItem::Component { id, name } => out.item("comp").num(*id).str(name).end(),

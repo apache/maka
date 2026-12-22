@@ -1197,7 +1197,12 @@ impl RootView {
             environment: self.environment(),
             header_heights: header_heights(mtm),
             limits: self.ivars().options.limits,
-            ui_sets: crate::ui_sets(),
+            ui_sets: self
+                .ivars()
+                .options
+                .ui_sets
+                .clone()
+                .unwrap_or_else(crate::ui_sets),
             runtime: self.ivars().options.runtime.clone(),
             support_dir: self.ivars().options.support_dir.clone(),
             data_dir: None,
@@ -1380,6 +1385,11 @@ pub struct SurfaceOptions {
     /// viewport (true, the default), or all of it
     /// ([`Surface::set_content_culling`]).
     pub content_culling: bool,
+    /// Per-surface UI sets served to this surface's engine (`None` uses the
+    /// process default from `set_ui_sets` / `ui_sets!`). Pass an explicit
+    /// restricted list (e.g. `vec![nsh_base::registry()]`) for sandboxed guest
+    /// surfaces so they never inherit host-private native registries.
+    pub ui_sets: Option<Vec<nsh_core::element::Registry>>,
 }
 
 impl Default for SurfaceOptions {
@@ -1399,6 +1409,7 @@ impl Default for SurfaceOptions {
             fps: false,
             handoff: false,
             content_culling: true,
+            ui_sets: None,
         }
     }
 }

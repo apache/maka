@@ -7865,6 +7865,29 @@ impl<M: TextEngine> Core<M> {
             .is_ok_and(|key| self.nodes[key as usize].mounted_events().contains(event))
     }
 
+    /// Whether `id` is a `<PluginSurface>` node that is currently detached from
+    /// the live tree (for example removed while JS still holds a `ref`). Used
+    /// by the engine to drop stale in-flight bridge/lifecycle events queued
+    /// before `MountItem::Remove` stops the child VM.
+    pub fn is_detached_plugin_surface(&self, id: NodeId) -> bool {
+        let Ok(mut key) = self.key(id) else {
+            return false;
+        };
+        if self.nodes[key as usize].kind != Kind::PluginSurface {
+            return false;
+        }
+        loop {
+            let node = &self.nodes[key as usize];
+            if node.id == crate::ROOT_ID {
+                return false;
+            }
+            if node.parent == NO_KEY {
+                return true;
+            }
+            key = node.parent;
+        }
+    }
+
     /// Whether `id` or an enabled logical ancestor up to its window root
     /// hears a key transition (`KeyDown` or `KeyUp`) or has a capture rule
     /// that is not `None`. Follows the logical tree (`node.parent`), so an

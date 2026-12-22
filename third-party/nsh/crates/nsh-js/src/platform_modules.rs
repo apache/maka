@@ -551,6 +551,25 @@ pub(crate) const VIDEO_TYPES: &str = r#"export interface VideoProps extends Omit
 }
 "#;
 
+/// `nsh`'s `PluginSurface`: an isolated sub-surface running its own sandboxed QuickJS VM.
+pub(crate) const PLUGIN_SURFACE_EXPORTS: &[Item] = &[(
+    "PluginSurface",
+    Export::Value(|cx| dom::host_component(cx, "pluginsurface", false)),
+    Ts::value(
+        "An isolated sub-surface running untrusted JS source in its own sandboxed QuickJS VM; its `ref` has `postMessage(data)` and `postBinary(bytes)`.",
+        "(props: PluginSurfaceProps) => JSX.Element",
+    ),
+)];
+
+/// `PluginSurface`'s types.
+pub(crate) const PLUGIN_SURFACE_TYPES: &str = r#"export type { PluginSurfaceLimits, SpaceBridge };
+
+export interface PluginSurfaceProps extends Omit<ViewProps, "children" | "ref">, PluginSurfaceHostProps {
+  ref?: PluginSurfaceRef | ((node: PluginSurfaceRef) => void);
+  source: string;
+}
+"#;
+
 // --- nsh/native ---------------------------------------------------------------------------
 
 /// `nativeComponent(name, { props, events })`: the component of native

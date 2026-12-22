@@ -1583,6 +1583,7 @@ fn child_clip_rect(
                 | ViewKind::HeaderItem
                 | ViewKind::InputAccessory
                 | ViewKind::WebView
+                | ViewKind::PluginSurface
                 | ViewKind::Video
                 | ViewKind::Native
                 | ViewKind::Input

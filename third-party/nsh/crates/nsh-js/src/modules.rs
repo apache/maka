@@ -456,6 +456,7 @@ const NSH_SOURCES: &[&str] = &[
     "nsh/canvas",
     "nsh/webview",
     "nsh/video",
+    "nsh/plugin_surface",
     "nsh/device",
     "nsh/accessibility",
     "nsh/native",
@@ -561,6 +562,13 @@ pub(crate) const MODULES: &[NativeModule] = &[
         types: decl!(platform_modules::VIDEO_TYPES),
     },
     NativeModule {
+        name: "nsh/plugin_surface",
+        exports: platform_modules::PLUGIN_SURFACE_EXPORTS,
+        also: &[],
+        moved_to: Some("nsh"),
+        types: decl!(platform_modules::PLUGIN_SURFACE_TYPES),
+    },
+    NativeModule {
         name: "nsh/native",
         exports: platform_modules::NATIVE_EXPORTS,
         also: &[],
@@ -664,7 +672,36 @@ enum Made {
 /// The modules a VM (or the bytecode compiler) serves: nsh's own, the
 /// runtime's registries and the host's UI sets, and the chunks of a split
 /// bundle.
+/// Built-in modules physically denied inside a `<PluginSurface>` sandbox.
+const SANDBOX_BLOCKED_MODULES: &[&str] = &[
+    "nsh/desktop",
+    "nsh/extensions",
+    "nsh/mobile",
+    "nsh/web",
+    "nsh/webview",
+    "nsh/native",
+    "nsh/host",
+    "nsh/plugin_surface",
+    "nsh/updater",
+    "os",
+    "process",
+    "fs/promises",
+    "net",
+    "websocket",
+];
+
+/// Exports stripped from `nsh` inside a `<PluginSurface>` sandbox.
+const SANDBOX_BLOCKED_NSH_EXPORTS: &[&str] = &[
+    "Host",
+    "WebView",
+    "PluginSurface",
+    "nativeComponent",
+    "nativeModule",
+    "importModule",
+];
+
 pub(crate) struct ModuleTable {
+    sandboxed: bool,
     registries: Vec<Registry>,
     /// Where the host's UI sets start in `registries` (after the
     /// runtime's).
@@ -730,7 +767,19 @@ impl ChunkCodes {
 
 impl ModuleTable {
     pub(crate) fn new(ui_sets: &[Registry]) -> ModuleTable {
-        let mut registries: Vec<Registry> = nsh_core::runtime::registries().to_vec();
+        Self::build(ui_sets, false)
+    }
+
+    pub(crate) fn new_sandbox(ui_sets: &[Registry]) -> ModuleTable {
+        Self::build(ui_sets, true)
+    }
+
+    fn build(ui_sets: &[Registry], sandboxed: bool) -> ModuleTable {
+        let mut registries: Vec<Registry> = if sandboxed {
+            nsh_core::runtime::sandbox_registries().to_vec()
+        } else {
+            nsh_core::runtime::registries().to_vec()
+        };
         let host = registries.len();
         registries.extend(
             ui_sets
@@ -740,6 +789,7 @@ impl ModuleTable {
                 .cloned(),
         );
         ModuleTable {
+            sandboxed,
             registries,
             host,
             declared: Vec::new(),
@@ -859,8 +909,21 @@ impl ModuleTable {
     /// The table the bytecode compiler links against: nsh's own modules,
     /// the runtime's registries and `ui_sets` by their exports' names.
     pub(crate) fn compiling(ui_sets: &[SetDescription]) -> ModuleTable {
-        let registries = nsh_core::runtime::registries().to_vec();
+        Self::compiling_with(ui_sets, false)
+    }
+
+    pub(crate) fn compiling_sandbox(ui_sets: &[SetDescription]) -> ModuleTable {
+        Self::compiling_with(ui_sets, true)
+    }
+
+    fn compiling_with(ui_sets: &[SetDescription], sandboxed: bool) -> ModuleTable {
+        let registries = if sandboxed {
+            nsh_core::runtime::sandbox_registries().to_vec()
+        } else {
+            nsh_core::runtime::registries().to_vec()
+        };
         ModuleTable {
+            sandboxed,
             // No host sets: `nativeModule` is a run-time call, never an
             // import the compiler links.
             host: registries.len(),
@@ -911,9 +974,12 @@ impl ModuleTable {
 
     /// The exports of module `name`, if it is one.
     fn exports(&self, name: &str) -> Option<Vec<(String, Made)>> {
+        if self.sandboxed && SANDBOX_BLOCKED_MODULES.contains(&name) {
+            return None;
+        }
         let mut out: Vec<(String, Made)> = Vec::new();
         let mut found = false;
-        if name == crate::hot::SPECIFIER {
+        if !self.sandboxed && name == crate::hot::SPECIFIER {
             let own = crate::hot::EXPORTS.iter();
             return Some(own.map(|&(n, e, _)| (n.to_owned(), Made::Own(e))).collect());
         }
@@ -934,6 +1000,7 @@ impl ModuleTable {
             for other in m
                 .also
                 .iter()
+                .filter(|a| !self.sandboxed || !SANDBOX_BLOCKED_MODULES.contains(a))
                 .filter_map(|a| MODULES.iter().find(|o| o.name == *a))
             {
                 out.extend(
@@ -951,6 +1018,9 @@ impl ModuleTable {
         {
             found = true;
             registry_exports(registry, &mut out);
+        }
+        if self.sandboxed && name == "nsh" {
+            out.retain(|(export, _)| !SANDBOX_BLOCKED_NSH_EXPORTS.contains(&export.as_str()));
         }
         reject_value_conflicts(&mut out);
         // nsh's own export wins over a registry's of the same name (it
