@@ -797,7 +797,7 @@ export function createConversationUi(
   };
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
-  let editor: ComposerFocusHandle | undefined;
+  const composerEditor = signal<ComposerFocusHandle | null>(null);
   let focusStageDraft: (() => void) | null = null;
   const composerSession = computed(() => {
     const owner = handle();
@@ -813,7 +813,7 @@ export function createConversationUi(
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
     if (isTouchIdiom()) return;
-    (compactInput ?? editor)?.focus();
+    (compactInput ?? composerEditor())?.focus();
   };
   const browserFocused = signal(false);
   let alive = true;
@@ -2128,6 +2128,7 @@ export function createConversationUi(
     const botId = botSession();
     const owner = handle();
     if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    const editor = composerEditor();
     if (editor?.insertText) {
       void editor
         .insertText(content)
@@ -2168,7 +2169,7 @@ export function createConversationUi(
       },
     });
   };
-  let measureComposerCard: (() => Promise<ComposerDropBounds | null>) | null = null;
+  const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
   const draggedReferenceLabel = signal<string | null>(null);
   effect(() => {
     selected();
@@ -2177,7 +2178,7 @@ export function createConversationUi(
   const referenceTarget: WorkspaceFileDropTarget = {
     async measure() {
       try {
-        return (await measureComposerCard?.()) ?? null;
+        return (await measureComposerCard()?.()) ?? null;
       } catch (reason) {
         report(reason);
         return null;
@@ -2190,7 +2191,7 @@ export function createConversationUi(
         error.set(tr('This file name cannot be inserted as text.'));
         return;
       }
-      void editor?.insertReference?.(fileInvocation(name)).catch(report);
+      void composerEditor()?.insertReference?.(fileInvocation(name)).catch(report);
     },
   };
   const fileDropTarget = () =>
@@ -2199,8 +2200,8 @@ export function createConversationUi(
     !reloading() &&
     !automationsOpen() &&
     composerSession()?.editable() &&
-    editor?.insertReference &&
-    measureComposerCard
+    composerEditor()?.insertReference &&
+    measureComposerCard()
       ? referenceTarget
       : null;
   const openBotWorker = (workerId: string) => {
@@ -2220,6 +2221,7 @@ export function createConversationUi(
       return;
     }
     const token = workerReferenceToken(worker);
+    const editor = composerEditor();
     if (editor?.insertReference) {
       void editor
         .insertReference(token)
@@ -4826,9 +4828,7 @@ export function createConversationUi(
                     dropFiles = drop;
                   }}
                   fileDragging={fileDragging}
-                  measureComposerCard={(measure) => {
-                    measureComposerCard = measure;
-                  }}
+                  measureComposerCard={measureComposerCard.set}
                   dropHighlight={() => {
                     const label = draggedReferenceLabel();
                     if (!label) return null;
@@ -4883,8 +4883,13 @@ export function createConversationUi(
                   shelfStatus={shelfStatus}
                   attach={(node) => {
                     for (const unbind of unbindEditorKeys.splice(0)) unbind();
-                    editor = node;
+                    composerEditor.set(node);
                     bindKeys(node);
+                    cleanup(() => {
+                      if (composerEditor() !== node) return;
+                      composerEditor.set(null);
+                      for (const unbind of unbindEditorKeys.splice(0)) unbind();
+                    });
                   }}
                   commands={composerCommands}
                   role={

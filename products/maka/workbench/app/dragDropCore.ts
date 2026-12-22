@@ -63,6 +63,8 @@ export interface ReorderProjection {
 
 export function pointInRect(point: DragPoint, rect: RectBox, margin = 0): boolean {
   return (
+    rect.width > 0 &&
+    rect.height > 0 &&
     point.pageX >= rect.left - margin &&
     point.pageX <= rect.left + rect.width + margin &&
     point.pageY >= rect.top - margin &&
@@ -95,7 +97,6 @@ export function hitDropTarget<T>(
   let bestPriority = -Infinity;
   let bestArea = Infinity;
   for (const target of targets) {
-    if (target.rect.width <= 0 || target.rect.height <= 0) continue;
     if (!pointInRect(point, target.rect, slop)) continue;
     const priority = target.priority ?? 0;
     const area = target.rect.width * target.rect.height;

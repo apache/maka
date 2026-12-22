@@ -37,6 +37,7 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import { ChangesStudio } from '../ChangesStudio';
 import { hasOpenModalSurface } from '../ModalDialog';
+import type { FileDrag } from '../NativeFileTree';
 import { inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
 import { CurrentDiff } from '../CurrentDiff';
 import { CurrentFile } from '../CurrentFile';
@@ -303,10 +304,11 @@ export function ResourcePane(props: {
       resources.reorderSection({ sessionId, section, targetIndex }),
   });
 
-  const fileDropTarget = () =>
+  const fileDropTarget = computed(() =>
     sessionId && props.docked && !resources.fullscreen() && !resources.blocked()
       ? (props.fileDropTarget?.(sessionId) ?? null)
-      : null;
+      : null,
+  );
   const measureComposer = async (target: WorkspaceFileDropTarget) => {
     const box = await target.measure();
     return box ? { left: box.x, top: box.y, width: box.width, height: box.height } : null;
@@ -324,6 +326,17 @@ export function ResourcePane(props: {
       if (file?.sessionId === sessionId) target.data.insert(file.path);
     },
   });
+  const dragFile: FileDrag | undefined =
+    dragSupported() && props.fileDropTarget
+      ? {
+          enabled: () => fileDropTarget() !== null,
+          handlers: (entry) =>
+            treeDrag.draggableProps(
+              () => entry.id,
+              () => ({ label: entry.label, icon: 'file', disabled: !fileDropTarget() }),
+            ),
+        }
+      : undefined;
   const fileDrop = (tab: ResourceTab | undefined) => {
     if (!tab) return null;
     const file =
@@ -946,18 +959,7 @@ export function ResourcePane(props: {
       {/* Workspace Files Browser */}
       <If when={resources.active() === 'files'}>
         <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
-          <WorkspaceFiles
-            model={resources.files}
-            dragFile={
-              dragSupported() && fileDropTarget()
-                ? (entry) =>
-                    treeDrag.draggableProps(
-                      () => entry.id,
-                      () => ({ label: entry.label, icon: 'file', disabled: !fileDropTarget() }),
-                    )
-                : undefined
-            }
-          />
+          <WorkspaceFiles model={resources.files} dragFile={dragFile} />
         </View>
       </If>
 

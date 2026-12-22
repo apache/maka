@@ -361,7 +361,7 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
     if (!track) return Promise.resolve(null);
     return Promise.all([
       track.measure().catch(() => null),
-      options.measureDropTarget?.(dragged),
+      options.measureDropTarget?.(dragged).catch(() => null),
       ...order.map((id) => {
         const node = slotRefs.get(id);
         return node
@@ -404,10 +404,10 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
     alongMargin: options.alongMargin,
     crossMargin: options.crossMargin,
     onDrop: options.onDrop,
-    onChange: (next) => state.set(next),
-    onCommit: (id, targetIndex) => {
-      icon.set(undefined);
-      options.onCommit(id, targetIndex);
+    onCommit: options.onCommit,
+    onChange: (next) => {
+      if (!next) icon.set(undefined);
+      state.set(next);
     },
   });
 
@@ -430,7 +430,6 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   const cancel = () => {
     activeOwner = null;
     invalidateScheduled = false;
-    icon.set(undefined);
     core.cancel();
   };
 

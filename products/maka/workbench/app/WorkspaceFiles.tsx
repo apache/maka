@@ -17,19 +17,16 @@
  * under the License.
  */
 
-import { Text, type TouchProps, View } from 'nsh';
-import { Input, type TreeEntry } from 'nsh/base';
+import { Text, View } from 'nsh';
+import { Input } from 'nsh/base';
 import { InlineCallout, RegionEmptyError } from './Feedback';
-import { NativeFileTree } from './NativeFileTree';
+import { type FileDrag, NativeFileTree } from './NativeFileTree';
 import { Icon } from './Icon';
 import { Button, C, captionTextStyle, quietFocusStyle, quietHoverStyle } from './ui';
 import { tr } from './locale';
 import type { WorkspaceFilesModel } from './workspaceFileState';
 
-export function WorkspaceFiles(props: {
-  model: WorkspaceFilesModel;
-  dragFile?(entry: TreeEntry): TouchProps;
-}) {
+export function WorkspaceFiles(props: { model: WorkspaceFilesModel; dragFile?: FileDrag }) {
   const model = props.model;
   const status = () =>
     model.error() ||

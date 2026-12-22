@@ -36,6 +36,11 @@ import { fileIcon } from './pierreIcons.js';
 import { C, DisclosureChevron, floatingStyle, focusRingColor, fontSizes, stateLayer } from './ui';
 import { Icon } from './Icon';
 
+export interface FileDrag {
+  enabled(): boolean;
+  handlers(entry: TreeEntry): TouchProps;
+}
+
 export function NativeFileTree(props: {
   label: string;
   items: TreeItem[];
@@ -45,7 +50,7 @@ export function NativeFileTree(props: {
   demand?(id: string): void;
   detail?(id: string): JSX.Element;
   actions?(entry: TreeEntry): FileActions;
-  dragFile?(entry: TreeEntry): TouchProps;
+  dragFile?: FileDrag;
   selected?: string;
 }) {
   const open = computed(() => new Set(props.expanded));
@@ -68,15 +73,15 @@ export function NativeFileTree(props: {
       renderItem={(entry) => {
         const more = entry.id.startsWith('more:');
         const image = !entry.folder && !more ? fileIcon(entry.label) : undefined;
-        const drag =
-          !entry.folder && !entry.disabled && !more ? props.dragFile?.(entry) : undefined;
+        const drag = !entry.folder && !entry.disabled && !more ? props.dragFile : undefined;
+        const handlers = drag?.handlers(entry);
         const row = (
           <View
-            {...drag}
+            {...handlers}
             onLayout={more ? () => props.demand?.(entry.id) : undefined}
             style={{
               height: 28,
-              cursor: drag ? 'grab' : undefined,
+              cursor: drag?.enabled() ? 'grab' : undefined,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 5,
