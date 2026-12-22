@@ -111,7 +111,7 @@ fn visible_rect(hwnd: HWND) -> Option<RECT> {
 }
 
 /// What `hwnd`'s rectangle `rect` takes beyond its visible edge now.
-fn margins(hwnd: HWND, rect: RECT) -> Margins {
+pub(crate) fn margins(hwnd: HWND, rect: RECT) -> Margins {
     if window::is_full_screen(hwnd) {
         return (0, 0, 0, 0);
     }
@@ -134,7 +134,7 @@ fn margins(hwnd: HWND, rect: RECT) -> Margins {
 }
 
 /// The work area of the monitor `hwnd` is on, in pixels.
-fn work_area_of(hwnd: HWND) -> Option<RECT> {
+pub(crate) fn work_area_of(hwnd: HWND) -> Option<RECT> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
