@@ -45,12 +45,25 @@ import {
   fontSizes,
   fontWeights,
   lineWidth,
+  motion,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   textTooltip,
 } from './ui';
+
+/**
+ * Shared enter/exit classes for modal dialogs and full-screen overlays.
+ * Card scales 0.96 -> 1 with opacity (250ms in / 150ms out); empty on terminal.
+ */
+export function dialogMotionProps(): { startingClass?: string; endingClass?: string } {
+  if (platform.idiom === 'terminal') return {};
+  return {
+    startingClass: `opacity-0 scale-[${motion.scaleModal}]`,
+    endingClass: `opacity-0 scale-[${motion.scaleModal}] duration-${motion.overlayExit}`,
+  };
+}
 
 const OPEN_MODAL_SURFACES_KEY = Symbol.for('maka.workbench.openModalSurfaces');
 type GlobalWithOpenModals = typeof globalThis & { [OPEN_MODAL_SURFACES_KEY]?: Signal<number> };
@@ -69,8 +82,8 @@ export const hasOpenModalSurface = (insideDialog = false) =>
 export function WindowDialog(
   props: DialogProps & { startingClass?: string; endingClass?: string },
 ) {
-  const [motion, dialog] = split(props, ['startingClass', 'endingClass']);
-  if (motion.startingClass == null && motion.endingClass == null) {
+  const [anim, dialog] = split(props, ['startingClass', 'endingClass']);
+  if (anim.startingClass == null && anim.endingClass == null) {
     return (
       <If when={props.open !== false}>
         <MountedDialog {...dialog} />
@@ -87,6 +100,7 @@ export function WindowDialog(
     'backdropStyle',
     'backdropTestID',
     'onOpenChange',
+    'onClose',
   ]);
   const phase = signal<'open' | 'closing' | 'closed'>('closed');
   const close = () => {
@@ -124,9 +138,11 @@ export function WindowDialog(
         <If when={body.backdropClass != null || body.backdropStyle != null}>
           <Presence
             when={phase() === 'open'}
-            class="absolute inset-0 transition-opacity duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]"
-            startingClass={motion.startingClass == null ? undefined : 'opacity-0'}
-            endingClass={motion.endingClass == null ? undefined : 'opacity-0 duration-150'}
+            class={`absolute inset-0 transition-opacity duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)]`}
+            startingClass={anim.startingClass == null ? undefined : 'opacity-0'}
+            endingClass={
+              anim.endingClass == null ? undefined : `opacity-0 duration-${motion.overlayExit}`
+            }
           >
             <View
               testID={body.backdropTestID}
@@ -140,12 +156,15 @@ export function WindowDialog(
         </If>
         <Presence
           when={phase() === 'open'}
-          class={`transition-[opacity,transform] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] ${body.class ?? ''}`}
+          class={`transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] ${body.class ?? ''}`}
           style={body.style}
-          startingClass={motion.startingClass}
-          endingClass={motion.endingClass}
+          startingClass={anim.startingClass}
+          endingClass={anim.endingClass}
           onClose={() => {
-            if (phase() === 'closing') phase.set('closed');
+            if (phase() === 'closing') {
+              phase.set('closed');
+              body.onClose?.();
+            }
           }}
         >
           {body.children}
@@ -184,7 +203,9 @@ export function ModalDialog(props: {
   launcher?: boolean;
   /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to `Boolean(props.launcher)`; opt in explicitly for read-only/browse modals so form and alert dialogs stay protected. Opting in also leaves the first control unfocused on opening: it is `DialogClose`, and `Enter` would press it. */
   dismissOnBackdrop?: boolean;
+  backdropTestID?: string;
   onOpen?(): void;
+  onClose?(): void;
   onCancel(): void;
   style?: ViewStyle;
   /** In the modal's scope but outside the card: menus its rows open. */
@@ -194,12 +215,12 @@ export function ModalDialog(props: {
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   const dismissOnBackdrop = () => props.dismissOnBackdrop ?? Boolean(props.launcher);
+  const terminal = platform.idiom === 'terminal';
   return (
     <WindowDialog
       open={props.open}
-      startingClass={props.open === undefined ? undefined : 'opacity-0'}
-      endingClass={props.open === undefined ? undefined : 'opacity-0 duration-150'}
-      animation="none"
+      {...dialogMotionProps()}
+      class={props.launcher ? 'origin-top' : undefined}
       role={props.role}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityDescription={props.accessibilityDescription}
@@ -208,10 +229,13 @@ export function ModalDialog(props: {
       closeOnBackdropPress={false}
       closeOnSwipe={false}
       onOpen={props.onOpen}
-      onCancel={props.onCancel}
-      backdropStyle={
-        dismissOnBackdrop() || props.open !== undefined ? { backgroundColor: C.scrim } : undefined
-      }
+      onClose={props.onClose}
+      onCancel={({ reason }) => {
+        if (!dismissOnBackdrop() && reason === 'backdropPress') return;
+        props.onCancel();
+      }}
+      backdropTestID={props.backdropTestID}
+      backdropStyle={!terminal || dismissOnBackdrop() ? { backgroundColor: C.scrim } : undefined}
       style={{
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
@@ -223,11 +247,9 @@ export function ModalDialog(props: {
           (props.launcher && windowSize().height >= 480
             ? Math.round(windowSize().height / 8)
             : dialogTop(16)) + insets().top,
-        ...(dismissOnBackdrop()
+        ...(!terminal || dismissOnBackdrop()
           ? { pointerEvents: 'box-none' }
-          : props.open === undefined
-            ? { backgroundColor: C.scrim }
-            : {}),
+          : { backgroundColor: C.scrim }),
       }}
     >
       <View

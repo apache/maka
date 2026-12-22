@@ -41,7 +41,7 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
 } from 'nsh/base';
-import { C, floatingElevation, lineWidth, radius } from './ui';
+import { C, dropdownMotionProps, floatingElevation, lineWidth, radius } from './ui';
 import { tr } from './locale';
 import { dialogTop, ownTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, topChromeBar } from './chrome';
 import {
@@ -61,7 +61,7 @@ import {
   sidePaneRoomWidth,
   WORKBENCH_CELL,
 } from './sideCardLayout';
-import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
+import { dialogMotionProps, hasOpenModalSurface, WindowDialog } from './ModalDialog';
 import {
   createHoldRegistry,
   createSidebarHoverCore,
@@ -155,12 +155,16 @@ export function holdSidebarHover(active: () => boolean) {
 
 /** `Popover` that automatically holds a floating hover-peek sidebar open while open. */
 export function Popover(props: Parameters<typeof BasePopover>[0]) {
-  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BasePopover {...props} />;
+  const motion = () => dropdownMotionProps(props.placement ?? 'bottom', props.align ?? 'start');
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) {
+    return <BasePopover {...motion()} {...props} />;
+  }
   const [own, rest] = split(props, ['onOpenChange']);
   const open = signal(Boolean(rest.defaultOpen));
   holdSidebarHover(() => rest.open ?? open());
   return (
     <BasePopover
+      {...motion()}
       {...rest}
       onOpenChange={(event) => {
         open.set(event.open);
@@ -172,12 +176,16 @@ export function Popover(props: Parameters<typeof BasePopover>[0]) {
 
 /** `Menu` that automatically holds a floating hover-peek sidebar open while open. */
 export function Menu(props: Parameters<typeof BaseMenu>[0]) {
-  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseMenu {...props} />;
+  const motion = () => dropdownMotionProps(props.placement ?? 'bottom', props.align ?? 'start');
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) {
+    return <BaseMenu {...motion()} {...props} />;
+  }
   const [own, rest] = split(props, ['onOpenChange']);
   const open = signal(Boolean(rest.defaultOpen));
   holdSidebarHover(() => rest.open ?? open());
   return (
     <BaseMenu
+      {...motion()}
       {...rest}
       onOpenChange={(event) => {
         open.set(event.open);
@@ -189,12 +197,16 @@ export function Menu(props: Parameters<typeof BaseMenu>[0]) {
 
 /** `ContextMenu` that automatically holds a floating hover-peek sidebar open while open. */
 export function ContextMenu(props: Parameters<typeof BaseContextMenu>[0]) {
-  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseContextMenu {...props} />;
+  const motion = () => dropdownMotionProps('bottom', 'start');
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) {
+    return <BaseContextMenu {...motion()} {...props} />;
+  }
   const [own, rest] = split(props, ['onOpenChange']);
   const open = signal(false);
   holdSidebarHover(() => rest.open ?? open());
   return (
     <BaseContextMenu
+      {...motion()}
       {...rest}
       onOpenChange={(event) => {
         open.set(event.open);
@@ -567,25 +579,27 @@ export function Workbench(props: {
           </View>
         </SidebarHoverHoldProvider>
       </If>
-      <If when={props.previewDialog()}>
-        <WindowDialog
-          animation="none"
-          closeOnEscape={false}
-          closeOnBackdropPress={false}
-          closeOnSwipe={false}
-          onCancel={inputAction(props.closePreview, null)}
-          style={{
-            flex: 1,
-            paddingTop: dialogTop(8) + insets().top,
-            paddingLeft: 8 + insets().left,
-            paddingRight: 8 + insets().right,
-            paddingBottom: 8 + bottomInset(),
-            backgroundColor: C.scrim,
-          }}
-        >
-          {props.preview(false)}
-        </WindowDialog>
-      </If>
+      <WindowDialog
+        open={props.previewDialog()}
+        {...dialogMotionProps()}
+        closeOnEscape={false}
+        closeOnBackdropPress={false}
+        closeOnSwipe={false}
+        onCancel={({ reason }) => {
+          if (reason !== 'backdropPress') inputAction(props.closePreview, null)();
+        }}
+        backdropStyle={platform.idiom === 'terminal' ? undefined : { backgroundColor: C.scrim }}
+        style={{
+          flex: 1,
+          paddingTop: dialogTop(8) + insets().top,
+          paddingLeft: 8 + insets().left,
+          paddingRight: 8 + insets().right,
+          paddingBottom: 8 + bottomInset(),
+          ...(platform.idiom === 'terminal' ? { backgroundColor: C.scrim } : {}),
+        }}
+      >
+        {props.preview(false)}
+      </WindowDialog>
     </View>
   );
 }

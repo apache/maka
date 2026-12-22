@@ -91,7 +91,6 @@ import {
   captionTextStyle,
   controlStyle,
   controlDisabledStyle,
-  interactiveTransition,
   quietActiveStyle,
   radius,
   selectedRowStyle,
@@ -376,7 +375,6 @@ export function ModelSettings(props: {
                 selectedStyle={selectedRowStyle()}
                 onPress={() => jump(row())}
                 style={{
-                  ...interactiveTransition(),
                   paddingHorizontal: 8,
                   paddingVertical: 6,
                   borderRadius: terminal ? 0 : radius(8),
@@ -553,7 +551,6 @@ export function ModelSettings(props: {
       onPress={inputAction(close, null)}
       style={{
         ...controlStyle(),
-        ...interactiveTransition(),
         ...(terminal
           ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
           : { paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius(8) }),
@@ -595,7 +592,6 @@ export function ModelSettings(props: {
           })}
           style={{
             ...controlStyle(),
-            ...interactiveTransition(),
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'flex-start',
@@ -809,7 +805,6 @@ export function ModelSettings(props: {
                 onPress={inputAction(back, backAction())}
                 style={{
                   ...iconButton(),
-                  ...interactiveTransition(),
                   marginLeft: terminal ? 0 : -8,
                 }}
               >

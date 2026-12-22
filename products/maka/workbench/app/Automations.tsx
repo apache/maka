@@ -98,6 +98,7 @@ import {
   codeTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontSizes,
   fontWeights,
@@ -534,6 +535,7 @@ function SessionPicker(props: {
     <FieldLabel label={tr('Target conversation')} error={props.error}>
       <Popover
         open={open()}
+        {...dropdownMotionProps()}
         onOpenChange={({ open: next }) => {
           open.set(next);
           if (!next) query.set('');
@@ -733,6 +735,7 @@ function TimeZonePicker(props: {
           align="start"
           offset={4}
           margin={8}
+          {...dropdownMotionProps('bottom', 'start')}
           popupStyle={{ ...floatingStyle(), width: 300, maxHeight: 300, padding: 8, gap: 6 }}
           trigger={
             <Button

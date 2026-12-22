@@ -52,8 +52,8 @@ import { isInvitationOnly } from './RoomInviteCard';
 import { formatGuestAgentName } from './roomMessage';
 import { UserMessageBody } from './UserMessageBody';
 import {
-  durations,
-  easeOut,
+  dropdownMotionProps,
+  motion,
   chatBodyTextStyle,
   C,
   captionTextStyle,
@@ -734,6 +734,7 @@ export function MessageRow({
           <ContextMenu
             offset={4}
             margin={8}
+            {...dropdownMotionProps()}
             popupStyle={floatingStyle()}
             onOpenChange={({ open }) => selection.holdForMenu(open)}
             trigger={trigger}
@@ -798,7 +799,7 @@ export function MessageRow({
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+                          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
                           : undefined
                       }
                       style={{
@@ -1109,7 +1110,7 @@ export function MessageRow({
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+                          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
                           : undefined
                       }
                       style={{

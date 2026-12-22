@@ -55,8 +55,11 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   filledActiveStyle,
+  dropdownMotionProps,
   filledHoverStyle,
   floatingStyle,
+  motion,
+  tooltipMotionProps,
   fontWeights,
   lineWidth,
   menuRowHoverStyle,
@@ -302,7 +305,12 @@ export function BotWorkerPills(props: {
                 disabled={disabled()}
                 accessibilityLabel={accessibleLabel()}
                 tooltip={
-                  <Tooltip disabled={dragActive()} placement="top" style={richTooltipStyle()}>
+                  <Tooltip
+                    disabled={dragActive()}
+                    placement="top"
+                    {...tooltipMotionProps('top')}
+                    style={richTooltipStyle()}
+                  >
                     <View style={{ gap: 2 }}>
                       <Text
                         style={[
@@ -483,7 +491,12 @@ export function BotWorkerPills(props: {
                 focusable
                 accessibilityLabel={workerLabel(worker(), tr)}
                 tooltip={
-                  <Tooltip disabled={dragActive()} placement="top" style={richTooltipStyle()}>
+                  <Tooltip
+                    disabled={dragActive()}
+                    placement="top"
+                    {...tooltipMotionProps('top')}
+                    style={richTooltipStyle()}
+                  >
                     <View style={{ gap: 2 }}>
                       <If when={fullTitle().length > 0}>
                         <Text
@@ -572,7 +585,7 @@ export function BotWorkerPills(props: {
                           !reduceMotion()
                             ? {
                                 animationName: 'pulse',
-                                animationDuration: 2000,
+                                animationDuration: motion.pulse,
                                 animationTimingFunction: 'ease-in-out',
                                 animationIterationCount: 'infinite',
                                 animationFrameRate: 24,
@@ -633,6 +646,7 @@ export function BotWorkerPills(props: {
                 disabled={dragActive() || (!canReference() && !props.open)}
                 offset={4}
                 margin={8}
+                {...dropdownMotionProps()}
                 popupStyle={floatingStyle()}
                 trigger={pill}
               >

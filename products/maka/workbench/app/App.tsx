@@ -3777,29 +3777,28 @@ function App(
         />
       </If>
 
-      <If when={serverSearch()}>
-        <ModalDialog
-          size="form"
-          height={600}
-          dismissOnBackdrop
-          onCancel={() => serverSearch.set(false)}
-        >
-          <DialogHeader
-            title={tr('Search across computers')}
-            trailing={<DialogClose onPress={() => serverSearch.set(false)} />}
-          />
-          <MirrorBrowser
-            search
-            embedded
-            selection={() => null}
-            name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
-            open={(ref) => {
-              serverSearch.set(false);
-              void openScoped(ref);
-            }}
-          />
-        </ModalDialog>
-      </If>
+      <ModalDialog
+        open={serverSearch()}
+        size="form"
+        height={600}
+        dismissOnBackdrop
+        onCancel={() => serverSearch.set(false)}
+      >
+        <DialogHeader
+          title={tr('Search across computers')}
+          trailing={<DialogClose onPress={() => serverSearch.set(false)} />}
+        />
+        <MirrorBrowser
+          search
+          embedded
+          selection={() => null}
+          name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
+          open={(ref) => {
+            serverSearch.set(false);
+            void openScoped(ref);
+          }}
+        />
+      </ModalDialog>
       <HostProvider value={appHost}>
         <If when={shellSearch() !== null}>
           <RecallSearch

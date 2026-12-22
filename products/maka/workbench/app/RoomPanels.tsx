@@ -54,12 +54,11 @@ import {
   roomSessionId,
   roomResult,
 } from './roomMessage';
-import { motionEnabled, popupMotionProps, useBreathingStyle } from './roomMotion';
+import { useBreathingStyle } from './roomMotion';
 import {
   Button,
-  durations,
-  easeOut,
   bodyTextStyle,
+  dropdownMotionProps,
   C,
   captionTextStyle,
   controlStyle,
@@ -371,12 +370,7 @@ export function RoomHeaderControls(props: {
           align="end"
           offset={6}
           margin={10}
-          popupClass={
-            motionEnabled()
-              ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
-              : undefined
-          }
-          {...popupMotionProps('down')}
+          {...dropdownMotionProps('bottom', 'end')}
           popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 360, padding: 12, gap: 8 }}
           trigger={
             <Button
@@ -490,12 +484,7 @@ export function RoomHeaderControls(props: {
           align="end"
           offset={6}
           margin={10}
-          popupClass={
-            motionEnabled()
-              ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
-              : undefined
-          }
-          {...popupMotionProps('down')}
+          {...dropdownMotionProps('bottom', 'end')}
           popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 380, padding: 10, gap: 8 }}
           trigger={
             <Button
@@ -539,6 +528,7 @@ export function RoomHeaderControls(props: {
           align="end"
           offset={4}
           margin={8}
+          {...dropdownMotionProps('bottom', 'end')}
           popupStyle={floatingStyle()}
           trigger={
             <Button

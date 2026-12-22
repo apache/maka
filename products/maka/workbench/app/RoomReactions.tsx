@@ -51,12 +51,14 @@ import { Icon } from './Icon';
 import { ProfileAvatar } from './ProfileAvatar';
 import { tr } from './locale';
 import { RoomAvatar } from './RoomAvatar';
-import { motionEnabled, popupMotionProps, ROOM_SPRING } from './roomMotion';
+import { motionEnabled, ROOM_SPRING } from './roomMotion';
 import {
   Button,
+  C,
+  dropdownMotionProps,
   durations,
   easeOut,
-  C,
+  motion,
   captionTextStyle,
   controlFocusStyle,
   floatingStyle,
@@ -376,12 +378,7 @@ export function RoomEmojiPickerPopover(props: {
       align={props.align ?? 'end'}
       offset={6}
       margin={10}
-      popupClass={
-        motionEnabled()
-          ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
-          : undefined
-      }
-      {...popupMotionProps('up')}
+      {...dropdownMotionProps('top', props.align ?? 'end')}
       popupStyle={{
         ...floatingStyle(),
         padding: 0,
@@ -432,7 +429,7 @@ export function RoomEmojiPickerPopover(props: {
         listStyle={{ flex: 1, marginTop: 4 }}
         rowStyle={{ paddingHorizontal: 8 }}
         groupStyle={{ paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}
-        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-colors duration-${durations.fast} motion-reduce:transition-none hover:bg-[${stateLayer('hover')}] focus:bg-[${stateLayer('hover')}] active:scale-90`}
+        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-transform duration-[${motion.press}ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none hover:bg-[${stateLayer('hover')}] focus:bg-[${stateLayer('hover')}] active:scale-[${motion.pressScaleIcon}]`}
         searchPrefix={<Icon name="search" size={13} color={C.muted} />}
         searchSuffix={
           <Button
@@ -587,6 +584,7 @@ export function RoomQuickReactBar(props: {
           <ContextMenu
             offset={4}
             margin={8}
+            {...dropdownMotionProps()}
             popupStyle={floatingStyle()}
             trigger={
               <Button
@@ -914,12 +912,7 @@ function RoomReactionPill(props: {
       align="start"
       offset={6}
       margin={8}
-      popupClass={
-        motionEnabled()
-          ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
-          : undefined
-      }
-      {...popupMotionProps('up')}
+      {...dropdownMotionProps('top', 'start')}
       popupStyle={{
         ...floatingStyle(),
         padding: 10,

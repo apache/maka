@@ -29,10 +29,12 @@ import { CompactDialog } from '../../app/CompactDialog';
 import { createHost, HostProvider } from '../../app/host';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
-import { hasOpenModalSurface, WindowDialog } from '../../app/ModalDialog';
+import { Toaster } from '../../app/Feedback';
+import { hasOpenModalSurface, ModalDialog, WindowDialog } from '../../app/ModalDialog';
 import { SessionCompactionPrompt } from '../../app/SessionCompactionPrompt';
 import { SessionSystemPrompt } from '../../app/SessionSystemPrompt';
-import { Button } from '../../app/ui';
+import { createToastStore } from '../../app/toastStore';
+import { ActionButton, Button, useDelayedLoading } from '../../app/ui';
 
 const LONG_PROMPT = 'First line of instructions\nSecond line of instructions\nFinal line';
 
@@ -43,6 +45,15 @@ function Fixture() {
   const mode = signal<'idle' | 'compact' | 'compaction' | 'system' | 'snippets'>('idle');
   const showing = signal(false);
   const reason = signal('');
+  const protectedModalOpen = signal(false);
+  const dismissibleModalOpen = signal(false);
+  const saving = signal(false);
+  const saveClicks = signal(0);
+  const savePressEdges = signal(0);
+  const delayedSpinner = useDelayedLoading(saving);
+  const toastStore = createToastStore();
+  let lastToastId: string | null = null;
+  const stackedToastIds: string[] = [];
   const submitted = signal('');
   const savedItems = signal<readonly LibraryItem[]>([]);
 
@@ -165,6 +176,110 @@ function Fixture() {
         <If when={mode() === 'snippets'}>
           <LibrarySettings library={library} kind="snippet" input={undefined} />
         </If>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          <Button
+            accessibilityLabel="Open protected modal"
+            onPress={() => protectedModalOpen.set(true)}
+          >
+            <Text>Open protected modal</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Open dismissible modal"
+            onPress={() => dismissibleModalOpen.set(true)}
+          >
+            <Text>Open dismissible modal</Text>
+          </Button>
+          <Button accessibilityLabel="Start loading" onPress={() => saving.set(true)}>
+            <Text>Start loading</Text>
+          </Button>
+          <Button accessibilityLabel="Stop loading" onPress={() => saving.set(false)}>
+            <Text>Stop loading</Text>
+          </Button>
+          <ActionButton
+            label="Save motion test"
+            tone="primary"
+            loading={saving()}
+            onPressDown={() => savePressEdges.update((n) => n + 1)}
+            onPressUp={() => savePressEdges.update((n) => n + 1)}
+            onPress={() => saveClicks.update((n) => n + 1)}
+          />
+          <Button
+            accessibilityLabel="Show toast"
+            onPress={() => {
+              lastToastId = toastStore.show({
+                tone: 'info',
+                message: 'Saved preferences',
+                persistent: true,
+              });
+            }}
+          >
+            <Text>Show toast</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Dismiss toast"
+            onPress={() => {
+              if (lastToastId) toastStore.dismiss(lastToastId);
+            }}
+          >
+            <Text>Dismiss toast</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Push stacked toasts"
+            onPress={() => {
+              stackedToastIds.length = 0;
+              for (const label of ['Stack A', 'Stack B', 'Stack C', 'Stack D']) {
+                stackedToastIds.push(
+                  toastStore.show({
+                    id: label.toLowerCase().replace(' ', '-'),
+                    tone: 'info',
+                    message: label,
+                    persistent: true,
+                  }),
+                );
+              }
+            }}
+          >
+            <Text>Push stacked toasts</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Dismiss hidden toast"
+            onPress={() => {
+              const hiddenId = stackedToastIds[0];
+              if (hiddenId) toastStore.dismiss(hiddenId);
+            }}
+          >
+            <Text>Dismiss hidden toast</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Dismiss back toast"
+            onPress={() => {
+              const backId = stackedToastIds[2];
+              if (backId) toastStore.dismiss(backId);
+            }}
+          >
+            <Text>Dismiss back toast</Text>
+          </Button>
+        </View>
+        <Text>{delayedSpinner() ? 'Spinner visible' : 'Spinner hidden'}</Text>
+        <Text>{`Save clicks:${saveClicks()} edges:${savePressEdges()}`}</Text>
+        <ModalDialog
+          open={protectedModalOpen()}
+          size="form"
+          backdropTestID="protected-scrim"
+          onCancel={() => protectedModalOpen.set(false)}
+        >
+          <Text>Protected modal body</Text>
+        </ModalDialog>
+        <ModalDialog
+          open={dismissibleModalOpen()}
+          size="form"
+          dismissOnBackdrop
+          backdropTestID="dismissible-scrim"
+          onCancel={() => dismissibleModalOpen.set(false)}
+        >
+          <Text>Dismissible modal body</Text>
+        </ModalDialog>
+        <Toaster store={toastStore} />
       </View>
     </HostProvider>
   );

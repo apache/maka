@@ -35,6 +35,7 @@ import {
   composerToolbarControlStyle,
   composerToolbarIconSize,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   lineWidth,
   menuDetailTextStyle,
@@ -241,6 +242,7 @@ export function RoleSelect(props: {
       align="end"
       offset={8}
       margin={8}
+      {...dropdownMotionProps('top', 'end')}
       style={{
         minWidth: 0,
         flexShrink: iconOnly() ? 0 : 1,

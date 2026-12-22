@@ -18,7 +18,17 @@
  */
 
 import type { TurnNavigationItem } from './turnNavigationCore';
-import { Button, durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
+import {
+  Button,
+  dropdownMotionProps,
+  durations,
+  easeOut,
+  lineWidth,
+  radius,
+  textTooltip,
+  tooltipMotionProps,
+  fontWeights,
+} from './ui';
 import {
   Canvas,
   cleanup,
@@ -277,6 +287,7 @@ function NavigationMark(props: {
   const tooltip = () => (
     <Tooltip
       placement={leftTurnRail() ? 'right' : 'left'}
+      {...tooltipMotionProps(leftTurnRail() ? 'right' : 'left')}
       delay={150}
       offset={8}
       margin={16}
@@ -348,6 +359,7 @@ function NavigationMark(props: {
           align="center"
           offset={6}
           margin={12}
+          {...dropdownMotionProps('right', 'center')}
           onOpenChange={({ open, reason }) => {
             if (!open && reason !== 'triggerPress') {
               close();

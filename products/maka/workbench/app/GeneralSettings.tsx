@@ -90,6 +90,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontWeights,
   IconButton,
@@ -445,6 +446,7 @@ function PreferenceEditor(props: {
               align="start"
               offset={6}
               margin={8}
+              {...dropdownMotionProps('bottom', 'start')}
               popupStyle={floatingStyle()}
               trigger={
                 <Button
@@ -604,6 +606,7 @@ function TimePartSelect(props: {
       offset={4}
       margin={8}
       align="end"
+      {...dropdownMotionProps('bottom', 'end')}
       popupStyle={{
         ...floatingStyle(),
         minWidth: 88,
@@ -789,7 +792,6 @@ function UpdatesSection() {
                             if (url) openReleaseNotes(url);
                           }}
                           style={{
-                            ...interactiveTransition(),
                             height: 22,
                             paddingHorizontal: 6,
                             borderRadius: radius(PILL),
@@ -837,7 +839,6 @@ function UpdatesSection() {
                         if (url) openReleaseNotes(url);
                       }}
                       style={{
-                        ...interactiveTransition(),
                         height: 22,
                         paddingHorizontal: 6,
                         borderRadius: radius(PILL),

@@ -49,6 +49,7 @@ import {
   controlDisabledStyle,
   controlFocusStyle,
   controlStyle,
+  dropdownMotionProps,
   filledActiveStyle,
   filledHoverStyle,
   floatingStyle,
@@ -63,6 +64,7 @@ import {
   menuDetailTextStyle,
   menuLabelStyle,
   menuRowStyle,
+  motion,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
@@ -445,7 +447,6 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                       paddingBottom: terminal ? 0 : 8,
                       borderRadius: terminal ? 0 : radius(6),
                       backgroundColor: terminal && active() ? C.cardRaised : 'transparent',
-                      ...interactiveTransition(),
                     }}
                     focusVisibleStyle={
                       terminal && active() ? { backgroundColor: C.pressed } : quietFocusStyle()
@@ -771,7 +772,6 @@ function renderSettingsRow(
       }
       style={{
         ...(hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }),
-        ...interactiveTransition(),
       }}
       focusVisibleStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
@@ -827,13 +827,13 @@ export function SettingsSwitchControl(props: {
         justifyContent: 'center',
         cursor: props.disabled || terminal ? undefined : 'pointer',
       }}
-      trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center checked:justify-end"
+      trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center"
       trackStyle={{
         borderRadius: radius(PILL),
         backgroundColor: props.checked && !props.disabled ? C.accent : C.pressed,
-        ...interactiveTransition(),
+        ...(terminal ? {} : { transition: `colors ${motion.hoverIn}ms ${motion.ease}` }),
       }}
-      thumbClass="size-[10px]"
+      thumbClass="size-[10px] checked:translate-x-[16px] transition-transform duration-200 ease-[cubic-bezier(0.34,1.36,0.64,1)] motion-reduce:transition-none"
       thumbStyle={{
         // Inside the track's 3pt padding, so the two corners stay concentric.
         borderRadius: Math.max(0, radius(PILL) - 3),
@@ -947,6 +947,7 @@ export function SettingsSelect(props: {
         offset={4}
         margin={8}
         align="end"
+        {...dropdownMotionProps('bottom', 'end')}
         popupStyle={{
           ...floatingStyle(),
           minWidth: 200,
