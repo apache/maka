@@ -5515,9 +5515,23 @@ pub(crate) fn key(
     }) else {
         return false;
     };
-    let ctrl = event.modifiers.ctrl && !event.modifiers.alt;
+    let ctrl = event.modifiers.ctrl
+        && !event.modifiers.alt
+        && !event.modifiers.shift
+        && !event.modifiers.meta;
+    // Unmatched Ctrl+Shift+C is routed here by keymap::key for terminal-style copy.
+    let copy_c = event.modifiers.ctrl && !event.modifiers.alt && !event.modifiers.meta;
+    let plain = !event.modifiers.ctrl
+        && !event.modifiers.alt
+        && !event.modifiers.shift
+        && !event.modifiers.meta;
     match event.vk {
-        VK_C | VK_INSERT if ctrl => {
+        VK_C if copy_c => {
+            if let Some(text) = selected_text(&view) {
+                crate::system::set_clipboard_text(surface.hwnd(), &text);
+            }
+        }
+        VK_INSERT if ctrl => {
             if let Some(text) = selected_text(&view) {
                 crate::system::set_clipboard_text(surface.hwnd(), &text);
             }
@@ -5526,7 +5540,7 @@ pub(crate) fn key(
             let len = view.state().text.as_ref().map_or(0, |t| t.text.len_utf16());
             select(surface.key(), &view, Some((0, len)));
         }
-        VK_ESCAPE => select(surface.key(), &view, None),
+        VK_ESCAPE if plain => select(surface.key(), &view, None),
         _ => return false,
     }
     true
@@ -8075,10 +8089,45 @@ mod tests {
                 );
             }
 
-            // 4. In window 7, Ctrl+A expands and Escape clears as expected.
+            // 4. In window 7, modified shortcuts pass through while Ctrl+A and plain Escape work.
             select(surface.key(), &text_a, Some((0, 5)));
             {
                 let _win7 = crate::app_window::enter(surface, 7);
+                let with_mods = |vk: u16, modifiers: crate::input::Modifiers| crate::input::KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers,
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                };
+                let ctrl_shift = crate::input::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                };
+                let ctrl_meta = crate::input::Modifiers {
+                    ctrl: true,
+                    meta: true,
+                    ..Default::default()
+                };
+                let shift_only = crate::input::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+                assert!(!key(surface, &with_mods(0x41, ctrl_shift))); // Ctrl+Shift+A
+                assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
+                assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
+                assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
+                assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
+                assert_eq!(range(), Some((0, 5)));
+                // Unmatched Ctrl+Shift+C still copies the active selection (keymap.rs contract).
+                assert!(key(surface, &with_mods(0x43, ctrl_shift)));
+
                 assert!(key(surface, &key_down(0x41, true)));
                 assert_eq!(range(), Some((0, full_len)));
                 assert!(key(surface, &key_down(0x1B, false)));
