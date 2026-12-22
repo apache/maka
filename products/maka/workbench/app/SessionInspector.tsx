@@ -85,6 +85,7 @@ import {
   textTooltip,
 } from './ui';
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
+import { countPatchLines } from './patchStats';
 
 type InspectorTab = 'assets' | 'workspace';
 
@@ -99,26 +100,6 @@ const ASSET_FILTERS: readonly {
   { id: 'media', labelKey: 'Media' },
   { id: 'links', labelKey: 'Links' },
 ];
-
-function countPatchLines(patch: string): { added: number; deleted: number } {
-  let added = 0;
-  let deleted = 0;
-  let inHunk = false;
-  for (const line of patch.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      inHunk = false;
-      continue;
-    }
-    if (line.startsWith('@@ ')) {
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) continue;
-    if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
-    else if (line.startsWith('-') && !line.startsWith('---')) deleted += 1;
-  }
-  return { added, deleted };
-}
 
 function assetIcon(kind: SessionAssetKind): IconName {
   if (kind === 'Image') return 'image';

@@ -90,6 +90,7 @@ import {
 } from './reviewState';
 import { errorText, renderText } from './text';
 import { WorktreePicker } from './WorktreePicker';
+import { countPatchLines } from './patchStats';
 import {
   Button,
   bodyTextStyle,
@@ -158,8 +159,6 @@ function parseMultiFilePatch(patch: string): PatchSection[] {
     if (!chunk.startsWith('diff --git ')) continue;
     let oldPath: string | null = null;
     let newPath: string | null = null;
-    let added = 0;
-    let deleted = 0;
     let inHunk = false;
 
     for (const line of chunk.split('\n')) {
@@ -179,11 +178,9 @@ function parseMultiFilePatch(patch: string): PatchSection[] {
         } else if (line.startsWith('rename to ')) {
           newPath = line.slice('rename to '.length).trim() || newPath;
         }
-      } else {
-        if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
-        else if (line.startsWith('-') && !line.startsWith('---')) deleted += 1;
       }
     }
+    const { added, deleted } = countPatchLines(chunk);
 
     const resolvedPath = newPath ?? oldPath ?? '';
     if (!resolvedPath) continue;
