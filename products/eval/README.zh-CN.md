@@ -31,4 +31,6 @@
 
 ## 结果分类与生命周期
 
+Host 启动或会话异常时，可在 Harbor Agent 日志的 `maka/host.stderr.log` 查看 stderr 尾部。启动早期的错误可能出现在 `maka/host-serve.stderr.log`。
+
 `GuestRunResult` 区分基础设施与计量故障（`infraFailed`）、被测 Agent 策略/能力终止（`subjectStopped`）与正常完结（`completed`）。`infraFailed` 会保留已采到的原始证据，并通过 `override_error_policy` 同时阻止 `MakaInfraError` 与外层 `AgentTimeoutError` 进入 Verifier 判分；其余状态继续执行 Verifier 判分，其中 `completed` 在判分阶段保持 Host 与后台服务存活，直到容器销毁时一并回收。
