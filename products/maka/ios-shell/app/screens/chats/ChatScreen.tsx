@@ -2759,7 +2759,7 @@ export function ChatScreen(
     },
     { equals: (left, right) => JSON.stringify(left) === JSON.stringify(right) },
   );
-  const selectNavigationAction = (id: string) => {
+  const selectNavigationAction = (id: string, zoomSource?: string) => {
     if (!props.active() || selection.active()) return;
     if (id === 'search') {
       if (dictation.active()) return;
@@ -2775,6 +2775,13 @@ export function ChatScreen(
     if (id === 'select-messages') return startSelecting();
     if (id.startsWith('restart-bot:')) return void restartBot(id);
     closeSearch();
+    if (id.startsWith('child:')) {
+      const child = childrenCatalog.sessions()?.find((s) => s.id === id.slice('child:'.length));
+      if (familyAvailable() && child?.activity === 'working') {
+        props.onFamily!({ kind: 'session', session: child }, zoomSource);
+      }
+      return;
+    }
     switch (id) {
       case 'files':
         if (isBot()) return;
@@ -3001,7 +3008,8 @@ export function ChatScreen(
     const selectedPin = signal<ContextPin['id']>();
     const contextPins = computed(() => {
       const items: ContextPin[] = [];
-      if (pending || ctrl.forking()) return items;
+      let working = 0;
+      if (pending || ctrl.forking()) return { items, working };
       const goal = ctrl.goal.current();
       if (goal && !goal.dismissed) {
         items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
@@ -3010,11 +3018,12 @@ export function ChatScreen(
       const children = supportsFamily() && !childrenCatalog.error() && childrenCatalog.sessions();
       if (children && children.length) {
         let waiting = 0;
-        let working = 0;
+        const running: AgentSession[] = [];
         for (const child of children) {
           if (child.activity === 'waiting') waiting++;
-          if (child.activity === 'working') working++;
+          if (child.activity === 'working') running.push(child);
         }
+        working = running.length;
         items.push({
           id: 'family',
           zoomSource: familySource,
@@ -3027,6 +3036,14 @@ export function ChatScreen(
               .filter(Boolean)
               .join(' · ') || children[0].title,
         });
+        for (const [index, child] of running.entries()) {
+          items.push({
+            id: `child:${child.id}`,
+            zoomSource: familySource,
+            title: tr('Running') + ' · ' + formatCount(index + 1) + '/' + formatCount(working),
+            detail: child.title,
+          });
+        }
       }
       const sides = canBranch() && !sideCatalog.error() && sideCatalog.sessions();
       if (sides && sides.length) {
@@ -3037,23 +3054,34 @@ export function ChatScreen(
           detail: sides[0].title,
         });
       }
-      return items;
+      return { items, working };
+    });
+    const resolvedPin = computed(() => {
+      const id = selectedPin();
+      if (!id?.startsWith('child:')) return id;
+      const { items } = contextPins();
+      if (items.some((pin) => pin.id === id)) return id;
+      return items.some((pin) => pin.id === 'family') ? 'family' : undefined;
+    });
+    effect(() => {
+      const id = resolvedPin();
+      if (id !== selectedPin()) selectedPin.set(id);
     });
     const contextPage = () =>
       Math.max(
         0,
-        contextPins().findIndex((pin) => pin.id === selectedPin()),
+        contextPins().items.findIndex((pin) => pin.id === resolvedPin()),
       );
     const contextSource = (id: ContextPin['id']) => {
       if (!showContext() || dropHint()) return;
-      const pin = contextPins()[contextPage()];
+      const pin = contextPins().items[contextPage()];
       return pin?.id === id ? pin.zoomSource : undefined;
     };
     const openContextSide = (session: AgentSession) => openSide(session, contextSource('sides'));
     const folded = signal(false);
     const pillHeight = signal(26);
     const contextHeight = () =>
-      contextPins().length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
+      contextPins().items.length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
     const transcriptGap = 16;
     const keyboardHeight = () => keyboardFrame().height;
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
@@ -4318,13 +4346,13 @@ export function ChatScreen(
               testID="chat-context"
               style={{
                 maxWidth: '100%',
-                width: !dropHint() && contextPins().length ? '100%' : 'auto',
+                width: !dropHint() && contextPins().items.length ? '100%' : 'auto',
                 alignItems: 'center',
                 pointerEvents: 'box-none',
               }}
             >
               <If
-                when={!dropHint() && contextPins().length}
+                when={!dropHint() && contextPins().items.length}
                 else={
                   <View
                     class={`transition-opacity duration-${motion.indicatorIn} motion-reduce:transition-none`}
@@ -4368,14 +4396,16 @@ export function ChatScreen(
                 }
               >
                 <ChatContext
-                  pins={contextPins()}
+                  pins={contextPins().items}
+                  working={contextPins().working}
+                  active={props.active() && lifecycle() === 'active'}
                   folded={folded()}
                   subtitle={subtitleLine()}
                   status={foldedStatus()}
                   rootId={rootId}
                   page={contextPage()}
                   onSelect={(id) => selectedPin.set(id)}
-                  onOpen={selectNavigationAction}
+                  onOpen={(id) => selectNavigationAction(id, contextSource(id))}
                 />
               </If>
             </View>

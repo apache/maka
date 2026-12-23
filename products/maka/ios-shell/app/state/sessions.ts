@@ -56,6 +56,7 @@ import {
 } from './hostPool';
 import { tr } from '../locale';
 import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
+import { relatedSessionsModel } from './relatedSessions';
 import { hapticNotification, hapticSelection } from './preferences';
 import {
   catalogInput,
@@ -537,14 +538,15 @@ export function watchRelatedSessions(
   const sessions = signal<AgentSession[] | null>(null);
   const error = signal<string | null>(null);
   const scope = { kind, sessionId } as const;
+  const model = relatedSessionsModel(scope);
   const connectedGeneration = computed(() => activeHostInfo(rootId)?.generation);
   effect(() => {
     const generation = connectedGeneration();
+    const reset = model.connect(generation);
+    if (reset !== undefined) sessions.set(reset);
     if (!enabled() || generation == null) return;
-    sessions.set(null);
     error.set(null);
-    let revision: string | undefined;
-    let epoch = 0;
+    const watch = model.start();
     const report = (cause: unknown) => {
       console.warn('Could not load related conversations', kind, cause);
       error.set(kind === 'children' ? errorMessage(cause) : tr('Could not load side questions'));
@@ -556,43 +558,34 @@ export function watchRelatedSessions(
       'catalog',
       catalogInput('all', undefined, scope),
       (page) => {
-        if (page.revision === revision) return;
-        revision = page.revision;
-        const request = ++epoch;
-        const current = () =>
-          epoch === request && activeHostInfo(rootId)?.generation === generation;
+        const request = model.receive(watch, page.revision, activeHostInfo(rootId)?.generation);
+        if (!request) return;
+        const current = () => model.current(watch, request, activeHostInfo(rootId)?.generation);
         void readCatalog(rootId, 'all', current, { kind: 'head', page }, scope).then(
           (catalog) => {
-            if (!catalog || !current()) return;
-            sessions.set(
-              kind === 'children'
-                ? catalog.sessions
-                    .filter((s) => !s.branch?.side)
-                    .sort(
-                      (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || a.id.localeCompare(b.id),
-                    )
-                : catalog.sessions.filter(
-                    (s) => s.branch?.side && s.branch.sessionId === sessionId,
-                  ),
+            if (!catalog) return;
+            const rows = model.complete(
+              watch,
+              request,
+              activeHostInfo(rootId)?.generation,
+              catalog.sessions,
             );
+            if (rows === undefined) return;
+            sessions.set(rows);
             error.set(null);
           },
           (cause) => {
-            if (!current()) return;
-            revision = undefined;
-            report(cause);
+            if (model.fail(watch, request, activeHostInfo(rootId)?.generation)) report(cause);
           },
         );
       },
       (cause) => {
-        epoch++;
-        revision = undefined;
-        report(cause);
+        if (model.fail(watch, undefined, activeHostInfo(rootId)?.generation)) report(cause);
       },
     );
     onWatchAvailability(stop.setAvailable, active);
     cleanup(() => {
-      epoch++;
+      model.stop(watch);
       stop();
     });
   });
