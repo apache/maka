@@ -39,6 +39,7 @@ import {
   disconnectHost,
   enrollServer,
   refreshServer,
+  hasAgentEndpoint,
   hostQuery,
   hostSnapshot as snapshot,
   networkChange,
@@ -277,6 +278,14 @@ export const connectedHosts = computed<{ host: SavedHostItem; connection: Active
     return out;
   },
 );
+
+export function canCompose() {
+  const scope = selectedScopeRootId();
+  return connectedHosts().some(
+    ({ host, connection }) =>
+      (scope === null || host.rootId === scope) && hasAgentEndpoint(connection),
+  );
+}
 
 export function hostById(rootId: string): SavedHostItem | undefined {
   return savedHosts().find((h) => h.rootId === rootId);

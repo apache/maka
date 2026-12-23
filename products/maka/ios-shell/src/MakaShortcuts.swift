@@ -18,18 +18,7 @@
  */
 
 import AppIntents
-import UIKit
-
-@available(iOS 16.0, *)
-private enum RouteError: Error {
-    case cannotOpen
-}
-
-@available(iOS 16.0, *)
-@MainActor
-private func open(_ url: URL) async throws {
-    guard await UIApplication.shared.open(url) else { throw RouteError.cannotOpen }
-}
+import Foundation
 
 @available(iOS 16.0, *)
 struct NewChatIntent: AppIntent {
@@ -39,7 +28,7 @@ struct NewChatIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        try await open(URL(string: "maka://new-chat")!)
+        maka_open_chats(true)
         return .result()
     }
 }
@@ -52,7 +41,7 @@ struct OpenChatsIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        try await open(URL(string: "maka://chats")!)
+        maka_open_chats(false)
         return .result()
     }
 }

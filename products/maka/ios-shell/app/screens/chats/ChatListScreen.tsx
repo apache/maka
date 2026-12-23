@@ -45,6 +45,7 @@ import { hasAgentEndpoint } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
+  canCompose,
   connectedHosts,
   directoryStatus,
   hasOfflineMirror,
@@ -812,12 +813,6 @@ export function ChatListScreen(props: {
       : showingArchivedSessions()
         ? tr('Archived')
         : tr('Chats');
-  const canCompose = () =>
-    connectedHosts().some(
-      (c) =>
-        hasAgentEndpoint(c.connection) &&
-        (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
-    );
   const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
   const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));

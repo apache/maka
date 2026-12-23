@@ -109,6 +109,10 @@ import { seedSideDraft, sendDraft, type ParsedDiffFile } from './state/chat';
 import type { SideDraftRequest } from './state/sideQuestions';
 import {
   activeHostInfo,
+  canCompose,
+  hostListStatus,
+  scopedHosts,
+  openAddComputerFlow,
   closeAddComputerFlow,
   currentDeepLink,
   showToast,
@@ -207,7 +211,10 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
   effect(() => {
     const link = currentDeepLink();
-    if (link?.target === 'roomInvite' && !props.isModal) {
+    if ((link?.target === 'chats' || link?.target === 'newChat') && !props.isModal) {
+      clearDeepLink();
+      showToast(tr('Open Maka Settings on your computer to show the pairing QR code.'));
+    } else if (link?.target === 'roomInvite' && !props.isModal) {
       clearDeepLink();
       showToast(tr('Connect a computer to join a Room.'));
     } else if (link?.target === 'session' && !props.isModal) {
@@ -590,6 +597,7 @@ function MainTabShell() {
     const link = currentDeepLink();
     if (!link || link.target === 'scan') return;
     if (link.target === 'session') return untracked(() => followSessionLink(link));
+    if (link.target === 'newChat' && hostListStatus(scopedHosts()) === 'connecting') return;
     closeCodeBlock();
     clearDeepLink();
     if (link.target === 'server' || link.target === 'roomInvite') {
@@ -609,7 +617,11 @@ function MainTabShell() {
         if (isPairingModalOpen()) closeAddComputerFlow();
         if (chatsNav.routes().length > 1) chatsNav.popToRoot();
         selectTab(0);
-        if (link.target === 'newChat') newChatOpen.set(true);
+        chatSelection.set(null);
+        const compose = link.target === 'newChat';
+        const open = compose && canCompose();
+        newChatOpen.set(open);
+        if (compose && !open) openAddComputerFlow();
       });
     } else if (link.target === 'pending') selectTab(1);
     else if (link.target === 'settings') selectTab(2);

@@ -75,14 +75,18 @@ fn compile_shortcuts(output: &std::path::Path, source: &std::path::Path) {
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
-    let simulator = std::env::var("TARGET").unwrap().ends_with("-sim");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let arch = if arch == "aarch64" { "arm64" } else { &arch };
+    let simulator = std::env::var("CARGO_CFG_TARGET_ABI").unwrap() == "sim";
     let (sdk, suffix) = if simulator {
         ("iphonesimulator", "-simulator")
     } else {
         ("iphoneos", "")
     };
     let version = std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".into());
-    let triple = format!("arm64-apple-ios{version}{suffix}");
+    let triple = format!("{arch}-apple-ios{version}{suffix}");
+    let header = output.join("MakaShortcuts.h");
+    std::fs::write(&header, "void maka_open_chats(_Bool compose);\n").unwrap();
     let protocols = output.join("protocols.json");
     let object = output.join("MakaShortcuts.o");
     let values = output.join("MakaShortcuts.swiftconstvalues");
@@ -100,6 +104,8 @@ fn compile_shortcuts(output: &std::path::Path, source: &std::path::Path) {
             "-O",
             "-c",
         ])
+        .arg("-import-objc-header")
+        .arg(header)
         .arg(source)
         .arg("-o")
         .arg(&object)
