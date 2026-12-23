@@ -19,45 +19,39 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
-import { transformSync } from 'esbuild';
+import { previewImageEvents } from '../app/screens/chats/previewImageEvents.ts';
 
-test('preview forwards image events before the ref and only analyzes a mounted image', () => {
-  const source = readFileSync(
-    new URL('../app/screens/chats/PreviewImage.tsx', import.meta.url),
-    'utf8',
-  );
-  const { code } = transformSync(source, {
-    loader: 'tsx',
-    format: 'cjs',
-    jsxFactory: 'render',
-  });
-  const analyzed: unknown[] = [];
-  const modules = {
-    nsh: { Image: 'Image' },
-    'maka/host': {
-      iosAttachments: { liveText: (view: unknown) => analyzed.push(view) },
-    },
-  };
-  const { PreviewImage } = runInNewContext(code + '\nmodule.exports', {
-    module: {},
-    require: (name: keyof typeof modules) => modules[name],
-    render: (_type: string, props: unknown) => props,
-  });
+test('load and layout always propagate but analysis targets only the latest mounted image', () => {
   const events: unknown[] = [];
-  const image = PreviewImage({
-    ref: (view: unknown) => events.push(view),
-    onLoad: (event: unknown) => events.push(['load', event]),
-    onLayout: (event: unknown) => events.push(['layout', event]),
-  });
-  const view = Symbol('view');
+  const analyzed: symbol[] = [];
+  const image = previewImageEvents(
+    {
+      ref: (view: symbol) => events.push(view),
+      onLoad: (event: number) => events.push(['load', event]),
+      onLayout: (event: number) => events.push(['layout', event]),
+    },
+    (view) => analyzed.push(view),
+  );
   image.onLoad(1);
   image.onLayout(2);
   assert.deepEqual(analyzed, []);
-  image.ref(view);
+  const first = Symbol('first');
+  const second = Symbol('second');
+  image.ref(first);
   image.onLayout(3);
   image.onLoad(4);
-  assert.deepEqual(events, [['load', 1], ['layout', 2], view, ['layout', 3], ['load', 4]]);
-  assert.deepEqual(analyzed, [view, view]);
+  image.ref(second);
+  image.onLoad(5);
+  image.onLayout(6);
+  assert.deepEqual(events, [
+    ['load', 1],
+    ['layout', 2],
+    first,
+    ['layout', 3],
+    ['load', 4],
+    second,
+    ['load', 5],
+    ['layout', 6],
+  ]);
+  assert.deepEqual(analyzed, [first, first, second, second]);
 });
