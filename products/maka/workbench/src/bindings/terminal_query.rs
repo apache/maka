@@ -738,6 +738,15 @@ mod tests {
     }
 
     #[test]
+    fn search_crosses_soft_wraps_but_not_hard_line_breaks() {
+        let wrapped = screen_with("ABC123", 3, 2);
+        let hard_break = screen_with("ABC\r\n123", 3, 2);
+
+        assert_eq!(search_grid(View::Live(&wrapped), "abc1", false).len(), 1);
+        assert!(search_grid(View::Live(&hard_break), "abc1", false).is_empty());
+    }
+
+    #[test]
     fn search_handles_ascii_and_cjk_columns() {
         let s = screen_with("hello 世界 cargo test\r\nCargo.toml", 40, 4);
         let matches = search_grid(View::Live(&s), "cargo", false);
