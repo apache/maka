@@ -22,12 +22,12 @@ use objc2::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
-    NSTextAlignment, UIBezierPath, UIColor, UIContextMenuConfiguration, UIContextMenuInteraction,
-    UIContextMenuInteractionAnimating, UIContextMenuInteractionAppearance,
-    UIContextMenuInteractionCommitAnimating, UIContextMenuInteractionCommitStyle,
-    UIContextMenuInteractionDelegate, UIFont, UIFontTextStyleBody, UIInteraction, UILabel, UIMenu,
-    UIMenuElement, UIPreviewParameters, UIResponder, UITargetedPreview, UIView, UIViewAutoresizing,
-    UIViewController, UIWindow,
+    NSLineBreakMode, NSTextAlignment, UIBezierPath, UIColor, UIContextMenuConfiguration,
+    UIContextMenuInteraction, UIContextMenuInteractionAnimating,
+    UIContextMenuInteractionAppearance, UIContextMenuInteractionCommitAnimating,
+    UIContextMenuInteractionCommitStyle, UIContextMenuInteractionDelegate, UIFont,
+    UIFontTextStyleBody, UIInteraction, UILabel, UIMenu, UIMenuElement, UIPreviewParameters,
+    UIResponder, UITargetedPreview, UIView, UIViewAutoresizing, UIViewController, UIWindow,
 };
 
 use crate::{
@@ -552,6 +552,7 @@ impl NshContextMenu {
                     label.setText(Some(&NSString::from_str(caption)));
                     label.setTextAlignment(NSTextAlignment::Center);
                     label.setNumberOfLines(0);
+                    label.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
                     // SAFETY: UIKit's immutable text style and a non-null font.
                     unsafe {
                         label.setFont(Some(&UIFont::preferredFontForTextStyle(
@@ -560,7 +561,7 @@ impl NshContextMenu {
                     }
 
                     let controller = UIViewController::new(mtm);
-                    let height = label.sizeThatFits(CGSize::new(260., 320.)).height;
+                    let height = label.sizeThatFits(CGSize::new(260., 320.)).height.ceil();
                     let size = CGSize::new(292., height + 40.);
                     let card = UIView::new(mtm);
                     card.setFrame(CGRect::new(CGPoint::ZERO, size));
