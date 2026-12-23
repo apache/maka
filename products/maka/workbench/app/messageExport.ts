@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { closesFence, openingFence } from '../../../../plugins/shared/markdownFence.ts';
 import {
   ASTERISK_EMPHASIS_RE,
   escHtml,
@@ -355,13 +356,12 @@ function stripInlineMarkdown(raw: string): string {
 export function markdownToPlainText(markdown: string): string {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
-  let inFence: { ch: string; len: number } | null = null;
+  let inFence: string | null = null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
     if (inFence) {
-      const closeRe = new RegExp(`^ {0,3}${inFence.ch}{${inFence.len},}[ \\t]*$`);
-      if (closeRe.test(line)) {
+      if (closesFence(line, inFence)) {
         inFence = null;
         continue;
       }
@@ -369,12 +369,8 @@ export function markdownToPlainText(markdown: string): string {
       continue;
     }
 
-    const fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (fence) {
-      const marker = fence[1]!;
-      inFence = { ch: marker[0]!, len: marker.length };
-      continue;
-    }
+    inFence = openingFence(line);
+    if (inFence) continue;
 
     if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
       out.push('---');

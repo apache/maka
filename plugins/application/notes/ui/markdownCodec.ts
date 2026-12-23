@@ -23,6 +23,7 @@
  * extraction with document positions, and block diff highlights.
  */
 
+import { fencedLineTracker } from '../../../shared/markdownFence.ts';
 import {
   extractFrontmatterStatus,
   joinFrontmatter,
@@ -122,14 +123,9 @@ export interface DiffSummary {
 export function extractWikiLinks(markdown: string): string[] {
   const { body } = splitFrontmatter(markdown);
   const found = new Set<string>();
-  let inFence = false;
+  const inFence = fencedLineTracker();
   for (const line of body.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
+    if (inFence(line)) continue;
     const re = /\[\[([^\]|\r\n]+?)(?:\|[^\]\r\n]+?)?\]\]/g;
     let match: RegExpExecArray | null;
     while ((match = re.exec(line)) !== null) {
@@ -145,15 +141,12 @@ export function extractDocumentTitle(markdown: string, fallback = 'Untitled'): s
   const meta = parseFrontmatterMeta(markdown);
   if (meta.title) return meta.title;
   const { body } = splitFrontmatter(markdown);
-  let inFence = false;
+  const inFence = fencedLineTracker();
   let firstPlain = '';
   for (const rawLine of body.split(/\r?\n/)) {
+    if (inFence(rawLine)) continue;
     const line = rawLine.trim();
-    if (line.startsWith('```') || line.startsWith('~~~')) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence || !line) continue;
+    if (!line) continue;
     const heading = /^#{1,6}\s+(.+)$/.exec(line);
     if (heading) return heading[1].trim().slice(0, 80);
     if (!firstPlain) firstPlain = line.slice(0, 80);
@@ -209,25 +202,14 @@ function nodeSize(node: RichDocNode): number {
 export function preprocessDisplayMathMarkdown(markdown: string): string {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
-  let inFence: { ch: string; len: number } | null = null;
+  const inFence = fencedLineTracker();
   let i = 0;
 
   while (i < lines.length) {
     const line = lines[i]!;
     const trimmed = line.trim();
 
-    if (inFence) {
-      out.push(line);
-      const closeRe = new RegExp(`^ {0,3}${inFence.ch}{${inFence.len},}[ \\t]*$`);
-      if (closeRe.test(line)) inFence = null;
-      i += 1;
-      continue;
-    }
-
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      inFence = { ch: marker[0]!, len: marker.length };
+    if (inFence(line)) {
       out.push(line);
       i += 1;
       continue;

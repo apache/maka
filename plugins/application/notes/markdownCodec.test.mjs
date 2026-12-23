@@ -63,6 +63,59 @@ test('splitFrontmatter, title extraction, and status updates skip fenced live bl
   assert.equal(splitFrontmatter(updated).body, '# Heading\nBody');
   assert.equal(joinFrontmatter(null, '# Plain'), '# Plain');
 });
+test('title and wiki-link extraction close a fence only on a matching fence', () => {
+  for (const [open, inner] of [
+    ['~~~md', '```'],
+    ['````md', '```'],
+    ['```md', '~~~'],
+  ]) {
+    const close = open.replace('md', '');
+    const md = `${open}\n${inner}\n# Fake\n[[Ghost]]\n${close}\n# Real\n[[Target]]\n`;
+    assert.equal(extractDocumentTitle(md, 'Fallback'), 'Real', md);
+    assert.deepEqual(extractWikiLinks(md), ['Target'], md);
+  }
+  assert.equal(
+    extractDocumentTitle('---\ntitle: Meta\n---\n~~~\n```\n# Fake\n~~~\n# Real\n'),
+    'Meta',
+  );
+});
+
+test('Notes readers keep headings, links and math after long inline code', () => {
+  for (const prefix of ['```a``b```', '```` ``` ````', '    ```', '\t~~~']) {
+    const md = [prefix, '# Real', '[[Target]]', '$$x$$'].join('\n');
+    assert.equal(extractDocumentTitle(md), 'Real', prefix);
+    assert.deepEqual(extractWikiLinks(md), ['Target'], prefix);
+    assert.equal(
+      preprocessDisplayMathMarkdown(md),
+      md.replace('$$x$$', () => '```maka-math-dollar\nx\n```'),
+    );
+  }
+});
+
+test('only a matching marker with valid indentation can close a Notes code fence', () => {
+  for (const [open, inner, close] of [
+    ['  ~~~info`~', '    ~~~', '   ~~~~\t'],
+    ['`````md', '````', '``````'],
+    ['```', '```ts', '```'],
+    ['```', '\t```', '```'],
+    ['```', '```\u00a0', '```'],
+  ]) {
+    const code = [open, inner, '# Fake', '[[Ghost]]', '$$hidden$$', close].join('\n');
+    const md = [code, '# Real', '[[Target]]', '$$visible$$'].join('\n');
+    assert.equal(extractDocumentTitle(md), 'Real', code);
+    assert.deepEqual(extractWikiLinks(md), ['Target'], code);
+    assert.equal(
+      preprocessDisplayMathMarkdown(md),
+      [code, '# Real', '[[Target]]', '```maka-math-dollar', 'visible', '```'].join('\n'),
+    );
+  }
+});
+
+test('HTML export keeps a line-leading code span in its paragraph', () => {
+  const html = buildNoteExportHtml({ title: 'Demo', markdown: 'before\n```a``b```\n# Real' });
+  assert.ok(html.includes('<p>before <code>a``b</code></p>'), html);
+  assert.ok(html.includes('<h1>Real</h1>'), html);
+});
 
 test('hydrateLiveBlocks and dehydrateLiveBlocks round-trip all 6 live blocks cleanly', () => {
   const doc = {
