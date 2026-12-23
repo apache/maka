@@ -18,6 +18,7 @@
       "copyText",
       "serverOrigin",
       "systemLocale",
+      "sidebarMenu",
       "hashGet",
       "hashSet",
       "hashReplace"

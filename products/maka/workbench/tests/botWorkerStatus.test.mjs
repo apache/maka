@@ -19,6 +19,8 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { activeWorkers } from '../app/botTranscriptCore.ts';
+import { trackWorkerProgress } from '../app/workerProgress.ts';
 import {
   DEFAULT_VISIBLE_WORKER_PILLS,
   hasWorkerReferenceInDraft,
@@ -277,4 +279,44 @@ test('insertWorkerReferenceDraft preserves untruncated short labels and deduplic
     next: existing,
     inserted: false,
   });
+});
+
+test('worker details follow live runs and ignore late receipts after replacement or dismissal', async (t) => {
+  const session = { id: 'child', title: 'Build', parentSessionId: 'bot', archived: false };
+  const run = { sessionId: session.id, runId: 'a', seq: 1, kind: 'command', detail: 'test' };
+  let live;
+  let receipts;
+  const tracker = trackWorkerProgress(
+    async ({ runId }) => ({
+      kind: 'found',
+      execution: { state: { kind: runId === 'a' ? 'failed' : 'completed' } },
+    }),
+    (rows) => (live = rows),
+    (rows) => (receipts = rows),
+  );
+  t.after(() => tracker.reset());
+  const label = (activity) => {
+    const [row] = activeWorkers([{ ...session, activity }], 'bot', live, receipts);
+    return row && workerStatus(row, mockTr);
+  };
+  const remove = () => tracker.accept({ snapshot: false, upsert: [], remove: [session.id] });
+  tracker.accept({ snapshot: true, upsert: [run], remove: [] });
+  assert.equal(label('working'), 'Running tests');
+  remove();
+  tracker.accept({
+    snapshot: false,
+    upsert: [{ ...run, runId: 'b', seq: 2, kind: 'approval' }],
+    remove: [],
+  });
+  await Promise.resolve();
+  assert.equal(label('waiting'), 'Waiting for approval');
+  assert.equal(label('idle'), undefined);
+  remove();
+  await Promise.resolve();
+  assert.equal(label('idle'), 'Completed');
+  tracker.accept({ snapshot: true, upsert: [run], remove: [] });
+  remove();
+  tracker.reset();
+  await Promise.resolve();
+  assert.equal(label('idle'), undefined);
 });

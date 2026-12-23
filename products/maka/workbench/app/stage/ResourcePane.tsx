@@ -39,7 +39,7 @@ import type {
 import { ChangesStudio } from '../ChangesStudio';
 import { hasOpenModalSurface } from '../ModalDialog';
 import type { FileDrag } from '../NativeFileTree';
-import { inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
+import { headerInsets, inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
 import { CurrentDiff } from '../CurrentDiff';
 import { CurrentFile } from '../CurrentFile';
 import {
@@ -145,6 +145,7 @@ export function StageOverlays(props: { resources: Resources; visible?(): boolean
 export function ResourcePane(props: {
   resources: Resources;
   docked: boolean;
+  sidebarDocked?: boolean;
   fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
 }) {
   const resources = props.resources;
@@ -210,7 +211,7 @@ export function ResourcePane(props: {
       !canCloseActiveWithShortcut ||
       !resources.shown() ||
       resources.blocked() ||
-      hasOpenModalSurface(!props.docked) ||
+      hasOpenModalSurface() ||
       resources.imageViewer() !== null ||
       resources.overlays().length > 0
     )
@@ -422,6 +423,12 @@ export function ResourcePane(props: {
           height: PANEL_HEADER_HEIGHT,
           paddingLeft: 8,
           paddingRight: paddingRight(),
+          ...headerInsets(
+            !props.sidebarDocked && (!props.docked || resources.fullscreen()),
+            true,
+            8,
+            paddingRight(),
+          ),
           borderBottomWidth: 1,
           borderBottomColor: C.lineSoft,
           flexDirection: 'row',
@@ -1174,7 +1181,7 @@ export function ResourcePane(props: {
                   navigation={resources.fileNavigation(current.model.target, current.sessionId)}
                   canAsk={resources.canPrompt}
                   selectionAsk={{
-                    insideDialog: !props.docked,
+                    insideDialog: platform.idiom === 'terminal' && !props.docked,
                     mode: () => resources.selectionAskMode(current.sessionId, current.instance),
                     get viewChat() {
                       return resources.fullscreen()
