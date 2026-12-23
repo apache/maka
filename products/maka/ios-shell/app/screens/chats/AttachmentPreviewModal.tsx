@@ -41,6 +41,7 @@ import { hasLiquidGlass } from 'nsh/mobile';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
+import { documentCandidate, documentResult, documentRoute } from '../../state/documentPreview';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button, glassSurfaceStyle, Icon } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
@@ -130,7 +131,7 @@ function PreviewDialog(props: ViewerProps) {
   );
 }
 
-export function createPreviewActions(preview: AttachmentPreview) {
+function createPreviewActions(preview: AttachmentPreview) {
   const route = signal<'download' | 'viewer' | 'native' | null>(null);
   const document = signal<ReturnType<typeof iosAttachments.documentPreview>>(null);
   const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
@@ -140,18 +141,23 @@ export function createPreviewActions(preview: AttachmentPreview) {
     source: string,
   ) => {
     action.set('preview');
+    let failure: { cause: unknown } | undefined;
     try {
       await handle.present(source);
     } catch (cause) {
-      if (document() !== handle) return;
-      console.warn('Could not preview document', cause);
-      action.set('previewFailed');
-      route.set('viewer');
-      return;
+      failure = { cause };
     }
-    if (document() !== handle) return;
-    if (preview.state()?.request.draftKey !== undefined) action.set(null);
-    else preview.close();
+    const next = documentResult(
+      document(),
+      handle,
+      failure ? 'failed' : 'dismissed',
+      preview.state()?.request.draftKey,
+    );
+    if (!next) return;
+    if (next.route === 'close') return preview.close();
+    if (failure) console.warn('Could not preview document', failure.cause);
+    action.set(next.action);
+    route.set(next.route);
   };
   const quickLook = (source: string) => {
     const handle = document();
@@ -163,30 +169,18 @@ export function createPreviewActions(preview: AttachmentPreview) {
     const state = preview.state();
     if (!state) return;
     action.update((current) => (current === 'share' ? current : null));
-    const info = state.request.info;
-    const handle =
-      info && !isPreviewableImage(info.mimeType) && !isVideo(info.mimeType)
-        ? iosAttachments.documentPreview(info.mimeType, info.name)
-        : null;
-    if (!handle) {
-      route.set('viewer');
-      return;
+    const info = documentCandidate(state.request.info);
+    const handle = info ? iosAttachments.documentPreview(info.mimeType, info.name) : null;
+    const next = documentRoute(state, !!handle, state.request.draftKey);
+    if (handle) {
+      document.set(handle);
+      cleanup(() => {
+        document.set(null);
+        handle.dispose();
+      });
     }
-    document.set(handle);
-    cleanup(() => {
-      document.set(null);
-      handle.dispose();
-    });
-    if (state.request.draftKey !== undefined) {
-      route.set('viewer');
-      return;
-    }
-    if (state.kind !== 'ready') {
-      route.set('download');
-      return;
-    }
-    route.set('native');
-    void present(handle, state.url);
+    route.set(next.kind);
+    if (handle && next.kind === 'native') void present(handle, next.url);
   });
   return { route, document, action, sharing, quickLook };
 }
