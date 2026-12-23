@@ -27,7 +27,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host, Input, Output } from './host';
 import { createSerialQueue } from './roomMessage.ts';
-import { settingsValue } from './settingsOperations';
+import { settingsValue } from './settingsReply.ts';
 
 export const CHAT_PACKAGE = 'maka.room.chat';
 export const CHAT_SPACE_ID = 'chat';
