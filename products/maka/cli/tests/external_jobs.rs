@@ -1868,6 +1868,191 @@ async fn exact_stop_isolates_parallel_original_external_jobs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_concurrent_section_creation_and_writer_lock_failure() {
+    let mut rig = Rig::new().await.expect("owned external job fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        let state_dir = rig.sandbox.home.to_string_lossy().into_owned();
+        phase(
+            "configure codex runtime with slow section creation",
+            rig.configure_with_env(
+                &mut anchor,
+                &bootstrap,
+                "codex",
+                &[
+                    ("FAKE_STATE_DIR", state_dir),
+                    ("FAKE_SECTION_CREATE_DELAY_MS", "150".into()),
+                ],
+            ),
+        )
+        .await?;
+        phase("close bootstrap session", bootstrap.close()).await?;
+        rig.clients.pop();
+        let sdk = phase("connect to active Host", connect_sdk(&mut rig, &anchor)).await?;
+
+        let (launched_b, launched_e) = tokio::join!(
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "B",
+                "codex-section-race-b",
+                false,
+                "codex",
+            ),
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "E",
+                "codex-section-race-e",
+                false,
+                "codex",
+            ),
+        );
+        let (session_b, run_b) = launched_b?;
+        let (session_e, run_e) = launched_e?;
+        let (ready_b, ready_e) = tokio::join!(
+            rig.controller.event("B", "ready"),
+            rig.controller.event("E", "ready"),
+        );
+        let ready_b = ready_b?;
+        let ready_e = ready_e?;
+        let thread_b = ready_b["thread"]
+            .as_str()
+            .ok_or("thread_b missing")?
+            .to_owned();
+        let thread_e = ready_e["thread"]
+            .as_str()
+            .ok_or("thread_e missing")?
+            .to_owned();
+
+        rig.controller.send(
+            ready_b["pid"].as_u64().unwrap(),
+            json!({"action":"complete"}),
+        )?;
+        rig.controller.send(
+            ready_e["pid"].as_u64().unwrap(),
+            json!({"action":"complete"}),
+        )?;
+        phase(
+            "first concurrent turn B completes",
+            terminal_state(&sdk, &session_b, &run_b, "completed"),
+        )
+        .await?;
+        phase(
+            "first concurrent turn E completes",
+            terminal_state(&sdk, &session_e, &run_e, "completed"),
+        )
+        .await?;
+
+        let events = rig.controller.events();
+        let creates: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "thread_section_create")
+            .collect();
+        assert_eq!(
+            creates.len(),
+            1,
+            "concurrent fresh sessions must create at most one Maka section: {events:?}"
+        );
+        assert_eq!(creates[0]["name"], "Maka");
+        let section_id = creates[0]["sectionId"]
+            .as_str()
+            .ok_or("created section id missing")?
+            .to_owned();
+
+        let moves: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "thread_section_move")
+            .collect();
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert!(moves.iter().all(|e| e["sectionId"] == section_id));
+        assert!(moves.iter().any(|e| e["thread"] == thread_b));
+        assert!(moves.iter().any(|e| e["thread"] == thread_e));
+
+        let names: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "thread_name_set")
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names.iter().all(|e| {
+                e["name"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with(" (Maka)"))
+            }),
+            "{names:?}"
+        );
+
+        let lock_file = rig.sandbox.home.join(format!("lock-thread-{thread_b}"));
+        tokio::fs::write(&lock_file, b"locked")
+            .await
+            .map_err(|error| error.to_string())?;
+        let locked_run = phase(
+            "send follow-up while Codex thread writer lock is held",
+            send_native(&sdk, &session_b, "F", "locked-followup", false),
+        )
+        .await?;
+        phase(
+            "locked resume fails cleanly",
+            terminal_state(&sdk, &session_b, &locked_run, "failed"),
+        )
+        .await?;
+        let locked_history = phase(
+            "read writer-lock failure from session history",
+            query(
+                &sdk,
+                "agent",
+                "history",
+                json!({"sessionId":session_b,"position":{"kind":"start"},"includeThinking":false}),
+            ),
+        )
+        .await?;
+        let locked_text = serde_json::to_string(&locked_history).unwrap();
+        assert!(
+            locked_text.contains("Codex Desktop") && locked_text.contains(&thread_b),
+            "writer-lock failure should explain Codex Desktop lock and thread id: {locked_history}"
+        );
+
+        tokio::fs::remove_file(&lock_file)
+            .await
+            .map_err(|error| error.to_string())?;
+        let unlocked_run = phase(
+            "retry follow-up after clearing Codex thread lock",
+            send_native(&sdk, &session_b, "D", "unlocked-followup", false),
+        )
+        .await?;
+        let resumed = phase(
+            "resumed turn reuses original Codex thread",
+            rig.controller.event("D", "ready"),
+        )
+        .await?;
+        assert_eq!(resumed["thread"], thread_b);
+        rig.controller.send(
+            resumed["pid"].as_u64().unwrap(),
+            json!({"action":"complete"}),
+        )?;
+        phase(
+            "unlocked retry completes",
+            terminal_state(&sdk, &session_b, &unlocked_run, "completed"),
+        )
+        .await?;
+
+        phase("close UI session", sdk.close()).await?;
+        rig.clients.pop();
+        phase("quit Host", rig.hosts[0].quit(&mut anchor)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_keeps_the_peer_alive_while_a_worker_fails_to_close() {
     let mut rig = Rig::new().await.expect("isolated ACP Host");
     let outcome = AssertUnwindSafe(async {

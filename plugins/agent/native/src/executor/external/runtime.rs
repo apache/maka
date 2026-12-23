@@ -839,6 +839,7 @@ async fn execute_observed(
                             output,
                             bridge,
                             steering,
+                            maka_section: external.codex_maka_section.clone(),
                         },
                     )
                     .await
@@ -1026,6 +1027,12 @@ impl From<RpcError> for Error {
     }
 }
 
+pub(super) enum OptionalRpc {
+    Ok(Value),
+    Rejected(String),
+    TimedOut,
+}
+
 pub(super) struct Pipe {
     wire: Wire,
     next_id: u64,
@@ -1033,6 +1040,7 @@ pub(super) struct Pipe {
     parsing: Option<BoxFuture<'static, Result<Value, Error>>>,
     encoding: Option<BoxFuture<'static, Result<String, Error>>>,
     events: std::collections::VecDeque<(Value, usize)>,
+    ignored_responses: std::collections::BTreeSet<u64>,
     pub(super) setup_usage: Option<Value>,
     pub cancellation: CancellationToken,
     pub retired: CancellationToken,
@@ -1062,6 +1070,7 @@ impl Pipe {
             parsing: None,
             encoding: None,
             events: Default::default(),
+            ignored_responses: Default::default(),
             setup_usage: None,
             cancellation: stop.clone(),
             retired: observation.retired.clone(),
@@ -1174,7 +1183,16 @@ impl Pipe {
                 () = failed.cancelled() => return Err(Error::Unknown),
                 () = watch_failed.cancelled() => return Err(Error::Unknown),
                 () = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => return Err(Error::Unknown),
-                value = self.line() => return value,
+                value = self.line() => {
+                    let value = value?;
+                    if value.get("method").is_none()
+                        && let Some(id) = value.get("id").and_then(Value::as_u64)
+                        && self.ignored_responses.remove(&id)
+                    {
+                        continue;
+                    }
+                    return Ok(value);
+                }
                 () = exited.cancelled(), if deadline.is_none() => {},
             }
         }
@@ -1213,6 +1231,50 @@ impl Pipe {
     }
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.request_with(method, params, |_| {}).await
+    }
+    pub async fn request_optional(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<OptionalRpc, Error> {
+        let id = self.begin(method, params).await?;
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            let value = tokio::select! {
+                biased;
+                value = self.next_wire() => value?,
+                () = &mut deadline => {
+                    self.ignored_responses.insert(id);
+                    return Ok(OptionalRpc::TimedOut);
+                }
+            };
+            if value.get("id").and_then(Value::as_u64) == Some(id) && value.get("method").is_none()
+            {
+                if value.get("error").is_some() {
+                    let code = value
+                        .pointer("/error/code")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| Error::Invalid("Native RPC rejection has no code".into()))?;
+                    let reason = string(&value, "/error/message")?;
+                    return Ok(OptionalRpc::Rejected(format!(
+                        "Native {method} rejected ({code}): {reason}"
+                    )));
+                }
+                return value
+                    .get("result")
+                    .cloned()
+                    .map(OptionalRpc::Ok)
+                    .ok_or_else(|| Error::Invalid("Native RPC has no result".into()));
+            }
+            if value.get("method").is_some() && value.get("id").is_some() {
+                return self.unsupported(value).await;
+            }
+            if value["method"] == "thread/tokenUsage/updated" {
+                self.setup_usage = Some(value);
+            }
+        }
     }
     pub async fn request_with(
         &mut self,
@@ -1497,6 +1559,7 @@ async fn pipe_owned<P: PipeProtocol<Output = Outcome>>(
                 parsing: None,
                 encoding: None,
                 events: Default::default(),
+                ignored_responses: Default::default(),
                 setup_usage: None,
                 cancellation: cancellation.clone(),
                 retired: retired.clone(),
@@ -1740,6 +1803,7 @@ async fn pipe_unowned<P: PipeProtocol>(
                     parsing: None,
                     encoding: None,
                     events: Default::default(),
+                    ignored_responses: Default::default(),
                     setup_usage: None,
                     cancellation,
                     retired: retired.clone(),
