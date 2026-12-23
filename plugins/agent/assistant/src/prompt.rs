@@ -17,33 +17,51 @@
  * under the License.
  */
 
-use maka_agent_facts::execution::SystemPrompt;
 use maka_agent_facts::language::Language;
-use maka_agent_ports::preferences::Snapshot;
 
 pub mod workspace;
 
-// These instructions freeze at admission; recovery uses the accepted SystemPrompt.
-fn main(language: Language) -> &'static str {
-    maka_agent_facts::i18n::assistant::main_prompt(language)
-}
-
-pub fn compose(snapshot: Snapshot, language: Language, global_instruction: &str) -> SystemPrompt {
-    let preferences = snapshot.personalization;
-    let name: String = preferences.display_name.trim().chars().take(60).collect();
-    let mut text = main(language).to_owned();
+pub fn append_instructions(
+    text: &mut String,
+    language: Language,
+    display_name: &str,
+    global_instruction: &str,
+    workspace_instructions: &str,
+) {
+    let name: String = display_name.trim().chars().take(60).collect();
+    if !name.is_empty() {
+        text.push_str(maka_agent_facts::i18n::assistant::user_display_name_heading(language));
+        text.push_str(&serde_json::json!({"displayName":name}).to_string());
+    }
     if !global_instruction.is_empty() {
         text.push_str("\n\n<global_instruction>\n");
         text.push_str(global_instruction);
         text.push_str("\n</global_instruction>");
     }
-    if !name.is_empty() {
-        text.push_str(maka_agent_facts::i18n::assistant::user_display_name_heading(language));
-        text.push_str(&serde_json::json!({"displayName":name}).to_string());
+    if !workspace_instructions.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(workspace_instructions);
     }
-    SystemPrompt {
-        text,
-        policy_revision: snapshot.revision,
-        sources: Vec::new(),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_keeps_the_display_name_as_json_before_instructions() {
+        let mut text = String::from("Core");
+        append_instructions(&mut text, Language::EN, "  Ada \"A\"\nL.  ", "Global", "");
+        let (before, global) = text.split_once("\n\n<global_instruction>\n").unwrap();
+        assert!(before.starts_with("Core\n\n"));
+        assert_eq!(
+            before.lines().last(),
+            Some(r#"{"displayName":"Ada \"A\"\nL."}"#)
+        );
+        assert_eq!(global, "Global\n</global_instruction>");
+
+        let mut anonymous = String::from("Core");
+        append_instructions(&mut anonymous, Language::EN, "  ", "", "Workspace");
+        assert_eq!(anonymous, "Core\n\nWorkspace");
     }
 }
