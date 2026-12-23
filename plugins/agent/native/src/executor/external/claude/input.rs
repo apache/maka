@@ -298,12 +298,10 @@ fn trust_screen_path(text: &str) -> Result<&str, TrustScreenProblem> {
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
         let heading = line.trim_start();
-        let selector = if heading.starts_with("Permission Required: Accessing workspace:") {
-            false
-        } else if heading.starts_with("Permission Required: Trust this folder?") {
-            true
-        } else {
-            continue;
+        let selector = match heading.trim_end() {
+            "Permission Required: Accessing workspace:" => false,
+            "Permission Required: Trust this folder?" => true,
+            _ => continue,
         };
         let line = lines
             .find(|line| !line.trim().is_empty())
@@ -700,6 +698,11 @@ mod tests {
         );
         expect_not_recognized(&unknown_heading, "no documented folder-trust heading");
 
+        let suffixed_heading = format!(
+            "Permission Required: Trust this folder? Extra\n> {cwd}\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:"
+        );
+        expect_not_recognized(&suffixed_heading, "no documented folder-trust heading");
+
         let bare_current = format!(
             "Permission Required: Trust this folder?\n{cwd}\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:"
         );
@@ -715,8 +718,7 @@ mod tests {
         );
         expect_not_recognized(&conflicting, "conflicting workspace paths");
 
-        let missing_path =
-            "Permission Required: Trust this folder? y. Yes, I trust this folder Enter y/n:";
+        let missing_path = "Permission Required: Trust this folder?\nPermission Required: Other\ny. Yes, I trust this folder\nEnter y/n:";
         expect_not_recognized(missing_path, "missing workspace path line");
 
         let private_screen =
