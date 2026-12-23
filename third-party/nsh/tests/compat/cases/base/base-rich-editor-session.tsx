@@ -70,6 +70,44 @@ function App() {
     step("Schema", () => `${tiny.nodes.join(",")} ${tiny.marks.length} ${tiny.topNode}`);
     step("Parse", () => `${tiny.parse("a\nb").content?.length} ${schema.parseMarkdown("# H").content?.[0].type}`);
     step("References", () => schema.serialize(schema.parseMarkdown("[Guide][doc]\n\n[doc]: /guide")).trim());
+    step("Link label", () => {
+      const label = schema.parseMarkdown('[https://example.org](/guide "Guide")').content?.[0].content?.[0];
+      const attrs = label?.marks?.[0].attrs;
+      return `${label?.text} ${attrs?.href} ${attrs?.title}`;
+    });
+    step("Destinations", () => {
+      const md = schema.serialize(schema.parseMarkdown(String.raw`[guide](docs\\#intro)![plan](<My Docs\\#1.png>)`));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0].marks?.[0].attrs?.href} ${nodes?.[1].attrs?.src}`;
+    });
+    step("Destination tabs", () => {
+      const md = schema.serialize(schema.parseMarkdown("[doc](<a\tb>)![map](<c\td.png>)"));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0].marks?.[0].attrs?.href === "a\tb"} ${nodes?.[1].attrs?.src === "c\td.png"}`;
+    });
+    step("Destination controls", () => {
+      const md = schema.serialize(schema.parseMarkdown("[doc](<a\u000bb>)![map](c&#13;&#10;d.png)"));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0].marks?.[0].attrs?.href === "a\u000bb"} ${nodes?.[1].attrs?.src === "c\r\nd.png"}`;
+    });
+    step("Title blank lines", () => {
+      const md = schema.serialize(schema.parseMarkdown('[doc](/a "a&#10;&#10;b")![map](/b "c&#13;&#10;&#13;&#10;d")'));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0]?.marks?.[0]?.attrs?.title === "a\n\nb"} ${nodes?.[1]?.attrs?.title === "c\r\n\r\nd"}`;
+    });
+    step("Literal entities", () => {
+      const md = schema.serialize(schema.parseMarkdown('[doc](/&amp;copy;)![map](/&amp;#35;.png "&amp;amp;")'));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0].marks?.[0].attrs?.href} ${nodes?.[1].attrs?.src} ${nodes?.[1].attrs?.title}`;
+    });
+    step("Code span", () => {
+      const md = schema.serialize(schema.parseMarkdown("`  a  `"));
+      return `[${schema.parseMarkdown(md).content?.[0].content?.[0].text}]`;
+    });
+    step("Heading hashes", () => {
+      const md = schema.serialize(schema.parseMarkdown("Issue ###\n---"));
+      return schema.parseMarkdown(md).content?.[0].content?.[0].text ?? "";
+    });
     step("Serialize", () => tiny.serialize(tiny.parse("a\nb"), "text").replace("\n", "|"));
     step("Check", () => schema.check({ type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "x" }] }] }).content?.[0].attrs?.level as unknown as string);
 

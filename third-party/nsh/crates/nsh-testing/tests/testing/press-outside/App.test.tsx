@@ -90,3 +90,15 @@ test("a popover a press outside leaves open lets the row's menu open in one seco
   expect(app.shows("Cancels: 1")).toBe(true);
   await app.waitFor("Newest", { state: "gone" });
 });
+
+for (const platform of ["macos", "windows", "linux", "web"] as const) {
+  test(`on ${platform} a secondary click on another context menu's row moves the menu there in one click`, async () => {
+    const app = await open("./RowMenus.tsx", { platform });
+    await app.rightClick("id:row-A");
+    await app.waitFor("A menu");
+    await app.rightClick("id:row-B");
+    await app.waitFor("B menu");
+    await app.waitFor("A menu", { state: "gone" });
+    expect(app.shows("Changes: A+A-B+")).toBe(true);
+  });
+}

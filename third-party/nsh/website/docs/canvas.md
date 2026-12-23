@@ -1,8 +1,8 @@
 ---
 title: Canvas
 description: Drawing on a canvas in TSX and Rust - the 2D operations, paths and SVG path data, gradients, text, images, redrawing from signals, and animating drawings with animated values.
-order: 44
-group: ui
+order: 70
+group: interaction
 demo: guide-canvas
 ---
 

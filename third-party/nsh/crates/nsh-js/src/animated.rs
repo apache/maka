@@ -33,6 +33,7 @@ use crate::{
     dom,
     modules::{Export, Item, Ts},
     reactive::{self, Native, arg},
+    web::js::{self, V},
 };
 
 type JsValue = qjs::JSValue;
@@ -1595,60 +1596,100 @@ fn motion_with(cx: *mut JsContext, motion: JsValue, options: JsValue) -> JsValue
     }
 }
 
-/// A composite of `motion` (with `options`) on the channels of motion
-/// object `object`, not started.
+/// A motion's private array holds each channel's starting number (absent
+/// for the identity) until the first read or animation replaces it with
+/// the value itself. Getters, methods and composites share the array
+/// without keeping the motion object alive.
+fn motion_slot(cx: *mut JsContext, state: JsValue, channel: MotionChannel) -> js::R<V> {
+    // SAFETY: the private array has one slot per channel.
+    V::checked(cx, unsafe {
+        qjs::JS_GetPropertyUint32(cx, state, channel.index() as u32)
+    })
+}
+
+fn set_motion_slot(
+    cx: *mut JsContext,
+    state: JsValue,
+    channel: MotionChannel,
+    value: V,
+) -> js::R<()> {
+    // SAFETY: the array takes the value.
+    if unsafe { qjs::JS_SetPropertyUint32(cx, state, channel.index() as u32, value.take()) } < 0 {
+        return Err(js::Throw);
+    }
+    Ok(())
+}
+
+fn motion_value(cx: *mut JsContext, state: JsValue, channel: MotionChannel) -> js::R<V> {
+    let slot = motion_slot(cx, state, channel)?;
+    if js::is_object(slot.raw()) {
+        return Ok(slot);
+    }
+    let start = if slot.is_undefined() {
+        f64::from(channel.identity())
+    } else {
+        js::to_number(cx, slot.raw())?
+    };
+    let value = V::own(cx, new_value(cx, start).map_err(|_| js::Throw)?);
+    set_motion_slot(cx, state, channel, value.clone_ref())?;
+    Ok(value)
+}
+
+/// Only the tracks the decoder found need nodes. Resolve them at start:
+/// a composed animation can still be waiting to run, and reading the
+/// app's keyframes a second time could produce a different set of tracks.
+pub(crate) fn motion_nodes(
+    state: rquickjs::Array<'_>,
+    motion: &nsh_core::animation::MotionSpec,
+) -> rquickjs::Result<[u32; 9]> {
+    let cx = state.as_value().ctx().as_raw().as_ptr();
+    let mut nodes = [0; 9];
+    for &(channel, _) in &motion.tracks {
+        let v = motion_value(cx, state.as_value().as_raw(), channel)
+            .map_err(|_| rquickjs::Error::Exception)?;
+        nodes[channel.index()] = this_node(cx, v.raw()).map_err(|_| rquickjs::Error::Exception)?;
+    }
+    Ok(nodes)
+}
+
+/// A composite of `motion` (with `options`) on the channels in `state`.
 fn motion_composite(
     cx: *mut JsContext,
-    object: JsValue,
+    state: JsValue,
     motion: JsValue,
     options: JsValue,
 ) -> JsValue {
-    let mut ids = Vec::with_capacity(MotionChannel::ALL.len());
-    let mut values = Vec::with_capacity(MotionChannel::ALL.len());
-    for channel in MotionChannel::ALL {
-        let name = CString::new(channel.name()).unwrap_or_default();
-        let v = get(cx, object, &name);
-        ids.push(node_id(cx, v).unwrap_or(0) as f32);
-        values.push(v);
-    }
     // Less motion, asked for by the user: it lands where it ends.
     let reduced = crate::env::current(cx).reduce_motion
         && !flag(cx, options, c"ignoreReduceMotion")
         && !flag(cx, motion, c"ignoreReduceMotion");
-    let spec = object_spec(cx, motion, options, &ids, reduced);
-    composite(cx, spec, values)
-}
-
-/// Plays `motion` (with `options`) on the channels of motion object
-/// `object`: a promise of whether it finished.
-fn play(cx: *mut JsContext, object: JsValue, motion: JsValue, options: JsValue) -> JsValue {
-    start_composite(cx, motion_composite(cx, object, motion, options))
-}
-
-/// The composite spec of a motion's `play`.
-fn object_spec(
-    cx: *mut JsContext,
-    motion: JsValue,
-    options: JsValue,
-    ids: &[f32],
-    reduced: bool,
-) -> JsValue {
-    object(
+    let spec = object(
         cx,
         vec![
             (c"type", string(cx, "motion")),
-            (c"nodes", number_array(cx, ids)),
             (c"motion", motion_with(cx, motion, options)),
             (
                 c"reduced",
                 if reduced { qjs::JS_TRUE } else { qjs::JS_FALSE },
             ),
         ],
-    )
+    );
+    // The spec keeps the channels alive, including in a group. Define
+    // the private array directly so no inherited setter can see it.
+    if js::define(cx, spec, "channels", V::dup(cx, state), false).is_err() {
+        free(cx, spec);
+        return qjs::JS_EXCEPTION;
+    }
+    composite(cx, spec, Vec::new())
+}
+
+/// Plays `motion` on the channels in `state`.
+fn play(cx: *mut JsContext, state: JsValue, motion: JsValue, options: JsValue) -> JsValue {
+    start_composite(cx, motion_composite(cx, state, motion, options))
 }
 
 /// A motion object's method: `magic` 0 `play`, 1 `stop`, 2 `reset`, 3
-/// `animation`; its data is the object.
+/// `animation`. Only materialized channels need stop or reset operations.
 unsafe extern "C" fn motion_method(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1657,31 +1698,36 @@ unsafe extern "C" fn motion_method(
     magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: one data value: the motion object.
-    let object = unsafe { *data };
+    // SAFETY: one data value: the motion's channel table.
+    let state = unsafe { *data };
     match magic {
         0 => {
-            return crate::web::js::rejecting(
-                cx,
-                play(cx, object, arg(argc, argv, 0), arg(argc, argv, 1)),
-            );
+            return js::rejecting(cx, play(cx, state, arg(argc, argv, 0), arg(argc, argv, 1)));
         }
-        3 => return motion_composite(cx, object, arg(argc, argv, 0), arg(argc, argv, 1)),
+        3 => return motion_composite(cx, state, arg(argc, argv, 0), arg(argc, argv, 1)),
         _ => {}
     }
     for channel in MotionChannel::ALL {
-        let name = CString::new(channel.name()).unwrap_or_default();
-        let v = get(cx, object, &name);
-        let id = node_id(cx, v);
-        free(cx, v);
-        let Some(id) = id else { continue };
+        let Ok(v) = motion_slot(cx, state, channel) else {
+            return qjs::JS_EXCEPTION;
+        };
+        if v.is_undefined() {
+            continue;
+        }
+        let Some(node) = node_id(cx, v.raw()) else {
+            // Reset also discards an initial value not read yet.
+            if magic == 2 && set_motion_slot(cx, state, channel, V::undefined()).is_err() {
+                return qjs::JS_EXCEPTION;
+            }
+            continue;
+        };
         let op = if magic == 2 {
             AnimationOp::Set {
-                node: id,
+                node,
                 value: channel.identity(),
             }
         } else {
-            AnimationOp::Stop { node: id }
+            AnimationOp::Stop { node }
         };
         if let Err(e) = send(cx, op) {
             return e;
@@ -1690,133 +1736,216 @@ unsafe extern "C" fn motion_method(
     UNDEFINED
 }
 
-/// A motion's transform steps (owned) over its channels' `values`: the
-/// translations and rotations, then the scales with `scale` folded into
-/// `scaleX` and `scaleY` (multiplied natively): a `transform` list, which
-/// an app's own steps (a `perspective` first) may join.
-fn motion_transform(cx: *mut JsContext, values: &[JsValue]) -> Vec<JsValue> {
-    use MotionChannel::*;
-    let at = |c: MotionChannel| values[c.index()];
-    let mut steps = Vec::with_capacity(7);
-    for channel in [TranslateX, TranslateY, Rotate, RotateX, RotateY] {
-        let name = CString::new(channel.name()).unwrap_or_default();
-        steps.push(object(cx, vec![(name.as_c_str(), dup(cx, at(channel)))]));
+/// A transform step folds the uniform scale into its axis. Cache the
+/// product separately from both settable channels.
+fn motion_scale(cx: *mut JsContext, state: JsValue, axis: MotionChannel) -> js::R<V> {
+    let key = if axis == MotionChannel::ScaleX {
+        "x"
+    } else {
+        "y"
+    };
+    let slot = js::get(cx, state, key)?;
+    if !slot.is_undefined() {
+        return Ok(slot);
     }
-    steps.push(object(
-        cx,
-        vec![(c"scaleX", math(cx, "mul", at(Scale), at(ScaleX)))],
-    ));
-    steps.push(object(
-        cx,
-        vec![(c"scaleY", math(cx, "mul", at(Scale), at(ScaleY)))],
-    ));
-    steps
+    let scale = motion_value(cx, state, MotionChannel::Scale)?;
+    let axis = motion_value(cx, state, axis)?;
+    let product = V::checked(cx, math(cx, "mul", scale.raw(), axis.raw()))?;
+    js::define(cx, state, key, product.clone_ref(), true)?;
+    Ok(product)
 }
 
-/// `createMotion(options)`: an animated value per channel at rest (or at
-/// `options.initial`, or where `options.enter` starts), their style
-/// bindings, and `play` / `stop` / `reset` / `animation`; `enter` plays at
-/// once, with the options as its timing.
+const PRODUCT_X: c_int = MotionChannel::ALL.len() as c_int;
+const PRODUCT_Y: c_int = PRODUCT_X + 1;
+
+unsafe extern "C" fn motion_field(
+    cx: *mut JsContext,
+    this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: one channel table, the two products follow the channels.
+    let state = unsafe { *data };
+    let channel = match magic {
+        PRODUCT_X => MotionChannel::ScaleX,
+        PRODUCT_Y => MotionChannel::ScaleY,
+        _ => MotionChannel::ALL[magic as usize],
+    };
+    if argc != 0 {
+        // Style fields are writable. A replacement belongs to this
+        // object alone, leaving the motion's own channel intact.
+        let key = CString::new(channel.name()).unwrap_or_default();
+        let value = dup(cx, arg(argc, argv, 0));
+        // SAFETY: QuickJS copies the key and takes the new value.
+        let result = unsafe {
+            qjs::JS_DefinePropertyValueStr(
+                cx,
+                this,
+                key.as_ptr(),
+                value,
+                (qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW) as c_int,
+            )
+        };
+        return if result < 0 {
+            qjs::JS_EXCEPTION
+        } else {
+            UNDEFINED
+        };
+    }
+    let value = match magic {
+        PRODUCT_X | PRODUCT_Y => motion_scale(cx, state, channel),
+        _ => motion_value(cx, state, channel),
+    };
+    value.map(V::take).unwrap_or(qjs::JS_EXCEPTION)
+}
+
+/// Expose the same getter on a motion and its style or transform step.
+fn define_motion_field(
+    cx: *mut JsContext,
+    obj: JsValue,
+    name: &str,
+    getter: V,
+    writable: bool,
+) -> js::R<()> {
+    // SAFETY: QuickJS copies the name and takes both accessor references.
+    unsafe {
+        let atom = qjs::JS_NewAtomLen(cx, name.as_ptr().cast(), name.len() as _);
+        if atom == qjs::JS_ATOM_NULL {
+            return Err(js::Throw);
+        }
+        let setter = if writable {
+            dup(cx, getter.raw())
+        } else {
+            UNDEFINED
+        };
+        let result = qjs::JS_DefinePropertyGetSet(
+            cx,
+            obj,
+            atom,
+            getter.take(),
+            setter,
+            (qjs::JS_PROP_CONFIGURABLE | qjs::JS_PROP_ENUMERABLE) as c_int,
+        );
+        qjs::JS_FreeAtom(cx, atom);
+        if result < 0 {
+            return Err(js::Throw);
+        }
+    }
+    Ok(())
+}
+
+/// Keep the full seven-step transform, including when spread into a
+/// longer list. Only reading a step's value binds its channel.
+fn motion_object(cx: *mut JsContext, state: JsValue) -> js::R<V> {
+    use MotionChannel::*;
+    let m = js::new_object(cx)?;
+    let style = js::new_object(cx)?;
+    let mut steps = Vec::with_capacity(7);
+    let getter = |index| {
+        // SAFETY: the function keeps a reference to the table.
+        V::checked(cx, unsafe {
+            qjs::JS_NewCFunctionData(cx, Some(motion_field), 0, index, 1, [state].as_mut_ptr())
+        })
+    };
+    for channel in MotionChannel::ALL {
+        let index = channel.index() as c_int;
+        let get = getter(index)?;
+        define_motion_field(cx, m.raw(), channel.name(), get.clone_ref(), false)?;
+        match channel {
+            Opacity => define_motion_field(cx, style.raw(), channel.name(), get, true)?,
+            Scale => {}
+            _ => {
+                let step = js::new_object(cx)?;
+                let get = match channel {
+                    ScaleX => getter(PRODUCT_X)?,
+                    ScaleY => getter(PRODUCT_Y)?,
+                    _ => get,
+                };
+                define_motion_field(cx, step.raw(), channel.name(), get, true)?;
+                steps.push(step);
+            }
+        }
+    }
+    let list = js::new_array(cx, steps.iter().map(V::clone_ref).collect())?;
+    js::define(cx, style.raw(), "transform", list, true)?;
+    js::define(cx, m.raw(), "transform", js::new_array(cx, steps)?, true)?;
+    js::define(cx, m.raw(), "style", style, true)?;
+    for (name, magic, length) in [
+        ("play", 0, 2),
+        ("stop", 1, 0),
+        ("reset", 2, 0),
+        ("animation", 3, 2),
+    ] {
+        // SAFETY: the function keeps a reference to the table.
+        let f = V::checked(cx, unsafe {
+            qjs::JS_NewCFunctionData(
+                cx,
+                Some(motion_method),
+                length,
+                magic,
+                1,
+                [state].as_mut_ptr(),
+            )
+        })?;
+        js::define(cx, m.raw(), name, f, true)?;
+    }
+    Ok(m)
+}
+
+/// `createMotion(options)`: snapshot the starting numbers now, with
+/// `enter` winning over `initial` on the channels it moves.
 unsafe extern "C" fn create_motion(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let options = arg(argc, argv, 0);
-    let enter = get(cx, options, c"enter");
-    let has_enter = !unsafe { qjs::JS_IsUndefined(enter) };
+    make_motion(cx, arg(argc, argv, 0))
+        .map(V::take)
+        .unwrap_or(qjs::JS_EXCEPTION)
+}
+
+fn make_motion(cx: *mut JsContext, options: JsValue) -> js::R<V> {
+    let enter = V::checked(cx, get(cx, options, c"enter"))?;
+    let given = V::checked(cx, get(cx, options, c"initial"))?;
     let mut initial = [None; 9];
-    let given = get(cx, options, c"initial");
-    for channel in MotionChannel::ALL {
-        let name = CString::new(channel.name()).unwrap_or_default();
-        let v = get(cx, given, &name);
-        let mut x = 0f64;
-        // SAFETY: a check and a conversion of an owned value, freed.
-        if unsafe { qjs::JS_IsNumber(v) && qjs::JS_ToFloat64(cx, &mut x, v) == 0 } {
-            initial[channel.index()] = Some(x as f32);
+    if js::is_object(given.raw()) {
+        for channel in MotionChannel::ALL {
+            let v = js::get(cx, given.raw(), channel.name())?;
+            // SAFETY: an inline tag check on a live value.
+            if unsafe { qjs::JS_IsNumber(v.raw()) } {
+                initial[channel.index()] = Some(js::to_number(cx, v.raw())? as f32);
+            }
         }
-        free(cx, v);
     }
-    free(cx, given);
-    let starts = if has_enter {
+    let starts = if !enter.is_undefined() {
         // SAFETY: a context reference for the decoder, which takes a dup.
         let js_cx = unsafe { Ctx::from_raw(ptr::NonNull::new_unchecked(cx)) };
-        let value = unsafe { Value::from_raw(js_cx, dup(cx, enter)) };
+        let value = unsafe { Value::from_raw(js_cx, enter.clone_ref().take()) };
         crate::protocol::motion_start(value)
     } else {
         [None; 9]
     };
-    // SAFETY: new objects taking the values set on them.
-    unsafe {
-        let m = qjs::JS_NewObject(cx);
-        // The channels' values (owned), by `MotionChannel::ALL`.
-        let mut values = Vec::with_capacity(MotionChannel::ALL.len());
-        for channel in MotionChannel::ALL {
-            let start = starts[channel.index()]
-                .or(initial[channel.index()])
-                .unwrap_or(channel.identity());
-            let v = match new_value(cx, start as f64) {
-                Ok(v) => v,
-                Err(e) => {
-                    free(cx, m);
-                    for v in values {
-                        free(cx, v);
-                    }
-                    free(cx, enter);
-                    return e;
-                }
-            };
-            let name = CString::new(channel.name()).unwrap_or_default();
-            qjs::JS_SetPropertyStr(cx, m, name.as_ptr(), dup(cx, v));
-            values.push(v);
-        }
-        let opacity = dup(cx, values[MotionChannel::Opacity.index()]);
-        let transform = motion_transform(cx, &values);
-        for v in values {
-            free(cx, v);
-        }
-        let list = |items: &[JsValue]| {
-            let mut items: Vec<JsValue> = items.iter().map(|&t| dup(cx, t)).collect();
-            qjs::JS_NewArrayFrom(cx, items.len() as c_int, items.as_mut_ptr())
-        };
-        let style = object(
-            cx,
-            vec![(c"opacity", opacity), (c"transform", list(&transform))],
-        );
-        qjs::JS_SetPropertyStr(cx, m, c"transform".as_ptr(), list(&transform));
-        qjs::JS_SetPropertyStr(cx, m, c"style".as_ptr(), style);
-        for t in transform {
-            free(cx, t);
-        }
-        for (name, magic, length) in [
-            (c"play", 0, 2),
-            (c"stop", 1, 0),
-            (c"reset", 2, 0),
-            (c"animation", 3, 2),
-        ] {
-            let mut data = [m];
-            let f = qjs::JS_NewCFunctionData(
-                cx,
-                Some(motion_method),
-                length,
-                magic,
-                1,
-                data.as_mut_ptr(),
-            );
-            qjs::JS_SetPropertyStr(cx, m, name.as_ptr(), f);
-        }
-        if has_enter {
-            let p = play(cx, m, enter, options);
-            free(cx, enter);
-            if qjs::JS_IsException(p) {
-                free(cx, m);
-                return p;
-            }
-            free(cx, p);
-        }
-        m
+    let mut slots = MotionChannel::ALL.map(|channel| {
+        let i = channel.index();
+        starts[i].or(initial[i]).map_or(UNDEFINED, int)
+    });
+    // SAFETY: a new array taking the slots.
+    let state = V::checked(cx, unsafe {
+        qjs::JS_NewArrayFrom(cx, slots.len() as c_int, slots.as_mut_ptr())
+    })?;
+    // SAFETY: drop the new array's prototype so no inherited properties
+    // interfere with looking up the scale products.
+    if unsafe { qjs::JS_SetPrototype(cx, state.raw(), qjs::JS_NULL) } < 0 {
+        return Err(js::Throw);
     }
+    let m = motion_object(cx, state.raw())?;
+    if !enter.is_undefined() {
+        V::checked(cx, play(cx, state.raw(), enter.raw(), options))?;
+    }
+    Ok(m)
 }
 
 /// `motions`: the presets as data.
@@ -2136,8 +2265,19 @@ unsafe extern "C" fn configure_next(
     // SAFETY: a context reference for the decoder, which takes a dup.
     let js_cx = unsafe { Ctx::from_raw(ptr::NonNull::new_unchecked(cx)) };
     let value = unsafe { Value::from_raw(js_cx, qjs::JS_DupValue(cx, config)) };
+    let mut timeout = None;
     match crate::protocol::decode_command("layoutAnimation", value) {
         Ok(Some(command)) => {
+            // Native hosts have no layout completion event. Time the last
+            // configured phase, including its delay and physical spring.
+            if let nsh_core::Command::LayoutAnimation(layout) = &command {
+                timeout = [layout.create, layout.update, layout.delete]
+                    .into_iter()
+                    .flatten()
+                    .map(|phase| phase.delay_ms + phase.run_ms().max(0.0))
+                    .filter(|ms| ms.is_finite())
+                    .reduce(f32::max);
+            }
             if let Err(e) = dom::push_op(cx, nsh_core::Op::Command { id: 1, command }) {
                 return e;
             }
@@ -2151,7 +2291,11 @@ unsafe extern "C" fn configure_next(
         if qjs::JS_IsFunction(cx, on_end) {
             let global = qjs::JS_GetGlobalObject(cx);
             let set_timeout = qjs::JS_GetPropertyStr(cx, global, c"setTimeout".as_ptr());
-            let mut args = [on_end, get(cx, config, c"duration")];
+            let delay = timeout.map_or_else(
+                || get(cx, config, c"duration"),
+                |ms| qjs::JS_NewFloat64(f64::from(ms.ceil())),
+            );
+            let mut args = [on_end, delay];
             let r = qjs::JS_Call(cx, set_timeout, UNDEFINED, 2, args.as_mut_ptr());
             for v in [r, args[1], set_timeout, global] {
                 qjs::JS_FreeValue(cx, v);
@@ -2646,6 +2790,29 @@ mod tests {
     use crate::Host;
 
     #[test]
+    fn layout_callback_waits_for_the_last_configured_phase() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { LayoutAnimation } from "nsh";
+            const delays = [];
+            const original = globalThis.setTimeout;
+            globalThis.setTimeout = (_, ms) => delays.push(ms);
+            const done = () => {};
+            LayoutAnimation.configureNext({
+                duration: 100, create: { delay: 300 },
+                update: { delay: 400, duration: 500 }, delete: { duration: 800 }
+            }, done);
+            LayoutAnimation.configureNext({ duration: 300, update: { duration: 50 } }, done);
+            LayoutAnimation.configureNext({ duration: 200, delete: { delay: 10 } }, done);
+            globalThis.setTimeout = original;
+            if (delays.join() !== "900,50,210") throw new Error("layout deadlines: " + delays);
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn animations_settle_their_promises_and_callbacks() {
         let host = Host::new().unwrap();
         host.eval_source(
@@ -3084,7 +3251,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(created, [0.0, 0.0, 0.0, 24.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        // The separate keyframes value, two entrance channels, then rotate.
+        assert_eq!(created, [0.0, 0.0, 24.0, 0.0]);
+        assert!(!ops.iter().any(|o| matches!(o, A::CreateMath { .. })));
         // Its enter: two tracks holding their first keyframe through the
         // delay; the play: one endless track in degrees.
         let Composite::Parallel { children, .. } = composites[1] else {
@@ -3217,18 +3386,171 @@ mod tests {
     }
 
     #[test]
+    fn a_motion_allocates_only_the_channels_read_or_played() {
+        use nsh_core::animation::AnimationOp as A;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { createMotion } from "nsh";
+            const initial = { opacity: 0.25, rotate: 60 };
+            globalThis.m = createMotion({ initial });
+            initial.opacity = 0.75;
+            m.stop();
+            if (m.transform.length !== 7 || Object.keys(m.style).join() !== "opacity,transform") throw Error("style");
+            "#,
+        ).unwrap();
+        assert!(animation_ops(&host).is_empty());
+        host.eval_script(
+            "read.js",
+            "if (m.style.opacity !== m.opacity) throw Error('opacity')",
+        )
+        .unwrap();
+        assert_eq!(
+            animation_ops(&host),
+            [A::CreateValue {
+                node: 2,
+                value: 0.25
+            }]
+        );
+        host.eval_script("reset.js", "m.stop(); m.reset(); m.rotate;")
+            .unwrap();
+        assert_eq!(
+            animation_ops(&host),
+            [
+                A::Stop { node: 2 },
+                A::Set {
+                    node: 2,
+                    value: 1.0
+                },
+                A::CreateValue {
+                    node: 4,
+                    value: 0.0
+                },
+            ]
+        );
+        host.eval_script("play.js", "m.play('fadeInUp')").unwrap();
+        let ops = animation_ops(&host);
+        assert!(
+            matches!(
+                &ops[..],
+                [
+                    A::CreateValue {
+                        node: 6,
+                        value: 0.0
+                    },
+                    A::StartComposite { .. },
+                    ..
+                ]
+            ),
+            "{ops:?}"
+        );
+        host.eval_script(
+            "repeat.js",
+            "m.play('fadeInUp'); m.transform[1].translateY;",
+        )
+        .unwrap();
+        assert!(
+            !animation_ops(&host)
+                .iter()
+                .any(|o| matches!(o, A::CreateValue { .. } | A::CreateMath { .. }))
+        );
+    }
+
+    #[test]
+    fn a_motion_keeps_its_channels_in_a_group_until_the_group_is_collected() {
+        use nsh_core::animation::AnimationOp as A;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { Animated, createMotion } from "nsh";
+            const spec = { keyframes: { translateY: [0, 1] } };
+            globalThis.group = Animated.parallel([createMotion({ initial: { scale: 2 } }).animation(spec)]);
+            spec.keyframes = { scale: [2, 1] };
+            "#,
+        ).unwrap();
+        host.collect_garbage();
+        assert!(
+            !animation_ops(&host)
+                .iter()
+                .any(|o| matches!(o, A::CreateValue { .. } | A::CreateMath { .. }))
+        );
+        host.eval_script("start.js", "group.start()").unwrap();
+        host.collect_garbage();
+        let ops = animation_ops(&host);
+        assert!(
+            matches!(
+                &ops[..],
+                [
+                    A::CreateValue {
+                        node: 2,
+                        value: 2.0
+                    },
+                    A::StartComposite { .. }
+                ]
+            ),
+            "{ops:?}"
+        );
+        host.eval_script("drop.js", "group = null").unwrap();
+        host.collect_garbage();
+        assert!(animation_ops(&host).contains(&A::Release { node: 2 }));
+    }
+
+    #[test]
+    fn reading_one_motion_scale_axis_materializes_only_its_product() {
+        use nsh_core::animation::{AnimationOp as A, MathOp, Operand};
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { createMotion } from "nsh";
+            const m = createMotion({ initial: { scale: 2, scaleX: 3 } });
+            const x = m.style.transform[5].scaleX;
+            if (x !== m.transform[5].scaleX || x !== m.scale.mul(m.scaleX)) throw Error("product");
+            m.style.opacity = m.scale;
+            m.transform[1].translateY = m.scaleX;
+            if (m.style.opacity !== m.scale || m.style.transform[1].translateY !== m.scaleX) throw Error("override");
+            globalThis.keep = x;
+            "#,
+        )
+        .unwrap();
+        host.collect_garbage();
+        assert_eq!(
+            animation_ops(&host),
+            [
+                A::CreateValue {
+                    node: 2,
+                    value: 2.0
+                },
+                A::CreateValue {
+                    node: 4,
+                    value: 3.0
+                },
+                A::CreateMath {
+                    node: 6,
+                    op: MathOp::Mul,
+                    a: Operand::Node(2),
+                    b: Operand::Node(4)
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn composites_and_motions_stop_and_reset() {
         use nsh_core::animation::{AnimationOp as A, MotionChannel};
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
             import { Animated, AnimatedValue, createMotion } from "nsh";
+            import { element, prop } from "nsh:rt";
             const v = new AnimatedValue(0);
             const run = Animated.timing(v, { toValue: 1 });
             run.start();
             run.stop();
             run.reset();
             globalThis.m = createMotion();
+            // Binding every step also reads the two scale products.
+            globalThis.view = element("view");
+            prop(view, "style", m.style);
             globalThis.keep = [v, run];
             "#,
         )
@@ -3249,6 +3571,12 @@ mod tests {
                 ]
             ),
             "{ops:?}"
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|o| matches!(o, A::CreateMath { .. }))
+                .count(),
+            2
         );
         // The motion's channels, at rest.
         let channels: Vec<(u32, f32)> = ops[4..]

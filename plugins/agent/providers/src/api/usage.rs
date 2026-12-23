@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{ApiProvider, Configuration};
+use super::ApiProvider;
 use maka_agent_ports::provider::{
     Context, Error, UsageAuthentication, UsageCredential, UsageLimit, UsageLimitsRequest,
 };
@@ -58,7 +58,7 @@ pub(super) async fn read(
     context: Context,
 ) -> Result<Vec<UsageLimit>, Error> {
     let source = source(provider.id).ok_or(Error::Unavailable)?;
-    let configuration = Configuration::read(&request.connection.configuration)?;
+    let configuration = provider.configuration(&request.connection.configuration)?;
     let base = Url::parse(&configuration.base_url).map_err(|_| Error::InvalidEndpoint)?;
     // A named provider can also be configured to use a relay. Never send the
     // relay's key to the named provider's usage endpoint.

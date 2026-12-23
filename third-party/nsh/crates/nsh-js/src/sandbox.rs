@@ -22,7 +22,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -41,8 +41,10 @@ use rquickjs::{Ctx, allocator::Allocator};
 /// from the allocator): no header per allocation, many of which are a few
 /// dozen bytes. WebAssembly has no such `malloc`; it uses Rust's.
 pub(crate) struct HeapAllocator {
-    /// Bytes allocated, as `usable_size` counts them.
-    used: usize,
+    /// Bytes allocated, as `usable_size` counts them. Shared so the
+    /// engine can read the heap's size without walking it; only this
+    /// allocator writes it (plain load and store, no read-modify-write).
+    used: Arc<AtomicUsize>,
     /// Most bytes allocated at once (0: no limit).
     limit: usize,
     exhausted: Arc<AtomicBool>,
@@ -53,21 +55,30 @@ pub(crate) struct HeapAllocator {
 impl HeapAllocator {
     /// An allocator of at most `limit` bytes (0: no limit) and the flag it
     /// sets when it refuses an allocation.
-    pub(crate) fn new(limit: usize) -> (Self, Arc<AtomicBool>) {
+    pub(crate) fn new(limit: usize) -> (Self, Arc<AtomicBool>, Arc<AtomicUsize>) {
         let exhausted = Arc::new(AtomicBool::new(false));
+        let used = Arc::new(AtomicUsize::new(0));
         let allocator = Self {
-            used: 0,
+            used: used.clone(),
             limit,
             exhausted: exhausted.clone(),
             #[cfg(target_arch = "wasm32")]
             inner: rquickjs::allocator::RustAllocator,
         };
-        (allocator, exhausted)
+        (allocator, exhausted, used)
+    }
+
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    fn set_used(&self, used: usize) {
+        self.used.store(used, Ordering::Relaxed);
     }
 
     /// Whether `size` more bytes fit; records a refusal.
     fn fits(&self, size: usize) -> bool {
-        let fits = self.limit == 0 || self.used.saturating_add(size) <= self.limit;
+        let fits = self.limit == 0 || self.used().saturating_add(size) <= self.limit;
         if !fits {
             self.exhausted.store(true, Ordering::Relaxed);
         }
@@ -78,7 +89,7 @@ impl HeapAllocator {
     fn counted(&mut self, ptr: *mut u8) -> *mut u8 {
         if !ptr.is_null() {
             // SAFETY: an allocation of this allocator.
-            self.used += unsafe { <Self as Allocator>::usable_size(ptr) };
+            self.set_used(self.used() + unsafe { <Self as Allocator>::usable_size(ptr) });
         }
         ptr
     }
@@ -144,7 +155,7 @@ unsafe impl Allocator for HeapAllocator {
     unsafe fn dealloc(&mut self, ptr: *mut u8) {
         // SAFETY: the caller hands back an allocation of this allocator.
         unsafe {
-            self.used -= Self::usable_size(ptr);
+            self.set_used(self.used() - Self::usable_size(ptr));
             #[cfg(not(target_arch = "wasm32"))]
             system::free(ptr.cast());
             #[cfg(target_arch = "wasm32")]
@@ -165,7 +176,7 @@ unsafe impl Allocator for HeapAllocator {
         #[cfg(target_arch = "wasm32")]
         let new = unsafe { self.inner.realloc(ptr, new_size) };
         if !new.is_null() {
-            self.used -= old;
+            self.set_used(self.used() - old);
         }
         self.counted(new)
     }

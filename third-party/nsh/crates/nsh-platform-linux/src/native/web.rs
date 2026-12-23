@@ -296,7 +296,13 @@ impl WebHost {
             session(&surface.native.app_id.borrow())?
         };
         let web = WebView::new(&session, &content)?;
-        let schemes = super::web_scheme::serve(&web, &p.url_schemes);
+        // WebKitGTK's inspector reaches the page in development hosts only,
+        // never in packaged apps.
+        if let Some(settings) = web.settings() {
+            settings.set_enable_developer_extras(cfg!(feature = "dev"));
+        }
+        let merged_schemes = nsh_core::web_resource::merged_url_schemes(&p.url_schemes);
+        let schemes = super::web_scheme::serve(&web, &merged_schemes);
         let _ = shared
             .evaluations
             .set(super::web_evaluation::Evaluations::new(&web, {

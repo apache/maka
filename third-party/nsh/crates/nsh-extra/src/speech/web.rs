@@ -65,7 +65,7 @@ mod browser {
         speech_error, transcript,
     };
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         /// The session running. The page has one thread: the module's
         /// calls and the browser's events all come on it.
         static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };

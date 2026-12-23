@@ -9,6 +9,13 @@
 //   view().child(text("Hi"))
 //   ```
 //
+// A fence can name its tab instead (`tab="Homebrew"`), for groups that are
+// not languages, such as the ways to install NSH:
+//
+//   ```sh tabs tab="Homebrew"
+//   brew install longbridge/tap/nsh
+//   ```
+//
 // The first tab is selected (the pages put the TSX tab before Rust); the others' panels are `hidden`. A small script
 // (`initCodeTabs` in `code-tabs-client.ts`, run by DocsLayout) switches them, by click and by the
 // arrow keys, and every group on the page follows the reader's choice. The
@@ -33,6 +40,22 @@ const LABELS = {
 };
 
 const LIST_LABEL = { en: 'Language', 'zh-CN': '语言' };
+const NAMED_LIST_LABEL = { en: 'Options', 'zh-CN': '选项' };
+const NAME = /(?:^|\s)tab=(?:"([^"]*)"|(\S+))/;
+
+/** The `tab="…"` name in a fence's meta, if it has one. */
+export function tabName(meta) {
+  const match = NAME.exec(meta ?? '');
+  return match ? (match[1] ?? match[2]) : null;
+}
+
+/** The meta words other than `tabs` and `tab="…"`. */
+function otherMeta(meta) {
+  return (meta ?? '')
+    .replace(NAME, ' ')
+    .split(/\s+/)
+    .filter((word) => word && word !== 'tabs');
+}
 
 /** The tab's label for a fence's language: `rust` → "Rust", `tsx` → "TSX", others capitalized. */
 export function tabLabel(lang) {
@@ -43,19 +66,21 @@ export function tabLabel(lang) {
 
 const isTabbed = (node) => node?.type === 'code' && /(?:^|\s)tabs(?:\s|$)/.test(node.meta ?? '');
 
-/** A fence's info string without the `tabs` word, for readers of the raw Markdown. */
+/** A fence's info string without the `tabs` word, for readers of the raw Markdown; a named tab becomes a label above its block. */
 export function stripTabsMeta(markdown) {
-  return markdown.replace(/^([ \t]*(?:`{3,}|~{3,})[^\s`~]+)((?:[ \t]+\S+)*)[ \t]*$/gm, (whole, fence, meta) => {
+  return markdown.replace(/^([ \t]*)((?:`{3,}|~{3,})[^\s`~]+)((?:[ \t]+\S+)*)[ \t]*$/gm, (whole, indent, fence, meta) => {
     if (!/(?:^|\s)tabs(?:\s|$)/.test(meta)) return whole;
-    const rest = meta.split(/\s+/).filter((word) => word && word !== 'tabs');
-    return rest.length ? `${fence} ${rest.join(' ')}` : fence;
+    const rest = otherMeta(meta);
+    const line = rest.length ? `${indent}${fence} ${rest.join(' ')}` : `${indent}${fence}`;
+    const name = tabName(meta);
+    return name ? `${indent}**${name}**:\n\n${line}` : line;
   });
 }
 
 export function remarkCodeTabs() {
   return (tree, file) => {
     const path = file?.path ?? file?.history?.[0] ?? '';
-    const listLabel = /(?:^|[\\/])zh-CN[\\/]/.test(path) ? LIST_LABEL['zh-CN'] : LIST_LABEL.en;
+    const locale = /(?:^|[\\/])zh-CN[\\/]/.test(path) ? 'zh-CN' : 'en';
     let groups = 0;
 
     const walk = (node) => {
@@ -69,6 +94,8 @@ export function remarkCodeTabs() {
         let end = i;
         while (isTabbed(children[end + 1])) end++;
         const blocks = children.slice(i, end + 1);
+        const named = blocks.some((block) => tabName(block.meta) !== null);
+        const listLabel = (named ? NAMED_LIST_LABEL : LIST_LABEL)[locale];
         children.splice(i, blocks.length, group(blocks, ++groups, listLabel));
       }
     };
@@ -81,9 +108,12 @@ function group(blocks, number, listLabel) {
   const tabs = [];
   const panels = [];
   blocks.forEach((block, index) => {
-    const words = (block.meta ?? '').split(/\s+/).filter((word) => word && word !== 'tabs');
+    const name = tabName(block.meta);
+    const words = otherMeta(block.meta);
     block.meta = words.length ? words.join(' ') : null;
-    const key = (block.lang ?? 'text').toLowerCase();
+    // Named tabs are not languages: their keys never match a language tab, and the
+    // client does not remember them as the reader's language.
+    const key = name !== null ? `tab:${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` : (block.lang ?? 'text').toLowerCase();
     const selected = index === 0;
     const tabId = `${id}-tab-${index}`;
     const panelId = `${id}-panel-${index}`;
@@ -103,7 +133,7 @@ function group(blocks, number, listLabel) {
           dataTab: key,
         },
       },
-      children: [{ type: 'text', value: tabLabel(block.lang) }],
+      children: [{ type: 'text', value: name ?? tabLabel(block.lang) }],
     });
     panels.push({
       type: 'codeTabPanel',

@@ -1579,7 +1579,8 @@ impl Engine {
                         let provider_due = match &view.attempts[&attempt].recovery {
                             Some(
                                 AttemptRecovery::FrozenRetrySafe { not_before }
-                                | AttemptRecovery::ContinueFromHistory { not_before },
+                                | AttemptRecovery::ContinueFromHistory { not_before }
+                                | AttemptRecovery::ProjectPrefixSafe { not_before, .. },
                             ) => *not_before,
                             _ => None,
                         };
@@ -1592,13 +1593,16 @@ impl Engine {
                                 attempt,
                                 phase,
                                 due_at,
-                                diagnostic: if matches!(
-                                    view.attempts[&attempt].recovery,
-                                    Some(AttemptRecovery::ContinueFromHistory { .. })
-                                ) {
-                                    "continue from recorded history after provider interruption"
-                                } else {
-                                    "adapter proved frozen retry safe with no semantic progress"
+                                diagnostic: match view.attempts[&attempt].recovery {
+                                    Some(AttemptRecovery::ContinueFromHistory { .. }) => {
+                                        "continue from recorded history after provider interruption"
+                                    }
+                                    Some(AttemptRecovery::ProjectPrefixSafe { .. }) => {
+                                        "continue from retained prefix after provider interruption"
+                                    }
+                                    _ => {
+                                        "adapter proved frozen retry safe with no semantic progress"
+                                    }
                                 }
                                 .into(),
                             }],

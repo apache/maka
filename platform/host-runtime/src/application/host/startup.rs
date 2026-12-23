@@ -30,12 +30,17 @@ use crate::ipc;
 use maka_event_log::root::RootNamespaces;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, ChildStderr, ChildStdin, Command},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 /// Whether a State Root ID has its canonical lowercase hexadecimal representation.
@@ -251,11 +256,98 @@ async fn discover(root: &Path, namespaces: &RootNamespaces) -> std::io::Result<D
         .map_err(std::io::Error::other)?
 }
 
+const MAX_STARTUP_STDERR_BYTES: usize = 8 * 1024;
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct BoundedStderr {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl BoundedStderr {
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= MAX_STARTUP_STDERR_BYTES {
+            self.bytes.clear();
+            self.bytes
+                .extend(&chunk[chunk.len() - MAX_STARTUP_STDERR_BYTES..]);
+            self.truncated = true;
+            return;
+        }
+        let overflow = self
+            .bytes
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(MAX_STARTUP_STDERR_BYTES);
+        if overflow > 0 {
+            self.bytes.drain(..overflow);
+            self.truncated = true;
+        }
+        self.bytes.extend(chunk);
+    }
+
+    fn render_trimmed(&self) -> String {
+        let mut bytes: Vec<u8> = self.bytes.iter().copied().collect();
+        if self.truncated {
+            let first_char_boundary = bytes
+                .iter()
+                .position(|byte| (byte & 0xC0) != 0x80)
+                .unwrap_or(bytes.len());
+            bytes.drain(..first_char_boundary);
+        }
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    }
+}
+
+struct StderrCollector {
+    buffer: Arc<Mutex<BoundedStderr>>,
+    task: JoinHandle<()>,
+}
+
+impl StderrCollector {
+    fn spawn(mut stderr: ChildStderr) -> Self {
+        let buffer = Arc::new(Mutex::new(BoundedStderr::default()));
+        let sink = buffer.clone();
+        // Continuously drain stderr into a bounded tail so a chatty helper never fills
+        // the OS pipe buffer and deadlocks while stdout awaits Ready.
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => sink.lock().unwrap().push(&chunk[..read]),
+                }
+            }
+        });
+        Self { buffer, task }
+    }
+
+    async fn finish_trimmed(mut self) -> String {
+        if tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+        self.buffer.lock().unwrap().render_trimmed()
+    }
+}
+
+fn attach_stderr(error: String, stderr: String) -> String {
+    if stderr.is_empty() {
+        error
+    } else {
+        format!("{error}: {stderr}")
+    }
+}
+
 /// Owns only a finite helper's startup pipe, never a Host process or UI calls.
 struct Anchor {
     _child: Child,
     _input: ChildStdin,
+    _stderr: StderrCollector,
 }
+
 async fn launch(executable: &Path, target: Target<'_>) -> Result<(Anchor, Ready)> {
     let mut command = Command::new(executable);
     command.args(["host", "ensure"]);
@@ -267,18 +359,32 @@ async fn launch(executable: &Path, target: Target<'_>) -> Result<(Anchor, Ready)
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    launch_command(command, target).await
+}
+
+async fn launch_command(mut command: Command, target: Target<'_>) -> Result<(Anchor, Ready)> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("local Host startup helper: {error}"))?;
     let mut input = child.stdin.take().expect("piped startup input");
     let output = child.stdout.take().expect("piped startup output");
-    if let Some(request) = target.request() {
-        wire::write(&mut input, request).await?;
+    let stderr = StderrCollector::spawn(child.stderr.take().expect("piped startup stderr"));
+    if let Some(request) = target.request()
+        && let Err(error) = wire::write(&mut input, request).await
+    {
+        drop(input);
+        return Err(attach_stderr(error, stderr.finish_trimmed().await));
     }
-    let ready: Ready = wire::Reader::new(output).read_bounded(4096).await?;
+    let ready: Ready = match wire::Reader::new(output).read_bounded(4096).await {
+        Ok(ready) => ready,
+        Err(error) => {
+            drop(input);
+            return Err(attach_stderr(error, stderr.finish_trimmed().await));
+        }
+    };
     if !valid_root_id(&ready.root_id)
         || ready.epoch.is_nil()
         || target
@@ -286,12 +392,17 @@ async fn launch(executable: &Path, target: Target<'_>) -> Result<(Anchor, Ready)
             .and_then(|request| request.state_domain.as_ref())
             .is_some_and(|expected| *expected != ready.root_id)
     {
-        return Err("local Host startup returned a foreign identity".into());
+        drop(input);
+        return Err(attach_stderr(
+            "local Host startup returned a foreign identity".into(),
+            stderr.finish_trimmed().await,
+        ));
     }
     Ok((
         Anchor {
             _child: child,
             _input: input,
+            _stderr: stderr,
         },
         ready,
     ))
@@ -345,5 +456,56 @@ mod tests {
         .unwrap();
         assert_eq!(value, 42);
         let _ = std::fs::remove_file(&status_path);
+    }
+
+    #[tokio::test]
+    async fn launch_command_includes_bounded_stderr_when_ready_frame_hits_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = {
+            #[cfg(unix)]
+            {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    r#"s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; printf '%s
+plugin stage-browser: invalid type: map, expected a sequence
+' "$s" >&2; exit 1"#,
+                ]);
+                cmd
+            }
+            #[cfg(windows)]
+            {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args([
+                    "/d",
+                    "/c",
+                    "echo plugin stage-browser: invalid type: map, expected a sequence 1>&2 & exit /b 1",
+                ]);
+                cmd
+            }
+        };
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            launch_command(command, Target::Root(dir.path())),
+        )
+        .await
+        .expect("draining large stderr must not deadlock child")
+        .err()
+        .expect("helper exiting without Ready frame must fail");
+
+        assert!(
+            err.contains("Application channel ended before a complete frame"),
+            "missing EOF error context: {err}"
+        );
+        assert!(
+            err.contains("plugin stage-browser: invalid type: map, expected a sequence"),
+            "missing surfaced stderr diagnostic: {err}"
+        );
+        assert!(
+            err.len() <= MAX_STARTUP_STDERR_BYTES + 256,
+            "stderr tail must stay bounded, got {} bytes",
+            err.len()
+        );
     }
 }

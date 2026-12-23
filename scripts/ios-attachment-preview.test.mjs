@@ -17,6 +17,11 @@
  * under the License.
  */
 
+import * as policy from '../products/maka/ios-shell/app/state/attachmentPolicy.ts';
+import { PreviewSession } from '../products/maka/ios-shell/app/state/previewSession.ts';
+import { mkdtempDisposableSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -39,6 +44,58 @@ function signal(value) {
   read.update = (fn) => read.set(fn(value));
   return read;
 }
+
+test('only a saved, live preview can append a copy to its opening draft', async () => {
+  const owner = { rootId: 'host', sessionId: 'chat', generation: 1 };
+  const original = new File(['original'], 'Screenshot.png', { type: 'image/png' });
+  const copy = new File(['edited'], 'Markup.jpg', { type: 'image/jpeg' });
+  let items = [];
+  const append = (blob, target = owner) => {
+    const image = { ...target, name: blob.name, blob };
+    if (!policy.belongsToDraft(image, 'host', 'chat', 1)) return false;
+    items = policy.putAttachment(items, policy.imageEntry(image, items.length));
+    return true;
+  };
+  assert.equal(append(original), true);
+  for (const change of [{ rootId: 'other' }, { sessionId: 'other' }, { generation: 2 }])
+    assert.equal(append(copy, { ...owner, ...change }), false);
+  const source = items[0].local.url;
+  for (const outcome of ['cancel', 'failed', 'disposed', 'late rejection', 'changed', 'saved']) {
+    const dir = mkdtempDisposableSync(join(tmpdir(), 'preview-'));
+    const session = new PreviewSession({ dispose: dir.remove });
+    const pending = Promise.withResolvers();
+    let current = source;
+    const target = { add: append };
+    const editing = session.present(source, () => current, pending.promise, target.add);
+    target.add = () => assert.fail('must not use the newly selected draft');
+    if (outcome === 'disposed' || outcome === 'late rejection') session.dispose();
+    if (outcome === 'changed') current = null;
+    assert.equal(items.length, 1);
+    if (outcome === 'failed' || outcome === 'late rejection')
+      pending.reject(new Error('Invalid Markup image'));
+    else pending.resolve(outcome === 'cancel' ? null : copy);
+    if (outcome === 'failed') await assert.rejects(editing, /Invalid Markup/);
+    else assert.equal(await editing, ['cancel', 'saved'].includes(outcome) ? null : undefined);
+    if (existsSync(dir.path)) {
+      assert.ok(!['disposed', 'late rejection'].includes(outcome));
+      session.dispose();
+    }
+    assert.equal(existsSync(dir.path), false);
+  }
+  assert.deepEqual(
+    await Promise.all(
+      items.map(async ({ info, local }) => {
+        const blob = await (await fetch(local.url)).blob();
+        URL.revokeObjectURL(local.url);
+        return [info.name, await blob.text(), blob.type];
+      }),
+    ),
+    [
+      ['Screenshot.png', 'original', 'image/png'],
+      ['Markup.jpg', 'edited', 'image/jpeg'],
+    ],
+  );
+});
 
 function chat(t, bytes, intercept, attachmentRange) {
   const cleanups = [];
@@ -123,6 +180,8 @@ test('chat links keep workspace files in the source session and web links in the
   const mod = { exports: {} };
   const modules = {
     nsh: { signal, computed: (fn) => fn, openUrl: (url) => web.push(url) },
+    './usageHosts': await import(new URL('./usageHosts.ts', file)),
+    '../bridge': { hostQuery: () => assert.fail('opening a link must not query a host') },
     '../locale': { tr: (key) => key },
   };
   compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
@@ -132,6 +191,11 @@ test('chat links keep workspace files in the source session and web links in the
   const open = (url) => openChatLink(url, 'root', (path) => files.push(path));
   open('ios-send-motion-v2-light.mp4');
   open('./clips/%E6%B5%85%20v2.mp4?download=1#t=4');
+  open('Cargo.toml:15');
+  open('Makefile:9:2');
+  open('./src/index.ts:42:8?raw=1');
+  open('logs/run%3A15');
+  open('tel:12345');
   open('https://example.org/movie.mp4');
   open('maka://session/other');
   for (const bad of [
@@ -143,10 +207,24 @@ test('chat links keep workspace files in the source session and web links in the
     '#section',
   ])
     open(bad);
-  assert.deepEqual(files, ['ios-send-motion-v2-light.mp4', 'clips/浅 v2.mp4']);
-  assert.deepEqual(web, ['https://example.org/movie.mp4']);
+  assert.deepEqual(files, [
+    'ios-send-motion-v2-light.mp4',
+    'clips/浅 v2.mp4',
+    'Cargo.toml',
+    'Makefile',
+    'src/index.ts',
+    'logs/run:15',
+  ]);
+  assert.deepEqual(web, ['tel:12345', 'https://example.org/movie.mp4']);
   assert.equal(currentDeepLink().rootId, 'root');
   assert.equal(currentDeepLink().sessionId, 'other');
+  const uri = 'maka://room-invite/example';
+  open(uri);
+  assert.deepEqual(currentDeepLink(), { target: 'roomInvite', uri });
+  openChatLink('maka://session/private');
+  assert.deepEqual(currentDeepLink(), { target: 'roomInvite', uri });
+  openChatLink('maka://room-invite/joined');
+  assert.equal(currentDeepLink().uri, 'maka://room-invite/joined');
 });
 
 test('workspace movies pin range versions and revalidate the path when reopened', async (t) => {
@@ -188,6 +266,38 @@ test('workspace movies pin range versions and revalidate the path when reopened'
       );
     }
     preview.close();
+  }
+});
+
+test('retry publishes the current workspace file metadata after replacement', async (t) => {
+  let mimeType = 'image/png';
+  let bytes = 79;
+  const { preview, transition } = chat(t, 0, undefined, async () => ({
+    version: 'sha256:' + crypto.createHash('sha256').update(Buffer.alloc(bytes)).digest('hex'),
+    mimeType,
+    totalBytes: bytes,
+    dataBase64: Buffer.alloc(bytes).toString('base64'),
+  }));
+  await preview.open({
+    location: { kind: 'remote', source: { kind: 'workspace', path: 'reports/latest' } },
+  });
+  assert.equal(preview.state().kind, 'ready');
+  const reconnect = () => transition({ refresh() {} }, false);
+  const displayError = () => preview.displayFailed(preview.state().url, 'decode failed');
+  for (const [fail, type, size] of [
+    [reconnect, 'application/pdf', 6644],
+    [reconnect, 'image/png', 79],
+    [displayError, 'image/png', 178],
+    [displayError, 'application/pdf', 6644],
+  ]) {
+    fail();
+    mimeType = type;
+    bytes = size;
+    preview.retry();
+    await setImmediate();
+    const state = preview.state();
+    assert.equal(state.kind, 'ready');
+    assert.deepEqual(state.request.info, { name: 'latest', mimeType, bytes });
   }
 });
 
@@ -331,9 +441,83 @@ test('recycling during a suspended Host call drops obsolete rows instead of queu
   ]);
 });
 
-test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
+function attachmentDraft({ upload, pickMedia, pickFiles, showToast }) {
   const source = new URL('./attachments.ts', file);
   const { code } = transformSync(readFileSync(source, 'utf8'), { loader: 'ts', format: 'cjs' });
+  const modules = {
+    './attachmentPolicy': policy,
+    nsh: {
+      signal,
+      computed: (fn) => fn,
+      batch: (fn) => fn(),
+      host: { on() {} },
+      lifecycle: () => 'active',
+      cleanup() {},
+      effect: (fn) => fn(),
+      reduceMotion: () => true,
+      Picker: { pickFiles },
+    },
+    'maka/host': {
+      iosAttachments: {
+        scanAvailable: async () => false,
+        pickMedia,
+        upload,
+      },
+    },
+    '../locale': { tr: (s) => s },
+    './hostPool': { showToast },
+    './documentPreview': documents,
+  };
+  const mod = { exports: {} };
+  compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
+  const { createAttachmentComposer, takeAttachmentSnapshot, conversationKey } = mod.exports;
+  const composer = createAttachmentComposer(
+    'host',
+    'chat',
+    () => true,
+    () => 1,
+    () => false,
+    () => undefined,
+  );
+  const snapshot = () => takeAttachmentSnapshot(conversationKey('host', 'chat'));
+  return { composer, snapshot };
+}
+
+test('pasted files share attachment review, batch limits and upload', async (t) => {
+  const showToast = t.mock.fn();
+  const upload = t.mock.fn(async (_root, _generation, sessionId, _attempt, name, url) => {
+    const blob = await (await fetch(url)).blob();
+    return {
+      kind: 'uploaded',
+      attachment: { id: name, name, mimeType: blob.type, bytes: blob.size, sessionId },
+    };
+  });
+  const { composer, snapshot } = attachmentDraft({ upload, showToast });
+  const target = composer.dropTarget(() => true);
+  const image = new File(['png'], 'image.png', { type: 'image/png' });
+  const pdf = new File(['document'], 'report.pdf', { type: 'application/pdf' });
+  const text = { text: 'hello', files: [], tooLarge: [], uris: [] };
+  target.paste(text);
+  assert.equal(target.review(), null);
+  assert.equal(showToast.mock.callCount(), 0);
+  target.paste({ ...text, files: [image], tooLarge: [{ name: 'large.pdf' }] });
+  assert.equal(showToast.mock.calls[0].arguments[0], '{name} exceeds 16 MiB');
+  assert.equal(target.review(), null);
+  target.paste({ ...text, files: [image, pdf] });
+  assert.equal(upload.mock.callCount(), 0);
+  target.review().confirm();
+  await Promise.all(upload.mock.calls.map((call) => call.result));
+  assert.deepEqual(snapshot(), [
+    { id: image.name, name: image.name, mimeType: image.type, bytes: image.size },
+    { id: pdf.name, name: pdf.name, mimeType: pdf.type, bytes: pdf.size },
+  ]);
+  target.paste({ ...text, files: [image, pdf, image] });
+  assert.equal(showToast.mock.calls[1].arguments[0], 'Remaining attachment slots: {count}');
+  assert.equal(target.review(), null);
+  for (const item of composer.items()) composer.remove(item.key);
+});
+
+test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
   const clip = new Blob(['encoded movie'], { type: 'video/mp4' });
   const encoded = Promise.withResolvers();
   const media = {
@@ -355,50 +539,20 @@ test('a rejected movie blocks the draft until replaced by an uploaded video', as
     assert.equal(await (await fetch(url)).text(), record === photo ? 'png' : 'encoded movie');
     return { kind: 'uploaded', attachment: { ...record, sessionId } };
   });
-  const modules = {
-    nsh: {
-      signal,
-      host: { on() {} },
-      lifecycle: () => 'active',
-      cleanup() {},
-      effect: (fn) => fn(),
-      reduceMotion: () => true,
-      Picker: {
-        pickFiles: async () => [
-          {
-            file: null,
-            name: 'clip.mov',
-            type: 'video/quicktime',
-            size: 17 * 1024 ** 2,
-            status: 'tooLarge',
-          },
-          { name: image.name, type: image.type, size: image.size, file: image, status: 'read' },
-        ],
+  const { composer, snapshot } = attachmentDraft({
+    upload,
+    pickMedia: async () => [picks.shift()],
+    pickFiles: async () => [
+      {
+        file: null,
+        name: 'clip.mov',
+        type: 'video/quicktime',
+        size: 17 * 1024 ** 2,
+        status: 'tooLarge',
       },
-    },
-    'maka/host': {
-      iosAttachments: {
-        scanAvailable: async () => false,
-        pickMedia: async () => [picks.shift()],
-        upload,
-      },
-    },
-    '../locale': { tr: (s) => s },
-    './documentPreview': documents,
-    './hostPool': { showToast() {} },
-  };
-  const mod = { exports: {} };
-  compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
-  const { createAttachmentComposer, takeAttachmentSnapshot, conversationKey } = mod.exports;
-  const composer = createAttachmentComposer(
-    'host',
-    'chat',
-    () => true,
-    () => 1,
-    () => false,
-    () => undefined,
-  );
-  const snapshot = () => takeAttachmentSnapshot(conversationKey('host', 'chat'));
+      { name: image.name, type: image.type, size: image.size, file: image, status: 'read' },
+    ],
+  });
   await composer.pick('files');
   await upload.mock.calls[0].result;
   assert.equal(snapshot(), null);

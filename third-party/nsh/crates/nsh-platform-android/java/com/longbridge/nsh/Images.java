@@ -171,8 +171,20 @@ final class Images {
     /** The only {@code content:} URIs an image source reads: MediaStore items, as the core grants them. */
     private static final String MEDIA_STORE = "content://media/";
 
+    /** Decodes, and reads of bytes the engine holds ({@code data:} URIs, blobs): work that never waits on I/O. */
     private static final ExecutorService POOL = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "nsh-images");
+        t.setDaemon(true);
+        return t;
+    });
+    /**
+     * Downloads and file and asset reads, apart from {@link #POOL} as in the shared loader
+     * ({@code nsh_core::image::loader}, as many threads as its {@code DOWNLOADS}): a download can wait out its
+     * timeouts, and one sharing the decodes' threads would hold back every decode queued behind it, an icon
+     * whose bytes are in memory included.
+     */
+    private static final ExecutorService READS = Executors.newFixedThreadPool(6, r -> {
+        Thread t = new Thread(r, "nsh-image-reads");
         t.setDaemon(true);
         return t;
     });
@@ -325,6 +337,7 @@ final class Images {
             } finally {
                 if (handle != 0) Native.release(handle);
             }
+            uploadSoon(image);
             Image result = image;
             String message = error;
             main.post(() -> finish(request, result, message));
@@ -380,7 +393,7 @@ final class Images {
             download.handle.set(retain.getAsLong());
             downloads.put(uri, download);
             Download started = download;
-            download.task = POOL.submit(() -> {
+            download.task = (inMemory(uri) ? POOL : READS).submit(() -> {
                 long handle = started.handle.getAndSet(0);
                 byte[] bytes = null;
                 String error = null;
@@ -398,6 +411,11 @@ final class Images {
         }
         if (request != null) download.requests.add(request);
         if (info != null) download.infos.add(info);
+    }
+
+    /** Bytes the engine holds ({@link #read}): reading them waits on no network or disk. */
+    private static boolean inMemory(String uri) {
+        return uri.startsWith("data:") || uri.startsWith("blob:");
     }
 
     private void bytesReady(String uri, Download download, byte[] bytes, String error) {
@@ -455,10 +473,19 @@ final class Images {
             } catch (Exception | OutOfMemoryError e) {
                 error = String.valueOf(e);
             }
+            uploadSoon(image);
             Image result = image;
             String message = error;
             main.post(() -> finish(request, result, message));
         });
+    }
+
+    /**
+     * Starts uploading a decoded bitmap on the render thread, which does it while the UI thread gets to the
+     * frame that shows it, instead of in that frame.
+     */
+    private static void uploadSoon(Image image) {
+        if (image != null && image.content instanceof Bitmap) ((Bitmap) image.content).prepareToDraw();
     }
 
     /** Answers {@code info} with the pixel size in a bitmap's header. */
@@ -741,7 +768,7 @@ final class Images {
     /** Reads `uri` (off the UI thread) with the download's own native `handle` (0: none), reporting progress. */
     private byte[] read(String uri, Download download, long handle) throws Exception {
         // Their bytes are in the engine, which hands them over by URI.
-        if (uri.startsWith("data:") || uri.startsWith("blob:")) {
+        if (inMemory(uri)) {
             byte[] bytes = inline.bytes(handle, uri);
             if (bytes == null) {
                 throw new java.io.IOException(uri.startsWith("blob:")

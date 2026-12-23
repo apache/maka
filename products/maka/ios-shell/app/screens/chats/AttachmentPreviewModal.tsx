@@ -43,6 +43,7 @@ import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
 import { documentCandidate, documentResult, documentRoute } from '../../state/documentPreview';
 import { spacing, type } from '../../theme/tokens';
+import { PreviewSession } from '../../state/previewSession';
 import { ActionButton, Button, glassSurfaceStyle, Icon } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 import { ChatSheet } from './ChatSheet';
@@ -60,6 +61,7 @@ function previewGlass(interactive = false) {
 type PreviewProps = {
   preview: AttachmentPreview;
   onRemove?: () => void;
+  markup?: (file: File) => boolean;
   draftAction?: { issue?: string; add(): void };
 };
 
@@ -71,7 +73,7 @@ function zoomSource(preview: AttachmentPreview) {
 }
 
 export function AttachmentPreviewModal(props: PreviewProps) {
-  const actions = createPreviewActions(props.preview);
+  const actions = createPreviewActions(props);
   return (
     <>
       <If when={actions.route() === 'download'}>
@@ -104,7 +106,9 @@ export function AttachmentPreviewModal(props: PreviewProps) {
   );
 }
 
-type ViewerProps = PreviewProps & { actions: ReturnType<typeof createPreviewActions> };
+type ViewerProps = PreviewProps & {
+  actions: ReturnType<typeof createPreviewActions>;
+};
 
 function PreviewDialog(props: ViewerProps) {
   const zoomed = signal(false);
@@ -131,25 +135,39 @@ function PreviewDialog(props: ViewerProps) {
   );
 }
 
-function createPreviewActions(preview: AttachmentPreview) {
+function createPreviewActions(props: PreviewProps) {
+  const preview = props.preview;
+  const url = () => {
+    const state = preview.state();
+    return state?.kind === 'ready' ? state.url : null;
+  };
+  type Session = PreviewSession<NonNullable<ReturnType<typeof iosAttachments.documentPreview>>>;
   const route = signal<'download' | 'viewer' | 'native' | null>(null);
-  const document = signal<ReturnType<typeof iosAttachments.documentPreview>>(null);
+  const document = signal<Session | null>(null);
   const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
   const sharing = () => action() === 'share' || action() === 'preview';
-  const present = async (
-    handle: NonNullable<ReturnType<typeof iosAttachments.documentPreview>>,
-    source: string,
-  ) => {
+  const present = async (session: Session, source: string) => {
     action.set('preview');
+    const image = isPreviewableImage(preview.state()?.request.info?.mimeType ?? '');
     let failure: { cause: unknown } | undefined;
     try {
-      await handle.present(source);
+      const result = await session.present(
+        source,
+        url,
+        session.handle.present(source),
+        props.markup,
+      );
+      if (result === undefined || document() !== session) return;
+      if (image) {
+        action.set(result);
+        return;
+      }
     } catch (cause) {
       failure = { cause };
     }
     const next = documentResult(
       document(),
-      handle,
+      session,
       failure ? 'failed' : 'dismissed',
       preview.state()?.request.draftKey,
     );
@@ -160,33 +178,44 @@ function createPreviewActions(preview: AttachmentPreview) {
     route.set(next.route);
   };
   const quickLook = (source: string) => {
-    const handle = document();
+    const session = document();
     const state = preview.state();
-    if (handle && state?.kind === 'ready' && source === state.url && !sharing())
-      void present(handle, source);
+    if (session && state?.kind === 'ready' && source === state.url && !sharing())
+      void present(session, source);
   };
   effect(() => {
     const state = preview.state();
     if (!state) return;
     action.update((current) => (current === 'share' ? current : null));
     const info = documentCandidate(state.request.info);
-    const handle = info ? iosAttachments.documentPreview(info.mimeType, info.name) : null;
-    const next = documentRoute(state, !!handle, state.request.draftKey);
-    if (handle) {
-      document.set(handle);
+    const candidate =
+      info ??
+      (state.kind === 'ready' && isPreviewableImage(state.request.info.mimeType)
+        ? state.request.info
+        : null);
+    const native = candidate
+      ? iosAttachments.documentPreview(candidate.mimeType, candidate.name)
+      : null;
+    const session = native ? new PreviewSession(native) : null;
+    const next = documentRoute(state, !!info && !!session, state.request.draftKey);
+    if (session) {
+      document.set(session);
       cleanup(() => {
         document.set(null);
-        handle.dispose();
+        session.dispose();
       });
     }
     route.set(next.kind);
-    if (handle && next.kind === 'native') void present(handle, next.url);
+    if (session && next.kind === 'native') void present(session, next.url);
   });
   return { route, document, action, sharing, quickLook };
 }
 
 function PreviewBody(
-  props: ViewerProps & { zoomed: Signal<boolean>; nativeZoom: Signal<boolean | undefined> },
+  props: ViewerProps & {
+    zoomed: Signal<boolean>;
+    nativeZoom: Signal<boolean | undefined>;
+  },
 ) {
   const info = () => props.preview.state()?.request.info;
   const replyImage = () => {
@@ -505,6 +534,19 @@ function PreviewBody(
               {tr('Could not share attachment')}
             </Text>
           </If>
+          <If when={image() && action() === 'previewFailed'}>
+            <Text style={{ ...type.footnote, color: token('image-viewer-destructive') }}>
+              {tr('Could not add marked-up copy')}
+            </Text>
+          </If>
+          <If when={image() && document() && props.markup}>
+            <PreviewAction
+              icon="compose"
+              label={tr('Mark up a copy')}
+              disabled={sharing()}
+              onPress={inputAction(quickLook, url()!)}
+            />
+          </If>
           <If when={props.draftAction}>
             {(draft) => (
               <PreviewAction
@@ -529,7 +571,7 @@ function PreviewBody(
 
 function PreviewAction(props: {
   label: string;
-  icon: 'plus' | 'share';
+  icon: 'plus' | 'share' | 'compose';
   disabled: boolean;
   onPress: () => void;
 }) {

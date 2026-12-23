@@ -418,3 +418,13 @@ fn a_hardware_backspace_is_sent_once() {
     app.press_key("backspace").unwrap();
     assert_eq!(sent(&mut app), record(&["l", "\u{7f}", "\u{7f}"]));
 }
+
+#[test]
+fn control_brackets_and_backslash_send_one_byte_each() {
+    let mut app = start("$ abc");
+    app.type_text("label:Shell", "l").unwrap();
+    app.press_key("ctrl+[").unwrap();
+    app.press_key("ctrl+\\").unwrap();
+    app.press_key("ctrl+]").unwrap();
+    assert_eq!(sent(&mut app), record(&["l", "\x1b", "\x1c", "\x1d"]));
+}

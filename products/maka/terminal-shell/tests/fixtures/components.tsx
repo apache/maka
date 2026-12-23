@@ -227,6 +227,7 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
       error: () => '',
       notice: () => '',
       trust: unexpected,
+      decline: unexpected,
       dismiss: unexpected,
     },
     checklist: {
@@ -366,6 +367,7 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
 function WorkspacePages(props: { busy: boolean }) {
   const session = (workspace: string, index: number): BrowserSession => ({
     id: `${workspace}-${index}`,
+    kind: 'agent',
     parentSessionId: null,
     title: `${workspace} conversation ${index}`,
     revision: 1,
@@ -417,7 +419,7 @@ function WorkspacePages(props: { busy: boolean }) {
     sessionGroups: () => [],
     sessionGroupsLoaded: () => true,
     sessionGroupsError: () => '',
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     projectError: () => '',
     setScope() {},
     setFilter() {},
@@ -539,6 +541,8 @@ function ActivityFollow() {
             timing: null,
             active: true,
             finalOutputIds: [],
+            answerOutputIds: [],
+            finalAnswerStarted: false,
             interleavedInput: false,
             worked: true,
           })}
@@ -569,11 +573,11 @@ function ActivityFollow() {
           through={() => 1}
           viewport={windowSize}
           activity={() => ({ kind: 'working', detail: '' })}
-          reveal={() => {}}
           previewImage={() => {}}
           openLink={async () => {}}
           userScroll={() => {}}
           reading={(away) => reading.set(away)}
+          resumed={() => reading.set(false)}
           settled={(end) => atEnd.set(end)}
         />
       </View>

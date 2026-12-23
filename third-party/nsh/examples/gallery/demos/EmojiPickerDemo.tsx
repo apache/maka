@@ -1,6 +1,6 @@
 import { type JSX, platform, signal, Text, View } from "nsh";
 import { Input, Popover } from "nsh/base";
-import { alpha, Caption, Card, colors, DemoPage, EmojiPanel, Icon, PopIn, popupSurface, radius, Sheet } from "../ui";
+import { alpha, Caption, Card, colors, DemoPage, EmojiPanel, Icon, PopIn, popupSurface, radius, Sheet, Tip } from "../ui";
 
 /** A pointer and a keyboard: the picker pops over its button; a phone opens it in a sheet. */
 const pointer = platform.desktop;
@@ -52,7 +52,7 @@ function SmileButton(props: { open: boolean; onPress?: () => void; label: string
     <View
       role="button"
       accessibilityLabel={props.label}
-      tooltip={pointer ? props.label : undefined}
+      tooltip={pointer ? <Tip label={props.label} /> : undefined}
       onPress={props.onPress}
       class="items-center justify-center hover:bg-hover active:scale-95 transition duration-100 motion-reduce:transition-none"
       style={{ width: pointer ? 32 : 40, height: pointer ? 32 : 40, borderRadius: radius.control, backgroundColor: props.open ? alpha(colors.text, 0.08) : undefined }}

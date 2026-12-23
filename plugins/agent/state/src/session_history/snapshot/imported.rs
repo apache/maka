@@ -358,6 +358,151 @@ impl Query for ImportedSessionIds {
     }
 }
 
+pub(crate) const LATEST_IMPORTED_SESSIONS_BY_SOURCE_SQL: &str = "WITH candidate_snapshots AS MATERIALIZED (
+    SELECT
+        s.snapshot,
+        s.owner,
+        s.session,
+        s.manifest_content_id,
+        json_extract(s.request_json, '$.source.adapter') AS direct_adapter,
+        json_extract(s.request_json, '$.source.sessionId') AS direct_external_id,
+        json_extract(s.request_json, '$.kind') AS request_kind
+    FROM agent_history_snapshots s
+    WHERE s.owner = ?1
+      AND s.session >= ?2
+      AND s.session < ?3
+      AND (
+            (
+                json_extract(s.request_json, '$.source.adapter') = ?4
+                AND json_extract(s.request_json, '$.source.sessionId') IN (SELECT value FROM json_each(?5))
+            )
+            OR json_extract(s.request_json, '$.kind') = 'verified_archive'
+          )
+),
+archive_manifests AS MATERIALIZED (
+    SELECT
+        c.snapshot,
+        c.owner,
+        c.session,
+        maka_content_text(manifest.payload, manifest.encoding) AS manifest_text
+    FROM candidate_snapshots c
+    CROSS JOIN contents manifest ON manifest.id = c.manifest_content_id
+    WHERE c.direct_adapter IS NULL
+      AND c.request_kind = 'verified_archive'
+),
+matched_snapshots AS (
+    SELECT
+        c.snapshot,
+        c.owner,
+        c.session,
+        c.direct_external_id AS external_id,
+        1 AS is_direct
+    FROM candidate_snapshots c
+    WHERE c.direct_adapter = ?4
+      AND c.direct_external_id IN (SELECT value FROM json_each(?5))
+    UNION ALL
+    SELECT
+        a.snapshot,
+        a.owner,
+        a.session,
+        json_extract(a.manifest_text, '$.origin.source.sessionId') AS external_id,
+        0 AS is_direct
+    FROM archive_manifests a
+    WHERE json_extract(a.manifest_text, '$.origin.kind') = 'imported'
+      AND json_extract(a.manifest_text, '$.origin.source.adapter') = ?4
+      AND json_extract(a.manifest_text, '$.origin.source.sessionId') IN (SELECT value FROM json_each(?5))
+)
+SELECT
+    m.external_id,
+    m.session
+FROM matched_snapshots m
+CROSS JOIN session_control control ON control.id = m.session
+CROSS JOIN session_creations creation
+    ON creation.session_id = control.id
+   AND creation.ready = 1
+   AND creation.visible = 1
+WHERE NOT EXISTS (
+        SELECT 1
+        FROM session_retirements retired
+        WHERE retired.session_id = m.session
+          AND retired.remove_session = 1
+    )
+  AND (
+        EXISTS (
+            SELECT 1
+            FROM agent_run_specs r
+            CROSS JOIN agent_history_snapshot_adoptions adopt ON adopt.run = r.run
+            WHERE r.owner = m.owner
+              AND r.session = m.session
+              AND adopt.snapshot = m.snapshot
+              AND (
+                    m.is_direct = 1
+                    OR EXISTS (
+                        SELECT 1
+                        FROM contents spec
+                        WHERE spec.id = r.spec_content_id
+                          AND json_extract(maka_content_text(spec.payload, spec.encoding), '$.origin.kind') = 'imported'
+                    )
+                  )
+        )
+        OR (
+            EXISTS (
+                SELECT 1
+                FROM agent_session_archives ar
+                WHERE ar.owner = m.owner
+                  AND ar.session = m.session
+            )
+            AND (
+                  m.is_direct = 1
+                  OR EXISTS (
+                      SELECT 1
+                      FROM agent_run_specs r
+                      CROSS JOIN contents spec ON spec.id = r.spec_content_id
+                      WHERE r.owner = m.owner
+                        AND r.session = m.session
+                        AND json_extract(maka_content_text(spec.payload, spec.encoding), '$.origin.kind') = 'imported'
+                  )
+                )
+           )
+      )
+ORDER BY control.archived ASC, control.created_at DESC, control.updated_at DESC, m.session DESC";
+
+pub(crate) struct LatestImportedSessionsBySource {
+    pub owner: RunOwner,
+    pub prefix: String,
+    pub adapter: String,
+    pub external_session_ids: Vec<String>,
+}
+impl Query for LatestImportedSessionsBySource {
+    type Output = std::collections::HashMap<String, String>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        if self.prefix.is_empty() || self.prefix.contains('\0') || self.adapter.is_empty() {
+            return Err(invalid("invalid scoped imported session lookup"));
+        }
+        let mut matches = std::collections::HashMap::new();
+        if self.external_session_ids.is_empty() {
+            return Ok(matches);
+        }
+        let ids_json = serde_json::to_string(&self.external_session_ids)?;
+        let owner_json = serde_json::to_string(&self.owner)?;
+        let upper = format!("{}\u{10ffff}", self.prefix);
+        // Drive strictly from agent_history_snapshots (plaintext request_json for
+        // direct imports, single-decode materialized CTE only for verified_archive
+        // rows) so SQLite never scans agent_run_specs across the owner without
+        // ANALYZE, and preserve matches when hot adoptions are evicted by cold archive.
+        let mut statement = c.prepare_cached(LATEST_IMPORTED_SESSIONS_BY_SOURCE_SQL)?;
+        let rows = statement.query_map(
+            params![owner_json, self.prefix, upper, self.adapter, ids_json],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        for row in rows {
+            let (external_id, session_id) = row?;
+            matches.entry(external_id).or_insert(session_id);
+        }
+        Ok(matches)
+    }
+}
+
 pub(super) fn validate_model_start(
     c: &Connection,
     snapshot: SnapshotId,
@@ -387,4 +532,105 @@ pub(super) fn validate_model_start(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_event_log::{
+        RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    struct ExplainLatestImportedPlan(String, String, String, String, String);
+    impl Query for ExplainLatestImportedPlan {
+        type Output = Vec<String>;
+        fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+            let sql = format!("EXPLAIN QUERY PLAN {LATEST_IMPORTED_SESSIONS_BY_SOURCE_SQL}");
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![self.0, self.1, self.2, self.3, self.4], |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_imported_sessions_plan_drives_from_snapshots_without_scanning_run_specs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_owner = RootOwner::create(
+            &temp.path().join("root"),
+            &RootNamespaces {
+                ownership: temp.path().join("owners"),
+                control: temp.path().join("control"),
+            },
+        )
+        .expect("root owner");
+        let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(crate::MIGRATIONS);
+        let root = RootStore::open(Arc::new(root_owner), &migrations)
+            .await
+            .expect("open root");
+        let data = root.data_writer().expect("data writer");
+        let owner_json = serde_json::to_string(&json!({
+            "deployment": Uuid::new_v4(),
+            "namespace": [Uuid::new_v4()]
+        }))
+        .expect("owner json");
+        let plan = data
+            .query(ExplainLatestImportedPlan(
+                owner_json,
+                "ma_test_".into(),
+                format!("ma_test_􏿿"),
+                "codex".into(),
+                r#"["ext-1","ext-2"]"#.into(),
+            ))
+            .await
+            .expect("explain query plan");
+        let joined = plan.join(
+            "
+",
+        );
+        eprintln!(
+            "LATEST_IMPORTED_SESSIONS_BY_SOURCE_SQL PLAN:
+{joined}"
+        );
+        assert!(
+            joined.contains("SCAN s") || joined.contains("agent_history_snapshots"),
+            "plan should drive from agent_history_snapshots:
+{joined}"
+        );
+        assert!(
+            !joined.contains("SCAN r") && !joined.contains("SCAN agent_run_specs"),
+            "plan must never full-scan agent_run_specs:
+{joined}"
+        );
+        assert!(
+            !joined.contains("USING INDEX agent_run_specs_history")
+                || joined.contains("CORRELATED SCALAR SUBQUERY"),
+            "plan must never drive from agent_run_specs_history:
+{joined}"
+        );
+        assert!(
+            !joined.contains("SCAN adopt"),
+            "hot adoption check must not full-scan agent_history_snapshot_adoptions:\n{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH adopt USING INDEX sqlite_autoindex_agent_history_snapshot_adoptions_1 (run=?)"),
+            "hot adoption check must look up agent_history_snapshot_adoptions by PRIMARY KEY:\n{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH r USING") && joined.contains("(owner=? AND session=?)"),
+            "hot adoption check must scope agent_run_specs to the matched session:\n{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH ar USING COVERING INDEX sqlite_autoindex_agent_session_archives_1 (owner=? AND session=?)"),
+            "cold archive check must use covering unique index on agent_session_archives:\n{joined}"
+        );
+    }
 }

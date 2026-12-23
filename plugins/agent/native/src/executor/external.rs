@@ -212,6 +212,7 @@ pub(crate) struct External {
     agy_update: std::sync::Mutex<AgyUpdateState>,
     stop: CancellationToken,
     endpoints: tokio::sync::Mutex<BTreeMap<(String, ExternalRuntime), Arc<mcp::Endpoint>>>,
+    codex_maka_section: Arc<tokio::sync::Mutex<Option<String>>>,
     root: Arc<RootStore>,
     sessions: maka_host_runtime::storage::Storage,
     package: String,
@@ -304,6 +305,7 @@ impl External {
             agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
             stop: CancellationToken::new(),
             endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
+            codex_maka_section: Arc::new(tokio::sync::Mutex::new(None)),
             root: persistence.store().clone(),
             package: context.package().id.clone(),
             activation: context.activation().epoch().to_string(),
@@ -1660,6 +1662,13 @@ impl Call {
                 }
             };
         *root_bridge = Some(bridge.clone());
+        let title_source = request
+            .content
+            .display_text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(&request.content.text);
+        let thread_title = maka_session_title::normalize(&unwrap_maka_mentions(title_source));
         let native_request = serde_json::json!({
             "kind":"execute", "runtime":request.settings.runtime, "cwd":cwd,
             "message":materials.message,
@@ -1669,6 +1678,7 @@ impl Call {
         });
         let mut native_request = native_request.as_object().expect("worker request").clone();
         for (key, value) in [
+            ("title", thread_title.as_deref()),
             ("model", request.settings.model.as_deref()),
             (
                 "effort",
@@ -1710,6 +1720,31 @@ impl Call {
         }
         result
     }
+}
+
+fn unwrap_maka_mentions(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("[@") {
+        result.push_str(&rest[..start]);
+        let after_bracket = &rest[start + 1..];
+        if let Some(close_bracket) = after_bracket.find("](maka://") {
+            let label = &after_bracket[..close_bracket];
+            let after_scheme = &after_bracket[close_bracket + 2..];
+            if !label.contains(['[', ']', '\n', '\r'])
+                && let Some(close_paren) = after_scheme.find(')')
+                && !after_scheme[..close_paren].chars().any(char::is_whitespace)
+            {
+                result.push_str(label);
+                rest = &after_scheme[close_paren + 1..];
+                continue;
+            }
+        }
+        result.push_str("[@");
+        rest = &rest[start + 2..];
+    }
+    result.push_str(rest);
+    result
 }
 
 enum DiscoverWork {
@@ -2078,6 +2113,7 @@ mod probe_swr_tests {
                 agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
                 stop: CancellationToken::new(),
                 endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
+                codex_maka_section: Arc::new(tokio::sync::Mutex::new(None)),
                 root: self.store.clone(),
                 sessions,
                 package: "test".into(),
@@ -2402,7 +2438,18 @@ mod probe_swr_tests {
             .await
             .unwrap();
         assert!(refreshing);
-        assert!(vals.is_empty());
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "model-5");
+        let (updated, refreshing, _) = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!refreshing);
+        assert_eq!(updated[0]["models"]["models"][0]["id"], "new-model");
         let usage = ext2
             .usage_limits(
                 env.cwd.clone(),

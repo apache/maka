@@ -4,11 +4,11 @@
 //! table's header as a table, instead of the markers as text until the
 //! rest arrives. Only the last block is touched: the blocks before it are
 //! complete. A last line whose meaning the next characters decide (a list
-//! marker or an item's task box alone, a `-` or `=` line that may underline
-//! a heading, a fence being opened or closed) is held back until its line
-//! ends; a finished document is parsed as written.
+//! marker or an item's task box alone, a heading's `#` markers alone, a `-`
+//! or `=` line that may underline a heading, a fence being opened or closed)
+//! is held back until what follows settles it or its line ends; a finished
+//! document is parsed as written.
 
-#[cfg(test)]
 use std::borrow::Cow;
 
 use super::{
@@ -29,53 +29,91 @@ pub(crate) fn repair_streaming(source: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn repair_mapped(source: Source) -> Source {
-    repair_tail(source, &mut |_| {}).unwrap_or_default()
+    repair(source, false, false, &mut |_| {}).unwrap_or_default()
 }
 
-fn repair_block(source: Source, tail_start: usize) -> Source {
-    let tail = source.slice(tail_start..source.len());
-    if tail.trim().is_empty() {
-        return source;
-    }
-    let repaired = table(&tail).unwrap_or_else(|| {
-        let mut text = match held_line(&tail) {
-            Some(at) => inline(&tail.slice(0..tail[..at].trim_end().len())),
-            None => inline(&tail),
-        };
-        // Repair may leave a marker alone (`- **` without its `**`).
-        while let Some(at) = held_line(&text) {
-            text = inline(&text.slice(0..text[..at].trim_end().len()));
-        }
-        text
-    });
-    let mut out = source.slice(0..tail_start);
-    out.append(&repaired);
-    out
-}
-
-/// Returns no tail when holding its last line would reach the preceding block.
-pub(super) fn repair_tail(mut source: Source, blank: &mut dyn FnMut(usize)) -> Option<Source> {
-    let mut last = last_block(&source, blank);
-    loop {
-        match last {
-            Last::Block(start) => return Some(repair_block(source, start)),
-            Last::Fenced => return Some(source),
-            Last::Hold(at) => {
-                let keep = source[..at].trim_end().len();
-                if keep == 0 {
-                    return None;
-                }
-                source.truncate(keep);
-                last = last_block(&source, &mut |_| {});
-            }
-        }
-    }
+/// [`repair_streaming`] of `tail`, the end of a source from the start of a
+/// line after a blank line outside its fenced blocks (an offset a scan of
+/// the source gave `blank`): the scan of the whole source is in the same
+/// state there as at the start of a text, so the repair of the whole is
+/// the text before `tail` as written, then this. `None` when it is not: a
+/// line held back at the start of `tail` leaves the repair to the block
+/// before it. `blank` gets where each line after a blank line of `tail`
+/// outside its fenced blocks starts.
+pub(super) fn repair_tail(source: Source, blank: &mut dyn FnMut(usize)) -> Option<Source> {
+    repair(source, true, false, blank)
 }
 
 /// The blank lines of `source` outside its fenced blocks, as the repair's
 /// scan reads them: where the line after each starts goes to `blank`.
 pub(super) fn blank_lines(source: &str, blank: &mut dyn FnMut(usize)) {
     last_block(source, blank);
+}
+
+/// `source` repaired; with `tail`, `None` when the repair would reach the
+/// text before `source` ([`repair_tail`]). With `last_line_ended`, the last
+/// line of `source` had ended (a held line followed it): no marker on it is
+/// held.
+fn repair(
+    mut source: Source,
+    tail: bool,
+    last_line_ended: bool,
+    blank: &mut dyn FnMut(usize),
+) -> Option<Source> {
+    let tail_start = match last_block(&source, blank) {
+        Last::Block(start) => start,
+        Last::Fenced => return Some(source),
+        Last::Hold(at) => {
+            // The rest is repaired as if the held line had not arrived.
+            let keep = source[..at].trim_end().len();
+            if tail && keep == 0 {
+                return None;
+            }
+            source.truncate(keep);
+            return repair(source, tail, true, &mut |_| {});
+        }
+    };
+    let tail_slice = source.slice(tail_start..source.len());
+    if tail_slice.trim().is_empty() {
+        return Some(source);
+    }
+    let repaired = match table(&tail_slice) {
+        Some(table) => Cow::Owned(table),
+        None => match held_line(&tail_slice).filter(|_| !last_line_ended) {
+            // The line before a held one had ended: it is not held.
+            Some(at) => {
+                let kept = tail_slice.slice(0..tail_slice[..at].trim_end().len());
+                Cow::Owned(inline(&kept).into_owned())
+            }
+            None => {
+                let text = inline(&tail_slice);
+                // Checked again after the repair, which may leave the
+                // last line's marker alone (`- **` without its `**`),
+                // but not on a line before it that had ended.
+                let lines = tail_slice.matches('\n').count();
+                match held_line(&text)
+                    .filter(|&at| !last_line_ended && text[..at].matches('\n').count() == lines)
+                {
+                    Some(at) => {
+                        let kept = text.slice(0..text[..at].trim_end().len());
+                        Cow::Owned(inline(&kept).into_owned())
+                    }
+                    None => text,
+                }
+            }
+        },
+    };
+    Some(
+        if matches!(&repaired, Cow::Borrowed(_)) || **repaired == *tail_slice {
+            source
+        } else if tail_start == 0 {
+            repaired.into_owned()
+        } else {
+            let mut out = source.slice(0..tail_start);
+            out.append(&repaired);
+            out
+        },
+    )
 }
 
 /// Where the last block of a streamed source starts.
@@ -156,7 +194,8 @@ fn closer_typed(line: &str, ch: u8, len: usize) -> bool {
 /// Where the last line of `tail` starts when its end has not arrived and
 /// what it holds so far means nothing yet, or something else once more
 /// arrives: a list marker alone (`-`, `2.`, an empty item now; an item or
-/// text later), digits that may become one, an item's task box alone, or a
+/// text later), digits that may become one, an item's task box alone, a
+/// heading's `#` markers alone (an empty heading now; its text later), or a
 /// line of `-` or `=` (a heading's underline now; a rule, an item or text
 /// later).
 fn held_line(tail: &str) -> Option<usize> {
@@ -180,8 +219,22 @@ fn held_line(tail: &str) -> Option<usize> {
         && matches!(trimmed, "[" | "[x" | "[X" | "[ ]" | "[x]" | "[X]");
     let underline = trimmed.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
         || trimmed.bytes().all(|b| b == b'=');
+    // A heading's markers start within 3 columns: more is indented code.
+    let indent = line
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .fold(0, |column, b| {
+            if b == b'\t' {
+                column / 4 * 4 + 4
+            } else {
+                column + 1
+            }
+        });
+    let opener = content.trim_end_matches([' ', '\t']);
+    let heading =
+        indent < 4 && (1..=6).contains(&opener.len()) && opener.bytes().all(|b| b == b'#');
     // Whitespace alone is a blank line once it ends: nothing to hold.
-    (!line.trim().is_empty() && (marker || task_box || underline)).then_some(start)
+    (!line.trim().is_empty() && (marker || task_box || underline || heading)).then_some(start)
 }
 
 /// A table's header followed by its delimiter row being typed (`| a | b |`
@@ -257,15 +310,64 @@ fn cells(row: &str) -> Vec<&str> {
 }
 
 /// The inline syntax the last block leaves open, closed.
-fn inline(tail: &Source) -> Source {
-    let text = tex(tail);
-    let text = links(&text);
-    let text = tag(&text);
-    let mut text = close(&text);
-    if *text != **tail {
-        text.truncate(text.trim_end().len());
+fn inline(tail: &Source) -> Cow<'_, Source> {
+    let mut text = Cow::Borrowed(tail);
+    if let Some(next) = tex(&text) {
+        text = Cow::Owned(next);
+    }
+    if let Some(next) = links(&text) {
+        text = Cow::Owned(next);
+    }
+    if let Some(next) = tag(&text) {
+        text = Cow::Owned(next);
+    }
+    if let Some(next) = close(&text) {
+        text = Cow::Owned(next);
+    }
+    if let Cow::Owned(owned) = &mut text
+        && **owned != **tail
+    {
+        owned.truncate(owned.trim_end().len());
     }
     text
+}
+
+/// First occurrence of a fixed pattern at or after a non-decreasing offset.
+#[derive(Default)]
+pub(super) struct Search {
+    found: Option<Option<usize>>,
+}
+
+impl Search {
+    pub(super) fn find(&mut self, text: &str, from: usize, pattern: &str) -> Option<usize> {
+        match self.found {
+            Some(None) => None,
+            Some(Some(at)) if at >= from => Some(at),
+            _ => {
+                let found = text[from..].find(pattern).map(|i| from + i);
+                self.found = Some(found);
+                found
+            }
+        }
+    }
+}
+
+/// Cached [`tex_end`] for openers visited left to right.
+#[derive(Default)]
+pub(super) struct TexEnd {
+    round: Search,
+    square: Search,
+}
+
+impl TexEnd {
+    pub(super) fn end(&mut self, text: &str, at: usize) -> Option<usize> {
+        let (pattern, search) = match text.as_bytes().get(at + 1)? {
+            b'(' => ("\\)", &mut self.round),
+            b'[' => ("\\]", &mut self.square),
+            _ => return None,
+        };
+        search.find(text, at + 2, pattern).map(|i| i + 2)
+    }
 }
 
 /// A range of bytes, `(start, end)` or `(start, len)`.
@@ -327,10 +429,11 @@ impl Code {
 pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
+    let mut ends = TexEnd::default();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            if tex && let Some(end) = tex_end(text, i) {
+            if tex && let Some(end) = ends.end(text, i) {
                 spans.push((i, end));
                 i = end;
                 continue;
@@ -370,7 +473,7 @@ pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
 
 /// The end (after its closer) of the TeX formula `\\(` or `\\[` opens at
 /// `at`, if closed.
-pub(super) fn tex_end(text: &str, at: usize) -> Option<usize> {
+fn tex_end(text: &str, at: usize) -> Option<usize> {
     let closer = match text.as_bytes().get(at + 1)? {
         b'(' => "\\)",
         b'[' => "\\]",
@@ -385,7 +488,10 @@ fn run(bytes: &[u8], at: usize, b: u8) -> usize {
 
 /// A TeX formula left open (`\\(x`, `\\[` and lines of it) closed, or
 /// removed while nothing follows its opener.
-fn tex(text: &Source) -> Source {
+fn tex(text: &Source) -> Option<Source> {
+    if !text.contains("\\(") && !text.contains("\\[") {
+        return None;
+    }
     let mut code = Code::of(text, false);
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -415,7 +521,7 @@ fn tex(text: &Source) -> Source {
                     body = &body[..body.len() - 1];
                 }
                 if body.trim().is_empty() {
-                    return text.slice(0..text[..i].trim_end().len());
+                    return Some(text.slice(0..text[..i].trim_end().len()));
                 }
                 let mut out = text.slice(0..text[..i + 2 + body.len()].trim_end().len());
                 if bytes[i + 1] == b'(' {
@@ -427,17 +533,20 @@ fn tex(text: &Source) -> Source {
                 } else {
                     out.push("\\]");
                 }
-                return out;
+                return Some(out);
             }
         }
     }
-    text.clone()
+    None
 }
 
 /// Links and images not finished: `[text`, `[text]` at the end and
 /// `[text](partial` as their text, `![alt`, `![alt]` and `![alt](partial`
 /// removed.
-fn links(text: &Source) -> Source {
+fn links(text: &Source) -> Option<Source> {
+    if !text.contains('[') {
+        return None;
+    }
     let mut code = Code::of(text, true);
     let bytes = text.as_bytes();
     // Ranges removed, and for a link whose destination is unfinished the
@@ -501,7 +610,7 @@ fn links(text: &Source) -> Source {
         }
     }
     if remove.is_empty() {
-        return text.clone();
+        return None;
     }
     remove.sort_unstable();
     let mut out = text.writer();
@@ -515,7 +624,7 @@ fn links(text: &Source) -> Source {
     if at < text.len() {
         out.copy(&text[at..]);
     }
-    out.finish()
+    Some(out.finish())
 }
 
 /// Where a link destination starting at `from` ends (after its `)`).
@@ -537,41 +646,42 @@ fn destination_end(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// An HTML tag (or autolink) being typed at the end, removed: `<`, `<di`,
 /// `<a href="x`, `</`.
-fn tag(text: &Source) -> Source {
-    let mut code = Code::of(text, true);
-    let Some(lt) = text.rfind('<') else {
-        return text.clone();
-    };
-    if !code.outside(lt) || text[lt..].contains('>') || (lt > 0 && text.as_bytes()[lt - 1] == b'\\')
-    {
-        return text.clone();
+fn tag(text: &Source) -> Option<Source> {
+    let lt = text.rfind('<')?;
+    if text[lt..].contains('>') || (lt > 0 && text.as_bytes()[lt - 1] == b'\\') {
+        return None;
     }
     let after = &text[lt + 1..];
     let tagged = after
         .chars()
         .next()
         .is_none_or(|c| c.is_ascii_alphabetic() || c == '/' || c == '!');
-    if tagged && !after.contains('\n') {
-        text.slice(0..text[..lt].trim_end_matches([' ', '\t']).len())
-    } else {
-        text.clone()
+    if !tagged || after.contains('\n') || !Code::of(text, true).outside(lt) {
+        return None;
     }
+    Some(text.slice(0..text[..lt].trim_end_matches([' ', '\t']).len()))
 }
 
 /// Inline code and emphasis (`**`, `*`, `__`, `_`, `~~`) and formulas
 /// (`$$`, `$`) left open, closed in the reverse order they opened; a marker
 /// with nothing after it yet is removed instead.
-fn close(text: &Source) -> Source {
-    let mut code = Code::of(text, true);
+fn close(orig: &Source) -> Option<Source> {
+    if !orig
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'_' | b'~' | b'$' | b'`'))
+    {
+        return None;
+    }
+    let mut code = Code::of(orig, true);
     let open_code = code.open;
     // A run of markers at the end after a space opens nothing yet (`a **`):
     // removed, and so is each run then at the end. A loop, not a call per
     // run: a reply of thousands of runs (`a * * * …`) ran the stack out.
     // The runs hold no backtick, backslash or `)`, so the code of what is
-    // left is the code of `text` before it.
-    let mut end = text.len();
+    // left is the code of `orig` before it.
+    let mut end = orig.len();
     loop {
-        let trimmed = text[..end].trim_end();
+        let trimmed = orig[..end].trim_end();
         let run_start = trimmed.trim_end_matches(['*', '_', '~']).len();
         if run_start < trimmed.len()
             && trimmed[..run_start]
@@ -585,7 +695,7 @@ fn close(text: &Source) -> Source {
             break;
         }
     }
-    let text = text.slice(0..end);
+    let text = &orig[..end];
     let bytes = text.as_bytes();
     let scan_end = open_code.map_or(bytes.len(), |(s, _)| s);
     let mut stack: Vec<(&'static str, usize)> = Vec::new();
@@ -637,14 +747,11 @@ fn close(text: &Source) -> Source {
         let mut opened: Vec<&'static str> = Vec::new();
         let mut closed = false;
         for &token in tokens {
-            let open = stack.iter().rposition(|&(t, _)| t == token);
-            match open {
-                Some(at) if can_close => {
-                    stack.remove(at);
-                    closed = true;
-                }
-                _ if can_open => opened.push(token),
-                _ => {}
+            if can_close && let Some(at) = stack.iter().rposition(|&(t, _)| t == token) {
+                stack.remove(at);
+                closed = true;
+            } else if can_open {
+                opened.push(token);
             }
         }
         if i + len == bytes.len() && !closed && opened.is_empty() {
@@ -657,7 +764,7 @@ fn close(text: &Source) -> Source {
         i += len;
     }
 
-    let mut out = text.clone();
+    let mut end = text.len();
     // A closer typed in part (`**bold*`, `~~del~`): a run at the end that
     // did nothing, shorter than an open run of its marker, is the start of
     // that run's closer. Removed, the whole closer is added below; kept,
@@ -667,7 +774,7 @@ fn close(text: &Source) -> Source {
             .iter()
             .any(|&(token, _)| token.as_bytes()[0] == b && token.len() > len)
     {
-        out.truncate(at);
+        end = end.min(at);
     }
     // A code span with nothing in it yet: its backticks removed.
     let mut code_closer = None;
@@ -677,38 +784,40 @@ fn close(text: &Source) -> Source {
         let typed = text.bytes().rev().take_while(|&b| b == b'`').count();
         let body_end = text.len() - if typed < len { typed } else { 0 };
         if text[s + len..body_end].trim().is_empty() {
-            out.truncate(s);
+            end = end.min(s);
         } else {
-            out.truncate(body_end);
+            end = end.min(body_end);
             code_closer = Some(len);
         }
     }
     // Markers with nothing after them yet: removed.
     while code_closer.is_none()
         && let Some(&(_, at)) = stack.last()
-        && out[at..]
+        && text[at..end]
             .trim_start_matches(['*', '_', '~', '$'])
             .trim()
             .is_empty()
     {
-        out.truncate(at);
+        end = end.min(at);
         stack.pop();
     }
     if code_closer.is_none() && stack.is_empty() {
-        if out.len() != text.len() {
-            out.truncate(out.trim_end().len());
-        }
-        return out;
+        let keep = if end != text.len() {
+            text[..end].trim_end().len()
+        } else {
+            end
+        };
+        return (keep != orig.len()).then(|| orig.slice(0..keep));
     }
-    let keep = out.trim_end().len();
-    out.truncate(keep);
+    let keep = text[..end].trim_end().len();
+    let mut out = orig.slice(0..keep);
     if let Some(len) = code_closer {
         out.push(&"`".repeat(len));
     }
     for (token, _) in stack.iter().rev() {
         out.push(token);
     }
-    out
+    Some(out)
 }
 
 /// A letter or digit of a word with spaces between words (CJK text has
@@ -898,8 +1007,36 @@ mod tests {
         check("Title\n==", "Title");
         check("Title\n--\n", "Title\n--\n");
         check("a -- b", "a -- b");
+        // A heading's markers alone: no empty heading until its text
+        // arrives.
+        check("para\n\n#", "para\n\n");
+        check("para\n\n###", "para\n\n");
+        check("para\n\n### ", "para\n\n");
+        check("para\n\n###\t", "para\n\n");
+        check("para\n\n######", "para\n\n");
+        check("para\n#", "para");
+        check("> - ##", "");
+        check("### **", "");
+        check("```\ncode\n```\n###", "```\ncode\n```\n");
+        check("### T", "### T");
+        check("#######", "#######");
+        check("#tag", "#tag");
         // Ended, the line means what it says.
         check("- one\n-\n", "- one\n-\n");
+        check("#\n", "#\n");
+        // A line that had ended before a held one stays.
+        check("Title\n---\n#", "Title\n---");
+        check("---\n#", "---");
+        check("#\n#", "#");
+        check("#\n**", "#");
+        check("- one\n-\n-", "- one\n-");
+        check("[a\n- **", "a");
+        check("[a\n### **", "a");
+        // Indented code: its hashes are no heading's markers.
+        check("    #", "    #");
+        check("    x\n    ###", "    x\n    ###");
+        check("\t###", "\t###");
+        check("   ###", "");
         // A task box alone: no item showing `[x` or `[x]` until its
         // content arrives.
         check("- one\n- [", "- one");
@@ -940,6 +1077,9 @@ mod tests {
         check("```pyth", "");
         check("Intro **bold\n```py", "Intro **bold**");
         check("- ```", "");
+        // The line before the opening line had ended: it stays.
+        check("#\n```py", "#");
+        check("Title\n---\n```py", "Title\n---");
         // Opened, the block shows as it grows.
         check("```py\n", "```py\n");
         check("```py\nx", "```py\nx");
@@ -1096,5 +1236,98 @@ mod tests {
             let _ = repair(input);
         }
         check("中文**粗", "中文**粗**");
+    }
+
+    #[test]
+    fn spans_caches_unclosed_tex_closers() {
+        fn spans_naive(text: &str, tex: bool) -> (Vec<super::Span>, Option<super::Span>) {
+            let bytes = text.as_bytes();
+            let mut spans = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    if tex && let Some(end) = super::tex_end(text, i) {
+                        spans.push((i, end));
+                        i = end;
+                        continue;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] != b'`' {
+                    i += 1;
+                    continue;
+                }
+                let len = super::run(bytes, i, b'`');
+                let mut j = i + len;
+                let mut closed = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let n = super::run(bytes, j, b'`');
+                        if n == len {
+                            closed = Some(j + n);
+                            break;
+                        }
+                        j += n;
+                    } else {
+                        j += 1;
+                    }
+                }
+                match closed {
+                    Some(end) => {
+                        spans.push((i, end));
+                        i = end;
+                    }
+                    None => return (spans, Some((i, len))),
+                }
+            }
+            (spans, None)
+        }
+
+        let cases = [
+            "\\(a".repeat(500),
+            "\\[a".repeat(500),
+            "\\(a\\[b\\)c\\]".to_owned(),
+            "\\\\(a\\(b\\\\[c\\[d".to_owned(),
+            "`\\(` \\(a `b` \\[c \\)".to_owned(),
+        ];
+        for text in &cases {
+            for tex in [false, true] {
+                assert_eq!(
+                    super::spans(text, tex),
+                    spans_naive(text, tex),
+                    "tex={tex} text={text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_streaming_inputs_borrow_and_held_lines_stay_owned() {
+        use std::borrow::Cow;
+
+        for input in [
+            "Plain paragraph with no markers.",
+            "a < b and c < 1",
+            "escaped \\<tag",
+            "<b>ok</b>",
+            "See [docs](https://example.com) and Note[^1]",
+            "**bold** and *em* and `code` and $x$",
+            "**done**   ",
+            "```rust\nlet x = **y",
+        ] {
+            assert!(matches!(repair(input), Cow::Borrowed(_)), "{input:?}");
+        }
+        assert!(matches!(repair("Intro\n```py"), Cow::Owned(s) if s == "Intro"));
+        assert!(super::repair_tail(super::Source::original("```py"), &mut |_| {}).is_none());
+        assert!(matches!(
+            super::repair_tail(super::Source::original("a\n\n```py"), &mut |_| {}),
+            Some(s) if &*s == "a"
+        ));
+        check("a **  ", "a");
+        check("a **`", "a");
+        check("a $   ", "a $   ");
+        check("a $", "a $");
+        check("**done**   ", "**done**   ");
     }
 }

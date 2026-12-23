@@ -8,21 +8,24 @@
 //! exit are the app's transitions between its look and its states' looks
 //! ([`PopupPresence`]).
 //!
-//! How a popup presents itself follows the device (`auto`, the only
-//! presentation for now): on the desktops (and desktop browsers) a menu is
-//! a popup at its trigger or the pointer, with cascading submenus, and a
-//! press outside closes a popup and goes on to what is under it; on phones
-//! and tablets a menu is a sheet at the bottom of the screen whose
-//! submenus replace its items (a tablet in a regular width shows the
-//! desktops' popup: `menu.rs`'s `as_sheet`), and a press outside a popup
-//! only closes it (a transparent backdrop takes it). A popover stays anchored to its
+//! How a popup presents itself follows the device by default: on the
+//! desktops (and desktop browsers) a menu is a popup at its trigger or the
+//! pointer, with cascading submenus, and a press outside closes a popup and
+//! goes on to what is under it; on phones and tablets a menu is a sheet at
+//! the bottom of the screen whose submenus replace its items (a tablet in a
+//! regular width and a foldable iPhone's inner screen show the desktops'
+//! popup: `menu.rs`'s `as_sheet`), and a
+//! press outside a popup only closes it (a transparent backdrop takes it).
+//! A menu and a dropdown take the app's `presentation`
+//! ([`crate::MenuPresentation`]) over that: a host's convention may want
+//! one or the other on the same device. A popover stays anchored to its
 //! trigger everywhere: what it shows belongs next to it.
 
 use std::{rc::Rc, time::Duration};
 
 use nsh_core::{element::Style, prelude::*};
 
-use crate::roving::leave_bar;
+use crate::{MenuPresentation, roving::leave_bar};
 
 /// Why a popup opened or closed (`onOpenChange`'s `reason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
@@ -205,7 +208,7 @@ pub(crate) fn lifecycle(
 
 /// `open` as `shown` turns true and `close` as it turns false, in the
 /// change itself; its first value only counts when it is true.
-fn flips(
+pub(crate) fn flips(
     shown: impl Fn() -> bool + 'static,
     open: impl Fn() + 'static,
     close: impl Fn() + 'static,
@@ -224,9 +227,7 @@ fn flips(
 /// How long a popup waits for its first display frame before it counts as
 /// past it without one (a surface not on screen), as a toast does.
 const FIRST_FRAME_MS: u64 = 50;
-/// The longest a popup stays mounted through its exit, whatever its
-/// transitions say, and the longest a sheet's motion counts as running
-/// when the platform reports no end for it ([`SheetMotion`]).
+/// The longest a sheet waits when the platform reports no end ([`SheetMotion`]).
 const EXIT_CAP: Duration = Duration::from_secs(2);
 
 /// `class` with every utility important (`opacity-0` is `opacity-0!`): a
@@ -253,6 +254,7 @@ pub(crate) fn important(class: &str) -> SharedString {
 /// `transitionStatus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
+    Closed,
     /// Just mounted: its first frame, with its starting look.
     Starting,
     /// Open.
@@ -274,6 +276,28 @@ pub(crate) struct StateLooks {
     pub(crate) starting_style: Prop<Style>,
     pub(crate) ending_class: Prop<Option<SharedString>>,
     pub(crate) ending_style: Prop<Style>,
+    /// The app's platform props of the part (`popupMacos`,
+    /// `popupWindows`), in every state; none for a part that takes none.
+    pub(crate) platform: Option<PopupPlatform>,
+}
+
+/// The macOS and Windows view props the app gives a popup part
+/// (`popupMacos`, `popupWindows`), which the view the part is gets as a
+/// view's `macos={{…}}` and `windows={{…}}`: its material. The part keeps
+/// them while it comes in and goes (there are no states' versions), as a
+/// material is not something a transition animates.
+#[derive(Clone, Copy)]
+pub(crate) struct PopupPlatform {
+    pub(crate) macos: Prop<MacOsViewProps>,
+    pub(crate) windows: Prop<WindowsViewProps>,
+}
+
+impl PopupPlatform {
+    /// Gives `part` the props.
+    pub(crate) fn apply(self, part: Overlay) -> Overlay {
+        part.macos_backdrop(move || self.macos.with(|p| p.backdrop))
+            .windows_backdrop(move || self.windows.with(|p| p.backdrop))
+    }
 }
 
 impl StateLooks {
@@ -314,21 +338,18 @@ pub(crate) fn note_focus_origin(open: impl Fn() -> bool + 'static, trigger: Elem
 /// its ending look (taking no presses, nor Escape or back, nor keys once
 /// its component gave the focus back: [`Self::focus_back_on_close`]) for
 /// as long as its transitions then run (the core says,
-/// [`ElementRef::transition_time`]; two seconds at most), then goes.
+/// [`ElementRef::transition_time`]), then goes.
 /// Opened again on its way out, it is taken back (its transitions run
 /// back). Without a look for a state, or when the user
 /// asked for less motion, it skips that state: a popup with no ending look
 /// goes at once, as one with no motion did.
 #[derive(Clone, Copy)]
 pub(crate) struct PopupPresence {
-    /// Mounted: open, or on its way out.
-    mounted: Signal<bool>,
+    mounted: Memo<bool>,
     status: Signal<Status>,
     looks: StateLooks,
     /// The popup part, whose transitions its exit waits for.
     popup: ElementRef,
-    /// A stale frame, timer or exit cannot finish a newer change.
-    generation: Stored<u64>,
     /// The next opening skips the starting look ([`Self::with_at_once`]).
     at_once: Stored<bool>,
 }
@@ -349,103 +370,63 @@ impl PopupPresence {
         looks: StateLooks,
         at_once: Stored<bool>,
     ) -> Self {
+        let status = signal(Status::Closed);
         let presence = Self {
-            mounted: signal(false),
-            status: signal(Status::Open),
+            mounted: computed(move || status.get() != Status::Closed),
+            status,
             looks,
             popup: element_ref(),
-            generation: stored(0),
             at_once,
         };
-        // Runs again only when it opens or closes (not when what `open`
-        // reads changes and it stays as it was): each run is a change, and
-        // the frames, timers and exit it starts belong to it, ended by the
-        // next.
         let open = computed(open);
         effect(move || {
             let open = open.get();
-            untracked(|| presence.follow(open));
+            let reduced = reduce_motion();
+            untracked(|| presence.follow(open, reduced));
         });
         presence
     }
 
-    fn follow(self, open: bool) {
+    fn follow(self, open: bool, reduced: bool) {
         let status = self.status.get_untracked();
         if open {
-            if self.mounted.get_untracked() {
-                // Opened again on its way out: back to open.
-                if status == Status::Ending {
-                    self.next_change();
-                    self.status.set(Status::Open);
-                }
-                return;
-            }
-            let generation = self.next_change();
-            let at_once = self.at_once.replace(false);
-            let starting = !reduce_motion() && !at_once && self.looks.has_starting();
-            self.status.set(if starting {
-                Status::Starting
-            } else {
-                Status::Open
-            });
-            self.mounted.set(true);
-            if starting {
-                // Open from the next display frame, or a frame's time
-                // where none comes, whichever is first.
-                let enter = move || {
-                    if self.generation.get() == generation
-                        && self.status.get_untracked() == Status::Starting
-                    {
-                        self.status.set(Status::Open);
-                    }
-                };
-                request_animation_frame(move |_| enter());
-                set_timeout(Duration::from_millis(FIRST_FRAME_MS), enter);
-            }
-        } else if self.mounted.get_untracked() && status != Status::Ending {
-            let generation = self.next_change();
-            if reduce_motion() || !self.looks.has_ending() {
-                self.mounted.set(false);
+            let starting = status == Status::Closed
+                && !self.at_once.replace(false)
+                && !reduced
+                && self.looks.has_starting();
+            if !starting {
                 self.status.set(Status::Open);
                 return;
             }
+            self.status.set(Status::Starting);
+            // A surface off screen may never get a display frame. Both
+            // tasks belong to this effect run, including on reversal.
+            let enter = move || self.status.set(Status::Open);
+            request_animation_frame(move |_| enter());
+            set_timeout(Duration::from_millis(FIRST_FRAME_MS), enter);
+        } else if status != Status::Closed {
+            if reduced || !self.looks.has_ending() {
+                self.status.set(Status::Closed);
+                return;
+            }
             self.status.set(Status::Ending);
-            // Gone once: a later change, or the other way here, finds it
-            // gone already.
-            let finish = move || {
-                if self.generation.get() == generation
-                    && self.status.get_untracked() == Status::Ending
-                {
-                    self.mounted.set(false);
-                    // Its look while closed (a tooltip's view stays).
-                    self.status.set(Status::Open);
-                }
-            };
-            // Gone once its transitions with its ending look ran: the core
-            // answers once this change is styled.
-            let popup = self.popup;
             spawn(async move {
-                let time = popup.transition_time().await.min(EXIT_CAP);
+                let time = self.popup.transition_time().await;
                 if !time.is_zero() {
                     timer(time).await;
                 }
-                finish();
+                self.status.set(Status::Closed);
             });
-            // And at the latest after the cap, whatever the answer.
-            set_timeout(EXIT_CAP, finish);
         }
-    }
-
-    /// A new change: what an older one left pending no longer acts.
-    fn next_change(self) -> u64 {
-        let next = self.generation.get().wrapping_add(1);
-        self.generation.replace(next);
-        next
     }
 
     /// Whether the popup is mounted (tracked): open, or on its way out.
     pub(crate) fn mounted(self) -> bool {
         self.mounted.get()
+    }
+
+    pub(crate) fn starting(self) -> bool {
+        self.status.get() == Status::Starting
     }
 
     /// [`Self::mounted`], untracked.
@@ -494,6 +475,10 @@ impl PopupPresence {
     /// state's classes and style, and on its way out no presses, nor
     /// Escape or back, which go to what is under it.
     pub(crate) fn part(self, overlay: Overlay) -> Overlay {
+        let overlay = match self.looks.platform {
+            Some(platform) => platform.apply(overlay),
+            None => overlay,
+        };
         overlay
             .element_ref(&self.popup)
             .app_class(move || self.class())
@@ -503,10 +488,10 @@ impl PopupPresence {
 
     /// The part's classes now: its own with its state's over them
     /// (important), and none of its presses while it goes.
-    fn class(self) -> Option<SharedString> {
+    pub(crate) fn class(self) -> Option<SharedString> {
         let own = self.looks.class.and_then(|c| c.get());
         let state = match self.status.get() {
-            Status::Open => return own,
+            Status::Open | Status::Closed => return own,
             Status::Starting => self.looks.starting_class.get().map(|c| important(&c)),
             Status::Ending => Some(
                 match self.looks.ending_class.get() {
@@ -523,10 +508,10 @@ impl PopupPresence {
     }
 
     /// The part's inline style now: its own with its state's over it.
-    fn style(self) -> Style {
+    pub(crate) fn style(self) -> Style {
         let own = self.looks.style.map(|s| s.get()).unwrap_or_default();
         match self.status.get() {
-            Status::Open => own,
+            Status::Open | Status::Closed => own,
             Status::Starting => own.then(&self.looks.starting_style.get()),
             Status::Ending => own.then(&self.looks.ending_style.get()),
         }
@@ -803,6 +788,9 @@ fn away(side: Placement, size: Size<Points>) -> (f32, f32) {
 /// `Combobox`'s and `DatePicker`'s props).
 #[derive(Clone, Copy)]
 pub(crate) struct DropdownFrame {
+    /// A popup at the trigger or a sheet at the bottom
+    /// ([`dropdown_is_sheet`]).
+    pub(crate) presentation: Prop<MenuPresentation>,
     pub(crate) placement: Prop<Placement>,
     pub(crate) align: Prop<Align>,
     pub(crate) offset: Prop<Points>,
@@ -816,6 +804,8 @@ pub(crate) struct DropdownFrame {
     pub(crate) popup_ending_style: Prop<Style>,
     pub(crate) backdrop_class: Prop<Option<SharedString>>,
     pub(crate) backdrop_style: Prop<Style>,
+    /// The popup's, or the sheet's panel's, platform props.
+    pub(crate) platform: PopupPlatform,
 }
 
 impl DropdownFrame {
@@ -828,6 +818,7 @@ impl DropdownFrame {
             starting_style: self.popup_starting_style,
             ending_class: self.popup_ending_class,
             ending_style: self.popup_ending_style,
+            platform: Some(self.platform),
         }
     }
 }
@@ -864,22 +855,45 @@ pub(crate) struct Presence {
     pub(crate) dismiss: Rc<dyn Fn(OpenChangeReason)>,
     /// It is all there (`true`) or all gone (`false`).
     pub(crate) shown: Rc<dyn Fn(bool)>,
-    /// The desktops: it closed and starts to go (a popup that was made);
-    /// the keyboard focus goes from the popup it is given where the
+    /// The desktops: it closed and starts to go (a popup or sheet that
+    /// was made); the keyboard focus goes from the surface it is given where the
     /// component puts it (its trigger, unless what closed it took the
     /// focus elsewhere: [`ElementRef::focus_back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
+    /// As a popup: the popup was placed (`Overlay::on_position`).
+    pub(crate) position: Option<OnPosition>,
+}
+
+/// What a popup is told when it is placed (`Overlay::on_position`).
+pub(crate) type OnPosition = Rc<dyn Fn(&OverlayPosition)>;
+
+/// Whether a dropdown is a sheet at the bottom of the screen for
+/// `presentation`: by default on every touch screen (phones and tablets
+/// alike, unlike a menu, which a tablet in a regular width shows as a
+/// popup), a popup at its trigger on the desktops.
+fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
+    match presentation {
+        MenuPresentation::Auto => !is_desktop(),
+        MenuPresentation::Popover => false,
+        MenuPresentation::Sheet => true,
+    }
 }
 
 /// A dropdown while it is open (`Select`'s list, `DatePicker`'s calendar):
-/// on the desktops a popup anchored to the trigger `anchor` names, `width`
-/// wide (the trigger's, once it is laid out: a list, as shadcn/ui's and
+/// a popup anchored to the trigger `anchor` names, `width` wide (the
+/// trigger's, once it is laid out: a list, as shadcn/ui's and
 /// `gpui-component`'s, unless the app's popup style sets a width) or at
 /// least that wide (`fit`: a calendar, as wide as it needs), never past the
-/// room on its side; on touch screens a sheet at the bottom over a
-/// backdrop. It holds what `content` makes (`true` in a sheet). The popup
-/// comes in and goes with the app's transitions between its look and its
-/// states' looks ([`PopupPresence`]), the sheet with its motion.
+/// room on its side; or a sheet at the bottom over a backdrop, as the
+/// frame's `presentation` has it ([`dropdown_is_sheet`]). It holds what
+/// `content` makes (`true` in a sheet). The popup comes in and goes with
+/// the app's transitions between its look and its states' looks
+/// ([`PopupPresence`]), the sheet with its motion.
+///
+/// A change of presentation applies at its next opening: while it is open
+/// or on its way out it stays as it is, so its lifecycle (`open` once it
+/// is all there, `close` once it is all gone) is never cut by a dropdown
+/// made again the other way.
 pub(crate) fn dropdown(
     anchor: ElementRef,
     width: Signal<Option<Points>>,
@@ -889,7 +903,68 @@ pub(crate) fn dropdown(
     presence: Presence,
     content: Rc<dyn Fn(bool) -> Vec<AnyElement>>,
 ) -> AnyElement {
-    let sheet = !is_desktop();
+    // Between `shown(true)` and `shown(false)`: on its way out it is still
+    // there.
+    let there = signal(false);
+    let presence = Presence {
+        shown: {
+            let shown = presence.shown.clone();
+            Rc::new(move |now| {
+                there.set(now);
+                shown(now);
+            })
+        },
+        ..presence
+    };
+    let decided = stored(None::<bool>);
+    let sheet = {
+        let open = presence.open.clone();
+        // The write to `decided` is the latch: the memo keeps the
+        // presentation it last chose while the dropdown is open or going,
+        // and takes the wanted one again once it is closed and gone.
+        computed(move || {
+            let wanted = dropdown_is_sheet(frame.presentation.get());
+            let idle = !open() && !there.get();
+            let sheet = match decided.get() {
+                Some(current) if !idle => current,
+                _ => wanted,
+            };
+            decided.replace(Some(sheet));
+            sheet
+        })
+    };
+    let make = move |sheet: bool| {
+        let (presence, content) = (presence.clone(), content.clone());
+        move || {
+            presented(
+                sheet,
+                anchor,
+                width,
+                fit,
+                cover,
+                frame,
+                presence.clone(),
+                content.clone(),
+            )
+        }
+    };
+    when(move || sheet.get(), make(true))
+        .otherwise(make(false))
+        .into_element()
+}
+
+/// [`dropdown`] as a sheet or as a popup.
+#[allow(clippy::too_many_arguments)]
+fn presented(
+    sheet: bool,
+    anchor: ElementRef,
+    width: Signal<Option<Points>>,
+    fit: bool,
+    cover: Option<Cover>,
+    frame: DropdownFrame,
+    presence: Presence,
+    content: Rc<dyn Fn(bool) -> Vec<AnyElement>>,
+) -> AnyElement {
     let open = presence.open.clone();
     let motion = SheetMotion::new(move || sheet && open(), || Placement::Bottom);
     // The popup waits for the trigger's first layout: open at first
@@ -926,18 +1001,22 @@ pub(crate) fn dropdown(
     // The keyboard focus goes back as the popup closes, not once it is
     // gone: on its way out it takes no presses, nor keys. Only a popup
     // that was made: one closed before the trigger's first layout never
-    // took the focus, so it has none to give back.
-    if !sheet {
+    // took the focus, so it has none to give back. A sheet on the desktops
+    // (the app's `presentation`) gives it back too, for a keyboard user;
+    // on a touch screen a sheet leaves it, as it always did.
+    let panel = element_ref();
+    if !sheet || is_desktop() {
         let open = presence.open.clone();
         let back = presence.back.clone();
         let made = stored(false);
+        let from = if sheet { panel } else { popup.popup() };
         effect(move || {
             if open() {
-                if popup.mounted() {
+                if (sheet && motion.shown.get()) || (!sheet && popup.mounted()) {
                     made.replace(true);
                 }
             } else if made.replace(false) {
-                untracked(|| back(popup.popup()));
+                untracked(|| back(from));
             }
         });
     }
@@ -974,7 +1053,10 @@ pub(crate) fn dropdown(
                 .app_class(frame.backdrop_class)
                 .inline_style(frame.backdrop_style)
                 .on_press(move || dismiss(OpenChangeReason::BackdropPress));
-            let panel = overlay()
+            let panel = frame
+                .platform
+                .apply(overlay())
+                .element_ref(&panel)
                 .left_0()
                 .right_0()
                 // Above the keyboard, below the status bar, whatever the
@@ -991,6 +1073,7 @@ pub(crate) fn dropdown(
         }
         let room = signal(None::<Points>);
         let dismiss = presence.dismiss.clone();
+        let placed = presence.position.clone();
         // A terminal's trigger is only as wide as its value: a list there
         // is at least that wide, so its rows keep what is beside their
         // titles (the chosen item's mark).
@@ -1042,7 +1125,12 @@ pub(crate) fn dropdown(
             // virtualize against (unbounded, a list of thousands would
             // make every row).
             .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
-            .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
+            .on_position(move |p: &OverlayPosition| {
+                room.set(Some(p.available.height));
+                if let Some(placed) = &placed {
+                    placed(p);
+                }
+            })
             .on_press_outside(move |_: &Point<Points>| dismiss(OpenChangeReason::PressOutside))
             .on_cancel(cancel)
             .children(content);

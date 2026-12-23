@@ -130,6 +130,35 @@ test("the app starts when the head's script did not run", async () => {
   assert.notEqual(status.className, "failed");
 });
 
+test("the page keeps the spinner while the entry's side modules and code load", async () => {
+  const hidden = {};
+  const loading = async (part) => {
+    await Promise.resolve();
+    hidden[part] = document.getElementById("status").hidden;
+  };
+  const { status } = await start({
+    createPlayer: () => ({
+      ...startingPlayer(),
+      loadSides: () => loading("sides"),
+      runModule: () => loading("entry"),
+    }),
+  });
+  assert.deepEqual(hidden, { sides: false, entry: false });
+  assert.equal(status.hidden, true);
+});
+
+test("an error the player reports while starting stays visible when the entry returns", async () => {
+  const { status } = await start({
+    createPlayer: (container, options) => ({
+      ...startingPlayer(),
+      runModule: async () => options.onError("Failed to mount"),
+    }),
+  });
+  assert.equal(status.hidden, false);
+  assert.equal(status.className, "failed");
+  assert.equal(status.children[0].textContent, "This app could not start.");
+});
+
 test("a page that could not load the app offers to load it again", async () => {
   const { status, reloads } = await start({
     createPlayer: () => {

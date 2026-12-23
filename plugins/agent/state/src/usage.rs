@@ -33,6 +33,9 @@ pub(crate) use index::{
     UsagePosition, index_cell, index_fact, index_fact_with_external, rebuild_run,
 };
 pub const SCHEMA_VERSION: u32 = 1;
+pub(super) const PROVIDER_TOOL_PREFIX: &str = "tool";
+pub(super) const CELL_TOOL_PREFIX: &str = "cell";
+pub(super) const EXTERNAL_TOOL_PREFIX: &str = "external";
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid usage query: {0}")]
@@ -107,6 +110,8 @@ pub struct UsageActivityCursor {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageGroupCursor {
     pub group: accounting::Group,
+    #[serde(default)]
+    pub tool_scope: accounting::ToolScope,
     pub key: Option<String>,
 }
 pub struct UsageActivityPage {

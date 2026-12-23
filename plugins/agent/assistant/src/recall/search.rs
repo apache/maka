@@ -136,6 +136,7 @@ pub async fn search(
     Ok(ResultSet {
         facts: vec![],
         next_facts_after: None,
+        next_tool_before: None,
         passages,
         searched_every_session: found.gaps.is_empty(),
         gaps: found.gaps,
@@ -151,6 +152,7 @@ pub async fn more(
     Ok(ResultSet {
         facts: vec![],
         next_facts_after: None,
+        next_tool_before: None,
         passages: vec![passage(context, vec![], 0.0)],
         searched_every_session: true,
         gaps: vec![],
@@ -189,7 +191,7 @@ pub fn definitions() -> [(&'static str, &'static str, serde_json::Value); 3] {
     [
         (
             "Recall",
-            "Search current authorized memory facts by keyword prefix and conversation passages by substring. Use facts_after to continue fact pages. Search original conversation history (user, assistant, tool calls, and tool results) across all readable Sessions, including archives and compacted earlier prefixes of the current Turn. Literal terms match case-insensitively with Unicode normalization and OR semantics, ranked by distinct matched terms first so multi-term queries surface passages combining your terms. Excludes only the uncompacted live tail of the current Turn. before/after select neighboring messages around each anchor (default 4 each; pass 0 for an anchor-only scan). An explicit limit selects the number of ranked turns; omitting it returns all matching turns. Passages contain excerpts and an Original: SessionRead(...) row pointer. Pass that object to SessionRead to read the complete original. RecallMore expands wider context around an anchor. Historical statements are evidence of what was said, not proof they are true.",
+            "Search authorized memory facts by keyword prefix, conversation text by substring, and tools by word, identifier part or adjacent CJK characters. Use facts_after to continue fact pages. Search original conversation history (user, assistant, tool calls, and tool results) across all readable Sessions, including archives and compacted earlier prefixes of the current Turn. Literal terms match case-insensitively with Unicode normalization and OR semantics, ranked by distinct matched terms first so multi-term queries surface passages combining your terms. Excludes only the uncompacted live tail of the current Turn. before/after select neighboring messages around each anchor (default 4 each; pass 0 for an anchor-only scan). With a limit, common terms search conversations and a bounded window of recent tools. Use tool_before to continue older tool matches. Omit the limit to return all matching turns. Passages contain excerpts and an Original: SessionRead(...) row pointer. Pass that object to SessionRead to read the complete original. RecallMore expands wider context around an anchor. Historical statements are evidence of what was said, not proof they are true.",
             schemars::schema_for!(ToolQuery).into(),
         ),
         (

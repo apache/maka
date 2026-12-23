@@ -123,12 +123,14 @@ export function localLinuxInstallScript(channel = 'nightly') {
     isRelease
       ? 'Comment=Apache Maka (incubating)'
       : 'Comment=Apache Maka (incubating) Nightly developer build',
-    'Exec=$INSTALL_DIR/maka-desktop-shell',
+    'Exec="$INSTALL_DIR/maka-desktop-shell" %u',
+    'MimeType=x-scheme-handler/maka;',
     'Icon=org.apache.maka.desktop',
     'Terminal=false',
     'Categories=Development;Utility;',
     'StartupWMClass=org.apache.maka.desktop',
     'EOF',
+    'if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true; fi',
     isRelease
       ? 'echo "Installed Apache Maka (incubating) to $INSTALL_DIR"'
       : 'echo "Installed Maka (unofficial nightly build) to $INSTALL_DIR"',
@@ -251,12 +253,14 @@ export function renderInstallScript({
     isRelease
       ? 'Comment=Apache Maka (incubating)'
       : 'Comment=Apache Maka (incubating) Nightly developer build',
-    'Exec=${INSTALL_DIR}/maka-desktop-shell',
+    'Exec="${INSTALL_DIR}/maka-desktop-shell" %u',
+    'MimeType=x-scheme-handler/maka;',
     'Icon=org.apache.maka.desktop',
     'Terminal=false',
     'Categories=Development;Utility;',
     'StartupWMClass=org.apache.maka.desktop',
     'EOF',
+    '  if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true; fi',
     '',
     isRelease
       ? '  echo "Installed Apache Maka (incubating) to ${INSTALL_DIR}"'
@@ -1127,6 +1131,7 @@ export async function buildAndPackageNightly({
   version,
   output,
   channel = 'nightly',
+  variant = 'all',
   npmOutput,
   v8Output,
   repositoryRoot = repositoryRootDefault,
@@ -1134,6 +1139,12 @@ export async function buildAndPackageNightly({
   const info = NIGHTLY_TARGETS[target];
   if (!info) throw new Error('Unsupported distribution target: ' + target);
   assertChannel(channel, version);
+  if (!['all', 'desktop', 'headless'].includes(variant)) {
+    throw new Error('Unsupported distribution variant: ' + variant);
+  }
+  if (variant === 'headless' && (info.os !== 'linux' || npmOutput || v8Output)) {
+    throw new Error('Headless builds only produce a Linux runtime archive');
+  }
   const triple = rustTarget(info.os, info.cpu);
   const stage = await mkdtemp(join(tmpdir(), 'maka-nightly-build-'));
   try {
@@ -1174,20 +1185,22 @@ export async function buildAndPackageNightly({
     await assembleNotices(repositoryRoot, v8.notices, noticesPath);
     let headlessArchive;
     let binary;
-    if (info.os === 'linux') {
+    if (info.os === 'linux' && variant !== 'desktop') {
       const headless = await buildCli({ ...buildOptions, headless: true });
       const headlessStage = join(stage, 'headless');
       await stageHeadlessLinux(headless.binary, headlessStage);
       const platform = `linux-${triple.split('-')[0]}-headless`;
+      const headlessPackage = packageHeadlessLinux({
+        stage: headlessStage,
+        archiveName: updaterArchiveMap(channel, version)[platform],
+        notices: noticesPath,
+        output,
+        repositoryRoot,
+      });
+      if (variant === 'headless') return { produced: [await headlessPackage], npmPackage: null };
       const [desktop, archive] = await Promise.allSettled([
         buildCli(buildOptions),
-        packageHeadlessLinux({
-          stage: headlessStage,
-          archiveName: updaterArchiveMap(channel, version)[platform],
-          notices: noticesPath,
-          output,
-          repositoryRoot,
-        }),
+        headlessPackage,
       ]);
       if (desktop.status === 'rejected' && archive.status === 'rejected') {
         throw new AggregateError(
@@ -1405,6 +1418,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         channel: { type: 'string' },
         'npm-output': { type: 'string' },
         'v8-output': { type: 'string' },
+        variant: { type: 'string' },
       },
     });
     if (!values.target || !values.version || !values.output) {
@@ -1417,6 +1431,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       channel: values.channel ?? 'nightly',
       npmOutput: values['npm-output'],
       v8Output: values['v8-output'],
+      variant: values.variant,
     });
     console.log(JSON.stringify(result, null, 2));
   } else if (command === 'pack-npm-launchers') {

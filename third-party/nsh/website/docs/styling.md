@@ -1,7 +1,7 @@
 ---
 title: Styling
 description: Typed style methods in Rust and the style prop in TSX - flexbox, grid and CSS effects - colors, borders, corners, shadows, gradients, filters, transforms and transitions, with platform differences.
-order: 32
+order: 30
 group: ui
 demo: guide-styling
 ---
@@ -188,7 +188,7 @@ view()
 - **Widths and colors** per side: `borderTopWidth`, `borderRightWidth`, ..., `borderTopColor`, ..., which keep their side in either direction; and `borderStartWidth`, `borderEndWidth`, `borderStartColor`, `borderEndColor`, which follow the [layout direction](./layout.md#right-to-left) (`.border_t(..)`, `.border_t_color(..)`, `.border_s(..)`, `.border_e_color(..)`, ... in Rust).
 - **The color** of a side whose width is set and whose color is not is the text color, as CSS's `currentColor`: `{ borderWidth: 1, color: "#0969da" }` draws a blue border.
 - **Radii** per corner: `borderTopLeftRadius`, `borderTopRightRadius`, `borderBottomRightRadius`, `borderBottomLeftRadius`, and `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius` (top start, top end, bottom start, bottom end), which follow the [layout direction](./layout.md#right-to-left) (`.rounded_tl(..)`, ..., `.rounded_ss(..)`, `.rounded_se(..)`, `.rounded_es(..)`, `.rounded_ee(..)` in Rust, and the presets `.rounded_lg()`, `.rounded_full()`, ...).
-- **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS and Linux, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
+- **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS, Linux and Windows, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
 - **`overflow: "hidden"`** (`.overflow_hidden()`) clips children to the rounded shape. What it clips away is clipped in layout too: it does not reach an enclosing scroll view's content size, so a box that lays a child out wider than itself and scales it down with a `transform` (transforms do not affect layout) leaves the scroll view alone.
 
 Radii larger than half the side are clamped, so `borderRadius: 9999` (`.rounded_full()`) makes a circle or a pill.
@@ -270,8 +270,8 @@ Text elements do not draw gradients on iOS.
 |---|---|---|
 | `filter` | CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()` (without a color, in the text color, as in CSS); several separated by spaces | `.brightness(n)`, `.contrast(n)`, `.grayscale(n)`, `.hue_rotate(angle)`, `.invert(n)`, `.saturate(n)`, `.sepia(n)`, `.blur(px(..))` |
 | `backdropFilter` | Filters of what is behind the view: `"blur(10px)"` (frosted glass) | `.backdrop_blur(px(10.0))`, `.backdrop_saturate(n)`, ... |
-| `glassEffect` | `"regular"` or `"clear"` for Apple's Liquid Glass on iOS 26 and macOS 26 and later; `"none"` (the default) uses `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
-| `glassTintColor` | On iOS 26 and macOS 26, a color the glass takes on; `null` (the default) restores the system's own | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
+| `glassEffect` | `"regular"` or `"clear"` for Apple's Liquid Glass on iOS 26 and macOS 26 and later, and a matching glass material on Android 13 and later; `"none"` (the default) uses `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
+| `glassTintColor` | On iOS 26, macOS 26 and Android 13, a color the glass takes on; `null` (the default) restores the system's own | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
 | `mixBlendMode` | How the view blends with what is behind it: `"multiply"`, `"screen"`, `"overlay"`, ... | `.mix_blend_mode(BlendMode::Multiply)` |
 
 ```tsx tabs
@@ -318,9 +318,10 @@ These choices map to Apple's [system blur materials](https://developer.apple.com
 view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 ```
 
-`glassEffect` draws Liquid Glass behind a view's content on iOS 26 and macOS 26 and later. `"regular"` uses the standard material;
-`"clear"` takes less color from the background. Pair it with `backdropFilter` for the blur shown on earlier iOS
-versions and other platforms. The glass follows the view's size and rounded corners.
+`glassEffect` draws Liquid Glass behind a view's content on iOS 26 and macOS 26 and later. Android 13 and later
+draw a glass material of their own with the same look: a frosted body, a refracting edge and a thin rim. `"regular"`
+uses the standard material; `"clear"` takes less color from the background. Pair it with `backdropFilter` for the
+blur shown on earlier systems and other platforms. The glass follows the view's size and rounded corners.
 
 Glass belongs to no particular container: any view can have it, the window's sidebar as well as the panel of a
 `Dialog`, a `Sheet`, a `Popover`, a `HoverCard` or a menu, which take it through their `class` / `style` or
@@ -330,9 +331,10 @@ the window's content behind it. The classes `glass`, `glass-clear` and `glass-no
 the glass and hides it.
 
 Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
-presses on iOS 26 and macOS 27 and later: it swells and its highlight follows the finger or pointer. Interactive glass clips its content
-to the glass shape even with `overflow: "visible"`. Elsewhere it is the plain material. In Rust, pass
-`GlassEffect::Regular.interactive()`.
+presses on iOS 26, macOS 27 and Android 13 and later: it swells and its highlight follows the finger or pointer. Interactive
+glass clips its content to the glass shape even with `overflow: "visible"`. On iOS and macOS it also takes the touches that
+land on it; on Android, glass without a press or pan handler leaves them to the views around it, so a list still scrolls
+from a glass header inside it. Elsewhere it is the plain material. In Rust, pass `GlassEffect::Regular.interactive()`.
 
 ```tsx tabs
 <View onPress={onAction} style={{ height: 36, paddingHorizontal: 18, borderRadius: 18, backdropFilter: "blur(20px)", glassEffect: "regular interactive" }}>
@@ -357,7 +359,7 @@ view()
 </Sheet>
 ```
 
-`glassTintColor` tints that glass on iOS 26 and macOS 26: `null` (or removing the key) restores the system's default.
+`glassTintColor` tints that glass on iOS 26, macOS 26 and Android 13: `null` (or removing the key) restores the system's default.
 An explicit transparent color is a tint, not a reset. It draws nothing without `glassEffect`, and the blur fallback
 on earlier systems is unchanged. Rust accepts static colors directly or a `Signal<Option<AdaptiveColor>>`:
 
@@ -576,11 +578,11 @@ These keys and classes carry what native platforms do beyond CSS:
 | Key | Class | What it does |
 |---|---|---|
 | `placeholderColor` | `placeholder:text-*` | An `<Input>`'s placeholder color |
-| `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>` |
+| `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written (`selection:bg-primary/20`) |
 | `tintColor` | `tint-*` | Recolors an `<Image>`'s opaque pixels (template images, icons) |
 | `borderCurve` | | `"continuous"`: corners that ease into the edges, as the system's own (Apple's continuous corners) |
-| `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, the `backdropFilter` elsewhere |
-| `glassTintColor` | | The tint of that glass on iOS 26 and macOS 26; `null` restores the native default |
+| `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, a matching material on Android 13, the `backdropFilter` elsewhere |
+| `glassTintColor` | | The tint of that glass on iOS 26, macOS 26 and Android 13; `null` restores the native default |
 | `writingDirection` | | A text's base direction, `"auto"` (the default: from its content, as the platforms' text views do), `"ltr"` or `"rtl"`; `direction` sets the layout's |
 | `textAlignVertical` | | Where text shorter than its `<Text>` box sits: `"top"` (the default), `"center"` or `"bottom"` |
 | `textAlign: "auto"` | | The text's natural side, by its direction (the default) |

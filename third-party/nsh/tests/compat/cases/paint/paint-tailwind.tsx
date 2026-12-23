@@ -9,7 +9,8 @@
 // wide; a border without a color, a class's or a style's, is the text color
 // around it; every drop shadow layer is a filter; `perspective-*` is the
 // children's, seen from the center; `selection:bg-*` is the selection
-// highlight. A shadow color replaces the layers' colors at the size's alpha
+// highlight, its alpha kept as written (`/20`: platforms draw a translucent
+// color as it is, an opaque one as a tint). A shadow color replaces the layers' colors at the size's alpha
 // (`shadow-sm/20`); `-current` takes the text color; `perspective-none`
 // clears a perspective; Tailwind 4.3's palettes (`mauve`, ...); a gradient
 // written out with Tailwind's `image:` hint is the gradient.
@@ -40,6 +41,8 @@ function App() {
         <View testID="perspective-child" class="size-[100px] rotate-y-45" />
       </View>
       <Input testID="selection" class="selection:bg-[#ff6600]" />
+      <Input testID="selection-alpha" class="selection:bg-[#ff6600]/20" />
+      <Text testID="selection-text" class="select-text selection:bg-[#ff6600]/20">Selectable</Text>
       <View testID="shadow-color" class="h-1 shadow-sm shadow-[#ff0000]" />
       <View testID="shadow-alpha" class="h-1 shadow-sm/20" />
       <View testID="drop-shadow-color" class="h-1 drop-shadow-md drop-shadow-[#ff0000]/50" />

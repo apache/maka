@@ -30,7 +30,7 @@ const LINKED_SNIFF: Option<Sniff> = Some(sniff);
 #[cfg(all(feature = "imagesize-gate", not(test)))]
 const LINKED_SNIFF: Option<Sniff> = None;
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The image size reader this runtime has ([`LINKED_SIZE`], or what
     /// [`set_reader`] set).
     static SIZE_READER: Cell<Option<ReadSize>> = const { Cell::new(LINKED_SIZE) };

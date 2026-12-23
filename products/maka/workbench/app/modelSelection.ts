@@ -137,7 +137,9 @@ export function withThinkingLevel(backend: ModelBackend, level: string | null): 
 export function modelCaption(backend: BackendIdentity, details: ModelDetails): string {
   if (backend === null) return tr('Choose a model');
   if (details.kind === 'ready' && selectionForChoice(backend, details.choice))
-    return `${details.choice.label} · ${details.choice.sourceName}`;
+    return details.choice.hostName
+      ? `${details.choice.label} · ${details.choice.hostName} · ${details.choice.sourceName}`
+      : `${details.choice.label} · ${details.choice.sourceName}`;
   if (details.kind === 'loading' && details.label) return details.label;
   return details.kind === 'unavailable'
     ? tr('{model} · Unavailable', { model: backendName(backend) })
