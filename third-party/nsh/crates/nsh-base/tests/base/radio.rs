@@ -594,3 +594,62 @@ fn a_groups_help_line_is_read_on_each_radio() {
         Ok(None)
     );
 }
+
+/// A required set and a lone radio, both invalid once Submit is pressed:
+/// the group's `invalid` on one set, the radio's own on the other.
+#[component]
+fn InvalidPlans() -> impl IntoElement {
+    let error = signal(false);
+    view()
+        .child(
+            radio_group()
+                .accessibility_label("Plan")
+                .invalid(Prop::bind(move || error.get()))
+                .child(
+                    radio()
+                        .accessibility_label("Free")
+                        .child(text("Free option")),
+                )
+                .child(radio().accessibility_label("Pro").child(text("Pro option"))),
+        )
+        .child(
+            radio()
+                .accessibility_label("Alone")
+                .invalid(Prop::bind(move || error.get()))
+                .child(text("Alone option")),
+        )
+        .child(
+            radio()
+                .accessibility_label("Valid")
+                .child(text("Valid option")),
+        )
+        .child(
+            view()
+                .on_press(move |_: &()| error.set(true))
+                .child(text("Submit")),
+        )
+}
+
+#[test]
+fn invalid_reaches_each_radio_from_the_group_or_its_own_prop() {
+    let mut app = start::<InvalidPlans>();
+    let invalid = |app: &mut Headless, label: &str| {
+        app.screen()
+            .accessibility_state(&format!("label:{label}"))
+            .unwrap()
+            .invalid
+    };
+    for label in ["Free", "Pro", "Alone", "Valid"] {
+        assert!(!invalid(&mut app, label), "{label} starts valid");
+    }
+    app.press("text:Submit").unwrap();
+    for label in ["Free", "Pro", "Alone"] {
+        assert!(invalid(&mut app, label), "{label} is invalid");
+    }
+    assert!(
+        !invalid(&mut app, "Valid"),
+        "a radio left alone stays valid"
+    );
+    let state = app.screen().accessibility_state("label:Pro").unwrap();
+    assert!(state.checked.is_some(), "and its value stays");
+}

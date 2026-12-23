@@ -33,12 +33,65 @@ pub struct DictationConnection {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationChoice")]
+pub struct DictationChoice {
+    pub name: String,
+    pub provider_name: String,
+    pub basis: ConnectionVersionBasis,
+    pub supported_protocols: Vec<maka_agent_facts::configuration::policy::DictationProtocol>,
+    pub default_protocol: maka_agent_facts::configuration::policy::DictationProtocol,
+    pub default_model: Option<String>,
+    pub audio_destination: maka_agent_facts::configuration::policy::DictationAudioDestination,
+    pub endpoint_host: Option<String>,
+    pub has_credential: bool,
+    pub api_key_required: bool,
+    pub ready: bool,
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationResolved")]
+pub struct DictationResolved {
+    pub connection_id: String,
+    pub name: Option<String>,
+    pub provider_name: Option<String>,
+    pub basis: Option<ConnectionVersionBasis>,
+    pub protocol: maka_agent_facts::configuration::policy::DictationProtocol,
+    pub model: Option<String>,
+    pub audio_destination:
+        Option<maka_agent_facts::configuration::policy::DictationAudioDestination>,
+    pub endpoint_host: Option<String>,
+    pub ready: bool,
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationStatus")]
+pub struct DictationStatus {
+    pub revision: u64,
+    pub policy: maka_agent_facts::configuration::policy::DictationPolicy,
+    pub choices: Vec<DictationChoice>,
+    pub resolved: Option<DictationResolved>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DictationInput {
     pub connection: ConnectionVersionBasis,
-    #[schemars(length(max = 5400000))]
+    #[schemars(length(max = 34952536))]
     pub audio: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<maka_agent_facts::configuration::policy::DictationProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -611,6 +664,10 @@ pub fn contract() -> Contract {
                     method::<crate::preferences::Read, Vec<DictationConnection>>(MethodMode::Query),
                 ),
                 (
+                    "dictationStatus".into(),
+                    method::<crate::preferences::Read, DictationStatus>(MethodMode::Query),
+                ),
+                (
                     "transcribeDictation".into(),
                     method::<DictationInput, String>(MethodMode::Query),
                 ),
@@ -747,6 +804,92 @@ pub fn contract() -> Contract {
                     method::<super::storage::CleanupInput, super::storage::CleanupResult>(
                         MethodMode::Mutation,
                     ),
+                ),
+                (
+                    "listModelShares".into(),
+                    method::<
+                        super::model_shares::ModelSharesRead,
+                        super::model_shares::ModelSharesSnapshot,
+                    >(MethodMode::Query),
+                ),
+                (
+                    "watchModelShares".into(),
+                    method::<
+                        super::model_shares::ModelSharesRead,
+                        super::model_shares::ModelSharesSnapshot,
+                    >(MethodMode::Subscription),
+                ),
+                (
+                    "previewModelShare".into(),
+                    method::<
+                        super::model_shares::PreviewModelShareInput,
+                        super::model_shares::ModelSharePreview,
+                    >(MethodMode::Query),
+                ),
+                (
+                    "createModelShareInvite".into(),
+                    Method {
+                        progress: Some(
+                            schemars::schema_for!(super::model_shares::ModelShareUriDelivery)
+                                .into(),
+                        ),
+                        ..method::<
+                            super::model_shares::CreateModelShareInput,
+                            super::model_shares::ModelShareSummary,
+                        >(MethodMode::Mutation)
+                    },
+                ),
+                (
+                    "reissueModelShareInvite".into(),
+                    Method {
+                        progress: Some(
+                            schemars::schema_for!(super::model_shares::ModelShareUriDelivery)
+                                .into(),
+                        ),
+                        ..method::<
+                            super::model_shares::ReissueModelShareInput,
+                            super::model_shares::ModelShareSummary,
+                        >(MethodMode::Mutation)
+                    },
+                ),
+                (
+                    "updateModelShare".into(),
+                    method::<
+                        super::model_shares::UpdateModelShareInput,
+                        super::model_shares::ModelShareSummary,
+                    >(MethodMode::Mutation),
+                ),
+                (
+                    "revokeModelShare".into(),
+                    method::<
+                        super::model_shares::RevokeModelShareInput,
+                        super::model_shares::RevokeModelShareResult,
+                    >(MethodMode::Mutation),
+                ),
+                (
+                    "connectModelShare".into(),
+                    Method {
+                        progress: None,
+                        resources: BTreeMap::from([(
+                            "ticket".into(),
+                            maka_plugin_core::contract::ResourceType {
+                                name: "maka.text.utf8".into(),
+                                version: 1,
+                            }
+                            .required(),
+                        )]),
+                        ..method::<
+                            super::model_shares::ConnectModelShareInput,
+                            super::model_shares::ModelShareSourceSummary,
+                        >(MethodMode::Mutation)
+                    },
+                ),
+                (
+                    "removeModelShareSource".into(),
+                    method::<
+                        super::model_shares::RemoveModelShareSourceInput,
+                        super::model_shares::RemoveModelShareSourceResult,
+                    >(MethodMode::Mutation),
                 ),
             ]),
         },

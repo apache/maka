@@ -17,16 +17,16 @@
  * under the License.
  */
 
-import { computed, effect, signal } from 'nsh';
+import { cleanup, computed, effect, signal } from 'nsh';
 import {
   isExternalUsageRuntime,
-  watchUsageLimits,
-  type UsageLimitsHost,
+  createUsageLimitsSubscription,
+  type UsageTarget,
   type UsageObservation,
 } from '../../../../workbench/app/usageLimitsReading';
 import type { UsageLimit } from '../../../../workbench/app/usageLimitsPresentation';
-import { activeHostInfo } from '../../state/hostPool';
-import { hostQuery, type AgentBackendPreference } from '../../bridge';
+import { activeHostInfo, usageHosts } from '../../state/hostPool';
+import type { AgentBackendPreference } from '../../bridge';
 
 export type ChatUsage = { source: string; limits: UsageLimit[] } | null;
 
@@ -45,29 +45,25 @@ export function chatUsage(
     return current?.kind === 'executor' ? current.selection.settings.runtime : null;
   });
   const generation = computed(() => {
-    if (!active()) return;
     const info = activeHostInfo(rootId);
-    return info?.endpoints.includes(connection() ? 'settings' : 'agent')
-      ? info.generation
-      : undefined;
+    return info?.endpoints.includes(connection() ? 'settings' : 'agent') ? info.generation : null;
+  });
+  const target = computed<UsageTarget | null>(() => {
+    const connectionId = connection();
+    if (connectionId) return { kind: 'connection', connectionId };
+    const external = runtime();
+    return isExternalUsageRuntime(external) ? { kind: 'external', runtime: external } : null;
   });
   effect(() => {
+    const current = generation();
     observation.set(null);
-    const session = generation();
-    if (session === undefined) return;
-    const connectionId = connection();
-    const external = runtime();
-    const host: UsageLimitsHost = {
-      query<T>(endpoint: string, method: string, input: object) {
-        return hostQuery<T>(endpoint, method, { ...input }, rootId, session);
-      },
-    };
-    if (connectionId) {
-      return watchUsageLimits(host, { kind: 'connection', connectionId }, observation.set);
-    }
-    if (isExternalUsageRuntime(external)) {
-      return watchUsageLimits(host, { kind: 'external', runtime: external }, observation.set);
-    }
+    if (current === null) return;
+    const subscription = createUsageLimitsSubscription(
+      usageHosts.get(rootId, current),
+      observation.set,
+    );
+    cleanup(subscription.dispose);
+    effect(() => subscription.sync(target(), active()));
   });
   return computed<ChatUsage>(() => {
     const current = observation();

@@ -264,6 +264,7 @@ mod client {
 
 #[cfg(windows)]
 pub(super) fn worker() -> std::process::ExitCode {
+    super::enable_process_dpi_awareness();
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

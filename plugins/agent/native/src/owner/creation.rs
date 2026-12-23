@@ -112,12 +112,12 @@ impl Owner {
         caller: Option<maka_agent_state::CallerFence>,
         worktree_pin: Option<maka_event_log::root_store::WorktreePin>,
         purpose: Purpose,
+        layout: Option<maka_room_runtime::RoomLayout>,
         configuration: F,
     ) -> Result<PreparedCreation, String>
     where
         F: Fn(BindingRef) -> StoredSessionConfiguration + std::marker::Send + 'static,
     {
-        let is_room = purpose.is_room();
         let (reply_format, guard, mutations, relay) = match purpose {
             Purpose::Session {
                 session_create_tool,
@@ -191,10 +191,10 @@ impl Owner {
             .canonical_catalog()?
             .planned_empty(id)
             .map_err(|error| error.to_string())?;
-        let room = is_room
-            .then(|| {
+        let room = layout
+            .map(|layout| {
                 self.rooms()
-                    .map(|rooms| rooms.create_statement(id.to_owned()))
+                    .map(|rooms| rooms.create_with_layout(id.to_owned(), layout))
             })
             .transpose()?;
         let source = self.data_source.clone();

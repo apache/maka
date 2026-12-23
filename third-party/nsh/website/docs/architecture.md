@@ -1,7 +1,7 @@
 ---
 title: Architecture
 description: "How an NSH app runs: the build pipeline, the engine and main threads, the path from a signal change to native views, the native reactive graph, text layout and the crates."
-order: 63
+order: 70
 group: tools
 ---
 

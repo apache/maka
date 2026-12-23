@@ -21,8 +21,9 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, matchesGlob } from 'node:path';
 import test from 'node:test';
+import { parse } from 'yaml';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
 import {
   artifactNames,
@@ -38,6 +39,103 @@ import {
   tarballIntegrity,
   windowsTarExecutable,
 } from './package-nightly.mjs';
+
+test('Linux release jobs publish disjoint archives and unblock compatibility on x64 desktop alone', async (t) => {
+  const github = async (path) =>
+    parse(await readFile(new URL('../../.github/' + path, import.meta.url), 'utf8'));
+  const { jobs } = await github('workflows/build-release-artifacts.yml');
+  const gate = jobs['compat-gate'];
+  const [desktop] = gate.needs;
+  assert.equal(gate.needs.length, 1);
+  const action = './.github/actions/build-distribution-target';
+  const inputs = (job) => job.steps.find((step) => step.uses === action).with;
+  assert.equal(inputs(jobs[desktop]).target, 'linux-x64-gnu');
+  assert.equal(inputs(jobs[desktop]).variant, 'desktop');
+  assert.equal(jobs[desktop].needs, undefined);
+  assert.equal(jobs.build.needs, undefined);
+  const arm = jobs['build-linux-arm64'];
+  assert.deepEqual(arm.needs, ['v8-linux-arm64']);
+  assert.equal(inputs(arm).save_v8_cache, 'false');
+  assert.equal(inputs(jobs.build).target, '${{ matrix.target }}');
+  for (const job of [jobs.build, arm]) assert.equal(inputs(job).variant, '${{ matrix.variant }}');
+  const builds = [
+    inputs(jobs[desktop]),
+    ...jobs.build.strategy.matrix.include,
+    ...arm.strategy.matrix.variant.map((variant) => ({ target: inputs(arm).target, variant })),
+  ];
+  const { runs } = await github('actions/build-distribution-target/action.yml');
+  const build = runs.steps.find((step) => step.id === 'build');
+  assert.equal(build.env.VARIANT, '${{ inputs.variant }}');
+  assert.equal(
+    runs.steps.find((step) => step.with?.path === 'dist-out/*').with.name,
+    '${{ steps.build.outputs.artifact }}',
+  );
+  const dir = await mkdtemp(join(tmpdir(), 'maka-distribution-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const channel of ['nightly', 'release']) {
+    const caller = await github('workflows/' + channel + '.yml');
+    const collector = Object.values(caller.jobs)
+      .flatMap((job) => job.steps ?? [])
+      .find((step) => step.with?.path === 'dist' && step.with.pattern);
+    assert.equal(collector.with['merge-multiple'], true);
+    const artifacts = [];
+    const packNpm = channel === 'nightly';
+    for (const { target, variant } of builds) {
+      const output = join(dir, channel + '-' + target + '-' + variant);
+      const stdout = execFileSync(
+        'bash',
+        ['-ec', 'node() { printf "%s\\n" "$@"; }\n' + build.run],
+        {
+          encoding: 'utf8',
+          env: {
+            PATH: process.env.PATH,
+            GITHUB_OUTPUT: output,
+            RELEASE_CHANNEL: channel,
+            RELEASE_TARGET: target,
+            RELEASE_VERSION: '1.2.3',
+            VARIANT: variant,
+            PACK_NPM: String(packNpm),
+          },
+        },
+      );
+      const args = stdout.trim().split('\n');
+      const name = (await readFile(output, 'utf8')).match(/^artifact=(.+)$/mu)[1];
+      assert.ok(matchesGlob(name, collector.with.pattern), name);
+      assert.equal(args[args.indexOf('--target') + 1], target);
+      assert.equal(args[args.indexOf('--variant') + 1], variant);
+      assert.equal(args.includes('--npm-output'), packNpm && variant === 'desktop');
+      assert.equal(args.includes('--v8-output'), variant === 'desktop');
+      artifacts.push(name);
+    }
+    const download = gate.steps.find((step) => step.with?.path === 'compat-pkg');
+    assert.equal(artifacts[0], download.with.name.replace('${{ inputs.channel }}', channel));
+    assert.deepEqual(
+      artifacts.sort(),
+      [
+        'darwin-arm64',
+        'linux-arm64-gnu',
+        'linux-arm64-gnu-headless',
+        'linux-x64-gnu',
+        'linux-x64-gnu-headless',
+        'win32-x64',
+      ].map((suffix) => channel + '-pkg-' + suffix),
+    );
+  }
+});
+
+test('headless only accepts a Linux archive destination', async () => {
+  const options = { target: 'linux-x64-gnu', variant: 'headless', version: '1.2.3' };
+  for (const extra of [{ target: 'win32-x64' }, { npmOutput: 'npm-out' }, { v8Output: 'v8-out' }]) {
+    await assert.rejects(
+      buildAndPackageNightly({ ...options, ...extra }),
+      /only produce a Linux runtime archive/,
+    );
+  }
+  await assert.rejects(
+    buildAndPackageNightly({ ...options, variant: 'typo' }),
+    /Unsupported distribution variant/,
+  );
+});
 
 test('packageNightly packages linux-arm64-gnu with install.sh and all legal files', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'maka-pkg-linux-'));
@@ -446,6 +544,10 @@ test('renderInstallScript emits valid shell for nightly and release channels and
   assert.ok(nightly.includes('TAG="${MAKA_TAG:-nightly}"'));
   assert.ok(nightly.includes('Maka-nightly-macos-arm64.tar.gz'));
   assert.ok(nightly.includes('install-cli-path'));
+  for (const script of [nightly, release]) {
+    assert.match(script, /maka-desktop-shell" %u\nMimeType=x-scheme-handler\/maka;/);
+    assert.ok(script.includes('update-desktop-database'));
+  }
 
   const nightlyPath = join(dir, 'nightly.sh');
   const releasePath = join(dir, 'release.sh');

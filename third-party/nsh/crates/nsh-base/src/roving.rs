@@ -213,9 +213,14 @@ impl Roving {
                         (key == prev || key == next).then_some((i.is_stop, key == next))
                     })
                     .collect();
-                for (flag, on) in flags {
-                    flag.try_set(on);
-                }
+                // A deliberate step after the stop moved, not a value that
+                // follows it: each item's view reads only its own flag, so
+                // a move changes two items, however many there are.
+                untracked(|| {
+                    for (flag, on) in flags {
+                        flag.try_set(on);
+                    }
+                });
             });
         }
         // A toolbar's item the focus is on that becomes disabled (Redo once
@@ -243,9 +248,13 @@ impl Roving {
                 };
                 let Some((key, node)) = next else { return };
                 // The stop first, so `focus()` finds the item focusable.
-                batch(|| {
-                    focus.set(Some(key));
-                    last.set(Some(key));
+                // A deliberate step (the platforms move the focus off a
+                // disabled item), not a value that follows another.
+                untracked(|| {
+                    batch(|| {
+                        focus.set(Some(key));
+                        last.set(Some(key));
+                    })
                 });
                 node.focus();
             });
@@ -325,7 +334,11 @@ impl Roving {
             is_stop,
             activate: Rc::new(activate),
         });
-        self.0.changed.update(|n| *n += 1);
+        // The group hears of the item once its body has run: a write from
+        // the body to the group's signal would run the graph again from
+        // inside the run.
+        let changed = self.0.changed;
+        effect(move || untracked(|| changed.update(|n| *n += 1)));
         self.0.order.invalidate();
         let inner = self.0.clone();
         cleanup(move || {

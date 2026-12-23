@@ -222,6 +222,7 @@ export function createComposerPaste<Owner extends PasteOwner>(options: {
           kind: 'paste',
           uris: event.uris,
           files: event.files,
+          ...(typeof event.fallbackText === 'string' ? { fallbackText: event.fallbackText } : {}),
           ...(unread.length > 0 ? { tooLarge: unread } : {}),
         });
         if (!('sessionId' in target.owner) && unread.length > 0) {

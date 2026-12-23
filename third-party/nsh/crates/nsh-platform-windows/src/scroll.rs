@@ -23,7 +23,7 @@ use nsh_core::{
     Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    scroll::{self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
 };
 use rustc_hash::FxHashSet;
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
@@ -348,7 +348,13 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
 
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
+    let fade = view.state().scroll.as_ref().map(|s| s.behavior.fading_edge);
     shared::behavior(&Host::new(surface, view), behavior);
+    // The fade is drawn from the behavior alone: the shared logic has
+    // nothing to move or lay out for it, so it is redrawn here.
+    if fade.is_some_and(|f| f != behavior.fading_edge) {
+        view.changed();
+    }
 }
 
 /// `Refreshing`.
@@ -417,6 +423,71 @@ pub(crate) fn cancel_input(surface: &Rc<Surface>, view: &NshView) {
 /// indicator shows, or it is pulled down).
 pub(crate) fn indicates(state: &ViewState) -> bool {
     state.scroll.as_ref().is_some_and(ScrollState::indicates)
+}
+
+/// The opacity mask that fades a scroll view's content at the ends of its
+/// axis (`fadingEdgeLength`), as it is scrolled now: `None` when neither
+/// end fades, so nothing is pushed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ContentFade {
+    /// Along the x axis (else the y axis).
+    pub(crate) horizontal: bool,
+    /// The viewport's length along the axis: the stops run over it, from
+    /// the view's own edges (not the content inset).
+    pub(crate) length: f32,
+    /// `(opacity, position)` stops, positions in `0..=1` along the axis.
+    pub(crate) stops: [(f32, f32); 4],
+}
+
+/// `state`'s [`ContentFade`], from its offset, viewport and content now.
+pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
+    let s = state.scroll.as_ref()?;
+    let fade = s.behavior.fading_edge;
+    if fade.is_none() {
+        return None;
+    }
+    let size = state.frame.size;
+    let max = s.max(size);
+    let (viewport, max, offset) = if s.horizontal {
+        (size.width, max.x, s.x)
+    } else {
+        (size.height, max.y, s.y)
+    };
+    let (start, end) = shared::fading_edges(fade, viewport, viewport + max, offset);
+    let stops = fade_stops(start, end, viewport.0)?;
+    Some(ContentFade {
+        horizontal: s.horizontal,
+        length: viewport.0,
+        stops,
+    })
+}
+
+/// The mask's `(opacity, position)` stops over a viewport `viewport` long:
+/// the edge's opacity at each end, full opacity `length` points in. `None`
+/// when neither end shows a fade.
+pub(crate) fn fade_stops(start: EdgeFade, end: EdgeFade, viewport: f32) -> Option<[(f32, f32); 4]> {
+    if !(start.is_visible() || end.is_visible()) || viewport <= 0.0 {
+        return None;
+    }
+    // Each length is at most half the viewport, so the stops stay in order.
+    let at = |length: Points| (length.0 / viewport).clamp(0.0, 0.5);
+    Some([
+        (start.edge_opacity(), 0.0),
+        (1.0, at(start.length)),
+        (1.0, 1.0 - at(end.length)),
+        (end.edge_opacity(), 1.0),
+    ])
+}
+
+/// Whether `child` of scroll view `state` is chrome over its viewport, not
+/// content: the built-in scroll bar the core places last in the view,
+/// which it pins to the viewport on both axes (the only cells pinned so).
+/// The fade leaves it alone, as it does the platform's indicator.
+pub(crate) fn pinned_to_viewport(state: &ViewState, child: NodeId) -> bool {
+    state
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned && c.cell == child))
 }
 
 /// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
@@ -795,6 +866,85 @@ mod tests {
             s.horizontal = horizontal;
         }
         view
+    }
+
+    #[test]
+    fn fade_stops_run_from_each_edge_opacity_to_full_over_its_length() {
+        let edge = |length: f32, strength: f32| EdgeFade {
+            length: Points(length),
+            strength,
+        };
+        assert_eq!(fade_stops(edge(0.0, 0.0), edge(0.0, 0.0), 100.0), None);
+        // Grown in at the start only: the end stays opaque.
+        assert_eq!(
+            fade_stops(edge(20.0, 0.5), edge(10.0, 0.0), 100.0),
+            Some([(0.5, 0.0), (1.0, 0.2), (1.0, 0.9), (1.0, 1.0)])
+        );
+        assert_eq!(
+            fade_stops(edge(20.0, 1.0), edge(10.0, 1.0), 100.0),
+            Some([(0.0, 0.0), (1.0, 0.2), (1.0, 0.9), (0.0, 1.0)])
+        );
+        assert_eq!(fade_stops(edge(20.0, 1.0), edge(0.0, 0.0), 0.0), None);
+    }
+
+    #[test]
+    fn the_content_fade_follows_the_offset_along_the_axis() {
+        let view = scroll_view(200.0, 100.0, (200.0, 300.0), false);
+        assert_eq!(content_fade(&view.state()), None, "no fade set");
+        view.state_mut()
+            .scroll
+            .as_mut()
+            .unwrap()
+            .behavior
+            .fading_edge = nsh_core::FadingEdge::both(Points(20.0));
+        // At the top: only the bottom fades, over the view's height.
+        let fade = content_fade(&view.state()).unwrap();
+        assert!(!fade.horizontal);
+        assert_eq!(fade.length, 100.0);
+        assert_eq!(fade.stops, [(1.0, 0.0), (1.0, 0.2), (1.0, 0.8), (0.0, 1.0)]);
+        // Half the length down: the top fade is half grown in.
+        view.state_mut().scroll.as_mut().unwrap().y = Points(10.0);
+        assert_eq!(content_fade(&view.state()).unwrap().stops[0], (0.5, 0.0));
+        // At the end: only the top fades.
+        view.state_mut().scroll.as_mut().unwrap().y = Points(200.0);
+        let stops = content_fade(&view.state()).unwrap().stops;
+        assert_eq!((stops[0], stops[3]), ((0.0, 0.0), (1.0, 1.0)));
+
+        // A row fades along its width; content that fits does not fade.
+        let row = scroll_view(100.0, 40.0, (400.0, 40.0), true);
+        row.state_mut()
+            .scroll
+            .as_mut()
+            .unwrap()
+            .behavior
+            .fading_edge = nsh_core::FadingEdge {
+            start: Points(0.0),
+            end: Points(30.0),
+        };
+        let fade = content_fade(&row.state()).unwrap();
+        assert!(fade.horizontal);
+        assert_eq!(fade.stops[2], (1.0, 0.7));
+        row.state_mut().scroll.as_mut().unwrap().content =
+            nsh_core::geometry::size(Points(80.0), Points(40.0));
+        assert_eq!(content_fade(&row.state()), None);
+    }
+
+    #[test]
+    fn only_cells_pinned_to_the_viewport_are_left_unfaded() {
+        let view = scroll_view(200.0, 100.0, (200.0, 300.0), false);
+        let cell = |id, pinned| {
+            let mut c = StickyCell::default();
+            c.cell = id;
+            c.pinned = pinned;
+            c
+        };
+        view.state_mut().scroll.as_mut().unwrap().sticky = vec![cell(4, false), cell(6, true)];
+        assert!(
+            !pinned_to_viewport(&view.state(), 4),
+            "a sticky header is content"
+        );
+        assert!(pinned_to_viewport(&view.state(), 6), "the built-in bar");
+        assert!(!pinned_to_viewport(&view.state(), 8));
     }
 
     #[test]

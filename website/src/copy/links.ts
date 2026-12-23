@@ -21,17 +21,21 @@
 // site links; it does not copy.
 const repo = 'https://github.com/apache/maka';
 const main = `${repo}/blob/main`;
+const v030 = `${repo}/releases/download/v0.3.0-incubating`;
 
 export const links = {
   repo,
   releases: `${repo}/releases`,
+  releaseV030: `${repo}/releases/tag/v0.3.0-incubating`,
+  nightlyRelease: `${repo}/releases/tag/nightly`,
+  dmgMacArm64: `${v030}/Maka-0.3.0-macos-arm64.dmg`,
+  exeWinX64: `${v030}/Maka-0.3.0-windows-x64-setup.exe`,
+  tarLinuxX64: `${v030}/Maka-0.3.0-linux-x64.tar.gz`,
+  tarLinuxArm64: `${v030}/Maka-0.3.0-linux-arm64.tar.gz`,
   issues: `${repo}/issues`,
   discussions: `${repo}/discussions`,
   chromeUserDataPolicy: 'https://developer.chrome.com/docs/webstore/program-policies/limited-use/',
   devList: 'https://lists.apache.org/list.html?dev@maka.apache.org',
-  cli: `${main}/packages/cli/README.md`,
-  eventLog: `${main}/platform/event-log/README.md`,
-  docs: `${main}/plugins/README.md`,
   security: `${main}/SECURITY.md`,
   asf: 'https://www.apache.org/',
   incubator: 'https://incubator.apache.org/',
@@ -55,6 +59,7 @@ const bilingual = (path: string) => ({
 });
 
 export const localized = {
+  readme: bilingual('README'),
   architecture: bilingual('ARCHITECTURE'),
   contributing: bilingual('CONTRIBUTING'),
 };

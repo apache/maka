@@ -21,6 +21,7 @@ import { cleanup, signal, untracked, type Signal } from 'nsh';
 import type { Host, Method, Input, Output } from './host';
 import { sameValue } from '../../../../plugins/shared/value';
 import { createPendingRecovery } from './pendingRecovery';
+import { record, settingsValue } from './settingsReply';
 import { createTransientText, createText, errorText, message, UiError } from './text';
 import type {
   ClientOperation,
@@ -30,24 +31,7 @@ import type {
   ManagedInstance,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 
-const record = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
-export function settingsValue(reply: unknown): unknown {
-  const receipt = record(reply) && record(reply.receipt) ? reply.receipt : null;
-  if (receipt?.kind === 'unavailable' && typeof receipt.diagnostic === 'string')
-    throw new Error(receipt.diagnostic);
-  const outcome = receipt?.kind === 'recorded' && record(receipt.outcome) ? receipt.outcome : null;
-  if (outcome?.kind !== 'returned')
-    throw new Error(
-      `No returned result for settings operation (${outcome?.kind ?? receipt?.kind ?? 'missing receipt'})`,
-    );
-  const result = outcome.result;
-  if (!record(result)) throw new Error('Invalid settings operation result');
-  if (result.kind === 'failure' && typeof result.diagnostic === 'string')
-    throw new Error(result.diagnostic);
-  if (result.kind !== 'success') throw new Error(`Invalid settings result kind: ${result.kind}`);
-  return result.value;
-}
+export { settingsValue };
 
 export const credentialBasis = (status: CredentialStatus | null): CredentialVersionBasis | null =>
   status?.configured && status.credentialId !== null && status.revision !== null
@@ -324,7 +308,18 @@ export function createSettingsOperations(host: Host) {
                 await notifyRecovered(original, value, afterKnown);
                 continue;
               }
-              if (original.endpoint === 'settings' && original.method === 'storageCleanup') {
+              if (
+                original.endpoint === 'settings' &&
+                [
+                  'storageCleanup',
+                  'createModelShareInvite',
+                  'reissueModelShareInvite',
+                  'updateModelShare',
+                  'revokeModelShare',
+                  'connectModelShare',
+                  'removeModelShareSource',
+                ].includes(original.method)
+              ) {
                 await notifyRecovered(original, value, afterKnown);
                 continue;
               }

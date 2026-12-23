@@ -68,9 +68,6 @@ pub(super) async fn connect(owner: &Owner, input: SshOnboardingInput) -> Result<
                 Some(BuiltinServerBlockedReason::InvalidMembership) => {
                     "This Host has invalid Maka Server membership."
                 }
-                Some(BuiltinServerBlockedReason::CliOverride) => {
-                    "This Host was started with a server configuration override."
-                }
                 None => "The Built-in Maka Server is not running.",
             });
         return Err(format!(

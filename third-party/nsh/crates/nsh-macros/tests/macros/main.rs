@@ -38,6 +38,12 @@ fn components(components: &RefCell<Vec<&'static str>>) {
     components.borrow_mut().push("ios");
 }
 
+// The terminal's compiles on the desktops beside theirs: a name of its own.
+#[nsh_core::element::native_components(tui)]
+fn tui_components(components: &RefCell<Vec<&'static str>>) {
+    components.borrow_mut().push("tui");
+}
+
 // `#[native_module]` as an app's crate has it at its root: each component
 // it registers directly is a part of its own (`native_module`'s tests,
 // which have the sets of other bodies in modules of their own). The crate

@@ -12,7 +12,7 @@ use nsh_core::{
 };
 
 use super::{
-    Axis, PlotContext, STROKE_ROOM,
+    Axis, CategoryIndex, PlotContext, STROKE_ROOM,
     bar::{BarCornerRadii, grown},
     keys::Step,
     layer, mark_canvas,
@@ -114,9 +114,9 @@ pub struct CellProps {
 /// the ramps of the plot's `colorScale` spread over).
 #[derive(Clone, Copy)]
 pub(super) struct CellEntry {
-    key: u64,
-    x: Memo<Option<Arc<[SharedString]>>>,
-    y: Memo<Option<Arc<[SharedString]>>>,
+    pub(super) key: u64,
+    pub(super) x: Memo<Option<Arc<[SharedString]>>>,
+    pub(super) y: Memo<Option<Arc<[SharedString]>>>,
     pub(super) values: Memo<Option<Arc<[f64]>>>,
 }
 
@@ -327,7 +327,20 @@ fn grid_step(cells: &[Placed], from: Option<u32>, step: Step) -> Option<u32> {
 
 /// The index of each of `texts` among `categories` (`None`: none, or not
 /// one of them).
-fn indices(texts: &[SharedString], categories: &[SharedString]) -> Vec<Option<usize>> {
+pub(super) fn indices(
+    texts: &[SharedString],
+    categories: &[SharedString],
+    index: Option<&CategoryIndex>,
+) -> Vec<Option<usize>> {
+    if let Some(index) = index {
+        return texts
+            .iter()
+            .map(|t| match t.is_empty() {
+                true => None,
+                false => index.get(t.as_str()).copied(),
+            })
+            .collect();
+    }
     texts
         .iter()
         .map(|t| match t.is_empty() {
@@ -370,22 +383,11 @@ pub fn Cell(props: CellProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let ys = series::texts(rows, move || y_text.get());
     let values = series::values(rows, move || value.get());
     // The plot's bands are made of the cells' categories.
-    let key = plot.next.get();
-    plot.next.replace(key + 1);
-    plot.cells.update(|all| {
-        all.push(CellEntry {
-            key,
-            x: xs,
-            y: ys,
-            values,
-        })
-    });
-    let cells = plot.cells;
-    cleanup(move || {
-        if let Some(mut all) = cells.try_get() {
-            all.retain(|c| c.key != key);
-            cells.try_set(all);
-        }
+    plot.add_cell(|key| CellEntry {
+        key,
+        x: xs,
+        y: ys,
+        values,
     });
 
     // Each row's color: its category's of an ordinal scale, or its value's
@@ -405,11 +407,13 @@ pub fn Cell(props: CellProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         let (Some(x_of), Some(y_of)) = (
             xs.with(|xs| {
                 let c = plot.x_categories.get()?;
-                Some(indices(xs.as_deref()?, &c))
+                let t = xs.as_deref()?;
+                Some(plot.x_category_index.with(|i| indices(t, &c, i.as_deref())))
             }),
             ys.with(|ys| {
                 let c = plot.y_categories.get()?;
-                Some(indices(ys.as_deref()?, &c))
+                let t = ys.as_deref()?;
+                Some(plot.y_category_index.with(|i| indices(t, &c, i.as_deref())))
             }),
         ) else {
             return CellPose::default();
@@ -805,7 +809,7 @@ fn hover_cell_view(
             }
         }
         if cell_size.get_untracked() != cell.bounds.size {
-            cell_size.set(cell.bounds.size);
+            untracked(|| cell_size.set(cell.bounds.size));
         }
     });
     when(
@@ -925,5 +929,58 @@ mod tests {
     fn a_narrowed_band_keeps_its_middle() {
         assert_eq!(span(0.25, 0.5, 100.0, None), (25.0, 50.0));
         assert_eq!(span(0.25, 0.5, 100.0, Some(20.0)), (40.0, 20.0));
+    }
+
+    fn ss(items: &[&'static str]) -> Vec<SharedString> {
+        items.iter().copied().map(SharedString::from).collect()
+    }
+
+    #[test]
+    fn cell_indices_matches_first_position_for_duplicates_empty_and_unicode() {
+        let small = ss(&["", "a", "b", "a", "中", "😀"]);
+        let large = ss(&["", "a", "b", "a", "中", "😀", "c", "d", "e", "a"]);
+        let texts = ss(&["", "a", "b", "missing", "A", "中", "😀", "a"]);
+        let want: Vec<_> = [
+            None,
+            Some(1),
+            Some(2),
+            None,
+            None,
+            Some(4),
+            Some(5),
+            Some(1),
+        ]
+        .into();
+        assert_eq!(indices(&texts, &small, None), want);
+        let idx = super::super::category_index(&large).unwrap();
+        assert_eq!(indices(&texts, &large, Some(&idx)), want);
+        assert_eq!(indices(&texts, &[], None), vec![None; texts.len()]);
+    }
+
+    #[test]
+    fn cell_indices_threshold_boundaries_match_linear_scan() {
+        for len in [0usize, 1, 8, 9, 10] {
+            let mut cats: Vec<_> = (0..len)
+                .map(|i| {
+                    SharedString::from(format!("c{}", if i + 1 == len && len >= 4 { 1 } else { i }))
+                })
+                .collect();
+            if len >= 6 {
+                cats[4] = "c1".into();
+            }
+            let idx = super::super::category_index(&cats);
+            assert_eq!(idx.is_some(), len > 8, "len={len}");
+            let mut texts = cats.clone();
+            texts.extend(ss(&["", "c1", "missing"]));
+            let want: Vec<_> = texts
+                .iter()
+                .map(|t| {
+                    (!t.is_empty())
+                        .then(|| cats.iter().position(|c| c == t))
+                        .flatten()
+                })
+                .collect();
+            assert_eq!(indices(&texts, &cats, idx.as_deref()), want, "len={len}");
+        }
     }
 }

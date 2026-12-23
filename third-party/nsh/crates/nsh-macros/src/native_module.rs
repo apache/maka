@@ -33,6 +33,23 @@ const SPLIT: &str = "__nsh_native_module_split";
 /// only its part's code; keep in sync with `rust_app.rs`.
 const PART: &str = "__nsh_native_part_";
 
+/// The hidden constant naming the crate that defines the set
+/// (`nsh_core::element::SetCrate`), for runners that make the set by hand
+/// from its parts.
+const CRATE: &str = "__NSH_NATIVE_MODULE_CRATE";
+
+/// The crate the attribute expands in, as a `SetCrate`: `env!` reads
+/// Cargo's variables when that crate compiles, so a set reports the crate
+/// and version that define it, not those of the crate that links it.
+fn set_crate() -> TokenStream2 {
+    quote! {
+        ::nsh_core::element::SetCrate::new(
+            ::core::env!("CARGO_PKG_NAME"),
+            ::core::env!("CARGO_PKG_VERSION"),
+        )
+    }
+}
+
 pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
     check_specifier(&specifier.value()).map_err(|e| syn::Error::new(specifier.span(), e))?;
     let sig = &item.sig;
@@ -108,13 +125,21 @@ pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream
         specifier.value()
     );
     let parts = parts(&specifier, &item);
+    let krate = syn::Ident::new(CRATE, span);
+    let set_crate = set_crate();
     Ok(quote! {
         #item
         #parts
 
+        /// The crate that defines the crate's UI set, for a set made by
+        /// hand from its parts (`Registry::defined_by`).
+        #[doc(hidden)]
+        pub const #krate: #ui::SetCrate = #set_crate;
+
         #[doc = #doc]
         pub fn #public() -> #ui::Registry {
             let mut registry = #ui::Registry::ui_set(#specifier);
+            registry.defined_by(#set_crate);
             #ident(&mut registry);
             registry
         }
@@ -169,6 +194,9 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     let lints = lint_attrs(&item.attrs);
     // Each part repeats the body's `use`s, which some parts do not need.
     let unused_imports = (!uses.is_empty()).then(|| quote!(unused_imports,));
+    // Each part records the crate, so a set made of any of them (a web
+    // runtime adds them as their gates run) reports it.
+    let set_crate = set_crate();
     let mut names: Vec<String> = Vec::new();
     let mut fns = Vec::new();
     let mut parts = Vec::new();
@@ -181,6 +209,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
             #(#lints)*
             #[allow(#unused_imports unused_variables, reason = "made by `#[native_module]`")]
             pub fn #set_fn(#param: &mut #ui::Registry) {
+                #param.defined_by(#set_crate);
                 #(#uses)*
                 #(#rest)*
             }
@@ -205,6 +234,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
             #(#lints)*
             #[allow(#unused_imports non_snake_case, reason = "made by `#[native_module]`")]
             pub fn #part_fn(#param: &mut #ui::Registry) {
+                #param.defined_by(#set_crate);
                 #(#uses)*
                 #register
             }
@@ -305,6 +335,8 @@ const CHAIN: &[&str] = &[
     "setup",
     "gpu_renderer_source",
     "fake",
+    "defined_by",
+    "provides",
     // `nsh_gpu::GpuRegistry`, `nsh_base`'s `RichExtensionRegistry`.
     "gpu_renderer",
     "rich_extension",

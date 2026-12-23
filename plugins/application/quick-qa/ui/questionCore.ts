@@ -159,7 +159,7 @@ export interface QuickQuestionStorage {
 }
 
 export type QuickQuestionErrorKey =
-  | 'Select a model for Maka Bot first.'
+  | 'Select a model for Baka first.'
   | 'Quick question failed.'
   | 'Continue in the main window to keep chatting.';
 
@@ -181,7 +181,7 @@ function returnedSample(
   if ('diagnostic' in failure) {
     throw Error(
       failure.diagnostic === 'agent_sample_model_unavailable'
-        ? translate('Select a model for Maka Bot first.')
+        ? translate('Select a model for Baka first.')
         : failure.diagnostic,
     );
   }

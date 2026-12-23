@@ -603,6 +603,9 @@ impl Browsers {
             cancellation,
             language,
         } = call;
+        if matches!(reference, TabReference::Mention { .. }) {
+            return Err(failed("tab mentions require a connected client provider"));
+        }
         let mut matches = Vec::new();
         for provider in self.providers(browser)? {
             let (generation, tabs) = provider.inventory().await?;
@@ -610,16 +613,26 @@ impl Browsers {
                 let selected = match &reference {
                     TabReference::Id(id) => tab_matches(&provider, &tab, id),
                     TabReference::Url { url } => &tab.url == url,
-                    TabReference::Mention { .. } => {
-                        return Err(failed("tab mentions require a connected client provider"));
-                    }
+                    TabReference::Mention { .. } => unreachable!(),
                 };
                 if selected {
                     matches.push((provider.clone(), generation.clone(), tab, false));
                 }
             }
         }
-        if matches.len() != 1 {
+        if matches.is_empty() {
+            let label = match &reference {
+                TabReference::Id(id) => {
+                    format!("Tab '{id}' not found; choose an exact ID from tabs.list")
+                }
+                TabReference::Url { url } => {
+                    format!("Tab with URL '{url}' not found; choose an exact ID from tabs.list")
+                }
+                TabReference::Mention { .. } => unreachable!(),
+            };
+            return Err(failed(label));
+        }
+        if matches.len() > 1 {
             return Err(failed(
                 crate::language::i18n_catalog::browser::tab_selection_ambiguous(language),
             ));
@@ -878,6 +891,9 @@ impl Browsers {
         tab.navigation = result["loaderId"]
             .as_str()
             .map(|loader| Navigation::Loader(loader.into()));
+        if tab.navigation.is_some() {
+            tab.origin_proof = None;
+        }
         tab.wait_ready(call.language).await
     }
     pub(crate) async fn retire_epoch(
@@ -1290,6 +1306,7 @@ impl Tab {
                 if let Some(controller) = self.dialogs.as_mut() {
                     controller.close().await?;
                 }
+                self.cleanup_downloads().await?;
                 let socket = self
                     .connection
                     .as_mut()

@@ -65,7 +65,16 @@ export interface DirectorySnapshot {
   revokedHosts: { rootId: string; peerId: string; revokedAtMs: number; revision: number }[];
 }
 
+export interface ServerInviteRelay {
+  url: string;
+  quicPort?: number | null;
+  certSha256?: string | null;
+}
+
 export interface IssuedInvite {
+  controlPeerId?: string | null;
+  controlRelays?: ServerInviteRelay[];
+  relayGrants?: Record<string, string>;
   serverUrl: string;
   serverUrls?: string[];
   token: string;

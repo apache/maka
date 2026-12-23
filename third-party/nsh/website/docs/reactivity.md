@@ -1,7 +1,7 @@
 ---
 title: Reactivity
-description: Signals, computed values, effects, resources, batch, untracked, cleanup and context in TSX and Rust - how NSH updates exactly what changed, and the mistakes to avoid.
-order: 31
+description: Signals, computed and linked values, effects, resources, loading boundaries, batch, untracked, cleanup and context in TSX and Rust - how NSH updates exactly what changed, and the mistakes to avoid.
+order: 20
 group: ui
 demo: guide-reactivity
 ---
@@ -13,7 +13,7 @@ NSH updates the UI with **signals**: values that know who reads them. When a sig
 Rust components take everything on this page from the prelude; TSX imports it from `nsh`:
 
 ```tsx tabs
-import { batch, cleanup, computed, context, effect, resource, signal, untracked } from "nsh";
+import { batch, cleanup, computed, context, effect, linkedSignal, Loading, resource, signal, untracked } from "nsh";
 ```
 
 ```rust tabs
@@ -143,6 +143,28 @@ In TSX, `fn` receives the previous value (`undefined` the first time), for value
 const max = computed((prev: number | undefined) => Math.max(prev ?? 0, speed()));
 ```
 
+## linkedSignal
+
+`linkedSignal(fn)` is a computed value you can also set. It follows `fn` like `computed`; `set` and `update` write a local value, which holds until a signal `fn` read changes. Then `fn` runs again and its value replaces the local one, even when it is equal to the old result. The typical case is a selection that resets when its options change:
+
+```tsx tabs
+const options = signal(["Small", "Medium", "Large"]);
+const selected = linkedSignal(() => options()[0]);
+
+selected.set("Large");          // the user picks one
+options.set(["S", "M", "L"]);   // new options: selected() is "S" again
+```
+
+```rust tabs
+let options = signal(vec!["Small", "Medium", "Large"]);
+let selected = linked_signal(move || options.get()[0]);
+
+selected.set("Large");
+options.set(vec!["S", "M", "L"]); // selected.get() is "S" again
+```
+
+Use it in place of an effect that writes a signal. In Rust, `LinkedSignal<T>` has `get`, `with`, `get_untracked`, `set` and `update`; in TSX it is a `Signal<T>` and takes the same options as `signal`.
+
 ## effect
 
 `effect(fn)` runs `fn`, and again whenever a signal it read changes. Effects are for side effects: logging, timers, network requests, imperative calls on [refs](./jsx-and-components.md#refs).
@@ -271,6 +293,28 @@ A Rust resource is a `Copy` handle, as signals are; the TSX members are bound, s
 
 Only the latest load counts. A new one drops the one running, and so does the component going away; in TSX, `info.signal` aborts the `fetch` it is given. A load that ends after it was superseded changes nothing. `info.refetching` says that `refetch()` started the load. `resource_with_value(value, source, fetcher)` in Rust and `{ initialValue }` in TSX give the resource a value from the start.
 
+### Async computed
+
+An `async` function passed to `computed` makes a resource whose source is what the function reads: `computed(async (info) => …)` returns the same object as `resource()`. In Rust, `async_computed(f)` returns a `Resource<T, E>`; `f` is tracked and returns the future:
+
+```tsx tabs
+const user = signal("ada");
+const posts = computed(async ({ signal }) => {
+  const response = await fetch(`/api/${user()}/posts`, { signal });
+  return (await response.json()) as Post[];
+});
+```
+
+```rust tabs
+let user = signal("ada".to_string());
+let posts = async_computed(move || {
+    let user = user.get();
+    async move { api::posts(&user).await }
+});
+```
+
+Only what the function reads before its first `await` (Rust: before it returns the future) is tracked. When it changes, the running load is aborted and a new one starts; the last value is kept meanwhile (`state` is `refreshing`). `refetch`, `mutate`, `loading`, `error` and `state` work as for `resource`. TSX recognizes only `async` functions: a plain function that returns a promise stays an ordinary computed value.
+
 ## cleanup
 
 `cleanup(fn)` registers `fn` to run before the current effect runs again, or when the component or effect it belongs to goes away:
@@ -353,7 +397,9 @@ let save = move || {
 };
 ```
 
-Event handlers are not batched for you: two writes in a press handler run an effect that reads both signals twice. `batch` returns what its function returns.
+Every event handler already runs in one batch: effects run once, after the handler. Reads inside the handler still see each write, and a component method the handler calls (a ref's API) first runs the effects its writes queued, so the component sees them too. `batch` returns what its function returns.
+
+Debug builds warn when a signal is written inside a tracked effect or a component body; derive the value with `computed` or `linkedSignal` instead.
 
 ## untracked
 
@@ -494,6 +540,22 @@ fn profile_card(user: Signal<Option<User>>) -> impl IntoElement {
 ```
 
 A failure goes to the nearest boundary above where it happened, and one in a fallback to the boundary above that. Without a boundary, the failure is reported as an uncaught error (the development error overlay, the log). In TSX, a `fallback` element is shown as it is (`fallback={<Text>Unavailable</Text>}`), and a function is called with the error and `reset`, whatever parameters it declares.
+
+## Loading boundaries
+
+A loading boundary shows a fallback while the data under it loads for the first time. In TSX it is `<Loading fallback>` from `nsh`; in Rust, `loading(view, fallback)`:
+
+```tsx tabs
+<Loading fallback={<Text>Loading…</Text>}>
+  <PostList />
+</Loading>
+```
+
+```rust tabs
+loading(move || post_list(), || text("Loading…"))
+```
+
+The children are built at once, hidden, so their loads start. The fallback shows while any resource made under the boundary has its first load running; then the children show and stay shown: a refetch or a new source keeps them (read `state` to tell). A resource with an initial value does not count, and a boundary with no loads shows its children at once. A resource counts for the nearest boundary above where it is *created*, not where it is read: make the `resource` or `computed(async …)` in a component inside `<Loading>`; one made above the boundary never shows its fallback. `fallback` may be an element or a function.
 
 ## What runs, and when
 

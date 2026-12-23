@@ -141,6 +141,7 @@ fn files() -> impl IntoElement {
 | `onExpand` | `.on_expand(..)` | `{ id: string }` | 用户展开了 `id` 对应的项目，在 `onExpandedChange` 之后。 |
 | `onCollapse` | `.on_collapse(..)` | `{ id: string }` | 用户收起了 `id` 对应的项目，在 `onExpandedChange` 之后。 |
 | `onAction` | `.on_action(..)` | `{ id: string }` | 用户对 `id` 对应的项目执行了操作：在选中的叶节点（非文件夹，不含 `expandable` 空目录）上按 Return，或在任意项目上双击、连续轻点两次，在这次点按自己的事件之后。禁用的项目和禁用的树永远不会报告它。 |
+| `onItemPress` | `.on_item_press(\|event: &TreeItemPress\| ..)` | `{ id: string, clicks: number }` | 用户点按了一个可用项目的行：每次点按都报告，在这次点按带来的选中和展开之后、双击的 `onAction` 之前。`clicks` 单击或轻点为 1，双击为 2，屏幕阅读器激活为 0。按键不会报告它。 |
 
 选中项跟随方向键移动，所以文件浏览器在 `onAction` 中打开文件，而不是在 `onSelectedChange` 中：用方向键浏览时逐个预览，按 Return 或双击才打开用户想要的那个文件。
 
@@ -148,6 +149,16 @@ fn files() -> impl IntoElement {
 <Tree
   items={files}
   onSelectedChange={({ selected }) => preview.set(selected)}
+  onAction={({ id }) => openFile(id)}
+/>
+```
+
+像代码编辑器那样单击就打开文件的侧栏，也在 `onItemPress` 中打开。`clicks` 小于 2 包括单击、轻点和屏幕阅读器激活；双击会报告一次 2 次点击的点按和 `onAction`，所以打开已经打开的文件应当什么也不做：
+
+```tsx
+<Tree
+  items={files}
+  onItemPress={({ id, clicks }) => clicks < 2 && isFile(id) && openFile(id)}
   onAction={({ id }) => openFile(id)}
 />
 ```

@@ -1,8 +1,6 @@
 //! A static site served as a CDN would serve it: what `nsh package
 //! --target web --run` opens in a browser.
 
-use crate::range::no_delay;
-use axum::serve::ListenerExt;
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
@@ -10,7 +8,10 @@ use axum::{
     extract::State,
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Redirect, Response},
+    serve::ListenerExt,
 };
+
+use crate::range::no_delay;
 
 /// Serves the files of a directory over HTTP until dropped. Files with a
 /// content digest in their names (`nsh.1a2b3c4d5e.wasm`) are cached for a
@@ -111,16 +112,14 @@ async fn file(
     };
     let mut decoded = percent_decode(&path);
     let file = match dunce::canonicalize(root.join(&decoded)) {
-        Ok(file) => file,
-        Err(_) if crate::server::wants_page(&method, &uri, &headers) => {
+        Ok(file) if !file.starts_with(root) => return StatusCode::FORBIDDEN.into_response(),
+        Ok(file) if file.is_file() => file,
+        Ok(_) | Err(_) if crate::server::wants_page(&method, &uri, &headers) => {
             decoded = "index.html".to_owned();
             root.join(&decoded)
         }
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(_) | Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    if !file.starts_with(root) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let cache = if is_hashed(&decoded) {
         "public, max-age=31536000, immutable"
     } else {
@@ -303,5 +302,145 @@ mod tests {
             elapsed < std::time::Duration::from_millis(200),
             "{elapsed:?}"
         );
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("nsh-site-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn send_request(addr: std::net::SocketAddr, request: &str) -> (u16, String, String) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        let status = headers
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, headers.to_owned(), body.to_owned())
+    }
+
+    #[test]
+    fn directory_matching_spa_routes_fall_back_to_index_html() {
+        let base = TempDir::new("spa-dir-fallback");
+        let root = base.0.join("site");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("index.html"), "<!doctype html><p>app</p>").unwrap();
+        std::fs::write(root.join("assets/logo.txt"), "logo-bytes").unwrap();
+        std::fs::create_dir_all(base.0.join("outside-dir")).unwrap();
+        std::fs::write(base.0.join("outside-secret.txt"), "secret").unwrap();
+
+        let server = super::SiteServer::start("127.0.0.1:0".parse().unwrap(), root).unwrap();
+        let addr = server.local_addr();
+
+        // Directory-matching route without trailing slash serves index.html for browsers.
+        let (status, headers, body) = send_request(
+            addr,
+            "GET /assets HTTP/1.1\r\nHost: localhost\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("content-type: text/html"),
+            "{headers}"
+        );
+        assert_eq!(body, "<!doctype html><p>app</p>");
+
+        // HEAD for a directory-matching SPA route also succeeds with text/html headers.
+        let (status, headers, body) = send_request(
+            addr,
+            "HEAD /assets HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("content-type: text/html"),
+            "{headers}"
+        );
+        assert!(body.is_empty());
+
+        // Trailing-slash directory route continues to fall back to index.html.
+        let (status, _, body) = send_request(
+            addr,
+            "GET /assets/ HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, "<!doctype html><p>app</p>");
+
+        // Non-HTML and non-GET/HEAD requests for a directory still return 404.
+        for request in [
+            "GET /assets HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            "GET /assets HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            "GET /assets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "POST /assets HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        ] {
+            let (status, _, _) = send_request(addr, request);
+            assert_eq!(status, 404, "{request:?}");
+        }
+
+        // Existing files inside root are still served directly, including Range requests.
+        let (status, _, body) = send_request(
+            addr,
+            "GET /assets/logo.txt HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, "logo-bytes");
+
+        let (status, _, body) = send_request(
+            addr,
+            "GET /assets/logo.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 206);
+        assert_eq!(body, "logo");
+
+        // Path traversal outside root (both files and directories) remains 403 FORBIDDEN.
+        for request in [
+            "GET /../outside-secret.txt HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+            "GET /%2e%2e/outside-secret.txt HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+            "GET /../outside-dir HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+            "GET /%2e%2e/outside-dir HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        ] {
+            let (status, _, _) = send_request(addr, request);
+            assert_eq!(status, 403, "{request:?}");
+        }
+    }
+
+    #[test]
+    fn directory_matching_spa_route_returns_404_without_index_html() {
+        let base = TempDir::new("spa-dir-no-index");
+        let root = base.0.join("site");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+
+        let server = super::SiteServer::start("127.0.0.1:0".parse().unwrap(), root).unwrap();
+        let (status, _, _) = send_request(
+            server.local_addr(),
+            "GET /assets HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 404);
     }
 }

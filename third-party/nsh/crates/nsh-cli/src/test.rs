@@ -23,14 +23,20 @@
 //! With `--attach` the apps the tests open are the app of a development
 //! session that runs already, in the host it shows (`test_attach.rs`).
 
+mod changed;
 mod coverage;
+mod failed;
+mod reporter;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{BufRead as _, BufReader, IsTerminal as _, Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -40,11 +46,12 @@ use nsh_core::element::description::SetDescription;
 use nsh_engine::Bundle;
 use nsh_js::CoverageSnapshot;
 use nsh_testing::{
-    Built, Entry, Reply, RunnerMessage, SCREEN_TEXT_LIMIT, TestRequest, TestResult, TestRun,
-    TestStatus, screen_texts,
+    BailCounter, Built, Entry, Reply, RunnerMessage, SCREEN_TEXT_LIMIT, TestRequest, TestResult,
+    TestRun, TestStatus, screen_texts,
 };
 
 use self::coverage::Coverage;
+pub(crate) use self::reporter::Reporter;
 use crate::{
     build::BuildError,
     logger,
@@ -57,21 +64,26 @@ use crate::{
 /// most), so what the app keeps alive shows in a trace.
 const IDLE_MS: u32 = 1200;
 
-/// Runs the tests `path` names, of the app whose entry is `entry`: a test
-/// file, the test files in a directory (an app's), or an app's entry with
-/// the steps standard input gives.
+/// Runs the tests `paths` name, of the app whose entry is `entry`: test files,
+/// the test files in directories (an app's), or a single app entry with the
+/// steps standard input gives.
 #[allow(
     clippy::too_many_arguments,
     reason = "the flags of `nsh test`, one each"
 )]
 pub(crate) fn test(
-    path: &Path,
+    paths: &[PathBuf],
     entry: &Path,
-    filter: Option<String>,
+    filters: Vec<String>,
+    only_failed: bool,
+    bail: Option<std::num::NonZeroUsize>,
+    retry: u32,
+    changed: Option<Option<String>>,
     release: bool,
     coverage: bool,
     trace: bool,
     fps: bool,
+    reporter: Reporter,
     junit: Option<&Path>,
     jobs: Option<std::num::NonZeroUsize>,
     target: Option<crate::run::Target>,
@@ -80,8 +92,15 @@ pub(crate) fn test(
     device: Option<&str>,
     display: Option<usize>,
     foreground: bool,
+    headless: bool,
     attach: Option<Option<u16>>,
 ) -> anyhow::Result<ExitCode> {
+    if paths.is_empty() {
+        bail!("at least one path is required");
+    }
+    if reporter == Reporter::Json && trace {
+        bail!("--reporter json cannot be combined with --trace (both write to stdout)");
+    }
     if target == Some(crate::run::Target::Android)
         && let Some(id) = crate::package::read_config(entry)?.id
     {
@@ -89,31 +108,58 @@ pub(crate) fn test(
     }
     let app_dir = nsh_bundler::app_dir::app_dir_of(entry);
     let work_dir = app_dir.join(".nsh/test");
-    // The app's crates in the directory, which `cargo test` tests.
-    let crates: Vec<AppCrate> = match crate::rust_app::current() {
-        Some(app) if path.is_dir() && attach.is_none() => app
-            .crates()
-            .iter()
-            .filter(|c| c.dir().starts_with(path))
-            .cloned()
-            .collect(),
+    let steps_mode =
+        attach.is_some() || (paths.len() == 1 && !is_test_file(&paths[0]) && !paths[0].is_dir());
+    if only_failed && steps_mode {
+        bail!("--only-failed applies to test files, not an app entry or --attach");
+    }
+    if changed.is_some() && (attach.is_some() || paths.iter().any(|p| !p.is_dir())) {
+        bail!("--changed filters a directory's test files");
+    }
+    // The app's crates in the given directories, which `cargo test` tests.
+    let mut crates: Vec<AppCrate> = match crate::rust_app::current() {
+        Some(app) if attach.is_none() && !only_failed => {
+            let mut seen = HashSet::new();
+            app.crates()
+                .iter()
+                .filter(|c| paths.iter().any(|p| p.is_dir() && c.dir().starts_with(p)))
+                .filter(|c| seen.insert(c.dir().to_path_buf()))
+                .cloned()
+                .collect()
+        }
         _ => Vec::new(),
     };
-    let files = if is_test_file(path) {
-        vec![path.to_owned()]
-    } else if attach.is_some() {
+    let mut files = if attach.is_some() {
         // The running app takes the steps of standard input, given its
         // directory too: a directory's test files would each set up apps
         // of their own.
         vec![steps_file(&work_dir, entry, true)?]
-    } else if path.is_dir() {
+    } else if steps_mode {
+        vec![steps_file(&work_dir, &paths[0], false)?]
+    } else {
         let mut files = Vec::new();
-        find_tests(&test_root(path), &mut files);
+        for path in paths {
+            if is_test_file(path) {
+                files.push(path.to_owned());
+            } else if path.is_dir() {
+                find_tests(&test_root(path), &mut files);
+            } else {
+                bail!(
+                    "{}: cannot mix an app entry with multiple paths; pass test files or directories, or a single app entry",
+                    ui::path(path)
+                );
+            }
+        }
         files.sort();
+        files.dedup();
         if files.is_empty() && (crates.is_empty() || target.is_some()) {
+            let listed = paths
+                .iter()
+                .map(|p| ui::path(p))
+                .collect::<Vec<_>>()
+                .join(", ");
             bail!(
-                "no test files in {}: tests are `*.test.tsx` / `*.test.ts` files importing nsh/test{}",
-                ui::path(path),
+                "no test files in {listed}: tests are `*.test.tsx` / `*.test.ts` files importing nsh/test{}",
                 if crates.is_empty() {
                     ""
                 } else {
@@ -122,20 +168,19 @@ pub(crate) fn test(
             );
         }
         files
-    } else {
-        vec![steps_file(&work_dir, path, false)?]
     };
     // How the files are shown: an entry's steps by the entry.
     let shown = |file: &Path| {
         if file.starts_with(&work_dir) {
-            ui::path(path)
+            ui::path(&paths[0])
         } else {
             ui::path(file)
         }
     };
     let start = Instant::now();
     let mut tally = Tally {
-        coverage: coverage.then(|| Coverage::new(app_dir)),
+        reporter,
+        coverage: coverage.then(|| Coverage::new(app_dir.clone())),
         ..Tally::default()
     };
     if browser.is_some() && target.is_none() {
@@ -194,27 +239,100 @@ pub(crate) fn test(
             .transpose()?,
         None => None,
     };
-    if !crates.is_empty() {
-        if target.is_some() {
-            ui::note("the crates' Rust tests (`cargo test`) run without --target");
-        } else {
-            for krate in &crates {
-                cargo_test(krate, filter.as_deref(), release, &mut tally);
+    if let Some(base) = changed.as_ref() {
+        let crate_dirs: Vec<PathBuf> = crates.iter().map(|c| c.dir().to_path_buf()).collect();
+        let native_specifiers: Vec<String> = crate::ui_sets()
+            .iter()
+            .map(|set| set.specifier.clone())
+            .collect();
+        let selection = changed::select(
+            &app_dir,
+            &files,
+            base.as_deref(),
+            page_host.as_deref(),
+            &crate_dirs,
+            &native_specifiers,
+        )?;
+        if reporter != Reporter::Json {
+            ui::note(&selection.note);
+        }
+        files = selection.files;
+        if !selection.run_crates {
+            crates.clear();
+        }
+    }
+    let mut only_tests: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    if only_failed {
+        match failed::load(&work_dir, &app_dir)? {
+            None => {
+                if reporter == Reporter::Json {
+                    println!(
+                        "{}",
+                        reporter::json_report(&tally.counts(), &tally.files, start.elapsed())
+                    );
+                } else {
+                    ui::note("no failed tests recorded from the previous run");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            Some(recorded) => {
+                files.retain(|file| {
+                    let key = dunce::canonicalize(file).unwrap_or_else(|_| file.clone());
+                    recorded.contains_key(&key)
+                });
+                for file in &files {
+                    let key = dunce::canonicalize(file).unwrap_or_else(|_| file.clone());
+                    if let Some(names) = recorded.get(&key)
+                        && !names.is_empty()
+                    {
+                        only_tests.insert(file.clone(), names.clone());
+                    }
+                }
+                if files.is_empty() {
+                    if reporter == Reporter::Json {
+                        println!(
+                            "{}",
+                            reporter::json_report(&tally.counts(), &tally.files, start.elapsed())
+                        );
+                    } else {
+                        ui::note("no previously failed tests matched the given paths");
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
             }
         }
     }
+    let bail_limit = bail.map(std::num::NonZeroUsize::get);
+    if !crates.is_empty() {
+        if target.is_some() {
+            if reporter != Reporter::Json {
+                ui::note("the crates' Rust tests (`cargo test`) run without --target");
+            }
+        } else {
+            for krate in &crates {
+                if bail_limit.is_some_and(|limit| tally.failed >= limit) {
+                    break;
+                }
+                cargo_test(krate, &filters, release, &mut tally);
+            }
+        }
+    }
+    let already_bailed = bail_limit.is_some_and(|limit| tally.failed >= limit);
     let attached = match attach {
-        Some(port) if !files.is_empty() => Some(crate::test_attach::starter(port, device, entry)?),
+        Some(port) if !files.is_empty() && !already_bailed => {
+            Some(crate::test_attach::starter(port, device, entry)?)
+        }
         _ => None,
     };
     let (host, host_target) = match attached {
         Some((host, host_target)) => (Some(host), Some(host_target)),
         None => {
             let host = target
-                .filter(|_| !files.is_empty())
+                .filter(|_| !files.is_empty() && !already_bailed)
                 .map(|target| {
                     crate::test_host::starter(
-                        target, browser, &work_dir, fps, device, display, foreground, release,
+                        target, browser, &work_dir, fps, device, display, foreground, headless,
+                        release,
                     )
                 })
                 .transpose()?;
@@ -228,14 +346,18 @@ pub(crate) fn test(
     // On a real platform the apps run in hosts built with the app's crates:
     // the test files run here, whatever the app is.
     let ran = match crate::rust_app::current().filter(|_| host.is_none()) {
-        _ if files.is_empty() => Ok(()),
+        _ if files.is_empty() || already_bailed => Ok(()),
         Some(app) => {
+            let remaining_bail = bail_limit.map(|limit| limit.saturating_sub(tally.failed).max(1));
             let request = TestRequest {
                 protocol: nsh_testing::PROTOCOL,
                 bytecode_version: nsh_js::BYTECODE_VERSION.to_owned(),
                 files,
                 work_dir: work_dir.clone(),
-                filter,
+                filters,
+                only_tests,
+                bail: remaining_bail,
+                retry,
                 trace,
                 verbose: ui::verbose(),
                 page_host,
@@ -258,9 +380,17 @@ pub(crate) fn test(
                 ui_sets: crate::own_sets().to_vec(),
                 // On a host the test files run here, without the app's
                 // crates: what they import of them gets placeholders.
-                compile: compiler(release, tally.coverage.clone(), host.is_some()),
+                compile: compiler(
+                    release,
+                    tally.coverage.clone(),
+                    host.is_some(),
+                    reporter != Reporter::Json,
+                ),
                 work_dir: work_dir.clone(),
-                filter,
+                filters,
+                only_tests: None,
+                bail: bail_limit,
+                retry,
                 trace: trace.then(|| Arc::new(Mutex::new(Box::new(std::io::stdout()) as _))),
                 host,
                 target: host_target,
@@ -273,35 +403,73 @@ pub(crate) fn test(
                 jobs.or_else(|| std::thread::available_parallelism().ok())
                     .map_or(1, std::num::NonZeroUsize::get)
             };
-            run_files(&run, &files, jobs, &shown, &mut tally);
+            run_files(&run, &files, &only_tests, jobs, &shown, &mut tally);
             Ok(())
         }
     };
     crate::test_web::close();
+    if !steps_mode
+        && !tally.ran_files.is_empty()
+        && let Err(error) = failed::update(&work_dir, &app_dir, &tally.ran_files)
+    {
+        ui::error(format!(
+            "write {}: {error}",
+            ui::path(&failed::state_path(&work_dir))
+        ));
+    }
+    let elapsed = start.elapsed();
     let mut failed = tally.failed > 0;
     if let Some(report) = junit
-        && let Err(error) = std::fs::write(report, tally.junit(start.elapsed()))
+        && let Err(error) = std::fs::write(report, tally.junit(elapsed))
     {
         ui::error(format!("write {}: {error}", ui::path(report)));
         failed = true;
     }
-    let total = tally.passed + tally.failed + tally.skipped + tally.todo;
-    let mut counts = format!("{} passed, {} failed", tally.passed, tally.failed);
-    if tally.skipped > 0 {
-        counts.push_str(&format!(", {} skipped", tally.skipped));
-    }
-    if tally.todo > 0 {
-        counts.push_str(&format!(", {} todo", tally.todo));
-    }
-    let summary = format!(
-        "{total} {}: {counts} {}",
-        if total == 1 { "test" } else { "tests" },
-        ui::dim(format!("({})", ui::duration(start.elapsed())))
-    );
-    if tally.failed > 0 {
-        ui::error(summary);
-    } else {
-        ui::done(summary);
+    match reporter {
+        Reporter::Json => {
+            println!(
+                "{}",
+                reporter::json_report(&tally.counts(), &tally.files, elapsed)
+            );
+        }
+        Reporter::Default => {
+            if let Some(limit) = bail_limit
+                && tally.failed >= limit
+            {
+                ui::note(format!(
+                    "stopped early after {} {} (--bail {limit})",
+                    tally.failed,
+                    if tally.failed == 1 {
+                        "failure"
+                    } else {
+                        "failures"
+                    }
+                ));
+            }
+            let total = tally.passed + tally.failed + tally.skipped + tally.todo;
+            let passed_label = if tally.flaky > 0 {
+                format!("{} passed ({} flaky)", tally.passed, tally.flaky)
+            } else {
+                format!("{} passed", tally.passed)
+            };
+            let mut counts = format!("{passed_label}, {} failed", tally.failed);
+            if tally.skipped > 0 {
+                counts.push_str(&format!(", {} skipped", tally.skipped));
+            }
+            if tally.todo > 0 {
+                counts.push_str(&format!(", {} todo", tally.todo));
+            }
+            let summary = format!(
+                "{total} {}: {counts} {}",
+                if total == 1 { "test" } else { "tests" },
+                ui::dim(format!("({})", ui::duration(elapsed)))
+            );
+            if tally.failed > 0 {
+                ui::error(summary);
+            } else {
+                ui::done(summary);
+            }
+        }
     }
     if let Some(coverage) = &tally.coverage
         && let Err(error) = coverage.write()
@@ -323,33 +491,62 @@ pub(crate) fn test(
 fn run_files(
     run: &nsh_testing::TestRun,
     files: &[PathBuf],
+    only_tests: &HashMap<PathBuf, Vec<String>>,
     jobs: usize,
     shown: &dyn Fn(&Path) -> String,
     tally: &mut Tally,
 ) {
+    let bail = run.bail.map(|limit| BailCounter::new(limit, tally.failed));
+    let bailed = || bail.as_ref().is_some_and(BailCounter::is_reached);
     if jobs <= 1 || files.len() <= 1 {
         for file in files {
+            if bailed() {
+                break;
+            }
             let shown = shown(file);
-            let ran = nsh_testing::run_file(run, file, &mut |result| {
-                tally.show(&shown, result);
-            });
+            let mut file_run = run.clone();
+            file_run.only_tests = only_tests.get(file).cloned();
+            let mut report = |result: &TestResult| {
+                tally.show_file(file, &shown, result);
+            };
+            let ran = match &bail {
+                Some(counter) => counter.run_file(&file_run, file, &mut report),
+                None => nsh_testing::run_file(&file_run, file, &mut report),
+            };
             if let Err(e) = ran {
-                tally.failed(&shown, &e);
+                if let Some(counter) = &bail {
+                    counter.record_failure();
+                }
+                tally.failed_file(file, &shown, &e);
             }
         }
         return;
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
     let (done, ended) = std::sync::mpsc::channel();
+    let bail = bail.as_ref();
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(files.len()) {
             let done = done.clone();
             let next = &next;
             scope.spawn(move || {
                 loop {
-                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if bailed() {
+                        break;
+                    }
+                    let n = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = files.get(n) else { break };
-                    let ran = nsh_testing::run_file(run, file, &mut |_| {});
+                    let mut file_run = run.clone();
+                    file_run.only_tests = only_tests.get(file).cloned();
+                    let ran = match bail {
+                        Some(counter) => counter.run_file(&file_run, file, &mut |_| {}),
+                        None => nsh_testing::run_file(&file_run, file, &mut |_| {}),
+                    };
+                    if ran.is_err()
+                        && let Some(counter) = bail
+                    {
+                        counter.record_failure();
+                    }
                     if done.send((n, ran)).is_err() {
                         break;
                     }
@@ -362,12 +559,29 @@ fn run_files(
         for (n, ran) in ended {
             waiting.insert(n, ran);
             while let Some(ran) = waiting.remove(&shown_up_to) {
-                let shown = shown(&files[shown_up_to]);
+                let file = &files[shown_up_to];
+                let shown = shown(file);
                 match ran {
-                    Ok(results) => results.iter().for_each(|r| tally.show(&shown, r)),
-                    Err(e) => tally.failed(&shown, &e),
+                    Ok(results) => results
+                        .iter()
+                        .for_each(|r| tally.show_file(file, &shown, r)),
+                    Err(e) => tally.failed_file(file, &shown, &e),
                 }
                 shown_up_to += 1;
+            }
+        }
+        // If workers stopped early due to `--bail`, drain any completed files
+        // beyond a skipped index in order.
+        let mut remaining: Vec<_> = waiting.into_iter().collect();
+        remaining.sort_by_key(|(n, _)| *n);
+        for (n, ran) in remaining {
+            let file = &files[n];
+            let shown = shown(file);
+            match ran {
+                Ok(results) => results
+                    .iter()
+                    .for_each(|r| tally.show_file(file, &shown, r)),
+                Err(e) => tally.failed_file(file, &shown, &e),
             }
         }
     });
@@ -376,28 +590,57 @@ fn run_files(
 /// How the tests ended so far, by file.
 #[derive(Default)]
 struct Tally {
+    reporter: Reporter,
     passed: usize,
+    flaky: usize,
     failed: usize,
     skipped: usize,
     todo: usize,
     /// The files shown, in order, with their results, or why one could not
     /// run.
     files: Vec<(String, Vec<TestResult>, Option<String>)>,
+    /// Real test files that ran in this invocation (canonical path, results,
+    /// file-level error), used to update `.nsh/test/last-failed.json`.
+    ran_files: Vec<(PathBuf, Vec<TestResult>, Option<String>)>,
     coverage: Option<Coverage>,
 }
 
 impl Tally {
+    fn counts(&self) -> reporter::SummaryCounts {
+        reporter::SummaryCounts {
+            passed: self.passed,
+            failed: self.failed,
+            skipped: self.skipped,
+            todo: self.todo,
+            flaky: self.flaky,
+        }
+    }
+
     /// Shows how a test of the file shown as `file` ended, and counts it.
     fn show(&mut self, file: &str, result: &TestResult) {
-        show(file, result);
+        if self.reporter != Reporter::Json {
+            show(file, result);
+        }
         self.count(file, result);
+    }
+
+    /// Shows how a test of `path` (displayed as `shown`) ended, counts it, and
+    /// records it for `.nsh/test/last-failed.json`.
+    fn show_file(&mut self, path: &Path, shown: &str, result: &TestResult) {
+        self.show(shown, result);
+        self.ran_file(path).1.push(result.clone());
     }
 
     /// Counts how a test of the file shown as `file` ended, without showing
     /// it.
     fn count(&mut self, file: &str, result: &TestResult) {
         match result.status {
-            TestStatus::Passed => self.passed += 1,
+            TestStatus::Passed => {
+                self.passed += 1;
+                if result.attempts > 1 {
+                    self.flaky += 1;
+                }
+            }
             TestStatus::Skipped => self.skipped += 1,
             TestStatus::Todo => self.todo += 1,
             TestStatus::Failed => self.failed += 1,
@@ -408,8 +651,16 @@ impl Tally {
     /// The test file shown as `file` could not run: it counts as a failure.
     fn failed(&mut self, file: &str, message: &str) {
         self.failed += 1;
-        ui::error(format!("{file}: {message}"));
+        if self.reporter != Reporter::Json {
+            ui::error(format!("{file}: {message}"));
+        }
         self.file(file).2 = Some(message.to_owned());
+    }
+
+    /// Records a file-level failure for `path` (displayed as `shown`).
+    fn failed_file(&mut self, path: &Path, shown: &str, message: &str) {
+        self.failed(shown, message);
+        self.ran_file(path).2 = Some(message.to_owned());
     }
 
     fn file(&mut self, file: &str) -> &mut (String, Vec<TestResult>, Option<String>) {
@@ -421,6 +672,17 @@ impl Tally {
             }
         };
         &mut self.files[at]
+    }
+
+    fn ran_file(&mut self, path: &Path) -> &mut (PathBuf, Vec<TestResult>, Option<String>) {
+        let at = match self.ran_files.iter().position(|(f, ..)| f == path) {
+            Some(at) => at,
+            None => {
+                self.ran_files.push((path.to_path_buf(), Vec::new(), None));
+                self.ran_files.len() - 1
+            }
+        };
+        &mut self.ran_files[at]
     }
 
     /// The results as a JUnit XML report: a `testsuite` per file, a
@@ -460,6 +722,12 @@ impl Tally {
                     xml(&result.name),
                     seconds(result.elapsed)
                 );
+                if result.attempts > 1 {
+                    let _ = write!(suites, " attempts=\"{}\"", result.attempts);
+                    if result.status == TestStatus::Passed {
+                        suites.push_str(" flaky=\"true\"");
+                    }
+                }
                 match (&result.status, &result.failure) {
                     (TestStatus::Skipped, _) => {
                         suites.push_str(">\n      <skipped/>\n    </testcase>\n")
@@ -539,7 +807,7 @@ enum Said {
         message: String,
     },
     Plain(String),
-    Result(PathBuf, TestResult),
+    Result(PathBuf, Box<TestResult>),
     Failed(PathBuf, String),
     Coverage(CoverageSnapshot),
 }
@@ -553,8 +821,14 @@ impl Said {
                 message,
             } => logger::forward(level, &target, &message),
             Said::Plain(line) => ui::plain(line),
-            Said::Result(file, result) => tally.show(&shown(&file), &result),
-            Said::Failed(file, message) => tally.failed(&shown(&file), &message),
+            Said::Result(file, result) => tally.show_file(&file, &shown(&file), &result),
+            Said::Failed(file, message) => {
+                if file.as_os_str().is_empty() {
+                    tally.failed(&shown(&file), &message);
+                } else {
+                    tally.failed_file(&file, &shown(&file), &message);
+                }
+            }
             Said::Coverage(snapshot) => {
                 if let Some(coverage) = &tally.coverage {
                     coverage.merge(snapshot);
@@ -605,6 +879,7 @@ fn in_runners(
     tally: &mut Tally,
 ) -> anyhow::Result<()> {
     let runner = app.test_runner()?;
+    let announce = tally.reporter != Reporter::Json;
     let build_dir = RunnerBuildDir::new(&request.work_dir);
     // The entries the runners ask for are numbered across the run: they
     // share its build directory.
@@ -616,31 +891,65 @@ fn in_runners(
             build_dir.path(),
             &builds,
             release,
+            announce,
             &mut |said| {
                 said.show(shown, tally);
             },
         );
     }
     let files = &request.files;
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
+    let failure_count = Arc::new(AtomicUsize::new(0));
+    let bail_limit = request.bail;
+    let bailed = || bail_limit.is_some_and(|limit| failure_count.load(Ordering::Acquire) >= limit);
     let (done, ended) = std::sync::mpsc::channel();
     let mut failure = None;
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(files.len()) {
             let done = done.clone();
+            let failure_count = failure_count.clone();
             let (next, builds, runner, build_dir) = (&next, &builds, &runner, build_dir.path());
             scope.spawn(move || {
                 loop {
-                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if bailed() {
+                        break;
+                    }
+                    let n = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = files.get(n) else { break };
+                    let mut only_tests = HashMap::new();
+                    if let Some(names) = request.only_tests.get(file) {
+                        only_tests.insert(file.clone(), names.clone());
+                    }
+                    let remaining_bail = bail_limit.map(|limit| {
+                        limit
+                            .saturating_sub(failure_count.load(Ordering::Acquire))
+                            .max(1)
+                    });
                     let one = TestRequest {
                         files: vec![file.clone()],
+                        only_tests,
+                        bail: remaining_bail,
                         ..request.clone()
                     };
                     let mut said = Vec::new();
-                    let ran = in_runner(runner, &one, build_dir, builds, release, &mut |s| {
-                        said.push(s)
-                    });
+                    let ran = in_runner(
+                        runner,
+                        &one,
+                        build_dir,
+                        builds,
+                        release,
+                        announce,
+                        &mut |s| {
+                            let is_fail = matches!(
+                                &s,
+                                Said::Result(_, r) if r.status == TestStatus::Failed
+                            ) || matches!(&s, Said::Failed(..));
+                            if is_fail {
+                                failure_count.fetch_add(1, Ordering::AcqRel);
+                            }
+                            said.push(s);
+                        },
+                    );
                     if done.send((n, said, ran)).is_err() {
                         break;
                     }
@@ -660,6 +969,14 @@ fn in_runners(
                 shown_up_to += 1;
             }
         }
+        let mut remaining: Vec<_> = waiting.into_iter().collect();
+        remaining.sort_by_key(|(n, _)| *n);
+        for (_, (said, ran)) in remaining {
+            said.into_iter().for_each(|s| s.show(shown, tally));
+            if let Err(e) = ran {
+                failure.get_or_insert(e);
+            }
+        }
     });
     failure.map_or(Ok(()), Err)
 }
@@ -667,12 +984,14 @@ fn in_runners(
 /// Runs `request` in the runner process `runner`: builds the entries it
 /// asks for, numbered by `builds`, and hands `said` its results and its
 /// log.
+#[allow(clippy::too_many_arguments)]
 fn in_runner(
     runner: &Path,
     request: &TestRequest,
     build_dir: &Path,
     builds: &std::sync::atomic::AtomicUsize,
     release: bool,
+    announce: bool,
     said: &mut dyn FnMut(Said),
 ) -> anyhow::Result<()> {
     let mut child = Command::new(runner)
@@ -703,12 +1022,15 @@ fn in_runner(
                     build_dir,
                     n,
                     release,
+                    announce,
                     request.coverage_root.as_deref(),
                 );
                 writeln!(input, "{}", serde_json::to_string(&reply)?)
                     .context("answer the runner")?;
             }
-            Some(RunnerMessage::Result { file, result }) => said(Said::Result(file, result)),
+            Some(RunnerMessage::Result { file, result }) => {
+                said(Said::Result(file, Box::new(result)))
+            }
             Some(RunnerMessage::Failed { file, message }) => said(Said::Failed(file, message)),
             Some(RunnerMessage::Coverage { snapshot }) => said(Said::Coverage(snapshot)),
             None => said(Said::Plain(line)),
@@ -732,6 +1054,7 @@ fn build_for_runner(
     build_dir: &Path,
     n: usize,
     release: bool,
+    announce: bool,
     coverage_root: Option<&Path>,
 ) -> Reply {
     let built = (|| -> anyhow::Result<Reply> {
@@ -743,7 +1066,7 @@ fn build_for_runner(
                 if crate::rust_app::is_root(&entry) {
                     return Ok(Reply::Root);
                 }
-                bytecode_of(&entry, &crate::ui_sets(), true, release, coverage_root)?
+                bytecode_of(&entry, &crate::ui_sets(), announce, release, coverage_root)?
             }
         };
         std::fs::create_dir_all(build_dir).with_context(|| format!("{}", build_dir.display()))?;
@@ -876,11 +1199,26 @@ fn show(file: &str, result: &TestResult) {
         }
         (_, Some(failure)) => failure,
         (_, None) => {
-            ui::done(line);
+            if result.attempts > 1 {
+                ui::done(format!(
+                    "{line} {}",
+                    ui::yellow(format!("(flaky, attempt {})", result.attempts))
+                ));
+            } else {
+                ui::done(line);
+            }
             return;
         }
     };
-    ui::plain(format!("{} {line}", ui::red("✗")));
+    if result.attempts > 1 {
+        ui::plain(format!(
+            "{} {line} {}",
+            ui::red("✗"),
+            ui::dim(format!("({} attempts)", result.attempts))
+        ));
+    } else {
+        ui::plain(format!("{} {line}", ui::red("✗")));
+    }
     for text in failure.message.lines() {
         ui::detail(format!("  {text}"));
     }
@@ -914,13 +1252,13 @@ fn screen_limit() -> Option<usize> {
 /// ran, under the file of its test target.
 /// A run that fails with no test failing (the tests do not build, a test
 /// binary crashed) counts as a failure of the crate, with cargo's output.
-fn cargo_test(krate: &AppCrate, filter: Option<&str>, release: bool, tally: &mut Tally) {
+fn cargo_test(krate: &AppCrate, filters: &[String], release: bool, tally: &mut Tally) {
     let step = ui::Step::start(format!(
         "testing {}{}",
         krate.package(),
         if release { " (release build)" } else { "" }
     ));
-    let mut cmd = cargo_test_command(krate, filter, release);
+    let mut cmd = cargo_test_command(krate, filters, release);
     let ran = ui::capture_all(&mut cmd, |line| {
         let line = line.trim_start();
         if let Some(rest) = line.strip_prefix("Compiling ") {
@@ -957,15 +1295,15 @@ fn cargo_test(krate: &AppCrate, filter: Option<&str>, release: bool, tally: &mut
     }
 }
 
-/// The `cargo test` command for `krate`, with `--release` and `filter` when
+/// The `cargo test` command for `krate`, with `--release` and `filters` when
 /// given.
-fn cargo_test_command(krate: &AppCrate, filter: Option<&str>, release: bool) -> Command {
+fn cargo_test_command(krate: &AppCrate, filters: &[String], release: bool) -> Command {
     let mut cmd = krate.cargo("test");
     cmd.arg("--no-fail-fast").env("CARGO_TERM_COLOR", "never");
     if release {
         cmd.arg("--release");
     }
-    if let Some(filter) = filter {
+    for filter in filters {
         cmd.arg(filter);
     }
     cmd
@@ -1031,11 +1369,8 @@ fn cargo_test_results(
                 o if o.starts_with("ignored") => TestStatus::Skipped,
                 _ => continue,
             };
-            let failure = (status == TestStatus::Failed).then(|| nsh_testing::Failure {
-                message: "failed".to_owned(),
-                stack: None,
-                screen: None,
-            });
+            let failure =
+                (status == TestStatus::Failed).then(|| nsh_testing::Failure::new("failed"));
             results.push(TestResult::new(
                 name,
                 std::time::Duration::ZERO,
@@ -1047,6 +1382,38 @@ fn cargo_test_results(
     attach(&mut targets, &mut failure);
     targets.retain(|(_, results)| !results.is_empty());
     targets
+}
+
+/// Resolves the shared app entry for one or more `paths` passed to `nsh test`.
+pub(crate) fn app_entry_for_paths(paths: &[PathBuf]) -> anyhow::Result<PathBuf> {
+    let Some((first, rest)) = paths.split_first() else {
+        bail!("at least one path is required");
+    };
+    if rest.is_empty() {
+        return app_entry(first);
+    }
+    for path in paths {
+        if !path.is_dir() && !is_test_file(path) {
+            bail!(
+                "{}: cannot mix an app entry with multiple paths; pass test files or directories, or a single app entry",
+                ui::path(path)
+            );
+        }
+    }
+    let first_entry = app_entry(first)?;
+    let first_dir = nsh_bundler::app_dir::app_dir_of(&first_entry);
+    for path in rest {
+        let other_entry = app_entry(path)?;
+        let other_dir = nsh_bundler::app_dir::app_dir_of(&other_entry);
+        if other_dir != first_dir {
+            bail!(
+                "all paths passed to `nsh test` must belong to the same app ({} vs {})",
+                ui::path(&first_dir),
+                ui::path(&other_dir)
+            );
+        }
+    }
+    Ok(first_entry)
 }
 
 /// The entry of the app `path` is part of: a directory's, a test file's
@@ -1159,7 +1526,12 @@ fn steps_file(work_dir: &Path, entry: &Path, attached: bool) -> anyhow::Result<P
 /// Builds the apps tests open against the UI sets this command line
 /// serves (each entry once), and the entries made for test files against
 /// them and `nsh/test`, in this process.
-fn compiler(release: bool, coverage: Option<Coverage>, placeholders: bool) -> nsh_testing::Compile {
+fn compiler(
+    release: bool,
+    coverage: Option<Coverage>,
+    placeholders: bool,
+    announce: bool,
+) -> nsh_testing::Compile {
     let placeholders = if placeholders {
         native_placeholders(&crate::ui_sets())
     } else {
@@ -1169,34 +1541,38 @@ fn compiler(release: bool, coverage: Option<Coverage>, placeholders: bool) -> ns
     let coverage_sink = coverage.as_ref().map(Coverage::sink);
     Arc::new(move |entry: &Path, kind: Entry| {
         let coverage_root = coverage.as_ref().map(|coverage| coverage.root.as_path());
-        let (bytecode, map, capabilities, links, main_window, application, asset_root) = match kind
-        {
-            Entry::App => {
-                let entry =
-                    crate::entry::resolve(entry).map_err(|e| crate::ui::with_details(&e))?;
-                let cached = built
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&entry)
-                    .cloned();
-                match cached {
-                    Some(built) => built,
-                    None => {
-                        let out =
-                            bytecode_of(&entry, &crate::ui_sets(), true, release, coverage_root)
-                                .map_err(|e| crate::ui::with_details(&e))?;
-                        built
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(entry, out.clone());
-                        out
+        let (bytecode, map, capabilities, links, main_window, application, asset_root) =
+            match kind {
+                Entry::App => {
+                    let entry =
+                        crate::entry::resolve(entry).map_err(|e| crate::ui::with_details(&e))?;
+                    let cached = built
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&entry)
+                        .cloned();
+                    match cached {
+                        Some(built) => built,
+                        None => {
+                            let out = bytecode_of(
+                                &entry,
+                                &crate::ui_sets(),
+                                announce,
+                                release,
+                                coverage_root,
+                            )
+                            .map_err(|e| crate::ui::with_details(&e))?;
+                            built
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(entry, out.clone());
+                            out
+                        }
                     }
                 }
-            }
-            Entry::TestFile => {
-                test_file_bytecode(entry, coverage_root).map_err(|e| crate::ui::with_details(&e))?
-            }
-        };
+                Entry::TestFile => test_file_bytecode(entry, coverage_root)
+                    .map_err(|e| crate::ui::with_details(&e))?,
+            };
         // SAFETY: compiled just now by this runtime.
         let mut bundle = unsafe { Bundle::bytecode(bytecode) };
         if matches!(kind, Entry::TestFile) {
@@ -1416,13 +1792,18 @@ test src/lib.rs - App (line 3) ... ok
         let file = dir.join("App.test.tsx");
         std::fs::write(&file, "").unwrap();
         let err = test(
-            &file,
+            &[file],
             &dir.join("App.tsx"),
+            Vec::new(),
+            false,
+            None,
+            0,
             None,
             false,
             false,
             false,
             false,
+            Reporter::Default,
             None,
             None,
             None,
@@ -1430,6 +1811,7 @@ test src/lib.rs - App (line 3) ... ok
             None,
             Some("iPhone 16"),
             None,
+            false,
             false,
             None,
         )
@@ -1538,7 +1920,7 @@ test src/lib.rs - App (line 3) ... ok
         )
         .unwrap();
         std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
-        let built = compiler(false, None, false)(&dir.join("App.tsx"), Entry::App);
+        let built = compiler(false, None, false, true)(&dir.join("App.tsx"), Entry::App);
         std::fs::remove_dir_all(&dir).unwrap();
         match built {
             Ok(Built::Js { bundle, .. }) => {
@@ -1634,18 +2016,20 @@ test src/lib.rs - App (line 3) ... ok
     #[test]
     fn cargo_test_command_passes_release_flag_when_requested() {
         let krate = AppCrate::new("app-native".into(), PathBuf::from("/app/native"));
-        let args = |filter: Option<&str>, release: bool| -> Vec<String> {
-            cargo_test_command(&krate, filter, release)
+        let args = |filters: &[&str], release: bool| -> Vec<String> {
+            let owned: Vec<String> = filters.iter().map(|s| (*s).to_owned()).collect();
+            cargo_test_command(&krate, &owned, release)
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect()
         };
-        assert!(!args(None, false).iter().any(|a| a == "--release"));
-        assert!(args(None, true).iter().any(|a| a == "--release"));
-        let filtered = args(Some("adds"), true);
+        assert!(!args(&[], false).iter().any(|a| a == "--release"));
+        assert!(args(&[], true).iter().any(|a| a == "--release"));
+        let filtered = args(&["adds", "removes"], true);
         let release_at = filtered.iter().position(|a| a == "--release").unwrap();
-        let filter_at = filtered.iter().position(|a| a == "adds").unwrap();
-        assert!(release_at < filter_at, "{filtered:?}");
+        let adds_at = filtered.iter().position(|a| a == "adds").unwrap();
+        let removes_at = filtered.iter().position(|a| a == "removes").unwrap();
+        assert!(release_at < adds_at && adds_at < removes_at, "{filtered:?}");
     }
 
     #[test]
@@ -1692,8 +2076,8 @@ test src/lib.rs - App (line 3) ... ok
         let second_path = second.path().to_path_buf();
 
         let (first_bc, second_bc) = match (
-            build_for_runner(&entry, Entry::App, first.path(), 1, false, None),
-            build_for_runner(&entry, Entry::App, second.path(), 1, false, None),
+            build_for_runner(&entry, Entry::App, first.path(), 1, false, true, None),
+            build_for_runner(&entry, Entry::App, second.path(), 1, false, true, None),
         ) {
             (Reply::Js { bytecode: a, .. }, Reply::Js { bytecode: b, .. }) => (a, b),
             other => panic!("expected Reply::Js for both runs, got {other:?}"),
@@ -1709,6 +2093,454 @@ test src/lib.rs - App (line 3) ... ok
         drop(second);
         assert!(!second_path.exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn junit_reports_attempts_and_flaky_passes() {
+        let result =
+            |json: serde_json::Value| -> TestResult { serde_json::from_value(json).unwrap() };
+        let elapsed = serde_json::json!({ "secs": 0, "nanos": 100_000_000 });
+        let mut tally = Tally::default();
+        tally.show(
+            "App.test.tsx",
+            &result(serde_json::json!({
+                "name": "flaky test",
+                "elapsed": elapsed,
+                "status": "Passed",
+                "failure": null,
+                "attempts": 2,
+            })),
+        );
+        tally.show(
+            "App.test.tsx",
+            &result(serde_json::json!({
+                "name": "retried fail",
+                "elapsed": elapsed,
+                "status": "Failed",
+                "failure": { "message": "still broken" },
+                "attempts": 3,
+            })),
+        );
+        assert_eq!((tally.passed, tally.flaky, tally.failed), (1, 1, 1));
+        let report = tally.junit(std::time::Duration::from_millis(200));
+        assert!(
+            report.contains(
+                r#"<testcase classname="App.test.tsx" name="flaky test" time="0.100" attempts="2" flaky="true"/>"#
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                r#"<testcase classname="App.test.tsx" name="retried fail" time="0.100" attempts="3">"#
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn app_entry_for_paths_validates_multiple_paths() {
+        let root =
+            std::env::temp_dir().join(format!("nsh-test-multi-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app_a = root.join("app-a");
+        let app_b = root.join("app-b");
+        for path in [
+            app_a.join("App.tsx"),
+            app_a.join("A.test.ts"),
+            app_a.join("sub/B.test.ts"),
+            app_b.join("App.tsx"),
+            app_b.join("C.test.ts"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+        }
+        let app_a = dunce::canonicalize(&app_a).unwrap();
+        let app_b = dunce::canonicalize(&app_b).unwrap();
+
+        // Multiple files/dirs in the same app resolve to its entry.
+        let entry =
+            app_entry_for_paths(&[app_a.join("A.test.ts"), app_a.join("sub/B.test.ts")]).unwrap();
+        assert_eq!(entry, app_a.join("App.tsx"));
+
+        // Mixing an app entry with multiple paths is rejected.
+        let err = app_entry_for_paths(&[app_a.join("App.tsx"), app_a.join("A.test.ts")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot mix an app entry"), "{err}");
+
+        // Paths belonging to different apps are rejected.
+        let err = app_entry_for_paths(&[app_a.join("A.test.ts"), app_b.join("C.test.ts")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("same app"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_failed_and_multi_path_end_to_end() {
+        let root =
+            std::env::temp_dir().join(format!("nsh-test-only-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nsh.json"), "{}").unwrap();
+        std::fs::write(root.join("App.tsx"), "export {};\n").unwrap();
+        let a = root.join("A.test.ts");
+        let b = root.join("B.test.ts");
+        std::fs::write(
+            &a,
+            r#"import { expect, test } from "nsh/test";
+test("passes", () => { expect(1).toBe(1); });
+test("fails first", () => { throw new Error("nope"); });
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            r#"import { expect, test } from "nsh/test";
+test("b passes", () => { expect(2).toBe(2); });
+"#,
+        )
+        .unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
+        let entry = root.join("App.tsx");
+        let a = dunce::canonicalize(&a).unwrap();
+        let b = dunce::canonicalize(&b).unwrap();
+        let state_file = root.join(".nsh/test/last-failed.json");
+
+        // 1. Multi-path run (passing both files explicitly, with a duplicate): fails on A::fails first.
+        let code = test(
+            &[a.clone(), b.clone(), a.clone()],
+            &entry,
+            Vec::new(),
+            false,
+            None,
+            0,
+            None,
+            false,
+            false,
+            false,
+            false,
+            Reporter::Default,
+            None,
+            std::num::NonZeroUsize::new(1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(state_file.is_file());
+        let saved: failed::LastFailed =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(
+            saved.failures,
+            vec![failed::FailedTest {
+                file: "A.test.ts".into(),
+                test: Some("fails first".into()),
+            }]
+        );
+
+        // 2. Fix A::fails first and break A::passes (which should NOT run under --only-failed!).
+        std::fs::write(
+            &a,
+            r#"import { expect, test } from "nsh/test";
+test("passes", () => { throw new Error("should not run under --only-failed"); });
+test("fails first", () => { expect(1).toBe(1); });
+"#,
+        )
+        .unwrap();
+        let code = test(
+            std::slice::from_ref(&root),
+            &entry,
+            Vec::new(),
+            true,
+            None,
+            0,
+            None,
+            false,
+            false,
+            false,
+            false,
+            Reporter::Default,
+            None,
+            std::num::NonZeroUsize::new(1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        // last-failed.json is cleared once all previously failed tests pass.
+        assert!(!state_file.exists());
+
+        // 3. Running --only-failed with no recorded failures succeeds cleanly.
+        let code = test(
+            std::slice::from_ref(&root),
+            &entry,
+            Vec::new(),
+            true,
+            None,
+            0,
+            None,
+            false,
+            false,
+            false,
+            false,
+            Reporter::Default,
+            None,
+            std::num::NonZeroUsize::new(1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_run_files_bails_across_workers() {
+        let root = std::env::temp_dir().join(format!("nsh-test-bail-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nsh.json"), "{}").unwrap();
+        std::fs::write(root.join("App.tsx"), "export {};\n").unwrap();
+        let mut files = Vec::new();
+        for i in 0..8 {
+            let f = root.join(format!("T{i:02}.test.ts"));
+            std::fs::write(
+                &f,
+                format!(
+                    r#"import {{ test }} from "nsh/test";
+test("fail {i}", () => {{ throw new Error("boom {i}"); }});
+"#
+                ),
+            )
+            .unwrap();
+            files.push(dunce::canonicalize(&f).unwrap());
+        }
+        let root = dunce::canonicalize(&root).unwrap();
+        let run = TestRun {
+            ui_sets: crate::own_sets().to_vec(),
+            compile: compiler(false, None, false, true),
+            work_dir: root.join(".nsh/test"),
+            filters: Vec::new(),
+            only_tests: None,
+            bail: Some(1),
+            retry: 0,
+            trace: None,
+            host: None,
+            target: None,
+            page_host: None,
+        };
+        let mut tally = Tally::default();
+        run_files(
+            &run,
+            &files,
+            &HashMap::new(),
+            2,
+            &|p| p.file_name().unwrap().to_string_lossy().into_owned(),
+            &mut tally,
+        );
+        // With 2 workers and --bail 1 across 8 failing files, at most the 2
+        // initially dispatched files can run; the remaining 6 are skipped.
+        assert!(
+            tally.ran_files.len() <= 2 && tally.failed >= 1,
+            "expected <= 2 files run with 2 workers and --bail 1, got {} files ({} failed)",
+            tally.ran_files.len(),
+            tally.failed
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn json_reporter_rejects_trace_flag() {
+        let err = test(
+            &[PathBuf::from("App.test.ts")],
+            Path::new("App.tsx"),
+            Vec::new(),
+            false,
+            None,
+            0,
+            None,
+            false,
+            false,
+            true,
+            false,
+            Reporter::Json,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--reporter json") && err.to_string().contains("--trace"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn json_reporter_reports_test_fails_and_to_be_close_to() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-test-json-fails-close-to-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nsh.json"), "{}").unwrap();
+        std::fs::write(root.join("App.tsx"), "export {};\n").unwrap();
+        let file = root.join("FailsAndCloseTo.test.ts");
+        std::fs::write(
+            &file,
+            r#"import { expect, test } from "nsh/test";
+
+test("toBeCloseTo passes", () => {
+  expect(0.1 + 0.2).toBeCloseTo(0.3);
+});
+
+test.fails("expected failure passes", () => {
+  throw new Error("boom");
+});
+
+test.fails("unexpected pass fails", () => {
+  expect(1).toBe(1);
+});
+"#,
+        )
+        .unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
+        let file = dunce::canonicalize(&file).unwrap();
+        let run = TestRun {
+            ui_sets: crate::own_sets().to_vec(),
+            compile: compiler(false, None, false, true),
+            work_dir: root.join(".nsh/test"),
+            filters: Vec::new(),
+            only_tests: None,
+            bail: None,
+            retry: 0,
+            trace: None,
+            host: None,
+            target: None,
+            page_host: None,
+        };
+        let mut tally = Tally {
+            reporter: Reporter::Json,
+            ..Default::default()
+        };
+        run_files(
+            &run,
+            &[file],
+            &HashMap::new(),
+            1,
+            &|p| p.file_name().unwrap().to_string_lossy().into_owned(),
+            &mut tally,
+        );
+        let json = reporter::json_report(
+            &tally.counts(),
+            &tally.files,
+            std::time::Duration::from_millis(5),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["summary"]["passed"], 2);
+        assert_eq!(parsed["summary"]["failed"], 1);
+        assert_eq!(parsed["summary"]["skipped"], 0);
+        let tests = parsed["files"][0]["tests"].as_array().unwrap();
+        let summary: Vec<(&str, &str)> = tests
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("toBeCloseTo passes", "passed"),
+                ("expected failure passes", "passed"),
+                ("unexpected pass fails", "failed"),
+            ]
+        );
+        assert_eq!(
+            tests[2]["failure"]["message"],
+            "expected test to fail, but it passed"
+        );
+    }
+
+    #[test]
+    fn cli_filters_are_literal_substrings() {
+        let root = std::env::temp_dir().join(format!("nsh-test-filter-lit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nsh.json"), "{}").unwrap();
+        let entry = root.join("App.tsx");
+        std::fs::write(&entry, "export {};\n").unwrap();
+        let file = root.join("Filter.test.ts");
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+
+test("/settings/save", () => {});
+test("a.b", () => {});
+test("axb", () => { throw new Error("should not match literal a.b"); });
+"#,
+        )
+        .unwrap();
+        let junit = root.join("report.xml");
+        let root = dunce::canonicalize(&root).unwrap();
+        let code = test(
+            &[root.join("Filter.test.ts")],
+            &root.join("App.tsx"),
+            vec!["/settings/save".into(), "a.b".into()],
+            false,
+            None,
+            0,
+            None,
+            false,
+            false,
+            false,
+            false,
+            Reporter::Default,
+            Some(&junit),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let xml = std::fs::read_to_string(&junit).unwrap();
+        assert!(xml.contains("tests=\"2\" failures=\"0\""), "{xml}");
+        assert!(xml.contains("/settings/save"), "{xml}");
+        assert!(xml.contains("a.b"), "{xml}");
+        assert!(!xml.contains("axb"), "{xml}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

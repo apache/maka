@@ -110,7 +110,7 @@ function Fixture() {
     sessionGroups: () => [],
     sessionGroupsLoaded: () => true,
     sessionGroupsError: () => '',
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     projectError: () => '',
     setScope() {},
     setFilter() {},

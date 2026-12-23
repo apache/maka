@@ -16,9 +16,9 @@
 //! with the content laid out below it; it is kept above the content. The
 //! other header items (the native header's slots on iOS and Android) stay
 //! hidden. Under the app's content each screen has an opaque backdrop in
-//! the window's color, so a screen sliding over another hides it; a page
-//! with `contentBackground={false}` has none (its backdrop is laid out empty), and
-//! what is under the stack shows through it.
+//! the theme's `background` color over the window color, so a screen
+//! sliding over another hides it. With `contentBackground={false}` the
+//! backdrop is laid out empty and what is under the stack shows through.
 //!
 //! Going back (Escape, Alt+Left, the Back key, the mouse's back button;
 //! Escape in a focused text field or page only leaves it, unless it is in
@@ -54,12 +54,13 @@ use gtk4::{self as gtk, gdk, glib, graphene, gsk, prelude::*, subclass::prelude:
 use nsh_core::{
     Bounds, EdgeInsets, EventKind, EventPayload, ModalAnimation, ModalConfig, NodeId, PayloadValue,
     Point, Points, ROOT_ID, ScreenAnimation, ScreenConfig, Size, ViewKind,
+    color::rgb,
+    element::AdaptiveColor,
     navigation::{
         Back, Reported, Stack, Tick, Transitions, back_target, innermost, insets_payload,
         modal_in_offset, modal_out_offset, pop_offsets, push_offsets, transition_payload,
     },
 };
-use nsh_engine::ColorScheme;
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -67,14 +68,15 @@ use crate::{
     view::NshView,
 };
 
-/// The window's color (libadwaita's), under a screen's content, so a screen
-/// moving over another hides it.
-fn window_color(dark: bool) -> gdk::RGBA {
-    if dark {
-        gdk::RGBA::new(0.141, 0.141, 0.141, 1.0)
+/// Even a translucent theme background must hide the page sliding underneath.
+/// Composite it over the same libadwaita color used without a background.
+fn window_color(background: AdaptiveColor, dark: bool) -> gdk::RGBA {
+    let (base, color) = if dark {
+        (rgb(0x242424), background.dark)
     } else {
-        gdk::RGBA::new(0.98, 0.98, 0.98, 1.0)
-    }
+        (rgb(0xfafafa), background.light)
+    };
+    crate::decor::rgba(base.blend(color.into()).into())
 }
 
 mod imp {
@@ -377,17 +379,13 @@ pub(crate) struct Nav {
     transitions: Transitions<Motion>,
     ticking: bool,
     keys_installed: bool,
-    /// The appearance the screens' backgrounds have.
-    dark: Option<bool>,
+    /// The surface's theme background, transparent when the theme omits it.
+    background: AdaptiveColor,
     /// How pages and dialogs come and go through a shader, by node.
     shaders: FxHashMap<NodeId, nsh_core::NavShader>,
     /// Pages and dialogs with a shader deleted in this batch: their shaders
     /// go at its end, once their leave in it went through them.
     deleted: Vec<NodeId>,
-}
-
-fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
@@ -532,8 +530,9 @@ fn keep_last(parent: &impl IsA<gtk::Widget>, tail: &[gtk::Widget]) {
 }
 
 impl ScreenNav {
-    fn new(view: &NshView) -> Self {
+    fn new(view: &NshView, color: gdk::RGBA) -> Self {
         let backdrop = Layer::new();
+        backdrop.set_fill(Some(color));
         // First, under the app's content.
         backdrop.insert_after(view, None::<&gtk::Widget>);
         ScreenNav {
@@ -557,11 +556,6 @@ impl ScreenNav {
         let id = self.view.id();
         let size = f.size;
         report(surface, id, &mut self.reported, size, insets);
-    }
-
-    /// Gives the background the window's color in the appearance `dark`.
-    fn style(&self, dark: bool) {
-        self.backdrop.set_fill(Some(window_color(dark)));
     }
 
     /// Places the background, and shows the `header` item (where the core
@@ -619,10 +613,29 @@ impl Nav {
         };
     }
 
-    fn screen(&mut self, view: &NshView) -> &mut ScreenNav {
-        self.screens
-            .entry(view.id())
-            .or_insert_with(|| ScreenNav::new(view))
+    fn screen(&mut self, surface: &Surface, view: &NshView) -> &mut ScreenNav {
+        self.screens.entry(view.id()).or_insert_with(|| {
+            ScreenNav::new(
+                view,
+                window_color(self.background, crate::window::main_dark(surface)),
+            )
+        })
+    }
+
+    /// A theme change also reaches pages already in the stack.
+    pub(crate) fn set_background(&mut self, surface: &Surface, background: AdaptiveColor) {
+        if self.background != background {
+            self.background = background;
+            self.refresh_background(surface);
+        }
+    }
+
+    /// A color scheme change can leave the tree unchanged, with no mount batch.
+    pub(crate) fn refresh_background(&self, surface: &Surface) {
+        let color = window_color(self.background, crate::window::main_dark(surface));
+        for screen in self.screens.values() {
+            screen.backdrop.set_fill(Some(color));
+        }
     }
 
     /// Whether a transition runs.
@@ -870,7 +883,6 @@ impl Nav {
     /// Shows the app's screens of `stack` after a batch changed them.
     fn reconcile(&mut self, surface: &Rc<Surface>, stack_id: NodeId) {
         self.finish(surface, |m| m.stack() == Some(stack_id));
-        let dark = dark(surface);
         let Some(st) = self.stacks.get_mut(&stack_id) else {
             return;
         };
@@ -918,9 +930,8 @@ impl Nav {
         }
         for &id in &desired {
             let Some(view) = find(id) else { continue };
-            let s = self.screen(&view);
+            let s = self.screen(surface, &view);
             if !prev.contains(&id) {
-                s.style(dark);
                 s.report(surface, &stack);
             }
         }
@@ -1308,7 +1319,8 @@ impl Nav {
     }
 
     /// Keeps the presented modals (and those leaving) over the app's
-    /// views.
+    /// views, and the system's alerts over them: an alert shown from a
+    /// dialog is the newest thing in its window.
     fn raise_modals(&self, surface: &Surface) {
         // Per window: the root view each shows in.
         let mut tails: Vec<(NshView, Vec<gtk::Widget>)> = Vec::new();
@@ -1327,7 +1339,8 @@ impl Nav {
                 push(host.clone(), layer.clone().upcast());
             }
         }
-        for (host, tail) in tails {
+        for (host, mut tail) in tails {
+            tail.extend(crate::system::overlays_on(&host));
             keep_last(&host, &tail);
         }
     }
@@ -1387,6 +1400,11 @@ impl Nav {
             if let Some(surface) = weak.upgrade()
                 && go_back(&surface)
             {
+                crate::input::cancel_aux_surface_button(
+                    &surface,
+                    nsh_core::ROOT_ID,
+                    nsh_core::AuxClickButton::Back,
+                );
                 gesture.set_state(gtk::EventSequenceState::Claimed);
             }
         });
@@ -1542,7 +1560,7 @@ pub(crate) fn stack_changed(surface: &Rc<Surface>, stack: &NshView, added: Optio
         paintable: None,
     });
     if let Some(screen) = added.filter(|v| v.kind() == ViewKind::Screen) {
-        nav.screen(screen);
+        nav.screen(surface, screen);
     }
     if !nav.dirty.contains(&id) {
         nav.dirty.push(id);
@@ -1565,11 +1583,9 @@ pub(crate) fn stack_resized(surface: &Rc<Surface>, stack: &NshView) {
 
 /// `ScreenConfig`.
 pub(crate) fn screen_config(surface: &Rc<Surface>, view: &NshView, config: &ScreenConfig) {
-    let dark = dark(surface);
     let mut nav = surface.nav.borrow_mut();
-    let s = nav.screen(view);
+    let s = nav.screen(surface, view);
     s.config = config.clone();
-    s.style(dark);
     s.layout();
     if let Some(stack) = view.parent_view().filter(|p| p.kind() == ViewKind::Stack) {
         s.report(surface, &stack);
@@ -1750,7 +1766,7 @@ pub(crate) fn header_item(surface: &Rc<Surface>, parent: &NshView, child: &NshVi
         }
         child.insert_before(parent, None::<&gtk::Widget>);
     }
-    let s = nav.screen(parent);
+    let s = nav.screen(surface, parent);
     if !s.items.contains(child) {
         s.items.push(child.clone());
     }
@@ -1793,12 +1809,6 @@ pub(crate) fn resize_modals(surface: &Surface) {
 pub(crate) fn end_batch(surface: &Rc<Surface>) {
     let mut nav = surface.nav.borrow_mut();
     nav.install_keys(surface);
-    let dark = dark(surface);
-    if nav.dark.replace(dark).is_some_and(|d| d != dark) {
-        for s in nav.screens.values() {
-            s.style(dark);
-        }
-    }
     for stack in std::mem::take(&mut nav.dirty) {
         nav.reconcile(surface, stack);
     }
@@ -1963,6 +1973,41 @@ mod tests {
     fn close_modal_by_remove(surface: &Rc<Surface>, id: NodeId) {
         apply(surface, &[MountItem::Remove { id }]);
         end_batch(surface);
+    }
+
+    #[test]
+    fn an_alert_shown_from_a_dialog_stays_over_it() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            surface.root.state_mut().frame = frame(0.0, 0.0, 390.0, 844.0);
+            mount_modal(&surface, 20, ModalConfig::default());
+            crate::system::command(
+                &surface,
+                ROOT_ID,
+                &nsh_core::Command::Dialog(Box::new(nsh_core::AlertDialogRequest {
+                    id: 1,
+                    title: Some("Discard changes?".into()),
+                    message: None,
+                    buttons: vec![nsh_core::DialogButton {
+                        text: "Discard".into(),
+                        style: nsh_core::DialogButtonStyle::Default,
+                    }],
+                    cancelable: true,
+                    sheet: false,
+                    input: None,
+                })),
+            );
+            let alert = surface.root.last_child().expect("the alert");
+            assert!(alert.has_css_class("nsh-dialog-backdrop"));
+            // Any batch that follows raises the dialog again (in an app,
+            // the one reporting the focus the alert took).
+            end_batch(&surface);
+            assert_eq!(
+                surface.root.last_child(),
+                Some(alert),
+                "the alert is drawn over the dialog"
+            );
+        });
     }
 
     #[test]
@@ -2319,6 +2364,89 @@ mod tests {
                 }
                 window.destroy();
             }
+        });
+    }
+
+    #[test]
+    fn page_background_follows_tokens_and_appearance() {
+        use nsh_core::{Command, element::Tokens};
+        use nsh_engine::ColorScheme;
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let scheme = |color_scheme| {
+                let mut env = surface.environment.get();
+                env.color_scheme = color_scheme;
+                surface.set_environment(env);
+            };
+            let theme = |background| {
+                let mut tokens = Tokens::default();
+                if let Some(color) = background {
+                    tokens.set_color("background", color);
+                }
+                apply(
+                    &surface,
+                    &[MountItem::Command {
+                        id: ROOT_ID,
+                        command: Command::Tokens(Arc::new(tokens)),
+                    }],
+                );
+                end_batch(&surface);
+            };
+            let fill = || {
+                surface.nav.borrow().screens[&6]
+                    .backdrop
+                    .imp()
+                    .fill
+                    .get()
+                    .unwrap()
+            };
+            let color = |hex| crate::decor::rgba(rgb(hex).into());
+            scheme(ColorScheme::Light);
+            theme(Some(AdaptiveColor::rgb(0xf8fafc, 0x101318)));
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::Screen,
+                    },
+                    MountItem::Frame {
+                        id: 6,
+                        frame: frame(0.0, 0.0, 200.0, 150.0),
+                    },
+                    MountItem::ScreenConfig {
+                        id: 6,
+                        config: Box::default(),
+                    },
+                ],
+            );
+            end_batch(&surface);
+            assert_eq!(fill(), color(0xf8fafc));
+            scheme(ColorScheme::Dark);
+            assert_eq!(fill(), color(0x101318));
+
+            // Changing a theme without changing appearance updates mounted pages.
+            theme(Some(AdaptiveColor::rgb(0xffffff, 0x000000).opacity(0.5)));
+            assert_eq!(fill(), color(0x121212));
+            theme(None);
+            assert_eq!(fill(), color(0x242424));
+            scheme(ColorScheme::Light);
+            assert_eq!(fill(), color(0xfafafa));
+
+            assert_eq!(
+                surface.nav.borrow().screens[&6].backdrop_size,
+                (200.0, 150.0)
+            );
+            screen_config(
+                &surface,
+                &view(&surface, 6),
+                &ScreenConfig {
+                    content_background: false,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(surface.nav.borrow().screens[&6].backdrop_size, (0.0, 0.0));
         });
     }
 

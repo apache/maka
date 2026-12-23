@@ -17,9 +17,12 @@
  * under the License.
  */
 
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentSession,
+  AgentRecallPassage,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { BrowserProject } from './browsing';
-import type { ConversationGroup } from './conversationGroups';
+import type { ConversationGroup, CustomGroupItem } from './conversationGroups';
 import type {
   CatalogSession,
   LogicalProjectGroup,
@@ -33,6 +36,13 @@ function checkoutPath(session: {
 }): string {
   return session.workspace.worktree?.directory ?? session.workspace.path;
 }
+import { pathBasename } from './pathUtils.ts';
+import {
+  normalizeSessionGroupName,
+  type LogicalSessionGroup,
+  type SessionGroup,
+  type SessionGroupBacking,
+} from './sessionGroupCore.ts';
 import type { SidebarSortMode } from './sidebarPreferences';
 import { isBotFamilySession, type UnreadSummary } from './unread.ts';
 
@@ -161,6 +171,8 @@ export type UnifiedSidebarGroup = ConversationGroup<BrowserProject> & {
   checkouts: ProjectCheckout[];
   /** Non-null when this project lives solely on one non-local computer. */
   headerComputer: ProjectHeaderComputer | null;
+  /** Logical cross-host or single-host backing for custom session groups. */
+  logicalGroup?: LogicalSessionGroup | null;
   /** True when the group originates only from non-local computers (no local project backing). */
   remoteOnly: boolean;
 };
@@ -175,16 +187,13 @@ export type MergeMultiComputerInput = {
   remoteRows: readonly ScopedCatalogRow[];
   remoteProjectGroups: readonly LogicalProjectGroup[];
   repoIdentity: (rootId: string, path: string) => string | null;
+  localCustomGroups?: readonly SessionGroup[];
+  remoteSessionGroups?: ReadonlyMap<string, readonly SessionGroup[]>;
+  showEmptyUngrouped?: boolean;
   computerFilter: string | null;
   sortMode: SidebarSortMode;
   filter: 'all' | 'needs_you' | 'archived';
 };
-
-function shortPathName(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/u, '');
-  const parts = trimmed.split(/[\\/]/u).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1]! : path;
-}
 
 export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
   groups: UnifiedSidebarGroup[];
@@ -200,6 +209,9 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
     remoteRows,
     remoteProjectGroups,
     repoIdentity,
+    localCustomGroups,
+    remoteSessionGroups,
+    showEmptyUngrouped = false,
     computerFilter,
     sortMode,
     filter,
@@ -251,13 +263,25 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
       isLocal: false,
       mirrored: Boolean(row.mirrored),
       root: rootById.get(row.ref.rootId) ?? null,
-      projectLabel: shortPathName(checkoutPath(row.session)),
+      projectLabel: pathBasename(checkoutPath(row.session)),
     });
   }
+
+  const hasRemoteCustomGroups =
+    sortMode === 'group' &&
+    filter === 'all' &&
+    remoteSessionGroups !== undefined &&
+    [...remoteSessionGroups.entries()].some(
+      ([rId, list]) =>
+        list.length > 0 &&
+        (localRootId === null || rId !== localRootId) &&
+        (computerFilter === null || rId === computerFilter),
+    );
 
   // Fast path: single-computer local only (or archived filter where remote mirrors don't apply).
   const hasRemoteEntries =
     filteredRemoteRows.length > 0 ||
+    hasRemoteCustomGroups ||
     remoteProjectGroups.some((g) =>
       g.checkouts.some(
         (c) =>
@@ -276,6 +300,17 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
             ? [{ rootId: localRootId, path: g.path, projectId: null }]
             : [],
       headerComputer: null,
+      logicalGroup:
+        g.customGroup && localRootId
+          ? {
+              key: `root:${localRootId}:${g.customGroup.id}`,
+              name: g.customGroup.name,
+              backing: [
+                { rootId: localRootId, groupId: g.customGroup.id, name: g.customGroup.name },
+              ],
+              primary: { rootId: localRootId, groupId: g.customGroup.id, name: g.customGroup.name },
+            }
+          : null,
       remoteOnly: false,
     }));
     return { groups, entriesByKey };
@@ -377,6 +412,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         path: null,
         project: null,
         customGroup: null,
+        logicalGroup: null,
         pinned: true,
         nested: new Set(),
         sessions: pinnedSessions,
@@ -385,45 +421,272 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         remoteOnly: false,
       });
     }
+
+    const localCustomSidebarGroups = localGroups.filter(
+      (g) => !g.pinned && g.key !== 'ungrouped' && g.customGroup !== null,
+    );
+    const resolvedLocalCustomGroups =
+      localCustomGroups ??
+      localCustomSidebarGroups.map((g) => g.customGroup).filter((g) => g !== null);
+
     const groupedRemoteKeys = new Set<string>();
-    if (includeLocal) {
-      for (const g of localGroups) {
-        if (g.pinned) continue;
-        if (g.key === 'ungrouped') continue;
-        groups.push({
-          ...g,
-          checkouts: [],
-          headerComputer: null,
-          remoteOnly: false,
-        });
-      }
-    } else if (
-      localRootId === null &&
-      activeRootId &&
-      (computerFilter === null || computerFilter === activeRootId)
-    ) {
-      // On Web there is no localRootId, so localGroups carries the active Host's custom groups.
-      for (const g of localGroups) {
-        if (g.pinned || g.key === 'ungrouped') continue;
-        const mappedSessions: string[] = [];
-        const mappedNested = new Set<string>();
-        for (const id of g.sessions) {
-          const rKey = remoteRowKey({ rootId: activeRootId, sessionId: id });
-          if (!entriesByKey.has(rKey)) continue;
-          mappedSessions.push(rKey);
-          groupedRemoteKeys.add(rKey);
-          if (g.nested.has(id)) mappedNested.add(rKey);
+
+    if (computerFilter !== null) {
+      // Single-computer mode: show this specific Host's own (rootId, groupId) buckets without cross-host merging.
+      if (includeLocal && localRootId !== null) {
+        for (const g of localCustomSidebarGroups) {
+          const cg = g.customGroup!;
+          const backing: SessionGroupBacking = {
+            rootId: localRootId,
+            groupId: cg.id,
+            name: cg.name,
+          };
+          groups.push({
+            ...g,
+            logicalGroup: {
+              key: `root:${localRootId}:${cg.id}`,
+              name: cg.name,
+              backing: [backing],
+              primary: backing,
+            },
+            checkouts: [],
+            headerComputer: null,
+            remoteOnly: false,
+          });
         }
+      } else if (
+        localRootId === null &&
+        activeRootId === computerFilter &&
+        !remoteSessionGroups?.has(computerFilter)
+      ) {
+        // Web fallback when caller only supplies active Host groups via localGroups.
+        for (const g of localCustomSidebarGroups) {
+          const cg = g.customGroup!;
+          const mappedSessions: string[] = [];
+          const mappedNested = new Set<string>();
+          for (const id of g.sessions) {
+            const rKey = remoteRowKey({ rootId: computerFilter, sessionId: id });
+            if (!entriesByKey.has(rKey)) continue;
+            mappedSessions.push(rKey);
+            groupedRemoteKeys.add(rKey);
+            if (g.nested.has(id)) mappedNested.add(rKey);
+          }
+          const backing: SessionGroupBacking = {
+            rootId: computerFilter,
+            groupId: cg.id,
+            name: cg.name,
+          };
+          groups.push({
+            ...g,
+            sessions: mappedSessions,
+            nested: mappedNested,
+            logicalGroup: {
+              key: `root:${computerFilter}:${cg.id}`,
+              name: cg.name,
+              backing: [backing],
+              primary: backing,
+            },
+            checkouts: [],
+            headerComputer: null,
+            remoteOnly: false,
+          });
+        }
+      } else {
+        const hostGroups = remoteSessionGroups?.get(computerFilter) ?? [];
+        const sessionsByGroupId = new Map<string, string[]>();
+        for (const cg of hostGroups) sessionsByGroupId.set(cg.id, []);
+        for (const row of filteredRemoteRows) {
+          if (row.session.pinned) continue;
+          const gid = row.session.groupId;
+          if (!gid) continue;
+          const bucket = sessionsByGroupId.get(gid);
+          if (!bucket) continue;
+          const rKey = remoteRowKey(row.ref);
+          bucket.push(rKey);
+          groupedRemoteKeys.add(rKey);
+        }
+        for (const cg of hostGroups) {
+          const bucket = sortKeysByUpdatedDesc(sessionsByGroupId.get(cg.id) ?? []);
+          const backing: SessionGroupBacking = {
+            rootId: computerFilter,
+            groupId: cg.id,
+            name: cg.name,
+          };
+          groups.push({
+            key: `custom:${computerFilter}:${cg.id}`,
+            name: cg.name,
+            path: null,
+            project: null,
+            customGroup: cg,
+            logicalGroup: {
+              key: `root:${computerFilter}:${cg.id}`,
+              name: cg.name,
+              backing: [backing],
+              primary: backing,
+            },
+            pinned: false,
+            nested: new Set(),
+            sessions: bucket,
+            checkouts: [],
+            headerComputer: null,
+            remoteOnly: true,
+          });
+        }
+      }
+    } else {
+      // All-computers mode: merge custom groups across Hosts by normalized name.
+      type LogicalBucket = {
+        norm: string;
+        name: string;
+        representative: CustomGroupItem;
+        backing: SessionGroupBacking[];
+        hasLocalBacking: boolean;
+        localOrdered: string[];
+        localNested: Set<string>;
+        remoteKeys: string[];
+      };
+      const logicalOrder: LogicalBucket[] = [];
+      const logicalByNorm = new Map<string, LogicalBucket>();
+      const bucketByRootGroup = new Map<string, LogicalBucket>();
+      const seenRootGroup = new Set<string>();
+
+      const registerGroup = (
+        rId: string,
+        cg: CustomGroupItem,
+        isLocalRoot: boolean,
+      ): LogicalBucket => {
+        const norm = normalizeSessionGroupName(cg.name);
+        let bucket = logicalByNorm.get(norm);
+        if (!bucket) {
+          bucket = {
+            norm,
+            name: cg.name,
+            representative: cg,
+            backing: [],
+            hasLocalBacking: isLocalRoot,
+            localOrdered: [],
+            localNested: new Set(),
+            remoteKeys: [],
+          };
+          logicalByNorm.set(norm, bucket);
+          logicalOrder.push(bucket);
+        } else if (isLocalRoot) {
+          bucket.hasLocalBacking = true;
+        }
+        const rgKey = `${rId}\0${cg.id}`;
+        if (!seenRootGroup.has(rgKey)) {
+          seenRootGroup.add(rgKey);
+          bucket.backing.push({ rootId: rId, groupId: cg.id, name: cg.name });
+        }
+        bucketByRootGroup.set(rgKey, bucket);
+        return bucket;
+      };
+
+      // 1. Register local Host custom groups first (preserves local ordering and nested bubbles).
+      if (includeLocal && localRootId !== null) {
+        for (const cg of resolvedLocalCustomGroups) {
+          registerGroup(localRootId, cg, true);
+        }
+        for (const g of localCustomSidebarGroups) {
+          const cg = g.customGroup!;
+          const bucket = registerGroup(localRootId, cg, true);
+          const seenLocal = new Set(bucket.localOrdered);
+          for (const id of g.sessions) {
+            if (seenLocal.has(id)) continue;
+            seenLocal.add(id);
+            bucket.localOrdered.push(id);
+            if (g.nested.has(id)) bucket.localNested.add(id);
+          }
+        }
+      } else if (localRootId === null && activeRootId && !remoteSessionGroups?.has(activeRootId)) {
+        // Web fallback when active Host's custom groups come only through localGroups.
+        for (const g of localCustomSidebarGroups) {
+          const cg = g.customGroup!;
+          const bucket = registerGroup(activeRootId, cg, false);
+          for (const id of g.sessions) {
+            const rKey = remoteRowKey({ rootId: activeRootId, sessionId: id });
+            if (!entriesByKey.has(rKey)) continue;
+            bucket.localOrdered.push(rKey);
+            groupedRemoteKeys.add(rKey);
+            if (g.nested.has(id)) bucket.localNested.add(rKey);
+          }
+        }
+      }
+
+      // 2. Register remote Host custom groups in root order, then any remaining map entries.
+      if (remoteSessionGroups) {
+        const orderedRemoteIds: string[] = [];
+        const seenIds = new Set<string>();
+        for (const r of roots) {
+          if (localRootId !== null && r.rootId === localRootId) continue;
+          if (!remoteSessionGroups.has(r.rootId)) continue;
+          seenIds.add(r.rootId);
+          orderedRemoteIds.push(r.rootId);
+        }
+        for (const rId of remoteSessionGroups.keys()) {
+          if (localRootId !== null && rId === localRootId) continue;
+          if (seenIds.has(rId)) continue;
+          seenIds.add(rId);
+          orderedRemoteIds.push(rId);
+        }
+        for (const rId of orderedRemoteIds) {
+          const hostGroups = remoteSessionGroups.get(rId) ?? [];
+          for (const cg of hostGroups) {
+            registerGroup(rId, cg, false);
+          }
+        }
+      }
+
+      // 3. Assign non-pinned remote rows into their matching logical group.
+      for (const row of filteredRemoteRows) {
+        if (row.session.pinned) continue;
+        const rKey = remoteRowKey(row.ref);
+        if (groupedRemoteKeys.has(rKey)) continue;
+        const gid = row.session.groupId;
+        if (!gid) continue;
+        const bucket = bucketByRootGroup.get(`${row.ref.rootId}\0${gid}`);
+        if (!bucket) continue;
+        bucket.remoteKeys.push(rKey);
+        groupedRemoteKeys.add(rKey);
+      }
+
+      // 4. Materialize UnifiedSidebarGroup rows.
+      for (const bucket of logicalOrder) {
+        const primary = bucket.backing[0]!;
+        const hasAnchorBacking =
+          bucket.hasLocalBacking ||
+          (localRootId === null &&
+            activeRootId !== null &&
+            bucket.backing.some((entry) => entry.rootId === activeRootId));
+        const groupKey = hasAnchorBacking
+          ? `custom:${primary.groupId}`
+          : `custom:logical:${bucket.norm}`;
+        const sessions =
+          bucket.localOrdered.length > 0
+            ? mergeKeepingNested(bucket.localOrdered, bucket.localNested, bucket.remoteKeys)
+            : sortKeysByUpdatedDesc([...bucket.remoteKeys]);
         groups.push({
-          ...g,
-          sessions: mappedSessions,
-          nested: mappedNested,
+          key: groupKey,
+          name: bucket.name,
+          path: null,
+          project: null,
+          customGroup: bucket.representative,
+          logicalGroup: {
+            key: `name:${bucket.norm}`,
+            name: bucket.name,
+            backing: bucket.backing,
+            primary,
+          },
+          pinned: false,
+          nested: new Set(bucket.localNested),
+          sessions,
           checkouts: [],
           headerComputer: null,
-          remoteOnly: false,
+          remoteOnly: !bucket.hasLocalBacking,
         });
       }
     }
+
     const localUngroupedGroup = includeLocal
       ? localGroups.find((g) => g.key === 'ungrouped')
       : undefined;
@@ -440,6 +703,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
     );
     if (
       ungroupedSessions.length > 0 ||
+      showEmptyUngrouped ||
       (includeLocal && localGroups.some((g) => g.key === 'ungrouped'))
     ) {
       groups.push({
@@ -448,6 +712,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         path: null,
         project: null,
         customGroup: null,
+        logicalGroup: null,
         pinned: false,
         nested: new Set(localUngroupedNested),
         sessions: ungroupedSessions,
@@ -588,6 +853,7 @@ export type RootBotSummary = {
   readonly unread: boolean;
   readonly unreadThrough?: number | null;
   readonly hasUnreadSessionRow?: boolean;
+  readonly openChoiceCount?: number;
   readonly workers: readonly CatalogSession[];
 };
 
@@ -752,12 +1018,78 @@ export function hasAnyBotUnread(input: {
   return false;
 }
 
-export function resolveMultiComputerTargetRoot(input: {
+export function countBotOpenChoices(input: {
+  localRootId: string | null;
+  localOpenChoiceCount: number;
+  roots: readonly RootInfo[];
+  botStates: ReadonlyMap<string, RootBotSummary>;
+  computerFilter: string | null;
+}): number {
+  const { localRootId, localOpenChoiceCount, roots, botStates, computerFilter } = input;
+  let total = 0;
+  if (localRootId !== null && (computerFilter === null || computerFilter === localRootId)) {
+    total += Math.max(0, localOpenChoiceCount);
+  }
+  for (const root of roots) {
+    if (!root.connected) continue;
+    if (localRootId !== null && root.rootId === localRootId) continue;
+    if (computerFilter !== null && root.rootId !== computerFilter) continue;
+    const state = botStates.get(root.rootId);
+    const openChoices = Math.max(0, state?.openChoiceCount ?? 0);
+    const waitingWorkers =
+      state?.workers.filter((w) => !w.archived && w.activity === 'waiting').length ?? 0;
+    total += openChoices + waitingWorkers;
+  }
+  return total;
+}
+
+export async function selectBotOnRoot(input: {
+  rootId: string;
+  activeSessionId: () => string | null;
+  ensureBotSession: (rootId: string) => Promise<string | null>;
+  switchSelection: (ref: ScopedSessionRef, current: () => boolean) => Promise<boolean>;
+  current: () => boolean;
+}): Promise<boolean> {
+  const { rootId, activeSessionId, ensureBotSession, switchSelection, current } = input;
+  const active = activeSessionId();
+  const sessionId = active ?? (await ensureBotSession(rootId));
+  if (!sessionId || !current()) return false;
+  return switchSelection(
+    { rootId, sessionId, kind: 'agent' },
+    active ? () => current() && activeSessionId() === active : current,
+  );
+}
+
+type ComputerTarget = {
   computerFilter: string | null;
   activeRootId: string | null;
   localRootId: string | null;
   roots: readonly RootInfo[];
-}): string | null {
+};
+
+export function resolveSidebarSearch(input: ComputerTarget, mounted: boolean) {
+  const preferred = input.computerFilter ?? input.activeRootId;
+  const root = input.roots.find((item) => item.rootId === preferred);
+  if (root?.mirrored && !root.connected) return { kind: 'mirror' } as const;
+  const rootId = resolveMultiComputerTargetRoot(input);
+  if (!rootId) return { kind: 'unavailable' } as const;
+  if (mounted && rootId === input.activeRootId) return { kind: 'session' } as const;
+  return { kind: 'shell', rootId } as const;
+}
+
+export type RecallResult =
+  | { kind: 'title'; session: AgentSession }
+  | { kind: 'passage'; passage: AgentRecallPassage };
+
+export function recallDestination(rootId: string, result: RecallResult) {
+  const session = result.kind === 'title' ? result.session : result.passage.session;
+  const ref: ScopedSessionRef = { rootId, sessionId: session.id, kind: session.kind };
+  if (result.kind === 'title') return { ref };
+  const { anchorMessageId, anchorPosition, through } = result.passage;
+  return { ref, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
+}
+
+export function resolveMultiComputerTargetRoot(input: ComputerTarget): string | null {
   const { computerFilter, activeRootId, localRootId, roots } = input;
   const usable = (id: string | null): string | null => {
     if (!id) return null;
@@ -897,4 +1229,146 @@ export function collectRemoteProjectUnreadTargets(input: {
     targets.push({ kind: 'session', rootId, sessionId: row.ref.sessionId });
   }
   return targets;
+}
+
+export function buildLogicalSessionGroups(input: {
+  localRootId: string | null;
+  activeRootId?: string | null;
+  roots: readonly Pick<RootInfo, 'rootId'>[];
+  localGroups: readonly SessionGroup[];
+  remoteSessionGroups?: ReadonlyMap<string, readonly SessionGroup[]>;
+  computerFilter: string | null;
+}): LogicalSessionGroup[] {
+  const {
+    localRootId,
+    activeRootId = localRootId,
+    roots,
+    localGroups,
+    remoteSessionGroups,
+    computerFilter,
+  } = input;
+  if (computerFilter !== null) {
+    const isLocalHost = localRootId !== null && computerFilter === localRootId;
+    const list =
+      isLocalHost ||
+      (localRootId === null &&
+        activeRootId === computerFilter &&
+        !remoteSessionGroups?.has(computerFilter))
+        ? localGroups
+        : (remoteSessionGroups?.get(computerFilter) ?? []);
+    return list.map((cg) => {
+      const backing: SessionGroupBacking = {
+        rootId: computerFilter,
+        groupId: cg.id,
+        name: cg.name,
+      };
+      return {
+        key: `root:${computerFilter}:${cg.id}`,
+        name: cg.name,
+        backing: [backing],
+        primary: backing,
+      };
+    });
+  }
+  const order: Array<{ norm: string; name: string; backing: SessionGroupBacking[] }> = [];
+  const byNorm = new Map<string, { norm: string; name: string; backing: SessionGroupBacking[] }>();
+  const seen = new Set<string>();
+  const add = (rId: string, cg: SessionGroup) => {
+    const norm = normalizeSessionGroupName(cg.name);
+    if (!norm) return;
+    let bucket = byNorm.get(norm);
+    if (!bucket) {
+      bucket = { norm, name: cg.name, backing: [] };
+      byNorm.set(norm, bucket);
+      order.push(bucket);
+    }
+    const key = `${rId}\0${cg.id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      bucket.backing.push({ rootId: rId, groupId: cg.id, name: cg.name });
+    }
+  };
+  if (localRootId !== null) {
+    for (const cg of localGroups) add(localRootId, cg);
+  } else if (activeRootId && !remoteSessionGroups?.has(activeRootId)) {
+    for (const cg of localGroups) add(activeRootId, cg);
+  }
+  if (remoteSessionGroups) {
+    const orderedIds: string[] = [];
+    const visited = new Set<string>();
+    for (const r of roots) {
+      if (localRootId !== null && r.rootId === localRootId) continue;
+      if (!remoteSessionGroups.has(r.rootId)) continue;
+      visited.add(r.rootId);
+      orderedIds.push(r.rootId);
+    }
+    for (const rId of remoteSessionGroups.keys()) {
+      if (localRootId !== null && rId === localRootId) continue;
+      if (visited.has(rId)) continue;
+      visited.add(rId);
+      orderedIds.push(rId);
+    }
+    for (const rId of orderedIds) {
+      for (const cg of remoteSessionGroups.get(rId) ?? []) add(rId, cg);
+    }
+  }
+  return order.map((bucket) => ({
+    key: `name:${bucket.norm}`,
+    name: bucket.name,
+    backing: bucket.backing,
+    primary: bucket.backing[0]!,
+  }));
+}
+
+export function collectLogicalGroupUnreadTargets<
+  Local extends {
+    id: string;
+    archived?: boolean;
+    hasUnread?: boolean;
+    groupId?: string | null;
+    tailMessageId?: string | null;
+  },
+>(input: {
+  logicalGroup: LogicalSessionGroup;
+  localRootId: string | null;
+  localCandidates: readonly Local[];
+  remoteCandidates: readonly ScopedCatalogRow[];
+  isRootConnected(rootId: string): boolean;
+}): { localSessions: Local[]; remoteTargets: FleetMarkReadTarget[] } {
+  const backingKeys = new Set(
+    input.logicalGroup.backing.map((entry) => `${entry.rootId}\0${entry.groupId}`),
+  );
+  const localSessions: Local[] = [];
+  const seenLocal = new Set<string>();
+  if (input.localRootId !== null) {
+    for (const session of input.localCandidates) {
+      if (
+        seenLocal.has(session.id) ||
+        session.archived ||
+        !session.hasUnread ||
+        !session.tailMessageId ||
+        !session.groupId
+      ) {
+        continue;
+      }
+      if (!backingKeys.has(`${input.localRootId}\0${session.groupId}`)) continue;
+      seenLocal.add(session.id);
+      localSessions.push(session);
+    }
+  }
+  const remoteTargets: FleetMarkReadTarget[] = [];
+  const seenRemote = new Set<string>();
+  for (const row of input.remoteCandidates) {
+    const { rootId, sessionId } = row.ref;
+    if (input.localRootId !== null && rootId === input.localRootId) continue;
+    if (!input.isRootConnected(rootId)) continue;
+    const s = row.session;
+    if (s.archived || !s.hasUnread || !s.tailMessageId || !s.groupId) continue;
+    if (!backingKeys.has(`${rootId}\0${s.groupId}`)) continue;
+    const k = `${rootId}\0${sessionId}`;
+    if (seenRemote.has(k)) continue;
+    seenRemote.add(k);
+    remoteTargets.push({ kind: 'session', rootId, sessionId });
+  }
+  return { localSessions, remoteTargets };
 }

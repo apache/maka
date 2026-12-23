@@ -163,7 +163,7 @@ pub(super) fn project(
                 .push((SourceField::Result, Field::Text(diagnostic.clone().into())));
         }
         CellEvent::ChildObserved { reply, .. } => {
-            let Some(settlement) = super::super::super::delivery::recorded_settlement(reply) else {
+            let Some(settlement) = maka_agent_facts::operation::recorded_settlement(reply) else {
                 return Ok(row);
             };
             returned(
@@ -172,6 +172,8 @@ pub(super) fn project(
                 settlement != ToolSettlement::Returned,
                 settlement,
             );
+            row.fields
+                .push((SourceField::Result, Field::Receipt(Box::new(reply.clone()))));
         }
         _ => unreachable!("selected Cell child observation"),
     }

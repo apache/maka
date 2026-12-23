@@ -1,7 +1,7 @@
 ---
 title: Comparing approaches
 description: "For Electron, Tauri, React Native, Flutter, GPUI, Qt and Slint teams: where Native Shell comes from, how it compares in capabilities and measured numbers, what moving gains and costs, how to run a pilot, and how it compares with web views and server-driven UI for UI delivered after release."
-order: 2
+order: 60
 group: start
 ---
 

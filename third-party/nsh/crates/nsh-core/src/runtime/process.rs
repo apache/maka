@@ -1817,8 +1817,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pipe_reader_wakes_when_data_arrives() {
-        use std::io::Write;
-        use std::time::{Duration, Instant};
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
         let (reader, mut writer) = std::io::pipe().unwrap();
         let start = Instant::now();
         super::native::wait_ready(&reader, false);

@@ -13,6 +13,7 @@ const range = (n: number) => Array.from({ length: n }, (_, i) => i);
 
 function App() {
   const ends = signal(0);
+  const snapshot = signal("none");
   const refreshes = signal(0);
   const refreshing = signal(false);
   const keys = signal("none");
@@ -39,6 +40,9 @@ function App() {
         )}
       </List>
       <Text>Ends: {ends()}</Text>
+      <View testID="snapshot" onPress={() => snapshot.set(`${ends()}`)}>
+        <Text>Ends then: {snapshot()}</Text>
+      </View>
       <Text>Refreshes: {refreshes()}</Text>
       <View testID="done" onPress={() => refreshing.set(false)}>
         <Text>Done refreshing</Text>
