@@ -6353,14 +6353,20 @@ pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Optio
             unsafe { qjs::JS_FreeValue(cx, v) };
         }
     }
-    // A `<PluginSurface>` detached in the live JS DOM (even before its queued
-    // `Op::Remove` is committed to `Core`) must not receive stale bridge or
-    // lifecycle events while JS still holds a `ref`.
+    // A JS ref can keep a detached view alive before Core commits its queued removal.
     if matches!(
         event,
-        EventKind::Message | EventKind::Binary | EventKind::Ready | EventKind::Error
-    ) && unsafe { (*p).tag == Some(Tag::PluginSurface) && !is_connected_to_root(p) }
-    {
+        EventKind::Message
+            | EventKind::Binary
+            | EventKind::Ready
+            | EventKind::Error
+            | EventKind::LoadStart
+            | EventKind::Load
+            | EventKind::NavigationStateChange
+            | EventKind::Download
+    ) && unsafe {
+        matches!((*p).tag, Some(Tag::PluginSurface | Tag::WebView)) && !is_connected_to_root(p)
+    } {
         return None;
     }
     // SAFETY: live node data; a dup of the handler.
@@ -8399,6 +8405,55 @@ mod tests {
             Some(r#"["dark"]"#),
             "{texts:?}"
         );
+    }
+
+    #[test]
+    fn detached_webview_with_a_held_ref_ignores_late_events() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { element, insert, prop, text } from "nsh:rt";
+            const visible = signal(true);
+            const web = element("webview");
+            for (const name of ["Error", "Message", "Load", "LoadStart", "NavigationStateChange", "Download"]) {
+                prop(web, "on" + name, () => text(name));
+            }
+            globalThis.show = visible.set;
+            mount(() => {
+                const parent = element("view");
+                insert(parent, () => visible() ? web : null);
+                return parent;
+            });
+            "#,
+        )
+        .unwrap();
+        let dispatch = || {
+            for event in [
+                EventKind::Error,
+                EventKind::Message,
+                EventKind::Load,
+                EventKind::LoadStart,
+                EventKind::NavigationStateChange,
+                EventKind::Download,
+            ] {
+                host.dispatch_event(2, event, &EventPayload::None);
+            }
+            texts(&host)
+        };
+        let events = [
+            "Error",
+            "Message",
+            "Load",
+            "LoadStart",
+            "NavigationStateChange",
+            "Download",
+        ];
+        assert_eq!(dispatch(), events);
+        host.eval_script("detach.js", "show(false)").unwrap();
+        assert!(dispatch().is_empty());
+        host.eval_script("reattach.js", "show(true)").unwrap();
+        assert_eq!(dispatch(), events);
     }
 
     #[test]

@@ -25,7 +25,7 @@ import type {
   RoomLayout as SdkRoomLayout,
   SpaceBinding as SdkSpaceBinding,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Host, Output } from './host';
+import type { Host, Input, Output } from './host';
 import { createSerialQueue } from './roomMessage.ts';
 import { settingsValue } from './settingsOperations';
 
@@ -286,6 +286,80 @@ export function isLocalSpaceMessage(payload: unknown): boolean {
     type === 'model_share_result' ||
     type === 'model_share_request'
   );
+}
+
+export function createRoomSpaceViewEvents(
+  token: string,
+  stage: {
+    currentToken(): string | null;
+    send(input: Input<'agent', 'roomSpaceSend'>): Promise<unknown>;
+    deliverMessage(payload: unknown): void;
+    setReady(ready: boolean): void;
+    onError(message: string): void;
+    onMedia?(requestId: string, command: SpaceMediaCommand): void;
+  },
+) {
+  const isCurrent = () => stage.currentToken() === token;
+
+  const onMessage = (payload: unknown) => {
+    if (!isCurrent()) return;
+    if (isRoomModelShareRequest(payload)) {
+      stage.deliverMessage({
+        type: 'model_share_result',
+        requestId: payload.requestId,
+        ok: false,
+        error: 'model_sharing_unavailable',
+      });
+      return;
+    }
+    const request = payload as {
+      type?: unknown;
+      requestId?: unknown;
+      command?: SpaceMediaCommand;
+    } | null;
+    if (stage.onMedia && request?.type === 'media') {
+      if (typeof request.requestId === 'string' && request.command) {
+        stage.onMedia(request.requestId, request.command);
+      }
+      return;
+    }
+    void stage.send({ kind: 'message', token, payload }).catch((cause) => {
+      if (!isCurrent()) return;
+      const error = cause instanceof Error ? cause.message : String(cause);
+      if (request?.type === 'action') {
+        const { requestId } = request;
+        stage.deliverMessage({
+          type: 'action_result',
+          ...(typeof requestId === 'string' ? { requestId } : {}),
+          ok: false,
+          error,
+        });
+      }
+      stage.onError(error);
+    });
+  };
+
+  return {
+    isCurrent,
+    onMessage,
+    onLoadStart() {
+      if (isCurrent()) stage.setReady(false);
+    },
+    onReady() {
+      if (!isCurrent()) return;
+      stage.setReady(true);
+      onMessage({ type: 'ready' });
+    },
+    onBinary(bytes: Uint8Array) {
+      if (!isCurrent()) return;
+      void stage.send({ kind: 'binary', token, data: encodeBase64Bytes(bytes) }).catch(() => {
+        // Best-effort datagrams drop silently; reliable sends and the stream report disconnects.
+      });
+    },
+    onError(message: string) {
+      if (isCurrent()) stage.onError(message);
+    },
+  };
 }
 
 export interface MediaPrompt {

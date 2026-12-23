@@ -22,6 +22,7 @@ import {
   Text,
   View,
   WebView,
+  cleanup,
   signal,
   type Accessor,
   type JSX,
@@ -122,6 +123,9 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
   const surface = captureSurfaceRef(props.surfaceRef);
   const webView = captureSurfaceRef(props.webViewRef);
   let documentId = 0;
+  cleanup(() => {
+    documentId++;
+  });
 
   const handleModelShare = async (payload: RoomModelShareRequest) => {
     const page = documentId;
@@ -137,8 +141,9 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
           ok: false,
           error: 'model_sharing_unavailable',
         };
+    if (page !== documentId) return;
     if (destination.runtime === 'nsh') destination.node.postMessage(result);
-    else if (page === documentId) destination.node.postMessage(encodeHostToWebViewMessage(result));
+    else destination.node.postMessage(encodeHostToWebViewMessage(result));
   };
 
   const handleMessage = (payload: unknown) => {

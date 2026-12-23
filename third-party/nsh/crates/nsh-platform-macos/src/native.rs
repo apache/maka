@@ -73,7 +73,7 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSPoint, NSRect, NSString, NSURL,
+    NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -2741,7 +2741,12 @@ impl WebHandler {
         // for the navigation we deliberately converted into a download.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![err, domain], msg_send![err, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+        if (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+            || (downloading
+                && code == 102
+                && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
+        {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -3341,16 +3346,19 @@ impl Drop for WebHost {
         // and stops the page.
         unsafe {
             if let Some(web) = &self.web {
-                let _: () = msg_send![web, stopLoading];
                 let _: () = msg_send![web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
                 let _: () = msg_send![web, setUIDelegate: std::ptr::null::<AnyObject>()];
             }
-            let Some(config) = &self.config else { return };
-            let content: Retained<AnyObject> = msg_send![config, userContentController];
-            let _: () = msg_send![
-                &content,
-                removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
-            ];
+            if let Some(config) = &self.config {
+                let content: Retained<AnyObject> = msg_send![config, userContentController];
+                let _: () = msg_send![
+                    &content,
+                    removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
+                ];
+            }
+            if let Some(web) = &self.web {
+                let _: () = msg_send![web, stopLoading];
+            }
         }
     }
 }
