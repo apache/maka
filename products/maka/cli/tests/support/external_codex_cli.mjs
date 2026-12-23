@@ -634,6 +634,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         if (method === 'thread/resume') await tokenUsage('previous-turn', 10);
         return;
       }
+      if (method === 'thread/name/set') {
+        if (params.threadId !== thread || typeof params.name !== 'string')
+          throw Error('Invalid thread/name/set');
+        return reply(id, {});
+      }
+      if (method === 'threadSection/list') {
+        return reply(id, { data: [], nextCursor: null });
+      }
+      if (method === 'threadSection/create') {
+        if (typeof params.name !== 'string' || !params.name)
+          throw Error('Invalid threadSection/create');
+        return reply(id, { section: { id: 'sec-maka', name: params.name, appearance: null } });
+      }
+      if (method === 'thread/section/move') {
+        if (params.threadId !== thread || typeof params.sectionId !== 'string')
+          throw Error('Invalid thread/section/move');
+        return reply(id, {});
+      }
       if (method === 'thread/inject_items') {
         if (params.threadId !== thread) throw Error('Wrong instruction thread');
         return reply(id, {});
