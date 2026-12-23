@@ -427,6 +427,7 @@ export function ResourcePane(props: {
             !props.sidebarDocked && (!props.docked || resources.fullscreen()),
             true,
             8,
+            paddingRight(),
           ),
           borderBottomWidth: 1,
           borderBottomColor: C.lineSoft,

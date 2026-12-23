@@ -167,17 +167,10 @@ import {
 } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
 import { CONTROL_RADIUS } from './sideCardLayout';
-import {
-  inlineTitleBar,
-  ownTitleBar,
-  sidebarRowHeight,
-  TITLE_BAR_HEIGHT,
-  PANEL_INSET,
-  windowDrag,
-} from './chrome';
+import { ownTitleBar, sidebarRowHeight, TITLE_BAR_HEIGHT, PANEL_INSET, windowDrag } from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { WhatsNewSidebarCard } from './WhatsNew';
-import { ContextMenu, Menu, Popover, holdSidebarHover } from './Workbench';
+import { ContextMenu, Menu, Popover, holdSidebarHover, inlineSidebarTitle } from './Workbench';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
@@ -394,7 +387,6 @@ function branchCaption(session: { title: string; branch?: AgentSession['branch']
 }
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
-  const titleBarRow = () => inlineTitleBar && (props.docked() || Boolean(props.pinSidebar));
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
     fontSize: fontSizes.body,
@@ -1624,8 +1616,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         minHeight: 0,
         backgroundColor: C.chrome,
         padding: sidebarPadding,
-        // Docked, its top row is the window's title bar there (unless the top chrome bar owns it).
-        paddingTop: titleBarRow()
+        paddingTop: inlineSidebarTitle()
           ? 0
           : platform.idiom === 'terminal'
             ? sidebarPadding
@@ -1635,9 +1626,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     >
       <If when={platform.idiom === 'terminal'}>
         <View
-          desktop={titleBarRow() ? windowDrag : undefined}
           style={{
-            height: titleBarRow() ? TITLE_BAR_HEIGHT : compact() ? 32 : 40,
+            height: compact() ? 32 : 40,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
@@ -1651,7 +1641,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </Text>
         </View>
       </If>
-      <If when={platform.idiom !== 'terminal' && titleBarRow()}>
+      <If when={inlineSidebarTitle()}>
         <View desktop={windowDrag} style={{ height: TITLE_BAR_HEIGHT, flexShrink: 0 }} />
       </If>
       <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>

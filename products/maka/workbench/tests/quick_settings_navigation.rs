@@ -508,11 +508,12 @@ fn sidebar_hover_peek_macos_handoff_pin_scroll_and_clean_unmount() {
     app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_FLOATING).unwrap();
 
-    // Scroll inside the floating sidebar, then Pin: the docked sidebar inherits the scroll offset.
+    let sidebar = app.screen().id("id:sidebar-scroll").unwrap();
     app.scroll("id:sidebar-scroll", px(160.0)).unwrap();
     app.wait_for("text:scroll:160").unwrap();
     app.press(SIDEBAR_FLOATING_PIN).unwrap();
     app.wait_for(SIDEBAR_DOCKED).unwrap();
+    assert_eq!(app.screen().id("id:sidebar-scroll").unwrap(), sidebar);
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
     assert_eq!(app.screen().matches("text:scroll:160"), Ok(true));
 

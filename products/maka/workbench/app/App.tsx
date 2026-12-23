@@ -2732,7 +2732,7 @@ function App(
   };
   const withFallbackHeader = (content: JSX.Element, title?: string) => (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <If when={!conversationSidebarDocked() && (terminal || Boolean(title))}>
+      <If when={terminal ? !conversationSidebarDocked() : Boolean(title)}>
         <View
           style={{
             flexDirection: 'row',
@@ -2741,7 +2741,7 @@ function App(
             height: 44,
             paddingLeft: 8,
             paddingRight: 8,
-            ...headerInsets(true, !shell.previewDocked(), 8),
+            ...headerInsets(!conversationSidebarDocked(), !shell.previewDocked(), 8),
             flexShrink: 0,
           }}
         >
@@ -3221,7 +3221,9 @@ function App(
                         openRooms: () => void switchWorkspace('rooms'),
                         modeSwitch,
                         fleet,
-                        pinSidebar: peek ? shell.showSidebar : undefined,
+                        get pinSidebar() {
+                          return peek() ? shell.showSidebar : undefined;
+                        },
                       },
                       { loading: () => <SidebarListSkeleton /> },
                     )}
@@ -3242,7 +3244,9 @@ function App(
                           openRooms: () => void switchWorkspace('rooms'),
                           modeSwitch,
                           fleet,
-                          pinSidebar: peek ? shell.showSidebar : undefined,
+                          get pinSidebar() {
+                            return peek() ? shell.showSidebar : undefined;
+                          },
                         },
                         { loading: () => renderWebFallbackSidebar() },
                       )

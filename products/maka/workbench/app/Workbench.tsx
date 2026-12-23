@@ -95,6 +95,7 @@ const terminal = platform.idiom === 'terminal';
 export { DEFAULT_SIDEBAR_WIDTH, MOBILE_BREAKPOINT, SIDE_CARD_WIDTH };
 const usableWidth = () => windowSize().width - safeArea().left - safeArea().right;
 export const isCompactViewport = () => usableWidth() < MOBILE_BREAKPOINT;
+export const inlineSidebarTitle = () => inlineTitleBar && !isCompactViewport();
 const GAP = platform.idiom === 'terminal' ? CELL : 0;
 const inset = () => (terminal ? 0 : PANEL_INSET);
 const available = () => usableWidth() - 2 * inset();
@@ -298,7 +299,6 @@ export function WorkbenchTitleBar(props: {
   buttonRef?: (node: ViewRef) => void;
   children?: JSX.Element;
 }) {
-  const inline = () => inlineTitleBar && !isCompactViewport();
   return (
     <View
       testID="top-chrome-bar"
@@ -306,7 +306,7 @@ export function WorkbenchTitleBar(props: {
       desktop={windowDrag}
       style={{
         direction: isRtlLayout() ? 'rtl' : 'inherit',
-        ...(inline()
+        ...(inlineSidebarTitle()
           ? {
               position: 'absolute' as const,
               start: inlineToggleStart(),
@@ -314,19 +314,23 @@ export function WorkbenchTitleBar(props: {
               zIndex: 40,
             }
           : { paddingTop: safeArea().top }),
-        height: inline()
+        height: inlineTitleBar
           ? TITLE_BAR_HEIGHT
           : (isCompactViewport() ? 44 : TOP_CHROME_HEIGHT) + safeArea().top,
         flexShrink: 0,
         flexDirection: 'row',
         alignItems: 'center',
-        paddingLeft: inline() ? 0 : topChromeEdgePadding(controlsLeft(true), 16) + safeArea().left,
-        paddingRight: inline() ? 0 : topChromeEdgePadding(controlsRight(true)) + safeArea().right,
+        paddingLeft: inlineSidebarTitle()
+          ? 0
+          : topChromeEdgePadding(controlsLeft(true), 16) + safeArea().left,
+        paddingRight: inlineSidebarTitle()
+          ? 0
+          : topChromeEdgePadding(controlsRight(true)) + safeArea().right,
         gap: 8,
-        backgroundColor: inline() ? 'transparent' : C.chrome,
+        backgroundColor: inlineSidebarTitle() ? 'transparent' : C.chrome,
       }}
     >
-      <If when={!inline()}>
+      <If when={!inlineSidebarTitle()}>
         <View style={{ width: 36, height: 36, alignItems: 'center', justifyContent: 'center' }}>
           <Image
             accessibilityElementsHidden
@@ -391,7 +395,7 @@ export function Workbench(props: {
   floatingComposer?(): JSX.Element | null;
   previewDialog(): boolean;
   closePreview(): void;
-  navigation(peek?: boolean): JSX.Element;
+  navigation(peek: () => boolean): JSX.Element;
   preview(docked: () => boolean): JSX.Element;
   preferredSide?(): number;
   /** Stable pane objects keep their mounted conversations through reorder and resize. */
@@ -686,26 +690,68 @@ export function Workbench(props: {
     inset() * (browser() ? 1 : 2);
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
-  const mode = () =>
-    terminal ? 'closed' : browser() ? 'docked' : mobileDrawer() ? 'menu' : 'closed';
+  const mode = computed(() =>
+    terminal
+      ? 'closed'
+      : browser()
+        ? 'docked'
+        : mobileDrawer()
+          ? 'menu'
+          : hoverPeekShown()
+            ? 'peek'
+            : 'closed',
+  );
   const motionless = () => terminal || reduceMotion();
   let pageFrame: ViewRef | undefined;
+  const dockDuration = 580;
   let previous = untracked(mode);
   const menu = createAnimatedValue(previous === 'menu' ? 1 : 0);
   const menuSettled = signal(previous === 'menu');
   // NSH reports onResize only on release. Its child gets the live frame throughout the drag.
   const navigationWidth = signal<number | null>(null);
-  const navMounted = signal(previous !== 'closed');
+  const presentation = signal(previous);
+  const floating = () => presentation() === 'peek';
   const opacity = createAnimatedValue(previous === 'closed' ? 0 : 1);
   const curve = Easing.bezier(0.32, 0.72, 0, 1);
+  const paneLayout = () => ({
+    docked: browser(),
+    fullscreen: fullscreen(),
+    preview: props.previewShown(),
+    sides: props.sides?.().length ?? 0,
+    canDock: layout().canDock,
+  });
+  let lastLayout = untracked(paneLayout);
+  effect(() => {
+    const from = lastLayout;
+    const to = paneLayout();
+    lastLayout = to;
+    // NSH animates every changed frame below this view, including panes being hidden or restored.
+    if (
+      !terminal &&
+      from.docked !== to.docked &&
+      from.canDock &&
+      to.canDock &&
+      from.fullscreen === to.fullscreen &&
+      from.preview === to.preview &&
+      from.sides === to.sides &&
+      !motionless() &&
+      (props.visible?.() ?? true)
+    ) {
+      pageFrame?.animateLayout({
+        type: 'bezier',
+        bezier: [0.32, 0.72, 0, 1],
+        duration: dockDuration,
+      });
+    }
+  });
   effect(() => {
     const from = previous;
     const to = mode();
     if (from === to) return;
     previous = to;
-    const compact = isCompactViewport();
-    const reduced = motionless();
+    const reduced = untracked(motionless);
     const opening = to !== 'closed';
+    const compact = untracked(isCompactViewport);
     if (from === 'menu' || to === 'menu') {
       menuSettled.set(false);
       if (!compact) menu.set(0);
@@ -715,36 +761,31 @@ export function Workbench(props: {
           .then(({ finished }) => {
             if (finished && to === 'menu') menuSettled.set(true);
           });
-    } else if (!reduced && !compact && (props.visible?.() ?? true)) {
-      pageFrame?.animateLayout({ type: 'bezier', bezier: [0.32, 0.72, 0, 1], duration: 580 });
     }
-    if (opening) navMounted.set(true);
-    void opacity
-      .timing(opening ? 1 : 0, {
-        duration: reduced ? 150 : compact ? 680 : 290,
-        delay: opening && !compact && !reduced ? 290 : 0,
-        easing: curve,
-      })
-      .then(({ finished }) => {
-        if (finished && !opening) navMounted.set(false);
-      });
-  });
-  const peekMounted = signal(false);
-  const peekOpacity = createAnimatedValue(0);
-  if (props.sidebarHover)
-    effect(() => {
-      const open = hoverPeekShown();
-      if (!open && !untracked(peekMounted)) return;
-      if (open) peekMounted.set(true);
-      void peekOpacity
-        .timing(open ? 1 : 0, {
-          duration: motionless() ? 150 : open ? motion.overlayEnter : motion.overlayExit,
-          easing: curve,
-        })
-        .then(({ finished }) => {
-          if (finished && !open) peekMounted.set(false);
-        });
+    if (to === 'docked' && (!reduced || from === 'peek')) {
+      opacity.set(1);
+      if (!reduced && untracked(floating)) {
+        // Keep the live peek above the moving page until its edge clears the navigation.
+        const handoff = setTimeout(() => presentation.set('docked'), dockDuration);
+        return () => clearTimeout(handoff);
+      }
+      presentation.set(to);
+      return;
+    }
+    presentation.set(opening ? to : from);
+    const duration = reduced
+      ? 150
+      : compact
+        ? 680
+        : to === 'peek'
+          ? motion.overlayEnter
+          : from === 'peek'
+            ? motion.overlayExit
+            : dockDuration / 2;
+    void opacity.timing(opening ? 1 : 0, { duration, easing: curve }).then(({ finished }) => {
+      if (finished && !opening) presentation.set('closed');
     });
+  });
   const sidebarPanel = () => (
     <ResizablePanel
       visible={browser()}
@@ -755,7 +796,7 @@ export function Workbench(props: {
       style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
     >
       {terminal ? (
-        <If when={browser()}>{props.navigation()}</If>
+        <If when={browser()}>{props.navigation(hoverPeekShown)}</If>
       ) : (
         <View
           style={{ flex: 1 }}
@@ -798,32 +839,20 @@ export function Workbench(props: {
           >
             {panes()}
           </ResizablePanelGroup>
-          <Presence
-            when={showFloatingComposer()}
-            class={
-              terminal
-                ? undefined
-                : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
-            }
-            startingClass={terminal ? undefined : 'opacity-0 translate-y-[12px] scale-[0.97]'}
-            endingClass={
-              terminal
-                ? undefined
-                : `opacity-0 translate-y-[10px] scale-[0.97] duration-${motion.overlayExit}`
-            }
-            style={[
-              {
+          <If when={showFloatingComposer()}>
+            <View
+              style={{
                 position: 'absolute',
                 left: 24,
                 right: 24,
                 bottom: 16,
                 alignItems: 'center',
-              },
-              { pointerEvents: showFloatingComposer() ? 'box-none' : 'none' },
-            ]}
-          >
-            {props.floatingComposer?.()}
-          </Presence>
+                pointerEvents: 'box-none',
+              }}
+            >
+              {props.floatingComposer?.()}
+            </View>
+          </If>
         </View>
       </ResizablePanel>
     );
@@ -847,17 +876,30 @@ export function Workbench(props: {
         paddingBottom: bottomInset(),
       }}
     >
-      <If when={navMounted()}>
+      <If when={presentation() !== 'closed'}>
         <View
           web={{ element: 'nav' }}
           role="navigation"
           accessibilityLabel={props.navigationLabel ?? tr('Conversations')}
           accessibilityElementsHidden={mode() === 'closed'}
           disabled={mode() === 'closed'}
+          onMouseEnter={() => {
+            if (hoverPeekShown()) props.sidebarHover?.hoverOverlay(true);
+          }}
+          onMouseLeave={() => {
+            if (hoverPeekShown()) props.sidebarHover?.hoverOverlay(false);
+          }}
           style={{
+            backgroundColor: C.chrome,
+            zIndex: floating() ? 20 : 0,
             opacity,
-            transform:
-              isCompactViewport() && !motionless() ? [{ scale: menu.mul(0.28).add(0.72) }] : [],
+            transform: motionless()
+              ? []
+              : isCompactViewport()
+                ? [{ scale: menu.mul(0.28).add(0.72) }]
+                : floating()
+                  ? [{ translateX: opacity.sub(1).mul(isRtlLayout() ? -16 : 16) }]
+                  : [],
             position: 'absolute',
             top: 0,
             bottom: bottomInset(),
@@ -869,7 +911,22 @@ export function Workbench(props: {
             pointerEvents: mode() === 'closed' ? 'none' : 'auto',
           }}
         >
-          {props.navigation()}
+          <SidebarHoverHoldProvider value={props.sidebarHover?.acquireHold ?? null}>
+            {props.navigation(hoverPeekShown)}
+          </SidebarHoverHoldProvider>
+          <If when={floating()}>
+            <View
+              style={{
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                end: 0,
+                width: 1,
+                backgroundColor: C.lineSoft,
+                pointerEvents: 'none',
+              }}
+            />
+          </If>
         </View>
       </If>
       <View
@@ -921,50 +978,9 @@ export function Workbench(props: {
               overflow: 'hidden',
             }}
           >
-            {props.navigation()}
+            {props.navigation(hoverPeekShown)}
           </View>
           <View onPress={props.closeDrawer} style={{ flex: 1, backgroundColor: C.scrim }} />
-        </View>
-      </If>
-      <If when={peekMounted() && !browser() && !fullscreen()}>
-        <View
-          role="navigation"
-          accessibilityLabel={props.navigationLabel ?? tr('Conversations')}
-          accessibilityElementsHidden={!hoverPeekShown()}
-          disabled={!hoverPeekShown()}
-          style={[
-            {
-              opacity: peekOpacity,
-              transform: motionless()
-                ? []
-                : [{ translateX: peekOpacity.sub(1).mul(isRtlLayout() ? -16 : 16) }],
-              position: 'absolute',
-              start: 0,
-              top: 0,
-              bottom: 0,
-              zIndex: 20,
-              width: Math.min(layout().navigationWidth, available()),
-              borderEndWidth: 1,
-              borderEndColor: C.lineSoft,
-              backgroundColor: C.chrome,
-              overflow: 'hidden',
-            },
-            { pointerEvents: hoverPeekShown() ? 'auto' : 'none' },
-          ]}
-        >
-          <SidebarHoverHoldProvider value={props.sidebarHover!.acquireHold}>
-            <View
-              onMouseEnter={() => {
-                if (hoverPeekShown()) props.sidebarHover?.hoverOverlay(true);
-              }}
-              onMouseLeave={() => {
-                if (hoverPeekShown()) props.sidebarHover?.hoverOverlay(false);
-              }}
-              style={{ flex: 1, minHeight: 0 }}
-            >
-              {props.navigation(true)}
-            </View>
-          </SidebarHoverHoldProvider>
         </View>
       </If>
       <WindowDialog

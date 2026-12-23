@@ -89,14 +89,17 @@ export const floatingSidebarDialogTop = () => dialogTop(0);
 
 export const inlineToggleStart = () =>
   Math.max(16, isRtlLayout() ? controlsRight(true) : controlsLeft(true));
-export function headerInsets(atStart: boolean, atEnd: boolean, inset = 16) {
+export function headerInsets(atStart: boolean, atEnd: boolean, left = 16, right = 8) {
   if (!inlineTitleBar || windowSize().width < MOBILE_BREAKPOINT) return {};
+  // NSH's layout transition interpolates the header frame, not its padding.
   const toggle = inlineToggleStart() + 36 + 8 - PANEL_INSET;
-  const lights = Math.max(inset, controlsLeft(true) - PANEL_INSET);
   if (isRtlLayout()) {
-    return { ...(atStart && { paddingRight: toggle }), ...(atEnd && { paddingLeft: lights }) };
+    return {
+      marginRight: atStart ? toggle - right : 0,
+      paddingLeft: atEnd ? Math.max(left, controlsLeft(true) - PANEL_INSET) : left,
+    };
   }
-  return atStart ? { paddingLeft: toggle } : {};
+  return { marginLeft: atStart ? toggle - left : 0 };
 }
 /** Makes a header move the window, as the system's title bar does. */
 export const windowDrag = ownTitleBar ? { windowDrag: true } : undefined;
