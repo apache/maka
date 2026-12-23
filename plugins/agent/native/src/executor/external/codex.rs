@@ -252,9 +252,10 @@ async fn run(
     }
     journal.opened(thread.clone())?;
     if fresh_thread {
+        let deadline = tokio::time::Instant::now() + DECORATION_TIMEOUT;
         let name = format_maka_thread_name(request.get("title").and_then(Value::as_str));
-        if set_maka_thread_name(io, &thread, &name).await? {
-            assign_maka_section(io, &thread, maka_section).await?;
+        if set_maka_thread_name(io, &thread, &name, deadline).await? {
+            assign_maka_section(io, &thread, maka_section, deadline).await?;
         }
     }
     if let Some(update) =
@@ -852,12 +853,25 @@ fn format_maka_thread_name(title: Option<&str>) -> String {
     }
 }
 
-async fn set_maka_thread_name(io: &mut Pipe, thread: &str, name: &str) -> Result<bool, Error> {
+fn remaining_decoration_budget(deadline: tokio::time::Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    (!remaining.is_zero()).then_some(remaining)
+}
+
+async fn set_maka_thread_name(
+    io: &mut Pipe,
+    thread: &str,
+    name: &str,
+    deadline: tokio::time::Instant,
+) -> Result<bool, Error> {
+    let Some(timeout) = remaining_decoration_budget(deadline) else {
+        return Ok(false);
+    };
     match io
         .request_optional(
             "thread/name/set",
             serde_json::json!({"threadId": thread, "name": name}),
-            DECORATION_TIMEOUT,
+            timeout,
         )
         .await?
     {
@@ -880,16 +894,23 @@ enum SectionLookup {
     Unavailable,
 }
 
-async fn find_maka_section(io: &mut Pipe) -> Result<SectionLookup, Error> {
+async fn find_maka_section(
+    io: &mut Pipe,
+    deadline: tokio::time::Instant,
+) -> Result<SectionLookup, Error> {
     let mut cursor: Option<String> = None;
     let mut seen_cursors = std::collections::BTreeSet::new();
     for _ in 0..MAX_SECTION_LIST_PAGES {
+        let Some(timeout) = remaining_decoration_budget(deadline) else {
+            tracing::debug!("Maka section lookup exhausted decoration budget; skipping");
+            return Ok(SectionLookup::Unavailable);
+        };
         let params = match &cursor {
             Some(cursor) => serde_json::json!({"cursor": cursor}),
             None => serde_json::json!({}),
         };
         let page = match io
-            .request_optional("threadSection/list", params, DECORATION_TIMEOUT)
+            .request_optional("threadSection/list", params, timeout)
             .await?
         {
             OptionalRpc::Ok(page) => page,
@@ -939,7 +960,11 @@ async fn resolve_maka_section(
     thread: &str,
     maka_section: &tokio::sync::Mutex<Option<String>>,
     invalidate: Option<&str>,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<(String, bool)>, Error> {
+    let Some(lock_budget) = remaining_decoration_budget(deadline) else {
+        return Ok(None);
+    };
     // Codex app-server enforces section ID uniqueness only (not name uniqueness),
     // so serialize first-time lookup/creation within a Host to avoid duplicate "Maka" sections.
     let mut cached = tokio::select! {
@@ -947,7 +972,7 @@ async fn resolve_maka_section(
         () = io.retired.cancelled() => return Err(Error::ObservationRetired),
         () = io.stop.cancelled() => return Err(Error::Cancelled),
         () = io.cancellation.cancelled() => return Err(Error::Cancelled),
-        guard = tokio::time::timeout(DECORATION_TIMEOUT, maka_section.lock()) => match guard {
+        guard = tokio::time::timeout(lock_budget, maka_section.lock()) => match guard {
             Ok(guard) => guard,
             Err(_) => {
                 tracing::debug!(%thread, "Timed out waiting for Maka section lock; skipping");
@@ -963,40 +988,45 @@ async fn resolve_maka_section(
     if let Some(id) = cached.clone() {
         return Ok(Some((id, true)));
     }
-    let section_id = match find_maka_section(io).await? {
+    let section_id = match find_maka_section(io, deadline).await? {
         SectionLookup::Found(id) => id,
         SectionLookup::Unavailable => return Ok(None),
-        SectionLookup::NotFound => match io
-            .request_optional(
-                "threadSection/create",
-                serde_json::json!({"name": MAKA_SECTION_NAME}),
-                DECORATION_TIMEOUT,
-            )
-            .await?
-        {
-            OptionalRpc::Ok(created) => {
-                let Some(id) = created
-                    .pointer("/section/id")
-                    .or_else(|| created.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                else {
+        SectionLookup::NotFound => {
+            let Some(timeout) = remaining_decoration_budget(deadline) else {
+                return Ok(None);
+            };
+            match io
+                .request_optional(
+                    "threadSection/create",
+                    serde_json::json!({"name": MAKA_SECTION_NAME}),
+                    timeout,
+                )
+                .await?
+            {
+                OptionalRpc::Ok(created) => {
+                    let Some(id) = created
+                        .pointer("/section/id")
+                        .or_else(|| created.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        return Ok(None);
+                    };
+                    id.to_owned()
+                }
+                OptionalRpc::Rejected(reason) => {
+                    tracing::debug!(%thread, %reason, "Codex rejected threadSection/create; re-checking existing sections");
+                    match find_maka_section(io, deadline).await? {
+                        SectionLookup::Found(id) => id,
+                        SectionLookup::NotFound | SectionLookup::Unavailable => return Ok(None),
+                    }
+                }
+                OptionalRpc::TimedOut => {
+                    tracing::debug!(%thread, "Codex threadSection/create timed out; skipping section assignment");
                     return Ok(None);
-                };
-                id.to_owned()
-            }
-            OptionalRpc::Rejected(reason) => {
-                tracing::debug!(%thread, %reason, "Codex rejected threadSection/create; re-checking existing sections");
-                match find_maka_section(io).await? {
-                    SectionLookup::Found(id) => id,
-                    SectionLookup::NotFound | SectionLookup::Unavailable => return Ok(None),
                 }
             }
-            OptionalRpc::TimedOut => {
-                tracing::debug!(%thread, "Codex threadSection/create timed out; skipping section assignment");
-                return Ok(None);
-            }
-        },
+        }
     };
     *cached = Some(section_id.clone());
     Ok(Some((section_id, false)))
@@ -1006,40 +1036,61 @@ async fn assign_maka_section(
     io: &mut Pipe,
     thread: &str,
     maka_section: &tokio::sync::Mutex<Option<String>>,
+    deadline: tokio::time::Instant,
 ) -> Result<(), Error> {
-    let Some((mut section_id, mut from_cache)) =
-        resolve_maka_section(io, thread, maka_section, None).await?
+    let Some((section_id, from_cache)) =
+        resolve_maka_section(io, thread, maka_section, None, deadline).await?
     else {
         return Ok(());
     };
-    loop {
-        match io
-            .request_optional(
-                "thread/section/move",
-                serde_json::json!({"threadId": thread, "sectionId": section_id}),
-                DECORATION_TIMEOUT,
-            )
-            .await?
-        {
-            OptionalRpc::Ok(_) => return Ok(()),
-            OptionalRpc::Rejected(reason) if from_cache => {
-                tracing::debug!(%thread, %reason, "Codex rejected cached Maka section move; refreshing section");
-                let Some((fresh_id, fresh_cached)) =
-                    resolve_maka_section(io, thread, maka_section, Some(&section_id)).await?
-                else {
-                    return Ok(());
-                };
-                section_id = fresh_id;
-                from_cache = fresh_cached;
-            }
-            OptionalRpc::Rejected(reason) => {
-                tracing::debug!(%thread, %reason, "Codex rejected thread/section/move; continuing");
-                return Ok(());
-            }
-            OptionalRpc::TimedOut => {
-                tracing::debug!(%thread, "Codex thread/section/move timed out; continuing");
-                return Ok(());
-            }
+    let Some(timeout) = remaining_decoration_budget(deadline) else {
+        return Ok(());
+    };
+    match io
+        .request_optional(
+            "thread/section/move",
+            serde_json::json!({"threadId": thread, "sectionId": section_id}),
+            timeout,
+        )
+        .await?
+    {
+        OptionalRpc::Ok(_) => return Ok(()),
+        OptionalRpc::Rejected(reason) if from_cache => {
+            tracing::debug!(%thread, %reason, "Codex rejected cached Maka section move; refreshing section");
+        }
+        OptionalRpc::Rejected(reason) => {
+            tracing::debug!(%thread, %reason, "Codex rejected thread/section/move; continuing");
+            return Ok(());
+        }
+        OptionalRpc::TimedOut => {
+            tracing::debug!(%thread, "Codex thread/section/move timed out; continuing");
+            return Ok(());
+        }
+    }
+    let Some((fresh_id, _)) =
+        resolve_maka_section(io, thread, maka_section, Some(&section_id), deadline).await?
+    else {
+        return Ok(());
+    };
+    let Some(timeout) = remaining_decoration_budget(deadline) else {
+        return Ok(());
+    };
+    match io
+        .request_optional(
+            "thread/section/move",
+            serde_json::json!({"threadId": thread, "sectionId": fresh_id}),
+            timeout,
+        )
+        .await?
+    {
+        OptionalRpc::Ok(_) => Ok(()),
+        OptionalRpc::Rejected(reason) => {
+            tracing::debug!(%thread, %reason, "Codex rejected refreshed thread/section/move; continuing");
+            Ok(())
+        }
+        OptionalRpc::TimedOut => {
+            tracing::debug!(%thread, "Codex refreshed thread/section/move timed out; continuing");
+            Ok(())
         }
     }
 }
@@ -1100,41 +1151,45 @@ impl Sent {
                 optional_setup.push(request_id(&started, "thread/name/set")?);
                 started = input.required().await?;
             }
-            if started["method"] == "thread/section/move" {
+            let mut pre_move_count = 0usize;
+            while started["method"] == "thread/section/move" && pre_move_count < 2 {
                 if started["params"]["threadId"] != *thread {
                     return Err(Error::Unknown);
                 }
+                pre_move_count += 1;
                 optional_setup.push(request_id(&started, "thread/section/move")?);
                 started = input.required().await?;
             }
             let mut list_count = 0usize;
-            while started["method"] == "threadSection/list" {
-                list_count += 1;
-                if list_count > MAX_SECTION_LIST_PAGES {
-                    return Err(Error::Unknown);
-                }
-                optional_setup.push(request_id(&started, "threadSection/list")?);
-                started = input.required().await?;
-            }
-            if list_count > 0 && started["method"] == "threadSection/create" {
-                optional_setup.push(request_id(&started, "threadSection/create")?);
-                started = input.required().await?;
-                let mut retry_list_count = 0usize;
+            if pre_move_count <= 1 {
                 while started["method"] == "threadSection/list" {
-                    retry_list_count += 1;
-                    if retry_list_count > MAX_SECTION_LIST_PAGES {
+                    list_count += 1;
+                    if list_count > MAX_SECTION_LIST_PAGES {
                         return Err(Error::Unknown);
                     }
                     optional_setup.push(request_id(&started, "threadSection/list")?);
                     started = input.required().await?;
                 }
-            }
-            if list_count > 0 && started["method"] == "thread/section/move" {
-                if started["params"]["threadId"] != *thread {
-                    return Err(Error::Unknown);
+                if list_count > 0 && started["method"] == "threadSection/create" {
+                    optional_setup.push(request_id(&started, "threadSection/create")?);
+                    started = input.required().await?;
+                    let mut retry_list_count = 0usize;
+                    while started["method"] == "threadSection/list" {
+                        retry_list_count += 1;
+                        if retry_list_count > MAX_SECTION_LIST_PAGES {
+                            return Err(Error::Unknown);
+                        }
+                        optional_setup.push(request_id(&started, "threadSection/list")?);
+                        started = input.required().await?;
+                    }
                 }
-                optional_setup.push(request_id(&started, "thread/section/move")?);
-                started = input.required().await?;
+                if list_count > 0 && started["method"] == "thread/section/move" {
+                    if started["params"]["threadId"] != *thread {
+                        return Err(Error::Unknown);
+                    }
+                    optional_setup.push(request_id(&started, "thread/section/move")?);
+                    started = input.required().await?;
+                }
             }
         }
         if started["method"] == "thread/inject_items" {
@@ -1436,7 +1491,6 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, Outcome::Completed { .. }));
 
-        // Older Codex CLI returning -32601 on optional name/section RPCs also replays cleanly.
         let sent_old = vec![
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
@@ -1460,7 +1514,6 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, Outcome::Completed { .. }));
 
-        // Mismatched threadId on thread/name/set or thread/section/move must be rejected.
         let sent_bad_name = vec![
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
@@ -1476,7 +1529,6 @@ mod tests {
                 .is_err()
         );
 
-        // Optional setup RPCs must not appear on thread/resume.
         let sent_resume_with_name = vec![
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
@@ -1492,7 +1544,6 @@ mod tests {
                 .is_err()
         );
 
-        // Backward compatibility: legacy fresh thread spools with zero optional setup RPCs + inject_items still replay cleanly.
         let sent_legacy = vec![
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
@@ -1535,5 +1586,47 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, Outcome::Completed { .. }));
+
+        let sent_move_retry = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/name/set","params":{"threadId":thread,"name":"hi (Maka)"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-1"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-2"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let recv_move_retry = vec![
+            serde_json::json!({"id":1,"result":{"userAgent":"maka/0.179.0"}}),
+            serde_json::json!({"id":2,"result":{"thread":{"id":thread},"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}}),
+            serde_json::json!({"id":3,"result":{}}),
+            serde_json::json!({"id":4,"error":{"code":-32602,"message":"section not found"}}),
+            serde_json::json!({"id":5,"result":{}}),
+            serde_json::json!({"id":6,"result":{"turn":{"id":turn}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}),
+        ];
+        let mut input = jsonl_stream(&sent_move_retry);
+        let mut stream = jsonl_stream(&recv_move_retry);
+        let outcome = replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Completed { .. }));
+
+        let sent_three_moves = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-1"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-2"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"thread/section/move","params":{"threadId":thread,"sectionId":"sec-3"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"turn/start","params":{"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"input":[{"type":"text","text":"hi"}]}}),
+        ];
+        let mut input = jsonl_stream(&sent_three_moves);
+        let mut stream = jsonl_stream(&recv_move_retry);
+        assert!(
+            replay(&request, &binding, &mut input, &mut stream, &NoopSink)
+                .await
+                .is_err()
+        );
     }
 }
