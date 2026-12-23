@@ -109,7 +109,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   at UIKit’s live document end without relying on a selection from a JS snapshot.
 - **iOS context menus:** Custom previews report when UIKit requests and releases them. Changing `previewRevision` refreshes the presented snapshot without moving the source view.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
-- **iOS bounded row pans:** `panActivation.swipeX` opts a native pan into single-touch recognition, view-local edge exclusion and clamped horizontal values with immediate reversal. The same gate leaves rejected touches to scrolling. Other platforms and ordinary pans retain their existing behavior.
+- **iOS bounded row pans:** `panActivation.swipeX` opts a native pan into single-touch recognition, view-local edge exclusion and clamped horizontal values with immediate reversal. The gate and pan check event-wide touches on start and move; the root tracker interrupts an existing swipe even when its stationary finger is on a different row. The gate leaves rejected touches to scrolling. Other platforms and ordinary pans retain their existing behavior.
 - **iOS keyboard:** Non-directional UIKit focus updates for pressable views
   and native buttons do not transfer the first responder away from an editor.
   The iOS test agent also finds native controls in the active input accessory.

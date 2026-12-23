@@ -627,8 +627,8 @@ function SessionRow(props: {
     const range = [-2 * actionWidth, s().archived ? 0 : actionWidth];
     return offset.interpolate({ inputRange: range, outputRange: range, extrapolate: 'clamp' });
   });
-  const panDisabled = () => selection.multi() || selection.editing() || selection.busy();
-  const menuDisabled = () => panDisabled() || sliding();
+  const panDisabled = () => selection.editing() || selection.busy();
+  const menuDisabled = () => selection.multi() || panDisabled() || sliding();
   const settle = (target: number, velocity = 0) => {
     reveal.set(target);
     if (reduceMotion()) {
