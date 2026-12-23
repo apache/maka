@@ -42,25 +42,3 @@ export function takeExport(file: Blob | UploadFile, current: boolean) {
   if (!current && 'mime' in file) file.dispose();
   return current;
 }
-
-export function mediaFailure(
-  entry: Extract<DraftAttachment, { kind: 'preparing' | 'encodeFailed' }>,
-  info: AttachmentInfo,
-  video: DraftAttachment['video'],
-  code: string | undefined,
-): DraftAttachment {
-  const { key, media, picker } = entry;
-  const tooLarge = code === 'too_large';
-  if (code === 'memory' && !(picker === 'camera' && media.video)) {
-    media.dispose();
-    return { key, info, kind: 'failed', reason: 'memory', action: 'pick', picker };
-  } else if (picker === 'camera' && media.video && (tooLarge || !video)) {
-    return { key, info, video, media, picker, kind: 'captureFailed', tooLarge };
-  } else if (video && !tooLarge) {
-    return { ...entry, video, kind: 'encodeFailed' };
-  } else {
-    media.dispose();
-    const reason = tooLarge ? 'too_large' : 'invalid_file';
-    return { key, info, kind: 'failed', reason, action: 'pick', picker };
-  }
-}

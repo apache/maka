@@ -55,6 +55,8 @@ pub enum ViewKind {
     Native,
     /// A video player.
     Video,
+    /// An isolated plugin sub-surface running its own sandboxed QuickJS VM.
+    PluginSurface,
 }
 
 /// A web view.
@@ -199,6 +201,19 @@ impl Default for VideoProps {
     }
 }
 
+/// Properties of an isolated `<PluginSurface>` sub-surface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginSurfaceProps {
+    /// JS source code compiled locally inside the guest sandbox.
+    pub source: Option<String>,
+    /// Optional content digest used as the local compilation cache key and integrity check.
+    pub content_hash: Option<String>,
+    /// The scoped renderer resolved by the parent engine.
+    pub media: Option<crate::gpu::GpuSource>,
+    /// Per-VM heap, stack, and CPU limits.
+    pub limits: crate::space_bridge::PluginSurfaceLimits,
+}
+
 /// The properties of a native control.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NativeProps {
@@ -206,6 +221,8 @@ pub enum NativeProps {
     WebView(Box<WebProps>),
     /// A video player.
     Video(Box<VideoProps>),
+    /// An isolated plugin sub-surface.
+    PluginSurface(Box<PluginSurfaceProps>),
 }
 
 /// How a scroll view scrolls (React Native's ScrollView props).

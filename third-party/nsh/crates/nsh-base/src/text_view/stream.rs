@@ -346,6 +346,7 @@ pub(super) struct StreamController {
     inner: Rc<RefCell<StreamInner>>,
     wake: Rc<dyn Fn()>,
     pub markdown: Signal<Option<SharedString>>,
+    pub has_backlog: Signal<bool>,
     pub frame: Signal<Option<RevealFrame>>,
     pub busy: Signal<bool>,
     pub announced: Signal<bool>,
@@ -358,6 +359,7 @@ impl StreamController {
     ) -> Self {
         let inner = Rc::new(RefCell::new(StreamInner::new()));
         let markdown = signal(source.get_untracked());
+        let has_backlog = signal(false);
         let frame = signal(None::<RevealFrame>);
         let busy = signal(false);
         let announced = signal(false);
@@ -371,6 +373,9 @@ impl StreamController {
             let mut st = tick_inner.borrow_mut();
             let Some(cfg) = st.config else {
                 drop(st);
+                if has_backlog.get_untracked() {
+                    has_backlog.set(false);
+                }
                 if frame.get_untracked().is_some() {
                     frame.set(None);
                 }
@@ -441,10 +446,10 @@ impl StreamController {
             let is_front = StreamInner::is_front_driven(cfg.effect, reduced);
             let clear_dist = StreamInner::front_clear_distance(cfg, reduced);
             let target_front = st.doc_visible_chars as f64 + clear_dist;
-            let has_backlog = st.shown_bytes < raw_len;
+            let backlog_now = st.shown_bytes < raw_len;
 
             if is_front
-                && !has_backlog
+                && !backlog_now
                 && !st.parse_pending
                 && st.awaiting_render_frames == 0
                 && st.front_chars < target_front
@@ -456,7 +461,7 @@ impl StreamController {
             st.prune_settled(cfg, now_ms, reduced);
 
             let awaiting_render = st.awaiting_render_frames > 0;
-            let effects_active = has_backlog
+            let effects_active = backlog_now
                 || st.parse_pending
                 || awaiting_render
                 || if is_front {
@@ -475,7 +480,7 @@ impl StreamController {
                     front_chars: st.front_chars,
                     config: cfg,
                     reduced,
-                    active: cfg.active || st.shown_bytes < raw_len,
+                    active: cfg.active || backlog_now,
                 })
             } else {
                 st.settled_before = st.settled_before.max(st.doc_visible_chars);
@@ -484,17 +489,21 @@ impl StreamController {
                 None
             };
 
-            let still_busy =
-                cfg.active || st.shown_bytes < raw_len || st.parse_pending || awaiting_render;
+            let still_busy = cfg.active || backlog_now || st.parse_pending || awaiting_render;
             let just_finished = !still_busy && st.was_active;
             if just_finished {
                 st.was_active = false;
             }
             drop(st);
 
-            if let Some(md) = advanced_markdown {
-                markdown.set(Some(md));
-            }
+            batch(|| {
+                if has_backlog.get_untracked() != backlog_now {
+                    has_backlog.set(backlog_now);
+                }
+                if let Some(md) = advanced_markdown {
+                    markdown.set(Some(md));
+                }
+            });
             frame.set(next_frame);
             if busy.get_untracked() != still_busy {
                 busy.set(still_busy);
@@ -554,9 +563,12 @@ impl StreamController {
                 st.last_frame_ms = None;
                 drop(st);
                 eff_unsub();
-                markdown.set(None);
-                frame.set(None);
-                busy.set(false);
+                batch(|| {
+                    has_backlog.set(false);
+                    markdown.set(None);
+                    frame.set(None);
+                    busy.set(false);
+                });
                 return;
             };
 
@@ -580,9 +592,12 @@ impl StreamController {
                 st.last_frame_ms = None;
                 drop(st);
                 eff_unsub();
-                markdown.set(Some(raw));
-                frame.set(None);
-                busy.set(false);
+                batch(|| {
+                    has_backlog.set(false);
+                    markdown.set(Some(raw));
+                    frame.set(None);
+                    busy.set(false);
+                });
                 return;
             };
 
@@ -601,8 +616,11 @@ impl StreamController {
                 st.was_active = cfg.active;
                 st.ended_at_ms = None;
                 drop(st);
-                markdown.set(Some(raw));
-                busy.set(cfg.active);
+                batch(|| {
+                    has_backlog.set(false);
+                    markdown.set(Some(raw));
+                    busy.set(cfg.active);
+                });
                 eff_unsub();
                 return;
             }
@@ -621,9 +639,12 @@ impl StreamController {
                 st.was_active = cfg.active;
                 st.last_frame_ms = None;
                 drop(st);
-                markdown.set(Some(raw));
-                busy.set(cfg.active);
-                frame.set(None);
+                batch(|| {
+                    has_backlog.set(false);
+                    markdown.set(Some(raw));
+                    busy.set(cfg.active);
+                    frame.set(None);
+                });
                 eff_unsub();
                 return;
             }
@@ -637,9 +658,9 @@ impl StreamController {
                 st.ended_at_ms = None;
             }
 
-            let has_backlog = st.shown_bytes < st.raw.len();
+            let backlog_now = st.shown_bytes < st.raw.len();
             let needs_finish_flush = !cfg.active && st.was_active;
-            let needs_tick = has_backlog
+            let needs_tick = backlog_now
                 || needs_finish_flush
                 || st.parse_pending
                 || st.awaiting_render_frames > 0
@@ -647,6 +668,9 @@ impl StreamController {
                 || frame.get_untracked().is_some();
             drop(st);
 
+            if has_backlog.get_untracked() != backlog_now {
+                has_backlog.set(backlog_now);
+            }
             if cfg.active {
                 busy.set(true);
             }
@@ -659,6 +683,7 @@ impl StreamController {
             inner,
             wake,
             markdown,
+            has_backlog,
             frame,
             busy,
             announced,

@@ -47,6 +47,7 @@ mod mount;
 mod native;
 mod navigation;
 mod notifications;
+mod plugin_surface;
 mod popup;
 mod presenting;
 mod quit_request;

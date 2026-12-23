@@ -26,6 +26,7 @@ import {
   Button,
   C,
   captionTextStyle,
+  dropdownMotionProps,
   floatingStyle,
   quietHoverStyle,
   radius,
@@ -71,6 +72,7 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
         placement="top"
         align="end"
         offset={8}
+        {...dropdownMotionProps('top', 'end')}
         popupStyle={{ ...floatingStyle(), padding: 12 }}
         trigger={
           <Button

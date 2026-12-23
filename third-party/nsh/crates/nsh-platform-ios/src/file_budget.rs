@@ -25,6 +25,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const CAPACITY: usize = 64 * 1024 * 1024;
 static AVAILABLE: AtomicUsize = AtomicUsize::new(CAPACITY);
 
+pub(crate) fn available() -> usize {
+    AVAILABLE.load(Ordering::Relaxed)
+}
+
 /// A charge that is released on drop.
 pub struct Reservation(usize);
 
@@ -74,7 +78,13 @@ mod tests {
         let upload = data.clone();
         drop(data);
         assert!(reserve(CAPACITY).is_none());
+        let rest = reserve(CAPACITY - 1).unwrap();
+        assert!(reserve(1).is_none());
         drop(upload);
+        let last = reserve(1).unwrap();
+        drop(rest);
+        assert!(reserve(CAPACITY).is_none());
+        drop(last);
         assert!(reserve(CAPACITY).is_some());
     }
 }

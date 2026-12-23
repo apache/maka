@@ -63,6 +63,13 @@ impl Host for Runtime {
         out.append(&mut self.bindings.ops.borrow_mut());
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
+        if matches!(
+            event,
+            EventKind::Message | EventKind::Binary | EventKind::Ready | EventKind::Error
+        ) && self.dom.is_detached_plugin_surface(id)
+        {
+            return;
+        }
         self.event(
             "event",
             (|| {

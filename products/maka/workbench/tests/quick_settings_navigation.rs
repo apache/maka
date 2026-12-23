@@ -528,11 +528,12 @@ fn sidebar_hover_peek_macos_handoff_pin_scroll_and_clean_unmount() {
     app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_FLOATING).unwrap();
 
-    // Leaving closes after the delay and leaves no hidden focusable controls behind.
+    // Leaving closes after the hover delay + 150ms Presence exit and leaves no focusable controls behind.
     app.hover(SIDEBAR_AWAY).unwrap();
     app.run_for(SIDEBAR_HOVER_CLOSE_DELAY / 2).unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(true));
-    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY).unwrap();
+    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY + std::time::Duration::from_millis(200))
+        .unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
     assert_eq!(
         app.screen().matches("role:button[Navigation actions]"),
@@ -1081,6 +1082,12 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 }
 
+fn close_whats_new(app: &mut nsh_testing::Headless) {
+    app.press("role:button[Done]").unwrap();
+    app.wait_for_gone("role:button[Done]", Duration::from_secs(3))
+        .unwrap();
+}
+
 #[test]
 fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() {
     let mut app = fixture_app("tests/fixtures/whats-new.tsx");
@@ -1101,18 +1108,18 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
 
     // Switching UI locale to zh-CN selects localized highlights in the modal; unmatched ja falls back to English.
     app.wait_for("text:Added PDF preview").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     app.wait_for("text:dismissed:1").unwrap();
     app.press("role:button[Locale zh-CN]").unwrap();
     app.press("role:button[Manual What's New]").unwrap();
     app.wait_for("text:新增 PDF 预览").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     app.press("role:button[Locale ja]").unwrap();
     app.press("role:button[Manual What's New]").unwrap();
     app.wait_for("text:Added PDF preview").unwrap();
 
     // Closing the details dialog hides the modal cleanly.
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     app.wait_for("text:dismissed:1").unwrap();
     assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
     assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
@@ -1120,7 +1127,7 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
     // Manual reopen from Settings always works even after dismissal.
     app.press("role:button[Manual What's New]").unwrap();
     app.wait_for("text:What's New in 0.4.0").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
 }
 
@@ -1151,7 +1158,7 @@ fn whats_new_banner_requires_resolved_notes_for_active_locale_while_manual_open_
     )
     .unwrap();
     app.wait_for("role:button[Full release notes]").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
 }
 
 #[test]
@@ -1445,7 +1452,7 @@ fn whats_new_short_viewports_keep_sidebar_footer_and_modal_chrome_unclipped() {
         header_bounds,
         done_bounds
     );
-    short_modal.press("role:button[Done]").unwrap();
+    close_whats_new(&mut short_modal);
     assert_eq!(
         short_modal.screen().matches("text:What's New in 0.4.0"),
         Ok(false)

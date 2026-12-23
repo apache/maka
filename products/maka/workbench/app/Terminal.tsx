@@ -49,6 +49,7 @@ import {
   sanitizeTerminalPaste,
   shortDirName,
   terminalShortcut,
+  usePowerShellQuoting,
   type NavDirection,
   type SplitDirection,
 } from './terminalLayout';
@@ -135,6 +136,7 @@ export function Terminal(props: {
 
   const palette = computed(terminalPalette);
   const result = () => model.entry().result;
+  const powershellQuoting = () => usePowerShellQuoting(platform.os === 'windows', result().cmd);
   const ready = model.controllable;
   const isActive = () => (props.active ? props.active() : true);
   const message = () =>
@@ -179,8 +181,9 @@ export function Terminal(props: {
       const files = await Clipboard.readFiles();
       if (files.length > 0) {
         const isWin = platform.os === 'windows';
+        const powershell = powershellQuoting();
         const escaped = files
-          .map((uri) => escapeShellPath(fileUriToLocalPath(uri, isWin), isWin))
+          .map((uri) => escapeShellPath(fileUriToLocalPath(uri, isWin), powershell))
           .filter(Boolean)
           .join(' ');
         if (escaped) {
@@ -514,6 +517,7 @@ export function Terminal(props: {
             searchQuery={findOpen() ? findQuery() : ''}
             findActive={findOpen() && findQuery().length > 0}
             readOnly={!ready()}
+            powershellQuoting={powershellQuoting()}
             onData={({ data }) => model.data(data)}
             onPaste={({ text }) => model.action({ type: 'paste', text })}
             onMouse={(mouse) => model.action(mouseAction(mouse))}
@@ -727,31 +731,33 @@ export function Terminal(props: {
         />
       </If>
 
-      <If when={confirmation() && model.canStop()}>
-        <ModalDialog size="alert" onCancel={() => confirmation.set(false)}>
-          <DialogHeader
-            title={tr('Stop this agent command?')}
-            detail={`${result().cmd}\n${tr('The agent sees it as stopped and may start it again.')}`}
+      <ModalDialog
+        open={confirmation() && model.canStop()}
+        size="alert"
+        onCancel={() => confirmation.set(false)}
+      >
+        <DialogHeader
+          title={tr('Stop this agent command?')}
+          detail={`${result().cmd}\n${tr('The agent sees it as stopped and may start it again.')}`}
+        />
+        <DialogFooter>
+          <SettingsButton
+            label={tr('Cancel')}
+            tone="quiet"
+            autoFocus
+            onPress={() => confirmation.set(false)}
           />
-          <DialogFooter>
-            <SettingsButton
-              label={tr('Cancel')}
-              tone="quiet"
-              autoFocus
-              onPress={() => confirmation.set(false)}
-            />
-            <SettingsButton
-              label={tr('Stop process')}
-              accessibilityLabel={tr('Confirm stop terminal process')}
-              tone="danger"
-              onPress={() => {
-                confirmation.set(false);
-                void model.stop();
-              }}
-            />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+          <SettingsButton
+            label={tr('Stop process')}
+            accessibilityLabel={tr('Confirm stop terminal process')}
+            tone="danger"
+            onPress={() => {
+              confirmation.set(false);
+              void model.stop();
+            }}
+          />
+        </DialogFooter>
+      </ModalDialog>
     </View>
   );
 }

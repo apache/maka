@@ -3086,7 +3086,11 @@ pub(crate) fn draw_into(
     );
     let mut cx = DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now())?;
     cx.offscreen = offscreen;
-    cx.owner = hwnd;
+    cx.owner = if window.is_none() {
+        surface.display_hwnd()
+    } else {
+        hwnd
+    };
     cx.opaque_target = opaque_target;
     cx.surface_key = surface.key();
     cx.whole_change = surface.whole_change();

@@ -3746,6 +3746,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 > [!NOTE]
 > Props, events and command arguments cross to the native side as JSON. Registered components and functions are the host app's own code: NSH's [sandbox limits and capabilities](../docs/sandbox-and-capabilities.md) do not apply to what they do.
 
+## MediaSurface
+
+```tsx
+import { MediaSurface } from "nsh/rtc";
+
+<MediaSurface trackId={cameraId} fit="cover" mirror style={{ width: 320, height: 180 }} />
+```
+
+`MediaSurface` displays a native video track without passing pixels through JS. The default `fit="contain"` shows the whole frame with transparent margins. `"cover"` crops the center to fill the view. `mirror` flips the video horizontally. Children stay above the video and keep their orientation.
+
+The host registers `nsh_gpu::media_renderer` under `nsh_core::gpu::MEDIA_SURFACE`. On macOS a parent can give a `PluginSurface` a `mediaScope` that its Rust `PluginMediaResolver` resolves to a renderer for that instance. An unavailable track or renderer leaves the view transparent.
+
 ## gpuView
 
 `gpuView` gives you a component whose box your own Rust code draws with [wgpu](https://wgpu.rs), on every frame it needs one: a drawing of hundreds of thousands of lines, a 3D model, a simulation, at the display's rate. The renderer runs on a render thread, never in JS and never on the main thread, and its frames are shown under the view's children like a background, clipped to its rounded corners, scrolled and overlapped like any view.

@@ -389,6 +389,31 @@ pub(crate) fn landmarks_index(
     landmarks_selected_index(c, owner_key, cut, limit, stop, min_admission, None, None)
 }
 
+pub(crate) fn landmark_prompts_sql() -> String {
+    let visible = query::row_visible_at("?2");
+    format!(
+        r#"SELECT d.turn,
+                  COALESCE(MIN(CASE WHEN d.origin_json IS NULL THEN d.sequence END), MIN(d.sequence)) AS first
+           FROM agent_recall_messages d INDEXED BY agent_recall_user_origin {STAGES}
+           JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+           LEFT JOIN agent_room_reply_landmarks l ON l.session=?5 AND l.turn=d.turn
+           WHERE d.namespace_id=?1 AND {visible} AND d.internal=0 AND d.role='"user"'
+             AND h.admission_sequence>?3
+             AND (d.origin_json IS NULL OR l.turn IS NOT NULL OR d.turn IN (SELECT value FROM json_each(?4)))
+           GROUP BY d.turn"#
+    )
+}
+
+pub(crate) fn landmark_tail_sql() -> String {
+    let visible = query::row_visible_at("?2");
+    format!(
+        "SELECT d.sequence,d.ordinal FROM agent_recall_messages d INDEXED BY agent_recall_turn {STAGES}
+         JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+         WHERE d.namespace_id=?1 AND {visible} AND d.internal=0 AND h.admission_sequence>?3 AND d.turn=?4
+         ORDER BY d.sequence DESC,d.ordinal DESC LIMIT 1"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn landmarks_selected_index(
     c: &Connection,
@@ -407,54 +432,31 @@ pub(crate) fn landmarks_selected_index(
     let Some(ns_id) = crate::namespace::find_id(c, owner_key, &cut.session)? else {
         return Ok(vec![]);
     };
-    let cut_visible = query::row_visible_at("?2");
+    let prompts = landmark_prompts_sql();
     let sql = format!(
-        "WITH prompts AS (
-        SELECT d.turn,
-               COALESCE(
-                   MIN(CASE WHEN d.origin_json IS NULL THEN d.sequence END),
-                   MIN(d.sequence)
-               ) AS first
-        FROM agent_recall_messages d {STAGES}
-        WHERE d.namespace_id=?1 AND {cut_visible} AND d.internal=0
-          AND d.role='\"user\"'
-          AND (d.origin_json IS NULL
-               OR (?6 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?6)))
-               OR EXISTS(SELECT 1 FROM agent_room_reply_landmarks WHERE session=?7 AND turn=d.turn))
-          AND EXISTS(SELECT 1 FROM agent_session_history h
-                     WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
-                       AND h.admission_sequence>?4)
-        GROUP BY d.turn
-    ), ranked AS (
-        SELECT *, row_number() OVER(ORDER BY first,turn)-1 AS ordinal, count(*) OVER() AS total
-        FROM prompts
-    ), sampled AS (
-        SELECT * FROM ranked
-        WHERE (?5 IS NULL AND (total<=?3 OR ordinal=0 OR ordinal=total-1
-               OR (ordinal*(?3-1)/(total-1))<>((ordinal-1)*(?3-1)/(total-1))))
-           OR ordinal IN(SELECT value FROM json_each(?5))
-        ORDER BY first,turn LIMIT ?3
-    )
-    SELECT s.turn, s.first, (
-        SELECT d.sequence FROM agent_recall_messages d INDEXED BY agent_recall_turn {STAGES}
-        WHERE d.namespace_id=?1 AND d.turn=s.turn AND {cut_visible} AND d.internal=0
-          AND EXISTS(SELECT 1 FROM agent_session_history h
-                     WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
-                       AND h.admission_sequence>?4)
-        ORDER BY d.sequence DESC LIMIT 1
-    )
-    FROM sampled s ORDER BY s.first,s.turn"
+        "WITH prompts AS ({prompts}), ranked AS (
+            SELECT *, row_number() OVER(ORDER BY first,turn)-1 AS ordinal, count(*) OVER() AS total
+            FROM prompts
+        )
+        SELECT turn,first FROM ranked
+        WHERE (?7 IS NULL AND (total<=?6 OR ordinal=0 OR ordinal=total-1
+               OR (ordinal*(?6-1)/(total-1))<>((ordinal-1)*(?6-1)/(total-1))))
+           OR ordinal IN(SELECT value FROM json_each(?7))
+        ORDER BY first,turn LIMIT ?6"
     );
     let mut statement = c.prepare_cached(&sql)?;
+    let mut tail = c.prepare_cached(&landmark_tail_sql())?;
     let ranks_json = ranks.map(serde_json::to_string).transpose()?;
+    let through = number(cut.through_sequence)?;
+    let floor = number(min_admission)?;
     let mut rows = statement.query(params![
         ns_id,
-        number(cut.through_sequence)?,
-        i64::from(limit),
-        number(min_admission)?,
-        ranks_json,
+        through,
+        floor,
         extra_turns_json,
         cut.session,
+        i64::from(limit),
+        ranks_json,
     ])?;
     let unsealed =
         index::unsealed_external_segment_headers(c, ns_id, cut.through_sequence, min_admission)?;
@@ -463,7 +465,6 @@ pub(crate) fn landmarks_selected_index(
         check(stop)?;
         let turn: String = row.get(0)?;
         let first: i64 = row.get(1)?;
-        let last: i64 = row.get(2)?;
         let detail_sql = r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=?1 AND turn=?2 AND sequence=?3 AND internal=0 AND role='"user"' ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#;
         let (ordinal, inline_body, origin_raw, block_id, block_slot): (
             i64,
@@ -492,16 +493,9 @@ pub(crate) fn landmarks_selected_index(
             };
             landmark_label(&body)
         };
-        let last_ordinal: i64 = c
-            .prepare_cached(&format!(
-                "SELECT MAX(d.ordinal) FROM agent_recall_messages d {STAGES}
-             WHERE d.namespace_id=?1 AND d.turn=?3 AND d.sequence=?4
-               AND d.internal=0 AND {cut_visible}"
-            ))?
-            .query_row(
-                params![ns_id, number(cut.through_sequence)?, turn, last],
-                |r| r.get(0),
-            )?;
+        let (last, last_ordinal) = tail.query_row(params![ns_id, through, floor, turn], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
         let mut last_position = RowPosition {
             source_sequence: unsigned(last)?,
             item_index: unsigned(last_ordinal)?,
@@ -667,10 +661,8 @@ pub(crate) fn landmarks_count_index(
     let Some(ns_id) = crate::namespace::find_id(c, owner_key, &cut.session)? else {
         return Ok(0);
     };
-    let cut_visible = query::row_visible_at("?2");
     let count: i64 = c.query_row(
-        &format!("SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d {STAGES} JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND {cut_visible} AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR (?4 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?4)))
-            OR EXISTS(SELECT 1 FROM agent_room_reply_landmarks WHERE session=?5 AND turn=d.turn)) GROUP BY d.turn)"),
+        &format!("SELECT COUNT(*) FROM ({})", landmark_prompts_sql()),
         params![
             ns_id,
             number(cut.through_sequence)?,

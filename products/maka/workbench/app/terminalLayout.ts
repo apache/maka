@@ -467,12 +467,18 @@ export function formatShellLabel(input: {
   return { label, tooltip };
 }
 
-export function escapeShellPath(path: string, isWindows: boolean): string {
+export function usePowerShellQuoting(
+  isWindows: boolean,
+  command: string | undefined | null,
+): boolean {
+  return isWindows && shellBaseName(command).toLowerCase() !== 'bash';
+}
+
+export function escapeShellPath(path: string, powershell: boolean): string {
   if (!path) return "''";
-  if (isWindows) {
-    // PowerShell single-quoted literal prevents $var / backtick / subexpression expansion.
+  if (powershell) {
     if (/^[A-Za-z0-9\\/:._\-+]+$/.test(path)) return path;
-    return `'${path.replace(/'/g, "''")}'`;
+    return `'${path.replace(/['\u2018-\u201b]/g, (quote) => quote + quote)}'`;
   }
   if (/^[A-Za-z0-9/._\-+,:@%]+$/.test(path)) return path;
   return `'${path.replace(/'/g, "'\\''")}'`;

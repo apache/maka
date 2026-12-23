@@ -18,13 +18,14 @@
  */
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use nsh_core::{
-    EventKind, EventPayload, NodeId, Size,
+    Command, EventKind, EventPayload, NodeId, Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::px,
+    time::Clock,
 };
 
 #[path = "fixtures/pdf_bridge.rs"]
@@ -42,7 +43,12 @@ impl PdfViewerTestHost {
     }
 }
 
-fn start_pdf_viewer_app(os: Os, idiom: Idiom, web_views: bool) -> nsh_testing::Headless {
+fn start_pdf_viewer_app(
+    os: Os,
+    idiom: Idiom,
+    web_views: bool,
+    clock: Clock,
+) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(PdfViewerTestHost));
@@ -73,6 +79,7 @@ fn start_pdf_viewer_app(os: Os, idiom: Idiom, web_views: bool) -> nsh_testing::H
             ..Environment::default()
         },
         ui_sets: sets,
+        clock,
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap()
@@ -80,7 +87,7 @@ fn start_pdf_viewer_app(os: Os, idiom: Idiom, web_views: bool) -> nsh_testing::H
 
 #[test]
 fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_desktop() {
-    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true);
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true, Clock::system());
     let gone_timeout = Duration::from_secs(5);
 
     app.wait_for("text:1.50 MiB").unwrap();
@@ -148,7 +155,7 @@ fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_deskt
 
 #[test]
 fn pdf_degrades_gracefully_when_webview_is_unavailable_on_desktop() {
-    let mut app = start_pdf_viewer_app(Os::Linux, Idiom::Desktop, false);
+    let mut app = start_pdf_viewer_app(Os::Linux, Idiom::Desktop, false, Clock::system());
 
     app.wait_for("text:report.pdf").unwrap();
     app.wait_for("text:Format: PDF 1.7").unwrap();
@@ -165,7 +172,7 @@ fn pdf_degrades_gracefully_when_webview_is_unavailable_on_desktop() {
 
 #[test]
 fn pdf_renders_graceful_summary_card_in_terminal_mode() {
-    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Terminal, false);
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Terminal, false, Clock::system());
 
     app.wait_for("text:report.pdf").unwrap();
     app.wait_for("text:Format: PDF 1.7").unwrap();
@@ -183,7 +190,7 @@ fn pdf_renders_graceful_summary_card_in_terminal_mode() {
 }
 
 fn open_pdf() -> nsh_testing::Headless {
-    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true);
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true, Clock::system());
     pdf_bridge::ready(&mut app);
     app
 }
@@ -453,4 +460,78 @@ fn pdf_rechecks_the_source_before_delivery_and_retains_an_unsent_question() {
         serde_json::json!({"type":"release","docId":1,"seq":1}),
     );
     app.wait_for("text:fullReads=0").unwrap();
+}
+
+fn find_commands(app: &mut nsh_testing::Headless) -> Vec<serde_json::Value> {
+    app.screen()
+        .commands()
+        .iter()
+        .filter_map(|(_, command)| match command {
+            Command::PostMessage(data) => serde_json::from_str(data).ok(),
+            _ => None,
+        })
+        .filter(|message: &serde_json::Value| {
+            message["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("search"))
+        })
+        .collect()
+}
+
+fn submit_find(app: &mut nsh_testing::Headless, expected: serde_json::Value) {
+    app.clear_commands();
+    app.submit("label:Find in PDF").unwrap();
+    assert_eq!(find_commands(app), [expected]);
+    app.clear_commands();
+    app.fast_forward(Duration::from_millis(200)).unwrap();
+    assert!(find_commands(app).is_empty());
+}
+
+#[test]
+fn pdf_find_enter_searches_an_edited_query_instead_of_stepping_through_old_matches() {
+    const FIND: &str = "label:Find in PDF";
+    let mut app = start_pdf_viewer_app(
+        Os::MacOs,
+        Idiom::Desktop,
+        true,
+        Clock::manual(SystemTime::UNIX_EPOCH),
+    );
+    pdf_bridge::ready(&mut app);
+    app.press("role:button[Find in PDF]").unwrap();
+    app.pause_clock().unwrap();
+    app.type_text(FIND, "alpha").unwrap();
+    app.fast_forward(Duration::from_millis(200)).unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"search","query":"alpha"}),
+    );
+    post(
+        &mut app,
+        serde_json::json!({"type":"search_state","docId":1,"query":"alpha","matchIndex":1,"matchCount":3,"searching":false}),
+    );
+    app.wait_for("text:1 / 3").unwrap();
+    submit_find(
+        &mut app,
+        serde_json::json!({"type":"search_navigate","direction":"next"}),
+    );
+
+    app.clear(FIND).unwrap();
+    app.type_text(FIND, "omega").unwrap();
+    submit_find(
+        &mut app,
+        serde_json::json!({"type":"search","query":"omega"}),
+    );
+
+    post(
+        &mut app,
+        serde_json::json!({"type":"search_state","docId":1,"query":"alpha","matchIndex":2,"matchCount":3,"searching":false}),
+    );
+    assert_eq!(app.screen().count("text:2 / 3").unwrap(), 0);
+    post(
+        &mut app,
+        serde_json::json!({"type":"search_state","docId":1,"query":"omega","matchIndex":1,"matchCount":1,"searching":false}),
+    );
+    app.wait_for("text:1 / 1").unwrap();
+    app.clear(FIND).unwrap();
+    submit_find(&mut app, serde_json::json!({"type":"search","query":""}));
 }

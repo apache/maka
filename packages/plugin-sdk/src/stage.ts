@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { QuoteRef, UiTarget } from './generated/runtime.js';
+import type { QuoteRef, UiTarget, WorkspacePath } from './generated/runtime.js';
 import type { UiContext, UiHost, UiRuntime } from './workbench.js';
 
 export interface StageOpenOptions {
@@ -40,6 +40,7 @@ export interface StageFileRouteParams {
 
 export interface StageTabMeta {
   readonly title: string;
+  readonly workspaceFile?: { readonly sessionId: string; readonly path: WorkspacePath };
   readonly icon?: string;
   readonly dirty?: boolean;
   readonly badge?: string;
