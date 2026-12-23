@@ -1163,7 +1163,14 @@ pub(super) async fn observation(
     let mut last_completed_turn_id = None;
     let mut compacting = None;
     let mut tool_seeds = Vec::new();
-    if let Some(latest) = observed.latest {
+    if let Some(latest) = &observed.latest
+        && let Some(terminal) = &latest.model_terminal
+    {
+        latest_run_id = Some(latest.source.run);
+        if *terminal == Terminal::Completed {
+            last_completed_turn_id = Some(latest.source.spec.turn_id.clone());
+        }
+    } else if let Some(latest) = observed.latest {
         let pending_interactions = latest.pending_interactions;
         let latest = latest.source;
         let view = history

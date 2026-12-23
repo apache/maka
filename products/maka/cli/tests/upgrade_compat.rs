@@ -2066,6 +2066,17 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&112) {
+                let partial: bool = conn
+                    .query_row(
+                        "SELECT partial FROM pragma_index_list('agent_recall_messages')
+                         WHERE name='agent_recall_user_origin'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(partial, "v112 Recall user origin index on {rel}");
+            }
             if has_runs > 0 && versions.contains(&106) {
                 let (pending, legacy): (bool, bool) = conn
                     .query_row(
@@ -6777,6 +6788,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&102));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,
