@@ -56,6 +56,7 @@ mod pagination;
 pub mod plot;
 mod popover;
 mod popup;
+mod presence;
 mod progress;
 mod radio;
 mod resizable;
@@ -214,6 +215,7 @@ pub use crate::{
     },
     popover::{Popover, PopoverElement, PopoverEvent, PopoverProps, popover},
     popup::OpenChangeReason,
+    presence::{Presence, PresenceElement, PresenceEvent, PresenceProps, presence},
     progress::{Progress, ProgressElement, ProgressProps, progress},
     radio::{
         Radio, RadioElement, RadioEvent, RadioGroup, RadioGroupElement, RadioGroupProps,
@@ -359,11 +361,11 @@ pub mod parts {
         CarouselNext, CarouselPagination, CarouselPaginationItem, CarouselPrevious, Checkbox,
         Collapsible, ColorArea, ColorEyeDropper, ColorField, ColorPicker, ColorSlider, ColorSwatch,
         Combobox, Command, ContextMenu, DataTable, DatePicker, DockArea, HoverCard, Link, Menu,
-        MenuButton, MenuItem, MenuSeparator, NumberInput, OtpInput, Pagination, Popover, Progress,
-        Radio, RadioGroup, ResizablePanel, ResizablePanelGroup, Scrollbar, Select, Sheet, Slider,
-        SplitView, Submenu, Switch, Tab, Table, TableBody, TableCaption, TableCell, TableFooter,
-        TableHead, TableHeader, TableRow, Tabs, TextView, TimeField, TitleBar, Toast, ToastStack,
-        Toggle, ToggleGroup, Toolbar, ToolbarGroup, ToolbarSeparator, Tooltip, Tree,
+        MenuButton, MenuItem, MenuSeparator, NumberInput, OtpInput, Pagination, Popover, Presence,
+        Progress, Radio, RadioGroup, ResizablePanel, ResizablePanelGroup, Scrollbar, Select, Sheet,
+        Slider, SplitView, Submenu, Switch, Tab, Table, TableBody, TableCaption, TableCell,
+        TableFooter, TableHead, TableHeader, TableRow, Tabs, TextView, TimeField, TitleBar, Toast,
+        ToastStack, Toggle, ToggleGroup, Toolbar, ToolbarGroup, ToolbarSeparator, Tooltip, Tree,
     };
     #[cfg(feature = "editor")]
     use crate::{DiffView, Editor};
@@ -497,6 +499,7 @@ pub mod parts {
     pub fn overlays(registry: &mut Registry) {
         registry
             .register::<Popover>()
+            .register::<Presence>()
             .register::<HoverCard>()
             .register::<Sheet>()
             .register::<Tooltip>();
@@ -774,6 +777,7 @@ mod tests {
                 "OtpInput",
                 "Pagination",
                 "Popover",
+                "Presence",
                 "Progress",
                 "Radio",
                 "RadioGroup",
@@ -921,6 +925,7 @@ pub const COMPONENT_PARTS: &[(&str, &str)] = &[
     ("Submenu", "menu"),
     ("HoverCard", "overlays"),
     ("Popover", "overlays"),
+    ("Presence", "overlays"),
     ("Sheet", "overlays"),
     ("Tooltip", "overlays"),
     ("Select", "select"),

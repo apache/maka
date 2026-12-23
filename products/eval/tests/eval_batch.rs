@@ -169,6 +169,11 @@ fn read_invocations(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn tool_totals(calls: u64) -> Value {
+    json!({"calls": calls, "success": calls, "error": 0, "unknown": 0, "rejected": 0,
+        "durationMs": calls as f64 * 50.0, "meanLatencyMs": 50.0})
+}
+
 fn evidence(input: u64, output: u64, known_usd: f64, unvalued: u64, unpriced: u64) -> Value {
     json!({
         "stepsObserved": 2,
@@ -182,7 +187,7 @@ fn evidence(input: u64, output: u64, known_usd: f64, unvalued: u64, unpriced: u6
                     "cacheRead": { "known": 0, "missing": 0 }, "cacheWrite": { "known": 0, "missing": 0 }, "reasoning": { "known": 0, "missing": 0 },
                     "cost": { "knownUsd": known_usd, "unvalued": unvalued, "unpriced": unpriced }
                 },
-                "tools": { "calls": 1, "success": 1, "error": 0, "unknown": 0, "rejected": 0, "durationMs": 50.0, "meanLatencyMs": 50.0 },
+                "tools": tool_totals(1),
                 "byProvider": [], "byModel": [], "byTool": [], "pending": { "models": 0, "tools": 0 }
             }
         }
@@ -219,13 +224,29 @@ fn batch_matrix_resume_retry_and_paired_report() {
         .unwrap(),
     )
     .unwrap();
+    let mut legacy_stopped = evidence(100, 20, 0.01, 0, 0);
+    legacy_stopped["hostUsage"]["summary"]["tools"] = tool_totals(4);
+    let mut legacy_completed = scored_rule(1.0, 100, 20, json!({ "complete": {} }), 0.012, 1, 1);
+    legacy_completed["guestResult"]["completed"]["evidence"]["hostUsage"]["summary"]["tools"] =
+        tool_totals(4);
+    let mut candidate = scored_rule(
+        1.0,
+        150,
+        30,
+        json!({ "complete": { "costUsd": 0.03 } }),
+        0.03,
+        0,
+        0,
+    );
+    candidate["guestResult"]["completed"]["evidence"]["cellTools"] =
+        json!({"totals": tool_totals(3), "byTool": []});
     let (harbor_bin, behavior_path, log_path) = env.fake_harbor(json!({
         "task-a|low|deepseek-chat": {
-            "guestResult": { "subjectStopped": { "stopReason": "max_steps", "evidence": evidence(100, 20, 0.01, 0, 0), "settlement": { "metering": { "complete": { "costUsd": 0.01 } }, "inputTokens": 100, "cacheTokens": 0, "outputTokens": 20 } } },
+            "guestResult": { "subjectStopped": { "stopReason": "max_steps", "evidence": legacy_stopped, "settlement": { "metering": { "complete": { "costUsd": 0.01 } }, "inputTokens": 100, "cacheTokens": 0, "outputTokens": 20 } } },
             "trialResult": { "verifier_result": { "rewards": { "reward": 0.0 } }, "exception_info": Value::Null }
         },
-        "task-a|high|deepseek-chat": scored_rule(1.0, 150, 30, json!({ "complete": { "costUsd": 0.03 } }), 0.03, 0, 0),
-        "task-b|low|deepseek-chat": scored_rule(1.0, 100, 20, json!({ "complete": {} }), 0.012, 1, 1),
+        "task-a|high|deepseek-chat": candidate,
+        "task-b|low|deepseek-chat": legacy_completed,
         "task-b|high|deepseek-chat": {
             "guestResult": { "infraFailed": { "infraError": "container OOM", "evidence": evidence(999, 999, 9.99, 0, 0) } },
             "trialResult": { "verifier_result": Value::Null, "exception_info": { "exception_type": "MakaInfraError", "message": "oom" } },
@@ -265,7 +286,22 @@ fn batch_matrix_resume_retry_and_paired_report() {
     assert_eq!(stopped_cell["outcome"]["guestStatus"], "subjectStopped");
     assert_eq!(stopped_cell["outcome"]["stopReason"], "max_steps");
 
+    assert_eq!(stopped_cell["outcome"]["toolScope"], "all");
+    assert_eq!(stopped_cell["outcome"]["tools"]["calls"], 4);
+    assert!(stopped_cell["outcome"].get("cellTools").is_none());
+    let candidate_cell = read_json(&out_dir.join("cells/task-a/cand/r1/cell.json"));
+    assert_eq!(candidate_cell["outcome"]["toolScope"], "provider");
+    assert_eq!(candidate_cell["outcome"]["tools"]["calls"], 1);
+    assert_eq!(candidate_cell["outcome"]["cellTools"]["calls"], 3);
+
     let s1 = read_json(&out_dir.join("summary.json"));
+    assert_eq!(s1["subjects"][0]["toolScope"], "all");
+    assert_eq!(s1["subjects"][0]["totalToolCalls"], 8);
+    assert_eq!(s1["subjects"][0]["providerToolCalls"], Value::Null);
+    assert_eq!(s1["subjects"][0]["cellToolCalls"], Value::Null);
+    assert_eq!(s1["subjects"][1]["toolScope"], "provider");
+    assert_eq!(s1["subjects"][1]["providerToolCalls"], 1);
+    assert_eq!(s1["subjects"][1]["cellToolCalls"], 3);
     assert_eq!(s1["subjects"][0]["meanReward"], 0.5);
     assert_eq!(s1["subjects"][0]["unpricedTrials"], 1);
     assert_eq!(s1["subjects"][0]["completeCostUsd"], Value::Null);
@@ -280,7 +316,21 @@ fn batch_matrix_resume_retry_and_paired_report() {
             .contains("base,cand,task-b,1,uncomparable,scored,infra_failed,1,,")
     );
 
-    // Delete one pending cell; --resume runs only that cell and skips infra_failed.
+    let legacy_path = out_dir.join("cells/task-b/base/r1/cell.json");
+    let mut legacy_cell = read_json(&legacy_path);
+    legacy_cell["outcome"]
+        .as_object_mut()
+        .unwrap()
+        .remove("toolScope")
+        .unwrap();
+    std::fs::write(legacy_path, serde_json::to_vec(&legacy_cell).unwrap()).unwrap();
+
+    let mut updated = read_json(&behavior_path);
+    let stopped_evidence =
+        &mut updated["task-a|low|deepseek-chat"]["guestResult"]["subjectStopped"]["evidence"];
+    stopped_evidence["hostUsage"]["summary"]["tools"] = tool_totals(1);
+    stopped_evidence["cellTools"] = json!({"totals": tool_totals(3), "byTool": []});
+    std::fs::write(&behavior_path, serde_json::to_vec(&updated).unwrap()).unwrap();
     std::fs::remove_file(&log_path).unwrap();
     std::fs::remove_file(out_dir.join("cells/task-a/base/r1/cell.json")).unwrap();
     assert!(
@@ -297,9 +347,10 @@ fn batch_matrix_resume_retry_and_paired_report() {
     );
 
     // Flip infra_failed cell to lower_bound scored and run --retry-infra.
-    let mut updated = read_json(&behavior_path);
-    updated["task-b|high|deepseek-chat"] =
-        scored_rule(1.0, 110, 25, json!("lower_bound"), 0.015, 0, 0);
+    let mut recovered_candidate = scored_rule(1.0, 110, 25, json!("lower_bound"), 0.015, 0, 0);
+    recovered_candidate["guestResult"]["completed"]["evidence"]["cellTools"] =
+        json!({"totals": tool_totals(3), "byTool": []});
+    updated["task-b|high|deepseek-chat"] = recovered_candidate;
     std::fs::write(&behavior_path, serde_json::to_vec(&updated).unwrap()).unwrap();
     std::fs::remove_file(&log_path).unwrap();
     let retried = env.run(&out_dir, &["--harbor-bin", hb, "--retry-infra"]);
@@ -317,6 +368,13 @@ fn batch_matrix_resume_retry_and_paired_report() {
     );
 
     let s2 = read_json(&out_dir.join("summary.json"));
+    assert_eq!(s2["subjects"][0]["toolScope"], "mixed");
+    assert_eq!(s2["subjects"][0]["totalToolCalls"], 5);
+    assert_eq!(s2["subjects"][0]["providerToolCalls"], Value::Null);
+    assert_eq!(s2["subjects"][0]["cellToolCalls"], Value::Null);
+    assert_eq!(s2["subjects"][1]["toolScope"], "provider");
+    assert_eq!(s2["subjects"][1]["providerToolCalls"], 2);
+    assert_eq!(s2["subjects"][1]["cellToolCalls"], 6);
     assert_eq!(s2["subjects"][1]["lowerBoundTrials"], 1);
     assert_eq!(s2["subjects"][1]["completeCostUsd"], Value::Null);
     assert!((s2["subjects"][1]["knownCostUsd"].as_f64().unwrap() - 0.045).abs() < 1e-12);
@@ -447,6 +505,10 @@ fn batch_single_subject_and_data_safety() {
     assert!(!spawn_fail.status.success());
     assert!(String::from_utf8_lossy(&spawn_fail.stderr).contains("failed to spawn"));
     let spawn_summary = read_json(&spawn_out.join("summary.json"));
+    let pending_subject = &spawn_summary["subjects"][0];
+    for field in ["toolScope", "providerToolCalls", "cellToolCalls"] {
+        assert_eq!(pending_subject.get(field), Some(&Value::Null));
+    }
     assert_eq!(spawn_summary["subjects"][0]["pendingTrials"], 2);
     assert_eq!(spawn_summary["subjects"][0]["infraFailedTrials"], 0);
 

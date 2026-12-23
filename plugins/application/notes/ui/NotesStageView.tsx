@@ -716,8 +716,10 @@ export function NotesStageView(props: {
 
   const publishMetaAndContext = () => {
     const title = currentTitle();
+    const file = workspaceTarget();
     stageProps.stage.setTabMeta({
       title,
+      ...(file ? { workspaceFile: { sessionId: file.sessionId, path: file.path } } : {}),
       icon: docMode() === 'workspace' ? 'markdown' : 'note',
       dirty: dirty(),
     });

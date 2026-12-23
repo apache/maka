@@ -1159,6 +1159,9 @@ define_class!(
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
+            if crate::pointer_lock::dispatch_delta(event) {
+                return;
+            }
             self.pointer(event);
         }
 
@@ -1174,6 +1177,9 @@ define_class!(
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
+            if crate::pointer_lock::dispatch_delta(event) {
+                return;
+            }
             self.pointer(event);
         }
 
@@ -1189,6 +1195,9 @@ define_class!(
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
+            if crate::pointer_lock::dispatch_delta(event) {
+                return;
+            }
             self.pointer(event);
         }
 
@@ -1199,6 +1208,9 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
+            if crate::pointer_lock::dispatch_delta(event) {
+                return;
+            }
             self.tracking_pointer(event);
         }
 

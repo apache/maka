@@ -90,6 +90,8 @@ mod imp {
         /// activation's failure and of fatal errors in their code
         /// ([`crate::LaunchedExtension::trial`]).
         extension_trials: Rc<HashMap<String, Arc<dyn crate::Trial>>>,
+        loaded_ok: bool,
+        on_ready: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
     }
 
     /// Gives the VM the run's extensions (`nsh/extensions`) and what to do
@@ -190,12 +192,48 @@ mod imp {
                 sink.report(&error);
                 return None;
             }
+            let compiled_plugin_bytecode = match &bundle.code {
+                BundleCode::PluginSource {
+                    source,
+                    content_hash,
+                } => {
+                    let set_descriptions: Vec<nsh_core::element::description::SetDescription> =
+                        ui_sets
+                            .iter()
+                            .flat_map(nsh_core::element::Registry::sets)
+                            .map(Into::into)
+                            .collect();
+                    match crate::plugin_surface::compile_or_cached_with_stop(
+                        source,
+                        content_hash.as_deref(),
+                        limits,
+                        &set_descriptions,
+                        Some(stop.clone()),
+                    ) {
+                        Ok(bytecode) => Some(bytecode),
+                        Err(message) => {
+                            if !stop.load(Ordering::Relaxed) {
+                                log::error!(target: "js", "plugin surface compile failed: {message}");
+                                let error = AppError::new(AppErrorKind::Load, &message)
+                                    .with_package(bundle.package.clone());
+                                if let Some(trial) = &bundle.trial {
+                                    trial.failed(&error);
+                                }
+                                sink.report(&error);
+                            }
+                            return None;
+                        }
+                    }
+                }
+                _ => None,
+            };
             let options = HostOptions {
                 limits,
                 harden: bundle.policy.harden,
                 ui_sets: ui_sets.to_vec(),
                 posts,
                 base_url: bundle.base_url.as_deref().map(str::to_owned),
+                space_bridge: bundle.space_bridge.as_ref().map(|h| h.0.clone()),
             };
             let mut host = match Host::with_options(options) {
                 Ok(host) => host,
@@ -305,7 +343,7 @@ mod imp {
                 &sink,
                 &stop,
             );
-            let script = Script {
+            let mut script = Script {
                 host,
                 exit_requested,
                 symbolicator,
@@ -313,6 +351,8 @@ mod imp {
                 package: bundle.package.clone(),
                 trial: bundle.trial.clone(),
                 extension_trials,
+                loaded_ok: false,
+                on_ready: RefCell::new(bundle.on_ready.as_ref().map(|cb| cb.0.clone())),
             };
             // The chunks that come with the bundle: the entry may import
             // them statically, `import()` without waiting.
@@ -331,15 +371,25 @@ mod imp {
                     BundleCode::Bytecode(bytes) => unsafe {
                         script.host.add_chunk_bytecode(&id, bytes.clone(), None)
                     },
+                    BundleCode::PluginSource { .. } => {
+                        log::error!(target: "js", "extension {id}: unexpected PluginSource");
+                    }
                 }
             }
             let start = Instant::now();
-            let loaded: Result<(), JsError> = match &bundle.code {
-                BundleCode::Bytecode(bytes) => script.host.eval_bytecode(bytes),
-                BundleCode::Source(code) => script.host.eval_source(code),
-            };
+            let loaded: Result<(), JsError> =
+                match (&bundle.code, compiled_plugin_bytecode.as_deref()) {
+                    (BundleCode::Bytecode(bytes), _) => script.host.eval_bytecode(bytes),
+                    (BundleCode::Source(code), _) => script.host.eval_source(code),
+                    (BundleCode::PluginSource { .. }, Some(bytes)) => {
+                        script.host.eval_bytecode(bytes)
+                    }
+                    (BundleCode::PluginSource { .. }, None) => unreachable!("compiled above"),
+                };
             if let Err(err) = loaded {
                 script.report(&*sink, AppErrorKind::Load, "bundle failed", &err.message);
+            } else if script.host.fatal().is_none() {
+                script.loaded_ok = true;
             }
             let eval_us = start.elapsed().as_micros();
             Some((script, eval_us))
@@ -398,6 +448,10 @@ mod imp {
                                 chunk.asset_base.as_deref().map(str::to_owned),
                             )
                         },
+                        BundleCode::PluginSource { .. } => {
+                            self.host
+                                .chunk_failed(&chunk.id, "PluginSource is not valid for chunks");
+                        }
                     }
                 }
                 Err((id, message)) => self.host.chunk_failed(&id, &message),
@@ -454,6 +508,22 @@ mod imp {
 
         pub(crate) fn host_event(&self, name: &str, data: nsh_core::JsonValue) {
             self.host.host_event(name, data);
+        }
+
+        pub(crate) fn deliver_space_message(&self, data: &nsh_core::JsonValue) {
+            self.host.deliver_space_message(data);
+        }
+
+        pub(crate) fn deliver_space_binary(&self, bytes: &[u8]) {
+            self.host.deliver_space_binary(bytes);
+        }
+
+        pub(crate) fn notify_ready(&self) {
+            if self.loaded_ok && self.host.fatal().is_none() {
+                if let Some(cb) = self.on_ready.borrow_mut().take() {
+                    cb();
+                }
+            }
         }
 
         pub(crate) fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
@@ -664,6 +734,18 @@ mod stub {
         }
 
         pub(crate) fn host_event(&self, _: &str, _: nsh_core::JsonValue) {
+            match *self {}
+        }
+
+        pub(crate) fn deliver_space_message(&self, _: &nsh_core::JsonValue) {
+            match *self {}
+        }
+
+        pub(crate) fn deliver_space_binary(&self, _: &[u8]) {
+            match *self {}
+        }
+
+        pub(crate) fn notify_ready(&self) {
             match *self {}
         }
 

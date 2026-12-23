@@ -528,9 +528,47 @@ pub struct Headless {
     /// The page's history, for an app started at a page's address
     /// ([`Headless::start_at_page`]).
     history: Option<browser::History>,
+    /// Isolated `<PluginSurface>` slots hosted by this headless run, retaining
+    /// props across `Remove` -> `Insert` re-attachments while stopping the
+    /// child VM immediately on `Remove`.
+    plugin_surfaces: std::collections::HashMap<NodeId, HeadlessPluginSurfaceSlot>,
+    /// Safe UI sets (`nsh/base` only) forwarded into child `<PluginSurface>` VMs.
+    plugin_ui_sets: Vec<nsh_core::element::Registry>,
     /// The app's turn to have its fakes installed, while its sets give
     /// any; last, so it ends after the engine stopped.
     _fakes_turn: Option<FakesTurn>,
+}
+
+struct HeadlessPluginSurfaceSlot {
+    props: Option<nsh_core::PluginSurfaceProps>,
+    props_dirty: bool,
+    size: Option<Size<Points>>,
+    running: Option<HeadlessPluginSurface>,
+}
+
+struct HeadlessPluginSurface {
+    engine: Engine,
+    batches: Receiver<MountBatch>,
+    errors: Receiver<AppError>,
+    screen: Screen,
+    size: Size<Points>,
+}
+
+struct HeadlessBridgeSink {
+    control: EngineControl,
+    id: NodeId,
+}
+
+impl nsh_core::space_bridge::SpaceBridgeSink for HeadlessBridgeSink {
+    fn post_message(&self, data: nsh_core::JsonValue) {
+        self.control
+            .dispatch_event(self.id, EventKind::Message, EventPayload::Json(data));
+    }
+
+    fn post_binary(&self, bytes: Vec<u8>) {
+        self.control
+            .dispatch_event(self.id, EventKind::Binary, EventPayload::Binary(bytes));
+    }
 }
 
 /// The fakes installed for the headless apps running in the process, and
@@ -709,6 +747,12 @@ impl Headless {
         let viewport = config.viewport;
         let clock = config.clock.clone();
         let host = config.host.clone();
+        let plugin_ui_sets: Vec<nsh_core::element::Registry> = config
+            .ui_sets
+            .iter()
+            .filter(|r| r.specifier() == Some("nsh/base"))
+            .cloned()
+            .collect();
         let system_bar = system_bar(&config);
         let Launched {
             engine,
@@ -780,6 +824,8 @@ impl Headless {
             host_posts: None,
             windows,
             history: None,
+            plugin_surfaces: std::collections::HashMap::new(),
+            plugin_ui_sets,
             _fakes_turn: fakes_turn,
         })
     }
@@ -1331,6 +1377,13 @@ impl Headless {
         }
         self.report_windows();
         self.engine.control().set_environment(self.environment);
+        for slot in self.plugin_surfaces.values() {
+            if let Some(child) = &slot.running {
+                let mut child_env = self.environment;
+                child_env.window = child.size;
+                child.engine.control().set_environment(child_env);
+            }
+        }
         self.done()
     }
 
@@ -1575,6 +1628,7 @@ impl Headless {
     fn apply(&mut self, batch: &MountBatch) {
         let focused = self.screen.focused();
         let before = focused.or(self.screen.key_focus());
+        self.stop_detached_plugin_surfaces_in_batch(batch);
         self.screen.apply(batch);
         self.selection_batch_applied();
         for (id, states) in self.screen.take_restated() {
@@ -1636,6 +1690,64 @@ impl Headless {
                     id: ROOT_ID,
                     command: Command::PushAppUrl(url),
                 } => self.set_page_url(url, true),
+                MountItem::NativeProps {
+                    id,
+                    props: nsh_core::NativeProps::PluginSurface(props),
+                } => {
+                    let slot = self.plugin_surfaces.entry(*id).or_insert_with(|| {
+                        HeadlessPluginSurfaceSlot {
+                            props: None,
+                            props_dirty: false,
+                            size: None,
+                            running: None,
+                        }
+                    });
+                    if slot.props.as_ref() != Some(props.as_ref()) {
+                        slot.props = Some((**props).clone());
+                        slot.props_dirty = true;
+                    }
+                }
+                MountItem::Frame { id, frame } => {
+                    if let Some(slot) = self.plugin_surfaces.get_mut(id)
+                        && frame.size.width.0 > 0.0
+                        && frame.size.height.0 > 0.0
+                    {
+                        slot.size = Some(frame.size);
+                    }
+                }
+                MountItem::Delete { id } => {
+                    self.plugin_surfaces.remove(id);
+                }
+                _ => {}
+            }
+        }
+        self.reconcile_plugin_surfaces();
+        for item in &batch.items {
+            match item {
+                MountItem::Command {
+                    id,
+                    command: Command::PluginMessage(data),
+                } => {
+                    if let Some(child) = self
+                        .plugin_surfaces
+                        .get(id)
+                        .and_then(|slot| slot.running.as_ref())
+                    {
+                        child.engine.control().send_space_message(data.clone());
+                    }
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::PluginBinary(bytes),
+                } => {
+                    if let Some(child) = self
+                        .plugin_surfaces
+                        .get(id)
+                        .and_then(|slot| slot.running.as_ref())
+                    {
+                        child.engine.control().send_space_binary(bytes.clone());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1894,12 +2006,235 @@ impl Headless {
         self.drain();
     }
 
+    /// Active `<PluginSurface>` node IDs currently attached and running in this headless run.
+    pub fn plugin_surface_ids(&self) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self
+            .plugin_surfaces
+            .iter()
+            .filter(|(_, slot)| slot.running.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Inspects the live native rendered [`Screen`] of a running `<PluginSurface>`.
+    pub fn plugin_surface_screen(&mut self, id: NodeId) -> Option<&Screen> {
+        self.drain_plugin_surfaces();
+        self.plugin_surfaces
+            .get(&id)
+            .and_then(|slot| slot.running.as_ref())
+            .map(|child| &child.screen)
+    }
+
+    /// Returns the [`EngineControl`] of a running `<PluginSurface>` (e.g. for dispatching synthetic input).
+    pub fn plugin_surface_control(&self, id: NodeId) -> Option<EngineControl> {
+        self.plugin_surfaces
+            .get(&id)
+            .and_then(|slot| slot.running.as_ref())
+            .map(|child| child.engine.control())
+    }
+
+    /// Consumes logical `Remove` items in batch order before `self.screen.apply`
+    /// overwrites parent links, so a same-batch `Remove -> Insert` (including on
+    /// an ancestor wrapper) stops the prior child VM and rebuilds cleanly on
+    /// reconcile — matching macOS's `MountItem::Remove` behavior.
+    fn stop_detached_plugin_surfaces_in_batch(&mut self, batch: &MountBatch) {
+        if !self.plugin_surfaces.values().any(|s| s.running.is_some())
+            || !batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Remove { .. }))
+        {
+            return;
+        }
+        let mut parent_override: std::collections::HashMap<NodeId, Option<NodeId>> =
+            std::collections::HashMap::new();
+        let is_in_subtree = |screen: &Screen,
+                             overrides: &std::collections::HashMap<NodeId, Option<NodeId>>,
+                             mut node: NodeId,
+                             ancestor: NodeId| {
+            loop {
+                if node == ancestor {
+                    return true;
+                }
+                let parent = match overrides.get(&node) {
+                    Some(p) => *p,
+                    None => screen.parent_of(node),
+                };
+                let Some(parent) = parent else {
+                    return false;
+                };
+                node = parent;
+            }
+        };
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    parent_override.insert(*child, Some(*parent));
+                }
+                MountItem::Remove { id } => {
+                    for (&plugin_id, slot) in &mut self.plugin_surfaces {
+                        if slot.running.is_some()
+                            && is_in_subtree(&self.screen, &parent_override, plugin_id, *id)
+                        {
+                            slot.running = None;
+                        }
+                    }
+                    parent_override.insert(*id, None);
+                }
+                MountItem::Delete { id } => {
+                    self.plugin_surfaces.remove(id);
+                    parent_override.insert(*id, None);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn reconcile_plugin_surfaces(&mut self) {
+        let ids: Vec<NodeId> = self.plugin_surfaces.keys().copied().collect();
+        let parent_control = self.engine.control();
+        for id in ids {
+            let attached = self.screen.is_attached(id);
+            let measured_size = self
+                .screen
+                .bounds_in_root(id)
+                .map(|b| b.size)
+                .filter(|s| s.width.0 > 0.0 && s.height.0 > 0.0);
+            let Some(slot) = self.plugin_surfaces.get_mut(&id) else {
+                continue;
+            };
+            if let Some(size) = measured_size {
+                slot.size = Some(size);
+            }
+            if !attached {
+                // Detaching (`Remove`) stops and drops the child engine/VM
+                // immediately while retaining `slot.props` for a later `Insert`.
+                slot.running = None;
+                continue;
+            }
+            // Align with macOS: never fabricate the parent window's viewport
+            // size as the child surface's size before non-zero layout bounds.
+            let size = slot.size.unwrap_or_default();
+            let has_source = slot.props.as_ref().is_some_and(|p| p.source.is_some());
+            if !has_source {
+                slot.running = None;
+                slot.props_dirty = false;
+                continue;
+            }
+            if slot.running.is_some() && !slot.props_dirty {
+                if let Some(child) = slot.running.as_mut()
+                    && size != child.size
+                    && size.width.0 > 0.0
+                    && size.height.0 > 0.0
+                {
+                    child.size = size;
+                    child.screen.set_viewport(size);
+                    let mut child_env = self.environment;
+                    child_env.window = size;
+                    let control = child.engine.control();
+                    control.resize(size);
+                    control.set_environment(child_env);
+                }
+                continue;
+            }
+            // Stop any prior child VM before starting the replacement.
+            slot.running = None;
+            slot.props_dirty = false;
+            let Some(props) = slot.props.as_ref() else {
+                continue;
+            };
+            let bridge: Arc<dyn nsh_core::space_bridge::SpaceBridgeSink> =
+                Arc::new(HeadlessBridgeSink {
+                    control: parent_control.clone(),
+                    id,
+                });
+            let ready_control = parent_control.clone();
+            let on_ready: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                ready_control.dispatch_event(id, EventKind::Ready, EventPayload::None);
+            });
+            let mut child_env = self.environment;
+            child_env.window = size;
+            match nsh_engine::plugin_surface::prepare_plugin_surface(
+                props,
+                size,
+                child_env,
+                self.plugin_ui_sets.clone(),
+                bridge,
+                Some(on_ready),
+            ) {
+                Ok(config) => match launch(config, Vec::new(), || ApproxTextEngine, None) {
+                    Ok(launched) => {
+                        let mut screen = Screen::default();
+                        screen.set_viewport(size);
+                        screen.set_native_header(false);
+                        slot.running = Some(HeadlessPluginSurface {
+                            engine: launched.engine,
+                            batches: launched.batches,
+                            errors: launched.errors,
+                            screen,
+                            size,
+                        });
+                    }
+                    Err(err) => {
+                        parent_control.dispatch_event(
+                            id,
+                            EventKind::Error,
+                            EventPayload::Error {
+                                message: format!("failed to start plugin surface: {err}"),
+                            },
+                        );
+                    }
+                },
+                Err(message) => {
+                    parent_control.dispatch_event(
+                        id,
+                        EventKind::Error,
+                        EventPayload::Error { message },
+                    );
+                }
+            }
+        }
+    }
+
+    fn drain_plugin_surfaces(&mut self) -> bool {
+        {
+            let mut activity = false;
+            let mut forwarded_errors: Vec<(NodeId, String)> = Vec::new();
+            for (&id, slot) in &mut self.plugin_surfaces {
+                let Some(child) = slot.running.as_mut() else {
+                    continue;
+                };
+                while let Ok(batch) = child.batches.try_recv() {
+                    child.screen.apply(&batch);
+                    activity = true;
+                }
+                while let Ok(err) = child.errors.try_recv() {
+                    forwarded_errors.push((id, err.message));
+                    activity = true;
+                }
+            }
+            for (id, message) in forwarded_errors {
+                self.engine.control().dispatch_event(
+                    id,
+                    EventKind::Error,
+                    EventPayload::Error { message },
+                );
+            }
+            activity
+        }
+    }
+
     /// Applies the batches that came, without waiting.
     fn drain(&mut self) -> bool {
         self.tick_held_press();
         let mut applied = false;
         while let Ok(batch) = self.batches.try_recv() {
             self.apply(&batch);
+            applied = true;
+        }
+        if self.drain_plugin_surfaces() {
             applied = true;
         }
         self.animator.tick(&mut self.screen);
@@ -1953,7 +2288,11 @@ impl Headless {
             } else {
                 wake
             };
-            let timeout = wake.saturating_duration_since(Instant::now());
+            self.drain_plugin_surfaces();
+            let mut timeout = wake.saturating_duration_since(Instant::now());
+            if self.plugin_surfaces.values().any(|s| s.running.is_some()) {
+                timeout = timeout.min(Duration::from_millis(10));
+            }
             crossbeam_channel::select_biased! {
                 recv(self.errors) -> error => {
                     if let Ok(error) = error {

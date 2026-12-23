@@ -437,6 +437,11 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         assert!(authenticated_alpha.catalogue().describe("hostLogs").is_err());
         let denied = agent_call(&authenticated_alpha, "history", history).await.unwrap_err();
         assert!(denied.contains("method is not granted"), "{denied}");
+        let denied = agent_call(&authenticated_alpha, "sessionManage", json!({
+            "sessionId": format!("maka://root/{root_a}/session/{public_session}"),
+            "action": {"kind":"room_detach_guest_agent","localSessionId":"guest-agent"}
+        })).await.unwrap_err();
+        assert!(denied.contains("method is not granted"), "{denied}");
         let public = agent_call(&authenticated_alpha, READ, read(public_session)).await.unwrap();
         assert_eq!(public["kind"], "page", "{public}");
         let denied = agent_call(&authenticated_alpha, READ, read(private_session)).await.unwrap_err();

@@ -2272,7 +2272,12 @@ impl Input {
 
     /// Selects `start..end` of the text.
     pub(crate) fn select(&self, start: u32, end: u32) {
-        set_selection(self.editor_view(), start, end);
+        // A queued replacement can race the start of composition. Moving the
+        // caret would disturb the IME even though insert_text rejects the edit.
+        let view = self.editor_view();
+        if marked_text(view).is_none() {
+            set_selection(view, start, end);
+        }
     }
 
     /// Applies a configuration; switching `multiline` swaps the editor.
@@ -3457,12 +3462,11 @@ mod tests {
         assert!(field.ivars().focus_when_shown.get());
     }
 
-    /// `commitComposition` with a value JS wrote while the field had an
-    /// edit not reported yet: the value is not set then, and stays held for
-    /// the composition's end, which applies it if JS saw every edit by then
-    /// rather than losing it.
-    #[test]
-    fn a_value_commit_composition_cannot_set_waits_for_the_compositions_end() {
+    fn detached_target() -> (
+        MainThreadMarker,
+        nsh_engine::Engine,
+        std::mem::ManuallyDrop<Retained<EventTarget>>,
+    ) {
         use std::{cell::RefCell, sync::Arc};
 
         use dispatch2::MainThreadBound;
@@ -3498,6 +3502,59 @@ mod tests {
             shared,
             crate::scroll_watch::SurfaceScrolls::default(),
         ));
+        (mtm, engine, target)
+    }
+
+    #[test]
+    fn multiline_replacement_uses_uikit_undo_and_preserves_composition() {
+        let (mtm, _engine, target) = detached_target();
+        let mut input = Input::new(mtm, 1, &target);
+        input.configure(
+            InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+            &target,
+            mtm,
+        );
+        let Editor::Area { view, .. } = &input.editor else {
+            unreachable!()
+        };
+        // SAFETY: detach the main-thread mounter before editing on the test thread.
+        unsafe { view.setDelegate(None) };
+        input.set_text("👋 @al");
+        let view = input.editor_view();
+        assert_eq!(
+            view.editingInteractionConfiguration(),
+            objc2_ui_kit::UIEditingInteractionConfiguration::Default
+        );
+        let undo = view.undoManager().expect("UITextView undo manager");
+        input.select(3, 6);
+        input.insert_text("@Alice ");
+        assert_eq!(input.text(), "👋 @Alice ");
+        undo.undo();
+        assert_eq!(input.text(), "👋 @al");
+        undo.redo();
+        assert_eq!(input.text(), "👋 @Alice ");
+
+        let marked = NSString::from_str("zh");
+        // SAFETY: the detached UITextView adopts UITextInput.
+        let _: () =
+            unsafe { msg_send![view, setMarkedText: &*marked, selectedRange: NSRange::new(2, 0)] };
+        let before = selection(view);
+        input.select(0, 2);
+        input.insert_text("@Bob ");
+        assert_eq!(selection(view), before);
+        assert_eq!(marked_text(view).as_deref(), Some("zh"));
+    }
+
+    /// `commitComposition` with a value JS wrote while the field had an
+    /// edit not reported yet: the value is not set then, and stays held for
+    /// the composition's end, which applies it if JS saw every edit by then
+    /// rather than losing it.
+    #[test]
+    fn a_value_commit_composition_cannot_set_waits_for_the_compositions_end() {
+        let (mtm, _engine, target) = detached_target();
         let mut input = super::Input::new(mtm, 1, &target);
         let Editor::Line(field) = &input.editor else {
             unreachable!("a new input has a single line");

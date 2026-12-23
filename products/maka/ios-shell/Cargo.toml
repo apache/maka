@@ -28,10 +28,12 @@ name = "maka-ios-shell"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23.1"
 bytes = "1.11.1"
 hex.workspace = true
 log = "0.4.34"
 maka-operation-id.workspace = true
+maka-plugin-core.workspace = true
 maka-remote-client.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true
@@ -56,7 +58,6 @@ nsh-system-controls.workspace = true
 nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["share", "speech"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-base64 = "0.23.1"
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"
@@ -71,7 +72,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIActivity", "UIActivityViewController", "UIApplication", "UIImage", "UIImageView", "UIImagePickerController",
-    "UIPopoverPresentationController", "UIResponder", "UIScene", "UITextView", "UIView", "UIViewController",
+    "UIPopoverPresentationController", "UIResponder", "UIScene", "UIScrollView", "UITextView", "UIView", "UIViewController",
     "UIViewControllerTransitionCoordinator", "UIWindowScene", "block2", "objc2-quartz-core",
 ] }
 core-foundation = "0.10.1"
@@ -79,7 +80,7 @@ security-framework = "3.7.0"
 security-framework-sys = "2.17.0"
 zeroize = "1"
 nsh-platform-apple = { path = "../../../third-party/nsh/crates/nsh-platform-apple" }
-nsh-platform-ios = { path = "../../../third-party/nsh/crates/nsh-platform-ios", default-features = false, features = ["js", "math"] }
+nsh-platform-ios = { path = "../../../third-party/nsh/crates/nsh-platform-ios", default-features = false, features = ["js", "math", "shader"] }
 
 [target.'cfg(not(target_os = "ios"))'.dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

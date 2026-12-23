@@ -18,9 +18,9 @@
  */
 
 import { Text, View, token } from 'nsh';
-import { Input } from 'nsh/base';
+import { Input, Presence } from 'nsh/base';
 import { tr } from '../locale';
-import { spacing, type } from '../theme/tokens';
+import { motion, spacing, type } from '../theme/tokens';
 import { Button } from './Button';
 import { Icon } from './Icon';
 
@@ -60,10 +60,19 @@ export function SearchField(props: {
           backgroundColor: 'transparent',
         }}
       />
-      <If when={props.value.length > 0}>
+      <Presence
+        when={props.value.length > 0}
+        class={`transition-[opacity,transform] duration-${motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+        startingClass="opacity-0 scale-[0.75]"
+        endingClass={`opacity-0 scale-[0.75] duration-${motion.indicatorOut}`}
+        style={{ pointerEvents: props.value.length > 0 ? 'auto' : 'none' }}
+      >
         <Button
           accessibilityLabel={tr('Clear search')}
-          onPress={() => props.onChange('')}
+          disabled={props.value.length === 0}
+          onPress={() => {
+            if (props.value.length > 0) props.onChange('');
+          }}
           hitSlop={8}
           style={{
             width: 28,
@@ -75,7 +84,7 @@ export function SearchField(props: {
         >
           <Icon name="close" color={token('muted-foreground')} size={15} />
         </Button>
-      </If>
+      </Presence>
     </View>
   );
 }

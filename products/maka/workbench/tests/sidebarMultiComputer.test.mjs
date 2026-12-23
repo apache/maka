@@ -33,6 +33,8 @@ import {
   projectHeaderComputer,
   remoteRowKey,
   resolveMultiComputerTargetRoot,
+  resolveSidebarSearch,
+  recallDestination,
 } from '../app/sidebarMultiComputer.ts';
 import {
   interleavePeerGroups,
@@ -1074,4 +1076,72 @@ test('collectLogicalGroupUnreadTargets collects pinned and unpinned unread sessi
     { kind: 'session', rootId: 'root-wsl', sessionId: 'w-pin' },
     { kind: 'session', rootId: 'root-wsl', sessionId: 'w-reg' },
   ]);
+});
+
+test('sidebar search follows the filtered computer without requiring its conversation to mount', () => {
+  const remote = { ...remoteRoot, connected: true, state: 'direct' };
+  const input = {
+    roots: [localRoot, remote, wslRoot],
+    activeRootId: localRoot.rootId,
+    localRootId: localRoot.rootId,
+    computerFilter: null,
+  };
+  assert.deepEqual(resolveSidebarSearch(input, true), { kind: 'session' });
+  for (const { rootId } of [remote, wslRoot]) {
+    const shell = { kind: 'shell', rootId };
+    assert.deepEqual(resolveSidebarSearch({ ...input, computerFilter: rootId }, true), shell);
+    const empty = { ...input, activeRootId: rootId };
+    assert.deepEqual(resolveSidebarSearch(empty, false), shell);
+    assert.deepEqual(resolveSidebarSearch({ ...empty, computerFilter: localRoot.rootId }, false), {
+      kind: 'shell',
+      rootId: localRoot.rootId,
+    });
+  }
+});
+
+test('an offline root uses its mirror or a live agent, never a deferred session search', () => {
+  const offline = { ...remoteRoot, mirrored: false };
+  const input = {
+    roots: [localRoot, offline],
+    activeRootId: offline.rootId,
+    localRootId: localRoot.rootId,
+    computerFilter: null,
+  };
+  assert.deepEqual(resolveSidebarSearch(input, false), { kind: 'shell', rootId: localRoot.rootId });
+  assert.deepEqual(resolveSidebarSearch({ ...input, roots: [localRoot, remoteRoot] }, false), {
+    kind: 'mirror',
+  });
+  const web = { ...input, localRootId: null, roots: [offline] };
+  assert.deepEqual(resolveSidebarSearch(web, false), { kind: 'unavailable' });
+  assert.deepEqual(
+    resolveSidebarSearch(
+      {
+        ...web,
+        roots: [
+          offline,
+          { ...remoteRoot, rootId: 'settings', connected: true, endpoints: ['settings'] },
+          wslRoot,
+        ],
+      },
+      false,
+    ),
+    { kind: 'shell', rootId: wslRoot.rootId },
+  );
+});
+
+test('recall keeps identical session ids on different computers distinct and opens the exact passage', () => {
+  const session = makeSession('shared-id');
+  const position = { kind: 'live', sequence: 41, fact: 'user', itemIndex: 2 };
+  const hit = {
+    kind: 'passage',
+    passage: { session, anchorMessageId: 'message', anchorPosition: position, through: 52 },
+  };
+  for (const { rootId } of [localRoot, remoteRoot]) {
+    const ref = { rootId, sessionId: 'shared-id', kind: 'agent' };
+    assert.deepEqual(recallDestination(rootId, hit), {
+      ref,
+      anchor: { messageId: 'message', position, through: 52 },
+    });
+    assert.deepEqual(recallDestination(rootId, { kind: 'title', session }), { ref });
+  }
 });

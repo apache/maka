@@ -127,6 +127,8 @@ pub(crate) struct Host {
     /// on the UI thread; each engine started meanwhile records its commits
     /// in it.
     fps: Mutex<Option<crate::fps::Fps>>,
+    plugin_children: Mutex<rustc_hash::FxHashMap<NodeId, Arc<Host>>>,
+    plugin_error_target: Mutex<Option<(EngineControl, NodeId)>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: Mutex<Option<crate::dev::DevSession>>,
     /// A test session's model of the app (`nsh test --target android`):
@@ -195,7 +197,136 @@ impl Host {
     fn set_host_tokens(&self, tokens: Option<nsh_engine::Tokens>) {
         *self.host_tokens.lock().expect("tokens") = tokens.clone();
         if let Some(control) = self.control() {
-            control.set_tokens(tokens);
+            control.set_tokens(tokens.clone());
+        }
+        let children: Vec<Arc<Host>> = self
+            .plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for child in children {
+            child.set_host_tokens(tokens.clone());
+        }
+    }
+
+    pub(crate) fn set_host_tokens_from_parent(&self, tokens: Option<nsh_engine::Tokens>) {
+        *self.host_tokens.lock().expect("tokens") = tokens;
+    }
+
+    pub(crate) fn current_host_tokens(&self) -> Option<nsh_engine::Tokens> {
+        self.host_tokens.lock().expect("tokens").clone()
+    }
+
+    pub(crate) fn current_environment(&self) -> Environment {
+        *self.environment.lock().expect("environment")
+    }
+
+    pub(crate) fn set_viewport_and_environment(&self, size: Size<Points>, env: Environment) {
+        *self.viewport.lock().expect("viewport") = size;
+        *self.environment.lock().expect("environment") = env;
+    }
+
+    pub(crate) fn resize_plugin(&self, size: Size<Points>, env: Environment) {
+        *self.viewport.lock().expect("viewport") = size;
+        *self.environment.lock().expect("environment") = env;
+        if let Some(control) = self.control() {
+            control.resize(size);
+            control.set_environment(env);
+        }
+    }
+
+    pub(crate) fn set_plugin_error_target(&self, target: Option<(EngineControl, NodeId)>) {
+        *self
+            .plugin_error_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = target;
+    }
+
+    pub(crate) fn register_plugin_child(&self, id: NodeId, child: Arc<Host>) {
+        self.plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, child);
+    }
+
+    pub(crate) fn unregister_plugin_child(&self, id: NodeId) {
+        self.plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
+    pub(crate) fn stop(self: &Arc<Self>) {
+        *self.answers.lock().expect("answers") = None;
+        let old = self.engine.lock().expect("engine").take();
+        if let Some(old) = old {
+            drop(old);
+            self.app_stopped();
+        }
+        *self.animation_queue.lock().expect("queue") = VecDeque::new();
+        self.keymap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.ui.lock().expect("ui").reset();
+        self.gpu_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.components
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_app_state();
+    }
+
+    pub(crate) fn load_with_config(self: &Arc<Self>, config: EngineConfig) {
+        *self.access.lock().expect("access") = Arc::new(
+            Policy {
+                granted: Some(nsh_engine::Capabilities::default()),
+                ..Policy::default()
+            }
+            .access(),
+        );
+        self.stop();
+        *self.flattener.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        let web_generation = self.web_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let density = self.density.clone();
+        let tokens = self.host_tokens.lock().expect("tokens").clone();
+        let fonts = self.fonts.lock().expect("fonts").clone();
+        let sink = Sink(self.clone(), web_generation);
+        let setup = move |control: &EngineControl| {
+            if tokens.is_some() {
+                control.set_tokens(tokens);
+            }
+            for font in fonts {
+                control.register_font(font);
+            }
+        };
+        match Engine::start_with(
+            config,
+            move || AndroidTextEngine::new(density.clone()),
+            sink,
+            setup,
+        ) {
+            Ok(engine) => {
+                *self.image_cache.lock().expect("image cache") = engine.image_cache();
+                *self.answers.lock().expect("answers") = Some(engine.control());
+                *self.engine.lock().expect("engine") = Some(engine);
+            }
+            Err(err) => {
+                let message = format!("failed to start the plugin engine: {err}");
+                log::error!("{message}");
+                if let Some((control, id)) = self
+                    .plugin_error_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    control.dispatch_event(id, EventKind::Error, EventPayload::Error { message });
+                }
+            }
         }
     }
 
@@ -554,6 +685,10 @@ impl MountSink for Sink {
                         let array = env.byte_array_from_slice(bytes.bytes())?;
                         env.set_object_array_element(&objects, i as i32, array)?;
                     }
+                    Obj::RawBytes(bytes) => {
+                        let array = env.byte_array_from_slice(bytes)?;
+                        env.set_object_array_element(&objects, i as i32, array)?;
+                    }
                     Obj::Layout(layout) => {
                         env.set_object_array_element(&objects, i as i32, layout.as_obj())?;
                     }
@@ -621,6 +756,22 @@ impl MountSink for Sink {
     }
 
     fn report_error(&self, message: &str) {
+        if let Some((control, id)) = self
+            .0
+            .plugin_error_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            control.dispatch_event(
+                id,
+                EventKind::Error,
+                EventPayload::Error {
+                    message: message.to_owned(),
+                },
+            );
+            return;
+        }
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.0.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.error(message);
@@ -793,6 +944,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         components: Mutex::new(crate::component::HostComponents::new()),
         keymap: Mutex::default(),
         fps: Mutex::new(None),
+        plugin_children: Mutex::default(),
+        plugin_error_target: Mutex::new(None),
         #[cfg(feature = "dev")]
         dev: Mutex::new(None),
         #[cfg(feature = "dev")]
@@ -1363,6 +1516,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     let host = unsafe { Box::from_raw(handle as *mut Arc<Host>) };
     #[cfg(feature = "dev")]
     drop(host.dev.lock().expect("dev").take());
+    let children: Vec<Arc<Host>> = host
+        .plugin_children
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, child)| child)
+        .collect();
+    for child in children {
+        child.stop();
+    }
     *host.answers.lock().expect("answers") = None;
     drop(host.engine.lock().expect("engine").take());
     // The surface's pixel buffers go with it.
@@ -1685,6 +1848,21 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
         control.set_environment(environment);
         if remount {
             control.remount();
+        }
+    }
+    let children: Vec<Arc<Host>> = host
+        .plugin_children
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for child in children {
+        let size = *child.viewport.lock().expect("viewport");
+        let child_env = crate::plugin_surface::child_environment(environment, size);
+        *child.environment.lock().expect("environment") = child_env;
+        if let Some(control) = child.control() {
+            control.set_environment(child_env);
         }
     }
 }
