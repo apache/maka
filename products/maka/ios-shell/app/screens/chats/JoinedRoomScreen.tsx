@@ -456,6 +456,9 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             layout={roomSpace.layout}
             activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
             installedSpaces={roomSpace.installedSpaces}
+            layoutError={roomSpace.layoutError}
+            catalogError={roomSpace.catalogError}
+            onRetry={roomSpace.openSpaces}
             escapedToChat={roomSpace.escapedFromPlugin}
             busy={roomSpace.busy}
             onSelectLocalSpace={(spaceId) => roomSpace.selectLocalSpace(spaceId)}

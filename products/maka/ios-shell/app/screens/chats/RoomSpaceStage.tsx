@@ -145,6 +145,7 @@ export function IosRoomPluginSurface(props: {
         testID={`ios-room-plugin-capsule-${props.spaceId}`}
         style={{
           flexDirection: 'row',
+          flexWrap: 'wrap',
           alignItems: 'center',
           justifyContent: 'space-between',
           paddingHorizontal: spacing.pageX,
@@ -208,7 +209,15 @@ export function IosRoomPluginSurface(props: {
             </View>
           </If>
         </View>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            marginLeft: 'auto',
+            gap: 6,
+          }}
+        >
           <If when={Boolean(props.onOpenSpaces)}>
             <ActionButton
               pill
@@ -744,6 +753,8 @@ export function useRoomSpaceLayout(options: {
   const rpc = settingsRpc(options.rootId, options.generation);
   const layout = signal<RoomLayout>(defaultChatLayout());
   const installedSpaces = signal<InstalledRoomSpaceOption[]>([]);
+  const catalogError = signal<string | null>(null);
+  const layoutError = signal<string | null>(null);
   const localEscapedToChat = signal(false);
   const localSpaceId = signal<string | null>(null);
   const spacesOpen = signal(false);
@@ -758,7 +769,8 @@ export function useRoomSpaceLayout(options: {
         sessionId: options.sessionId,
         action: { kind: 'read_core' },
       });
-      if (res.kind !== 'core') return;
+      if (res.kind !== 'core') throw new Error(tr('Source unavailable'));
+      layoutError.set(null);
       const next = normalizeRoomLayout(res.core.layout);
       const prevPrimary = untracked(layout).primary;
       layout.set(next);
@@ -770,8 +782,8 @@ export function useRoomSpaceLayout(options: {
         localSpaceId.set(null);
         localEscapedToChat.set(false);
       }
-    } catch {
-      // Rooms without core layout fall back to built-in chat.
+    } catch (cause) {
+      layoutError.set(cause instanceof Error ? cause.message : String(cause));
     }
   };
 
@@ -780,8 +792,9 @@ export function useRoomSpaceLayout(options: {
     try {
       const res = await rpc.query('deploymentManager', 'roomSpaces', {});
       installedSpaces.set(flattenInstalledRoomSpaces(res));
-    } catch {
-      // Keep previous list if host query fails.
+      catalogError.set(null);
+    } catch (cause) {
+      catalogError.set(cause instanceof Error ? cause.message : String(cause));
     }
   };
 
@@ -869,6 +882,8 @@ export function useRoomSpaceLayout(options: {
   return {
     layout,
     installedSpaces,
+    catalogError,
+    layoutError,
     activeBinding,
     pluginSpaceActive,
     escapedFromPlugin,
@@ -890,6 +905,9 @@ export function RoomSpacesSheet(props: {
   layout: () => RoomLayout;
   activeSpaceId: () => string;
   installedSpaces: () => InstalledRoomSpaceOption[];
+  layoutError: () => string | null;
+  catalogError: () => string | null;
+  onRetry: () => void;
   escapedToChat: () => boolean;
   busy: () => boolean;
   onSelectLocalSpace: (spaceId: string) => void;
@@ -925,117 +943,129 @@ export function RoomSpacesSheet(props: {
           gap: 16,
         }}
       >
-        <InsetGroup header={tr('Mounted spaces')}>
-          <Each of={props.layout().spaces} key={(s) => s.id}>
-            {(space, index) => {
-              const isPrimary = () =>
-                space().id === props.activeSpaceId() && !props.escapedToChat();
-              const isChat = () => space().package === CHAT_PACKAGE;
-              return (
-                <View>
-                  <If when={index() > 0}>
-                    <GroupDivider />
-                  </If>
-                  <GroupRow
-                    title={spaceLabel(space())}
-                    selected={isPrimary()}
-                    trailing={
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <If when={!isPrimary()}>
-                          <ActionButton
-                            pill
-                            compact
-                            variant="secondary"
-                            minHeight={30}
-                            disabled={props.busy()}
-                            title={tr('Switch')}
-                            onPress={() => {
-                              if (props.guest) {
-                                if (isChat()) props.onEscapeToChat();
-                                else props.onSelectLocalSpace(space().id);
-                                props.onClose();
-                              } else {
-                                void props
-                                  .onUpdateLayout(switchPrimarySpace(props.layout(), space().id))
-                                  .then((ok) => {
-                                    if (ok) props.onClose();
-                                  });
-                              }
-                            }}
-                          />
-                        </If>
-                        <If when={!props.guest && !isChat()}>
-                          <Button
-                            accessibilityLabel={tr('Remove')}
-                            disabled={props.busy()}
-                            style={{
-                              minWidth: 32,
-                              minHeight: 32,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                            onPress={() =>
-                              void props.onUpdateLayout(
-                                unmountSpaceFromLayout(props.layout(), space().id),
-                              )
-                            }
-                          >
-                            <Icon name="trash" color={token('destructive')} size={16} />
-                          </Button>
-                        </If>
-                      </View>
-                    }
-                  />
-                </View>
-              );
-            }}
-          </Each>
-        </InsetGroup>
-
-        <If when={!props.guest}>
-          <InsetGroup header={tr('Installed room plugins')}>
-            <If
-              when={unmountedInstalled().length > 0}
-              else={
-                <GroupRow
-                  title={
-                    props.installedSpaces().length === 0
-                      ? tr('No room plugins installed yet.')
-                      : tr('All installed room plugins are mounted in this room.')
-                  }
-                />
-              }
-            >
-              <Each of={unmountedInstalled()} key={(opt) => `${opt.packageId}:${opt.spaceId}`}>
-                {(opt, index) => (
+        <If when={props.layoutError() || props.catalogError()}>
+          {(message) => (
+            <BannerNotice
+              tone="warning"
+              title={message()}
+              actionLabel={tr('Retry')}
+              onAction={props.onRetry}
+            />
+          )}
+        </If>
+        <If when={!props.layoutError()}>
+          <InsetGroup header={tr('Mounted spaces')}>
+            <Each of={props.layout().spaces} key={(s) => s.id}>
+              {(space, index) => {
+                const isPrimary = () =>
+                  space().id === props.activeSpaceId() && !props.escapedToChat();
+                const isChat = () => space().package === CHAT_PACKAGE;
+                return (
                   <View>
                     <If when={index() > 0}>
                       <GroupDivider />
                     </If>
                     <GroupRow
-                      title={opt().displayName}
-                      subtitle={opt().description || undefined}
+                      title={spaceLabel(space())}
+                      selected={isPrimary()}
                       trailing={
-                        <ActionButton
-                          pill
-                          compact
-                          minHeight={30}
-                          disabled={props.busy()}
-                          title={tr('Add to room')}
-                          onPress={() => {
-                            const next = mountSpaceInLayout(props.layout(), opt(), true);
-                            void props.onUpdateLayout(next).then((ok) => {
-                              if (ok) props.onClose();
-                            });
-                          }}
-                        />
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <If when={!isPrimary()}>
+                            <ActionButton
+                              pill
+                              compact
+                              variant="secondary"
+                              minHeight={30}
+                              disabled={props.busy()}
+                              title={tr('Switch')}
+                              onPress={() => {
+                                if (props.guest) {
+                                  if (isChat()) props.onEscapeToChat();
+                                  else props.onSelectLocalSpace(space().id);
+                                  props.onClose();
+                                } else {
+                                  void props
+                                    .onUpdateLayout(switchPrimarySpace(props.layout(), space().id))
+                                    .then((ok) => {
+                                      if (ok) props.onClose();
+                                    });
+                                }
+                              }}
+                            />
+                          </If>
+                          <If when={!props.guest && !isChat()}>
+                            <Button
+                              accessibilityLabel={tr('Remove')}
+                              disabled={props.busy()}
+                              style={{
+                                minWidth: 32,
+                                minHeight: 32,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                              onPress={() =>
+                                void props.onUpdateLayout(
+                                  unmountSpaceFromLayout(props.layout(), space().id),
+                                )
+                              }
+                            >
+                              <Icon name="trash" color={token('destructive')} size={16} />
+                            </Button>
+                          </If>
+                        </View>
                       }
                     />
                   </View>
-                )}
-              </Each>
-            </If>
+                );
+              }}
+            </Each>
           </InsetGroup>
+
+          <If when={!props.guest && !props.catalogError()}>
+            <InsetGroup header={tr('Installed room plugins')}>
+              <If
+                when={unmountedInstalled().length > 0}
+                else={
+                  <GroupRow
+                    title={
+                      props.installedSpaces().length === 0
+                        ? tr('No room plugins installed yet.')
+                        : tr('All installed room plugins are mounted in this room.')
+                    }
+                  />
+                }
+              >
+                <Each of={unmountedInstalled()} key={(opt) => `${opt.packageId}:${opt.spaceId}`}>
+                  {(opt, index) => (
+                    <View>
+                      <If when={index() > 0}>
+                        <GroupDivider />
+                      </If>
+                      <GroupRow
+                        title={opt().displayName}
+                        subtitle={opt().description || undefined}
+                        trailing={
+                          <ActionButton
+                            pill
+                            compact
+                            minHeight={30}
+                            disabled={props.busy()}
+                            title={tr('Add to room')}
+                            onPress={() => {
+                              const next = mountSpaceInLayout(props.layout(), opt(), true);
+                              void props.onUpdateLayout(next).then((ok) => {
+                                if (ok) props.onClose();
+                              });
+                            }}
+                          />
+                        }
+                      />
+                    </View>
+                  )}
+                </Each>
+              </If>
+            </InsetGroup>
+          </If>
         </If>
       </Scroll>
     </ConversationSheet>

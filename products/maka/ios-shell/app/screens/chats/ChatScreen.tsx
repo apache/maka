@@ -4869,6 +4869,9 @@ export function ChatScreen(
             layout={roomSpace.layout}
             activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
             installedSpaces={roomSpace.installedSpaces}
+            layoutError={roomSpace.layoutError}
+            catalogError={roomSpace.catalogError}
+            onRetry={roomSpace.openSpaces}
             escapedToChat={roomSpace.escapedFromPlugin}
             busy={roomSpace.busy}
             onSelectLocalSpace={() => roomSpace.returnToSpace()}
