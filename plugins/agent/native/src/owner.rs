@@ -1111,6 +1111,22 @@ impl Owner {
             .map_err(|error| error.to_string())
     }
 
+    fn apply_native_access(configuration: &mut ResolvedConfiguration) {
+        if let Some(access) = configuration.native_access_before_external {
+            configuration.permissions.access = access;
+        }
+    }
+
+    async fn automation_backend(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BackendPreference>, String> {
+        match self.session(session_id).await?.configuration.backend {
+            Some(backend) => Ok(Some(backend)),
+            None => self.remembered_backend(session_id).await,
+        }
+    }
+
     async fn agent_caller(
         &self,
         scope: &maka_capabilities::call::Scope,
@@ -1125,52 +1141,56 @@ impl Owner {
             .map_err(|error| error.to_string())?
             .filter(|session| !session.archived)
             .ok_or("agent_session_unavailable")?;
-        let caller = resolve_session(caller)?.configuration;
-        let custody = scope.work_custody().ok_or("agent_work_custody_required")?;
-        let writer = self
-            .store
-            .data_writer_for_work(custody.as_ref(), &invocation.session_id)
-            .map_err(|error| error.to_string())?;
-        let view = self
-            .durable
-            .with_data_writer(writer)
-            .map_err(|error| error.to_string())?
-            .frontier(invocation.run_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        if view.spec.session_id != invocation.session_id
-            || !matches!(
-                view.spec.origin,
-                maka_agent_facts::durable::RunOrigin::Local
-            )
-            || view.stopped
-            || view.terminal.is_some()
-        {
-            return Err("agent_execution_closed".into());
-        }
-        if view.spec.permission_basis != caller.permission_basis() {
-            return Err("agent_session_configuration_changed".into());
+        let mut caller = resolve_session(caller)?.configuration;
+        let basis = caller.permission_basis();
+        let native = if invocation.is_automation() {
+            true
+        } else {
+            let custody = scope.work_custody().ok_or("agent_work_custody_required")?;
+            let writer = self
+                .store
+                .data_writer_for_work(custody.as_ref(), &invocation.session_id)
+                .map_err(|error| error.to_string())?;
+            let view = self
+                .durable
+                .with_data_writer(writer)
+                .map_err(|error| error.to_string())?
+                .frontier(invocation.run_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if view.spec.session_id != invocation.session_id
+                || !matches!(
+                    view.spec.origin,
+                    maka_agent_facts::durable::RunOrigin::Local
+                )
+                || view.stopped
+                || view.terminal.is_some()
+            {
+                return Err("agent_execution_closed".into());
+            }
+            if view.spec.permission_basis != basis {
+                return Err("agent_session_configuration_changed".into());
+            }
+            caller.host_capabilities = caller
+                .host_capabilities
+                .intersect(view.spec.host_capabilities);
+            !is_external_backend_spec(&view.spec.backend)
+        };
+        if native {
+            Self::apply_native_access(&mut caller);
         }
         if self.settings.bot {
             self.bot.load().await.map_err(|error| error.to_string())?;
         }
-        let mut permissions = caller.permissions;
-        if !is_external_backend_spec(&view.spec.backend)
-            && let Some(native_access) = caller.native_access_before_external
-        {
-            permissions.access = native_access;
-        }
         let fence = maka_agent_state::CallerFence {
             execution: invocation.clone(),
-            expected_basis: Some(view.spec.permission_basis),
+            expected_basis: Some(basis),
         };
         Ok(Some(AgentCaller {
-            host_capabilities: caller
-                .host_capabilities
-                .intersect(view.spec.host_capabilities),
+            host_capabilities: caller.host_capabilities,
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
-            permissions,
+            permissions: caller.permissions,
             // The Bot delegates workers; its own conversational tool list is not their ceiling.
             tools: if self.settings.bot && self.bot.is(&invocation.session_id) {
                 None
@@ -1547,6 +1567,12 @@ impl Owner {
             Some(explicit)
         } else if let Some(rb) = role_backend {
             Some(rb)
+        } else if let Some(caller) = scope
+            .identity
+            .agent()
+            .filter(|caller| caller.is_automation())
+        {
+            self.automation_backend(&caller.session_id).await?
         } else if let Some(caller) = scope.identity.agent() {
             self.return_route(caller)
                 .await

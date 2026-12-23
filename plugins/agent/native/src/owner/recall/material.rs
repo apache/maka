@@ -32,18 +32,30 @@ impl Recall {
         input: search::Material,
         context: ToolCallContext,
         cancellation: CancellationToken,
-        access: Arc<super::super::RunAccess>,
+        access: Option<Arc<super::super::RunAccess>>,
         semantics: ToolSemantics,
     ) -> Result<super::super::driver::PreparedTool, ToolRejection> {
         let preparation = |error: String| ToolRejection::PreparationFailed { message: error };
-        access
-            .check_context(&context)
-            .await
-            .map_err(|error| preparation(error.to_string()))?;
+        let writer = if let Some(access) = &access {
+            access
+                .check_context(&context)
+                .await
+                .map_err(|error| preparation(error.to_string()))?;
+            access.data_writer().map_err(preparation)?
+        } else {
+            self.store
+                .data_writer_for_work(
+                    context
+                        .custody
+                        .as_deref()
+                        .ok_or(ToolRejection::Unavailable)?,
+                    &context.execution.session_id,
+                )
+                .map_err(|error| preparation(error.to_string()))?
+        };
         if !self.enabled || !super::super::owns_session(&self.prefix, &input.session_id) {
             return Err(preparation("Recall Session unavailable".into()));
         }
-        let writer = access.data_writer().map_err(preparation)?;
         self.durable
             .validate_root(&writer)
             .map_err(|error| preparation(error.to_string()))?;
@@ -115,6 +127,14 @@ impl Recall {
             })
         });
         let recall = self.clone();
+        let (local, background_copy) = if access.is_some() {
+            (
+                Some(super::super::driver::LocalCompletion::Copy(copy)),
+                None,
+            )
+        } else {
+            (None, Some(copy))
+        };
         let effect = PreparedEffect::new(move |cancellation| {
             Box::pin(async move {
                 let request = recall
@@ -137,7 +157,14 @@ impl Recall {
                     .finish()
                     .await
                     .map_err(ToolError::CleanupUnconfirmed)?;
-                result
+                let result = result?;
+                if let Some(copy) = background_copy {
+                    artifacts
+                        .copy(copy)
+                        .await
+                        .map_err(|error| ToolError::Persistence(error.to_string()))?;
+                }
+                Ok(result)
             })
         })
         .presented(crate::tools::title::RECALL_MATERIAL_PRESENTATION.into());
@@ -147,7 +174,7 @@ impl Recall {
             } else {
                 effect
             },
-            local: Some(super::super::driver::LocalCompletion::Copy(copy)),
+            local,
             semantics,
         })
     }
@@ -169,6 +196,7 @@ impl Recall {
         self.worker(&call, async move {
             recall.check(&scope).await?;
             let source_scope = SessionScope { owner: recall.owner.clone(), session: input.session_id };
+            let automation=scope.identity.agent().is_some_and(|e|e.is_automation());
             let output = artifacts.with_content(source_scope, input.artifact_id,
                 move |record, source| -> Result<ToolSuccess, ToolError> {
                     if record != &expected.artifact { return Err(failed("Original attachment changed")); }
@@ -205,6 +233,9 @@ impl Recall {
                         let mime = record.mime_type.as_ref().ok_or_else(|| failed("Attachment media type unavailable"))?;
                         if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
                             return Err(failed("Read supports PNG, JPEG, GIF and WebP images"));
+                        }
+                        if automation{
+                            return Ok(ToolOutput::Image(maka_agent_facts::tool_output::ImageOutput{reference:copied_ref,mime_type:mime.clone(),detail:None}).into());
                         }
                         ToolSuccess::image(bytes, mime.clone(), None).map_err(failed)
                     } else {

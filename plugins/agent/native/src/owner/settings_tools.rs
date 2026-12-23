@@ -748,7 +748,7 @@ async fn read_non_sensitive_settings(
     }))
 }
 
-async fn execute_get(
+pub(in crate::owner) async fn execute_get(
     owner: Arc<Owner>,
     cancellation: CancellationToken,
 ) -> Result<ToolSuccess, ToolError> {

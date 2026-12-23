@@ -494,6 +494,9 @@ impl Owner {
         caller: &ExecutionIdentity,
         room_id: Option<&str>,
     ) -> Result<Option<u8>, String> {
+        if caller.is_automation() {
+            return Ok(None);
+        }
         let view = self
             .session_run(&caller.session_id, caller.run_id)
             .await?
