@@ -805,6 +805,92 @@ pub fn contract() -> Contract {
                         MethodMode::Mutation,
                     ),
                 ),
+                (
+                    "listModelShares".into(),
+                    method::<
+                        super::model_shares::ModelSharesRead,
+                        super::model_shares::ModelSharesSnapshot,
+                    >(MethodMode::Query),
+                ),
+                (
+                    "watchModelShares".into(),
+                    method::<
+                        super::model_shares::ModelSharesRead,
+                        super::model_shares::ModelSharesSnapshot,
+                    >(MethodMode::Subscription),
+                ),
+                (
+                    "previewModelShare".into(),
+                    method::<
+                        super::model_shares::PreviewModelShareInput,
+                        super::model_shares::ModelSharePreview,
+                    >(MethodMode::Query),
+                ),
+                (
+                    "createModelShareInvite".into(),
+                    Method {
+                        progress: Some(
+                            schemars::schema_for!(super::model_shares::ModelShareUriDelivery)
+                                .into(),
+                        ),
+                        ..method::<
+                            super::model_shares::CreateModelShareInput,
+                            super::model_shares::ModelShareSummary,
+                        >(MethodMode::Mutation)
+                    },
+                ),
+                (
+                    "reissueModelShareInvite".into(),
+                    Method {
+                        progress: Some(
+                            schemars::schema_for!(super::model_shares::ModelShareUriDelivery)
+                                .into(),
+                        ),
+                        ..method::<
+                            super::model_shares::ReissueModelShareInput,
+                            super::model_shares::ModelShareSummary,
+                        >(MethodMode::Mutation)
+                    },
+                ),
+                (
+                    "updateModelShare".into(),
+                    method::<
+                        super::model_shares::UpdateModelShareInput,
+                        super::model_shares::ModelShareSummary,
+                    >(MethodMode::Mutation),
+                ),
+                (
+                    "revokeModelShare".into(),
+                    method::<
+                        super::model_shares::RevokeModelShareInput,
+                        super::model_shares::RevokeModelShareResult,
+                    >(MethodMode::Mutation),
+                ),
+                (
+                    "connectModelShare".into(),
+                    Method {
+                        progress: None,
+                        resources: BTreeMap::from([(
+                            "ticket".into(),
+                            maka_plugin_core::contract::ResourceType {
+                                name: "maka.text.utf8".into(),
+                                version: 1,
+                            }
+                            .required(),
+                        )]),
+                        ..method::<
+                            super::model_shares::ConnectModelShareInput,
+                            super::model_shares::ModelShareSourceSummary,
+                        >(MethodMode::Mutation)
+                    },
+                ),
+                (
+                    "removeModelShareSource".into(),
+                    method::<
+                        super::model_shares::RemoveModelShareSourceInput,
+                        super::model_shares::RemoveModelShareSourceResult,
+                    >(MethodMode::Mutation),
+                ),
             ]),
         },
     }

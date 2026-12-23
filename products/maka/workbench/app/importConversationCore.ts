@@ -71,6 +71,54 @@ export function importToolSpec(kind: ImportToolKind): ImportToolSpec {
   return IMPORT_TOOLS.find((tool) => tool.kind === kind) ?? IMPORT_TOOLS[0]!;
 }
 
+export function importToolDefaultPathHint(spec: ImportToolSpec): string {
+  return `~/${spec.defaultSegments.join('/')}`;
+}
+
+export interface ImportSettingsPageTarget {
+  readonly section?: 'sources';
+  readonly cwd?: string;
+  readonly workspacePath?: string;
+}
+
+export function encodeImportSettingsPage(target?: ImportSettingsPageTarget): string {
+  if (!target) return 'imports';
+  if (target.section === 'sources') return 'imports#sources';
+  const cwd = target.cwd?.trim();
+  const workspacePath = target.workspacePath?.trim();
+  if (!cwd && !workspacePath) return 'imports';
+  const payload: { cwd?: string; workspacePath?: string } = {};
+  if (cwd) payload.cwd = cwd;
+  if (workspacePath) payload.workspacePath = workspacePath;
+  return `imports#${encodeURIComponent(JSON.stringify(payload))}`;
+}
+
+export function parseImportSettingsPage(page: string | undefined): ImportSettingsPageTarget | null {
+  if (!page) return null;
+  const hashIndex = page.indexOf('#');
+  const routeId = hashIndex < 0 ? page : page.slice(0, hashIndex);
+  if (routeId !== 'imports') return null;
+  if (hashIndex < 0) return {};
+  const fragment = page.slice(hashIndex + 1).trim();
+  if (!fragment) return {};
+  if (fragment === 'sources') return { section: 'sources' };
+  try {
+    const parsed = JSON.parse(decodeURIComponent(fragment)) as {
+      cwd?: unknown;
+      workspacePath?: unknown;
+    };
+    const cwd =
+      typeof parsed?.cwd === 'string' && parsed.cwd.trim() ? parsed.cwd.trim() : undefined;
+    const workspacePath =
+      typeof parsed?.workspacePath === 'string' && parsed.workspacePath.trim()
+        ? parsed.workspacePath.trim()
+        : undefined;
+    return { ...(cwd ? { cwd } : {}), ...(workspacePath ? { workspacePath } : {}) };
+  } catch {
+    return {};
+  }
+}
+
 export function buildImportLocation(
   kind: ImportToolKind,
   path: string,
@@ -293,6 +341,36 @@ export interface ImportBackendClient {
 export interface ImportSourcesSnapshot {
   readonly revision: number;
   readonly sources: readonly AgentImportSource[];
+  readonly probed?: boolean;
+}
+
+const VALID_IMPORT_TOOL_KINDS = new Set<string>(IMPORT_TOOLS.map((tool) => tool.kind));
+
+export function parseProbedImportTools(raw: string | null): Set<ImportToolKind> {
+  const result = new Set<ImportToolKind>();
+  if (!raw) return result;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return result;
+    for (const item of parsed) {
+      if (typeof item === 'string' && VALID_IMPORT_TOOL_KINDS.has(item)) {
+        result.add(item as ImportToolKind);
+      }
+    }
+  } catch {
+    // Ignore malformed persisted probe state.
+  }
+  return result;
+}
+
+export function serializeProbedImportTools(tools: Iterable<ImportToolKind>): string {
+  const unique = new Set<ImportToolKind>();
+  for (const tool of tools) {
+    if (VALID_IMPORT_TOOL_KINDS.has(tool)) {
+      unique.add(tool);
+    }
+  }
+  return JSON.stringify([...unique]);
 }
 
 function sameSourceLocation(source: AgentImportSource, location: AgentImportLocation): boolean {
@@ -346,24 +424,35 @@ export async function probeDefaultImportSources(
   client: ImportBackendClient,
   initialRevision: number,
   isCurrent: () => boolean,
+  options?: {
+    readonly existingSources?: readonly AgentImportSource[];
+    readonly skipTools?: ReadonlySet<ImportToolKind>;
+  },
 ): Promise<ImportSourcesSnapshot> {
   let revision = initialRevision;
-  let sources: AgentImportSource[] = [];
+  let sources: AgentImportSource[] = [...(options?.existingSources ?? [])];
+
+  const foundTools = new Set<ImportToolKind>(options?.skipTools ?? []);
+  for (const source of sources) {
+    foundTools.add(source.location.kind);
+  }
+  if (IMPORT_TOOLS.every((tool) => foundTools.has(tool.kind))) {
+    return { revision, sources, probed: true };
+  }
 
   let rootsPage: AgentDirectoryPage;
   try {
     rootsPage = await client.importDirectories({ kind: 'roots' });
   } catch {
-    return { revision, sources };
+    return { revision, sources, probed: false };
   }
   if (!isCurrent() || rootsPage.kind !== 'roots' || rootsPage.roots.length === 0) {
-    return { revision, sources };
+    return { revision, sources, probed: false };
   }
 
-  const foundTools = new Set<ImportToolKind>();
   for (const root of rootsPage.roots) {
     for (const tool of IMPORT_TOOLS) {
-      if (!isCurrent()) return { revision, sources };
+      if (!isCurrent()) return { revision, sources, probed: false };
       if (foundTools.has(tool.kind)) continue;
       const candidatePath = joinImportPath(root.path, tool.defaultSegments);
       let dirPage: AgentDirectoryPage;
@@ -422,7 +511,7 @@ export async function probeDefaultImportSources(
           break;
         }
         if (!isCurrent()) {
-          return { revision, sources };
+          return { revision, sources, probed: false };
         }
       }
 
@@ -431,7 +520,7 @@ export async function probeDefaultImportSources(
         continue;
       }
       if (!added) {
-        if (!isCurrent()) return { revision, sources };
+        if (!isCurrent()) return { revision, sources, probed: false };
         continue;
       }
 
@@ -453,15 +542,15 @@ export async function probeDefaultImportSources(
           const rolledBack = await rollbackAddedSource(client, added.id, revision, sources);
           revision = rolledBack.revision;
           sources = [...rolledBack.sources];
-          if (!isCurrent()) return { revision, sources };
+          if (!isCurrent()) return { revision, sources, probed: false };
           continue;
         }
       }
 
-      if (!isCurrent()) return { revision, sources };
+      if (!isCurrent()) return { revision, sources, probed: false };
       foundTools.add(tool.kind);
     }
   }
 
-  return { revision, sources };
+  return { revision, sources, probed: true };
 }

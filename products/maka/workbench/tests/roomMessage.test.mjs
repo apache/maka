@@ -21,14 +21,21 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
+  buildRoomMentionChoices,
   extractInlineMentionIds,
   extractInlineRoleMentions,
+  formatGuestAgentName,
+  formatGuestMemberLabel,
   formatRoomLatency,
   formatInlineMention,
+  MAX_ROOM_INVITE_USES,
+  parseRoomInviteMaxUses,
   formatInlineRoleMention,
   formatRoomQuote,
   isGroupContinuation,
+  resolveRoomTimelineInitialSurface,
   roomInlineSegments,
+  roomOwnerLabel,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
@@ -166,4 +173,249 @@ test('formatRoomLatency formats sub-millisecond and rounded millisecond RTTs cle
   assert.equal(formatRoomLatency(0.4), '<1 ms');
   assert.equal(formatRoomLatency(0.6), '1 ms');
   assert.equal(formatRoomLatency(42), '42 ms');
+});
+
+test('formatGuestAgentName and formatGuestMemberLabel disambiguate duplicate guest Bakas by owner', () => {
+  assert.equal(formatGuestAgentName('Baka', 'Alice', 'Guest agent'), 'Baka · Alice');
+  assert.equal(formatGuestAgentName('Baka', '  ', 'Guest agent'), 'Baka · Guest agent');
+  assert.equal(formatGuestAgentName('Baka', undefined, 'Guest agent'), 'Baka · Guest agent');
+  // Avoid "Alice · Alice" self-duplication (with or without fallback label).
+  assert.equal(formatGuestAgentName('Alice', 'Alice', 'Guest agent'), 'Alice · Guest agent');
+  assert.equal(formatGuestAgentName('Alice', 'alice', 'Guest agent'), 'Alice · Guest agent');
+  assert.equal(formatGuestAgentName('Alice', 'alice'), 'Alice');
+  assert.equal(formatGuestAgentName('Baka', undefined), 'Baka');
+
+  const membersById = new Map([
+    ['guest_human_m1', { title: 'Alice' }],
+    ['guest_agent_m1', { title: 'Baka', ownerName: 'Alice' }],
+    ['guest_human_m2', { title: 'Bob' }],
+    // Simulate legacy Home response omitting ownerName on guest_agent: falls back to paired guest_human.
+    ['guest_agent_m2', { title: 'Baka' }],
+    ['guest_agent_m3', { title: 'Baka' }],
+  ]);
+  const labels = { guest: 'Guest', guestAgent: 'Guest agent' };
+  assert.equal(formatGuestMemberLabel('guest_agent_m1', membersById, labels), 'Baka · Alice');
+  assert.equal(formatGuestMemberLabel('guest_agent_m2', membersById, labels), 'Baka · Bob');
+  assert.equal(formatGuestMemberLabel('guest_agent_m3', membersById, labels), 'Baka · Guest agent');
+  assert.equal(formatGuestMemberLabel('guest_human_m1', membersById, labels), 'Alice · Guest');
+});
+
+test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () => {
+  const members = [
+    {
+      sessionId: 'guest_human_m1',
+      title: 'Alice',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_agent_m1',
+      title: 'Baka',
+      ownerName: 'Alice',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_human_m2',
+      title: 'Bob',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_agent_m2',
+      title: 'Baka',
+      ownerName: 'Bob',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+  ];
+  const byOwner = buildRoomMentionChoices({
+    roomId: 's_room',
+    members,
+    sessions: [],
+    alreadyMentioned: new Set(),
+    query: 'bob',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+  assert.deepEqual(
+    byOwner.map((entry) => [entry.id, entry.title]),
+    [
+      ['guest_human_m2', 'Bob'],
+      ['guest_agent_m2', 'Baka · Bob'],
+    ],
+  );
+
+  const byBot = buildRoomMentionChoices({
+    roomId: 's_room',
+    members,
+    sessions: [],
+    alreadyMentioned: new Set(),
+    query: 'baka',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+  assert.deepEqual(
+    byBot.map((entry) => [entry.id, entry.title]),
+    [
+      ['guest_agent_m1', 'Baka · Alice'],
+      ['guest_agent_m2', 'Baka · Bob'],
+    ],
+  );
+});
+
+test('roomOwnerLabel uses custom owner room nickname and falls back cleanly for legacy/default Human', () => {
+  assert.equal(roomOwnerLabel('Captain Wang', 'Mac Studio'), 'Captain Wang');
+  assert.equal(roomOwnerLabel('  Captain Wang  ', 'Mac Studio'), 'Captain Wang');
+  assert.equal(roomOwnerLabel('Human', 'Mac Studio'), 'Mac Studio');
+  assert.equal(roomOwnerLabel('   ', 'Mac Studio'), 'Mac Studio');
+  assert.equal(roomOwnerLabel(null, 'Mac Studio'), 'Mac Studio');
+  assert.equal(roomOwnerLabel(undefined, 'Room owner'), 'Room owner');
+});
+
+test('buildRoomMentionChoices resolves owner custom room nickname for Guest mentions', () => {
+  const members = [
+    {
+      sessionId: 'human',
+      title: 'Captain Wang',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'agent_1',
+      title: 'Architect Baka',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+  ];
+  const choices = buildRoomMentionChoices({
+    roomId: 'maka://root/abc/session/s_room',
+    members,
+    name: (id) =>
+      id === 'human'
+        ? roomOwnerLabel(members[0].title, 'Mac Studio')
+        : 'Architect Baka · Mac Studio',
+    sessions: [],
+    alreadyMentioned: new Set(),
+    query: 'captain',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+  assert.deepEqual(
+    choices.map((entry) => [entry.id, entry.title]),
+    [['human', 'Captain Wang']],
+  );
+});
+
+test('resolveRoomTimelineInitialSurface preserves failure across auto-reconnect until ready', () => {
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: false,
+      connecting: true,
+      error: '',
+      updatingApp: false,
+    }),
+    { kind: 'none' },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: true,
+      connecting: true,
+      error: '',
+      updatingApp: false,
+    }),
+    { kind: 'loading' },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: false,
+      connecting: false,
+      error: 'room connection timed out after 15s',
+      updatingApp: false,
+    }),
+    {
+      kind: 'error',
+      message: 'room connection timed out after 15s',
+      reconnecting: false,
+    },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: true,
+      connecting: true,
+      error: 'room connection timed out after 15s',
+      updatingApp: false,
+    }),
+    {
+      kind: 'error',
+      message: 'room connection timed out after 15s',
+      reconnecting: true,
+    },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: true,
+      connecting: true,
+      error: 'room connection timed out after 15s',
+      updatingApp: true,
+    }),
+    { kind: 'loading' },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: true,
+      showLoading: false,
+      connecting: false,
+      error: 'room connection timed out after 15s',
+      updatingApp: false,
+    }),
+    { kind: 'none' },
+  );
+});
+
+test('parseRoomInviteMaxUses enforces positive integers within shared max bound', () => {
+  assert.deepEqual(parseRoomInviteMaxUses(''), { ok: false, reason: 'empty' });
+  assert.deepEqual(parseRoomInviteMaxUses('   '), { ok: false, reason: 'empty' });
+  assert.deepEqual(parseRoomInviteMaxUses('0'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(parseRoomInviteMaxUses('-3'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(parseRoomInviteMaxUses('2.5'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(parseRoomInviteMaxUses('10x'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(parseRoomInviteMaxUses('1'), { ok: true, value: 1 });
+  assert.deepEqual(parseRoomInviteMaxUses(' 20 '), { ok: true, value: 20 });
+  assert.deepEqual(parseRoomInviteMaxUses(String(MAX_ROOM_INVITE_USES)), {
+    ok: true,
+    value: MAX_ROOM_INVITE_USES,
+  });
+  assert.deepEqual(parseRoomInviteMaxUses(String(MAX_ROOM_INVITE_USES + 1)), {
+    ok: false,
+    reason: 'too_large',
+  });
 });

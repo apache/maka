@@ -386,9 +386,7 @@ const KEYFRAMES = `
   50% { transform: translateY(0); animation-timing-function: cubic-bezier(0,0,0.2,1); }
 }
 @keyframes nsh-spinner { to { transform: rotate(360deg); } }
-/* Reduced motion: style transitions and keyframes do not run, as on the
-   native backends; nor does the drawn scroll bar's fade (showBar). */
-.nsh-reduce .nsh-v, .nsh-reduce .nsh-bar > div { transition: none !important; animation: none !important; }
+.nsh-reduce .nsh-bar > div { transition: none !important; }
 /* Touches pan only scroll views (the page neither scrolls, zooms nor
    refreshes under the app, and pans and presses get no pointercancel);
    overflow is clipped, never hidden, so that the browser cannot scroll a
@@ -1719,10 +1717,287 @@ function frameViewport(frame, colorScheme) {
   return { rect, release: () => state.release() };
 }
 
+const PLUGIN_SANDBOX_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';";
+
+let pluginRuntimeSourcesPromise = null;
+
+function loadPluginRuntimeSources() {
+  if (!pluginRuntimeSourcesPromise) {
+    const fetchText = async (rel) => {
+      const res = await fetch(new URL(rel, import.meta.url));
+      if (!res.ok) throw new Error(`failed to load ${rel}: HTTP ${res.status}`);
+      return res.text();
+    };
+    pluginRuntimeSourcesPromise = Promise.all([
+      fetchText("./nsh.js"),
+      fetchText("./browser/runtime.js"),
+      fetchText("./browser/page.js"),
+      fetchText("./browser/bootstrap.js"),
+      fetchText("./browser/realm.js"),
+      fetchText("./browser/loader.js"),
+    ]).then(([nsh, runtime, page, bootstrap, realm, loader]) => ({
+      nsh, runtime, page, bootstrap, realm, loader,
+    }));
+    pluginRuntimeSourcesPromise.catch(() => { pluginRuntimeSourcesPromise = null; });
+  }
+  return pluginRuntimeSourcesPromise;
+}
+
+function buildPluginSandboxSrcdoc(bootToken) {
+  const tokenJson = JSON.stringify(bootToken);
+  const script = `(function () {
+  const TOKEN = ${tokenJson};
+  const MAX_MESSAGE_BYTES = 1024 * 1024;
+  const MAX_BINARY_BYTES = 16 * 1024 * 1024;
+  const MAX_INBOX = 256;
+  const blobUrls = [];
+  let port = null;
+  let child = null;
+  let disposed = false;
+
+  const makeBlobUrl = (code) => {
+    const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+    blobUrls.push(url);
+    return url;
+  };
+
+  const cleanupAll = () => {
+    if (disposed) return;
+    disposed = true;
+    try { child?.stop(); } catch {}
+    child = null;
+    try { port?.close(); } catch {}
+    port = null;
+    for (const url of blobUrls.splice(0)) {
+      try { URL.revokeObjectURL(url); } catch {}
+    }
+  };
+
+  const createIframeBridge = (messagePort) => {
+    const encoder = new TextEncoder();
+    const msgListeners = new Set();
+    const binListeners = new Set();
+    const msgInbox = [];
+    const binInbox = [];
+    let drainingMsg = false;
+    let drainingBin = false;
+
+    const drainMessages = () => {
+      if (drainingMsg || !msgListeners.size) return;
+      drainingMsg = true;
+      try {
+        while (msgInbox.length && !disposed && msgListeners.size) {
+          const item = msgInbox.shift();
+          for (const fn of [...msgListeners]) {
+            if (!msgListeners.has(fn) || disposed) continue;
+            try { fn(item); } catch (err) { console.error("[nsh:plugin]", err); }
+          }
+        }
+      } finally {
+        drainingMsg = false;
+      }
+    };
+
+    const drainBinaries = () => {
+      if (drainingBin || !binListeners.size) return;
+      drainingBin = true;
+      try {
+        while (binInbox.length && !disposed && binListeners.size) {
+          const item = binInbox.shift();
+          for (const fn of [...binListeners]) {
+            if (!binListeners.has(fn) || disposed) continue;
+            try { fn(new Uint8Array(item)); } catch (err) { console.error("[nsh:plugin]", err); }
+          }
+        }
+      } finally {
+        drainingBin = false;
+      }
+    };
+
+    const deliverMessage = (data) => {
+      if (disposed) return;
+      if (!msgListeners.size || msgInbox.length || drainingMsg) {
+        if (msgInbox.length >= MAX_INBOX) msgInbox.shift();
+        msgInbox.push(data);
+        if (msgListeners.size && !drainingMsg) drainMessages();
+        return;
+      }
+      for (const fn of [...msgListeners]) {
+        if (!msgListeners.has(fn) || disposed) continue;
+        try { fn(data); } catch (err) { console.error("[nsh:plugin]", err); }
+      }
+    };
+
+    const deliverBinary = (bytes) => {
+      if (disposed) return;
+      const copy = new Uint8Array(bytes);
+      if (!binListeners.size || binInbox.length || drainingBin) {
+        if (binInbox.length >= MAX_INBOX) binInbox.shift();
+        binInbox.push(copy);
+        if (binListeners.size && !drainingBin) drainBinaries();
+        return;
+      }
+      for (const fn of [...binListeners]) {
+        if (!binListeners.has(fn) || disposed) continue;
+        try { fn(new Uint8Array(copy)); } catch (err) { console.error("[nsh:plugin]", err); }
+      }
+    };
+
+    const api = Object.freeze({
+      postMessage: (data) => {
+        if (disposed) return;
+        const json = JSON.stringify(data === undefined ? null : data);
+        if (json === undefined) throw new TypeError("SpaceBridge.postMessage: value is not JSON-serializable");
+        const bytes = encoder.encode(json);
+        if (bytes.byteLength > MAX_MESSAGE_BYTES) {
+          throw new RangeError("SpaceBridge.postMessage: payload exceeds limit");
+        }
+        messagePort.postMessage({ type: "message", json });
+      },
+      postBinary: (input) => {
+        if (disposed) return;
+        let view;
+        if (ArrayBuffer.isView(input)) {
+          view = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        } else if (input instanceof ArrayBuffer || Object.prototype.toString.call(input) === "[object ArrayBuffer]") {
+          view = new Uint8Array(input);
+        } else {
+          throw new TypeError("SpaceBridge.postBinary: expected a Uint8Array, ArrayBufferView, or ArrayBuffer");
+        }
+        if (view.byteLength > MAX_BINARY_BYTES) {
+          throw new RangeError("SpaceBridge.postBinary: frame exceeds limit");
+        }
+        const copy = new Uint8Array(view);
+        messagePort.postMessage({ type: "binary", buffer: copy.buffer }, [copy.buffer]);
+      },
+      onMessage: (cb) => {
+        if (typeof cb !== "function") throw new TypeError("SpaceBridge.onMessage: expected a function");
+        msgListeners.add(cb);
+        if (msgInbox.length) drainMessages();
+        return () => { msgListeners.delete(cb); };
+      },
+      onBinary: (cb) => {
+        if (typeof cb !== "function") throw new TypeError("SpaceBridge.onBinary: expected a function");
+        binListeners.add(cb);
+        if (binInbox.length) drainBinaries();
+        return () => { binListeners.delete(cb); };
+      },
+    });
+
+    return { api, deliverMessage, deliverBinary };
+  };
+
+  const onInitError = () => {
+    window.removeEventListener("message", onInit);
+    window.removeEventListener("messageerror", onInitError);
+    window.parent.postMessage({ __nshPluginBootError: TOKEN, message: "failed to deserialize plugin init payload" }, "*");
+    cleanupAll();
+  };
+
+  const onInit = async (event) => {
+    if (event.source !== window.parent || !event.data || event.data.__nshPluginInit !== TOKEN) return;
+    const messagePort = event.ports && event.ports[0];
+    if (!messagePort) return;
+    window.removeEventListener("message", onInit);
+    window.removeEventListener("messageerror", onInitError);
+    port = messagePort;
+    const bridge = createIframeBridge(port);
+    const pendingControl = [];
+    port.onmessageerror = () => {
+      if (!disposed) port?.postMessage({ type: "error", message: "plugin bridge messageerror" });
+    };
+    port.onmessage = (e) => {
+      if (disposed) return;
+      const msg = e.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "dispose") {
+        cleanupAll();
+        return;
+      }
+      if (msg.type === "message") {
+        bridge.deliverMessage(msg.data);
+        return;
+      }
+      if (msg.type === "binary") {
+        bridge.deliverBinary(new Uint8Array(msg.buffer));
+        return;
+      }
+      if (!child) {
+        pendingControl.push(msg);
+        return;
+      }
+      if (msg.type === "resize") child.resized(msg.width, msg.height);
+      else if (msg.type === "dark") child.setDark(Boolean(msg.dark));
+      else if (msg.type === "uiScale") child.setUiScale(msg.scale);
+      else if (msg.type === "environment") child.environmentChanged();
+    };
+    try {
+      const { wasmBytes, sources, source, dark, uiScale } = event.data;
+      const wasmModule = await WebAssembly.compile(wasmBytes);
+      if (disposed) return;
+      const loaderUrl = makeBlobUrl(sources.loader);
+      const pageUrl = makeBlobUrl(sources.page);
+      const bootstrapUrl = makeBlobUrl(sources.bootstrap);
+      const realmUrl = makeBlobUrl(sources.realm.replace("./loader.js", loaderUrl));
+      const runtimeUrl = makeBlobUrl(sources.runtime.replace("./page.js", pageUrl));
+      const nshUrl = makeBlobUrl(sources.nsh);
+      const { createPlayer: createSandboxPlayer } = await import(nshUrl);
+      if (disposed) return;
+      child = await createSandboxPlayer(document.getElementById("root"), {
+        wasmModule,
+        baseURL: "https://plugin.invalid/",
+        embedded: true,
+        overlay: false,
+        history: false,
+        dark,
+        uiScale,
+        pluginSandbox: true,
+        pluginUrls: { runtimeUrl, bootstrapUrl, realmUrl },
+        onError: (msg) => {
+          if (!disposed) port?.postMessage({ type: "error", message: String(msg) });
+        },
+      });
+      if (disposed) {
+        cleanupAll();
+        return;
+      }
+      for (const msg of pendingControl.splice(0)) {
+        if (msg.type === "resize") child.resized(msg.width, msg.height);
+        else if (msg.type === "dark") child.setDark(Boolean(msg.dark));
+        else if (msg.type === "uiScale") child.setUiScale(msg.scale);
+        else if (msg.type === "environment") child.environmentChanged();
+      }
+      if (!child.browserHost) {
+        throw new Error("browser runtime does not support isolated <PluginSurface> execution");
+      }
+      await child.browserHost.runSource(source, {
+        name: "plugin-surface.js",
+        sandbox: true,
+        spaceBridge: bridge.api,
+      });
+      if (disposed) return;
+      port.postMessage({ type: "ready" });
+    } catch (err) {
+      if (!disposed) {
+        port?.postMessage({ type: "error", message: String(err?.message ?? err) });
+      }
+      cleanupAll();
+    }
+  };
+
+  window.addEventListener("message", onInit);
+  window.addEventListener("messageerror", onInitError);
+  window.parent.postMessage({ __nshPluginBoot: TOKEN }, "*");
+})();`.replaceAll("</script", "<\\/script");
+
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${PLUGIN_SANDBOX_CSP}"><style>html,body,#root{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;}</style></head><body><div id="root"></div><script>${script}</script></body></html>`;
+}
+
 /** Loads the runtime and makes a player in `container`. */
 export async function createPlayer(container, options = {}) {
   const player = new Player(container, options);
-  await player.load(options.wasm ?? new URL("nsh.wasm", import.meta.url));
+  await player.load(options.wasm ?? (options.wasmModule ? null : new URL("nsh.wasm", import.meta.url)));
   return player;
 }
 
@@ -2071,11 +2346,25 @@ class Player {
     // `application/wasm` (streaming compilation rejects any other type,
     // parameters such as `; charset=utf-8` included) gets the body compiled
     // whole instead of streamed.
-    const response = await (typeof url === "string" || url instanceof URL ? fetch(url) : url);
-    const type = response.headers.get("Content-Type")?.trim().toLowerCase();
-    const module = type === "application/wasm" && WebAssembly.compileStreaming
-      ? await WebAssembly.compileStreaming(response)
-      : await WebAssembly.compile(await response.arrayBuffer());
+    this.wasmBytes = this.options.wasmBytes ?? null;
+    this.wasmUrl = typeof url === "string" || url instanceof URL ? String(url) : null;
+    let module = this.options.wasmModule ?? null;
+    if (!module) {
+      const response = await (typeof url === "string" || url instanceof URL ? fetch(url) : url);
+      if (!this.wasmUrl && response.url) this.wasmUrl = response.url;
+      const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+      if (type === "application/wasm" && WebAssembly.compileStreaming) {
+        if (!this.wasmUrl && !this.wasmBytes && typeof response.clone === "function") {
+          this.wasmBytes = await response.clone().arrayBuffer();
+        }
+        module = await WebAssembly.compileStreaming(response);
+      } else {
+        const buf = await response.arrayBuffer();
+        this.wasmBytes ??= buf;
+        module = await WebAssembly.compile(buf);
+      }
+    }
+    this.wasmModule = module;
     const glue = glueLoad && (await glueLoad);
     if (glue) {
       if (typeof glue.__nsh_imports !== "function" || typeof glue.__nsh_finalize !== "function") {
@@ -2098,7 +2387,8 @@ class Player {
       };
     }
     if (WebAssembly.Module.imports(module).some(entry => entry.module === "nsh_browser")) {
-      const { createBrowserHost } = await import("./browser/runtime.js");
+      const runtimeUrl = this.options.pluginUrls?.runtimeUrl;
+      const { createBrowserHost } = await (runtimeUrl == null ? import("./browser/runtime.js") : import(runtimeUrl));
       this.browserHost = createBrowserHost(this);
       imports.nsh_browser = this.browserHost.imports;
     }
@@ -2118,19 +2408,29 @@ class Player {
     // The parts of `nsh/base`, the standard modules, the features
     // (shaders) and an app's own UI sets this runtime has:
     // one linked for an app (`nsh package`) exports only those it uses.
-    for (const name of Object.keys(instance.exports)) {
-      if (/^nsh_(part|std|feature|ui_set)_/.test(name)) instance.exports[name]();
+    if (this.options.pluginSandbox) {
+      for (const name of Object.keys(instance.exports)) {
+        if (/^nsh_part_/.test(name)) instance.exports[name]();
+      }
+    } else {
+      for (const name of Object.keys(instance.exports)) {
+        if (/^nsh_(part|std|feature|ui_set)_/.test(name)) instance.exports[name]();
+      }
+      // An app's own runtime (Rust components: nsh.json "rust") registers
+      // its UI sets before anything starts.
+      this.wasm.nsh_app_init?.();
     }
-    // An app's own runtime (Rust components: nsh.json "rust") registers
-    // its UI sets before anything starts.
-    this.wasm.nsh_app_init?.();
     // Relative request URLs (`fetch("/api")`) are the page's, as in the
     // browser, as it was when the player started.
     this.withStrings([this.baseURL], (p, l) => this.wasm.nsh_set_base_url(p, l));
-    new ResizeObserver(() => this.resized()).observe(this.root);
+    this.ac = new AbortController();
+    this.disposables = [];
+    const ro = new ResizeObserver(() => this.resized());
+    ro.observe(this.root);
+    this.disposables.push(() => ro.disconnect());
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
       if (this.options.dark === undefined) this.setDark(e.matches);
-    });
+    }, { signal: this.ac.signal });
     this.installEnvironment();
     this.installInput();
   }
@@ -3036,6 +3336,8 @@ class Player {
     try {
     // Host events wait for the next app (`begin`).
     this.started = false;
+    if (this.lockedView && document.pointerLockElement === this.lockedView) document.exitPointerLock();
+    this.lockedView = null;
     this.hostEvents ??= [];
     this.frameSession?.close();
     this.viewportPageRelease?.(); this.viewportPageRelease = null;
@@ -3050,6 +3352,7 @@ class Player {
     this.floats = [];
     this.fileOperations.clear();
     // Replacing an app skips the individual view deletions.
+    this.teardownAllPlugins();
     for (const el of this.gpuViews ?? []) this.dropGpu(el, el._id);
     for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
@@ -3067,7 +3370,27 @@ class Player {
     this.wasm?.nsh_stop();
     this.mediaSessionDispose();
     this.releaseClasses();
+    if (this.options.pluginSandbox) {
+      this.disposeSandbox();
+    }
     } finally { this.stopping = false; }
+  }
+
+  disposeSandbox() {
+    this.trapped = true;
+    this.deferred = [];
+    this.ac?.abort();
+    this.ac = null;
+    for (const fn of this.disposables ?? []) {
+      try { fn(); } catch {}
+    }
+    this.disposables = [];
+    this.safeProbe?.remove();
+    this.safeProbe = null;
+    this.live?.remove();
+    this.live = null;
+    if (Player.active === this) Player.active = null;
+    this.wasm = null;
   }
 
   /**
@@ -3212,9 +3535,9 @@ class Player {
     this.keeper = keeper;
   }
 
-  resized() {
-    const width = this.root.clientWidth;
-    const height = this.root.clientHeight;
+  resized(explicitWidth, explicitHeight) {
+    const width = explicitWidth ?? this.root.clientWidth;
+    const height = explicitHeight ?? this.root.clientHeight;
     if (!this.size || !width || (width === this.size[0] && height === this.size[1])) return;
     this.size = [width, height];
     this.call((w) => w.nsh_resize(width, height));
@@ -3239,36 +3562,42 @@ class Player {
 
   /** Follows what the page's environment depends on. */
   installEnvironment() {
+    const signal = this.ac?.signal;
+    const listenOpts = signal ? { signal } : undefined;
     const changed = () => this.environmentChanged();
     this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-    this.reducedMotion.addEventListener("change", changed);
+    this.reducedMotion.addEventListener("change", changed, listenOpts);
     // The pixel ratio changes with the page's zoom and the screen: a query
     // for the current one says when it no longer holds.
     const resolution = () => {
+      if (signal?.aborted) return;
       matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`).addEventListener("change", () => {
+        if (signal?.aborted) return;
         resolution();
         changed();
-      }, { once: true });
+      }, signal ? { once: true, signal } : { once: true });
     };
     resolution();
-    addEventListener("languagechange", changed);
-    addEventListener("resize", changed);
+    addEventListener("languagechange", changed, listenOpts);
+    addEventListener("resize", changed, listenOpts);
     // `network()`: the browser going on- and offline, and its link where it
     // names one (`navigator.connection`, Chromium's).
-    addEventListener("online", changed);
-    addEventListener("offline", changed);
-    navigator.connection?.addEventListener?.("change", changed);
+    addEventListener("online", changed, listenOpts);
+    addEventListener("offline", changed, listenOpts);
+    navigator.connection?.addEventListener?.("change", changed, listenOpts);
     // `lifecycle()`: hidden (another tab, a minimized window) or without
     // the focus. The time zone (`localeSettings()`) is read again then too: browsers tell no
     // change of the system's zone, which the user makes away from the page.
-    document.addEventListener("visibilitychange", changed);
-    addEventListener("focus", changed);
-    addEventListener("blur", changed);
+    document.addEventListener("visibilitychange", changed, listenOpts);
+    addEventListener("focus", changed, listenOpts);
+    addEventListener("blur", changed, listenOpts);
     this.watchPageCache(changed);
     this.watchPartRetries();
-    visualViewport?.addEventListener("resize", changed);
-    visualViewport?.addEventListener("scroll", changed);
-    new MutationObserver(changed).observe(document.documentElement, { attributes: true, attributeFilter: ["dir", "lang"] });
+    visualViewport?.addEventListener("resize", changed, listenOpts);
+    visualViewport?.addEventListener("scroll", changed, listenOpts);
+    const mo = new MutationObserver(changed);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["dir", "lang"] });
+    this.disposables?.push(() => mo.disconnect());
     // `env(safe-area-inset-*)` is only readable through a style it sets.
     this.safeProbe = document.createElement("div");
     this.safeProbe.className = "nsh-probe";
@@ -3283,21 +3612,23 @@ class Player {
    * not `persisted`) ends its app instead (`watchPageEnd`). Neither
    * listener keeps a page out of that cache. */
   watchPageCache(changed) {
+    const listenOpts = this.ac ? { signal: this.ac.signal } : undefined;
     const cached = (value) => (event) => {
       if (!event.persisted) return;
       this.pageCached = value;
       changed();
     };
-    window.addEventListener("pagehide", cached(true));
-    window.addEventListener("pageshow", cached(false));
+    window.addEventListener("pagehide", cached(true), listenOpts);
+    window.addEventListener("pageshow", cached(false), listenOpts);
   }
 
   /** Asks again for the parts whose load failed (`retryParts`) when the
    * browser is back online or the page is shown again. */
   watchPartRetries() {
+    const listenOpts = this.ac ? { signal: this.ac.signal } : undefined;
     const retry = () => this.retryParts();
-    addEventListener("online", retry);
-    document.addEventListener("visibilitychange", retry);
+    addEventListener("online", retry, listenOpts);
+    document.addEventListener("visibilitychange", retry, listenOpts);
   }
 
   /**
@@ -3394,6 +3725,10 @@ class Player {
     if (json === this.reported) return;
     this.reported = json;
     this.call(() => this.withStrings([json], (p, l) => this.wasm.nsh_environment(p, l)));
+    for (const el of this.pluginViews ?? []) {
+      el._plugin?.bridge?.sendControl({ type: "environment" });
+      el._plugin?.player?.environmentChanged();
+    }
   }
 
   /** Draws the app `scale` times as large (1, the default), as an
@@ -3402,12 +3737,20 @@ class Player {
   setUiScale(scale) {
     this.uiScale = scale;
     this.environmentChanged();
+    for (const el of this.pluginViews ?? []) {
+      el._plugin?.bridge?.sendControl({ type: "uiScale", scale });
+      el._plugin?.player?.setUiScale(scale);
+    }
   }
 
   setDark(dark) {
     this.dark = dark;
     this.updateRootClasses();
     this.call((w) => w.nsh_set_dark(dark ? 1 : 0));
+    for (const el of this.pluginViews ?? []) {
+      el._plugin?.bridge?.sendControl({ type: "dark", dark });
+      el._plugin?.player?.setDark(dark);
+    }
   }
 
   event(id, name, payload = null) {
@@ -3520,6 +3863,7 @@ class Player {
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
+    if (this.pluginViews?.size) this.reconcilePlugins();
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -3861,6 +4205,22 @@ class Player {
       el.append(video);
       el._video = video;
       this.wireVideo(el, video);
+    } else if (kind === "plugin") {
+      el = document.createElement("div");
+      const host = document.createElement("div");
+      host.className = "nsh-fill";
+      el.append(host);
+      el._pluginHost = host;
+      el._plugin = {
+        props: null,
+        dirty: false,
+        running: false,
+        gen: 0,
+        player: null,
+        bridge: null,
+        size: [0, 0],
+      };
+      (this.pluginViews ??= new Set()).add(el);
     } else {
       el = document.createElement("div");
     }
@@ -3896,7 +4256,7 @@ class Player {
     }
     if (kind === "screen") el.classList.add("nsh-screen");
     if (kind === "modal") el.classList.add("nsh-modal");
-    if (kind === "stack") el.classList.add("nsh-clip");
+    if (kind === "stack" || kind === "plugin") el.classList.add("nsh-clip");
     if (this.layoutAnimation?.create) this.appearing.push([el, this.layoutAnimation.create]);
     this.views.set(id, el);
   }
@@ -4008,6 +4368,7 @@ class Player {
   op_r([, id]) {
     const el = this.view(id);
     if (!el) return;
+    this.teardownPluginsInSubtree(el);
     this.cancelAuxIn(el);
     this.hideHosted(el);
     if (el._kind === "modal") {
@@ -4079,6 +4440,8 @@ class Player {
   op_d([, id]) {
     const el = this.view(id);
     if (!el) return;
+    this.teardownPluginsInSubtree(el);
+    this.pluginViews?.delete(el);
     this.cancelAuxIn(el);
     this.views.delete(id);
     this.mouseTracked.delete(id);
@@ -4169,6 +4532,11 @@ class Player {
     }
     // A canvas moved keeps its pixels (rows of a table move every scroll).
     if (el._kind === "canvas" && resized) this.drawSoon(el);
+    if (el._kind === "plugin" && resized && el._plugin) {
+      el._plugin.size = [w, h];
+      el._plugin.bridge?.sendControl({ type: "resize", width: w, height: h });
+      el._plugin.player?.resized(w, h);
+    }
     if (el._shader) this.shaderDirty(el);
     if (el._kind === "stack") for (const screen of el.children) if (screen._kind === "screen") this.reportRoot(screen, w, h, this.screenInsets(screen));
   }
@@ -10172,6 +10540,348 @@ class Player {
    * hides what such a page does, so it only gets `postMessage` and load
    * events, with the URL it was given.
    */
+  op_plugin([, id, source, contentHash, heapMb, stackKb, cpuBudgetMs]) {
+    const el = this.view(id);
+    const state = el?._plugin;
+    if (!state) return;
+    const next = {
+      source: source ?? null,
+      contentHash: contentHash ?? null,
+      heapMb: heapMb ?? null,
+      stackKb: stackKb ?? null,
+      cpuBudgetMs: cpuBudgetMs ?? null,
+    };
+    const prev = state.props;
+    if (
+      !prev ||
+      prev.source !== next.source ||
+      prev.contentHash !== next.contentHash ||
+      prev.heapMb !== next.heapMb ||
+      prev.stackKb !== next.stackKb ||
+      prev.cpuBudgetMs !== next.cpuBudgetMs
+    ) {
+      state.props = next;
+      state.dirty = true;
+      state.failedKey = null;
+    }
+  }
+
+  pluginPropsKey(props) {
+    if (!props) return null;
+    return JSON.stringify([props.source, props.contentHash, props.heapMb, props.stackKb, props.cpuBudgetMs]);
+  }
+
+  isPluginAttached(el) {
+    if (!el?.isConnected || el._removing || el._dying) return false;
+    let up = el.parentNode;
+    while (up && up !== this.root) {
+      if (up._removing || up._dying || up._leaving) return false;
+      up = up.parentNode;
+    }
+    return up === this.root;
+  }
+
+  teardownPlugin(el) {
+    const state = el?._plugin;
+    if (!state) return;
+    state.gen += 1;
+    state.running = false;
+    state.cleanupBoot?.();
+    state.cleanupBoot = null;
+    state.bridge?.dispose();
+    state.bridge = null;
+    const frame = state.frame;
+    state.frame = null;
+    if (frame) {
+      try { frame.remove(); } catch {}
+    }
+    const child = state.player;
+    state.player = null;
+    if (child) {
+      try { child.stop(); } catch {}
+      try { child.root?.remove(); } catch {}
+    }
+    if (el._pluginHost) el._pluginHost.textContent = "";
+  }
+
+  teardownPluginsInSubtree(rootEl) {
+    if (!this.pluginViews?.size || !rootEl) return;
+    for (const el of this.pluginViews) {
+      if (el === rootEl || rootEl.contains(el)) {
+        if (el._plugin) el._plugin.failedKey = null;
+        this.teardownPlugin(el);
+      }
+    }
+  }
+
+  teardownAllPlugins() {
+    if (!this.pluginViews?.size) return;
+    for (const el of this.pluginViews) {
+      if (el._plugin) el._plugin.failedKey = null;
+      this.teardownPlugin(el);
+    }
+    this.pluginViews.clear();
+  }
+
+  reconcilePlugins() {
+    for (const el of this.pluginViews ?? []) {
+      this.reconcilePlugin(el);
+    }
+  }
+
+  reconcilePlugin(el) {
+    const state = el?._plugin;
+    if (!state) return;
+    const attached = this.isPluginAttached(el);
+    if (!attached) {
+      state.failedKey = null;
+      if (state.running || state.frame || state.player || state.bridge) this.teardownPlugin(el);
+      return;
+    }
+    const source = state.props?.source ?? null;
+    if (!source) {
+      state.failedKey = null;
+      if (state.running || state.frame || state.player || state.bridge) this.teardownPlugin(el);
+      state.dirty = false;
+      return;
+    }
+    const key = this.pluginPropsKey(state.props);
+    if (!state.dirty && state.failedKey === key) {
+      return;
+    }
+    if (!state.running || state.dirty) {
+      state.dirty = false;
+      state.failedKey = null;
+      this.startPlugin(el);
+    }
+  }
+
+  pluginMessageEvent(id, json) {
+    this.call(() => this.withStrings([json], (ptr, len) =>
+      this.wasm.nsh_event_plugin_message?.(id, ptr, len)));
+  }
+
+  pluginBinaryEvent(id, bytes) {
+    this.call(() => {
+      const len = bytes.byteLength;
+      const ptr = len ? this.wasm.nsh_alloc(len) : 0;
+      try {
+        if (len) new Uint8Array(this.wasm.memory.buffer, ptr, len).set(bytes);
+        return this.wasm.nsh_event_plugin_binary?.(id, ptr, len);
+      } finally {
+        if (len) this.wasm.nsh_free?.(ptr, len);
+      }
+    });
+  }
+
+  takePluginBinary(handle) {
+    const len = this.wasm.nsh_plugin_binary_len?.(handle) ?? 0;
+    if (!len) {
+      this.wasm.nsh_take_plugin_binary?.(handle, 0, 0);
+      return new Uint8Array(0);
+    }
+    const ptr = this.wasm.nsh_alloc(len);
+    try {
+      const n = this.wasm.nsh_take_plugin_binary?.(handle, ptr, len) ?? 0;
+      return new Uint8Array(this.wasm.memory.buffer, ptr, n).slice();
+    } finally {
+      this.wasm.nsh_free?.(ptr, len);
+    }
+  }
+
+  createPluginPortProxy(el, gen, fail) {
+    const MAX_MESSAGE_BYTES = 1024 * 1024;
+    const MAX_BINARY_BYTES = 16 * 1024 * 1024;
+    const MAX_INBOX = 256;
+    const encoder = new TextEncoder();
+    const pending = [];
+    let port = null;
+    let disposed = false;
+
+    const alive = () => !disposed && el._plugin?.gen === gen && this.isPluginAttached(el);
+
+    const postToPort = (entry) => {
+      if (!port || disposed) return;
+      if (entry.type === "binary") {
+        const copy = new Uint8Array(entry.bytes);
+        port.postMessage({ type: "binary", buffer: copy.buffer }, [copy.buffer]);
+      } else {
+        port.postMessage(entry);
+      }
+    };
+
+    const enqueue = (entry) => {
+      if (!alive()) return;
+      if (port) {
+        postToPort(entry);
+        return;
+      }
+      if (pending.length >= MAX_INBOX) pending.shift();
+      pending.push(entry);
+    };
+
+    return {
+      attachPort: (nextPort) => {
+        if (disposed || !alive()) {
+          try { nextPort.close(); } catch {}
+          return;
+        }
+        port = nextPort;
+        port.onmessage = (event) => {
+          if (!alive()) return;
+          const msg = event.data;
+          if (!msg || typeof msg !== "object") return;
+          if (msg.type === "ready") {
+            this.event(el._id, "onReady", null);
+          } else if (msg.type === "message") {
+            if (typeof msg.json !== "string") return;
+            if (encoder.encode(msg.json).byteLength > MAX_MESSAGE_BYTES) return;
+            this.pluginMessageEvent(el._id, msg.json);
+          } else if (msg.type === "binary") {
+            if (!(msg.buffer instanceof ArrayBuffer) && Object.prototype.toString.call(msg.buffer) !== "[object ArrayBuffer]") return;
+            const bytes = new Uint8Array(msg.buffer);
+            if (bytes.byteLength > MAX_BINARY_BYTES) return;
+            this.pluginBinaryEvent(el._id, bytes);
+          } else if (msg.type === "error") {
+            fail(msg.message ?? "plugin error");
+          }
+        };
+        for (const entry of pending.splice(0)) postToPort(entry);
+      },
+      deliverMessage(data) {
+        enqueue({ type: "message", data });
+      },
+      deliverBinary(bytes) {
+        const copy = ArrayBuffer.isView(bytes)
+          ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice()
+          : new Uint8Array(0);
+        enqueue({ type: "binary", bytes: copy });
+      },
+      sendControl(msg) {
+        if (!alive()) return;
+        if (port) port.postMessage(msg);
+        else pending.push(msg);
+      },
+      dispose() {
+        disposed = true;
+        pending.length = 0;
+        if (port) {
+          try { port.postMessage({ type: "dispose" }); } catch {}
+          try { port.close(); } catch {}
+          port.onmessage = null;
+          port = null;
+        }
+      },
+    };
+  }
+
+  async startPlugin(el) {
+    const state = el?._plugin;
+    if (!state) return;
+    this.teardownPlugin(el);
+    const props = state.props;
+    if (!props?.source) return;
+    const propsKey = this.pluginPropsKey(props);
+    const gen = state.gen;
+    state.running = true;
+
+    const fail = (message) => {
+      if (state.gen !== gen) return;
+      state.failedKey = propsKey;
+      this.teardownPlugin(el);
+      if (this.isPluginAttached(el)) {
+        this.event(el._id, "onError", { message: String(message) });
+      }
+    };
+
+    const proxy = this.createPluginPortProxy(el, gen, fail);
+    state.bridge = proxy;
+
+    try {
+      const bytes = new TextEncoder().encode(props.source);
+      const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+      if (bytes.byteLength > MAX_SOURCE_BYTES) {
+        return fail(`plugin source of ${bytes.byteLength} bytes exceeds limit of ${MAX_SOURCE_BYTES} bytes`);
+      }
+      if (props.contentHash) {
+        if (!globalThis.crypto?.subtle?.digest) {
+          return fail("SHA-256 verification requires WebCrypto SubtleCrypto");
+        }
+        const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+        const actual = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+        const expected = props.contentHash.trim().toLowerCase().replace(/^sha256:/, "");
+        if (actual !== expected) {
+          return fail(`plugin contentHash mismatch: expected ${expected}, got ${actual}`);
+        }
+      }
+      if (state.gen !== gen || !this.isPluginAttached(el)) return;
+      let wasmBytes = this.wasmBytes;
+      if (!wasmBytes && this.wasmUrl) {
+        const res = await fetch(this.wasmUrl);
+        if (!res.ok) {
+          return fail(`failed to load WebAssembly bytes: HTTP ${res.status}`);
+        }
+        wasmBytes = await res.arrayBuffer();
+        this.wasmBytes = wasmBytes;
+      }
+      if (!wasmBytes) {
+        return fail("parent WebAssembly bytes are unavailable for <PluginSurface>");
+      }
+      const sources = this.options.pluginRuntimeSources ?? await loadPluginRuntimeSources();
+      if (state.gen !== gen || !this.isPluginAttached(el)) return;
+
+      // Mount an opaque-origin <iframe sandbox="allow-scripts"> (no allow-same-origin)
+      // with strict CSP so untrusted plugin code cannot touch window.top/parent,
+      // host storage/cookies, or network APIs.
+      const bootToken = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const frame = document.createElement("iframe");
+      frame.setAttribute("sandbox", "allow-scripts");
+      frame.referrerPolicy = "no-referrer";
+      frame.style.cssText = "border:0;width:100%;height:100%;display:block;background:transparent;";
+      state.frame = frame;
+
+      const channel = new MessageChannel();
+      proxy.attachPort(channel.port1);
+
+      const onBoot = (event) => {
+        if (state.gen !== gen || event.source !== frame.contentWindow || !event.data) return;
+        if (event.data.__nshPluginBootError === bootToken) {
+          window.removeEventListener("message", onBoot);
+          state.cleanupBoot = null;
+          fail(event.data.message ?? "plugin boot failed");
+          return;
+        }
+        if (event.data.__nshPluginBoot !== bootToken) return;
+        window.removeEventListener("message", onBoot);
+        state.cleanupBoot = null;
+        // Transfer a fresh ArrayBuffer copy because WebAssembly.Module cannot cross
+        // agent clusters into an opaque-origin sandbox iframe.
+        const copy = new Uint8Array(wasmBytes).slice();
+        frame.contentWindow?.postMessage(
+          {
+            __nshPluginInit: bootToken,
+            wasmBytes: copy.buffer,
+            sources,
+            source: props.source,
+            dark: this.dark,
+            uiScale: this.uiScale,
+            width: state.size?.[0] ?? 0,
+            height: state.size?.[1] ?? 0,
+          },
+          "*",
+          [channel.port2, copy.buffer],
+        );
+      };
+      window.addEventListener("message", onBoot);
+      state.cleanupBoot = () => window.removeEventListener("message", onBoot);
+
+      frame.srcdoc = buildPluginSandboxSrcdoc(bootToken);
+      el._pluginHost.append(frame);
+    } catch (error) {
+      fail(error?.message ?? String(error));
+    }
+  }
+
   op_web([, id, url, html, base, before, after, scroll, js]) {
     const el = this.view(id);
     const frame = el?._frameEl;
@@ -10398,6 +11108,12 @@ class Player {
         else if (id === ROOT_ID || (el && el.contains(active)) || active?._link?.node === id) active?.blur?.();
         break;
       }
+      case "pointerLock":
+        if (!el) break;
+        if (args[0]) {
+          el.requestPointerLock?.()?.catch((err) => console.warn("[nsh] pointer lock:", err));
+        } else if (document.pointerLockElement === el) document.exitPointerLock();
+        break;
       case "clearSelection": {
         // The selection of the selectable view `el` is, is in or holds:
         // `selectionchange` then reports `""`.
@@ -10511,6 +11227,20 @@ class Player {
         break;
       }
       case "postMessage": el?._frameEl?.contentWindow?.postMessage(args[0], "*"); break;
+      case "pluginMessage":
+        if (el?._plugin) {
+          if (this.isPluginAttached(el)) this.reconcilePlugin(el);
+          el._plugin.bridge?.deliverMessage(args[0]);
+        }
+        break;
+      case "pluginBinary": {
+        const bytes = this.takePluginBinary(args[0]);
+        if (el?._plugin) {
+          if (this.isPluginAttached(el)) this.reconcilePlugin(el);
+          el._plugin.bridge?.deliverBinary(bytes);
+        }
+        break;
+      }
       case "injectJavaScript":
       case "goBack":
       case "goForward":
@@ -12516,19 +13246,40 @@ class Player {
 
   installInput() {
     const root = this.root;
+    const signal = this.ac?.signal;
+    const opts = signal ? { signal } : undefined;
+    const capOpts = signal ? { capture: true, signal } : true;
+    const activeOpts = signal ? { passive: false, signal } : { passive: false };
     this.installFileDrop(root);
+    document.addEventListener("pointerlockchange", () => {
+      const el = document.pointerLockElement;
+      const next = el && this.view(el._id) === el ? el : null;
+      const previous = this.lockedView;
+      if (previous === next) return;
+      this.lockedView = next;
+      if (previous && this.view(previous._id) === previous && previous._events.has("onPointerLockChange")) {
+        this.event(previous._id, "onPointerLockChange", { locked: false });
+      }
+      if (next?._events.has("onPointerLockChange")) this.event(next._id, "onPointerLockChange", { locked: true });
+    }, opts);
+    root.addEventListener("mousemove", (e) => {
+      const el = this.lockedView;
+      if (el && e.target === el && el._events.has("onPointerDelta") && (e.movementX || e.movementY)) {
+        this.event(el._id, "onPointerDelta", { deltaX: e.movementX, deltaY: e.movementY });
+      }
+    }, opts);
     // What the user gives input with, told before it acts (the capture
     // phase, ahead of the app's handlers and the browser's focus moves):
     // the core shows the focus by it (`focus-visible:`), as the browser
     // decides `:focus-visible`. Only a change crosses to the engine. A
     // modifier alone or a shortcut (`modalityShortcut`) leaves it.
-    root.addEventListener("pointerdown", () => this.inputWith(1), true);
+    root.addEventListener("pointerdown", () => this.inputWith(1), capOpts);
     window.addEventListener(
       "keydown",
       (e) => MODALITY_KEYS_SKIPPED.has(e.key) || modalityShortcut(e) || this.inputWith(0),
-      true,
+      capOpts,
     );
-    root.addEventListener("pointerdown", (e) => this.pointerDown(e));
+    root.addEventListener("pointerdown", (e) => this.pointerDown(e), opts);
     // A responder that blocks native scrolling (`setResponder`, a
     // `TouchClaim`'s `block_native`) keeps its touches: the browser would
     // scroll the scroll view around it and cancel them. One the browser
@@ -12536,7 +13287,7 @@ class Player {
     // native scroll view that started dragging first takes them over.
     root.addEventListener("touchmove", (e) => {
       if (this.responderBlocks && e.cancelable) e.preventDefault();
-    }, { passive: false });
+    }, activeOpts);
     // A link (`Link` with an `href`) is the app's to press: a plain click
     // stays in the app (its `onPress`), a click with a modifier or the
     // middle button opens its `href` as the browser would, and the link
@@ -12547,10 +13298,10 @@ class Player {
       if (link && e.button === 0 && !heldModifier(e)) e.preventDefault();
       this.fieldClicked(e);
       this.clickPress(e);
-    });
-    window.addEventListener("pointermove", (e) => this.pointerMove(e), { passive: false });
-    window.addEventListener("pointerup", (e) => this.pointerUp(e, false));
-    window.addEventListener("pointercancel", (e) => this.pointerUp(e, true));
+    }, opts);
+    window.addEventListener("pointermove", (e) => this.pointerMove(e), activeOpts);
+    window.addEventListener("pointerup", (e) => this.pointerUp(e, false), opts);
+    window.addEventListener("pointercancel", (e) => this.pointerUp(e, true), opts);
     window.addEventListener("blur", () => {
       this.hoverButtons = 0;
       this.cancelAllAux();
@@ -12563,31 +13314,31 @@ class Player {
         this.areaSelectionChanged();
       }
       if (this.keyPress) this.keyPressEnd(false);
-    });
+    }, opts);
     // A drag never drags images or text out of the app.
-    root.addEventListener("dragstart", (e) => e.preventDefault());
-    root.addEventListener("mousedown", (e) => this.mouseDown(e));
+    root.addEventListener("dragstart", (e) => e.preventDefault(), opts);
+    root.addEventListener("mousedown", (e) => this.mouseDown(e), opts);
     root.addEventListener("contextmenu", (e) => {
       if (this.contextMenu(e)) this.cancelAuxByButton(2);
-    });
-    root.addEventListener("copy", (e) => this.copyText(e));
+    }, opts);
+    root.addEventListener("copy", (e) => this.copyText(e), opts);
     // A mouse drag that selects text, for `mendTextSelection`.
-    root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
-    window.addEventListener("pointermove", (e) => this.textDragPointer(e), true);
-    window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
+    root.addEventListener("pointerdown", (e) => this.textDragPointer(e), capOpts);
+    window.addEventListener("pointermove", (e) => this.textDragPointer(e), capOpts);
+    window.addEventListener("pointerup", (e) => this.textDragPointer(e), capOpts);
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => {
       this.mendTextSelection();
       this.areaSelectionChanged();
-    });
-    root.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
+    }, opts);
+    root.addEventListener("wheel", (e) => this.wheel(e), activeOpts);
     // Safari's touchpad pinches (it sends no ctrl+wheel).
     root.addEventListener("gesturestart", (e) =>
-      this.pinchEvent(e, 0) || this.gestureZoom(e, 0) || this.gesturePinch(e, 0));
+      this.pinchEvent(e, 0) || this.gestureZoom(e, 0) || this.gesturePinch(e, 0), opts);
     root.addEventListener("gesturechange", (e) =>
-      this.pinchEvent(e, 1) || (this.gesture && this.gestureZoom(e, 1)) || this.gesturePinch(e, 1));
+      this.pinchEvent(e, 1) || (this.gesture && this.gestureZoom(e, 1)) || this.gesturePinch(e, 1), opts);
     root.addEventListener("gestureend", (e) =>
-      this.pinchEvent(e, 2) || (this.gesture && this.gestureZoom(e, 2)) || this.gesturePinch(e, 2));
+      this.pinchEvent(e, 2) || (this.gesture && this.gestureZoom(e, 2)) || this.gesturePinch(e, 2), opts);
     root.addEventListener("pointermove", (e) => {
       this.mouseMoved(e);
       if (e.pointerType !== "mouse") return;
@@ -12609,17 +13360,19 @@ class Player {
       if (!this.desktopUI || e.buttons) return;
       const view = this.viewOf(e.target);
       if (view) for (const el of this.ancestors(view)) if (el._kind === "scroll") this.hoverBar(el, e);
-    });
-    root.addEventListener("focusin", () => (Player.active = this));
-    window.addEventListener("keydown", (e) => this.keyDown(e));
-    window.addEventListener("keyup", (e) => this.keyUp(e));
+    }, opts);
+    root.addEventListener("focusin", () => {
+      if (!this.trapped) Player.active = this;
+    }, opts);
+    window.addEventListener("keydown", (e) => this.keyDown(e), opts);
+    window.addEventListener("keyup", (e) => this.keyUp(e), opts);
     // The mouse's back button goes back in the app (with history, as the
     // browser's back button does).
     root.addEventListener("mouseup", (e) => {
       if (e.button !== 3 || this.history) return;
       e.preventDefault();
       this.back();
-    });
+    }, opts);
     this.live = document.createElement("div");
     this.live.className = "nsh-live";
     this.live.setAttribute("aria-live", "polite");
@@ -12730,6 +13483,7 @@ class Player {
   /** This player takes the keys: the focus is in it, or it was the last
    * one used and the focus is on no element. */
   takesKeys() {
+    if (this.trapped) return false;
     const focus = document.activeElement;
     if (focus && focus !== document.body) return this.root.contains(focus);
     return (Player.active ?? this) === this;
@@ -14434,7 +15188,7 @@ class Player {
     // A press without a move still holds a button: a modifier key then
     // fires no hover move (`modifiersChanged`).
     if (e.pointerType === "mouse") this.hoverButtons = e.buttons;
-    Player.active = this;
+    if (!this.trapped) Player.active = this;
     if (e.button > 0) {
       if (e.pointerType === "mouse") this.auxDown(e);
       return;

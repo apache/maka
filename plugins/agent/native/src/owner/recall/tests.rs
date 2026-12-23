@@ -65,8 +65,8 @@ async fn create_session(fx: &Boundary, title: &str) -> String {
         .to_owned()
 }
 
-fn open_root_database(fx: &Boundary) -> Connection {
-    let db = Connection::open(fx.root.canonical_path().join(ROOT_DATABASE)).unwrap();
+fn open_root_database(path: &std::path::Path) -> Connection {
+    let db = Connection::open(path).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     db.create_scalar_function(
@@ -114,11 +114,15 @@ fn seed_incomplete_evidence(db: &Connection, owner: &str) {
 }
 
 fn seed_conversation_gap(db: &Connection, owner: &str, session: &str) {
-    db.execute(
-        "INSERT INTO agent_recall_gaps(owner,session,sequence,reason) VALUES(?1,?2,1,'boundary seeded gap')",
-        params![owner, session],
-    )
-    .unwrap();
+    let inserted = db
+        .execute(
+            "INSERT INTO agent_recall_gaps(owner,session,sequence,reason)
+             SELECT owner,session,sequence,'boundary seeded gap' FROM agent_recall_heads
+             WHERE owner=?1 AND session=?2",
+            params![owner, session],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1);
 }
 
 async fn run_recall_with_gaps(memory_gap: bool, conversation_gap: bool) -> (String, String) {
@@ -140,19 +144,49 @@ async fn run_recall_with_gaps(memory_gap: bool, conversation_gap: bool) -> (Stri
     let session = create_session(&fx, "recall-boundary").await;
     let first = fx.send(&session, json!("seed the conversation")).await;
     fx.wait_done(&session, &first).await;
-    let db = open_root_database(&fx);
-    let owner = session_owner(&db, &session);
-    if memory_gap {
-        seed_incomplete_evidence(&db, &owner);
-    }
     if conversation_gap {
-        seed_conversation_gap(&db, &owner, &session);
+        let request = fx.request();
+        let mut stream = request
+            .subscribe(
+                "agent",
+                0,
+                "recall".into(),
+                json!({"terms": ["seed"], "session_id": session, "limit": 1}),
+                Default::default(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(stream.recv().await.is_none());
+        let page = stream.completion().await;
+        page.cleanup.unwrap();
+        request.finish().await.unwrap();
+        let indexed = page.result.unwrap();
+        assert_eq!(indexed["complete"], true, "{indexed}");
+        assert!(
+            !indexed["passages"].as_array().unwrap().is_empty(),
+            "{indexed}"
+        );
     }
-    drop(db);
+    let path = fx.root.canonical_path().join(ROOT_DATABASE);
+    let session = tokio::task::spawn_blocking(move || {
+        let db = open_root_database(&path);
+        let owner = session_owner(&db, &session);
+        if memory_gap {
+            seed_incomplete_evidence(&db, &owner);
+        }
+        if conversation_gap {
+            seed_conversation_gap(&db, &owner, &session);
+        }
+        session
+    })
+    .await
+    .unwrap();
     let sent = fx
         .send(&session, json!("recall the stored preference"))
         .await;
     fx.wait_done(&session, &sent).await;
+    fx.shutdown().await;
     let output = script
         .all()
         .await

@@ -21,9 +21,14 @@ use super::validate_path;
 use crate::Error;
 use serde::{Deserialize, Serialize};
 
+fn default_schema_version() -> u8 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(default = "default_schema_version")]
     pub schema_version: u8,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,7 +44,10 @@ pub struct Manifest {
         std::collections::BTreeMap<String, maka_plugin_core::package::PackageDescription>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application: Option<maka_plugin_core::package::CheckedDeclaration>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_spaces: Vec<maka_plugin_core::package::RoomSpaceDeclaration>,
 }
 impl Manifest {
     pub fn presentation(&self) -> maka_plugin_core::package::PackagePresentation {
@@ -62,19 +70,57 @@ impl Manifest {
         {
             return Err(Error::Invalid("invalid package version".into()));
         }
-        let application = self
-            .application
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("application declaration is missing".into()))?;
-        for (_, entry) in application.all_host_entries() {
-            if let maka_plugin_core::package::Implementation::JavaScript { module, .. } =
-                &entry.implementation
-            {
-                validate_path(module)?;
+        if self.application.is_none() && self.room_spaces.is_empty() {
+            return Err(Error::Invalid(
+                "application or roomSpaces declaration is required".into(),
+            ));
+        }
+        if let Some(application) = &self.application {
+            for (_, entry) in application.all_host_entries() {
+                if let maka_plugin_core::package::Implementation::JavaScript { module, .. } =
+                    &entry.implementation
+                {
+                    validate_path(module)?;
+                }
+            }
+            if let Some(ui) = &application.ui {
+                validate_path(&ui.module)?;
             }
         }
-        if let Some(ui) = &application.ui {
-            validate_path(&ui.module)?;
+        let mut space_ids = std::collections::BTreeSet::new();
+        for space in &self.room_spaces {
+            if space.id.trim().is_empty()
+                || space.id.len() > 64
+                || !space
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                return Err(Error::Invalid(format!(
+                    "invalid room space id: {}",
+                    space.id
+                )));
+            }
+            if !space_ids.insert(space.id.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "duplicate room space id: {}",
+                    space.id
+                )));
+            }
+            if space.display_name.trim().is_empty() {
+                return Err(Error::Invalid(format!(
+                    "room space displayName is required: {}",
+                    space.id
+                )));
+            }
+            validate_path(&space.host_entry)?;
+            validate_path(&space.ui_entry)?;
+            if space.host_entry.eq_ignore_ascii_case(&space.ui_entry) {
+                return Err(Error::Invalid(format!(
+                    "room space hostEntry and uiEntry must be distinct: {}",
+                    space.id
+                )));
+            }
         }
         if let Some(icon) = &self.icon
             && (icon.is_empty()
@@ -180,5 +226,49 @@ mod tests {
                 "expected invalid version {invalid:?} to fail validation"
             );
         }
+    }
+
+    #[test]
+    fn manifest_accepts_room_spaces_without_application_and_rejects_host_ui_collision() {
+        let poker: Manifest = serde_json::from_value(json!({
+            "id": "m4n5ter.room-poker",
+            "displayName": "Texas Hold'em Poker",
+            "description": "Multiplayer poker",
+            "version": "0.1.0",
+            "roomSpaces": [
+                {
+                    "id": "poker",
+                    "displayName": "Texas Hold'em",
+                    "description": "No-limit Texas Hold'em table",
+                    "hostEntry": "dist/room.host.js",
+                    "uiEntry": "dist/room.ui.js",
+                    "defaultCompanionSpaces": ["maka.room.chat"],
+                    "capabilities": ["reliable", "datagram"]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(poker.schema_version, 1);
+        poker.validate().unwrap();
+
+        let same_entry: Manifest = serde_json::from_value(json!({
+            "id": "m4n5ter.room-bad",
+            "roomSpaces": [
+                {
+                    "id": "bad",
+                    "displayName": "Bad",
+                    "hostEntry": "dist/room.js",
+                    "uiEntry": "dist/room.js"
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(same_entry.validate().is_err());
+
+        let empty: Manifest = serde_json::from_value(json!({
+            "id": "m4n5ter.empty"
+        }))
+        .unwrap();
+        assert!(empty.validate().is_err());
     }
 }

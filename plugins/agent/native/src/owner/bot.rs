@@ -1702,6 +1702,7 @@ impl Owner {
             },
         ];
         let create = Create {
+            layout: None,
             host_capabilities: Default::default(),
             incognito: false,
             kind: SessionKind::Agent,

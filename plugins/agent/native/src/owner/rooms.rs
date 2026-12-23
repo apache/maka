@@ -123,6 +123,9 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         map: impl Fn(RoomManageResult) -> T + std::marker::Send + 'static,
     ) -> Result<NativeMutation<T>, String> {
+        if input.session_id.starts_with("maka://root/") {
+            return self.manage_joined(input, scope, map).await;
+        }
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived {
             return Err("agent_session_unavailable".into());
@@ -204,6 +207,29 @@ impl Owner {
                             } else {
                                 RoomManageResult::MembersRemoved { removed: members }
                             })
+                        }))
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::ReadCore => {
+                let core = room
+                    .core(&input.session_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Returned(map(RoomManageResult::Core {
+                    core,
+                })))
+            }
+            RoomManageAction::SetLayout { layout } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only the Room owner can change its layout".into());
+                }
+                let statement = room.set_layout_statement(input.session_id, layout);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |layout| {
+                            map(RoomManageResult::LayoutUpdated { layout })
                         }))
                     })
                     .map_err(|e| e.to_string())?;
@@ -334,6 +360,131 @@ impl Owner {
                     })
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::RenameGuestMember {
+                membership_id,
+                human_display_name,
+                agent_title,
+            } => {
+                let statement = room.rename_guest_member_statement(
+                    input.session_id,
+                    membership_id,
+                    human_display_name,
+                    agent_title,
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(
+                            statement,
+                            move |renamed: maka_agent_state::room::invite::RenamedGuestMember| {
+                                map(RoomManageResult::GuestMemberRenamed {
+                                    membership_id: renamed.membership_id,
+                                    human_display_name: renamed.human_display_name,
+                                    agent_title: renamed.agent_title,
+                                })
+                            },
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::RenameMember {
+                root_id,
+                session_id,
+                display_name,
+            } => {
+                if root_id.as_deref() == Some(self.data_source.state_domain.as_str()) {
+                    return Err("Remote Room member must have a different home Root".into());
+                }
+                let statement = room.rename_member_statement(
+                    input.session_id,
+                    root_id,
+                    session_id,
+                    display_name,
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(
+                            statement,
+                            move |renamed: maka_agent_state::room::RenamedMember| {
+                                map(RoomManageResult::MemberRenamed {
+                                    root_id: renamed.root_id,
+                                    session_id: renamed.session_id,
+                                    display_name: renamed.display_name,
+                                    title: renamed.title,
+                                })
+                            },
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::SetMemberAvatar {
+                target,
+                data_base64,
+            } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can update Room member avatars".into());
+                }
+                let home_target = home_avatar_target(&target)?;
+                let run_owner = self.run_owner();
+                let room_session = input.session_id.clone();
+                let created_at = u64::try_from(at.0).map_err(|_| "invalid clock")?;
+                let (avatar_id, prepared) = tokio::task::spawn_blocking(move || {
+                    let raw = super::room_avatar::decode_avatar_base64(&data_base64)?;
+                    let normalized = super::room_avatar::normalize_room_avatar(&raw)?;
+                    super::room_avatar::prepare_avatar_upload(
+                        run_owner,
+                        room_session,
+                        normalized,
+                        created_at,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                let target_out = target;
+                let statement = room.set_home_avatar_statement(
+                    input.session_id,
+                    home_target,
+                    Some(avatar_id),
+                    Some(prepared),
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |avatar_id: Option<String>| {
+                            map(RoomManageResult::MemberAvatarUpdated {
+                                target: target_out.clone(),
+                                avatar_id,
+                            })
+                        }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::ClearMemberAvatar { target } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can update Room member avatars".into());
+                }
+                let home_target = home_avatar_target(&target)?;
+                let target_out = target;
+                let statement =
+                    room.set_home_avatar_statement(input.session_id, home_target, None, None);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |avatar_id: Option<String>| {
+                            map(RoomManageResult::MemberAvatarUpdated {
+                                target: target_out.clone(),
+                                avatar_id,
+                            })
+                        }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::AttachGuestAgent { .. }
+            | RoomManageAction::DetachGuestAgent { .. }
+            | RoomManageAction::SetGuestAgent { .. } => {
+                Err("Setting a guest agent is only supported in a joined Room".into())
             }
         }
     }
@@ -1153,9 +1304,17 @@ fn format_member_tag(
                 member.session_id
             )
         }
-        None if member.session_id.starts_with("guest_agent_")
-            || member.session_id.starts_with("guest_human_") =>
-        {
+        None if member.session_id.starts_with("guest_agent_") => {
+            format!(
+                "{} ({})",
+                maka_agent_facts::room::format_guest_agent_label(
+                    &member.title,
+                    member.owner_name.as_deref(),
+                ),
+                member.session_id
+            )
+        }
+        None if member.session_id.starts_with("guest_human_") => {
             format!("{} ({})", member.title, member.session_id)
         }
         None => match qualify_root {
@@ -1182,8 +1341,10 @@ fn format_author_label(
     target_root: Option<&str>,
     target_id: &str,
     names: &HashMap<&str, &RoomMember>,
+    owner_display_name: Option<&str>,
 ) -> String {
     match author {
+        RoomAuthor::Human => owner_display_name.unwrap_or("Human").to_owned(),
         RoomAuthor::Remote {
             root_id,
             session_id,
@@ -1231,8 +1392,10 @@ pub(super) fn guest_envelope(
         "Reply with SessionSend({reply})\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
         page.title, page.topic
     ));
+    let member_index = super::joined_rooms::ProjectedMemberIndex::new(&page.members);
     for m in page.members.iter().take(16) {
-        out.push_str(&format!("Member {} {:?}\n", m.id, m.name));
+        let display = member_index.member_display_name(m);
+        out.push_str(&format!("Member {} {:?}\n", m.id, display));
     }
     for pin in page.pinned.iter().take(5) {
         out.push_str(&format!(
@@ -1294,6 +1457,9 @@ fn build_room_context_envelope(
     if !snap.topic.is_empty() {
         out.push_str(&format!("Topic: {}\n", snap.topic));
     }
+    if let Some(owner_name) = snap.owner_display_name.as_deref() {
+        out.push_str(&format!("Room owner: {owner_name}\n"));
+    }
 
     let self_mention_key = match target_root {
         Some(root) => format!("maka://root/{root}/session/{target_id}"),
@@ -1330,7 +1496,13 @@ fn build_room_context_envelope(
     if !snap.pinned.is_empty() {
         out.push_str("Pinned notes:\n");
         for pin in snap.pinned.iter().take(5) {
-            let author = format_author_label(&pin.author, target_root, target_id, names);
+            let author = format_author_label(
+                &pin.author,
+                target_root,
+                target_id,
+                names,
+                snap.owner_display_name.as_deref(),
+            );
             out.push_str(&format!(
                 "- [{} · {}] {}\n",
                 pin.id,
@@ -1351,6 +1523,7 @@ fn build_room_context_envelope(
                 target_root,
                 target_id,
                 names,
+                snap.owner_display_name.as_deref(),
                 qualify_root,
             );
         }
@@ -1381,6 +1554,7 @@ fn build_room_context_envelope(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_compact_post(
     out: &mut String,
     room_id: &str,
@@ -1388,9 +1562,16 @@ fn format_compact_post(
     target_root: Option<&str>,
     target_id: &str,
     names: &HashMap<&str, &RoomMember>,
+    owner_display_name: Option<&str>,
     qualify_root: Option<&str>,
 ) {
-    let author = format_author_label(&post.author, target_root, target_id, names);
+    let author = format_author_label(
+        &post.author,
+        target_root,
+        target_id,
+        names,
+        owner_display_name,
+    );
     out.push_str(&format!(
         "- [#{} · {} · {}]",
         post.sequence, post.id, author
@@ -1670,5 +1851,28 @@ impl Statement for RoomTarget {
 
     fn isolated_rejection(error: &StoreError) -> bool {
         PreparedAgentSend::isolated_rejection(error)
+    }
+}
+
+fn home_avatar_target(
+    target: &RoomAvatarTarget,
+) -> Result<maka_agent_state::room::HomeAvatarTarget, String> {
+    match target {
+        RoomAvatarTarget::Owner => Ok(maka_agent_state::room::HomeAvatarTarget::Owner),
+        RoomAvatarTarget::Member { session_id } => {
+            Ok(maka_agent_state::room::HomeAvatarTarget::LocalMember {
+                session_id: session_id.clone(),
+            })
+        }
+        RoomAvatarTarget::RemoteMember {
+            root_id,
+            session_id,
+        } => Ok(maka_agent_state::room::HomeAvatarTarget::RemoteMember {
+            root_id: root_id.clone(),
+            session_id: session_id.clone(),
+        }),
+        RoomAvatarTarget::GuestHuman { .. } | RoomAvatarTarget::GuestAgent { .. } => {
+            Err("Room owners cannot modify guest avatars".into())
+        }
     }
 }

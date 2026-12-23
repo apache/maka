@@ -559,7 +559,6 @@ impl Desktop {
         self.control(step).await
     }
 
-    /// Presses `label` until `shown` appears. The Room test may press while its work summary is settling.
     async fn press_until(&self, label: &str, shown: &str) {
         self.retry(
             &format!("pressing {label} did not show {shown}"),
@@ -1294,16 +1293,9 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
                 "<details><summary>History reply {turn}</summary>Details</details>\n\n{body}"
             ))
             .await;
-        desktop
-            .wait("the reply did not finish", reply.finish())
-            .await;
-        desktop
-            .until(
-                "the active response did not finish in the workbench",
-                || desktop.controls("Stop response").is_empty().then_some(()),
-            )
-            .await;
+        desktop.finish_turn(reply).await;
     }
+    desktop.control("Copy message").await;
     desktop.control("Jump to turn: History prompt 6").await;
     desktop.press("Jump to turn: History prompt 2").await;
     let prompt_copy = || {

@@ -39,7 +39,9 @@ import {
   Button,
   C,
   captionTextStyle,
+  dropdownMotionProps,
   floatingStyle,
+  tooltipMotionProps,
   quietFocusStyle,
   radius,
   stateLayer,
@@ -207,6 +209,7 @@ function TurnHeadingList(props: TurnHeadingListProps) {
                 props.floating || platform.idiom === 'terminal' ? undefined : (
                   <Tooltip
                     placement="right"
+                    {...tooltipMotionProps('right')}
                     delay={350}
                     offset={8}
                     margin={16}
@@ -312,6 +315,7 @@ export function InlineSections(props: { turnKey(): string; sections: TurnSection
         onCancel={() => open.set(false)}
         placement="bottom"
         align="start"
+        {...dropdownMotionProps('bottom', 'start')}
         popupStyle={{ ...floatingStyle(), padding: 6 }}
         trigger={
           <Button accessibilityLabel={tr('Table of contents')} style={{ padding: 8 }}>
@@ -384,6 +388,7 @@ function CompactTocRail(props: {
     >
       <Popover
         open={mode() !== 'closed'}
+        {...dropdownMotionProps('right', 'center')}
         onOpenChange={({ reason }) => {
           if (reason !== 'triggerPress') return;
           clearClose();

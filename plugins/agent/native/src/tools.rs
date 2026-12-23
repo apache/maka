@@ -686,7 +686,9 @@ pub(crate) fn catalog(
                     ),
                     "agentRole" => (Some(Kind::AgentRole), Group::Sessions, None),
                     "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
-                    | "saveRole" | "deleteRole" => (None, Group::Sessions, None),
+                    | "saveRole" | "deleteRole" | "roomSpaceObserve" | "roomSpaceAct" => {
+                        (None, Group::Sessions, None)
+                    }
                     _ => (None, Group::Other, None),
                 }
             } else if contract == &process_contract {

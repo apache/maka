@@ -3808,6 +3808,7 @@ dependencies = [
  "pollster",
  "rustc-hash 2.1.3",
  "serde_json",
+ "sha2",
  "syn 2.0.119",
  "tokio",
  "tokio-tungstenite 0.28.0",
@@ -3851,9 +3852,12 @@ dependencies = [
 name = "nsh-gpu"
 version = "0.10.0"
 dependencies = [
+ "base64 0.22.1",
  "js-sys",
  "log",
  "nsh-core",
+ "pollster",
+ "serde",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",

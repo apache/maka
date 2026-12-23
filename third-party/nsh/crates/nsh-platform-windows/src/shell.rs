@@ -1151,32 +1151,175 @@ pub(crate) fn request(hwnd: HWND, request: &WindowRequest) -> bool {
     true
 }
 
-/// Sizes the window's content area (its top left corner stays): what
-/// `sizeToContent` asks for. A maximized window or one in full screen keeps
-/// the size its mode gives it.
+/// Computes the resized outer rectangle (screen pixels) for
+/// `WindowRequest::SetContentSize`.
+///
+/// Only axes explicitly requested (`Some`) are resized and clamped. When height
+/// is requested, the height is clamped to `[min_h, max_h]` and to the monitor's
+/// work area height (without violating `min_h` on very short screens). The top
+/// edge stays anchored whenever the resized window's visible bottom fits above
+/// `work_area.bottom`; otherwise `top` shifts upward smoothly into
+/// `[work_area.top - hidden_top, max_top]` so the bottom of the window (such as
+/// QuickFooter) stays visible above the taskbar.
+#[allow(clippy::too_many_arguments)]
+fn clamp_content_resize_frame(
+    current: RECT,
+    client_size: (i32, i32),
+    frame_extra: (i32, i32),
+    hidden_y: (i32, i32),
+    requested_width: Option<Points>,
+    requested_height: Option<Points>,
+    scale: f32,
+    min_size: Option<Size<Points>>,
+    max_size: Option<Size<Points>>,
+    work_area: Option<RECT>,
+) -> RECT {
+    let frame_extra = (frame_extra.0.max(0), frame_extra.1.max(0));
+    let hidden_top = hidden_y.0.max(0).min(frame_extra.1);
+    let hidden_bottom = hidden_y
+        .1
+        .max(0)
+        .min(frame_extra.1.saturating_sub(hidden_top));
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let min_w = min_size
+        .map(|s| s.width.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(1, |v| ((v * scale).round() as i32).max(1));
+    let min_h = min_size
+        .map(|s| s.height.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(1, |v| ((v * scale).round() as i32).max(1));
+    let max_w = max_size
+        .map(|s| s.width.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(i32::MAX, |v| ((v * scale).round() as i32).max(min_w));
+    let max_h = max_size
+        .map(|s| s.height.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(i32::MAX, |v| ((v * scale).round() as i32).max(min_h));
+
+    let outer_w = match requested_width {
+        Some(req_w) => {
+            let safe_w = if req_w.0.is_finite() && req_w.0 >= 0.0 {
+                (req_w.0 * scale).ceil() as i32
+            } else {
+                client_size.0.max(1)
+            };
+            safe_w.clamp(min_w, max_w).saturating_add(frame_extra.0)
+        }
+        None => current.right.saturating_sub(current.left).max(1),
+    };
+
+    let (outer_h, top) = match requested_height {
+        Some(req_h) => {
+            let safe_h = if req_h.0.is_finite() && req_h.0 >= 0.0 {
+                (req_h.0 * scale).ceil() as i32
+            } else {
+                client_size.1.max(1)
+            };
+            let mut outer_h = safe_h.clamp(min_h, max_h).saturating_add(frame_extra.1);
+            let min_outer_h = min_h.saturating_add(frame_extra.1);
+            let top = if let Some(work) = work_area
+                && work.bottom > work.top
+            {
+                let work_h = work.bottom.saturating_sub(work.top);
+                let hidden_sum = hidden_top.saturating_add(hidden_bottom);
+                let min_vis_h = min_outer_h.saturating_sub(hidden_sum).max(1);
+                if work_h >= min_vis_h {
+                    outer_h = outer_h.min(work_h.saturating_add(hidden_sum));
+                } else {
+                    outer_h = min_outer_h;
+                }
+                let min_top = work.top.saturating_sub(hidden_top);
+                let max_top = work
+                    .bottom
+                    .saturating_sub(outer_h)
+                    .saturating_add(hidden_bottom)
+                    .max(min_top);
+                current.top.clamp(min_top, max_top)
+            } else {
+                current.top
+            };
+            (outer_h, top)
+        }
+        None => (
+            current.bottom.saturating_sub(current.top).max(1),
+            current.top,
+        ),
+    };
+
+    RECT {
+        left: current.left,
+        top,
+        right: current.left.saturating_add(outer_w.max(1)),
+        bottom: top.saturating_add(outer_h.max(1)),
+    }
+}
+
+/// Sizes the window's content area: what `sizeToContent` asks for. A maximized
+/// window or one in full screen keeps the size its mode gives it.
 fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
     // SAFETY: plain queries.
     let free = unsafe { !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
     if !free || crate::window::is_full_screen(hwnd) {
         return;
     }
-    let mut client = RECT::default();
-    // SAFETY: a query with a local out value.
-    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+    let (mut rect, mut client) = (RECT::default(), RECT::default());
+    // SAFETY: queries with local out values.
+    if unsafe {
+        GetWindowRect(hwnd, &mut rect).is_err() || GetClientRect(hwnd, &mut client).is_err()
+    } {
         return;
     }
     let scale = crate::window::dpi(hwnd) as f32 / 96.0;
-    let px = |v: Option<Points>, or: i32| {
-        v.filter(|v| v.0.is_finite() && v.0 > 0.0)
-            .map_or(or, |v| (v.0 * scale).ceil() as i32)
-    };
-    let next = (
-        px(width, client.right - client.left),
-        px(height, client.bottom - client.top),
+    let (l, t, r, b) = crate::window::frame_extents(hwnd);
+    let top_extra = t.max(0);
+    let bottom_extra = b.max(0);
+    let (_, mt, _, mb) = crate::window_state::margins(hwnd, rect);
+    let attrs = crate::window::shell(hwnd).map(|s| s.attrs());
+    let work = crate::window_state::work_area_of(hwnd);
+    let next = clamp_content_resize_frame(
+        rect,
+        (
+            client.right.saturating_sub(client.left),
+            client.bottom.saturating_sub(client.top),
+        ),
+        (
+            l.max(0).saturating_add(r.max(0)),
+            top_extra.saturating_add(bottom_extra),
+        ),
+        (mt.clamp(0, top_extra), mb.clamp(0, bottom_extra)),
+        width,
+        height,
+        scale,
+        attrs.and_then(|a| a.min_size),
+        attrs.and_then(|a| a.max_size),
+        work,
     );
-    if next != (client.right - client.left, client.bottom - client.top) {
-        crate::window::fit_content(hwnd, next);
+    if next == rect {
+        return;
     }
+    let flags = if next.left == rect.left && next.top == rect.top {
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+    } else {
+        SWP_NOZORDER | SWP_NOACTIVATE
+    };
+    // SAFETY: a plain call on a live window.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            next.left,
+            next.top,
+            next.right.saturating_sub(next.left).max(1),
+            next.bottom.saturating_sub(next.top).max(1),
+            flags,
+        )
+    };
 }
 
 /// Flashes the window's taskbar button: until the user comes to it when
@@ -1658,5 +1801,324 @@ mod tests {
         assert!(caption_buttons(&attrs).is_empty());
         // The buttons' meaning stays: the app's own close still asks.
         assert!(attrs.closable && attrs.minimizable && attrs.can_maximize());
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_only_resizes_requested_axes() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let current = RECT {
+            left: 300,
+            top: 200,
+            right: 1020,
+            bottom: 500,
+        };
+        let height_only = clamp_content_resize_frame(
+            current,
+            (720, 300),
+            (0, 0),
+            (0, 0),
+            None,
+            Some(px(420.0)),
+            1.0,
+            Some(size(px(200.0), px(100.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(work),
+        );
+        // Width was not requested, so the existing 720px width is left untouched.
+        assert_eq!(height_only.right - height_only.left, 720);
+        assert_eq!(height_only.bottom - height_only.top, 420);
+        assert_eq!(height_only.top, 200);
+
+        // Width-only resize leaves height and top untouched even if current height exceeds max.
+        let tall = RECT {
+            left: 300,
+            top: 200,
+            right: 980,
+            bottom: 900,
+        };
+        let width_only = clamp_content_resize_frame(
+            tall,
+            (680, 700),
+            (0, 0),
+            (0, 0),
+            Some(px(500.0)),
+            None,
+            1.0,
+            Some(size(px(200.0), px(100.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(work),
+        );
+        assert_eq!(width_only.right - width_only.left, 500);
+        assert_eq!(width_only.bottom - width_only.top, 700);
+        assert_eq!(width_only.top, 200);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_keeps_top_anchored_when_space_is_ample() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let current = RECT {
+            left: 380,
+            top: 160,
+            right: 1060,
+            bottom: 460,
+        };
+        let result = clamp_content_resize_frame(
+            current,
+            (680, 300),
+            (0, 0),
+            (0, 0),
+            Some(px(680.0)),
+            Some(px(480.0)),
+            1.0,
+            Some(size(px(200.0), px(100.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(work),
+        );
+        assert_eq!(result.left, 380);
+        assert_eq!(result.top, 160);
+        assert_eq!(result.right - result.left, 680);
+        assert_eq!(result.bottom - result.top, 480);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_shifts_up_smoothly_above_taskbar_and_clamps_to_work_area() {
+        // 1920x1080 @ 150% DPI: work area height 1020px (~680pt), popup opened centered at top=240.
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1020,
+        };
+        let current = RECT {
+            left: 450,
+            top: 240,
+            right: 1470,
+            bottom: 840,
+        };
+        // Growing to 560pt (840px) would reach y=1080 (> 1020). Shifts top up to 180 so the full
+        // 840px height is preserved flush above the taskbar.
+        let shifted = clamp_content_resize_frame(
+            current,
+            (1020, 600),
+            (0, 0),
+            (0, 0),
+            None,
+            Some(px(560.0)),
+            1.5,
+            Some(size(px(200.0), px(100.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(work),
+        );
+        assert_eq!(shifted.bottom - shifted.top, 840);
+        assert_eq!(shifted.top, 180);
+        assert_eq!(shifted.bottom, 1020);
+
+        // 1920x1080 @ 200% DPI: work area height 1000px (500pt) < 560pt (1120px) max height.
+        let hidpi_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1000,
+        };
+        let capped = clamp_content_resize_frame(
+            RECT {
+                left: 280,
+                top: 100,
+                right: 1640,
+                bottom: 900,
+            },
+            (1360, 800),
+            (0, 0),
+            (0, 0),
+            None,
+            Some(px(560.0)),
+            2.0,
+            Some(size(px(200.0), px(100.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(hidpi_work),
+        );
+        assert_eq!(capped.top, 0);
+        assert_eq!(capped.bottom, 1000);
+        assert_eq!(capped.bottom - capped.top, 1000);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_preserves_min_height_and_handles_invalid_inputs() {
+        let short_work = RECT {
+            left: 0,
+            top: 40,
+            right: 1280,
+            bottom: 190,
+        };
+        let current = RECT {
+            left: 300,
+            top: 50,
+            right: 980,
+            bottom: 190,
+        };
+        let result = clamp_content_resize_frame(
+            current,
+            (680, 140),
+            (0, 0),
+            (0, 0),
+            Some(px(680.0)),
+            Some(px(400.0)),
+            1.0,
+            Some(size(px(200.0), px(220.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(short_work),
+        );
+        assert_eq!(result.bottom - result.top, 220);
+        assert_eq!(result.top, 40);
+
+        let safe = clamp_content_resize_frame(
+            current,
+            (680, 140),
+            (0, 0),
+            (0, 0),
+            Some(px(f32::NAN)),
+            Some(px(-50.0)),
+            1.0,
+            Some(size(px(200.0), px(220.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(short_work),
+        );
+        assert!(safe.right - safe.left >= 200);
+        assert_eq!(safe.bottom - safe.top, 220);
+        assert_eq!(safe.top, 40);
+
+        // Zero requested size clamps to min_size (distinct from NaN/negative fallback),
+        // invalid scale falls back to 1.0, max < min honors min, and None work_area keeps top.
+        let zero = clamp_content_resize_frame(
+            current,
+            (680, 140),
+            (0, 0),
+            (0, 0),
+            Some(px(0.0)),
+            Some(px(0.0)),
+            f32::NAN,
+            Some(size(px(200.0), px(220.0))),
+            Some(size(px(150.0), px(180.0))),
+            None,
+        );
+        assert_eq!(zero.right - zero.left, 200);
+        assert_eq!(zero.bottom - zero.top, 220);
+        assert_eq!(zero.top, 50);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_accounts_for_dwm_margins_and_negative_secondary_display() {
+        // Framed window with 39px non-client height (32px title bar + 7px invisible bottom border).
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let framed = clamp_content_resize_frame(
+            RECT {
+                left: 100,
+                top: 500,
+                right: 916,
+                bottom: 839,
+            },
+            (800, 300),
+            (16, 39),
+            (0, 7),
+            None,
+            Some(px(560.0)),
+            1.0,
+            Some(size(px(200.0), px(100.0))),
+            Some(size(px(1200.0), px(800.0))),
+            Some(work),
+        );
+        // outer_h = 560 + 39 = 599, visible bottom = top + 599 - 7 = 1040 -> top = 448.
+        assert_eq!(framed.bottom - framed.top, 599);
+        assert_eq!(framed.top, 448);
+        assert_eq!(framed.bottom - 7, 1040);
+
+        // Stale DWM margins larger than frame_extra are clamped so client area is never treated as
+        // invisible border (e.g. frameless popup during rapid consecutive SetContentSize calls).
+        let frameless_stale = clamp_content_resize_frame(
+            RECT {
+                left: 100,
+                top: 600,
+                right: 780,
+                bottom: 900,
+            },
+            (680, 300),
+            (0, 0),
+            (0, 12),
+            None,
+            Some(px(560.0)),
+            1.0,
+            Some(size(px(200.0), px(100.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(work),
+        );
+        assert_eq!(frameless_stale.bottom - frameless_stale.top, 560);
+        assert_eq!(frameless_stale.top, 480);
+        assert_eq!(frameless_stale.bottom, 1040);
+
+        // Framed window capped to work_h: outer_h = work_h + hidden_bottom, visible bottom == work.bottom.
+        let framed_capped = clamp_content_resize_frame(
+            RECT {
+                left: 100,
+                top: 200,
+                right: 916,
+                bottom: 539,
+            },
+            (800, 300),
+            (16, 39),
+            (0, 7),
+            None,
+            Some(px(1400.0)),
+            1.0,
+            Some(size(px(200.0), px(100.0))),
+            None,
+            Some(work),
+        );
+        assert_eq!(framed_capped.bottom - framed_capped.top, 1040 + 7);
+        assert_eq!(framed_capped.top, 0);
+        assert_eq!(framed_capped.bottom - 7, 1040);
+
+        // Secondary display positioned above and left of primary display (negative coordinates).
+        let secondary = RECT {
+            left: -1920,
+            top: -1080,
+            right: 0,
+            bottom: -40,
+        };
+        let shifted = clamp_content_resize_frame(
+            RECT {
+                left: -1300,
+                top: -400,
+                right: -620,
+                bottom: -150,
+            },
+            (680, 250),
+            (0, 0),
+            (0, 0),
+            Some(px(680.0)),
+            Some(px(560.0)),
+            1.0,
+            Some(size(px(200.0), px(100.0))),
+            Some(size(px(680.0), px(560.0))),
+            Some(secondary),
+        );
+        assert_eq!(shifted.left, -1300);
+        assert_eq!(shifted.bottom - shifted.top, 560);
+        assert_eq!(shifted.top, -600);
+        assert_eq!(shifted.bottom, -40);
     }
 }

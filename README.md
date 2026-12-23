@@ -137,7 +137,7 @@ https://github.com/user-attachments/assets/066956b0-90a0-4f7c-b9c4-77db134f546d
 
 ## Learn More & Community
 
-[Website](https://maka.apache.org/en/) · [Architecture](ARCHITECTURE.md) · [UI Design](DESIGN.md) · [Plugins & SDK](plugins/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [GitHub Discussions](https://github.com/apache/maka/discussions) · [Dev Mailing List](https://lists.apache.org/list.html?dev@maka.apache.org)
+[Website](https://maka.apache.org/en/) · [Architecture](ARCHITECTURE.md) · [Remote & Headless CLI](docs/remote-cli.md) · [UI Design](DESIGN.md) · [Plugins & SDK](plugins/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [GitHub Discussions](https://github.com/apache/maka/discussions) · [Dev Mailing List](https://lists.apache.org/list.html?dev@maka.apache.org)
 
 ---
 

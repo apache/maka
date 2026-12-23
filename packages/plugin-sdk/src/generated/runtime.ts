@@ -534,6 +534,11 @@ export type UiContribution =
 export type SettingsSection = 'channels';
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
 /**
+ * UI runtime hosting a Room Space's client surface.
+ */
+export type RoomSpaceUiRuntime = 'nsh' | 'webview';
+export type RoomSpaceCapability = 'reliable' | 'datagram' | 'bulk' | 'media';
+/**
  * A fixed committed source for continuation; no runtime or permission claim.
  */
 export type DeploymentInstances =
@@ -1859,6 +1864,7 @@ export type UsageToolStatus = 'success' | 'error' | 'unknown';
  * Breakdown selected for a bounded summary page.
  */
 export type UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+export type UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
 export type SettingsPricingResult =
   | {
       kind: 'updated';
@@ -2796,6 +2802,14 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type SpaceId = string;
+export type PackageRef2 = string;
+export type AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: ProviderRef;
+    };
+export type ProviderRef = string;
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -5053,6 +5067,7 @@ export type AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentDeliveryPage =
   | {
@@ -5612,6 +5627,10 @@ export type AgentAttachmentImageSource =
       kind: 'room';
       messageId: string;
       attachmentIndex: number;
+    }
+  | {
+      kind: 'room_avatar';
+      avatarId: string;
     }
   | {
       kind: 'uploaded';
@@ -6189,6 +6208,18 @@ export interface PackageEntries {
   hosts?: string[];
   ui?: boolean;
   composition?: boolean;
+  roomSpaces?: RoomSpaceSummary[];
+}
+/**
+ * Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+ */
+export interface RoomSpaceSummary {
+  id: string;
+  displayName: string;
+  description?: string;
+  uiRuntime?: RoomSpaceUiRuntime;
+  defaultCompanionSpaces?: string[];
+  capabilities?: RoomSpaceCapability[];
 }
 export interface DeploymentReplace {
   expectedRevision: number;
@@ -7386,6 +7417,7 @@ export interface SettingsUsagePage {
 }
 export interface UsageModelAttempt {
   requestId: string;
+  admissionSequence: number;
   origin: UsageOrigin;
   sessionId?: string | null;
   binding?: ModelBinding | null;
@@ -7543,11 +7575,13 @@ export interface UsageToolSummary {
 }
 export interface UsageGroupCursor {
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   key?: string | null;
 }
 export interface SettingsUsageSummaryRead {
   range: SettingsUsageRange;
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   cursor: UsageGroupCursor | null;
 }
 export interface PricingUpdate {
@@ -8322,10 +8356,8 @@ export interface AgentCreate {
    * Immutable memory privacy boundary; descendants inherit it.
    */
   incognito?: boolean;
-  /**
-   * Rooms receive messages without running a model. Their mentions address Agent sessions.
-   */
   kind?: AgentSessionKind;
+  layout?: RoomLayout | null;
   /**
    * Apply a file-driven Agent Role by slug at creation.
    */
@@ -8357,6 +8389,26 @@ export interface AgentCreate {
   title: string;
   labels: string[];
   workspace: AgentWorkspaceSelection;
+}
+export interface RoomLayout {
+  primary: SpaceId;
+  spaces: SpaceBinding[];
+  bindings: ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface SpaceBinding {
+  id: SpaceId;
+  package: PackageRef2;
+  entry: string;
+  config: unknown;
+  authority: AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface ServiceBinding {
+  consumer: SpaceId;
+  service: string;
+  provider: SpaceId;
+  [k: string]: unknown | undefined;
 }
 export interface AgentGoalRead {
   sessionId: string;
@@ -10001,6 +10053,7 @@ export interface AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
+  ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
   workspacePath: string;
@@ -10009,6 +10062,7 @@ export interface AgentRoomMember {
   archived?: boolean;
   unavailable?: boolean;
   addedAt?: number | null;
+  avatarId?: string | null;
 }
 export interface AgentHistorySearch {
   sessionId: string;

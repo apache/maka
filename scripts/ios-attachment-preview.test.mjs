@@ -416,9 +416,81 @@ test('recycling during a suspended Host call drops obsolete rows instead of queu
   ]);
 });
 
-test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
+function attachmentDraft({ upload, pickMedia, pickFiles, showToast }) {
   const source = new URL('./attachments.ts', file);
   const { code } = transformSync(readFileSync(source, 'utf8'), { loader: 'ts', format: 'cjs' });
+  const modules = {
+    nsh: {
+      signal,
+      computed: (fn) => fn,
+      batch: (fn) => fn(),
+      host: { on() {} },
+      lifecycle: () => 'active',
+      cleanup() {},
+      effect: (fn) => fn(),
+      reduceMotion: () => true,
+      Picker: { pickFiles },
+    },
+    'maka/host': {
+      iosAttachments: {
+        scanAvailable: async () => false,
+        pickMedia,
+        upload,
+      },
+    },
+    '../locale': { tr: (s) => s },
+    './hostPool': { showToast },
+  };
+  const mod = { exports: {} };
+  compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
+  const { createAttachmentComposer, takeAttachmentSnapshot, conversationKey } = mod.exports;
+  const composer = createAttachmentComposer(
+    'host',
+    'chat',
+    () => true,
+    () => 1,
+    () => false,
+    () => undefined,
+  );
+  const snapshot = () => takeAttachmentSnapshot(conversationKey('host', 'chat'));
+  return { composer, snapshot };
+}
+
+test('pasted files share attachment review, batch limits and upload', async (t) => {
+  const showToast = t.mock.fn();
+  const upload = t.mock.fn(async (_root, _generation, sessionId, _attempt, name, url) => {
+    const blob = await (await fetch(url)).blob();
+    return {
+      kind: 'uploaded',
+      attachment: { id: name, name, mimeType: blob.type, bytes: blob.size, sessionId },
+    };
+  });
+  const { composer, snapshot } = attachmentDraft({ upload, showToast });
+  const target = composer.dropTarget(() => true);
+  const image = new File(['png'], 'image.png', { type: 'image/png' });
+  const pdf = new File(['document'], 'report.pdf', { type: 'application/pdf' });
+  const text = { text: 'hello', files: [], tooLarge: [], uris: [] };
+  target.paste(text);
+  assert.equal(target.review(), null);
+  assert.equal(showToast.mock.callCount(), 0);
+  target.paste({ ...text, files: [image], tooLarge: [{ name: 'large.pdf' }] });
+  assert.equal(showToast.mock.calls[0].arguments[0], '{name} exceeds 16 MiB');
+  assert.equal(target.review(), null);
+  target.paste({ ...text, files: [image, pdf] });
+  assert.equal(upload.mock.callCount(), 0);
+  target.review().confirm();
+  await Promise.all(upload.mock.calls.map((call) => call.result));
+  assert.deepEqual(snapshot(), [
+    { id: image.name, name: image.name, mimeType: image.type, bytes: image.size },
+    { id: pdf.name, name: pdf.name, mimeType: pdf.type, bytes: pdf.size },
+  ]);
+  target.paste({ ...text, files: [image, pdf, image] });
+  assert.equal(showToast.mock.calls[1].arguments[0], 'Remaining attachment slots: {count}');
+  assert.equal(target.review(), null);
+  for (const item of composer.items()) composer.remove(item.key);
+});
+
+test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
   const clip = new Blob(['encoded movie'], { type: 'video/mp4' });
   const encoded = Promise.withResolvers();
   const media = {
@@ -440,49 +512,20 @@ test('a rejected movie blocks the draft until replaced by an uploaded video', as
     assert.equal(await (await fetch(url)).text(), record === photo ? 'png' : 'encoded movie');
     return { kind: 'uploaded', attachment: { ...record, sessionId } };
   });
-  const modules = {
-    nsh: {
-      signal,
-      host: { on() {} },
-      lifecycle: () => 'active',
-      cleanup() {},
-      effect: (fn) => fn(),
-      reduceMotion: () => true,
-      Picker: {
-        pickFiles: async () => [
-          {
-            file: null,
-            name: 'clip.mov',
-            type: 'video/quicktime',
-            size: 17 * 1024 ** 2,
-            status: 'tooLarge',
-          },
-          { name: image.name, type: image.type, size: image.size, file: image, status: 'read' },
-        ],
+  const { composer, snapshot } = attachmentDraft({
+    upload,
+    pickMedia: async () => [picks.shift()],
+    pickFiles: async () => [
+      {
+        file: null,
+        name: 'clip.mov',
+        type: 'video/quicktime',
+        size: 17 * 1024 ** 2,
+        status: 'tooLarge',
       },
-    },
-    'maka/host': {
-      iosAttachments: {
-        scanAvailable: async () => false,
-        pickMedia: async () => [picks.shift()],
-        upload,
-      },
-    },
-    '../locale': { tr: (s) => s },
-    './hostPool': { showToast() {} },
-  };
-  const mod = { exports: {} };
-  compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
-  const { createAttachmentComposer, takeAttachmentSnapshot, conversationKey } = mod.exports;
-  const composer = createAttachmentComposer(
-    'host',
-    'chat',
-    () => true,
-    () => 1,
-    () => false,
-    () => undefined,
-  );
-  const snapshot = () => takeAttachmentSnapshot(conversationKey('host', 'chat'));
+      { name: image.name, type: image.type, size: image.size, file: image, status: 'read' },
+    ],
+  });
   await composer.pick('files');
   await upload.mock.calls[0].result;
   assert.equal(snapshot(), null);

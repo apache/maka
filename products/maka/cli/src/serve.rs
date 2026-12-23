@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Args)]
 pub(super) struct Serve {
     #[command(flatten)]
-    root: super::args::Root,
+    root: super::args::OptionalRoot,
     #[arg(long)]
     websocket: Option<SocketAddr>,
     /// Self-hosted relay URL (repeatable). Relay modifiers require a single URL.
@@ -109,7 +109,8 @@ impl Serve {
                 pairing_output: crate::logging::operator_stderr()?,
             })
         };
-        run(&self.root.root, self.websocket, None, remote).await
+        let root = self.root.resolve().await?;
+        run(&root, self.websocket, None, remote).await
     }
 }
 
@@ -146,6 +147,22 @@ pub(super) async fn run(
         Some(log_source),
     )
     .await
+}
+
+pub(crate) async fn open_existing_owner(path: &Path) -> Result<RootOwner, HostError> {
+    let path = path.to_owned();
+    let namespaces = tokio::task::spawn_blocking(RootNamespaces::for_current_account).await??;
+    tokio::task::spawn_blocking(move || -> Result<RootOwner, HostError> {
+        if !path.join(ROOT_MARKER).exists() {
+            return Err(format!(
+                "State Root is not initialized at {}; run `maka host setup` first",
+                path.display()
+            )
+            .into());
+        }
+        Ok(RootOwner::open(&path, &namespaces)?)
+    })
+    .await?
 }
 
 pub(super) async fn open_owner(

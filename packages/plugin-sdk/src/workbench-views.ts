@@ -116,6 +116,7 @@ export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
   revealConversation?(): void;
+  searchConversations?(): void;
   leave(current?: () => boolean): Promise<boolean>;
   activeBotSessionId?(): string | null;
   /** Finds or creates the Baka conversation and returns its id. */
@@ -499,6 +500,8 @@ export interface SettingsViewInput {
   close(): void;
   /** Close Settings if needed and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri?(uri: string): boolean;
+  /** Close Settings and open an Agent conversation on the active Settings computer. */
+  openSession?(sessionId: string): Promise<boolean>;
   /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
   topChrome?(): boolean;
   /** False when configuring a remote/WSL computer rather than the local desktop host. */
@@ -546,6 +549,8 @@ export interface SettingsPageNavigation<Element = unknown> {
   ownsError?(): boolean;
   /** The page's one command, drawn beside its title. */
   action?(): SettingsPageAction | null;
+  /** Optional quiet secondary command drawn beside `action`. */
+  secondaryAction?(): SettingsPageAction | null;
 }
 
 export interface SettingsPageInput<Element = unknown> {

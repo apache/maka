@@ -19,6 +19,7 @@
 
 pub mod directory;
 mod identity;
+pub mod model_share;
 pub mod relay_grant;
 pub mod room_invite;
 

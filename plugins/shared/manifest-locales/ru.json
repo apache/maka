@@ -161,5 +161,6 @@
   "title.Browser": "Браузер",
   "title.Open Browser": "Открыть браузер",
   "title.Open the built-in Stage web browser": "Открыть встроенный веб-браузер Stage",
-  "title.Open in Browser": "Открыть в браузере"
+  "title.Open in Browser": "Открыть в браузере",
+  "title.Import": "Импорт"
 }

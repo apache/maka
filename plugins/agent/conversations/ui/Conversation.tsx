@@ -330,6 +330,7 @@ import {
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
+import { createLiveRowTracker } from '../../../../products/maka/workbench/app/liveMessageMotion';
 import {
   isMessageExportSupported,
   resolveHistoryRowExportMessage,
@@ -1053,7 +1054,14 @@ export function Conversation(props: ConversationProps) {
     }
     return state;
   };
+  const liveMotion = createLiveRowTracker();
   const liveRows = computed(() => indexRows(live()));
+  effect(() => {
+    const liveIds = liveRows().byId.keys();
+    const pendingIds = shownPending().map(stableRowId);
+    liveMotion.observeLive(liveIds);
+    liveMotion.observeLive(pendingIds);
+  });
   const currentRow = (id: string) =>
     historyRows().byId.get(id) ??
     liveRows().byId.get(id) ??
@@ -2774,6 +2782,7 @@ export function Conversation(props: ConversationProps) {
     const current = historyRows();
     const changed = mergeHistoryPage(chunks, (key) => current.byKey.get(key), older, through);
     if (changed.length) {
+      liveMotion.seed(changed.map(stableRowId));
       current.put(changed);
       historyRows.set(current);
       mergeInspectorRows(changed);
@@ -2949,6 +2958,12 @@ export function Conversation(props: ConversationProps) {
           false,
           page.after === null && page.before === null ? 0 : undefined,
         );
+        if (!liveMotion.isHydrated()) {
+          liveMotion.seed(historyRows().byId.keys());
+          liveMotion.seed(liveRows().byId.keys());
+          liveMotion.seed(shownPending().map(stableRowId));
+          liveMotion.markHydrated();
+        }
         ready.set(true);
         historyFollowPaused.set(
           position.kind !== 'tail' || (pendingRestore !== null && !jumpToTail),
@@ -3298,6 +3313,7 @@ export function Conversation(props: ConversationProps) {
     acceptReadState(observed.session, observed.through);
     latestKnown = Math.max(latestKnown, observed.through);
     if (observed.session.revision >= sessionRevision()) {
+      const nextBackend = observed.session.backend ?? observed.rememberedBackend ?? null;
       batch(() => {
         sessionRevision.set(observed.session.revision);
         title.set(observed.session.title);
@@ -3305,7 +3321,7 @@ export function Conversation(props: ConversationProps) {
         archived.set(observed.session.archived);
         workspace.set(observed.session.workspace.path);
         permissions.observe(observed.session);
-        backend.set(observed.session.backend ?? observed.rememberedBackend ?? null);
+        if (!sameBackend(backend(), nextBackend)) backend.set(nextBackend);
       });
     }
     readLandmarks(observed.through);
@@ -8111,7 +8127,13 @@ export function Conversation(props: ConversationProps) {
       ) {
         return [];
       }
-      return [{ keyPrefix: '', text: row.text, streaming: true }];
+      return [
+        {
+          keyPrefix: '',
+          text: row.text,
+          streaming: row.closedAt === null || Boolean(row.preview),
+        },
+      ];
     },
     scrollToRow: (rowKey) => {
       const index = displayKeys().indexOf(rowKey);
@@ -8685,6 +8707,7 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
+              isLive={() => liveMotion.consumeEntrance(initial.rowId)}
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
               multiSelectId={() => historySelectionId(initial.rowId)}
@@ -9537,6 +9560,7 @@ export function Conversation(props: ConversationProps) {
                 />
               ) : (
                 <TrajectoryInspector
+                  senders={senders}
                   row={() => currentRow(selected.rowId)!}
                   rowId={selected.rowId}
                   timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}

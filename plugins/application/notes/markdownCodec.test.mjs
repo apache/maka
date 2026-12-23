@@ -762,6 +762,20 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   assert.ok(html.includes('<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>'));
 });
 
+test('buildNoteExportHtml renders hard line breaks and joins soft ones', () => {
+  const body = (markdown) => {
+    const html = buildNoteExportHtml({ markdown, title: 'T' });
+    return html.slice(html.indexOf('<body'), html.lastIndexOf('</body>'));
+  };
+  assert.ok(body('A  \nB\n').includes('<p>A<br />B</p>'), body('A  \nB\n'));
+  assert.ok(body('A\\\nB\n').includes('<p>A<br />B</p>'), body('A\\\nB\n'));
+  assert.ok(body('> **A  \n> B**\n').includes('<p><strong>A<br />B</strong></p>'));
+  assert.ok(body('A\\\\\nB\n').includes('<p>A\\\\ B</p>'), body('A\\\\\nB\n'));
+  assert.ok(body('A\nB\n').includes('<p>A B</p>'));
+  assert.ok(body('A\uE00BB').includes('<p>A\uE00BB</p>'));
+  assert.ok(body('`A  \nB`').includes('<code>A   B</code>'));
+  assert.ok(body('```\nA  \nB\n```\n').includes('<code>A  \nB</code>'));
+});
 test('buildNoteExportHtml preserves uploaded SVG note assets and external HTTPS images in standalone HTML', () => {
   const svgUri =
     'note-asset://ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.svg';

@@ -115,6 +115,14 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['plugins-data', 'Plugins & data', '插件 数据 残留'],
     ['system-cache', 'System & cache', '系统 缓存 数据库 compact vacuum 更新'],
   ],
+  imports: [
+    ['imports', 'Import', '导入 会话 历史 迁移 claude codex opencode antigravity import'],
+    [
+      'sources',
+      'Conversation sources',
+      '来源 目录 文件夹 claude codex opencode antigravity sources',
+    ],
+  ],
   'remote-access': [
     ['connected-relays', 'Connected relays', '已连接的中继'],
     ['configuration', 'Configuration', '配置'],

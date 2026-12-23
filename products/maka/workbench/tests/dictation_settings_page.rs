@@ -143,6 +143,17 @@ impl DictationTestHost {
                         },
                         "label": "OpenAI Compatible",
                         "authentication": [{ "label": "API Key", "interactive": false }]
+                    },
+                    {
+                        "customEndpoint": false,
+                        "identity": {
+                            "name": "deepseek",
+                            "packageId": "maka.providers",
+                            "entryId": "maka.providers",
+                            "scope": "profile"
+                        },
+                        "label": "DeepSeek",
+                        "authentication": [{ "label": "API Key", "interactive": false }]
                     }
                 ],
                 "next": null
@@ -154,14 +165,30 @@ impl DictationTestHost {
                 .and_then(Value::as_str)
                 .unwrap_or("openai");
             let is_compat = name == "openai-compatible";
+            let is_deepseek = name == "deepseek";
             return Ok(json!({
-                "identity": {
-                    "name": name,
-                    "namespace": "builtin",
-                    "version": "1.0.0"
+                "identity": if is_deepseek {
+                    json!({
+                        "name": "deepseek",
+                        "packageId": "maka.providers",
+                        "entryId": "maka.providers",
+                        "scope": "profile"
+                    })
+                } else {
+                    json!({
+                        "name": name,
+                        "namespace": "builtin",
+                        "version": "1.0.0"
+                    })
                 },
                 "descriptor": {
-                    "label": if is_compat { "OpenAI Compatible" } else { "OpenAI" },
+                    "label": if is_compat {
+                        "OpenAI Compatible"
+                    } else if is_deepseek {
+                        "DeepSeek"
+                    } else {
+                        "OpenAI"
+                    },
                     "customEndpoint": is_compat,
                     "anonymous": false,
                     "authentication": [{ "id": "api-key", "label": "API Key", "interactive": false }],
@@ -172,7 +199,13 @@ impl DictationTestHost {
                         }
                     },
                     "configurationDefaults": {
-                        "baseUrl": if is_compat { "" } else { "https://api.openai.com/v1" }
+                        "baseUrl": if is_compat {
+                            ""
+                        } else if is_deepseek {
+                            "https://api.deepseek.com"
+                        } else {
+                            "https://api.openai.com/v1"
+                        }
                     }
                 }
             }));
@@ -487,6 +520,13 @@ impl DictationTestHost {
 }
 
 fn dictation_settings_app(state: Arc<Mutex<DictationHostState>>) -> nsh_testing::Headless {
+    dictation_settings_app_for_os(state, Os::MacOs)
+}
+
+fn dictation_settings_app_for_os(
+    state: Arc<Mutex<DictationHostState>>,
+    os: Os,
+) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     let host_state = Arc::clone(&state);
@@ -515,7 +555,7 @@ fn dictation_settings_app(state: Arc<Mutex<DictationHostState>>) -> nsh_testing:
     nsh_testing::Headless::start(nsh_engine::EngineConfig {
         viewport: Size::new(px(1080.0), px(760.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os,
             idiom: Idiom::Desktop,
             ..Environment::default()
         },
@@ -815,4 +855,66 @@ fn quick_tools_add_connection_saves_cloud_with_key_and_selects_it() {
     let final_state = state.lock().unwrap();
     assert_eq!(final_state.target_connection_id, "conn-openai");
     assert!(final_state.created_connection_credential_configured);
+}
+
+#[test]
+fn non_local_windows_settings_hides_dictation_and_isolates_local_dictation_state() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("remote-wsl:".into()),
+        revision: 1,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app_for_os(Arc::clone(&state), Os::Windows);
+
+    // Local dictation preferences load at revision 1, while the non-local settings instance
+    // redirects restored `dictation` to General and loads remote assistantPreferences (rev 99).
+    app.wait_for("text:dictation-revision:1").unwrap();
+    app.wait_for("text:Ada").unwrap();
+
+    // Non-local General preferences must NOT overwrite local dictationPreferences revision.
+    assert!(app.shows("dictation-revision:1"));
+    assert!(!app.shows("dictation-revision:99"));
+
+    // Dictation page and search entries are hidden on non-local targets.
+    assert!(!app.shows("Dictation"));
+    assert!(!app.shows("Enable dictation"));
+    let search_summary = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("dictation-search-ids:"))
+        .expect("dictation search ids text");
+    assert_eq!(search_summary, "dictation-search-ids:");
+
+    // Opening Add connection -> DeepSeek on a non-local target must NOT offer local dictation.
+    app.press("role:button[Settings section Models]").unwrap();
+    app.wait_for("text:Add connection").unwrap();
+    app.press("text:Add connection").unwrap();
+    app.wait_for("text:DeepSeek").unwrap();
+    app.press("text:DeepSeek").unwrap();
+    app.wait_for("label:API key").unwrap();
+    assert!(!app.shows("Use for dictation"));
+}
+
+#[test]
+fn local_windows_models_add_deepseek_offers_dictation_toggle() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("local-win:".into()),
+        revision: 1,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app_for_os(Arc::clone(&state), Os::Windows);
+    app.wait_for("text:Enable dictation").unwrap();
+
+    app.press("role:button[Settings section Models]").unwrap();
+    app.wait_for("text:Add connection").unwrap();
+    app.press("text:Add connection").unwrap();
+    app.wait_for("text:DeepSeek").unwrap();
+    app.press("text:DeepSeek").unwrap();
+    app.wait_for("label:API key").unwrap();
+    assert!(app.shows("Use for dictation"));
 }
