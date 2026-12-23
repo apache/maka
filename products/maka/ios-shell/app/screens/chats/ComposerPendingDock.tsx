@@ -472,6 +472,7 @@ export function ComposerPendingDock(props: {
                       >
                         <If when={!props.compactDelivery}>
                           <UploadedAttachments
+                            sheet={props.inSheet}
                             items={send().draft.attachments}
                             onPreview={props.onPreview}
                           />
