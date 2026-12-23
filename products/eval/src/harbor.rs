@@ -597,6 +597,10 @@ pub(crate) fn run_trial(
     let jobs_dir = out_dir.join("harbor-jobs");
     let job_name = format!("run-{}", Uuid::new_v4());
     let config_path = out_dir.join("harbor-job-config.json");
+    let init_compose_path = out_dir.join("harbor-init-compose.yaml");
+    // Harbor's keepalive shell does not reap orphaned descendants, which can keep a killed process group visible.
+    std::fs::write(&init_compose_path, "services:\n  main:\n    init: true\n")
+        .map_err(|e| format!("failed to write {}: {e}", init_compose_path.display()))?;
     let harbor_plugin_dir = materialize_harbor_plugin(&out_dir)?;
     let mut agent_cfg = json!({
         "import_path": "maka_host_agent:MakaHostAgent",
@@ -646,6 +650,7 @@ pub(crate) fn run_trial(
             "type": "docker",
             "force_build": opts.force_build,
             "delete": true,
+            "extra_docker_compose": [init_compose_path],
             "mounts": [
                 {
                     "type": "bind",

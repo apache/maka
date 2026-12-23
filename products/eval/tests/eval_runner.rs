@@ -1001,6 +1001,18 @@ fn run_cli_config_contract_and_corrupt_guest_result() {
     );
     assert_eq!(task_budget_cfg["agents"][0]["override_timeout_sec"], 40.5);
     assert_eq!(task_budget_cfg["agents"][0]["kwargs"]["timeout_ms"], 10_500);
+    let init_compose = task_budget_summary
+        .parent()
+        .unwrap()
+        .join("harbor-init-compose.yaml");
+    assert_eq!(
+        task_budget_cfg["environment"]["extra_docker_compose"],
+        json!([init_compose])
+    );
+    assert_eq!(
+        std::fs::read_to_string(init_compose).unwrap(),
+        "services:\n  main:\n    init: true\n"
+    );
 
     let (explicit_out, explicit_summary_path) = env.run_harbor_with_args(
         Some(&task_frac),
@@ -1249,16 +1261,231 @@ async fn guest_run_provider_401_fails_as_infra_and_retires_host() {
     let env = IsolatedEnv::new(true);
     let mock_server = start_mock_provider(MockMode::Unauthorized401).await;
 
-    let (status, stderr, guest_json, _, _) = env
+    let (status, stderr, guest_json, res_path, _) = env
         .run_guest_live_status(&mock_server.base_url(), None, None)
         .await;
     assert!(!status.success());
     assert!(stderr.contains("401"), "unexpected stderr: {stderr}");
     let infra = &guest_json["infraFailed"];
     assert!(infra.is_object());
-    assert!(infra["infraError"].as_str().unwrap().contains("401"));
+    let infra_error = infra["infraError"].as_str().unwrap();
+    assert!(infra_error.contains("401"));
+    assert!(!infra_error.contains("Host startup ready"), "{infra_error}");
     assert_eq!(infra["evidence"]["execution"]["state"]["kind"], "failed");
     assert!(infra.get("settlement").is_none());
+    let host_stderr = std::fs::read(res_path.parent().unwrap().join("host.stderr.log"))
+        .expect("abnormal session exit must persist host.stderr.log");
+    assert!(!host_stderr.is_empty());
+
+    let blocked_artifacts = env.tmp.join("artifacts-transcript-dir");
+    std::fs::create_dir_all(blocked_artifacts.join("transcript.json")).unwrap();
+    let blocked_req = env.tmp.join("req-transcript-dir.json");
+    let blocked_res = blocked_artifacts.join("guest-result.json");
+    std::fs::write(
+        &blocked_req,
+        serde_json::to_vec(&json!({
+            "instruction": "Execute evaluation task.",
+            "artifactsDir": blocked_artifacts,
+            "baseUrl": mock_server.base_url(),
+            "apiKey": "sk-eval-key",
+            "provider": "deepseek",
+            "modelId": "deepseek-chat",
+            "sandboxMode": "danger-full-access",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut cmd = env.eval_command();
+    cmd.current_dir(&env.workspace)
+        .args(["guest-run", "--request-file"])
+        .arg(&blocked_req)
+        .arg("--result-file")
+        .arg(&blocked_res);
+    let out = tokio::task::spawn_blocking(move || cmd.output().expect("run guest-run"))
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    let blocked_err = read_json(&blocked_res)["infraFailed"]["infraError"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        blocked_err.contains("failed to write transcript"),
+        "{blocked_err}"
+    );
+    assert!(!blocked_err.contains("Host startup ready"), "{blocked_err}");
+    assert!(
+        !std::fs::read(blocked_artifacts.join("host.stderr.log"))
+            .unwrap()
+            .is_empty()
+    );
+
     assert!(env.host_run_dirs().is_empty());
     assert_eq!(env.retire_live_hosts().await, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_run_recovers_host_stderr_and_real_exit_status_on_cold_start_failures() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct ControlDirCleanup(Vec<PathBuf>);
+    impl Drop for ControlDirCleanup {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    let env = IsolatedEnv::new(false);
+    let namespaces = maka_event_log::root::RootNamespaces::for_current_account()
+        .expect("resolve account namespaces");
+    let fake_maka = env.bundle.join("maka");
+    let diagnostic_prefix = env.tmp.join("diagnostic-prefix");
+    let excerpt_marker = b"EXCERPT_TRUNCATED_MARKER\n";
+    let mut prefix = vec![0xff; 34 * 1024];
+    prefix.extend_from_slice(excerpt_marker);
+    prefix.extend_from_slice(&vec![0xff; 6 * 1024]);
+    std::fs::write(&diagnostic_prefix, &prefix).unwrap();
+
+    std::fs::write(
+        &fake_maka,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = "host" ] && [ "$2" = "init" ]; then
+  cat >/dev/null
+  printf '{"rootId":"%s"}\n' "$TEST_ROOT_ID"
+  exit 0
+fi
+[ "$1" = "host" ] && [ "$2" = "serve" ] || exit 1
+if [ "$TEST_FAILURE" = "pre_capture_exit7" ]; then
+  printf 'early root open failure\n' >&2
+  exit 7
+fi
+umask 077
+mkdir -p "$TEST_CONTROL_DIR"
+log="$TEST_CONTROL_DIR/host.stderr.log"
+printf 'Host diagnostics: %s\n' "$log" >&2
+exec 2>>"$log"
+[ "$TEST_FAILURE" = "exit42" ] && cat "$TEST_DIAGNOSTIC_PREFIX" >&2
+printf 'FATAL: cold start fault (%s)\n' "$TEST_FAILURE" >&2
+case "$TEST_FAILURE" in
+  exit42)
+    sleep 30 </dev/null >/dev/null 2>&1 &
+    printf '%s' "$!" >"$TEST_PID_FILE"
+    exit 42
+    ;;
+  sigkill) kill -9 $$ ;;
+  hang)
+    printf '%s' "$$" >"$TEST_PID_FILE"
+    exec sleep 30
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_maka, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sigkill_status = format!("signal {}", libc::SIGKILL);
+    let mut cleanup = ControlDirCleanup(Vec::new());
+    for (mode, expected_status, expect_runner_kill, check_pid) in [
+        ("exit42", "exit code 42", false, true),
+        ("sigkill", sigkill_status.as_str(), false, false),
+        ("hang", sigkill_status.as_str(), true, true),
+        ("pre_capture_exit7", "exit code 7", false, false),
+    ] {
+        let root_id = format!(
+            "{:032x}{:032x}",
+            uuid::Uuid::new_v4().as_u128(),
+            uuid::Uuid::new_v4().as_u128()
+        );
+        let control_dir = namespaces.control.join(&root_id);
+        cleanup.0.push(control_dir.clone());
+        let artifacts = env.tmp.join(format!("cold-start-{mode}"));
+        let req_path = env.tmp.join(format!("cold-req-{mode}.json"));
+        let res_path = artifacts.join("guest-result.json");
+        let pid_file = env.tmp.join(format!("live-{mode}.pid"));
+        std::fs::write(
+            &req_path,
+            serde_json::to_vec(&json!({
+                "instruction": "noop",
+                "artifactsDir": artifacts,
+                "baseUrl": "http://127.0.0.1:9",
+                "apiKey": "sk-test",
+                "provider": "deepseek",
+                "modelId": "deepseek-chat",
+                "sandboxMode": "danger-full-access",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut cmd = env.eval_command();
+        cmd.current_dir(&env.workspace)
+            .env("TEST_ROOT_ID", root_id)
+            .env("TEST_FAILURE", mode)
+            .env("TEST_CONTROL_DIR", control_dir)
+            .env("TEST_DIAGNOSTIC_PREFIX", &diagnostic_prefix)
+            .env("TEST_PID_FILE", &pid_file)
+            .args(["guest-run", "--request-file"])
+            .arg(&req_path)
+            .arg("--result-file")
+            .arg(&res_path);
+        if mode == "hang" {
+            cmd.args(["--timeout-ms", "1500"]);
+        }
+        let out = cmd.output().expect("run guest-run");
+        assert!(!out.status.success(), "mode={mode}");
+        assert!(!req_path.exists(), "mode={mode}");
+
+        let guest = read_json(&res_path);
+        let err = guest["infraFailed"]["infraError"].as_str().unwrap();
+        assert!(err.contains(expected_status), "mode={mode}: {err}");
+        assert!(
+            !err.contains("process group exit is unconfirmed"),
+            "mode={mode}: {err}"
+        );
+        assert_eq!(
+            err.contains("sent SIGKILL to process group"),
+            expect_runner_kill,
+            "mode={mode}: {err}"
+        );
+
+        let persisted_stderr = artifacts.join("host.stderr.log");
+        if mode == "pre_capture_exit7" {
+            assert!(err.contains("early root open failure"), "{err}");
+            assert!(!persisted_stderr.exists());
+            continue;
+        }
+
+        let fatal = format!("FATAL: cold start fault ({mode})");
+        assert!(err.contains(&fatal), "mode={mode}: {err}");
+        assert!(!err.contains("Host diagnostics:"), "mode={mode}: {err}");
+        assert!(
+            !err.contains("EXCERPT_TRUNCATED_MARKER"),
+            "mode={mode}: {err}"
+        );
+
+        let persisted = std::fs::read(&persisted_stderr).unwrap();
+        let tail_line = format!("{fatal}\n");
+        assert!(persisted.ends_with(tail_line.as_bytes()), "mode={mode}");
+        if mode == "exit42" {
+            assert_eq!(persisted.len(), 32 * 1024);
+            assert!(
+                persisted
+                    .windows(excerpt_marker.len())
+                    .any(|w| w == excerpt_marker)
+            );
+        }
+        if check_pid {
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+            // SAFETY: signal 0 probes PID existence without sending a signal.
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "mode={mode}");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+    }
 }

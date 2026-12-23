@@ -31,4 +31,6 @@
 
 ## Trial settlement
 
+When the Host fails during startup or a session, check `maka/host.stderr.log` in the Harbor agent logs for the captured stderr tail. Early startup errors can appear in `maka/host-serve.stderr.log`.
+
 `GuestRunResult` distinguishes harness/container/metering failures (`infraFailed`) from model/policy stops (`subjectStopped`) and clean finishes (`completed`). `infraFailed` still preserves any collected raw evidence while preventing Harbor verifier grading (`override_error_policy` for `MakaInfraError` and outer `AgentTimeoutError`). Unless `infraFailed` or `AgentTimeoutError` occurs, Harbor proceeds to Verifier grading (`ctrf.json` / `reward`). `completed` trials keep the Host and State Root alive through Verifier execution so background processes started by the agent remain testable until container teardown.
