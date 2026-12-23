@@ -23,7 +23,6 @@ import {
   createAnimatedValue,
   effect,
   fontScale,
-  platform,
   reduceMotion,
   Image,
   Scroll,
@@ -215,9 +214,6 @@ export type ReplyOutline = {
 
 export type MessageDetailsAction = { label: string; onSelect: () => void };
 
-// Only UIEditMenuInteraction (iOS 16+) can show our custom selection actions.
-const nativeSelectionMenu = platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 16;
-
 export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
   onLink: (url: string) => void;
@@ -357,7 +353,7 @@ export function MessageBody(props: {
           </Text>
         </If>
       </View>
-      <If when={!nativeSelectionMenu && !props.selecting && selectedExcerpt()}>
+      <If when={!props.selecting && selectedExcerpt()}>
         <Button
           accessibilityLabel={tr('Quote selection')}
           disabled={!props.canQuote}
