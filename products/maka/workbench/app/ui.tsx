@@ -38,12 +38,15 @@ import {
   windowSize,
 } from 'nsh';
 import { Icon } from './Icon';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   controlsLeft,
   headerShowsSidebarToggle,
+  headerInsets,
+  sidebarShortcut,
+  sidebarRowHeight,
   inlineTitleBar,
   PANEL_HEADER_HEIGHT,
-  PANEL_INSET,
   TITLE_BAR_HEIGHT,
   topChromeBar,
   windowDrag,
@@ -1691,6 +1694,8 @@ export function SidebarTitleRow(props: {
 
 /** Shows or hides the session browser; its icon previews the change on hover. */
 export function SidebarToggle(props: {
+  menu?: boolean;
+  buttonRef?: (node: ViewRef) => void;
   expanded: boolean;
   toggle(): void;
   hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
@@ -1712,16 +1717,22 @@ export function SidebarToggle(props: {
   return (
     <Button
       class="group/sidebar-toggle"
+      ref={(node) => props.buttonRef?.(node)}
+      testID="sidebar-toggle"
+      expanded={props.expanded}
       onPress={props.toggle}
       onMouseEnter={props.hover ? () => setHovered(true) : undefined}
       onMouseLeave={props.hover ? () => setHovered(false) : undefined}
       accessibilityLabel={label()}
-      tooltip={textTooltip(label, 'bottom')}
-      selected={props.expanded}
+      tooltip={textTooltip(
+        () => (platform.idiom === 'terminal' ? label() : shortcut(label(), sidebarShortcut)),
+        'bottom',
+      )}
       style={{
         ...controlStyle(),
-        width: isTouchIdiom() ? 36 : 32,
-        height: isTouchIdiom() ? 36 : 32,
+        borderRadius: radius(CONTROL_RADIUS),
+        width: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
+        height: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
         paddingHorizontal: 8,
         paddingVertical: 0,
         alignItems: 'center',
@@ -1734,17 +1745,28 @@ export function SidebarToggle(props: {
     >
       <View
         accessibilityElementsHidden
-        style={[{ width: 16, height: 16 }, { pointerEvents: 'none' }]}
+        style={[{ width: 18, height: 18 }, { pointerEvents: 'none' }]}
       >
         <View class="group-hover/sidebar-toggle:opacity-0">
-          <Icon name="sidebar" color={platform.idiom === 'terminal' ? C.secondary : C.muted} />
+          <Icon
+            name={props.menu && props.expanded ? 'close' : 'sidebar'}
+            size={18}
+            color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+          />
         </View>
         <View
           class="opacity-0 group-hover/sidebar-toggle:opacity-100"
           style={{ position: 'absolute', left: 0, top: 0 }}
         >
           <Icon
-            name={props.expanded ? 'sidebarCollapse' : 'sidebarExpand'}
+            name={
+              props.menu && props.expanded
+                ? 'close'
+                : props.expanded
+                  ? 'sidebarCollapse'
+                  : 'sidebarExpand'
+            }
+            size={18}
             color={platform.idiom === 'terminal' ? C.secondary : C.muted}
           />
         </View>
@@ -1838,7 +1860,24 @@ export function Header(props: {
   overflowItems?: JSX.Element;
 }) {
   const desktop = platform.idiom !== 'terminal';
-  const narrow = () => desktop && windowSize().width < 640;
+  const narrow = signal(false);
+  const largeControls = () => isTouchIdiom() || windowSize().width < 640;
+  const iconStyle = (size = largeControls() ? 36 : 28) => ({
+    ...controlStyle(),
+    width: size,
+    height: size,
+    minHeight: size,
+    flexShrink: 0,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    alignItems: 'center' as const,
+  });
+  const titleStyle = () => ({
+    ...(narrow() || !desktop ? { flex: 1 } : {}),
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: 'hidden' as const,
+  });
   const hasOverflow = () =>
     Boolean(
       props.files ||
@@ -1856,28 +1895,24 @@ export function Header(props: {
         .at(-1) || path
     );
   };
-  const toggle = () => headerShowsSidebarToggle(props.browser);
-  // On macOS (inlineTitleBar), the panel is inset from the window's edges, so
-  // left traffic lights over it need only what reaches past that inset.
-  const paddingLeft = () =>
-    !desktop
-      ? 16
-      : toggle()
-        ? Math.max(8, controlsLeft(inlineTitleBar && !props.browser.navigationDocked) - PANEL_INSET)
-        : 16;
-  const paddingRight = () => (desktop ? 8 : 16);
+  const toggle = () => !desktop && headerShowsSidebarToggle(props.browser);
   return (
     <View
+      onLayout={({ bounds }) => narrow.set(desktop && bounds.size.width < 640)}
       accessibilityElementsHidden={props.browser.hidden}
       desktop={inlineTitleBar ? windowDrag : undefined}
       style={{
         opacity: props.browser.hidden ? 0 : 1,
         flexDirection: 'row',
         alignItems: 'center',
-        paddingLeft: paddingLeft(),
-        paddingRight: paddingRight(),
+        paddingLeft: 16,
+        paddingRight: desktop ? 8 : 16,
+        ...headerInsets(
+          !props.browser.navigationDocked && !props.browser.close,
+          !props.browser.previewDocked,
+        ),
         height: desktop
-          ? narrow() || isTouchIdiom()
+          ? largeControls()
             ? 44
             : topChromeBar
               ? PANEL_HEADER_HEIGHT
@@ -1916,11 +1951,11 @@ export function Header(props: {
         else={
           <Text
             style={[
-              desktop
-                ? narrow()
-                  ? { color: C.text, flex: 1, minWidth: 72, fontWeight: fontWeights.semibold }
-                  : { color: C.text, flexShrink: 1, minWidth: 0, fontWeight: fontWeights.semibold }
-                : { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.medium },
+              {
+                ...titleStyle(),
+                color: C.text,
+                fontWeight: desktop ? fontWeights.semibold : fontWeights.medium,
+              },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
@@ -1928,9 +1963,7 @@ export function Header(props: {
           </Text>
         }
       >
-        <View style={narrow() ? { flex: 1, minWidth: 72 } : { flexShrink: 1, minWidth: 0 }}>
-          {props.titleSlot}
-        </View>
+        <View style={titleStyle()}>{props.titleSlot}</View>
       </If>
       <If when={Boolean(props.subtitle) && !narrow()}>
         <Text
@@ -1996,6 +2029,7 @@ export function Header(props: {
             gap: desktop ? 4 : 6,
             maxWidth: 200,
             minWidth: 0,
+            overflow: 'hidden',
             flexShrink: 2,
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
@@ -2021,7 +2055,9 @@ export function Header(props: {
       <If when={desktop && !narrow()}>
         <View style={{ flex: 1 }} />
       </If>
-      {props.actions}
+      <If when={Boolean(props.actions)}>
+        <View style={{ minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>{props.actions}</View>
+      </If>
       <If when={narrow() && hasOverflow()}>
         <Menu
           offset={6}
@@ -2031,15 +2067,7 @@ export function Header(props: {
           trigger={
             <Button
               accessibilityLabel={tr('More')}
-              style={{
-                ...controlStyle(),
-                width: 36,
-                height: 36,
-                minHeight: 36,
-                paddingHorizontal: 0,
-                paddingVertical: 0,
-                alignItems: 'center',
-              }}
+              style={iconStyle()}
               hoverStyle={quietHoverStyle()}
               activeStyle={quietActiveStyle()}
               focusStyle={quietFocusStyle()}
@@ -2097,13 +2125,7 @@ export function Header(props: {
           selected={props.inspector!.open}
           onPress={props.inspector!.toggle}
           style={{
-            ...controlStyle(),
-            width: 28,
-            minHeight: 28,
-            height: 28,
-            paddingHorizontal: 0,
-            paddingVertical: 0,
-            alignItems: 'center',
+            ...iconStyle(28),
             backgroundColor: props.inspector!.open ? C.card : 'transparent',
           }}
           hoverStyle={quietHoverStyle()}
@@ -2127,13 +2149,7 @@ export function Header(props: {
           selected={props.stage!.open}
           onPress={props.stage!.toggle}
           style={{
-            ...controlStyle(),
-            width: narrow() || isTouchIdiom() ? 36 : 28,
-            minHeight: narrow() || isTouchIdiom() ? 36 : 28,
-            height: narrow() || isTouchIdiom() ? 36 : 28,
-            paddingHorizontal: 0,
-            paddingVertical: 0,
-            alignItems: 'center',
+            ...iconStyle(),
             backgroundColor: props.stage!.open ? C.card : 'transparent',
           }}
           hoverStyle={quietHoverStyle()}
@@ -2171,7 +2187,7 @@ export function Header(props: {
           onPress={props.browser.close}
           accessibilityLabel={tr('Close side pane')}
           tooltip={textTooltip(() => tr('Close side pane'), 'bottom')}
-          style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
+          style={iconStyle(isTouchIdiom() ? 36 : 32)}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           activeStyle={quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}

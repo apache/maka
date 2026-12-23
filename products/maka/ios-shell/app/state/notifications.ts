@@ -22,6 +22,7 @@ import { AppSettings } from 'nsh/mobile';
 import {
   hostQuery,
   watchHost,
+  type AgentInteractionRecord,
   type AgentDeliveryPage,
   type AgentSession,
   type ServiceMethods,
@@ -37,13 +38,17 @@ import {
   savedHosts,
   showToast,
 } from './hostPool';
-import { inboxSnapshot, reliablePendingCount } from './inbox';
+import { inboxSnapshot, reliablePendingCount, type InboxItem } from './inbox';
 import {
   categories,
   notificationBinding,
-  notificationTarget,
-  pendingChanges,
-  pendingGroups,
+  notificationSlot,
+  notificationPress,
+  finishRequest,
+  type RequestRead,
+  newRequests,
+  pendingNotices,
+  requestCategory,
   trackTurns,
   type AlertSource,
   type Category,
@@ -101,19 +106,29 @@ type Target = { rootId: string; sessionId: string };
 let visible: Target | undefined;
 const delivered = new Map<
   string,
-  Target & { category: Category; binding: string; sequence?: number }
+  Target & {
+    category: Category;
+    binding: string;
+    sequence?: number;
+    requestId?: string;
+    id: string;
+    dismissOnView: boolean;
+  }
 >();
 // A resolution can race UserNotifications' asynchronous add completion.
 let writes = Promise.resolve();
-function close(id: string) {
-  if (delivered.delete(id)) writes = writes.then(() => Notifications.close(id)).catch(report);
+function close(key: string) {
+  const id = delivered.get(key)?.id;
+  if (id && delivered.delete(key))
+    writes = writes.then(() => Notifications.close(id)).catch(report);
 }
 function viewing({ rootId, sessionId }: Target) {
   return visible?.rootId === rootId && visible.sessionId === sessionId;
 }
 export function viewingSession(target?: Target) {
   visible = target;
-  if (target) for (const [id, item] of delivered) if (viewing(item)) close(id);
+  if (target)
+    for (const [id, item] of delivered) if (item.dismissOnView && viewing(item)) close(id);
 }
 
 const titles = {
@@ -127,26 +142,38 @@ function notify(
   rootId: string,
   source: AlertSource,
   category: Category,
-  show = true,
-  sequence?: number,
+  notice: { sequence: number } | { requestId: string; later?: boolean },
 ) {
   const { sessionId, generation, sessionTitle, incognito } = source;
   const binding = notificationBinding(hostById(rootId));
   if (!binding) return;
-  const id = ['maka', category, binding, sessionId].join(':');
+  const sequence = 'sequence' in notice ? notice.sequence : undefined;
+  const requestId = 'requestId' in notice ? notice.requestId : undefined;
+  const later = 'later' in notice && notice.later;
+  // Request-specific iOS ids keep old actions from targeting a replacement banner.
+  // A snoozed request has its own slot so new banners don't cancel its trigger.
+  const group = ['maka', category, binding, sessionId].join(':');
+  const { id, key, retire, dismissOnView } = notificationSlot(
+    group,
+    requestId,
+    later,
+    delivered.get(group)?.requestId,
+  );
+  if (retire) close(retire);
   // Mounted and finishing watches can report the same run, or resolve out of order.
-  const previous = delivered.get(id)?.sequence;
+  const previous = delivered.get(key)?.sequence;
   if (sequence !== undefined && previous !== undefined && sequence <= previous) return;
-  const item = { rootId, sessionId, category, binding, sequence };
-  if (!show || !notificationEnabled(category) || viewing(item)) return close(id);
-  delivered.delete(id);
+  const item = { rootId, sessionId, category, binding, sequence, requestId, id, dismissOnView };
+  if (!notificationEnabled(category) || (dismissOnView && viewing(item))) return close(key);
+  if (delivered.get(key)?.id !== id) close(key);
+  delivered.delete(key);
   if (delivered.size >= 64) close(delivered.keys().next().value!);
-  delivered.set(id, item);
+  delivered.set(key, item);
   writes = writes
     .then(async () => {
-      if (delivered.get(id) !== item) return;
+      if (delivered.get(key) !== item) return;
       const host = hostById(rootId);
-      if (!host || notificationBinding(host) !== binding) return close(id);
+      if (!host || notificationBinding(host) !== binding) return close(key);
       const title =
         !incognito && activeHostInfo(rootId)?.generation === generation ? sessionTitle.trim() : '';
       const body = [host.hostName, title].filter(Boolean).join(' · ');
@@ -158,7 +185,7 @@ function notify(
           silent: category === 'completed',
         }))
       ) {
-        if (delivered.get(id) === item) delivered.delete(id);
+        if (delivered.get(key) === item) delivered.delete(key);
         console.warn('iOS notification not shown');
       }
     })
@@ -179,7 +206,7 @@ export async function notifyEnd(
     const { fact, runId, sequence } = candidates[i];
     if (fact.kind !== 'ended' || !current()) return;
     if (!fact.failed) {
-      if (notificationEnabled('completed')) notify(rootId, source, 'completed', true, sequence);
+      if (notificationEnabled('completed')) notify(rootId, source, 'completed', { sequence });
       continue;
     }
     if (!notificationEnabled('failed')) return;
@@ -196,7 +223,7 @@ export async function notifyEnd(
       result.execution.runId === runId &&
       result.execution.state.kind === 'failed'
     ) {
-      if (current()) notify(rootId, source, 'failed', true, sequence);
+      if (current()) notify(rootId, source, 'failed', { sequence });
       return;
     }
   }
@@ -275,20 +302,75 @@ export function watchConversation(
   });
 }
 
+export const requestedReview = signal<{ item: InboxItem; binding: string }>();
+
+async function requestAction(read: RequestRead, current: () => boolean) {
+  const { rootId, generation, input } = read;
+  const record = await hostQuery<AgentInteractionRecord | null>(
+    'agent',
+    'interaction',
+    input,
+    rootId,
+    generation,
+  );
+  if (!current()) return;
+  const result = finishRequest(
+    read,
+    record,
+    hostById(rootId),
+    activeHostInfo(rootId)?.generation,
+    inboxSnapshot()[rootId],
+  );
+  if (!result) return showToast(tr('Request is unavailable'));
+  if (result.kind === 'view') requestedReview.set(result.review);
+  else if (notificationEnabled(result.category))
+    notify(rootId, result.item, result.category, result.notice);
+}
+
 export function startNotifications() {
   const pressed = signal<string>();
-  Notifications.on('press', ({ id }) => pressed.set(id));
+  let pressSequence = 0;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  Notifications.on('press', ({ id }) => {
+    pressSequence++;
+    clearTimeout(expiry);
+    // Don't navigate hours later if a cold-start Host never comes online.
+    if (id.includes(':action:')) {
+      expiry = setTimeout(() => {
+        pressSequence++;
+        pressed.set(undefined);
+        showToast(tr('Request is unavailable'));
+      }, 30000);
+    }
+    pressed.set(id);
+  });
   effect(() => {
     const id = pressed();
     if (!id || !isBootstrapped()) return;
     if (id.split(':')[2]?.startsWith('server-') && joinedServer()?.sync === 'loading') return;
+    const press = notificationPress(id, savedHosts(), inboxSnapshot());
+    if (press.kind === 'wait' || (press.kind === 'read' && (!enabled() || !permission()))) return;
     pressed.set(undefined);
-    const target = notificationTarget(id, savedHosts());
-    if (target) openNotification(target);
+    if (press.kind !== 'read') {
+      clearTimeout(expiry);
+      if (press.kind === 'open') openNotification(press.target);
+      if (press.kind === 'unavailable') showToast(tr('Request is unavailable'));
+      return;
+    }
+    const sequence = pressSequence;
+    const current = () => sequence === pressSequence;
+    void requestAction(press, current)
+      .catch((cause) => {
+        report(cause);
+        if (current()) showToast(tr('Request is unavailable'));
+      })
+      .finally(() => {
+        if (current()) clearTimeout(expiry);
+      });
   });
   // No request ledger survives a cold launch. Retire the previous process's
   // NSH notices; the first complete inbox for each connection is a baseline.
-  void Notifications.closeAll().catch(report);
+  writes = writes.then(() => Notifications.closeAll()).catch(report);
   void Storage.getItem(key).then((value) => {
     const saved = value?.split(',');
     enabled.set(new Set(categories.filter((category) => saved?.includes(category))));
@@ -321,20 +403,15 @@ export function startNotifications() {
         for (const [rootId, items] of Object.entries(next)) {
           const before = previous[rootId];
           if (items === before) continue;
-          if (!before) {
-            const pending = pendingGroups(items);
-            for (const [id, item] of delivered) {
-              if (
-                item.rootId === rootId &&
-                (item.category === 'approvals' || item.category === 'questions') &&
-                !pending.has(item.category + ':' + item.sessionId)
-              )
-                close(id);
-            }
-            continue;
+          const pending = pendingNotices(items);
+          for (const [key, item] of delivered) {
+            if (item.rootId === rootId && !pending(item)) close(key);
           }
-          for (const { source, category, show } of pendingChanges(before, items))
-            notify(rootId, source, category, show);
+          if (!before) continue;
+          for (const source of newRequests(before, items))
+            notify(rootId, source, requestCategory(source), {
+              requestId: source.summary.requestId,
+            });
         }
       }
       previous = next;

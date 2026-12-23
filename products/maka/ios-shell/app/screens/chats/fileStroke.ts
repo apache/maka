@@ -21,39 +21,59 @@ import { cleanup, windowSize, type GestureResponderEvent, type ViewRef } from 'n
 import { spacing } from '../../theme/tokens';
 import { selectionStroke } from './selectionStroke';
 
-export function fileStroke(enabled: () => boolean, select: (paths: string[]) => void) {
+export function fileStroke(
+  enabled: () => boolean,
+  editing: () => boolean,
+  select: (paths: string[]) => void,
+) {
   const rows = new Map<number, { view: ViewRef; path: string }>();
   let stroke: ReturnType<typeof selectionStroke>;
   let firstDown: number | undefined;
   let suppressPress = false;
+  let stroking = false;
   const cancel = () => {
+    firstDown = undefined;
+    suppressPress = false;
+    stroking = false;
     stroke = undefined;
   };
   cleanup(cancel);
 
   function apply() {
+    if (!enabled()) return cancel();
     const paths = stroke?.crossed();
-    if (paths?.length && enabled()) select(paths);
+    if (paths?.length) select(paths);
+  }
+
+  function move({ touches }: GestureResponderEvent) {
+    if (!stroke) return false;
+    const vertical = stroke.move(touches);
+    if (stroke.cancelled || !enabled()) {
+      cancel();
+      return false;
+    }
+    return !!vertical;
   }
 
   return {
     rows,
     cancel,
     suppressPress: () => suppressPress,
-    capture(index: number, { touches, timestamp, changedTouches }: GestureResponderEvent) {
-      cancel();
-      suppressPress = touches.length > 1;
+    prepare(index: number, { touches, timestamp, changedTouches }: GestureResponderEvent) {
       if (touches.length === 1) {
+        cancel();
         firstDown = timestamp;
-        return false;
+        return;
       }
+      if (touches.length !== 2) return cancel();
+      suppressPress = true;
       if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
-        return false;
+        return;
       firstDown = undefined;
       const size = windowSize();
       const next = selectionStroke(touches, size.width);
       const start = rows.get(index);
-      if (!next || !enabled() || !start) return false;
+      if (!next || !enabled() || !start) return;
       stroke = next;
       const radius = Math.ceil(size.height / spacing.rowMinHeight) + 1;
       // Spend limited quote slots from the origin out, even if layout arrives after several moves.
@@ -78,13 +98,25 @@ export function fileStroke(enabled: () => boolean, select: (paths: string[]) => 
       ).then((frames) => {
         if (stroke !== next) return;
         next.layout(frames.filter((frame) => !!frame));
-        apply();
+        if (next.cancelled || !enabled()) cancel();
       });
+    },
+    move,
+    grant() {
+      stroking = true;
       return true;
     },
-    move({ touches }: GestureResponderEvent) {
-      stroke?.move(touches);
-      apply();
+    canTerminate: () => !stroking,
+    touchEnd() {
+      if (!stroking) cancel();
+    },
+    extend(event: GestureResponderEvent) {
+      if (move(event) && editing()) apply();
+    },
+    finish() {
+      // Entering selection shrinks the scroll view; keep the measured layout until lift.
+      if (stroke) apply();
+      cancel();
     },
   };
 }

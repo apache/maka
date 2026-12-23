@@ -33,7 +33,12 @@ import {
 } from 'nsh';
 import { Input } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
-import { createChatSearch, type SearchHit, type SearchRow } from '../../state/chatSearch';
+import {
+  canMoveSearch,
+  createChatSearch,
+  type SearchHit,
+  type SearchRow,
+} from '../../state/chatSearch';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
@@ -50,7 +55,7 @@ export function matchLabel(hit: SearchHit | null, hasEarlier: boolean) {
 }
 
 export function ChatSearchBar(props: {
-  keysEnabled: boolean;
+  keyScope: (focused: boolean) => 'always' | 'notEditing' | undefined;
   active: boolean;
   rows: readonly SearchRow[];
   hasEarlier: boolean;
@@ -108,7 +113,7 @@ export function ChatSearchBar(props: {
     }, 350);
     cleanup(() => clearTimeout(timer));
   });
-  const canMove = computed(() => (props.hit?.total ?? 0) > 1);
+  const canMove = computed(() => canMoveSearch(props.hit?.total ?? 0));
   const move = (step: -1 | 1) => {
     if (!canMove()) return;
     const next = search().move(step);
@@ -119,14 +124,18 @@ export function ChatSearchBar(props: {
   };
   let field: InputRef | undefined;
   const focused = signal(false);
+  const keyScope = computed(() => props.keyScope(focused()));
   effect(() => {
-    if (!props.keysEnabled) return;
-    const options = { when: focused() ? 'always' : 'notEditing' } as const;
-    cleanup(keymap.bind('mod+f', () => field?.focus(), options));
-    cleanup(keymap.bind('escape', props.onClose, options));
-    if (!canMove()) return;
-    cleanup(keymap.bind('mod+g', () => move(1), options));
-    cleanup(keymap.bind('mod+shift+g', () => move(-1), options));
+    const when = keyScope();
+    if (!when) return;
+    cleanup(keymap.bind('mod+f', () => field?.focus(), { when }));
+    cleanup(keymap.bind('escape', props.onClose, { when }));
+  });
+  effect(() => {
+    const when = keyScope();
+    if (!when || !canMove()) return;
+    cleanup(keymap.bind('mod+g', () => move(1), { when }));
+    cleanup(keymap.bind('mod+shift+g', () => move(-1), { when }));
   });
 
   const count = () =>
