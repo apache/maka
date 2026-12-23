@@ -342,11 +342,12 @@ impl UiAnimation {
                             && let Some(&(x, y)) = self.offsets.get(&id)
                         {
                             self.next_tick = None;
-                            self.graph.set(
-                                node,
-                                if horizontal { x } else { y },
-                                &mut self.finished,
-                            );
+                            let value = self.graph.input_points(nsh_core::Points(if horizontal {
+                                x
+                            } else {
+                                y
+                            }));
+                            self.graph.set(node, value, &mut self.finished);
                         }
                     }
                     None => {
@@ -511,8 +512,10 @@ impl UiAnimation {
             return false;
         };
         self.next_tick = None;
-        self.graph
-            .set(node, if horizontal { x } else { y }, &mut self.finished);
+        let value = self
+            .graph
+            .input_points(nsh_core::Points(if horizontal { x } else { y }));
+        self.graph.set(node, value, &mut self.finished);
         true
     }
 
@@ -523,7 +526,8 @@ impl UiAnimation {
             return false;
         };
         self.next_tick = None;
-        self.graph.set(node, distance.max(0.0), &mut self.finished);
+        let distance = self.graph.input_points(nsh_core::Points(distance.max(0.0)));
+        self.graph.set(node, distance, &mut self.finished);
         true
     }
 
@@ -550,6 +554,10 @@ impl UiAnimation {
         };
         let (x, y, start) = (g.values.pan_x, g.values.pan_y, g.start);
         self.next_tick = None;
+        let (tx, ty) = (
+            self.graph.input_points(nsh_core::Points(tx)),
+            self.graph.input_points(nsh_core::Points(ty)),
+        );
         if let Some(n) = x {
             self.graph.set(n, start[0] + tx, &mut self.finished);
         }

@@ -11,6 +11,7 @@
 // `close` (1006, not clean). Its script checks each.
 import { Text, View, signal } from "nsh";
 import { Clipboard, Image, Picker, openUrl } from "nsh";
+import { FileDialog } from "nsh/desktop";
 import { AppSettings } from "nsh/mobile";
 import { connect } from "websocket";
 
@@ -59,6 +60,8 @@ function App() {
             `Clipboard denied: ${clipboard.filter((r) => r === clipboard[1]).length} of ${clipboard.length}`,
             `Picker: ${await settle(() => Picker.pickImages())}`,
             `Picker files: ${await settle(() => Picker.pickFiles())}`,
+            `FileDialog open: ${await settle(() => FileDialog.openFolder())}`,
+            `FileDialog save: ${await settle(() => FileDialog.saveFile())}`,
             `Open: ${await settle(() => openUrl("https://example.com/docs"))}`,
             `App settings: ${await settle(() => AppSettings.open())}`,
             `Image size: ${await settle(() => Image.getSize("https://example.com/a.png"))}`,

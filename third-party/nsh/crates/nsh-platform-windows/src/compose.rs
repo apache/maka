@@ -90,6 +90,7 @@ pub struct Placement {
     /// Its own corner radii in pixels (clockwise from the top left) when
     /// it clips its content, else zeros.
     pub radii: [f32; 4],
+    pub(crate) continuous: bool,
     /// The opacity it is drawn with (its own and its ancestors').
     pub alpha: f32,
 }
@@ -122,7 +123,7 @@ pub(crate) struct Composition {
     /// The window, and the target on it: in its lower slot, or in its
     /// upper one while it shows backdrops ([`Composition::backdrops_placed`]).
     hwnd: HWND,
-    target: RefCell<IDCompositionTarget>,
+    target: Option<RefCell<IDCompositionTarget>>,
     topmost: Cell<bool>,
     root: IDCompositionVisual2,
     /// The layers made so far: layer `i` holds what is drawn after the
@@ -171,22 +172,31 @@ impl Composition {
             let root = device.CreateVisual()?;
             target.SetRoot(&root)?;
             device.Commit()?;
-            Ok(Rc::new(Composition {
-                id: NEXT_COMPOSITION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                device,
-                hwnd,
-                target: RefCell::new(target),
-                topmost: Cell::new(false),
-                root,
-                layers: RefCell::default(),
-                order: RefCell::default(),
-                base: RefCell::default(),
-                backdrops: RefCell::default(),
-                backdrops_failed: Cell::new(false),
-                #[cfg(test)]
-                release_count: Cell::new(0),
-            }))
+            Ok(Self::tree(hwnd, device, root, Some(target)))
         }
+    }
+
+    fn tree(
+        hwnd: HWND,
+        device: IDCompositionDesktopDevice,
+        root: IDCompositionVisual2,
+        target: Option<IDCompositionTarget>,
+    ) -> Rc<Self> {
+        Rc::new(Composition {
+            id: NEXT_COMPOSITION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            device,
+            hwnd,
+            target: target.map(RefCell::new),
+            topmost: Cell::new(false),
+            root,
+            layers: RefCell::default(),
+            order: RefCell::default(),
+            base: RefCell::default(),
+            backdrops: RefCell::default(),
+            backdrops_failed: Cell::new(false),
+            #[cfg(test)]
+            release_count: Cell::new(0),
+        })
     }
 
     /// The bitmap layer `index` is drawn into this frame (made, resized or
@@ -388,6 +398,10 @@ impl Composition {
     /// last, the target moves back. A window where the blur cannot be made
     /// shows none from then on, its views' own backgrounds as before.
     pub(crate) fn backdrops_placed(&self, at: &[Placement]) {
+        // Only the window root owns the two HWND composition slots.
+        if self.target.is_none() {
+            return;
+        }
         let mut backdrops = self.backdrops.borrow_mut();
         if at.is_empty() {
             if backdrops.is_some() {
@@ -458,7 +472,8 @@ impl Composition {
         // their thread; the old target is released once the root moved.
         unsafe {
             let target = self.device.CreateTargetForHwnd(self.hwnd, topmost)?;
-            let old = self.target.borrow();
+            let slot = self.target.as_ref().expect("window composition");
+            let old = slot.borrow();
             old.SetRoot(None)?;
             if let Err(err) = target
                 .SetRoot(&self.root)
@@ -470,7 +485,7 @@ impl Composition {
                 return Err(err);
             }
             drop(old);
-            *self.target.borrow_mut() = target;
+            *slot.borrow_mut() = target;
         }
         self.topmost.set(topmost);
         Ok(())
@@ -581,13 +596,11 @@ pub(crate) fn composition_swap_chain(
     unsafe { factory.CreateSwapChainForComposition(&gfx.d3d, &desc, None) }
 }
 
-/// A web view's visuals: an outer one with its ancestors' clip (window
-/// pixels) and its opacity, holding an inner one with its transform and
-/// rounded corners, which WebView2 draws the page into.
-#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+/// The outer visual clips against ancestors in window pixels and applies
+/// opacity. The inner visual transforms and rounds a page or plugin tree.
 pub(crate) struct Portal {
-    /// Kept while the web view lives: the window composes while it has one.
-    _composition: Rc<Composition>,
+    /// Keeps the window's composition alive while it contains this item.
+    composition: Rc<Composition>,
     outer: IDCompositionVisual2,
     inner: IDCompositionVisual2,
     corners: IDCompositionRectangleClip,
@@ -595,9 +608,8 @@ pub(crate) struct Portal {
     applied: Cell<Option<Placement>>,
 }
 
-#[cfg_attr(not(feature = "webview"), allow(dead_code))]
 impl Portal {
-    /// Visuals in `composition` for a web view.
+    /// Visuals in the owning window's composition.
     pub(crate) fn new(composition: Rc<Composition>) -> Result<Portal> {
         // SAFETY: plain calls on the live device and the visuals made here.
         unsafe {
@@ -612,12 +624,30 @@ impl Portal {
                 inner,
                 corners,
                 applied: Cell::new(None),
-                _composition: composition,
+                composition,
             })
         }
     }
 
+    pub(crate) fn owner(&self) -> HWND {
+        self.composition.hwnd
+    }
+
+    pub(crate) fn placement(&self) -> Option<Placement> {
+        self.applied.get()
+    }
+
+    pub(crate) fn subtree(&self) -> Rc<Composition> {
+        Composition::tree(
+            self.owner(),
+            self.composition.device.clone(),
+            self.inner.clone(),
+            None,
+        )
+    }
+
     /// The visual WebView2 draws into (its root visual target).
+    #[cfg(feature = "webview")]
     pub(crate) fn target(&self) -> &IDCompositionVisual2 {
         &self.inner
     }
@@ -631,9 +661,10 @@ impl Portal {
     /// (`SetRootVisualTarget`): the page shows only once the device
     /// commits, and a window that draws no new frame (a static page,
     /// nothing animating) would otherwise never commit it.
+    #[cfg(feature = "webview")]
     pub(crate) fn commit(&self) {
         // SAFETY: a plain call on the live device, on its thread.
-        if let Err(err) = unsafe { self._composition.device.Commit() } {
+        if let Err(err) = unsafe { self.composition.device.Commit() } {
             log::warn!("compose: commit failed: {err}");
         }
     }
@@ -668,7 +699,7 @@ impl Portal {
         }
     }
 
-    /// The web view was not drawn: its visual is out of the tree until it
+    /// The item was not drawn: its visual is out of the tree until it
     /// is drawn again (the next arrangement leaves it out).
     pub(crate) fn hidden(&self) {
         self.applied.set(None);
@@ -781,6 +812,7 @@ mod tests {
             size: (100, 50),
             clip: r(0.0, 0.0, 200.0, 120.0),
             radii: [8.0; 4],
+            continuous: false,
             alpha: 1.0,
         }
     }
@@ -804,6 +836,20 @@ mod tests {
         assert!(!c.topmost());
         c.backdrops_placed(&[card()]);
         assert!(c.topmost());
+        assert!(c.has_backdrops());
+        // Change only the curve, then move the same clip and switch back.
+        let smooth = Placement {
+            continuous: true,
+            ..card()
+        };
+        c.backdrops_placed(&[smooth]);
+        assert!(c.has_backdrops());
+        c.backdrops_placed(&[Placement {
+            matrix: Matrix3x2::translation(20.0, 10.0),
+            ..smooth
+        }]);
+        assert!(c.has_backdrops());
+        c.backdrops_placed(&[card()]);
         assert!(c.has_backdrops());
         let other = other_device();
         // SAFETY: plain calls on the test's own device and window.
@@ -879,6 +925,7 @@ mod tests {
             size: (100, 50),
             clip: r(0.0, 0.0, 1.0, 1.0),
             radii: [0.0; 4],
+            continuous: false,
             alpha: 1.0,
         };
         let b = p.bounds();

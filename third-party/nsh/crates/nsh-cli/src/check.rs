@@ -173,19 +173,57 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
         }
         return Ok(());
     }
-    let status = Command::new(&tsc)
+    let mut command = Command::new(&tsc);
+    command
         .arg("-p")
         .arg(&dir)
         .arg("--noEmit")
-        .args(incremental(&dir, args))
-        .args(args)
-        .status()
-        .with_context(|| format!("run {}", tsc.display()))?;
+        .args(incremental(&dir, args));
+    // `--watch` never ends: its output streams, without a step.
+    let watch = args
+        .iter()
+        .any(|a| matches!(a.to_ascii_lowercase().as_str(), "-w" | "--watch"));
+    if watch {
+        let status = command
+            .args(args)
+            .status()
+            .with_context(|| format!("run {}", tsc.display()))?;
+        if !status.success() {
+            bail!("type check failed ({status})");
+        }
+        return Ok(());
+    }
+    let step = crate::ui::Step::start(format!("type checking {}", crate::ui::path(&dir)));
+    let status = run_tsc(&mut command, args, step)?;
     if !status.success() {
         bail!("type check failed ({status})");
     }
-    log::info!("no type errors in {}", dir.display());
+    crate::ui::done(format!("no type errors in {}", crate::ui::path(&dir)));
     Ok(())
+}
+
+/// Runs `tsc` (`command`, then the user's `args`) under `step`'s spinner,
+/// its output kept until the step ends and then printed as `tsc` would
+/// have: diagnostics pretty when stdout is a terminal (and `NO_COLOR` is
+/// unset), as `tsc` decides for itself.
+fn run_tsc(
+    command: &mut Command,
+    args: &[String],
+    step: crate::ui::Step,
+) -> anyhow::Result<std::process::ExitStatus> {
+    use std::io::{IsTerminal as _, Write as _};
+    // Captured, `tsc` sees no terminal: told, unless the user's `args`
+    // (after it) say otherwise.
+    if std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()) {
+        command.arg("--pretty");
+    }
+    let output = command.args(args).stdin(Stdio::null()).output();
+    step.finish();
+    let output =
+        output.with_context(|| format!("run {}", command.get_program().to_string_lossy()))?;
+    let _ = std::io::stdout().write_all(&output.stdout);
+    let _ = std::io::stderr().write_all(&output.stderr);
+    Ok(output.status)
 }
 
 /// The type check `nsh build` and `nsh package` run before they build:
@@ -218,19 +256,19 @@ pub(crate) fn advise(entry: &Path) {
             }
         },
     };
-    match Command::new(&tsc)
+    let step = crate::ui::Step::start(format!("type checking {}", crate::ui::path(&dir)));
+    let mut command = Command::new(&tsc);
+    command
         .arg("-p")
         .arg(&dir)
         .arg("--noEmit")
-        .args(incremental(&dir, &[]))
-        .stdin(Stdio::null())
-        .status()
-    {
+        .args(incremental(&dir, &[]));
+    match run_tsc(&mut command, &[], step) {
         Ok(status) if status.success() => {}
         Ok(status) => {
             log::warn!("type errors above ({status}); building anyway: `nsh check` fails on them")
         }
-        Err(e) => log::warn!("skipped the type check: run {}: {e}", tsc.display()),
+        Err(e) => log::warn!("skipped the type check: {e:#}"),
     }
 }
 
@@ -252,19 +290,17 @@ pub(crate) fn warn_locales(entry: &Path) {
     }
 }
 
-/// Warns of each unknown class in the static `class`, `classList` and
-/// `contentContainerClass` values of the app's TSX and JSX modules, with
-/// its position, as building the app does: the type check takes any
-/// string (#5123).
-pub(crate) fn warn_classes(entry: &Path) {
+/// Checks static Tailwind classes and WGSL sources in TSX and JSX.
+/// TypeScript accepts any string for both.
+pub(crate) fn warn_jsx(entry: &Path) {
     let app = nsh_bundler::app_dir::app_dir_of(entry);
     let root = match entry.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    match nsh_bundler::unknown_classes(&app, root) {
+    match nsh_bundler::internal::check_jsx(&app, root, Some(nsh_core::shader::Shader::compile)) {
         Ok(found) => {
-            for u in found {
+            for u in found.unknown_classes {
                 let text = format!(
                     "{}:{}:{}: unknown class `{}`",
                     u.file, u.line, u.column, u.class
@@ -276,9 +312,59 @@ pub(crate) fn warn_classes(entry: &Path) {
                     text,
                 );
             }
+            for shader in found.invalid_shaders {
+                let message = format!("invalid WGSL shader: {}", shader.error);
+                let text = format!(
+                    "{}:{}:{}: {message}",
+                    shader.file, shader.line, shader.column
+                );
+                warning(
+                    Diagnostic::warning("nsh-invalid-shader", "nsh")
+                        .at(&shader.file, Some((shader.line, shader.column)))
+                        .message(message),
+                    text,
+                );
+            }
         }
         Err(err) => crate::ui::warn(err),
     }
+}
+
+/// Warns when the app's `nsh.json` accepts versions of a Rust nshm older
+/// than the lowest that has what the app uses of it, by the API record the
+/// nshm ships, and of a Git nshm locked at a commit that is not its
+/// version's tag ([`crate::nshm_api::check_dependencies`]). The app is
+/// bundled for it only when an nshm ships a record.
+pub(crate) fn warn_nshm_api(entry: &Path) -> anyhow::Result<()> {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    let linked = crate::nshm::locked_rust(&app)?;
+    if linked.is_empty() {
+        return Ok(());
+    }
+    let found = crate::nshm_api::check_dependencies(&app, &linked, || {
+        // A Rust app has no bundle.
+        if crate::rust_app::is_root(entry) {
+            return None;
+        }
+        match crate::build::native_use(entry) {
+            Ok(uses) => Some(uses),
+            // The type check reports what fails to build.
+            Err(e) => {
+                crate::ui::debug(format!(
+                    "the nshm requirements are not checked: {:#}",
+                    e.into_error(entry)
+                ));
+                None
+            }
+        }
+    })?;
+    for w in found {
+        warning(
+            Diagnostic::warning(w.code, "nsh").at("nsh.json", None),
+            w.message,
+        );
+    }
+    Ok(())
 }
 
 /// Warns about each `capabilities.fs` root of the app's `nsh.json` that
@@ -621,16 +707,39 @@ fn typescript() -> anyhow::Result<PathBuf> {
         "https://registry.npmjs.org/@typescript/typescript-{name}/-/typescript-{name}-{TYPESCRIPT}.tgz"
     );
     log::info!("downloading TypeScript {TYPESCRIPT} ({url})");
+    // Once per TypeScript release: a first check (or build) waits for it.
+    let step = crate::ui::Step::start(format!("downloading TypeScript {TYPESCRIPT}"));
     let agent: ureq::Agent = crate::self_update::download_config().build().into();
-    let mut tarball = Vec::new();
-    agent
+    let response = agent
         .get(&url)
         .call()
-        .with_context(|| format!("download {url}"))?
-        .into_body()
-        .into_reader()
-        .read_to_end(&mut tarball)
         .with_context(|| format!("download {url}"))?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    let mut reader = response.into_body().into_reader();
+    let mut tarball = Vec::with_capacity(total.unwrap_or(0));
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buffer)
+            .with_context(|| format!("download {url}"))?;
+        if n == 0 {
+            break;
+        }
+        tarball.extend_from_slice(&buffer[..n]);
+        step.status(&match total {
+            Some(total) => format!(
+                "{} of {}",
+                crate::ui::bytes(tarball.len()),
+                crate::ui::bytes(total)
+            ),
+            None => crate::ui::bytes(tarball.len()),
+        });
+    }
+    step.status("unpacking");
     verify(&tarball, integrity).with_context(|| url.clone())?;
     // Unpacked next to its final place, then moved there: a run stopped
     // halfway leaves no partial compiler behind.
@@ -647,6 +756,10 @@ fn typescript() -> anyhow::Result<PathBuf> {
         // Another run installed it meanwhile.
         let _ = std::fs::remove_dir_all(&partial);
     }
+    step.done_with(
+        format!("downloaded TypeScript {TYPESCRIPT}"),
+        Some(&crate::ui::bytes(tarball.len())),
+    );
     Ok(tsc)
 }
 

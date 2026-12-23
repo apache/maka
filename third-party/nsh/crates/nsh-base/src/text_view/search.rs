@@ -18,7 +18,7 @@
 
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
-use super::document::{Block, Document, Inline};
+use super::document::{Block, CustomNode, Document, Inline};
 #[cfg(test)]
 use super::markdown::{Parsed, SharedBlock};
 
@@ -113,25 +113,27 @@ pub(crate) fn mark(parsed: &Parsed, ranges: &[TextViewRange], current: Option<u3
     if marker.ranges.is_empty() {
         return parsed.clone();
     }
-    let blocks = parsed
-        .blocks
-        .iter()
-        .map(|block| {
-            // As `Document::plain_text`: a blank line after any text.
-            if marker.cursor > 0 {
-                marker.cursor += 2;
-            }
-            let len = units(&block.plain_text());
-            if marker.touches(len) {
-                let mut block = Block::clone(block);
-                marker.block(&mut block);
-                SharedBlock::new(block)
-            } else {
-                marker.cursor += len;
-                block.clone()
-            }
-        })
-        .collect();
+    let mut blocks = Vec::with_capacity(parsed.blocks.len());
+    for (i, block) in parsed.blocks.iter().enumerate() {
+        // As `Document::plain_text`: a blank line after any text.
+        if marker.cursor > 0 {
+            marker.cursor += 2;
+        }
+        marker.advance_to(marker.cursor);
+        if marker.next >= marker.ranges.len() {
+            blocks.extend(parsed.blocks[i..].iter().cloned());
+            break;
+        }
+        let len = block_units(block);
+        if marker.touches(len) {
+            let mut block = Block::clone(block);
+            marker.block(&mut block);
+            blocks.push(SharedBlock::new(block));
+        } else {
+            marker.cursor += len;
+            blocks.push(block.clone());
+        }
+    }
     let mut out = parsed.clone();
     out.blocks = blocks;
     out
@@ -148,7 +150,7 @@ pub(crate) fn block_at(parsed: &Parsed, at: u32) -> Option<usize> {
         if cursor > 0 {
             cursor += 2;
         }
-        cursor += units(&block.plain_text());
+        cursor += block_units(block);
         if at < cursor {
             return Some(i);
         }
@@ -158,25 +160,133 @@ pub(crate) fn block_at(parsed: &Parsed, at: u32) -> Option<usize> {
 
 /// The length of `text` in UTF-16 code units.
 fn units(text: &str) -> u32 {
-    text.encode_utf16().count() as u32
+    if text.is_ascii() {
+        text.len() as u32
+    } else {
+        text.encode_utf16().count() as u32
+    }
 }
 
-/// The byte offset of UTF-16 offset `at` in `text`: inside a character
-/// (half of an emoji's surrogate pair), its start, or its end with
-/// `after`, so a match takes whole characters.
-fn byte_at(text: &str, at: u32, after: bool) -> usize {
-    let mut units = 0;
-    for (i, c) in text.char_indices() {
-        let next = units + c.len_utf16() as u32;
-        if at <= units {
-            return i;
+/// The UTF-16 length of `blocks`, separated by `sep` units (`Block::write_text`).
+fn blocks_units(blocks: &[Block], sep: u32) -> u32 {
+    blocks.iter().map(block_units).sum::<u32>() + blocks.len().saturating_sub(1) as u32 * sep
+}
+
+/// The UTF-16 length of `block`'s plain text without allocating (`Block::write_text`).
+fn block_units(block: &Block) -> u32 {
+    match block {
+        Block::Paragraph { content, .. } | Block::Heading { content, .. } => inlines_units(content),
+        Block::Blockquote { children, .. } => blocks_units(children, 2),
+        Block::List { items, .. } => {
+            items
+                .iter()
+                .map(|item| blocks_units(&item.children, 1))
+                .sum::<u32>()
+                + items.len().saturating_sub(1) as u32
         }
-        if at < next {
-            return if after { i + c.len_utf8() } else { i };
+        Block::CodeBlock(code) => units(code.code.trim_end_matches('\n')),
+        Block::Math { tex, .. } => units(tex),
+        Block::Table(table) => {
+            let head = (!table.head.is_empty()).then_some(&table.head);
+            head.into_iter()
+                .chain(&table.rows)
+                .enumerate()
+                .map(|(i, row)| {
+                    u32::from(i > 0)
+                        + row.len().saturating_sub(1) as u32
+                        + row.iter().map(|c| inlines_units(&c.content)).sum::<u32>()
+                })
+                .sum()
         }
-        units = next;
+        Block::Rule => 0,
+        Block::Details {
+            summary, children, ..
+        } => {
+            let body = if children.is_empty() {
+                0
+            } else {
+                2 + blocks_units(children, 2)
+            };
+            inlines_units(summary) + body
+        }
+        Block::Custom(node) => custom_units(node),
     }
-    text.len()
+}
+
+/// The UTF-16 length of `inlines`'s plain text (`inline_text`).
+fn inlines_units(inlines: &[Inline]) -> u32 {
+    inlines.iter().map(inline_units).sum()
+}
+
+/// The UTF-16 length of `inline`'s plain text (`inline_text`).
+fn inline_units(inline: &Inline) -> u32 {
+    match inline {
+        Inline::Text { text }
+        | Inline::Keyboard { text }
+        | Inline::Code { code: text }
+        | Inline::Math { tex: text } => units(text),
+        Inline::Source { content, .. }
+        | Inline::Mark { content, .. }
+        | Inline::Strong { content }
+        | Inline::Emphasis { content }
+        | Inline::Strikethrough { content }
+        | Inline::Underline { content }
+        | Inline::Highlight { content, .. }
+        | Inline::SearchMatch { content, .. }
+        | Inline::TextStyle { content, .. }
+        | Inline::Superscript { content }
+        | Inline::Subscript { content }
+        | Inline::Small { content }
+        | Inline::Link { content, .. } => inlines_units(content),
+        Inline::Image(image) => units(&image.alt),
+        Inline::Break => 1,
+        Inline::FootnoteReference { index, .. } => 3 + index.checked_ilog10().unwrap_or(0),
+        Inline::Custom(node) => custom_units(node),
+    }
+}
+
+/// The UTF-16 length of `node`'s plain text (`CustomNode::write_text`).
+fn custom_units(node: &CustomNode) -> u32 {
+    if !node.content.is_empty() {
+        inlines_units(&node.content)
+    } else if !node.children.is_empty() {
+        blocks_units(&node.children, 2)
+    } else {
+        units(&node.text)
+    }
+}
+
+/// Monotonic UTF-16-to-UTF-8 byte cursor within one non-ASCII string: inside a
+/// character (half of an emoji's surrogate pair), its start, or its end with
+/// `after`, so a match takes whole characters.
+#[derive(Default)]
+struct ByteCursor {
+    units: u32,
+    byte: usize,
+}
+
+impl ByteCursor {
+    fn at(&mut self, text: &str, at: u32, after: bool) -> usize {
+        if at <= self.units {
+            return self.byte;
+        }
+        let mut units = self.units;
+        for (rel, c) in text[self.byte..].char_indices() {
+            let i = self.byte + rel;
+            let next = units + c.len_utf16() as u32;
+            if at < next {
+                (self.units, self.byte) = if at > units && after {
+                    (next, i + c.len_utf8())
+                } else {
+                    (units, i)
+                };
+                return self.byte;
+            }
+            units = next;
+        }
+        (self.units, self.byte) = (units, text.len());
+        self.byte
+    }
 }
 
 /// The walk over a document's plain text, marking the matches.
@@ -186,40 +296,59 @@ struct Marker {
     current: Option<u32>,
     /// Where the walk is in the plain text.
     cursor: u32,
+    /// First range in `ranges` that may still meet `cursor` or later text.
+    next: usize,
 }
 
 impl Marker {
     fn new(ranges: &[TextViewRange], current: Option<u32>) -> Self {
-        let mut sorted: Vec<(u32, u32, u32)> = ranges
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.start < r.end)
-            .map(|(i, r)| (r.start, r.end, i as u32))
-            .collect();
-        sorted.sort_by_key(|&(start, end, _)| (start, end));
-        // Overlapping ranges: each keeps what the ones before left of it.
-        let mut apart: Vec<(u32, u32, u32)> = Vec::with_capacity(sorted.len());
-        for (start, end, index) in sorted {
-            let start = apart
-                .last()
-                .map_or(start, |&(_, before, _)| start.max(before));
-            if start < end {
-                apart.push((start, end, index));
+        let mut apart = Vec::with_capacity(ranges.len());
+        let mut sorted = true;
+        for (i, r) in ranges.iter().enumerate() {
+            if r.start < r.end {
+                if let Some(&(ps, pe, _)) = apart.last()
+                    && (r.start, r.end) < (ps, pe)
+                {
+                    sorted = false;
+                }
+                apart.push((r.start, r.end, i as u32));
             }
         }
+        if !sorted {
+            apart.sort_by_key(|&(start, end, _)| (start, end));
+        }
+        // Overlapping ranges: each keeps what the ones before left of it.
+        let (mut write, mut before) = (0, 0);
+        for read in 0..apart.len() {
+            let (start, end, index) = apart[read];
+            let start = start.max(before);
+            if start < end {
+                apart[write] = (start, end, index);
+                write += 1;
+                before = end;
+            }
+        }
+        apart.truncate(write);
         Self {
             ranges: apart,
             current,
             cursor: 0,
+            next: 0,
         }
     }
 
-    /// Whether a range meets the `len` units at the cursor.
+    /// Skips ranges ending at or before `pos`.
+    fn advance_to(&mut self, pos: u32) {
+        while self.next < self.ranges.len() && self.ranges[self.next].1 <= pos {
+            self.next += 1;
+        }
+    }
+
+    /// Whether a range meets the `len` units at the cursor (after `advance_to`).
     fn touches(&self, len: u32) -> bool {
-        let (from, to) = (self.cursor, self.cursor + len);
         self.ranges
-            .iter()
-            .any(|&(start, end, _)| start < to && end > from)
+            .get(self.next)
+            .is_some_and(|&(start, _, _)| start < self.cursor + len)
     }
 
     fn blocks(&mut self, blocks: &mut [Block], sep: u32) {
@@ -270,7 +399,7 @@ impl Marker {
                 }
             }
             // Code, formulas, rules and custom nodes count, unmarked.
-            other => self.cursor += units(&other.plain_text()),
+            other => self.cursor += block_units(other),
         }
     }
 
@@ -278,12 +407,13 @@ impl Marker {
     fn inlines(&mut self, inlines: &mut Vec<Inline>) {
         let mut out = Vec::with_capacity(inlines.len());
         for mut inline in inlines.drain(..) {
+            if let Inline::Text { text } = inline {
+                self.text(text, &mut out);
+                continue;
+            }
             match &mut inline {
-                Inline::Text { text } => {
-                    self.text(text, &mut out);
-                    continue;
-                }
                 Inline::Source { content, .. }
+                | Inline::Mark { content, .. }
                 | Inline::Strong { content }
                 | Inline::Emphasis { content }
                 | Inline::Strikethrough { content }
@@ -296,7 +426,7 @@ impl Marker {
                 | Inline::Link { content, .. } => self.inlines(content),
                 // Code spans, formulas, images, breaks, footnote numbers and
                 // custom nodes count, unmarked.
-                other => self.cursor += units(&other.plain_text()),
+                other => self.cursor += inline_units(other),
             }
             out.push(inline);
         }
@@ -304,32 +434,60 @@ impl Marker {
     }
 
     /// `text` into `out`, the parts the ranges cover as matches.
-    fn text(&mut self, text: &str, out: &mut Vec<Inline>) {
-        let (from, len) = (self.cursor, units(text));
-        self.cursor += len;
-        let mut done = 0;
-        for &(start, end, index) in &self.ranges {
-            if end <= from || start >= from + len {
-                continue;
+    fn text(&mut self, text: String, out: &mut Vec<Inline>) {
+        if text.is_empty() {
+            return;
+        }
+        let ascii = text.is_ascii();
+        let len = if ascii {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        } as u32;
+        let from = self.cursor;
+        self.advance_to(from);
+        let touched = self.touches(len);
+        let to = from + len;
+        self.cursor = to;
+        if !touched {
+            out.push(Inline::Text { text });
+            return;
+        }
+        let (mut done, mut bytes) = (0, ByteCursor::default());
+        while let Some(&(start, end, index)) = self.ranges.get(self.next) {
+            if start >= to {
+                break;
             }
-            let a = byte_at(text, start.saturating_sub(from), false).max(done);
-            let b = byte_at(text, (end - from).min(len), true);
-            if a >= b {
-                continue;
-            }
-            if a > done {
-                out.push(Inline::Text {
-                    text: text[done..a].to_owned(),
+            let (rel_start, rel_end) = (start.saturating_sub(from), (end - from).min(len));
+            let (a, b) = if ascii {
+                (rel_start as usize, rel_end as usize)
+            } else {
+                (
+                    bytes.at(&text, rel_start, false),
+                    bytes.at(&text, rel_end, true),
+                )
+            };
+            let a = a.max(done);
+            if a < b {
+                if a > done {
+                    out.push(Inline::Text {
+                        text: text[done..a].to_owned(),
+                    });
+                }
+                out.push(Inline::SearchMatch {
+                    index,
+                    current: self.current == Some(index),
+                    content: vec![Inline::Text {
+                        text: text[a..b].to_owned(),
+                    }],
                 });
+                done = b;
             }
-            out.push(Inline::SearchMatch {
-                index,
-                current: self.current == Some(index),
-                content: vec![Inline::Text {
-                    text: text[a..b].to_owned(),
-                }],
-            });
-            done = b;
+            if end <= to {
+                self.next += 1;
+            } else {
+                break;
+            }
         }
         if done < text.len() {
             out.push(Inline::Text {
@@ -470,5 +628,353 @@ mod tests {
         let marked = mark(&doc, &find(&doc, "second"), None);
         assert!(SharedBlock::ptr_eq(&marked.blocks[0], &doc.blocks[0]));
         assert!(!SharedBlock::ptr_eq(&marked.blocks[1], &doc.blocks[1]));
+    }
+
+    #[test]
+    fn block_units_matches_plain_text_across_all_block_and_inline_variants() {
+        use crate::text_view::document::{
+            CodeBlock, ColumnAlign, Image, ListItem, Table, TableCell,
+        };
+
+        let all_inlines = vec![
+            Inline::text("ascii café 🦀 中文"),
+            Inline::Keyboard {
+                text: "⌘K".into()
+            },
+            Inline::Code {
+                code: "fn f()".into(),
+            },
+            Inline::Math {
+                tex: r"\alpha + \beta".into(),
+            },
+            Inline::Strong {
+                content: vec![Inline::text("bold")],
+            },
+            Inline::Emphasis {
+                content: vec![Inline::text("em")],
+            },
+            Inline::Strikethrough {
+                content: vec![Inline::text("del")],
+            },
+            Inline::Underline {
+                content: vec![Inline::text("u")],
+            },
+            Inline::Highlight {
+                content: vec![Inline::text("hi")],
+                color: Some("#ff0".into()),
+            },
+            Inline::SearchMatch {
+                index: 1,
+                current: true,
+                content: vec![Inline::text("hit🦀")],
+            },
+            Inline::TextStyle {
+                content: vec![Inline::text("styled")],
+                color: None,
+            },
+            Inline::Superscript {
+                content: vec![Inline::text("2")],
+            },
+            Inline::Subscript {
+                content: vec![Inline::text("i")],
+            },
+            Inline::Small {
+                content: vec![Inline::text("sm")],
+            },
+            Inline::Link {
+                url: "https://example.com".into(),
+                title: None,
+                content: vec![Inline::text("lnk")],
+            },
+            Inline::Image(Image {
+                alt: "🦀alt".into(),
+                ..Image::new("a.png")
+            }),
+            Inline::Break,
+            Inline::FootnoteReference {
+                label: "z".into(),
+                index: 0,
+            },
+            Inline::FootnoteReference {
+                label: "a".into(),
+                index: 9,
+            },
+            Inline::FootnoteReference {
+                label: "b".into(),
+                index: 10,
+            },
+            Inline::FootnoteReference {
+                label: "c".into(),
+                index: 999,
+            },
+            Inline::FootnoteReference {
+                label: "max".into(),
+                index: u32::MAX,
+            },
+            Inline::Custom(CustomNode::new("c1").with_content(vec![Inline::text("🦀c")])),
+            Inline::Custom(
+                CustomNode::new("c2")
+                    .with_children(vec![
+                        Block::paragraph(vec![Inline::text("x")]),
+                        Block::paragraph(vec![Inline::text("y")]),
+                    ])
+                    .with_text("ignored"),
+            ),
+            Inline::Custom(CustomNode::new("c3").with_text("raw中文")),
+        ];
+        for inline in &all_inlines {
+            assert_eq!(
+                inline_units(inline),
+                units(&inline.plain_text()),
+                "{inline:?}"
+            );
+        }
+
+        let blocks = vec![
+            Block::paragraph(all_inlines),
+            Block::Heading {
+                level: 2,
+                content: vec![Inline::text("标题🦀")],
+                anchor: None,
+                align: ColumnAlign::None,
+            },
+            Block::Blockquote {
+                children: vec![
+                    Block::paragraph(vec![Inline::text("q1")]),
+                    Block::paragraph(vec![Inline::text("q2")]),
+                ],
+                alert: None,
+            },
+            Block::List {
+                ordered: true,
+                start: 1,
+                loose: false,
+                items: vec![
+                    ListItem::new(vec![
+                        Block::paragraph(vec![Inline::text("a")]),
+                        Block::paragraph(vec![Inline::text("b")]),
+                    ]),
+                    ListItem::new(vec![Block::paragraph(vec![Inline::text("🦀")])]),
+                ],
+            },
+            Block::CodeBlock(CodeBlock::new(Some("rs".into()), "let x = \"🦀\";\n\n")),
+            Block::Math {
+                tex: "E = mc^2".into(),
+                source: Vec::new(),
+            },
+            Block::Table(Table {
+                align: vec![],
+                head: vec![
+                    TableCell::new(vec![Inline::text("h1")]),
+                    TableCell::new(vec![Inline::text("h2")]),
+                ],
+                rows: vec![
+                    vec![
+                        TableCell::new(vec![Inline::text("r1")]),
+                        TableCell::new(vec![Inline::text("🦀")]),
+                    ],
+                    vec![],
+                ],
+            }),
+            Block::Table(Table {
+                align: vec![],
+                head: vec![],
+                rows: vec![
+                    vec![TableCell::new(vec![Inline::text("no-head")])],
+                    vec![
+                        TableCell::new(vec![Inline::text("c1")]),
+                        TableCell::new(vec![Inline::text("c2")]),
+                    ],
+                ],
+            }),
+            Block::Rule,
+            Block::Details {
+                open: false,
+                summary: vec![Inline::text("sum")],
+                children: vec![],
+            },
+            Block::Details {
+                open: true,
+                summary: vec![Inline::text("sum")],
+                children: vec![
+                    Block::paragraph(vec![Inline::text("d1")]),
+                    Block::paragraph(vec![Inline::text("d2")]),
+                ],
+            },
+            Block::Custom(
+                CustomNode::new("b1")
+                    .with_content(vec![Inline::text("content-wins")])
+                    .with_children(vec![Block::paragraph(vec![Inline::text("ignored")])])
+                    .with_text("ignored"),
+            ),
+            Block::Custom(
+                CustomNode::new("b2")
+                    .with_children(vec![
+                        Block::paragraph(vec![Inline::text("ch1")]),
+                        Block::paragraph(vec![Inline::text("ch2")]),
+                    ])
+                    .with_text("ignored"),
+            ),
+            Block::Custom(CustomNode::new("b3").with_text("leaf🦀")),
+        ];
+        for block in &blocks {
+            assert_eq!(block_units(block), units(&block.plain_text()), "{block:?}");
+        }
+    }
+
+    #[test]
+    fn adjacent_and_straddling_ranges_across_inlines_and_surrogate_pairs() {
+        let doc: Parsed = Document::new(vec![Block::paragraph(vec![
+            Inline::text("pre "),
+            Inline::Strong {
+                content: vec![Inline::text("mid")],
+            },
+            Inline::Link {
+                url: "https://example.com".into(),
+                title: None,
+                content: vec![Inline::text(" post")],
+            },
+        ])])
+        .into();
+        // Range covers "e mid po" across Text + Strong + Link.
+        let marked = mark(&doc, &[TextViewRange::new(2, 10)], Some(0));
+        assert_eq!(
+            matches(&marked),
+            [
+                (0, true, "e ".into()),
+                (0, true, "mid".into()),
+                (0, true, " po".into()),
+            ]
+        );
+        assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+
+        // Adjacent ranges splitting the same emoji surrogate pair (units 2..4 in "ab🦀cd").
+        let crab = parsed("ab🦀cd");
+        let split = mark(
+            &crab,
+            &[TextViewRange::new(2, 3), TextViewRange::new(3, 4)],
+            Some(1),
+        );
+        assert_eq!(matches(&split), [(0, false, "🦀".into())]);
+        let extend = mark(
+            &crab,
+            &[TextViewRange::new(0, 3), TextViewRange::new(3, 5)],
+            Some(1),
+        );
+        assert_eq!(
+            matches(&extend),
+            [(0, false, "ab🦀".into()), (1, true, "c".into())]
+        );
+        assert_eq!(extend.document().plain_text(), "ab🦀cd");
+    }
+
+    #[test]
+    fn empty_block_and_empty_text_inside_straddling_range_preserve_identity() {
+        let doc: Parsed = Document::new(vec![
+            Block::paragraph(vec![
+                Inline::text(""),
+                Inline::text("abc"),
+                Inline::text(""),
+            ]),
+            Block::Rule,
+            Block::paragraph(vec![Inline::text("def")]),
+            Block::Rule,
+            Block::paragraph(vec![Inline::text(""), Inline::text("untouched")]),
+        ])
+        .into();
+        // Plain text: "abc" (0..3), "\n\n" (3..5), Rule (5..5), "\n\n" (5..7), "def" (7..10).
+        // Range (2, 8) straddles Rule at index 1; blocks 3 and 4 are untouched.
+        let marked = mark(&doc, &[TextViewRange::new(2, 8)], None);
+        assert!(!SharedBlock::ptr_eq(&marked.blocks[0], &doc.blocks[0]));
+        assert!(!SharedBlock::ptr_eq(&marked.blocks[1], &doc.blocks[1]));
+        assert!(!SharedBlock::ptr_eq(&marked.blocks[2], &doc.blocks[2]));
+        assert!(SharedBlock::ptr_eq(&marked.blocks[3], &doc.blocks[3]));
+        assert!(SharedBlock::ptr_eq(&marked.blocks[4], &doc.blocks[4]));
+        // Empty Inline::Text is dropped inside touched blocks, kept in untouched blocks.
+        assert_eq!(
+            *marked.blocks[0],
+            Block::paragraph(vec![
+                Inline::text("ab"),
+                Inline::SearchMatch {
+                    index: 0,
+                    current: false,
+                    content: vec![Inline::text("c")],
+                },
+            ])
+        );
+        assert_eq!(*marked.blocks[4], *doc.blocks[4]);
+
+        // A range starting or ending right at the Rule's cursor (5) does not touch it.
+        let non_straddling = mark(
+            &doc,
+            &[TextViewRange::new(2, 5), TextViewRange::new(5, 8)],
+            None,
+        );
+        assert!(SharedBlock::ptr_eq(
+            &non_straddling.blocks[1],
+            &doc.blocks[1]
+        ));
+    }
+
+    #[test]
+    fn unsorted_overlapping_and_duplicate_ranges_keep_clipping_and_original_index_order() {
+        let doc = parsed("abcdefghij");
+        let marked = mark(
+            &doc,
+            &[
+                TextViewRange::new(6, 9), // index 0
+                TextViewRange::new(4, 2), // index 1 (inverted, ignored)
+                TextViewRange::new(1, 5), // index 2 (duplicate first -> wins)
+                TextViewRange::new(1, 5), // index 3 (duplicate second -> clipped away)
+                TextViewRange::new(3, 7), // index 4 (clipped to 5..7, clips index 0 to 7..9)
+                TextViewRange::new(2, 2), // index 5 (empty, ignored)
+            ],
+            Some(4),
+        );
+        assert_eq!(
+            matches(&marked),
+            [
+                (2, false, "bcde".into()),
+                (4, true, "fg".into()),
+                (0, false, "hi".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn early_tail_exit_keeps_trailing_block_pointers_and_block_at_matches_all_offsets() {
+        let doc: Parsed = Document::new(vec![
+            Block::Rule,
+            Block::paragraph(vec![Inline::text("alpha")]),
+            Block::paragraph(vec![Inline::text("beta 🦀")]),
+            Block::Rule,
+            Block::paragraph(vec![Inline::text("gamma")]),
+            Block::paragraph(vec![Inline::text("delta")]),
+        ])
+        .into();
+        let marked = mark(&doc, &[TextViewRange::new(1, 4)], Some(0));
+        assert!(SharedBlock::ptr_eq(&marked.blocks[0], &doc.blocks[0]));
+        assert!(!SharedBlock::ptr_eq(&marked.blocks[1], &doc.blocks[1]));
+        for i in 2..doc.blocks.len() {
+            assert!(SharedBlock::ptr_eq(&marked.blocks[i], &doc.blocks[i]));
+        }
+
+        let reference_block_at = |at: u32| -> Option<usize> {
+            let mut cursor = 0;
+            for (i, block) in doc.blocks.iter().enumerate() {
+                if cursor > 0 {
+                    cursor += 2;
+                }
+                cursor += block.plain_text().encode_utf16().count() as u32;
+                if at < cursor {
+                    return Some(i);
+                }
+            }
+            doc.blocks.len().checked_sub(1)
+        };
+        let total = units(&doc.document().plain_text());
+        for at in 0..=total + 5 {
+            assert_eq!(block_at(&doc, at), reference_block_at(at), "at={at}");
+        }
     }
 }

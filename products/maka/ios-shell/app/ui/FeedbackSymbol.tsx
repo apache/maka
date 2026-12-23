@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { nativeComponent, platform, token } from 'nsh';
+import { nativeComponent, platform, reduceMotion, token, View } from 'nsh';
+import { motion } from '../theme/tokens';
 import { Icon } from './Icon';
 
 const SymbolView = nativeComponent<{
@@ -27,7 +28,51 @@ const SymbolView = nativeComponent<{
 
 export function CopySymbol(props: { copied: boolean }) {
   if (platform.os !== 'ios')
-    return <Icon name={props.copied ? 'check' : 'copy'} color={token('glass-foreground')} />;
+    return (
+      <View
+        accessibilityElementsHidden
+        style={{
+          width: 20,
+          height: 20,
+          position: 'relative',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <View
+          class={`transition-[opacity,transform] duration-${motion.swapIcon} ease-in-out motion-reduce:transition-none`}
+          style={{
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            alignItems: 'center',
+            justifyContent: 'center',
+            opacity: props.copied ? 0 : 1,
+            scale: props.copied && !reduceMotion() ? 0.25 : 1,
+          }}
+        >
+          <Icon name="copy" color={token('glass-foreground')} />
+        </View>
+        <View
+          class={`transition-[opacity,transform] duration-${motion.swapIcon} ease-in-out motion-reduce:transition-none`}
+          style={{
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            alignItems: 'center',
+            justifyContent: 'center',
+            opacity: props.copied ? 1 : 0,
+            scale: props.copied || reduceMotion() ? 1 : 0.25,
+          }}
+        >
+          <Icon name="check" color={token('glass-foreground')} />
+        </View>
+      </View>
+    );
   return (
     <SymbolView
       accessibilityElementsHidden

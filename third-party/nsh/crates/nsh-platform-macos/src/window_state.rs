@@ -359,24 +359,39 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
         return;
     };
     let key = surface.key();
-    let changed_block = RcBlock::new(move |_: NonNull<NSNotification>| {
+    let changed_block = RcBlock::new(move |notification: NonNull<NSNotification>| {
         if let Some(surface) = Surface::with_key(key) {
             if let Target::Own(_) = target {
                 with_watch(&surface, target, |w| w.settle.set(w.settle.get() + 1));
             }
+            // SAFETY: AppKit passes a live notification on the main thread,
+            // and `NSWindowDidResignKeyNotification` is an immutable AppKit constant.
+            let resigned_key = unsafe {
+                notification
+                    .as_ref()
+                    .name()
+                    .isEqualToString(NSWindowDidResignKeyNotification)
+            };
             // Ordered in where nothing said so (an embedding app showing
             // its own window): a full screen held meanwhile begins.
-            let miniaturized = with_watch(&surface, target, |w| {
-                w.window().is_some_and(|window| {
+            let (miniaturized, is_key) = with_watch(&surface, target, |w| {
+                w.window().map(|window| {
                     begin_held_full_screen(w, &window);
-                    window.isMiniaturized()
+                    (window.isMiniaturized(), window.isKeyWindow())
                 })
-            });
-            if miniaturized == Some(true) {
-                let id = match target {
-                    Target::Main => nsh_core::ROOT_ID,
-                    Target::Own(id) => id,
-                };
+            })
+            .flatten()
+            .unwrap_or((false, true));
+            let id = match target {
+                Target::Main => nsh_core::ROOT_ID,
+                Target::Own(id) => id,
+            };
+            if resigned_key {
+                crate::input::window_resigned_key(&surface, id);
+            } else if !is_key {
+                crate::input::window_deactivated(&surface, id);
+            }
+            if miniaturized {
                 crate::input::window_hidden(&surface, id);
             }
             report(&surface, target);

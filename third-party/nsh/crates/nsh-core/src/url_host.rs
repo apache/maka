@@ -12,7 +12,7 @@
 pub type ParseUrl = fn(&str, Option<&str>) -> Result<String, String>;
 
 #[cfg(feature = "url-host")]
-thread_local! {
+crate::pooled_thread_local! {
     /// The host URL parser set by [`set_parser`].
     static PARSER: std::cell::Cell<Option<ParseUrl>> = const { std::cell::Cell::new(None) };
 }
@@ -168,7 +168,7 @@ mod imp {
         }
         #[cfg(not(test))]
         {
-            thread_local! {
+            crate::pooled_thread_local! {
                 static WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
             }
             if !WARNED.with(|w| w.replace(true)) {

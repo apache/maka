@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { AgentSession } from '../../bridge';
+import type { AgentSession, ServiceMethods } from '../../bridge';
 
 type Source = Pick<AgentSession, 'kind' | 'archived' | 'parentSessionId'> & {
   branch: { side?: boolean } | null;
@@ -177,4 +177,22 @@ export function beginBatch(
       return { ...summary, remaining: remaining.size ? remaining : null };
     },
   };
+}
+
+export function botReadTarget(bot: {
+  host: { rootId: string };
+  generation: number;
+  outbox?: Pick<
+    ServiceMethods['agent']['botOutbox']['output'],
+    'sessionId' | 'through' | 'readThrough'
+  >;
+  session?: { session: Pick<AgentSession, 'hasUnread' | 'tailMessageId'> };
+}) {
+  const { outbox, generation, host } = bot;
+  if (!outbox?.sessionId) return;
+  const through = outbox.through > outbox.readThrough ? outbox.through : undefined;
+  const row = bot.session?.session;
+  const messageId = row?.hasUnread ? row.tailMessageId : undefined;
+  if (!through && !messageId) return;
+  return { rootId: host.rootId, generation, sessionId: outbox.sessionId, through, messageId };
 }

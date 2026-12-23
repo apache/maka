@@ -847,6 +847,40 @@ mount(App);
     }
 }
 
+/// Keyed rows filtered down to one that was not first: the row keeps its
+/// cell, and the cell of the row that was at its new index lets its content
+/// go instead of reading the same row, so the row's content lives once.
+#[test]
+fn a_keyed_row_left_alone_by_a_filter_shows_in_one_cell() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal(Array.from({ length: 7 }, (_, i) => ({ label: `row ${i}` })));
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={() => rows.update((r) => r.filter((row) => row.label === "row 3"))} style={{ height: 0 }} />
+      <List each={rows()} keyExtractor={(row) => row.label} estimatedItemSize={50} style={{ flex: 1 }}>
+        {(row) => <View style={{ height: 50 }}><Text>{row().label}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let mut paced = Paced::start(app);
+    paced.settle(|_, _| {});
+    assert!(paced.shows(0, 6), "{:?}", paced.texts);
+    paced.engine.control().dispatch_event(
+        paced.pressable.expect("the pressable view"),
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    paced.settle(|_, _| {});
+    let shown = paced.texts.values().filter(|t| *t == "row 3").count();
+    assert_eq!(shown, 1, "{:?}", paced.texts);
+    assert_eq!(paced.errors(), Vec::<String>::new());
+}
+
 /// A row added at the start of an inverted list (a chat's new message)
 /// leaves the other cells on their rows: rows made again by key
 /// (`<Each of={[key]}>`) are not made again, only the new one is made.

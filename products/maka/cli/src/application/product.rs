@@ -282,18 +282,8 @@ fn selected(
     observations: &[RemoteObservation],
     packages: &[Package],
 ) -> Result<Vec<Package>, HostError> {
-    let mut declarations = maka_plugin_core::package::Packages::default();
-    for package in packages {
-        declarations.insert_checked(
-            package.application_ref(),
-            package
-                .manifest()
-                .application
-                .as_ref()
-                .ok_or("missing application declaration")?
-                .clone(),
-        )?;
-    }
+    let declarations = maka_packages::application_packages(packages)
+        .map_err(|e| HostError::from(e.to_string()))?;
     let remote = observations
         .iter()
         .map(|observation| {
@@ -314,7 +304,10 @@ fn selected(
     }
     Ok(packages
         .iter()
-        .filter(|package| required.contains(&package.application_ref()))
+        .filter(|package| {
+            required.contains(&package.application_ref())
+                || !package.manifest().room_spaces.is_empty()
+        })
         .cloned()
         .collect())
 }

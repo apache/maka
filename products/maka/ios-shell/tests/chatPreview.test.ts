@@ -20,7 +20,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AgentHistoryChunk, AgentHistoryPage } from '../app/bridge';
-import { recentMessages } from '../app/screens/chats/chatPreview.ts';
+import { recentMessages, updateMenuPreview } from '../app/screens/chats/chatPreview.ts';
+import {
+  previewCatalogGeneration,
+  previewHostGeneration,
+} from '../app/state/previewEligibility.ts';
+
+test('chat previews require explicit non-incognito status and a current catalog', () => {
+  const generation = (
+    incognito: boolean | undefined,
+    connected: number | undefined,
+    catalog: number | undefined,
+  ) => {
+    const host = previewHostGeneration(incognito, connected);
+    return host === undefined ? undefined : previewCatalogGeneration(host, catalog);
+  };
+  assert.equal(generation(false, undefined, undefined), undefined, 'offline');
+  assert.equal(generation(false, undefined, 1), undefined, 'agent endpoint unavailable');
+  assert.equal(generation(false, 1, undefined), undefined, 'catalog not received');
+  assert.equal(generation(true, 1, 1), undefined);
+  assert.equal(generation(undefined, 1, 1), undefined);
+  assert.equal(generation(false, 1, 1), 1);
+  assert.equal(generation(false, 2, 1), undefined, 'old catalog after reconnect');
+  assert.equal(generation(false, 2, 2), 2);
+});
 
 test('chat preview shows only recent conversation text in reading order', () => {
   const body = (text: string, fields: Partial<AgentHistoryChunk> = {}) =>
@@ -148,4 +171,20 @@ test('a tail-only continuation is visible but internal continuations stay filter
     ],
   } as AgentHistoryPage;
   assert.deepEqual(recentMessages(page), [{ id: '0', sender: 'Maka', text: 'tail reply' }]);
+});
+
+test('only visible menus refresh, with distinct snapshots across openings', () => {
+  const hidden = { visible: false, revision: 0 };
+  assert.deepEqual(updateMenuPreview(hidden, 'refresh'), hidden);
+  const shown = updateMenuPreview(hidden, 'show');
+  assert.deepEqual(shown, { visible: true, revision: 0 });
+  const loaded = updateMenuPreview(shown, 'refresh');
+  assert.deepEqual(loaded, { visible: true, revision: 1 });
+  const closed = updateMenuPreview(loaded, 'hide');
+  assert.deepEqual(closed, { visible: false, revision: 1 });
+  assert.deepEqual(updateMenuPreview(closed, 'refresh'), closed);
+  assert.deepEqual(updateMenuPreview(updateMenuPreview(closed, 'show'), 'refresh'), {
+    visible: true,
+    revision: 2,
+  });
 });

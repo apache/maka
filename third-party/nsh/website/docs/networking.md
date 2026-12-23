@@ -1,8 +1,8 @@
 ---
 title: Networking
 description: HTTP with fetch - JSON, headers, uploads with FormData, streaming responses and request bodies, cancelling with AbortController, errors, and the network capabilities an app declares.
-order: 46
-group: ui
+order: 90
+group: interaction
 ---
 
 # Networking

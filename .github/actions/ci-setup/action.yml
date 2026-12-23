@@ -53,10 +53,8 @@ runs:
       with:
         node-version: "26"
         package-manager-cache: false
-    - name: Update Rust
+    - uses: ./.github/actions/setup-forge
       if: inputs.role != 'replay'
-      shell: bash
-      run: rustup update stable --no-self-update
     - name: Select Rust tools
       id: tools
       shell: bash

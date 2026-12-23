@@ -920,18 +920,32 @@ async fn execute_list(
         return Err(ToolError::Failed("McpList cancelled".into()));
     }
     let live = access.live_configuration().await?;
-    let floor_allowed = crate::mcp::floor_allows_mcp(&access.spec().permission_ceiling.sandbox);
-    let effective_access = if floor_allowed {
+    let (catalog, _) = access
+        .current_model_tools(&live.workspace)
+        .map_err(|error| {
+            ToolError::Failed(format!("Unable to inspect live MCP connections: {error}"))
+        })?;
+    list(
+        &owner,
+        &live,
+        &access.spec().permission_ceiling.sandbox,
+        &catalog,
+    )
+    .await
+}
+
+pub(in crate::owner) async fn list(
+    owner: &Arc<Owner>,
+    live: &ResolvedConfiguration,
+    floor: &maka_sandbox::Sandbox,
+    catalog: &crate::mcp::Catalog,
+) -> Result<ToolSuccess, ToolError> {
+    let effective_access = if crate::mcp::floor_allows_mcp(floor) {
         live.permissions.access
     } else {
         WorkspaceAccess::ReadOnly
     };
-    let live_servers = access
-        .current_model_tools(&live.workspace)
-        .map(|(catalog, _)| catalog.mcp_server_tools_by_origin())
-        .map_err(|error| {
-            ToolError::Failed(format!("Unable to inspect live MCP connections: {error}"))
-        })?;
+    let live_servers = catalog.mcp_server_tools_by_origin();
     let file_connected_tools: BTreeMap<String, (LocationId, String, Vec<String>)> = live_servers
         .iter()
         .filter_map(|(name, (origin, tools))| match origin {

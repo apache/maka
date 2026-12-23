@@ -421,14 +421,14 @@ impl ToolCallIdentity {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ToolResultTier {
     ObservedReceipt = 1,
     RecordedReturn = 2,
     AcceptedOutcome = 3,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ToolResultRank {
     pub known_settlement: bool,
     pub tier: ToolResultTier,
@@ -685,9 +685,14 @@ pub fn tool_history_stage(
 
 #[cfg(test)]
 mod history_stage_invariants {
-    use super::{ToolSettlement, ToolStageReducer, ToolStageResolution::*, tool_history_stage};
+    use super::{
+        ToolHistoryStage, ToolResultRank, ToolResultTier, ToolSettlement, ToolStageReducer,
+        ToolStageResolution::*, tool_history_stage,
+    };
     use crate::{
-        durable::{AcceptedResult, ContentRef, ExternalTaskId, Fact, ModelAttemptId, ToolKey},
+        durable::{
+            AcceptedResult, BlockerId, ContentRef, ExternalTaskId, Fact, ModelAttemptId, ToolKey,
+        },
         executor::Output,
         model::{ModelPart, ModelToolCall, ToolInput},
     };
@@ -764,5 +769,65 @@ mod history_stage_invariants {
             model_time_ms: None,
         };
         assert_eq!(reduce_facts(&[start(0, "a"), start(1, "b")]), Collision);
+    }
+
+    #[test]
+    fn stage_reduction_matches_every_prefix() {
+        use ToolHistoryStage::{Result, Start};
+        use ToolResultTier::*;
+        let risk = Fact::ToolResultAccepted {
+            tool: ToolKey {
+                attempt: ModelAttemptId::new(),
+                call: "fixture".into(),
+            },
+            result: ContentRef {
+                digest: "sha256-00".into(),
+                bytes: 2,
+            },
+            outcome: AcceptedResult::RiskAdjudicated {
+                blocker: BlockerId::new(),
+            },
+        };
+        let tiers = [ObservedReceipt, RecordedReturn, AcceptedOutcome];
+        for reusable in [false, true] {
+            for mut digits in 0..7_usize.pow(5) {
+                let stream: [_; 5] = std::array::from_fn(|_| {
+                    let event = digits % 7;
+                    digits /= 7;
+                    event.checked_sub(1).map(|rank| (rank >= 3, rank % 3))
+                });
+                let mut reducer = ToolStageReducer::default();
+                for (seq, rank) in stream.into_iter().enumerate() {
+                    let stage = rank.map_or(Start { reusable }, |(known_settlement, tier)| {
+                        Result(ToolResultRank {
+                            known_settlement,
+                            tier: tiers[tier],
+                        })
+                    });
+                    let stage = if rank == Some((false, 2)) {
+                        tool_history_stage(&risk, None)
+                    } else {
+                        Some(stage)
+                    };
+                    reducer.observe(seq, stage);
+                    let prefix = &stream[..=seq];
+                    let expected =
+                        if reusable && prefix.iter().filter(|rank| rank.is_none()).count() >= 2 {
+                            Collision
+                        } else {
+                            Resolved {
+                                call: prefix.iter().position(Option::is_none),
+                                winner: prefix
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(seq, rank)| rank.map(|rank| (rank, seq)))
+                                    .max()
+                                    .map(|(_, seq)| seq),
+                            }
+                        };
+                    assert_eq!(reducer.clone().finish(), expected, "{prefix:?}");
+                }
+            }
+        }
     }
 }

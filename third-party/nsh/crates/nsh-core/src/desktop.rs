@@ -167,6 +167,21 @@ pub enum TitleBarStyle {
     Hidden,
 }
 
+/// Who draws a window's buttons ([`TitleBarOptions::controls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum TitleBarControls {
+    /// The system's: macOS's traffic lights, Windows' caption buttons,
+    /// GTK's window buttons.
+    #[default]
+    System,
+    /// The app's own, drawn with `windowControl` views: the platform draws
+    /// none and the environment's `title_bar` reports zero `left` and
+    /// `right` widths. `closable`, `minimizable` and `maximizable` keep
+    /// their meaning, and on Linux the client-side frame keeps its shadow,
+    /// rounded corners and resize edges.
+    App,
+}
+
 /// When the window's menu bar shows (`Menu.setMenuBar`), where the app's
 /// window draws one (the GPUI backend on Windows and Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -349,6 +364,8 @@ pub enum Key {
     PageDown,
     /// A function key, F1 to F24.
     F(u8),
+    /// Print Screen (Windows `VK_SNAPSHOT`, X11 `Print`)..
+    PrintScreen,
 }
 
 impl Key {
@@ -379,6 +396,7 @@ impl Key {
             Key::PageUp => "PgUp".into(),
             Key::PageDown => "PgDn".into(),
             Key::F(n) => format!("F{n}"),
+            Key::PrintScreen => "PrtSc".into(),
         }
     }
 }
@@ -420,22 +438,15 @@ impl Shortcut {
     /// the `=` key. `nsh/keymap` (`crate::keymap`) reads the same
     /// keystrokes, with the same messages for those that are not.
     pub fn parse(text: &str, mod_is_meta: bool) -> Result<Shortcut, ShortcutError> {
-        // Case does not matter; messages quote the text as written and
-        // suggest lowercase.
-        let lower = text.to_ascii_lowercase();
-        let (mods, key) = split(text, &lower)?;
-        // Modifiers first, as `nsh/keymap` reads them (so are its errors).
-        let mut shortcut = Shortcut::key(Key::Space);
-        for name in mods {
-            let flag =
-                modifier(&mut shortcut, name, mod_is_meta).map_err(|why| error(text, why))?;
-            if *flag {
-                return Err(error(text, format_args!("{name:?} twice")));
-            }
-            *flag = true;
-        }
-        shortcut.key = parse_key(text, key)?;
-        Ok(shortcut)
+        let (modifiers, key) = keymap::parse_keystroke(text, mod_is_meta, parse_key)
+            .map_err(|e| ShortcutError(e.0))?;
+        Ok(Shortcut {
+            key,
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            meta: modifiers.cmd,
+        })
     }
 
     /// Its label on Windows and Linux (`Ctrl+Shift+N`).
@@ -461,17 +472,21 @@ impl Shortcut {
         if os != Os::MacOs {
             return self.label();
         }
-        self.keystroke().label(os, true)
+        // Print Screen is no key of `nsh/keymap`.
+        match self.keystroke() {
+            Some(keystroke) => keystroke.label(os, true),
+            None => self.label(),
+        }
     }
 
     /// Whether a focused text field uses this shortcut itself, as it uses
     /// the same keystroke of `nsh/keymap` ([`Keystroke::edits_text`]).
     pub fn edits_text(&self) -> bool {
-        self.keystroke().edits_text()
+        self.keystroke().is_some_and(|k| k.edits_text())
     }
 
     /// The same keystroke as `nsh/keymap` reads it.
-    fn keystroke(&self) -> Keystroke {
+    fn keystroke(&self) -> Option<Keystroke> {
         let key = match self.key {
             Key::Char(c) => keymap::Key::Char(c),
             Key::Space => keymap::Key::Char(' '),
@@ -490,6 +505,7 @@ impl Shortcut {
             Key::PageUp => keymap::Key::PageUp,
             Key::PageDown => keymap::Key::PageDown,
             Key::F(n) => keymap::Key::F(n),
+            Key::PrintScreen => return None,
         };
         let modifiers = Modifiers {
             ctrl: self.ctrl,
@@ -498,7 +514,7 @@ impl Shortcut {
             cmd: self.meta,
             alt_graph: false,
         };
-        Keystroke { modifiers, key }
+        Some(Keystroke { modifiers, key })
     }
 }
 
@@ -514,160 +530,29 @@ impl std::fmt::Display for ShortcutError {
 
 impl std::error::Error for ShortcutError {}
 
-fn error(text: &str, reason: impl std::fmt::Display) -> ShortcutError {
-    ShortcutError(format!("invalid keystroke {text:?}: {reason}"))
-}
-
-/// Characters typed with Shift on the US layout, and the key typing them.
-const SHIFTED: &[(char, char)] = &[
-    ('~', '`'),
-    ('!', '1'),
-    ('@', '2'),
-    ('#', '3'),
-    ('$', '4'),
-    ('%', '5'),
-    ('^', '6'),
-    ('&', '7'),
-    ('*', '8'),
-    ('(', '9'),
-    (')', '0'),
-    ('_', '-'),
-    ('+', '='),
-    ('{', '['),
-    ('}', ']'),
-    ('|', '\\'),
-    (':', ';'),
-    ('"', '\''),
-    ('<', ','),
-    ('>', '.'),
-    ('?', '/'),
-];
-
-/// Named keys, by their (lowercase) names.
-const NAMED: &[(&str, Key)] = &[
-    ("enter", Key::Enter),
-    ("return", Key::Enter),
-    ("escape", Key::Escape),
-    ("esc", Key::Escape),
-    ("tab", Key::Tab),
-    ("space", Key::Space),
-    ("backspace", Key::Backspace),
-    ("delete", Key::Delete),
-    ("del", Key::Delete),
-    ("insert", Key::Insert),
-    ("up", Key::Up),
-    ("arrowup", Key::Up),
-    ("down", Key::Down),
-    ("arrowdown", Key::Down),
-    ("left", Key::Left),
-    ("arrowleft", Key::Left),
-    ("right", Key::Right),
-    ("arrowright", Key::Right),
-    ("home", Key::Home),
-    ("end", Key::End),
-    ("pageup", Key::PageUp),
-    ("pagedown", Key::PageDown),
-    // The plus key is the one typing `=`, as on the US layout.
-    ("plus", Key::Char('=')),
-    ("minus", Key::Char('-')),
-];
-
-/// The modifiers and the key of `text` (`"mod+shift+n"`).
-fn split<'a>(text: &str, lower: &'a str) -> Result<(Vec<&'a str>, &'a str), ShortcutError> {
-    if text.is_empty() {
-        return Err(error(text, "empty"));
+fn parse_key(text: &str, key: &str) -> Result<Key, keymap::KeystrokeError> {
+    if matches!(key, "printscreen" | "print" | "prtsc") {
+        return Ok(Key::PrintScreen);
     }
-    if text.contains(char::is_whitespace) {
-        return Err(error(
-            text,
-            "one keystroke per binding (key sequences such as \"mod+k mod+s\" are not supported)",
-        ));
-    }
-    if lower == "+" || lower.ends_with("++") {
-        let mods = lower.strip_suffix("++").unwrap_or("");
-        let plus = if mods.is_empty() {
-            "plus".to_owned()
-        } else {
-            format!("{mods}+plus")
-        };
-        return Err(error(
-            text,
-            format_args!("write the plus key as \"plus\": {plus:?}"),
-        ));
-    }
-    let (mods, key) = match lower.rsplit_once('+') {
-        Some((mods, key)) => (mods.split('+').collect(), key),
-        None => (Vec::new(), lower),
-    };
-    if key.is_empty() {
-        return Err(error(text, "no key after the modifiers"));
-    }
-    Ok((mods, key))
-}
-
-/// The flag of modifier `name` in `shortcut`, or why it is none.
-fn modifier<'a>(
-    shortcut: &'a mut Shortcut,
-    name: &str,
-    mod_is_meta: bool,
-) -> Result<&'a mut bool, String> {
-    Ok(match name {
-        "ctrl" | "control" => &mut shortcut.ctrl,
-        "alt" | "option" | "opt" => &mut shortcut.alt,
-        "shift" => &mut shortcut.shift,
-        "cmd" | "command" | "meta" | "super" | "win" => &mut shortcut.meta,
-        "mod" | "cmdorctrl" | "commandorcontrol" if mod_is_meta => &mut shortcut.meta,
-        "mod" | "cmdorctrl" | "commandorcontrol" => &mut shortcut.ctrl,
-        "" => return Err("an empty modifier".into()),
-        other => {
-            return Err(format!(
-                "unknown modifier {other:?} (ctrl, alt, shift, cmd or mod)"
-            ));
-        }
+    Ok(match keymap::parse_key(text, key)? {
+        keymap::Key::Char(' ') => Key::Space,
+        keymap::Key::Char(c) => Key::Char(c),
+        keymap::Key::Enter => Key::Enter,
+        keymap::Key::Escape => Key::Escape,
+        keymap::Key::Tab => Key::Tab,
+        keymap::Key::Backspace => Key::Backspace,
+        keymap::Key::Delete => Key::Delete,
+        keymap::Key::Insert => Key::Insert,
+        keymap::Key::Up => Key::Up,
+        keymap::Key::Down => Key::Down,
+        keymap::Key::Left => Key::Left,
+        keymap::Key::Right => Key::Right,
+        keymap::Key::Home => Key::Home,
+        keymap::Key::End => Key::End,
+        keymap::Key::PageUp => Key::PageUp,
+        keymap::Key::PageDown => Key::PageDown,
+        keymap::Key::F(n) => Key::F(n),
     })
-}
-
-fn parse_key(text: &str, key: &str) -> Result<Key, ShortcutError> {
-    if let Some(&(_, named)) = NAMED.iter().find(|(name, _)| *name == key) {
-        return Ok(named);
-    }
-    if let Some(n) = key
-        .strip_prefix('f')
-        .filter(|n| !n.starts_with('0'))
-        .and_then(|n| n.parse::<u8>().ok())
-        && (1..=24).contains(&n)
-    {
-        return Ok(Key::F(n));
-    }
-    let mut chars = key.chars();
-    let (Some(c), None) = (chars.next(), chars.next()) else {
-        let hint = if let Some((first, _)) = key.split_once('-')
-            && modifier(&mut Shortcut::key(Key::Space), first, false).is_ok()
-        {
-            // `mod--` is `mod+-`.
-            let joined = match key.strip_suffix("--") {
-                Some(mods) => format!("{}+-", mods.replace('-', "+")),
-                None => key.replace('-', "+"),
-            };
-            format!(" (join modifiers and the key with \"+\": {joined:?})")
-        } else {
-            String::new()
-        };
-        return Err(error(text, format_args!("unknown key {key:?}{hint}")));
-    };
-    if let Some(&(_, base)) = SHIFTED.iter().find(|(shifted, _)| *shifted == c) {
-        return Err(error(
-            text,
-            format_args!("{c:?} is typed with Shift: write \"shift+{base}\""),
-        ));
-    }
-    if !c.is_ascii_graphic() {
-        return Err(error(
-            text,
-            "keys are named by the US layout's characters (they match on any layout)",
-        ));
-    }
-    Ok(Key::Char(c))
 }
 
 /// A standard menu item: the platform carries it out (and labels it when
@@ -1063,7 +948,12 @@ impl MenuItem {
                     if !out.is_empty() && !matches!(out.last(), Some(MenuItem::Separator)) {
                         out.push(MenuItem::Separator);
                     }
-                    let expanded = Self::with_inline_expanded(items);
+                    // A separator leading the section would double the one
+                    // pushed above, or lead the menu.
+                    let expanded: Vec<MenuItem> = Self::with_inline_expanded(items)
+                        .into_iter()
+                        .skip_while(|item| matches!(item, MenuItem::Separator))
+                        .collect();
                     if *enabled {
                         out.extend(expanded);
                     } else {
@@ -1472,6 +1362,10 @@ pub enum DesktopCommand {
     /// Windows and Linux; not shown there while the title bar is hidden,
     /// its shortcuts still work); `None` restores the platform's default.
     SetMenu(Option<Arc<[MenuItem]>>),
+    /// The menu of the app's Dock icon on macOS, shown above the items
+    /// the system adds (Options, Show All Windows, Hide, Quit); `None`
+    /// removes it. Other platforms ignore this command.
+    SetDockMenu(Option<Arc<[MenuItem]>>),
     /// When the menu bar the window draws for the application menu shows.
     SetMenuBar(MenuBarMode),
     /// Performs a menu role as the application menu's item of that role
@@ -2011,6 +1905,15 @@ mod tests {
             Shortcut::parse("ctrl+=", false)
         );
         assert_eq!(Key::parse("PageUp"), Some(Key::PageUp));
+        // Print Screen is a key of a shortcut.
+        for name in ["print", "PrintScreen", "prtsc"] {
+            assert_eq!(Key::parse(name), Some(Key::PrintScreen), "{name}");
+        }
+        let print = Shortcut::parse("ctrl+shift+print", false).unwrap();
+        assert_eq!(print.label(), "Ctrl+Shift+PrtSc");
+        // `nsh/keymap` has no such key: the label stays the plain one.
+        assert_eq!(print.label_for(Os::MacOs), print.label());
+        assert!(!print.edits_text());
         // The plus key is the `=` key.
         assert_eq!(
             Shortcut::parse("ctrl+plus", false),
@@ -2249,6 +2152,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "—", "B", "—", "C"]
         );
+    }
+
+    #[test]
+    fn an_inline_section_with_leading_separators_does_not_double_them() {
+        let action = |label: &str| {
+            MenuItem::Action(MenuAction {
+                id: 1,
+                label: label.into(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: None,
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let section = |items: Vec<MenuItem>| MenuItem::Submenu {
+            label: "Group".into(),
+            enabled: true,
+            items,
+            icon: None,
+            symbol: None,
+            inline: true,
+        };
+        let outline = |items: &[MenuItem]| {
+            MenuItem::with_inline_expanded(items)
+                .iter()
+                .map(|i| match i {
+                    MenuItem::Separator => "—",
+                    MenuItem::Action(a) => a.label.as_str(),
+                    _ => "?",
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let body = || vec![MenuItem::Separator, action("B")];
+        // After an item: one separator, not two.
+        assert_eq!(outline(&[action("A"), section(body())]), "A,—,B");
+        // First in the menu: no separator leads it.
+        assert_eq!(outline(&[section(body()), action("C")]), "B,—,C");
     }
 
     #[test]

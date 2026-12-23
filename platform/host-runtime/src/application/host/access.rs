@@ -457,20 +457,6 @@ pub struct PeerPairingReceipt {
 }
 
 impl Host {
-    /// Replace the active public routes. Transport authentication stays with the adapter.
-    /// An empty list withdraws all routes and disables invite issuance.
-    pub fn set_native_relays(&self, relays: Vec<RelayEndpoint>) -> Result<()> {
-        for relay in &relays {
-            relay.validate().map_err(|error| error.to_string())?;
-        }
-        *self.native_relays.lock().unwrap() = relays;
-        Ok(())
-    }
-
-    pub fn native_relays(&self) -> Vec<RelayEndpoint> {
-        self.native_relays.lock().unwrap().clone()
-    }
-
     pub async fn prepare_peer_pairing(
         &self,
         options: PeerPairingOptions,
@@ -479,7 +465,7 @@ impl Host {
         if self.stop.is_cancelled() {
             return Err("Host is closing".into());
         }
-        let relays = self.native_relays();
+        let relays = self.pairing_relays();
         if relays.is_empty() {
             return Err("running Host has no active native relay routes; connect it to a native relay before issuing an invite".into());
         }

@@ -51,6 +51,10 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('General'),
         },
+        dictation: {
+          kind: 'settings',
+          title: localizedTitle('Dictation'),
+        },
         connections: {
           kind: 'settings',
           title: localizedTitle('Models'),
@@ -86,6 +90,10 @@ export default localizePackage({
         storage: {
           kind: 'settings',
           title: localizedTitle('Storage'),
+        },
+        imports: {
+          kind: 'settings',
+          title: localizedTitle('Import'),
         },
         'system-permissions': {
           kind: 'settings',

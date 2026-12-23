@@ -50,7 +50,7 @@ mod browser {
         authorization_of, location_error,
     };
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         /// The reads running, by id. The page has one thread: the module's
         /// calls and the browser's callbacks all come on it.
         static READS: RefCell<HashMap<u64, Read>> = RefCell::new(HashMap::new());

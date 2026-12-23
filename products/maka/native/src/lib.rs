@@ -48,6 +48,17 @@ pub fn provide_with_resources(
     helper: PathBuf,
     resources: maka_agent_native::Resources,
 ) -> Result<(), String> {
+    provide_with_model_shares(registry, catalog, state, helper, resources, None)
+}
+
+pub fn provide_with_model_shares(
+    registry: &mut NativeRegistry,
+    catalog: Arc<catalog::Catalog>,
+    state: maka_agent_state::Store,
+    helper: PathBuf,
+    resources: maka_agent_native::Resources,
+    model_shares: Option<Arc<dyn maka_settings_native::model_shares::ModelShareNetwork>>,
+) -> Result<(), String> {
     let configuration_root = resources.configuration_root.clone();
     maka_agent_native::provide_with_resources(registry, catalog.clone(), state, helper, resources)?;
     maka_acp_native::provide(registry)?;
@@ -60,6 +71,11 @@ pub fn provide_with_resources(
     maka_notes_native::provide(registry)?;
     maka_web::provide(registry)?;
     maka_decisions_api_native::provide(registry)?;
-    maka_settings_native::provide_with_configuration_root(registry, catalog, configuration_root)?;
+    maka_settings_native::provide_with_resources(
+        registry,
+        catalog,
+        configuration_root,
+        model_shares,
+    )?;
     Ok(())
 }

@@ -19,6 +19,7 @@
 
 import {
   keyboardFrame,
+  reduceMotion,
   safeArea,
   Scroll,
   token,
@@ -27,10 +28,10 @@ import {
   type JSX,
   type ScrollRef,
 } from 'nsh';
-import { Sheet } from 'nsh/base';
+import { Dialog, Sheet } from 'nsh/base';
 import { tr } from '../../locale';
 import { spacing } from '../../theme/tokens';
-import { sheetInsets, SheetHeader } from '../../ui/SheetHeader';
+import { SheetHeader } from '../../ui/SheetHeader';
 import { ActionButton } from '../../ui';
 
 export function ChatSheet(props: {
@@ -110,27 +111,26 @@ export function ConversationSheet(props: {
   children: JSX.Element;
   busy?: boolean;
 }) {
-  const layout = sheetInsets();
   return (
-    <Sheet
-      open
+    <Dialog
+      presentation="pageSheet"
+      animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={props.title}
-      detents={['large']}
+      detents={['medium', 'large']}
+      grabber
       closeOnSwipe={!props.busy}
       closeOnEscape={!props.busy}
       closeOnBackdropPress={!props.busy}
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
-      backdropStyle={{ backgroundColor: token('scrim') }}
-      popupStyle={{
-        ...layout.extraGutters(),
-        ...layout.keyboardBounds(),
+      style={{
+        flex: 1,
+        minHeight: 0,
+        paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
         backgroundColor: token('grouped-bg'),
-        borderTopLeftRadius: spacing.panelRadius,
-        borderTopRightRadius: spacing.panelRadius,
-        borderCurve: 'continuous',
-        paddingBottom: layout.bottomPadding(),
+        paddingLeft: 'env(safe-area-inset-left)',
+        paddingRight: 'env(safe-area-inset-right)',
       }}
     >
       <SheetHeader
@@ -140,6 +140,6 @@ export function ConversationSheet(props: {
         disabled={props.busy}
       />
       {props.children}
-    </Sheet>
+    </Dialog>
   );
 }

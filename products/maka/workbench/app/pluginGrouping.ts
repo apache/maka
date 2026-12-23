@@ -189,3 +189,19 @@ export function groupEnabledState(members: readonly ManagedInstance[]) {
     allParentDisabled,
   };
 }
+
+export function visibleDetailFieldSections<I, P extends { readonly fields: readonly unknown[] }>(
+  detail:
+    | {
+        readonly kind: 'group';
+        readonly pages: readonly { readonly instance: I; readonly page: P }[];
+      }
+    | { readonly kind: 'nested'; readonly instance: I; readonly page: P }
+    | null,
+): { readonly instance: I; readonly page: P }[] {
+  if (!detail) return [];
+  if (detail.kind === 'nested') {
+    return [{ instance: detail.instance, page: detail.page }];
+  }
+  return detail.pages.filter((entry) => entry.page.fields.length > 0);
+}

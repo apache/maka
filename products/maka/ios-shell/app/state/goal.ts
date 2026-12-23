@@ -71,6 +71,7 @@ type GoalCommand =
       expected: AgentGoalDetail;
       tokenBudget?: number | null;
     }
+  | { action: 'edit'; expected: AgentGoalDetail; objective: string }
   | { action: 'set_budget'; expected: AgentGoalDetail; tokenBudget: number | null };
 
 function allowed(command: GoalCommand, goal: AgentGoalDetail | null): boolean {
@@ -81,6 +82,8 @@ function allowed(command: GoalCommand, goal: AgentGoalDetail | null): boolean {
   }
   if (!goal) return false;
   switch (command.action) {
+    case 'edit':
+      return !terminalGoal(goal) && !!trimHostWhitespace(command.objective);
     case 'pause':
       return goal.status === 'active';
     case 'resume':
@@ -275,17 +278,25 @@ export function createGoalController(options: {
               start: true,
               approval: approval!,
             }
-          : {
-              kind: 'control',
-              sessionId,
-              goalId: command.expected.id,
-              revision: command.expected.revision,
-              action: command.action,
-              ...(command.tokenBudget !== undefined
-                ? { budget: { tokenBudget: command.tokenBudget } }
-                : {}),
-              ...(approval ? { approval } : {}),
-            };
+          : command.action === 'edit'
+            ? {
+                kind: 'edit',
+                sessionId,
+                goalId: command.expected.id,
+                revision: command.expected.revision,
+                objective: trimHostWhitespace(command.objective),
+              }
+            : {
+                kind: 'control',
+                sessionId,
+                goalId: command.expected.id,
+                revision: command.expected.revision,
+                action: command.action,
+                ...(command.tokenBudget !== undefined
+                  ? { budget: { tokenBudget: command.tokenBudget } }
+                  : {}),
+                ...(approval ? { approval } : {}),
+              };
       submitted = true;
       const result = await goalHost.change(rootId, gen, request);
       if (!alive) return false;

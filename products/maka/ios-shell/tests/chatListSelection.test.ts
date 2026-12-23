@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   adjacentChatKey,
   beginBatch,
+  botReadTarget,
   planBatch,
   reconcile,
   selectableChats,
@@ -298,4 +299,34 @@ test('keyboard navigation follows visible chat identities and stops at either ed
   assert.equal(adjacentChatKey(rows, 'a', -1), 'b');
   assert.equal(adjacentChatKey(rows, 'a', 1), 'c');
   assert.equal(adjacentChatKey(rows, 'removed', 1), undefined);
+});
+
+test('Baka marks only unread cursors, including an outbox outside the loaded catalog', () => {
+  const host = { rootId: 'mac' };
+  const outbox = { sessionId: 'baka', through: 7, readThrough: 5 };
+  const bot = { host, generation: 2, outbox };
+  const session = { session: { hasUnread: true, tailMessageId: 'tail' } };
+  const caughtUp = { ...bot, outbox: { ...outbox, readThrough: 7 } };
+  assert.equal(botReadTarget(caughtUp), undefined);
+  assert.deepEqual(botReadTarget(bot), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: 7,
+    messageId: undefined,
+  });
+  assert.deepEqual(botReadTarget({ ...caughtUp, session }), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: undefined,
+    messageId: 'tail',
+  });
+  assert.deepEqual(botReadTarget({ ...bot, session }), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: 7,
+    messageId: 'tail',
+  });
 });

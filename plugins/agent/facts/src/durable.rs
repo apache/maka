@@ -74,6 +74,22 @@ pub struct ExecutionIdentity {
     pub turn_id: String,
     pub run_id: RunId,
 }
+
+impl ExecutionIdentity {
+    pub fn automation(session_id: String, cell: crate::cells::CellId) -> Self {
+        Self {
+            session_id,
+            turn_id: format!("automation:{cell}"),
+            run_id: RunId(cell.as_uuid()),
+        }
+    }
+
+    pub fn is_automation(&self) -> bool {
+        self.turn_id
+            .strip_prefix("automation:")
+            .is_some_and(|id| id == self.run_id.to_string())
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentStepLink {

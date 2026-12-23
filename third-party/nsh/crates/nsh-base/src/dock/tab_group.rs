@@ -454,7 +454,7 @@ pub(crate) fn tab(
     let can_drag = move || {
         untracked(|| match source {
             Some(node) => a.draggable(node),
-            None => !a.props.locked.get(),
+            None => a.droppable(),
         })
     };
     let selected = move || value.with(|v| v.as_ref().is_some_and(|v| v.active));
@@ -672,6 +672,9 @@ impl AreaCx {
 
     /// A tab's drag began at `pointer`: the groups are measured.
     pub(crate) fn start_drag(self, panel: PanelId, source: Option<NodeId>, pointer: Point<Points>) {
+        if !untracked(|| self.droppable()) {
+            return;
+        }
         self.drag.set(Some(TabDrag {
             panel,
             source,
@@ -724,11 +727,14 @@ impl AreaCx {
                     tabs: measured,
                 });
             }
-            self.zones.replace(zones);
-            let pointer = self.drag.with_untracked(|d| d.as_ref().map(|d| d.pointer));
-            if let Some(pointer) = pointer {
-                self.drag_to(pointer);
+            if !untracked(|| self.droppable()) {
+                return;
             }
+            let Some(pointer) = self.drag.with_untracked(|d| d.as_ref().map(|d| d.pointer)) else {
+                return;
+            };
+            self.zones.replace(zones);
+            self.drag_to(pointer);
         });
     }
 
@@ -737,6 +743,10 @@ impl AreaCx {
         let Some(drag) = self.drag.get_untracked() else {
             return;
         };
+        if !untracked(|| self.droppable()) {
+            self.cancel_drag();
+            return;
+        }
         let target = untracked(|| self.resolve(&drag, pointer));
         self.drag.set(Some(TabDrag {
             pointer,
@@ -747,6 +757,10 @@ impl AreaCx {
 
     /// The pointer lifted at `pointer`: the panel moves where it lands.
     pub(crate) fn drop_at(self, pointer: Point<Points>) {
+        if !untracked(|| self.droppable()) {
+            self.cancel_drag();
+            return;
+        }
         self.drag_to(pointer);
         let Some(drag) = self.drag.get_untracked() else {
             return;
@@ -812,7 +826,7 @@ impl AreaCx {
 
     /// Where `drag` would land with the pointer at `at`.
     fn resolve(self, drag: &TabDrag, at: Point<Points>) -> Option<DropAt> {
-        if self.props.locked.get() {
+        if !self.droppable() {
             return None;
         }
         let zones = self.zones.get();
@@ -823,9 +837,6 @@ impl AreaCx {
             return self
                 .resolve_bar(drag, zone, at)
                 .filter(|t| !self.is_own_slot(drag, t));
-        }
-        if !self.droppable() {
-            return None;
         }
         zones.iter().find_map(|zone| {
             let (group, content) = (zone.group?, zone.content?);
@@ -879,18 +890,13 @@ impl AreaCx {
         let line = Some(slot_line(bar, &frames, index, thickness));
         let others: Vec<PanelId> = others.into_iter().map(|(p, _)| p.clone()).collect();
         match zone.group {
-            Some(group) => {
-                if !self.droppable() {
-                    return None;
-                }
-                Some(DropAt {
-                    group,
-                    side: None,
-                    index: Some(index),
-                    content: zone.content.unwrap_or(bar),
-                    line,
-                })
-            }
+            Some(group) => Some(DropAt {
+                group,
+                side: None,
+                index: Some(index),
+                content: zone.content.unwrap_or(bar),
+                line,
+            }),
             None => {
                 let (neighbor, after) = match others.get(index) {
                     Some(next) => (next.clone(), false),

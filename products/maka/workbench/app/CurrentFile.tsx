@@ -94,6 +94,7 @@ import {
   controlDisabledStyle,
   controlFocusStyle,
   controlHoverStyle,
+  dropdownMotionProps,
   controlStyle,
   floatingStyle,
   layered,
@@ -1793,6 +1794,7 @@ function SourceEditorView(props: {
           align="end"
           offset={4}
           margin={8}
+          {...dropdownMotionProps('bottom', 'end')}
           open={fileMenu()}
           onOpenChange={({ open }) => fileMenu.set(open)}
           popupStyle={{ ...floatingStyle(), minWidth: 166 }}
@@ -2104,6 +2106,7 @@ function SourceEditorView(props: {
         <ContextMenu
           offset={4}
           margin={8}
+          {...dropdownMotionProps()}
           style={{ flex: 1, minHeight: 0 }}
           popupStyle={{ ...floatingStyle(), minWidth: 188 }}
           trigger={
@@ -2219,7 +2222,9 @@ function SourceEditorView(props: {
               <Text style={{ ...captionTextStyle, flex: 1, color: C.text }}>
                 {tr('Find references')}
               </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>⇧F12</Text>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                {keymap.label('shift+f12')}
+              </Text>
             </MenuItem>
             <MenuItem
               onSelect={() => startCommentSelection()}

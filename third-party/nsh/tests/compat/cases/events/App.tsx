@@ -4,6 +4,7 @@
 // the steps after it are that case's.
 import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
+import EventsAuxClick from "./events-aux-click";
 import EventsComposition from "./events-composition";
 import EventsContextMenu from "./events-context-menu";
 import EventsGestures from "./events-gestures";
@@ -19,6 +20,7 @@ import EventsScroll from "./events-scroll";
 import EventsTouch from "./events-touch";
 
 const cases: Record<string, () => JSX.Element> = {
+  "events-aux-click": EventsAuxClick,
   "events-composition": EventsComposition,
   "events-context-menu": EventsContextMenu,
   "events-gestures": EventsGestures,

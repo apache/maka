@@ -12,11 +12,13 @@
 
 use super::*;
 
-/// The view a scroll view keeps in place, where it was in its content.
+/// The view a scroll view keeps in place, where it was in its content before
+/// this commit's layout rounds began.
 pub(super) struct ResizeAnchor {
     view: Key,
     anchor: Key,
     at: f32,
+    applied_by: f32,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -36,7 +38,12 @@ impl<M: TextEngine> Core<M> {
                 }
                 let view = view as Key;
                 let (anchor, at) = self.first_shown(view, offset)?;
-                Some(ResizeAnchor { view, anchor, at })
+                Some(ResizeAnchor {
+                    view,
+                    anchor,
+                    at,
+                    applied_by: 0.0,
+                })
             })
             .collect()
     }
@@ -100,29 +107,42 @@ impl<M: TextEngine> Core<M> {
         Some(y)
     }
 
-    /// Scrolls by as much as the anchors moved in this layout, within the
-    /// content.
-    pub(super) fn keep_resize_anchors(&mut self, anchors: Vec<ResizeAnchor>) {
-        for ResizeAnchor { view, anchor, at } in anchors {
-            let Some(y) = self.content_y(view, anchor).filter(|y| !y.is_nan()) else {
+    /// Scrolls by as much as the anchors moved from their pre-commit positions,
+    /// applying incremental deltas against the live offset so other writes in
+    /// the same commit (such as [`Core::keep_edge_pins`]) stay in sync with
+    /// emitted `ScrollBy` items.
+    pub(super) fn keep_resize_anchors(&mut self, anchors: &mut [ResizeAnchor]) {
+        for entry in anchors {
+            let Some(y) = self
+                .content_y(entry.view, entry.anchor)
+                .filter(|y| !y.is_nan())
+            else {
                 continue;
             };
-            let node = &mut self.nodes[view as usize];
+            let node = &mut self.nodes[entry.view as usize];
             let viewport = node.frame.size.height.0;
             let Some(scroll) = node.scroll.as_deref_mut() else {
                 continue;
             };
             let content = scroll.content.map_or(0.0, |c| c.height.0);
-            let offset = scroll.offset.1;
-            let to = (offset + y - at).min(content - viewport).max(0.0);
-            let by = to - offset;
-            if by.abs() < 0.01 {
+            let current = scroll.offset.1;
+            let want_total = y - entry.at;
+            let want_total = if want_total.abs() < 0.01 {
+                0.0
+            } else {
+                want_total
+            };
+            let desired_delta = want_total - entry.applied_by;
+            let to = (current + desired_delta).min(content - viewport).max(0.0);
+            let delta = to - current;
+            if delta == 0.0 || (entry.applied_by == 0.0 && delta.abs() < 0.01) {
                 continue;
             }
+            entry.applied_by += delta;
             // Reports of the platform follow; what the next commit picks
             // should not wait for them.
             scroll.offset.1 = to;
-            self.ask_outer(view, None, by);
+            self.ask_outer(entry.view, None, delta);
         }
     }
 }

@@ -73,7 +73,7 @@ export function sendReceiptFailure(
       return {
         detail: message(
           options?.isBot
-            ? 'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.'
+            ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
             : 'Not sent. Choose a workspace, then retry.',
         ),
         retryable: true,

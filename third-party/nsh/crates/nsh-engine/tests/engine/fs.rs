@@ -430,6 +430,31 @@ import { writeFile, stat, readdir } from "fs/promises";
 }
 
 #[test]
+fn stat_times_before_the_epoch_are_negative() {
+    let (root, app) = support_dir("before-epoch");
+    // One day (and a half second) before 1970-01-01T00:00:00Z.
+    let before = std::time::UNIX_EPOCH - std::time::Duration::from_millis(86_400_500);
+    let file = std::fs::File::create(app.join("old")).unwrap();
+    file.set_modified(before).unwrap();
+    drop(file);
+    let (_engine, rx) = start(
+        r#"
+import { stat } from "fs/promises";
+(async () => {
+  const info = await stat("old");
+  const ok = info.mtimeMs === -86400500 && info.mtime.getTime() === -86400500;
+  report(ok ? "ok" : `bad ${info.mtimeMs} ${info.mtime.getTime()}`);
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(shown(&rx, "done"), "done ok");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn read_and_write_limits_match_the_reference() {
     let (root, app) = support_dir("limits");
     let big = std::fs::File::create(app.join("over-read-limit")).unwrap();

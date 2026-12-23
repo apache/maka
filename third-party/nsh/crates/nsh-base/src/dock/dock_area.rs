@@ -1122,8 +1122,8 @@ impl AreaCx {
     }
 
     /// The effects that follow the layout: which panels are displayed
-    /// (each edge once, deactivations first), and the zoom ending with its
-    /// group.
+    /// (each edge once, deactivations first), the zoom ending with its
+    /// group, and active tab drags cancelling when the area locks or zooms.
     fn watch(self) {
         effect(move || {
             self.area.with(|_| ());
@@ -1213,6 +1213,14 @@ impl AreaCx {
                 .is_some_and(|node| !self.area.with(|area| area.group(node).is_some()));
             if gone {
                 untracked(|| self.set_zoom(None));
+            }
+        });
+        // Locking or zooming the area cancels any active tab drag.
+        effect(move || {
+            let locked = self.props.locked.get();
+            let zoomed = self.zoomed.get().is_some();
+            if (locked || zoomed) && self.drag.with_untracked(Option::is_some) {
+                untracked(|| self.cancel_drag());
             }
         });
     }

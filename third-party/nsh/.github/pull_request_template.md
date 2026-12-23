@@ -18,6 +18,8 @@ List every public item this pull request adds, changes or removes, grouped by cr
 
 - `nsh`: `List` prop `example?: boolean` — what it does.
 
+For each new item, say which existing API it extends or why none can, the words it shares with its sibling components, and two or three mature projects that do the same ([the shape comes first](../docs/dev/api-naming.md#the-shape-comes-first)).
+
 ## Breaking Changes
 
 Describe any breaking changes introduced by this pull request. If none, remove this section. What apps use (JS exports, elements, props, style keys, Tailwind utilities, their types and behavior) is never broken: see [compatibility](../docs/dev/compatibility.md).

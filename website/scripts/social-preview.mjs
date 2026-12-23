@@ -37,6 +37,7 @@ const types = {
   '.woff2': 'font/woff2',
   '.png': 'image/png',
   '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
   '.svg': 'image/svg+xml',
 };
 
@@ -58,7 +59,7 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 // Social preview frame (1200x630): dark canvas with brand, display headline,
 // and the top slice of the live desktop workbench screenshot.
 const socialOnly = `
-  .eyebrow, .lede, .cta, .fine, .stage-bar, .hero ~ *, footer { display: none !important; }
+  .eyebrow, .lede, .cta, .fine, .stage-bar, .cinema-caption-bar, .cinema-tabs, .hero ~ *, footer { display: none !important; }
   .nav-shell { position: static !important; border-bottom: 0 !important; background: transparent !important; }
   .nav { height: 54px !important; justify-content: center !important; }
   .nav > :not(.brand) { display: none !important; }
@@ -77,8 +78,11 @@ const socialOnly = `
     margin-top: 24px !important;
     max-width: 980px !important;
   }
-  .shot-frame {
+  .shot-frame, .cinema-frame {
     border-radius: 16px 16px 0 0 !important;
+  }
+  .cinema-video::-webkit-media-controls {
+    display: none !important;
   }
 `;
 
@@ -115,7 +119,22 @@ try {
     });
     await page.goto(`${origin}/${locale}/`);
     await page.addStyleTag({ content: socialOnly });
-    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      const video = document.querySelector('.cinema-panel[data-active="true"] video');
+      const poster = video?.getAttribute('poster');
+      if (video && poster) {
+        const img = document.createElement('img');
+        img.src = poster;
+        img.alt = '';
+        img.className = 'cinema-video';
+        await new Promise((resolve) => {
+          img.onload = resolve;
+          img.onerror = resolve;
+        });
+        video.replaceWith(img);
+      }
+    });
     const path = join(social, `social.${locale}.png`);
     await page.screenshot({ path });
     console.log(path);

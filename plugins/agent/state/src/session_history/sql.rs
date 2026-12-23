@@ -984,7 +984,7 @@ pub(crate) fn index_new_fact(
         false
     };
     c.prepare_cached(
-        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,tool_name,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?
     .execute(params![
         ns_id,
@@ -1000,6 +1000,7 @@ pub(crate) fn index_new_fact(
         false,
         record.id.to_string(),
         result_source(&record.fact),
+        fact_tool_name(&record.fact),
         historical,
     ])?;
     *cursor = Some(HistoryBatchCursor {
@@ -1103,7 +1104,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
         false
     };
     c.prepare_cached(
-        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,tool_name,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?
     .execute(params![
         ns_id,
@@ -1119,6 +1120,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
         false,
         record.id.to_string(),
         result_source(&record.fact),
+        fact_tool_name(&record.fact),
         historical,
     ])?;
     Ok(())
@@ -1574,6 +1576,59 @@ pub(super) fn with_source<T>(
         row.ok_or_else(|| invalid("content is not retained by this original queue source"))?;
     read_blob(c, row, reference, consume)
 }
+pub(crate) fn session_has_facts(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM agent_run_specs s
+           JOIN agent_facts f ON f.run=s.run
+           WHERE s.owner=?1 AND s.session=?2
+         )",
+    )?
+    .query_row(params![owner, session], |r| r.get(0))?)
+}
+
+pub(crate) fn history_missing_tail(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM agent_facts f
+           JOIN agent_run_specs s ON s.run=f.run
+           WHERE s.owner=?1 AND s.session=?2
+             AND f.sequence > COALESCE(
+               (SELECT MAX(h.sequence) FROM agent_session_history h
+                JOIN agent_namespaces ns ON ns.id=h.namespace_id
+                WHERE ns.owner=?1 AND ns.session=?2),
+               0
+             )
+         )",
+    )?
+    .query_row(params![owner, session], |r| r.get(0))?)
+}
+
+pub(crate) fn repair_history(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let history = HistoryNamespace {
+        owner: owner.clone(),
+        session: session.to_owned(),
+    };
+    let owner_json = scope_key(&history)?;
+    if !history_missing_tail(c, &owner_json, session)? {
+        return Ok(false);
+    }
+    rebuild(c, &history)?;
+    Ok(true)
+}
+
 pub(super) fn rebuild(
     c: &Connection,
     history: &HistoryNamespace,
@@ -2771,6 +2826,18 @@ pub(super) fn fact_sequence(
     Ok(Some(sequence))
 }
 
+fn fact_tool_name(fact: &Fact) -> Option<&str> {
+    match fact {
+        Fact::ModelObserved {
+            part: maka_agent_facts::model::ModelPart::ToolCall { call },
+            ..
+        } => Some(call.name.as_str()),
+        Fact::Cell {
+            event: maka_agent_facts::cells::CellEvent::ChildPrepared { name, .. },
+        } => Some(name.as_str()),
+        _ => None,
+    }
+}
 fn result_source(fact: &Fact) -> bool {
     matches!(
         fact,
