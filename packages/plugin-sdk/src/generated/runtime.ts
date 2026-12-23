@@ -5024,6 +5024,12 @@ export type MessageOrigin =
       hopCount?: number | null;
     }
   | {
+      kind: 'room_space';
+      roomId: string;
+      spaceId: string;
+      seatId: string;
+    }
+  | {
       kind: 'automation';
       automationId: string;
       title: string;

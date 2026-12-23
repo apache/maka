@@ -838,7 +838,7 @@ impl Owner {
             workers.clone(),
             stop.child_token(),
         ));
-        let owner = Arc::new(Self {
+        let owner = Arc::new_cyclic(|weak| Self {
             helper,
             pricing: resources.pricing,
             activation_budget: resources.budget,
@@ -884,9 +884,10 @@ impl Owner {
             selection_cache: std::sync::Mutex::new(Vec::new()),
             image_generation_cache: std::sync::Mutex::new(None),
             room_avatar_cache: room_avatar::AvatarCache::default(),
-            room_spaces: Arc::new(crate::room_space::RoomSpaceHub::new(
+            room_spaces: Arc::new(crate::room_space::RoomSpaceHub::with_receiver(
                 persistence.store().clone(),
                 persistence.source().deployment,
+                joined_rooms::RoomReceiver(weak.clone()),
             )),
             codex_video_cache: Arc::new(video_view::CodexVideoUploadCache::default()),
             mcp,

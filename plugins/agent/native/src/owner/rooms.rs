@@ -614,6 +614,54 @@ impl Owner {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_room_wake(
+        self: &Arc<Self>,
+        target: &str,
+        input: &Send,
+        message: MessageInput,
+        origin: &MessageOrigin,
+        key: &str,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<PreparedSend, String> {
+        let delivery = input.delivery.unwrap_or(SendDelivery::Steer);
+        let prepare = |delivery, message: MessageInput| {
+            let send = Send {
+                session_id: target.to_owned(),
+                message: message.text.clone(),
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                stage_context: input.stage_context.clone(),
+                backend: None,
+                delivery: Some(delivery),
+                expected_run_id: None,
+                on_complete: input.on_complete,
+                mentions: Vec::new(),
+                reply_to: None,
+            };
+            self.prepare_agent_send(send, message, Some(origin.clone()), key, operation, scope)
+        };
+        if matches!(delivery, SendDelivery::Queue) {
+            return prepare(delivery, message).await;
+        }
+        let admission = prepare(delivery, message.clone()).await?;
+        if matches!(
+            admission,
+            PreparedSend::Returned(SendResult::Rejected {
+                reason: SendRejection::TurnStopped,
+                ..
+            })
+        ) && self
+            .latest_session_run(target)
+            .await?
+            .is_none_or(|view| view.terminal.is_some())
+        {
+            return prepare(SendDelivery::Queue, message).await;
+        }
+        Ok(admission)
+    }
+
     pub(super) async fn send_room(
         self: &Arc<Self>,
         input: Send,
@@ -987,57 +1035,9 @@ impl Owner {
                         };
                     }
                 }
-                let send_for_target = |delivery| Send {
-                    session_id: target.clone(),
-                    message: forwarded.text.clone(),
-                    attachments: Vec::new(),
-                    quotes: Vec::new(),
-                    stage_context: input.stage_context.clone(),
-                    backend: None,
-                    delivery: Some(delivery),
-                    expected_run_id: None,
-                    on_complete: input.on_complete,
-                    mentions: Vec::new(),
-                    reply_to: None,
-                };
-                let mut admission = self
-                    .prepare_agent_send(
-                        send_for_target(effective_delivery),
-                        forwarded.clone(),
-                        Some(origin.clone()),
-                        &key,
-                        operation,
-                        scope,
-                    )
+                let admission = self
+                    .prepare_room_wake(target, &input, forwarded, &origin, &key, operation, scope)
                     .await?;
-                // If default Steer raced with the target Run completing, immediately fall back
-                // to Queue so the finished Agent starts a fresh turn cleanly instead of dropping.
-                if matches!(effective_delivery, SendDelivery::Steer)
-                    && matches!(
-                        admission,
-                        PreparedSend::Returned(SendResult::Rejected {
-                            reason: SendRejection::TurnStopped,
-                            ..
-                        })
-                    )
-                    && self
-                        .latest_session_run(target)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_none_or(|view| view.terminal.is_some())
-                {
-                    admission = self
-                        .prepare_agent_send(
-                            send_for_target(SendDelivery::Queue),
-                            forwarded,
-                            Some(origin.clone()),
-                            &key,
-                            operation,
-                            scope,
-                        )
-                        .await?;
-                }
                 Ok((admission, copies, target_uploads))
             }
             .await;

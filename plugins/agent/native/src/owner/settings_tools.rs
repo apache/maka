@@ -273,7 +273,9 @@ fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
         MessageOrigin::Session { .. } => {
             "Application settings cannot be modified from inter-session messages."
         }
-        MessageOrigin::Room { .. } => "Application settings cannot be modified from Room messages.",
+        MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. } => {
+            "Application settings cannot be modified from Room messages."
+        }
         MessageOrigin::CrossRoot { .. } => {
             "Application settings cannot be modified from cross-root messages."
         }

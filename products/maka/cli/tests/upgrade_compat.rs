@@ -450,6 +450,7 @@ async fn continue_room_invite(
     redeem: bool,
     seed_wake: bool,
     expected_guest_wake_run_id: Option<&str>,
+    expect_space_wake: bool,
 ) -> Option<String> {
     use maka_agent_state::room::{
         RoomStore,
@@ -552,6 +553,11 @@ async fn continue_room_invite(
     let guest_post_id = "compat-guest-agent-post";
     let guest_wake_session = "compat-guest-wake-target";
     let guest_wake_turn = "compat-guest-wake-turn";
+    let space_origin = MessageOrigin::RoomSpace {
+        room_id: room.into(),
+        space_id: "table".into(),
+        seat_id: format!("{member}:{}", worker.principal.actor.as_str()),
+    };
     let seed_guest_agent_wake = || async {
         let (_, guest_author, _, _) = rooms
             .guest_post(
@@ -622,11 +628,14 @@ async fn continue_room_invite(
             submitted_intent: None,
             from_channel: false,
         };
+        let mut space_msg = source_msg.clone();
+        space_msg.message.message_id = "compat-space-wake".into();
+        space_msg.message.origin = Some(space_origin.clone());
         let empty = ContentBlob::json(&json!({})).unwrap();
         let input_blob = ContentBlob::json(&RunInput::Message {
             content: source_msg.message.content.clone(),
             request_fingerprint: None,
-            source_messages: vec![source_msg],
+            source_messages: vec![source_msg, space_msg],
         })
         .unwrap();
         let blob_ref = empty.reference().clone();
@@ -787,6 +796,18 @@ async fn continue_room_invite(
             .await
             .unwrap();
         let wake_input: RunInput = serde_json::from_slice(&wake_bytes).unwrap();
+        if expect_space_wake || expected_guest_wake_run_id.is_none() {
+            let RunInput::Message {
+                source_messages, ..
+            } = &wake_input
+            else {
+                panic!("expected persisted room wake input")
+            };
+            assert_eq!(
+                source_messages[1].message.origin.as_ref(),
+                Some(&space_origin)
+            );
+        }
         let persisted_origin = match wake_input {
             RunInput::Message {
                 source_messages, ..
@@ -1215,6 +1236,8 @@ struct CapsuleManifest {
     room_pre_remote_op: Option<String>,
     #[serde(default)]
     room_guest_wake_run_id: Option<String>,
+    #[serde(default)]
+    room_space_wake: bool,
     preset_id: String,
     memory_id: String,
     memory_body: String,
@@ -4175,7 +4198,7 @@ async fn produce_capsule(
         let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         let room_guest_wake_run_id = if migrations["runtime-rust.sqlite"].contains(&102) {
-            continue_room_invite(&dirs.root, &room_id, true, false, true, None).await
+            continue_room_invite(&dirs.root, &room_id, true, false, true, None, true).await
         } else {
             None
         };
@@ -4196,6 +4219,7 @@ async fn produce_capsule(
             room_id,
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
+            room_space_wake: room_guest_wake_run_id.is_some(),
             room_guest_wake_run_id,
             preset_id,
             memory_id,
@@ -6797,6 +6821,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             true,
             !versions.contains(&103),
             manifest.room_guest_wake_run_id.as_deref(),
+            manifest.room_space_wake,
         )
         .await;
         assert!(

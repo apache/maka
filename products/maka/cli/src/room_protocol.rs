@@ -160,6 +160,7 @@ pub struct JoinResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RoomMemberEvent {
+    SpaceWake(maka_agent_native::room_space::SpaceWake),
     Title(String),
     Revoked,
     Wake {
@@ -1220,7 +1221,7 @@ impl RoomHome {
             }
             Stream::Events { membership_id } => {
                 match rooms.membership(peer, &membership_id).await {
-                    Ok(member) => self.events(peer, v2, member, io).await,
+                    Ok(member) => self.events(peer, v2, &membership_id, member, io).await,
                     Err(error)
                         if matches!(
                             error.underlying(),
@@ -1317,10 +1318,17 @@ impl RoomHome {
         &self,
         peer: &str,
         v2: bool,
+        membership_id: &str,
         member: Membership,
         io: &mut PeerStream,
     ) -> Result<()> {
         const ROUTES_REFRESH: Duration = Duration::from_secs(6 * 3600);
+        let mut wakes = if v2 {
+            self.space_hub()
+                .map(|hub| hub.subscribe_wakes(membership_id))
+        } else {
+            None
+        };
         let stream_guard = v2.then(|| self.grants.enter_v2_stream());
         let mut changes = self.data.subscribe_session(&member.room)?;
         let mut route_changes = self.grants.subscribe();
@@ -1413,6 +1421,15 @@ impl RoomHome {
             tokio::select! {
                 _ = io.writer().stopped() => return Ok(()),
                 change = changes.changed() => change?,
+                wake = async { wakes.as_mut().unwrap().rx.recv().await }, if wakes.is_some() => {
+                    let Some(wake) = wake else { wakes = None; continue };
+                    if member.is_revoked(&self.data).await? {
+                        continue;
+                    }
+                    if self.send_event_and_wait_ack(&member, &mut changes, io, &RoomMemberEvent::SpaceWake(wake)).await? {
+                        return Ok(());
+                    }
+                }
                 changed = route_changes.changed(), if v2 => {
                     if changed.is_ok() {
                         check_routes = true;
