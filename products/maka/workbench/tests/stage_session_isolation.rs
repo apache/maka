@@ -683,10 +683,16 @@ fn pdf_asks_in_the_preview_dialog_and_keeps_the_quote_when_redocked() {
         .unwrap();
     app.type_text("label:Ask about this text…", "Keep this")
         .unwrap();
-    for width in [1200., 720.] {
+    let viewer = pdf_bridge::viewer_id(&app);
+    for (width, pane, seq) in [
+        (1200., "text:Docked workbook", 2),
+        (720., "text:Workbook dialog", 3),
+    ] {
         app.set_viewport(Size::new(px(width), px(900.))).unwrap();
-        pdf_bridge::ready(&mut app);
-        pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 3));
+        app.wait_for(pane).unwrap();
+        assert_eq!(pdf_bridge::viewer_id(&app), viewer);
+        assert!(!app.screen().matches("text:Loading PDF preview…").unwrap());
+        pdf_bridge::post(&mut app, pdf_bridge::selection(1, seq, 3));
         app.wait_for("text:Quoted · shared.pdf · Page 2").unwrap();
         app.wait_for("text:Keep this").unwrap();
     }
