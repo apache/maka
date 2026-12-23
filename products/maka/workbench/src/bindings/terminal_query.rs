@@ -515,7 +515,7 @@ fn find_url(text: &str, at: usize) -> Option<(usize, usize, String)> {
                                 | '\u{2018}'
                                 | '\u{2019}'
                         )
-                        || is_cjk(c)
+                        || (is_cjk(c) && (scheme != "file://" || !c.is_alphanumeric()))
                 })
                 .map_or(text.len(), |e| start + e);
             let url = trim_url_punctuation(&text[start..end]);
@@ -641,16 +641,37 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
     }
     while let Some(last) = raw.chars().next_back() {
         if matches!(last, '.' | ':' | '!' | '?') {
-            end -= last.len_utf8();
             raw = &raw[..raw.len() - last.len_utf8()];
         } else if last == ')' && !raw.contains('(') {
-            end -= 1;
             raw = &raw[..raw.len() - 1];
         } else {
             break;
         }
     }
-    (start, end)
+    (start, start + grep_link_len(raw))
+}
+
+fn grep_link_len(token: &str) -> usize {
+    let positive = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0);
+    for (i, _) in token.match_indices(':') {
+        let Some((line, rest)) = token[i + 1..].split_once(':') else {
+            break;
+        };
+        if !positive(line) {
+            continue;
+        }
+        if !looks_like_file_path(&token[..i]) {
+            break;
+        }
+        let end = i + 1 + line.len();
+        let column = rest.split_once(':').map_or(rest, |(col, _)| col);
+        return if positive(column) {
+            end + 1 + column.len()
+        } else {
+            end
+        };
+    }
+    token.len()
 }
 
 fn find_file_path(
@@ -957,7 +978,17 @@ mod tests {
 
     #[test]
     fn file_links_keep_the_same_path_and_location_across_every_cell() {
+        let (file_uri, local_path) = if cfg!(windows) {
+            ("file:///C:/项目/main.rs", r"C:\项目\main.rs")
+        } else {
+            ("file:///tmp/项目/main.rs", "/tmp/项目/main.rs")
+        };
         for (prefix, path, location, suffix) in [
+            ("", file_uri, ":12:3", "。"),
+            ("", "src/main.rs", ":12", ":fn main() {"),
+            ("", "src/main.rs", ":12", ": fn main() {"),
+            ("", r"C:\src\main.ts", ":12:3", ":const value = 1;"),
+            ("", "src/name:part.rs", ":12:3", ""),
             ("错误：", r"C:\src\中文\main.ts", ":12:3", "。"),
             ("", r"C:\src\demo\报告.txt", ":12:3", ""),
             ("", r"C:\src\[id]\main.ts", ":12:3", ""),
@@ -1010,15 +1041,17 @@ mod tests {
                 link_at(View::Live(&screen), 0, end).is_none(),
                 "after {text}"
             );
-            let expected = if location.is_empty() {
-                (None, None)
-            } else {
-                (Some(12), Some(3))
+            let expected = match location {
+                "" => (None, None),
+                ":12" => (Some(12), None),
+                _ => (Some(12), Some(3)),
             };
+            let target = if path == file_uri { local_path } else { path };
             for col in start..end {
                 let hit = link_at(View::Live(&screen), 0, col)
                     .unwrap_or_else(|| panic!("missing link at {col} in {text}"));
-                assert_eq!(hit.target, path, "column {col} in {text}");
+                assert_eq!(hit.kind, TerminalLinkKind::File);
+                assert_eq!(hit.target, target, "column {col} in {text}");
                 assert_eq!((hit.line, hit.column), expected, "column {col} in {text}");
                 assert_eq!(hit.spans, [(0, start, end)]);
             }
