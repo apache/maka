@@ -377,6 +377,26 @@ fn hidden_shell_cleanup_does_not_unmount_the_command_inspector() {
 }
 
 #[test]
+fn refocusing_during_release_preserves_keyboard_input_without_retry() {
+    let mut app = start(1.0);
+    app.send_host_event("hold-release", true.into()).unwrap();
+    shells(&mut app, 1);
+    app.wait_for("id:terminal-cursor").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:1: Enter reached shell-1").unwrap();
+
+    for _ in 0..2 {
+        app.press_key("ctrl+shift+space").unwrap();
+        click_canvas(&mut app);
+        absent(&app, "text:/already has a connected controller/");
+    }
+    app.press_key("enter").unwrap();
+    absent(&app, "text:2: Enter reached shell-1");
+    app.send_host_event("hold-release", false.into()).unwrap();
+    app.wait_for("text:2: Enter reached shell-1").unwrap();
+}
+
+#[test]
 fn a_refused_shell_recovers_control_via_retry_once_unoccupied() {
     let mut app = start(1.0);
     let leases = calls(&mut app, "acquire");

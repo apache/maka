@@ -79,12 +79,13 @@ const shells = [running, finished, pipe, old];
 let nextShell = 0;
 let nextController = 0;
 let occupied = false;
+let releasing: string | undefined;
 let listOffline = false;
 const starts = signal(0);
 let failStart = false;
 let failedStartReceipt = false;
 const phases = ['list', 'pending', 'recovery', 'start', 'receipt', 'ready'] as const;
-let delayed: (typeof phases)[number] | null = null;
+let delayed: (typeof phases)[number] | 'release' | null = null;
 let failStop = false;
 let cleanupFailure = false;
 let gate: Promise<void> | null = null;
@@ -94,6 +95,11 @@ const pause = (phase: typeof delayed) => {
   gate = new Promise<void>((resolve) => {
     resume = resolve;
   });
+};
+const proceed = () => {
+  delayed = null;
+  resume?.();
+  gate = null;
 };
 const stopped = signal<string[]>([]);
 const page = () => ({
@@ -250,7 +256,8 @@ const host = {
       if (shell.initiator === 'agent') throw new Error('Agent terminal must remain read-only');
       if (shell.result.status === 'starting') throw new Error('Terminal is not ready');
       if (shell.result.status !== 'running') throw new Error('Active PTY is not available');
-      if (occupied) throw new Error('Terminal already has a connected controller');
+      if (occupied || releasing === input.ref)
+        throw new Error('Terminal already has a connected controller');
       const output = {
         mode: 'pty' as const,
         ...ptySize,
@@ -403,6 +410,11 @@ const host = {
             break;
           }
           case 'release':
+            if (delayed === 'release') {
+              releasing = input.target.ref;
+              await gate;
+              releasing = undefined;
+            }
             value = {};
             break;
           default:
@@ -423,6 +435,7 @@ const host = {
 } as unknown as Host;
 
 function Fixture() {
+  fixture.on('hold-release', (hold: boolean) => (hold ? pause('release') : proceed()));
   fixture.on('output', (dataBase64: string) => emitOutput(dataBase64));
   fixture.on('end-output', () => endOutput());
   fixture.on('occupied', (value: boolean) => {
@@ -499,14 +512,7 @@ function Fixture() {
           <View testID="pause" onPress={() => pause(null)}>
             <Text>Pause</Text>
           </View>
-          <View
-            testID="resume"
-            onPress={() => {
-              delayed = null;
-              resume?.();
-              gate = null;
-            }}
-          >
+          <View testID="resume" onPress={proceed}>
             <Text>Go</Text>
           </View>
           <Text>{'Stopped: ' + stopped().join(',')}</Text>
