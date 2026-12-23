@@ -61,6 +61,7 @@ import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
 import {
   hostQuery,
+  watchHost,
   type AgentHistoryChunk,
   type AgentObservation,
   type AgentRoomMessage,
@@ -120,6 +121,7 @@ import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
 import {
+  markHostBotRead,
   markSessionRead,
   botChoices,
   restartHostBot,
@@ -235,6 +237,7 @@ import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
+import { botRows, visibleBotRead, type BotOutbox } from './botTranscript';
 import { SwipeReply } from './SwipeReply';
 import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
@@ -874,7 +877,41 @@ export function ChatScreen(
       },
     });
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
-  const turns = computed(() => groupHistoryTurns(assembleHistoryRows(ctrl.chunks())));
+  const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const botPage = signal<{ generation: number; outbox: BotOutbox }>();
+  effect(() => {
+    const connection = generation();
+    if (
+      connection == null ||
+      !isBot() ||
+      !props.active() ||
+      lifecycle() !== 'active' ||
+      !network().online
+    )
+      return;
+    cleanup(
+      watchHost<BotOutbox>(
+        rootId,
+        connection,
+        crypto.randomUUID(),
+        'watchBotOutbox',
+        { sessionId, tail: true },
+        (outbox) => botPage.set({ generation: connection, outbox }),
+        (cause) => console.warn('Could not watch Baka messages', cause),
+      ),
+    );
+  });
+  const bot = computed(() => {
+    const page = botPage();
+    if (page && page.generation === generation() && page.outbox.sessionId === sessionId)
+      return page;
+  });
+  const historyRows = computed(() => assembleHistoryRows(ctrl.chunks()));
+  const replies = computed(() => {
+    const page = bot();
+    return page && botRows(page.generation, page.outbox.messages);
+  });
+  const turns = computed(() => groupHistoryTurns(historyRows(), replies()));
   const hasMoreBefore = ctrl.hasMoreBefore;
   const transcript = computed<readonly (DisplayTurn | RoomTranscriptRow)[]>(() =>
     ctrl.isRoom()
@@ -902,7 +939,6 @@ export function ChatScreen(
   const quoteLimitReached = () => quotes().length >= quoteLimit;
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
-  const generation = computed(() => activeHostInfo(rootId)?.generation);
   effect(() => {
     generation();
     feedback.clear();
@@ -1735,7 +1771,11 @@ export function ChatScreen(
     }
   });
 
-  const visibleRange = signal<readonly [number, number]>();
+  const visibleRows = signal<readonly { key: string; index: number }[]>([]);
+  const visibleRange = (): readonly [number, number] | undefined => {
+    const rows = visibleRows();
+    if (rows.length) return [rows[0].index, rows.at(-1)!.index];
+  };
   const topReplyKey = computed(() =>
     props.active() && !ctrl.isRoom() ? firstVisibleReplyKey(turns(), visibleRange()) : undefined,
   );
@@ -3086,6 +3126,31 @@ export function ChatScreen(
       });
     });
 
+    let lastBotRead: { generation: number; through: number } | undefined;
+    effect(() => {
+      if (!inlineAvailable() || props.covered || !isBot() || !ctrl.historyLoaded()) return;
+      const page = bot();
+      if (!page || liveFence()?.generation !== page.generation) return;
+      const rows = transcript();
+      const through = visibleBotRead(
+        page.generation,
+        sessionId,
+        page.outbox,
+        visibleRows().filter(({ key, index }) => rows[index]?.key === key),
+      );
+      if (
+        !through ||
+        (lastBotRead?.generation === page.generation && lastBotRead.through >= through)
+      )
+        return;
+      const request = { generation: page.generation, through };
+      lastBotRead = request;
+      void untracked(() => markHostBotRead({ rootId, sessionId, ...request })).catch((cause) => {
+        if (lastBotRead === request) lastBotRead = undefined;
+        console.warn('Could not mark Baka as read', cause);
+      });
+    });
+
     let lastRead: { generation: number; messageId: string } | undefined;
     effect(() => {
       if (
@@ -3094,7 +3159,8 @@ export function ChatScreen(
         ctrl.roomWindow() ||
         !followLatest() ||
         awaySince() !== null ||
-        visibleRange()?.[1] !== transcript().length - 1
+        visibleRows().at(-1)?.index !== transcript().length - 1 ||
+        visibleRows().at(-1)?.key !== transcript().at(-1)?.key
       )
         return;
       const fence = liveFence();
@@ -3807,13 +3873,7 @@ export function ChatScreen(
           viewabilityConfig={{
             viewportInset: { top: transcriptTop(), bottom: transcriptBottom() },
           }}
-          onViewableItemsChange={({ viewableItems }) => {
-            visibleRange.set(
-              viewableItems.length
-                ? [viewableItems[0].index, viewableItems.at(-1)!.index]
-                : undefined,
-            );
-          }}
+          onViewableItemsChange={({ viewableItems }) => visibleRows.set(viewableItems)}
           onLayout={({ bounds }) => {
             readingWidth.set(bounds.size.width - left() - right());
             folded.set(reading.viewportHeight(folded(), bounds.size.height));
@@ -4067,7 +4127,22 @@ export function ChatScreen(
                     else={
                       <If
                         when={(row() as DisplayTurn).goalObjective !== undefined}
-                        else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
+                        else={
+                          <If
+                            when={(row() as DisplayTurn).botText}
+                            else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
+                          >
+                            {(text) => (
+                              <Markdown
+                                markdown={text()}
+                                selectable
+                                options={{ preserveLineBreaks: true }}
+                                styles={{ paragraph: { ...type.body, color: token('foreground') } }}
+                                onLinkPress={({ url }) => onLink(url)}
+                              />
+                            )}
+                          </If>
+                        }
                       >
                         <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
                       </If>
