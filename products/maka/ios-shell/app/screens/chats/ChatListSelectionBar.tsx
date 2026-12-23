@@ -66,7 +66,7 @@ import {
 
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
-function animateEditing() {
+export function animateEditing() {
   if (!reduceMotion())
     LayoutAnimation.configureNext(LayoutAnimation.create(150, 'easeInEaseOut', 'opacity'));
 }
@@ -114,10 +114,19 @@ export function createChatSelection(
     });
   });
 
-  const begin = () => {
+  const begin = (keys?: readonly string[]) => {
     if (!active() || !canBegin()) return false;
-    animateEditing();
-    selected.set(new Map());
+    const initial = new Map<string, Target>();
+    if (keys) {
+      const available = readChoices();
+      for (const key of keys) {
+        const target = available.get(key);
+        if (target) initial.set(key, target);
+      }
+      if (!initial.size) return false;
+    }
+    if (!keys) animateEditing();
+    selected.set(initial);
     return true;
   };
   const done = () => {
