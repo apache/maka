@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { startLiveActivityStore } from './state/liveActivity';
 import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
@@ -600,6 +601,15 @@ function MainTabShell() {
             : ({ name: 'roomInvite', uri: link.uri } as const);
         if (chatsNav.routes().at(-1)?.name === link.target) chatsNav.replace(confirmation);
         else chatsNav.push(confirmation);
+        selectTab(0);
+      });
+    } else if (link.target === 'activity') {
+      openRequest++;
+      untracked(() => {
+        if (isPairingModalOpen()) closeAddComputerFlow();
+        runningOpen.set(false);
+        chatSelection.set(null);
+        chatsNav.popToRoot();
         selectTab(0);
       });
     } else if (link.target === 'chats') selectTab(0);
@@ -1320,6 +1330,7 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  startLiveActivityStore();
   startNotifications();
 
   return (
