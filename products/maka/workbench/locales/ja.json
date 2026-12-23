@@ -2885,6 +2885,7 @@
   "SSH": "SSH",
   "SSH alias or user@host": "SSH エイリアスまたは user@host",
   "SSH target": "SSH 接続先",
+  "SVG preview cannot display embedded or linked images. Showing source.": "SVG プレビューでは埋め込み画像やリンク画像を表示できないため、ソースに切り替えました。",
   "Same directory": "同じディレクトリ",
   "Sandbox": "サンドボックス",
   "Sandbox and approvals": "サンドボックスと承認",

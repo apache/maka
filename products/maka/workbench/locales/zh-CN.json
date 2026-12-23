@@ -2885,6 +2885,7 @@
   "SSH": "SSH",
   "SSH alias or user@host": "SSH 别名或 user@host",
   "SSH target": "SSH 目标",
+  "SVG preview cannot display embedded or linked images. Showing source.": "SVG 预览无法显示内嵌或外部引用的图片，已切换到源码。",
   "Same directory": "当前目录",
   "Sandbox": "沙箱",
   "Sandbox and approvals": "沙箱与审批",

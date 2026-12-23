@@ -562,7 +562,7 @@ export declare class ApplicationHost {
   reloadUi(state: unknown): void;
   markdownLink(target: string): MarkdownLink;
   /** Convert diagram labels to paths locally; NSH keeps its existing SVG loader. */
-  diagramImage(svg: string): Promise<string>;
+  diagramImage(svg: string, rejectOmittedImages?: boolean | null): Promise<string>;
   revealWorkspaceFile(sessionId: string, path: unknown): Promise<void>;
   openWorkspaceFile(sessionId: string, path: unknown): Promise<void>;
   openBrowser(target: string): Promise<void>;

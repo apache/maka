@@ -2885,6 +2885,7 @@
   "SSH": "SSH",
   "SSH alias or user@host": "SSH alias or user@host",
   "SSH target": "SSH target",
+  "SVG preview cannot display embedded or linked images. Showing source.": "SVG preview cannot display embedded or linked images. Showing source.",
   "Same directory": "Same directory",
   "Sandbox": "Sandbox",
   "Sandbox and approvals": "Sandbox and approvals",

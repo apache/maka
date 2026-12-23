@@ -1776,13 +1776,19 @@ impl ApplicationHost {
     }
 
     /// Convert diagram labels to paths locally; NSH keeps its existing SVG loader.
-    pub async fn diagram_image(this: Instance<Self>, svg: String) -> Result<String, String> {
+    pub async fn diagram_image(
+        this: Instance<Self>,
+        svg: String,
+        reject_omitted_images: Option<bool>,
+    ) -> Result<String, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, async move {
-            tokio::task::spawn_blocking(move || diagrams::image(&svg))
-                .await
-                .map_err(|error| format!("Diagram worker failed: {error}"))?
+            tokio::task::spawn_blocking(move || {
+                diagrams::image(&svg, reject_omitted_images.unwrap_or_default())
+            })
+            .await
+            .map_err(|error| format!("Diagram worker failed: {error}"))?
         })
         .await
     }

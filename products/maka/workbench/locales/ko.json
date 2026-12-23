@@ -2885,6 +2885,7 @@
   "SSH": "SSH",
   "SSH alias or user@host": "SSH 별칭 또는 user@host",
   "SSH target": "SSH 대상",
+  "SVG preview cannot display embedded or linked images. Showing source.": "SVG 미리보기에서 포함되거나 연결된 이미지를 표시할 수 없어 소스 코드로 전환했습니다.",
   "Same directory": "같은 디렉터리",
   "Sandbox": "샌드박스",
   "Sandbox and approvals": "샌드박스 및 승인",

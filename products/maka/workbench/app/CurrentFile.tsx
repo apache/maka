@@ -1444,13 +1444,16 @@ function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean })
 }
 
 function SvgPreview(props: { source: () => string; title: string; onOpenSource: () => void }) {
-  const uri = resource(props.source, (svg) => nativeHost.diagramImage(svg));
+  const uri = resource(props.source, (svg) => nativeHost.diagramImage(svg, true));
   const fail = (reason: string) => {
     props.onOpenSource();
     toast.show({
       id: 'current-file.svg',
       tone: 'warning',
-      message: tr('Diagram unavailable: {reason}', { reason }),
+      message:
+        reason === 'svg_image_omitted'
+          ? tr('SVG preview cannot display embedded or linked images. Showing source.')
+          : tr('Diagram unavailable: {reason}', { reason }),
     });
   };
   effect(() => {
