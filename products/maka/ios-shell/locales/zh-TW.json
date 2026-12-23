@@ -1038,5 +1038,10 @@
   "Return to {space}": "返回 {space}",
   "Connection to room space closed.": "與房間空間的連線已中斷。",
   "Room space is disconnected.": "房間空間已中斷連線。",
-  "Community plugin": "社群外掛"
+  "Community plugin": "社群外掛",
+  "Open link": "打開連結",
+  "Join Room…": "加入房間…",
+  "Invite to Room…": "邀請加入房間…",
+  "Invite to Room": "邀請加入房間",
+  "Enter a valid Room invitation link.": "請輸入有效的房間邀請連結。"
 }

@@ -26,6 +26,7 @@ import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
 import { refreshJoinedRooms, type JoinedRoom } from '../../state/sessions';
+import { roomInviteAction } from '../../state/roomInvite';
 
 type Invitation = {
   uri: string;
@@ -101,35 +102,10 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
   const work = settingsWork(rootId, props.active);
   const rpc = settingsRpc(rootId, work.writeGeneration);
   const preview = resource(() => rpc.query('agent', 'previewRoomInvite', { uri }));
-  let routeRefreshStarted = false;
+  const action = () => roomInviteAction(preview(), name());
   effect(() => {
     const room = preview();
-    if (!room?.sessionId || !room.membershipId || !props.active()) return;
-    if (room.needsRouteRefresh) {
-      if (routeRefreshStarted) return;
-      routeRefreshStarted = true;
-      props.busy(true);
-      void work
-        .run(async () => {
-          const joined = await rpc.mutate('agent', 'joinRoom', {
-            uri,
-            name: name().trim() || room.hostName || 'iOS',
-          });
-          void refreshJoinedRooms(rootId);
-          if (work.canWrite())
-            props.open({
-              rootId,
-              title: room.title,
-              hostName: room.hostName,
-              mode: room.mode,
-              ...joined,
-            });
-        })
-        .finally(() => {
-          props.busy(false);
-        });
-      return;
-    }
+    if (!room?.sessionId || !room.membershipId || !props.active() || action() !== 'open') return;
     props.open({
       rootId,
       title: room.title,
@@ -141,21 +117,27 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
   });
   const join = async () => {
     const room = preview();
-    if (!room || !name().trim()) return;
+    if (!room || action() !== 'confirm' || work.busy()) return;
     props.busy(true);
-    await work.run(async () => {
-      const joined = await rpc.mutate('agent', 'joinRoom', { uri, name: name().trim() });
-      void refreshJoinedRooms(rootId);
-      if (work.canWrite())
-        props.open({
-          rootId,
-          title: room.title,
-          hostName: room.hostName,
-          mode: room.mode,
-          ...joined,
+    try {
+      await work.run(async () => {
+        const joined = await rpc.mutate('agent', 'joinRoom', {
+          uri,
+          name: name().trim() || room.hostName || 'iOS',
         });
-    });
-    props.busy(false);
+        void refreshJoinedRooms(rootId);
+        if (work.canWrite())
+          props.open({
+            rootId,
+            title: room.title,
+            hostName: room.hostName,
+            mode: room.mode,
+            ...joined,
+          });
+      });
+    } finally {
+      props.busy(false);
+    }
   };
   return (
     <View>
@@ -203,7 +185,7 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
             <View style={{ paddingHorizontal: spacing.pageX }}>
               <ActionButton
                 title={tr('Join Room')}
-                disabled={!name().trim() || work.busy() || !!room().sessionId}
+                disabled={action() !== 'confirm' || work.busy()}
                 onPress={() => void join()}
               />
             </View>

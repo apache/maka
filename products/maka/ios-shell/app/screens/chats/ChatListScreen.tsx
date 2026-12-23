@@ -43,13 +43,14 @@ import {
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { AlertDialog, ContextMenu, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
+import { AlertDialog, ContextMenu, Input, MenuButton, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
   connectedHosts,
   directoryStatus,
+  handleIncomingUrl,
   hasOfflineMirror,
   hostListStatus,
   hostStatusKind,
@@ -63,6 +64,7 @@ import {
   selectedScopeRootId,
   selectScope,
 } from '../../state/hostPool';
+import { parseRoomInviteUri } from '../../state/roomInvite';
 import { hapticSelection } from '../../state/preferences';
 import {
   changeSessionArchive,
@@ -994,6 +996,40 @@ export function ChatListScreen(props: {
           },
         ],
   );
+  const openJoinRoom = async () => {
+    const { action, value } = await AlertDialog.show({
+      title: tr('Join Room'),
+      input: { placeholder: tr('Paste invitation link') },
+      actions: [
+        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+        { id: 'preview', label: tr('Open link') },
+      ],
+    });
+    if (action !== 'preview' || !props.active()) return;
+    const uri = parseRoomInviteUri(value ?? '');
+    if (!uri) return showToast(tr('Enter a valid Room invitation link.'));
+    handleIncomingUrl(uri);
+  };
+  const moreItems = () => [
+    {
+      id: 'select',
+      label: tr('Select Chats'),
+      icon: 'checkmark.circle',
+      disabled: !selection.canBegin(),
+    },
+    {
+      id: 'archive',
+      label: showingArchivedSessions() ? tr('Show active chats') : tr('Show archived chats'),
+    },
+    { id: 'add-computer', label: tr('Add Computer…') },
+    { id: 'join-room', label: tr('Join Room…'), icon: 'person.2.badge.plus' },
+  ];
+  const selectMore = (id: string) => {
+    if (id === 'select') beginSelection();
+    else if (id === 'archive') setShowingArchivedSessions(!showingArchivedSessions());
+    else if (id === 'add-computer') openAddComputerFlow();
+    else if (id === 'join-room') void openJoinRoom();
+  };
   const headerRightItems = computed(() => {
     if (selection.editing())
       return [
@@ -1005,7 +1041,6 @@ export function ChatListScreen(props: {
           onPress: selection.done,
         },
       ];
-    const archived = showingArchivedSessions();
     return [
       {
         key: 'compose',
@@ -1021,22 +1056,12 @@ export function ChatListScreen(props: {
         transitionId: 'chats-overflow',
         symbol: 'ellipsis.circle',
         label: tr('More'),
-        menu: [
-          {
-            label: tr('Select Chats'),
-            symbol: 'checkmark.circle',
-            disabled: !selection.canBegin(),
-            onSelect: beginSelection,
-          },
-          {
-            label: archived ? tr('Show active chats') : tr('Show archived chats'),
-            onSelect: () => setShowingArchivedSessions(!archived),
-          },
-          {
-            label: tr('Add Computer…'),
-            onSelect: openAddComputerFlow,
-          },
-        ],
+        menu: moreItems().map(({ id, label, icon, disabled }) => ({
+          label,
+          symbol: icon,
+          disabled,
+          onSelect: () => selectMore(id),
+        })),
       },
     ];
   });
@@ -1100,6 +1125,24 @@ export function ChatListScreen(props: {
                 >
                   <Icon name="compose" color={token('primary')} size={20} />
                 </View>
+              </If>
+              <If when={!selection.editing()}>
+                <MenuButton
+                  accessibilityLabel={tr('More')}
+                  items={moreItems().filter((item) => item.id !== 'select')}
+                  onSelect={({ id }) => selectMore(id)}
+                >
+                  <View
+                    style={{
+                      minHeight: 44,
+                      minWidth: 44,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Icon name="more" color={token('primary')} size={20} />
+                  </View>
+                </MenuButton>
               </If>
             </View>
           }

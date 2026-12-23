@@ -1038,5 +1038,10 @@
   "Return to {space}": "返回 {space}",
   "Connection to room space closed.": "与房间空间的连接已断开。",
   "Room space is disconnected.": "房间空间已断开连接。",
-  "Community plugin": "社区插件"
+  "Community plugin": "社区插件",
+  "Open link": "打开链接",
+  "Join Room…": "加入房间…",
+  "Invite to Room…": "邀请加入房间…",
+  "Invite to Room": "邀请加入房间",
+  "Enter a valid Room invitation link.": "请输入有效的房间邀请链接。"
 }

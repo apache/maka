@@ -1641,7 +1641,7 @@ export function ChatScreen(
     }
   };
 
-  const detailsOpen = signal(false);
+  const detailsOpen = signal<'info' | 'invites' | null>(null);
   const roomSpace = useRoomSpaceLayout({
     rootId,
     sessionId,
@@ -1707,19 +1707,19 @@ export function ChatScreen(
       icon: 'laptopcomputer',
     };
   };
-  const openDetails = () => {
-    if (!props.active()) return;
+  const openDetails = (section: 'info' | 'invites' = 'info') => {
+    if (!props.active() || detailsOpen()) return;
     closeSearch();
     closeThinking();
     inputRef?.blur();
-    detailsOpen.set(true);
+    detailsOpen.set(section);
     if (!ctrl.isRoom()) void ctrl.refreshDetails();
   };
   effect(() => {
     if (!props.active() || isPairingModalOpen() || dictation.active() || codeBlockOpen())
       closeSearch();
     if (!props.active()) {
-      detailsOpen.set(false);
+      detailsOpen.set(null);
       tocOpen.set(false);
     }
   });
@@ -2582,6 +2582,12 @@ export function ChatScreen(
         ...(ctrl.isRoom()
           ? [
               { id: 'room-spaces', label: tr('Room spaces'), icon: 'square.grid.2x2' },
+              {
+                id: 'invite-room',
+                label: tr('Invite to Room…'),
+                icon: 'person.badge.plus',
+                disabled: generation() === undefined || session().archived,
+              },
               { id: 'usage', label: tr('Room info'), icon: 'info.circle' },
             ]
           : [
@@ -2639,6 +2645,10 @@ export function ChatScreen(
       case 'room-spaces':
         if (ctrl.isRoom()) roomSpace.openSpaces();
         return;
+      case 'invite-room':
+        if (ctrl.isRoom() && generation() !== undefined && !session().archived)
+          openDetails('invites');
+        return;
       case 'usage':
         return openDetails();
       case 'message-details':
@@ -2687,7 +2697,7 @@ export function ChatScreen(
                     key: 'info',
                     symbol: 'info.circle',
                     label: tr('Room info'),
-                    onPress: openDetails,
+                    onPress: () => openDetails(),
                   },
                 ]
               : showChatFilesEntry({ isRoom: false, isBot: isBot() }).headerButton
@@ -3061,7 +3071,7 @@ export function ChatScreen(
     const jumpTo = async (key: string, page = false) => {
       if (ctrl.isRoom()) openedTranscript = true;
       closeSearch();
-      detailsOpen.set(false);
+      detailsOpen.set(null);
       tocOpen.set(false);
       pagingDrag = undefined;
       const find = () => transcript().findIndex((item) => item.key === key);
@@ -4556,7 +4566,7 @@ export function ChatScreen(
                   width={usageWidth()}
                   limit={usageWindow()}
                   metrics={contextMetrics()}
-                  onPress={openDetails}
+                  onPress={() => openDetails()}
                 />
               </If>
 
@@ -4881,16 +4891,17 @@ export function ChatScreen(
           <RoomInfoSheet
             ctrl={ctrl}
             item={props.item}
-            onClose={() => detailsOpen.set(false)}
+            invitesOnly={detailsOpen() === 'invites'}
+            onClose={() => detailsOpen.set(null)}
             onJump={(id) => void jumpTo(id)}
             onFiles={() => {
-              detailsOpen.set(false);
+              detailsOpen.set(null);
               openFiles();
             }}
           />
         </If>
         <If when={detailsOpen() && props.active() && !ctrl.isRoom()}>
-          <ConversationSheet title={tr('Usage & Details')} onClose={() => detailsOpen.set(false)}>
+          <ConversationSheet title={tr('Usage & Details')} onClose={() => detailsOpen.set(null)}>
             <Scroll
               contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
               testID="chat-details-scroll"

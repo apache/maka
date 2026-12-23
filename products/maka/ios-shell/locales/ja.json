@@ -1038,5 +1038,10 @@
   "Return to {space}": "{space} に戻る",
   "Connection to room space closed.": "ルームスペースへの接続が切断されました。",
   "Room space is disconnected.": "ルームスペースは切断されています。",
-  "Community plugin": "コミュニティプラグイン"
+  "Community plugin": "コミュニティプラグイン",
+  "Open link": "リンクを開く",
+  "Join Room…": "ルームに参加…",
+  "Invite to Room…": "ルームに招待…",
+  "Invite to Room": "ルームに招待",
+  "Enter a valid Room invitation link.": "有効なルームの招待リンクを入力してください。"
 }

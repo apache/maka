@@ -1038,5 +1038,10 @@
   "Return to {space}": "Voltar para {space}",
   "Connection to room space closed.": "A conexão com o espaço da sala foi encerrada.",
   "Room space is disconnected.": "O espaço da sala está desconectado.",
-  "Community plugin": "Plugin da comunidade"
+  "Community plugin": "Plugin da comunidade",
+  "Open link": "Abrir link",
+  "Join Room…": "Entrar na sala…",
+  "Invite to Room…": "Convidar para a sala…",
+  "Invite to Room": "Convidar para a sala",
+  "Enter a valid Room invitation link.": "Insira um link de convite válido para a sala."
 }

@@ -1038,5 +1038,10 @@
   "Return to {space}": "Return to {space}",
   "Connection to room space closed.": "Connection to room space closed.",
   "Room space is disconnected.": "Room space is disconnected.",
-  "Community plugin": "Community plugin"
+  "Community plugin": "Community plugin",
+  "Open link": "Open link",
+  "Join Room…": "Join Room…",
+  "Invite to Room…": "Invite to Room…",
+  "Invite to Room": "Invite to Room",
+  "Enter a valid Room invitation link.": "Enter a valid Room invitation link."
 }

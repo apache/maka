@@ -1038,5 +1038,10 @@
   "Return to {space}": "Zurück zu {space}",
   "Connection to room space closed.": "Verbindung zum Raum-Space wurde getrennt.",
   "Room space is disconnected.": "Raum-Space ist getrennt.",
-  "Community plugin": "Community-Plugin"
+  "Community plugin": "Community-Plugin",
+  "Open link": "Link öffnen",
+  "Join Room…": "Raum beitreten…",
+  "Invite to Room…": "In Raum einladen…",
+  "Invite to Room": "In Raum einladen",
+  "Enter a valid Room invitation link.": "Gib einen gültigen Einladungslink für einen Raum ein."
 }

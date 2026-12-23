@@ -1038,5 +1038,10 @@
   "Return to {space}": "Вернуться в {space}",
   "Connection to room space closed.": "Соединение с пространством комнаты закрыто.",
   "Room space is disconnected.": "Пространство комнаты отключено.",
-  "Community plugin": "Плагин сообщества"
+  "Community plugin": "Плагин сообщества",
+  "Open link": "Открыть ссылку",
+  "Join Room…": "Войти в комнату…",
+  "Invite to Room…": "Пригласить в комнату…",
+  "Invite to Room": "Пригласить в комнату",
+  "Enter a valid Room invitation link.": "Введите действительную ссылку-приглашение в комнату."
 }
