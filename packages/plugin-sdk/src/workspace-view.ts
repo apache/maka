@@ -131,6 +131,7 @@ export interface WorkspaceViewInput {
   ): boolean;
   readonly surface: 'pane' | 'overlays';
   readonly docked: boolean;
+  readonly sidebarDocked?: boolean;
   report(reason: unknown): void;
   attach(handle: WorkspaceViewHandle): void;
 }

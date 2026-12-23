@@ -19,16 +19,18 @@
 
 import { cleanup, effect, signal, type ViewRef } from 'nsh';
 import { iosAttachments } from 'maka/host';
-import { activeHostInfo } from '../../state/hostPool';
-
-export function dragScope(root: string, session: string) {
-  const generation = activeHostInfo(root)?.generation;
-  return generation === undefined ? undefined : JSON.stringify([root, session, generation]);
-}
-
 type Interaction =
   | { scope: string; key: string; event?: (key: string) => void }
   | { image: string };
+
+function reportDragError(cause: unknown) {
+  console.warn('Could not update chat drag interaction', cause);
+}
+
+async function installDrag(view: ViewRef, item: Interaction) {
+  if ('image' in item) return iosAttachments.imageDrag(view, item.image);
+  return iosAttachments.referenceDrag(view, item.scope, item.key, item.event);
+}
 
 export function chatDrag(binding: () => Interaction | undefined) {
   const mounted = signal<ViewRef>();
@@ -37,9 +39,10 @@ export function chatDrag(binding: () => Interaction | undefined) {
     if (!view) return;
     const item = binding();
     if (!item) return;
-    if ('image' in item) void iosAttachments.imageDrag(view, item.image);
-    else void iosAttachments.referenceDrag(view, item.scope, item.key, item.event);
-    cleanup(() => void iosAttachments.referenceDrag(view, '', '', undefined));
+    cleanup(
+      () => void iosAttachments.referenceDrag(view, '', '', undefined).catch(reportDragError),
+    );
+    void installDrag(view, item).catch(reportDragError);
   });
   return (view: ViewRef) => mounted.set(view);
 }

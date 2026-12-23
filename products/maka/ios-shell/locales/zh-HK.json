@@ -149,5 +149,6 @@
   "All installed room plugins are mounted in this room.": "所有已安裝的房間插件均已掛載到此房間。",
   "Add to room": "加入到房間",
   "Connection to room space closed.": "與房間空間的連線已斷開。",
-  "Room space is disconnected.": "房間空間已斷開連線。"
+  "Room space is disconnected.": "房間空間已斷開連線。",
+  "Awaiting form": "等待填寫表格"
 }

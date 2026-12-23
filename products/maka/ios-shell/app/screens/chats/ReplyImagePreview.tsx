@@ -38,7 +38,7 @@ export function ReplyImagePreview(props: {
   const image = signal<{ url: string; png: Blob; aspect: number; accessible: string } | null>(null);
   const width = signal(0);
   const zoomed = signal(false);
-  const phase = signal<'loading' | 'ready' | 'copying' | 'sharing' | 'shareFailed'>('loading');
+  const phase = signal<'idle' | 'copying' | 'sharing' | 'shareFailed'>('idle');
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -77,7 +77,9 @@ export function ReplyImagePreview(props: {
   };
   void render();
 
-  const ready = () => alive && (phase() === 'ready' || phase() === 'shareFailed');
+  // Exports read the rendered PNG, not the preview view's decoded pixels.
+  const ready = () =>
+    alive && image() !== null && (phase() === 'idle' || phase() === 'shareFailed');
   const drag = chatDrag(() => {
     const current = image();
     if (current && ready()) return { image: current.url };
@@ -88,7 +90,7 @@ export function ReplyImagePreview(props: {
     phase.set('sharing');
     try {
       await iosAttachments.share(current.url, 'reply.png');
-      if (alive) phase.set('ready');
+      if (alive) phase.set('idle');
     } catch {
       if (alive) phase.set('shareFailed');
     }
@@ -162,9 +164,6 @@ export function ReplyImagePreview(props: {
                     width: Math.min(width(), replyImageWidth),
                     height: Math.min(width(), replyImageWidth) * preview().aspect,
                     objectFit: 'contain',
-                  }}
-                  onLoad={() => {
-                    if (phase() === 'loading') phase.set('ready');
                   }}
                   onError={() => finish(tr('Could not load image'))}
                 />

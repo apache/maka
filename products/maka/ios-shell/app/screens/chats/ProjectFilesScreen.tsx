@@ -35,7 +35,7 @@ import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { listHostFiles, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { BannerNotice, EmptyState, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
-import { chatDrag, dragScope } from './chatDrag';
+import { chatDrag } from './chatDrag';
 
 function statusBadgeProps(status: ParsedDiffFile['status']): {
   letter: string;
@@ -56,6 +56,7 @@ function statusBadgeProps(status: ParsedDiffFile['status']): {
 
 export function ProjectFilesScreen(props: {
   item: ScopedSession;
+  fileDragScope: () => string | undefined;
   onBack: () => void;
   onOpenDiff: (file: ParsedDiffFile) => void;
   onQuotedBackToChat: () => void;
@@ -431,12 +432,14 @@ export function ProjectFilesScreen(props: {
                   {(entry, index) => {
                     const isFile = () => entry().kind !== 'directory';
                     const drag = chatDrag(() => {
-                      const scope = dragScope(rootId, sessionId);
-                      if (scope && isFile() && canQuote && !limitReached())
+                      const scope = props.fileDragScope();
+                      if (scope && isFile())
                         return {
                           scope,
                           key: 'file:' + entry().path,
-                          event: props.onQuotedBackToChat,
+                          event: () => {
+                            if (props.fileDragScope() === scope) props.onQuotedBackToChat();
+                          },
                         };
                     });
                     return (
