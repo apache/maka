@@ -146,6 +146,7 @@ import {
   ScreenHeader,
   StatusDot,
 } from '../../ui';
+import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 
 import { conversationImage, createAttachmentPreview } from '../../state/attachmentPreview';
 import {
@@ -581,11 +582,7 @@ function CollapsibleActivity(props: {
             </If>
           </If>
           <If when={canExpand()}>
-            <Icon
-              name={expanded() ? 'chevronDown' : 'chevronRight'}
-              color={token('tertiary-foreground')}
-              size={13}
-            />
+            <DisclosureSymbol expanded={expanded()} />
           </If>
         </View>
 
@@ -3916,6 +3913,7 @@ export function ChatScreen(
           keyExtractor={(item) => item.key}
           estimatedItemSize={100}
           style={{ flex: 1 }}
+          keyboardDismissMode="on-drag"
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={
             !selection.active() && followLatest() ? { autoscrollToBottomThreshold: 64 } : {}

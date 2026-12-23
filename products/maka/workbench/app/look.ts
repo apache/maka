@@ -205,10 +205,10 @@ export const presetLooks: Record<LookId, Look> = {
       'muted-foreground': '#5f6772',
     },
     {
-      background: '#181b20',
+      background: '#111418',
       foreground: '#eef1f5',
       primary: '#6cbcf0',
-      card: '#0f1215',
+      card: '#1b1e22',
       border: '#2b3037',
       'muted-foreground': '#8e97a2',
     },
@@ -634,9 +634,6 @@ export type LookTokens = {
 // A look's colors are never changed in place, so each set is derived once however many views
 // read it: the window, the theme preview and the editor's rows during a drag.
 const derived = new Map<string, WeakMap<LookColors, LookTokens>>();
-/** The tokens of one appearance's colors, with the contrast and button fill `look` chooses. Regions
- * follow whether its background is dark: the content sits on `background` in a light window, on
- * `surface` in a dark one. The sidebar is the picked `card`, else the step below the content. */
 export function lookTokens(colors: LookColors, look?: Look): LookTokens {
   const high = !!look && lookChoice(look, 'contrast') === 'high';
   const fill = look ? lookChoice(look, 'button-fill') : 'ink';
@@ -663,20 +660,25 @@ function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): Look
       ? readable(colors.border, content, contrast(mix(content, text, 0.55), content))
       : colors.border;
   // A picked border may be as strong as the text; the fills a step up keep to the derived tone.
-  const pressed = mix(content, text, dark ? 0.13 : 0.14);
-  const below = dark ? mix(content, '#000000', 0.16) : mix(content, text, 0.04);
-  const tones = dark
-    ? { background: below, surface: content, raised: mix(content, text, 0.06) }
-    : { background: content, surface: below, raised: mix(content, text, 0.08) };
+  const whiteOverlay = (opacity: number) =>
+    content.replace(/[0-9a-f]{2}/gi, (hex) => {
+      const channel = Number.parseInt(hex, 16);
+      return Math.round(channel + (255 - channel) * opacity)
+        .toString(16)
+        .padStart(2, '0');
+    });
+  const surface = dark ? whiteOverlay(0.055) : mix(content, text, 0.04);
   return {
-    ...tones,
-    sidebar: colors.card ?? below,
+    background: content,
+    sidebar: colors.card ?? (dark ? whiteOverlay(0.04) : surface),
+    surface,
+    raised: dark ? whiteOverlay(0.08) : mix(content, text, 0.08),
     // The ink at an opacity, as the default's lines are, unless a border was picked.
     line: border ?? `${text}${high ? '8c' : dark ? '1c' : '17'}`,
     lineSoft: border
       ? mix(content, border, high ? 0.85 : 0.6)
       : `${text}${high ? '4d' : dark ? '12' : '0f'}`,
-    pressed,
+    pressed: dark ? whiteOverlay(0.12) : mix(content, text, 0.14),
     text,
     secondary: mix(text, muted, 0.5),
     muted,

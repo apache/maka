@@ -38,6 +38,7 @@ import {
   type AgentBackendPreference,
   type AgentProject,
   type AgentSession,
+  type AgentHistoryPage,
   type ServiceMethods,
   type AgentSessionPage,
   type AgentWorkspaceSelection,
@@ -54,6 +55,7 @@ import {
   showToast,
 } from './hostPool';
 import { tr } from '../locale';
+import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
 import { hapticNotification, hapticSelection } from './preferences';
 import {
   catalogInput,
@@ -1237,6 +1239,31 @@ export async function refreshJoinedRooms(rootId: string) {
 export type RoomState = ServiceMethods['agent']['roomState']['output'];
 export type RoomMember = RoomState['members'][number];
 export type RoomAction = ServiceMethods['agent']['roomManage']['input']['action'];
+
+export function previewGeneration({ rootId, session }: ScopedSession) {
+  const host = activeHostInfo(rootId);
+  const generation = previewHostGeneration(
+    session.incognito,
+    host && hasAgentEndpoint(host) ? host.generation : undefined,
+  );
+  if (generation === undefined) return;
+  return previewCatalogGeneration(generation, sessionsByHost()[rootId]?.snapshot?.generation);
+}
+
+export function readPreview(item: ScopedSession, generation: number) {
+  return hostQuery<AgentHistoryPage>(
+    'agent',
+    'history',
+    {
+      sessionId: item.session.id,
+      position: { kind: 'tail' },
+      includeThinking: false,
+      view: 'chat',
+    },
+    item.rootId,
+    generation,
+  );
+}
 
 export function readRoom(rootId: string, sessionId: string) {
   return hostQuery<RoomState>('agent', 'roomState', { sessionId }, rootId);
