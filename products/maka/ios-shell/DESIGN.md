@@ -45,7 +45,7 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | --- | --- |
 | Tabs and running chats | UIKit owns selection, scroll minimization, push and interactive pop, including cancellation. Keep the accessory mounted while navigating. Let system motion preferences govern these transitions. |
 | File and diff selection | VoiceOver uses the same checkmarks, range highlight and quote bar as taps and keyboard. Update in place without extra motion, including with Reduce Motion. UIKit owns context menu transitions. |
-| Chat drags | UIKit owns lift, cancellation, drop and Reduce Motion. Drag from the reply header, not selectable text. A lifted file returns to chat; only a drop adds a quote. Keep menu, tap and share actions available. |
+| Chat drags | UIKit owns lift, cancellation, drop and Reduce Motion. Drag from the reply header, not selectable text. In the file browser, long press opens the file menu without navigating. Keep selections across folders and return to chat only after quoting. Keep menu, tap and share actions available. |
 | Running chat actions | A single chat opens directly. For multiple chats, the body opens a native, expandable sheet from the pill; the trailing button opens the first chat. Use native dismissal or Close, with system reduced motion. Press feedback without a glass overlay; update the status, count and rows in place. |
 | New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |

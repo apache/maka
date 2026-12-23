@@ -66,10 +66,8 @@ import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbenc
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuotes,
-  appendFileQuote,
   appendSideLink,
   assembleHistoryRows,
-  formatFilePath,
   isCompleteHistoryRow,
   backendKey,
   displayModelKey,
@@ -1822,20 +1820,7 @@ export function ChatScreen(
       event(key: string) {
         const current = () => referenceScope() === scope;
         if (!current()) return;
-        if (key.startsWith('file:')) {
-          if (
-            appendFileQuote(
-              rootId,
-              sessionId,
-              formatFilePath(Buffer.from(key.slice('file:'.length), 'base64')),
-              1,
-            )
-          )
-            hapticSelection();
-          return;
-        }
-        const id = key.slice('message:'.length);
-        const turn = turns().find((turn) => turn.key === id);
+        const turn = turns().find((turn) => turn.key === key);
         if (turn && selection.candidate(turn)?.quotable) void addReplies([turn], current);
       },
     };
@@ -2290,7 +2275,7 @@ export function ChatScreen(
     });
     const drag = chatDrag(() => {
       const scope = referenceScope();
-      if (scope && candidate()?.quotable) return { scope, key: 'message:' + props.turn.key };
+      if (scope && candidate()?.quotable) return { scope, key: props.turn.key };
     });
     const select = () => startSelecting(props.turn);
     const hasReply = () =>
