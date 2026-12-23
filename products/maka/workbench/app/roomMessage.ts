@@ -472,7 +472,7 @@ function isBlockquoteLine(line: string): boolean {
 
 function escapeQuoteLabel(label: string): string {
   return label.replace(/[\\`*_~$\[]/g, (ch, offset: number, text: string) => {
-    // Keep underscores inside words (for example Q4_report.pdf) literal so search still finds them.
+    // Keep underscores inside ASCII words (for example Q4_report.pdf) literal.
     if (
       ch === '_' &&
       /[A-Za-z0-9]/.test(text[offset - 1] ?? '') &&
@@ -484,8 +484,24 @@ function escapeQuoteLabel(label: string): string {
   });
 }
 
+function codeSpanQuoteLabel(label: string): string {
+  let maxRun = 0;
+  for (const run of label.match(/`+/g) ?? []) {
+    maxRun = Math.max(maxRun, run.length);
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const pad = label.startsWith('`') || label.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${label}${pad}${fence}`;
+}
+
+function formatQuoteLabel(label: string): string {
+  if (escapeQuoteLabel(label) === label) return label;
+  // A code span keeps the literal filename contiguous in stored text so Room search can find it.
+  return codeSpanQuoteLabel(label);
+}
+
 export function formatRoomQuote(quote: QuoteRef): string {
-  const header = quote.label ? `> **${escapeQuoteLabel(quote.label)}**\n` : '';
+  const header = quote.label ? `> **${formatQuoteLabel(quote.label)}**\n` : '';
   const body = quote.text
     .split(/\r?\n/)
     .map((line) => `> ${line}`)
@@ -578,12 +594,38 @@ export function formatRoomLatency(rttMs: number): string {
   return rounded < 1 ? '<1 ms' : `${rounded} ms`;
 }
 
+const GENERATED_QUOTE_LABEL_RE = /^(\s*>\s*\*\*)(`+)(.*?)\2(\*\*.*)$/;
+
 export function formatRoomPreviewText(text: string): string {
-  return text
+  let open = '\uE000';
+  let close = '\uE001';
+  while (text.includes(open) || text.includes(close)) {
+    open += '\uE000';
+    close += '\uE001';
+  }
+  const labels: string[] = [];
+  const encoded = text
+    .split('\n')
+    .map((line) => {
+      const match = GENERATED_QUOTE_LABEL_RE.exec(line);
+      if (!match) return line;
+      let label = match[3]!;
+      if (label.length >= 2 && label.startsWith(' ') && label.endsWith(' ') && /[^ ]/.test(label)) {
+        label = label.slice(1, -1);
+      }
+      const token = `${open}${labels.length}${close}`;
+      labels.push(label);
+      return `${match[1]!}${token}${match[4]!}`;
+    })
+    .join('\n')
     .replace(MARKDOWN_LINK_RE, (_, label: string) => label.replace(/\\([\[\]\\])/g, '$1'))
-    .replace(/\\([\\`*_{}\[\]()#+\-.!|>~$])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
+  let out = encoded;
+  for (let i = 0; i < labels.length; i += 1) {
+    out = out.replaceAll(`${open}${i}${close}`, labels[i]!);
+  }
+  return out;
 }
 
 export type RoomInlineSegment =

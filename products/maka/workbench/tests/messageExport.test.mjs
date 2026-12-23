@@ -220,6 +220,18 @@ test('exports keep inline code backslashes and math TeX intact when escapes are 
   assert.ok(markdownToPlainText(md).includes('a\\.b'));
 });
 
+test('exports treat one backslash before a code opener as escaped and two as a literal backslash', () => {
+  const one = 'Regex: \\`a\\.b`';
+  const two = 'Regex: \\\\`a\\.b`';
+  const htmlOne = buildMessageExportHtml([{ role: 'user', author: 'You', markdown: one }]);
+  const htmlTwo = buildMessageExportHtml([{ role: 'user', author: 'You', markdown: two }]);
+  assert.ok(!htmlOne.includes('<code>'));
+  assert.ok(htmlOne.includes('`a.b`'));
+  assert.ok(htmlTwo.includes('\\<code>a\\.b</code>'));
+  assert.ok(markdownToPlainText(one).includes('`a.b`'));
+  assert.ok(markdownToPlainText(two).includes('\\a\\.b'));
+});
+
 test('exports preserve spaced asterisks alongside emphasis', () => {
   const text = 'Volume: 2 * 3 * 4 = *24*';
   const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
