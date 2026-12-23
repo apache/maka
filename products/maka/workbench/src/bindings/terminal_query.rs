@@ -265,6 +265,11 @@ pub(super) fn logical_line_range(view: View<'_>, line: usize) -> (GridPos, GridP
     )
 }
 
+// Treat both Greek lowercase sigmas alike without losing the grid's per-cell offsets.
+fn search_lowercase(ch: char) -> std::char::ToLowercase {
+    (if ch == 'ς' { 'σ' } else { ch }).to_lowercase()
+}
+
 pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
     if query.is_empty() {
         return Vec::new();
@@ -272,7 +277,7 @@ pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> 
     let needle = if case_sensitive {
         query.to_owned()
     } else {
-        query.to_lowercase()
+        query.chars().flat_map(search_lowercase).collect()
     };
     if needle.is_empty() {
         return Vec::new();
@@ -309,7 +314,7 @@ pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> 
             for c in &lt.cells {
                 let b0 = lowered.len();
                 for ch in lt.text[c.byte_start..c.byte_end].chars() {
-                    for lc in ch.to_lowercase() {
+                    for lc in search_lowercase(ch) {
                         lowered.push(lc);
                     }
                 }
@@ -465,6 +470,29 @@ fn is_cjk(c: char) -> bool {
     matches!(c, '\u{3000}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
 }
 
+fn trim_url_punctuation(url: &str) -> &str {
+    // Count each delimiter pair at most once, even on a long wrapped line.
+    let mut parens = None;
+    let mut brackets = None;
+    url.trim_end_matches(|close| {
+        let (open, excess) = match close {
+            ')' => ('(', &mut parens),
+            ']' => ('[', &mut brackets),
+            _ => return matches!(close, '.' | ',' | ';' | ':' | '}' | '!' | '?'),
+        };
+        let remaining = excess.get_or_insert_with(|| {
+            url.matches(close)
+                .count()
+                .saturating_sub(url.matches(open).count())
+        });
+        if *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        true
+    })
+}
+
 fn find_url(text: &str, at: usize) -> Option<(usize, usize, String)> {
     const SCHEMES: [&str; 5] = ["https://", "http://", "ftp://", "mailto:", "file://"];
     let mut best = None;
@@ -490,13 +518,7 @@ fn find_url(text: &str, at: usize) -> Option<(usize, usize, String)> {
                         || is_cjk(c)
                 })
                 .map_or(text.len(), |e| start + e);
-            let mut url = &text[start..end];
-            while url.ends_with(['.', ',', ';', ':', ')', ']', '}', '!', '?']) {
-                if url.ends_with(')') && url.matches('(').count() >= url.matches(')').count() {
-                    break;
-                }
-                url = &url[..url.len() - 1];
-            }
+            let url = trim_url_punctuation(&text[start..end]);
             if at >= start && at < start + url.len() && url.len() > scheme.len() {
                 best = Some((start, start + url.len(), url.to_owned()));
             }
@@ -775,6 +797,31 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn case_insensitive_search_finds_copied_greek_capitals() {
+        let s = screen_with("ΟΣ 世界 ος\r\nCARGO", 40, 4);
+        let at = |line, start_col, end_col| SearchMatch {
+            line,
+            start_col,
+            end_col,
+        };
+        let greek = vec![at(0, 0, 2), at(0, 8, 10)];
+        assert_eq!(search_grid(View::Live(&s), "ΟΣ", false), greek);
+        assert_eq!(search_grid(View::Live(&s), "οσ", false), greek);
+        assert_eq!(search_grid(View::Live(&s), "ος", false), greek);
+        assert_eq!(search_grid(View::Live(&s), "ΟΣ", true), vec![at(0, 0, 2)]);
+        assert_eq!(search_grid(View::Live(&s), "ος", true), vec![at(0, 8, 10)]);
+        assert_eq!(search_grid(View::Live(&s), "οσ", true), vec![]);
+        assert_eq!(
+            search_grid(View::Live(&s), "世界", false),
+            vec![at(0, 3, 7)]
+        );
+        assert_eq!(
+            search_grid(View::Live(&s), "cargo", false),
+            vec![at(1, 0, 5)]
+        );
+        assert_eq!(search_grid(View::Live(&s), "cargo", true), vec![]);
+    }
 
     #[test]
     fn selection_extracts_cjk_and_joins_wrapped_lines() {
@@ -870,6 +917,42 @@ mod tests {
         );
         s.write(&huge_id).unwrap();
         assert!(link_at(View::Live(&s), 3, 1).is_none());
+    }
+
+    #[test]
+    fn url_hit_keeps_closing_bracket_of_ipv6_host() {
+        let s = screen_with(
+            "open http://[::1]\r\nopen http://[::1]:8080/\r\nsee [https://example.org]\r\n\x1b]8;;http://[::1]\x07click\x1b]8;;\x07",
+            80,
+            5,
+        );
+        for col in [8, 16] {
+            let bare = link_at(View::Live(&s), 0, col).unwrap();
+            assert_eq!(bare.target, "http://[::1]");
+            assert_eq!(bare.spans, vec![(0, 5, 17)]);
+        }
+        let port = link_at(View::Live(&s), 1, 8).unwrap();
+        assert_eq!(port.target, "http://[::1]:8080/");
+        let wrapped = link_at(View::Live(&s), 2, 8).unwrap();
+        assert_eq!(wrapped.target, "https://example.org");
+        assert_eq!(wrapped.spans, vec![(2, 5, 24)]);
+        let osc8 = link_at(View::Live(&s), 3, 1).unwrap();
+        assert_eq!(osc8.target, "http://[::1]");
+        let wrapped_host = screen_with("[http://[::1]].", 40, 1);
+        let hit = link_at(View::Live(&wrapped_host), 0, 12).unwrap();
+        assert_eq!(hit.target, "http://[::1]");
+        assert_eq!(hit.spans, vec![(0, 1, 13)]);
+        assert!(link_at(View::Live(&wrapped_host), 0, 13).is_none());
+
+        let split = screen_with("open http://[::1].", 12, 2);
+        let hit = link_at(View::Live(&split), 1, 4).unwrap();
+        assert_eq!(hit.target, "http://[::1]");
+        assert_eq!(hit.spans, vec![(0, 5, 12), (1, 0, 5)]);
+        assert!(link_at(View::Live(&split), 1, 5).is_none());
+        assert_eq!(
+            find_url("https://x/a(b)[c]]).", 0).unwrap().2,
+            "https://x/a(b)[c]"
+        );
     }
 
     #[test]

@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { closesFence, openingFence } from './markdownFence.ts';
+
 export function escHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -104,6 +106,15 @@ export interface MarkdownHtmlOptions extends InlineMarkdownOptions {
   renderCodeBlock?: (lang: string, raw: string) => string;
 }
 
+export function readMarkdownDestination(raw: string): string {
+  const url = raw.trim();
+  const wrapped = url.startsWith('<') && url.endsWith('>');
+  const value = wrapped ? url.slice(1, -1) : url;
+  return value.replace(/\\([\\<>&])|&#(10|13);/g, (token, escaped, code) =>
+    escaped ? (wrapped ? escaped : token) : String.fromCharCode(Number(code)),
+  );
+}
+
 const EMPTY_ASSETS: ReadonlyMap<string, string> = new Map();
 
 export function renderInlineMarkdown(
@@ -116,7 +127,7 @@ export function renderInlineMarkdown(
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
   // and script/data URL schemes are rejected before emitting anchor or image tags.
   const tokenRe =
-    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[([^\]]*)\]\(([^)]+)\))|(\[([^\]]+)\]\(([^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
+    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
   let out = '';
   let lastIdx = 0;
   let match: RegExpExecArray | null = tokenRe.exec(raw);
@@ -133,7 +144,7 @@ export function renderInlineMarkdown(
       out += `<code>${escHtml(code)}</code>`;
     } else if (match[2]) {
       const alt = match[3] ?? '';
-      const rawUrl = (match[4] ?? '').trim();
+      const rawUrl = readMarkdownDestination(match[4] ?? '');
       if (rawUrl.startsWith('note-asset://')) options.onImageAssetUri?.(rawUrl);
       const resolved = assets.get(rawUrl) ?? rawUrl;
       const safeSrc = sanitizeExportImgSrc(resolved, {
@@ -147,7 +158,7 @@ export function renderInlineMarkdown(
       }
     } else if (match[5]) {
       const label = match[6] ?? '';
-      const rawUrl = (match[7] ?? '').trim();
+      const rawUrl = readMarkdownDestination(match[7] ?? '');
       const safeHref = sanitizeExportHref(rawUrl);
       if (safeHref) {
         out += `<a href="${escHtml(safeHref)}">${formatTextEmphases(label)}</a>`;
@@ -197,15 +208,14 @@ function collectListContinuation(
   const cont: string[] = [];
   const indentPrefix = ' '.repeat(minIndent);
   const stripIndent = new RegExp(`^ {0,${minIndent}}`);
-  let inFence: { ch: string; len: number } | null = null;
+  let inFence: string | null = null;
   let idx = startIdx;
   while (idx < blockLines.length) {
     const raw = blockLines[idx]!;
     if (inFence) {
       const dedented = raw.replace(stripIndent, '');
       cont.push(dedented);
-      const closeRe = new RegExp(`^ {0,3}${inFence.ch}{${inFence.len},}[ \\t]*$`);
-      if (closeRe.test(dedented)) inFence = null;
+      if (closesFence(dedented, inFence)) inFence = null;
       idx += 1;
       continue;
     }
@@ -223,11 +233,7 @@ function collectListContinuation(
     }
     if (raw.startsWith(indentPrefix)) {
       const dedented = raw.slice(minIndent);
-      const open = dedented.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (open) {
-        const marker = open[1]!;
-        inFence = { ch: marker[0]!, len: marker.length };
-      }
+      inFence = openingFence(dedented);
       cont.push(dedented);
       idx += 1;
       continue;
@@ -291,14 +297,12 @@ export function renderMarkdownToHtml(markdown: string, options: MarkdownHtmlOpti
         continue;
       }
 
-      const fence = line.match(/^ {0,3}(`{3,}|~{3,})\s*([^\s]*)/);
-      if (fence) {
-        const marker = fence[1]!;
-        const lang = (fence[2] ?? '').trim().toLowerCase();
-        const closeRe = new RegExp(`^ {0,3}${marker[0]!}{${marker.length},}[ \\t]*$`);
+      const marker = openingFence(line);
+      if (marker) {
+        const lang = line.trimStart().slice(marker.length).trim().split(/\s/, 1)[0]!.toLowerCase();
         const codeLines: string[] = [];
         i += 1;
-        while (i < lines.length && !closeRe.test(lines[i]!)) {
+        while (i < lines.length && !closesFence(lines[i]!, marker)) {
           codeLines.push(lines[i]!);
           i += 1;
         }
@@ -444,7 +448,8 @@ export function renderMarkdownToHtml(markdown: string, options: MarkdownHtmlOpti
       while (
         i < lines.length &&
         lines[i]!.trim().length > 0 &&
-        !/^(#{1,6}\s| {0,3}`{3,}| {0,3}~{3,}|>| {0,3}[-*+] +| {0,3}\d+\. +)/.test(lines[i]!) &&
+        !openingFence(lines[i]!) &&
+        !/^(#{1,6}\s|>| {0,3}[-*+] +| {0,3}\d+\. +)/.test(lines[i]!) &&
         lines[i]!.trim() !== '$$' &&
         !/^\$\$(.+?)\$\$$/.test(lines[i]!.trim())
       ) {

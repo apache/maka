@@ -1757,6 +1757,7 @@ async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pendin
     let src_ref = captured.snapshot().reference().clone();
     let input = ContentBlob::json(&RunInput::HistorySource {
         source: src_ref.clone(),
+        resume_discovery: false,
     })
     .unwrap();
     let mut adopt_spec = run_spec(
@@ -1891,6 +1892,7 @@ async fn cold_archived_historical_session_preserves_sort_order_across_v100_upgra
     let src_ref = captured.snapshot().reference().clone();
     let input = ContentBlob::json(&RunInput::HistorySource {
         source: src_ref.clone(),
+        resume_discovery: false,
     })
     .unwrap();
     let mut adopt_spec = run_spec(

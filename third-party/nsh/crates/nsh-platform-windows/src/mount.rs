@@ -335,13 +335,10 @@ impl Mounter {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Scroll => crate::scroll::resized(surface, view),
                     ViewKind::Canvas if !same_size => view.changed(),
-                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
-                        crate::native::resized(view)
-                    }
-                    ViewKind::PluginSurface => {
-                        crate::native::resized(view);
-                        crate::native::plugin_resized(surface, view);
-                    }
+                    ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::PluginSurface => crate::native::resized(view),
                     ViewKind::Image => {
                         crate::shader::resized(view);
                         crate::image::resized(surface, view);

@@ -28,12 +28,14 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
+jiff.workspace = true
 maka-agent-api.workspace = true
 maka-agent-facts.workspace = true
 maka-agent-ports.workspace = true
 maka-agent-state.workspace = true
 maka-app-client.workspace = true
 maka-capabilities.workspace = true
+maka-config.workspace = true
 maka-event-log.workspace = true
 maka-host-runtime.workspace = true
 maka-plugin-core.workspace = true

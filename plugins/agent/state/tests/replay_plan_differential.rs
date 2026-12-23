@@ -289,6 +289,7 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
     let surface_ref = surface_blob.reference().clone();
     let hist_input = ContentBlob::json(&maka_agent_facts::input::RunInput::HistorySource {
         source: dummy_ref.clone(),
+        resume_discovery: false,
     })
     .unwrap();
 

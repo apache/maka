@@ -23,10 +23,12 @@ fn main() {
         println!("cargo:rerun-if-changed=src/refresh.m");
         println!("cargo:rustc-link-lib=framework=BackgroundTasks");
         println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rerun-if-changed=src/live_activity.m");
         cc::Build::new()
             .object(live_text())
             .file(source)
             .file("src/refresh.m")
+            .file("src/live_activity.m")
             .flag("-fobjc-arc")
             .compile("maka_document_scan");
         println!("cargo:rustc-link-lib=framework=VisionKit");

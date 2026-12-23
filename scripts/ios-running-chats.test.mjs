@@ -23,6 +23,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as catalogCore from '../products/maka/ios-shell/app/state/sessionCatalogCore.ts';
 import * as botChoices from '../products/maka/ios-shell/app/state/botChoices.ts';
 
 function load(name, modules) {
@@ -140,7 +141,10 @@ function sessions(...rootIds) {
   const store = load('sessions', {
     '../bridge': bridge,
     './botChoices': botChoices,
-    './sessionCatalog': load('sessionCatalog', { '../bridge': bridge }),
+    './sessionCatalog': load('sessionCatalog', {
+      '../bridge': bridge,
+      './sessionCatalogCore': catalogCore,
+    }),
     './hostPool': {
       isBootstrapped: () => true,
       connectedHosts,

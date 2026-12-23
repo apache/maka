@@ -319,7 +319,7 @@ pub(crate) struct Input {
     /// The mouse buttons held as of the last mouse message
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no pointer.
-    mouse_buttons: Cell<u8>,
+    pub(crate) mouse_buttons: Cell<u8>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, Key>>,
     /// Two fingers pinching / rotating on the touchscreen.
@@ -1802,6 +1802,12 @@ fn raw_pointer(surface: &Rc<Surface>, key: Key, event: &PointerEvent) -> bool {
             let Some(hit) = pick(&surface.input_root(), x, y, true) else {
                 return false;
             };
+            if let Some(focused) = crate::keyboard::focused_in(surface, surface.input_root().id())
+                && focused.kind() == ViewKind::PluginSurface
+                && focused != hit.view
+            {
+                crate::keyboard::blur(surface, &focused);
+            }
             match hit.item {
                 Some(native)
                     if native.item.raw()
@@ -1852,6 +1858,7 @@ fn raw_pointer(surface: &Rc<Surface>, key: Key, event: &PointerEvent) -> bool {
     let held = match event.kind {
         PointerKind::Down => buttons | bit,
         PointerKind::Up => buttons & !bit,
+        PointerKind::Leave if view.kind() == ViewKind::PluginSurface => buttons,
         PointerKind::Cancel | PointerKind::Leave => 0,
         PointerKind::Move => buttons,
     };
@@ -2028,6 +2035,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
     if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
         return true;
     }
+    if let Some(child) = crate::keyboard::focused_plugin(surface, surface.input_root().id()) {
+        return key(&child, event) || (event.down && tab(surface, &event));
+    }
     if event.down
         && event.vk == 0x1B
         && !crate::text_input::composing_focused_in(surface, surface.input_root().id())
@@ -2152,7 +2162,8 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// when there was a stop to move to.
 pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool) -> bool {
     let mut stops = Vec::new();
-    collect_stops(&crate::navigation::focus_scope(surface), from, &mut stops);
+    let scope = crate::navigation::focus_scope(surface);
+    collect_stops(&scope, from, &mut stops);
     let window = surface.input_root().id();
     let current = match from {
         Some(from) => stops.iter().position(|v| v == from),
@@ -2163,7 +2174,8 @@ pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool
                     .and_then(|f| stops.iter().position(|v| *v == f))
             }),
     };
-    let Some(next) = input::tab_stop(current, stops.len(), back, true) else {
+    let wrap = surface.portal.get().is_none() || scope != surface.root;
+    let Some(next) = input::tab_stop(current, stops.len(), back, wrap) else {
         return false;
     };
     let target = &stops[next];

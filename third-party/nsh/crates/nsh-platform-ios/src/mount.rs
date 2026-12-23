@@ -2690,14 +2690,18 @@ impl Mounter {
                 && let Some(component) = host.component.as_mut()
             {
                 component.command(name, args);
-            } else if name.as_ref() == "appendParagraph"
-                && let Some(Slot {
-                    native: Native::Input(input),
-                    ..
-                }) = self.slot(id)
-                && let Some(text) = args.as_str()
+            } else if let Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) = self.slot(id)
             {
-                input.append_paragraph(text);
+                match (name.as_ref(), args.as_str()) {
+                    ("appendParagraph", Some(text)) => input.append_paragraph(text),
+                    ("captureTextFromCamera", _) if self.access.allows_picker() => {
+                        input.capture_text_from_camera();
+                    }
+                    _ => {}
+                }
             }
             return;
         }

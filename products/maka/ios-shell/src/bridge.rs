@@ -64,6 +64,7 @@ const CHAT_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.bootstrap",
     "ios.takeSessionHead",
+    "ios.liveActivity",
     "ios.enrollServer",
     "ios.refreshServer",
     "ios.readMirror",
@@ -85,6 +86,38 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.registerSpaceWebAssets",
     "ios.unregisterSpaceWebAssets",
 ];
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum LiveActivity {
+    Update {
+        running: i32,
+        waiting: i32,
+        observed_at: f64,
+        partial: bool,
+        offline_waiting: bool,
+    },
+    Reconcile,
+    Clear,
+}
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn maka_activity_update(
+        running: i32,
+        waiting: i32,
+        observed_at: f64,
+        partial: bool,
+        offline_waiting: bool,
+    );
+    fn maka_activity_available() -> bool;
+    fn maka_activity_control(clear: bool);
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -940,10 +973,59 @@ impl Bridge {
             "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
+                #[cfg(target_os = "ios")]
+                {
+                    // SAFETY: The native helper reads the app bundle without retaining Rust pointers.
+                    let available =
+                        tokio::task::spawn_blocking(|| unsafe { maka_activity_available() })
+                            .await
+                            .map_err(error)?;
+                    snapshot["liveActivityAvailable"] = json!(available);
+                }
                 if let Some(uri) = self.pending_uri.lock().expect("launch URI lock").take() {
                     snapshot["pendingUri"] = Value::String(uri);
                 }
                 Ok(snapshot)
+            }
+            "ios.liveActivity" => {
+                let action: LiveActivity = decode(data)?;
+                #[cfg(target_os = "ios")]
+                match action {
+                    LiveActivity::Update {
+                        running,
+                        waiting,
+                        observed_at,
+                        partial,
+                        offline_waiting,
+                    } if running >= 0
+                        && waiting >= 0
+                        && observed_at.is_finite()
+                        && observed_at >= 0.0 =>
+                    {
+                        // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
+                        unsafe {
+                            maka_activity_update(
+                                running,
+                                waiting,
+                                observed_at,
+                                partial,
+                                offline_waiting,
+                            )
+                        };
+                    }
+                    LiveActivity::Update { .. } => {
+                        return Err("invalid Live Activity snapshot".into());
+                    }
+                    LiveActivity::Reconcile => unsafe { maka_activity_control(false) },
+                    LiveActivity::Clear => unsafe { maka_activity_control(true) },
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    let _ = action;
+                    return Err("Live Activities require iOS".into());
+                }
+                #[cfg(target_os = "ios")]
+                Ok(Value::Null)
             }
             "ios.beginPairing" => self.begin(decode(data)?).await,
             "ios.confirmPairing" => self

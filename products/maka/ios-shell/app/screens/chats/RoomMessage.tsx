@@ -42,6 +42,7 @@ import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 import { HistoryAttachments, type OnAttachmentPreview } from './AttachmentStrip';
 import type { MessageDetailsAction } from './ChatQuotes';
+import { messageActions } from './messageActions';
 import { UserMessageBody } from './UserMessageBody';
 
 const oneLine = { numberOfLines: 1, textOverflow: 'ellipsis' as const, minWidth: 0, flexShrink: 1 };
@@ -442,6 +443,13 @@ export function RoomTranscriptItem(
     else react(id);
   };
   const humanText = computed(() => (!sender() ? roomText(props.message.content.text) : ''));
+  const voiceOver = messageActions(
+    () =>
+      menu().map((item) =>
+        item.checked ? { ...item, label: tr('Remove {name}', { name: item.label }) } : item,
+      ),
+    select,
+  );
   return (
     <View style={{ alignItems: sender() ? 'flex-start' : 'flex-end' }}>
       <If
@@ -482,9 +490,17 @@ export function RoomTranscriptItem(
                     : props.members.get(sender()!)?.avatarId
                 }
               />
-              <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
-                {name()}
-              </Text>
+              <View
+                accessible
+                accessibilityLabel={name()}
+                accessibilityActions={voiceOver.actions()}
+                onAccessibilityAction={voiceOver.perform}
+                style={{ minWidth: 0, flexShrink: 1 }}
+              >
+                <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
+                  {name()}
+                </Text>
+              </View>
               <View
                 style={{
                   backgroundColor: token('inline-card'),
