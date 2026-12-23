@@ -28,7 +28,7 @@ typedef void (^Jump)(NSString *, double);
 @end
 
 static BOOL visible(UIView *view) {
-    return view.window && !view.hidden && view.alpha > 0.01 && !view.accessibilityElementsHidden;
+    return !view.hidden && view.alpha > 0.01 && !view.accessibilityElementsHidden;
 }
 
 // NSH exposes text containing links as an ordered array of UIAccessibilityElements.
