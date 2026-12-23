@@ -30,6 +30,17 @@ test("a photo the user picks shows in the composer", async () => {
   expect(app.picks().length).toBe(1);
 });
 
+test("a photo picked later, as a promise, shows in the composer too", async () => {
+  app.onPick(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return [{ name: "harbor.png", type: "image/png", data: png }];
+  });
+  await app.press("label:Add");
+  await app.press("label:Choose a photo");
+  await app.waitFor("harbor.png");
+  expect(app.texts()).toContain("PNG · 1 KB");
+});
+
 test("cancelling the picker attaches nothing", async () => {
   await app.press("label:Add");
   await app.press("label:Choose a photo");

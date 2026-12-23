@@ -83,7 +83,7 @@ const browsing: Browsing = {
   sessionGroups: () => [],
   sessionGroupsLoaded: () => true,
   sessionGroupsError: () => '',
-  setGroupedSessionsActive: () => {},
+  acquireGroupedSessions: () => () => {},
   projectError: () => '',
   setScope: () => {},
   setFilter: () => {},

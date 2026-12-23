@@ -1,0 +1,6 @@
+# Commits listed here are skipped by `git blame` (GitHub does this automatically).
+# Locally: git config blame.ignoreRevsFile .git-blame-ignore-revs
+# Only add move-only or formatting-only commits.
+
+# core: Split core/tests.rs into one file per area (#6328)
+e46e556c3f08c08d96c3f00909592c072a6d6c0f

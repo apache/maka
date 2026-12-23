@@ -1,7 +1,7 @@
 ---
 title: 平台特定代码
 description: 为手机、桌面和浏览器编写同一个应用：ios={{}} / android={{}} / macos={{}} / windows={{}} / desktop={{}} / web={{}} 中的平台专属属性，nsh/mobile 与 nsh/desktop 模块，platform.os 与 platform.select，以及平台相关的 Tailwind 变体。
-order: 17
+order: 110
 group: platforms
 ---
 

@@ -388,7 +388,8 @@ impl Engine {
             baseline,
             compaction,
             failure: None,
-            fallback_available: false,
+            fallback_availability:
+                maka_agent_facts::model::retry_transport::FallbackAvailability::Unavailable,
         })
     }
 
@@ -519,14 +520,14 @@ impl Engine {
             Some(attempt) => self.attempt_failure(view.run, attempt).await?,
             None => None,
         };
-        level.fallback_available = false;
+        level.fallback_availability =
+            maka_agent_facts::model::retry_transport::FallbackAvailability::Unavailable;
         if let (Some(transport), Some(request)) = (
             failure
                 .as_ref()
                 .and_then(|failure| failure.transport.as_ref()),
             level.request.as_ref(),
-        ) && transport.fallback
-            == maka_agent_facts::model::retry_transport::FallbackAvailability::WarmIdlePrimary
+        ) && transport.fallback.can_fallback()
             && transport.adapter.kind == maka_agent_facts::composition::SourceKind::ModelAdapter
         {
             let surface: maka_agent_facts::composition::CompositionSurface = decode(
@@ -548,7 +549,9 @@ impl Engine {
                     "model-route-evidence-schema",
                 )
                 .await?;
-                level.fallback_available = provenance.route_identity == transport.route_identity;
+                if provenance.route_identity == transport.route_identity {
+                    level.fallback_availability = transport.fallback;
+                }
             }
         }
         level.failure = failure;

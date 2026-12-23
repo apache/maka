@@ -23,6 +23,7 @@
  * extraction with document positions, and block diff highlights.
  */
 
+import { fencedLineTracker } from '../../../shared/markdownFence.ts';
 import {
   extractFrontmatterStatus,
   joinFrontmatter,
@@ -122,14 +123,9 @@ export interface DiffSummary {
 export function extractWikiLinks(markdown: string): string[] {
   const { body } = splitFrontmatter(markdown);
   const found = new Set<string>();
-  let inFence = false;
+  const inFence = fencedLineTracker();
   for (const line of body.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
+    if (inFence(line)) continue;
     const re = /\[\[([^\]|\r\n]+?)(?:\|[^\]\r\n]+?)?\]\]/g;
     let match: RegExpExecArray | null;
     while ((match = re.exec(line)) !== null) {
@@ -145,15 +141,12 @@ export function extractDocumentTitle(markdown: string, fallback = 'Untitled'): s
   const meta = parseFrontmatterMeta(markdown);
   if (meta.title) return meta.title;
   const { body } = splitFrontmatter(markdown);
-  let inFence = false;
+  const inFence = fencedLineTracker();
   let firstPlain = '';
   for (const rawLine of body.split(/\r?\n/)) {
+    if (inFence(rawLine)) continue;
     const line = rawLine.trim();
-    if (line.startsWith('```') || line.startsWith('~~~')) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence || !line) continue;
+    if (!line) continue;
     const heading = /^#{1,6}\s+(.+)$/.exec(line);
     if (heading) return heading[1].trim().slice(0, 80);
     if (!firstPlain) firstPlain = line.slice(0, 80);
@@ -209,25 +202,14 @@ function nodeSize(node: RichDocNode): number {
 export function preprocessDisplayMathMarkdown(markdown: string): string {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
-  let inFence: { ch: string; len: number } | null = null;
+  const inFence = fencedLineTracker();
   let i = 0;
 
   while (i < lines.length) {
     const line = lines[i]!;
     const trimmed = line.trim();
 
-    if (inFence) {
-      out.push(line);
-      const closeRe = new RegExp(`^ {0,3}${inFence.ch}{${inFence.len},}[ \\t]*$`);
-      if (closeRe.test(line)) inFence = null;
-      i += 1;
-      continue;
-    }
-
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      inFence = { ch: marker[0]!, len: marker.length };
+    if (inFence(line)) {
       out.push(line);
       i += 1;
       continue;
@@ -509,6 +491,14 @@ export function dehydrateLiveBlocks(doc: RichDocNode): RichDocNode {
   return { ...doc, content };
 }
 
+function markdownDestination(url: string): string {
+  const escaped = url.replace(
+    /[\\<>\r\n]|&(?=(?:#[0-9]{1,7}|#[xX][\da-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,30});)/g,
+    (ch) => (ch === '\r' ? '&#13;' : ch === '\n' ? '&#10;' : `\\${ch}`),
+  );
+  return /[\s\u0000-\u001f\u007f()\\]/.test(escaped) ? `<${escaped}>` : escaped;
+}
+
 type SpanMark = { key: string; open: string; close: string };
 
 function normalizeSpanMarks(
@@ -532,7 +522,11 @@ function normalizeSpanMarks(
   // Outermost -> innermost order so nested spans (e.g. link wrapping bold/code) stay valid Markdown.
   const spans: SpanMark[] = [];
   if (linkHref !== null)
-    spans.push({ key: `link:${linkHref}`, open: '[', close: `](${linkHref})` });
+    spans.push({
+      key: `link:${linkHref}`,
+      open: '[',
+      close: `](${markdownDestination(linkHref)})`,
+    });
   if (bold) spans.push({ key: 'bold', open: '**', close: '**' });
   if (italic) spans.push({ key: 'italic', open: '*', close: '*' });
   if (strike) spans.push({ key: 'strike', open: '~~', close: '~~' });
@@ -610,6 +604,16 @@ function escapeMarkdownInline(text: string, lineStart: boolean): string {
   return out;
 }
 
+function codeFence(text: string, marker: '`' | '~', minimum: number): string {
+  let length = minimum;
+  let run = 0;
+  for (const ch of text) {
+    run = ch === marker ? run + 1 : 0;
+    if (run >= length) length = run + 1;
+  }
+  return marker.repeat(length);
+}
+
 function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
   if (!Array.isArray(nodes)) return '';
   let out = '';
@@ -643,7 +647,7 @@ function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
       syncSpans([]);
       const src = String(node.attrs?.src ?? '');
       const alt = String(node.attrs?.alt ?? '');
-      out += `![${alt}](${src})`;
+      out += `![${alt}](${markdownDestination(src)})`;
       continue;
     }
     if (node.type !== 'text') {
@@ -655,8 +659,14 @@ function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
     syncSpans(spans);
     const raw = node.text ?? '';
     if (isCode) {
-      const fence = raw.includes('`') ? '``' : '`';
-      out += `${fence}${raw}${fence}`;
+      const fence = codeFence(raw, '`', 1);
+      const pad =
+        raw.startsWith('`') ||
+        raw.endsWith('`') ||
+        (raw.startsWith(' ') && raw.endsWith(' ') && /[^ ]/.test(raw))
+          ? ' '
+          : '';
+      out += `${fence}${pad}${raw}${pad}${fence}`;
     } else {
       out += escapeMarkdownInline(raw, out.length === 0 || out.endsWith('\n'));
     }
@@ -693,7 +703,10 @@ function serializeBlock(node: RichDocNode, indent = '', inContainer = false): st
       return `${indent}${'#'.repeat(level)} ${serializeInline(node.content)}`;
     }
     case 'codeBlock': {
-      const lang = String(node.attrs?.language ?? '').trim();
+      const lang = String(node.attrs?.language ?? '')
+        .trim()
+        .split(/[\r\n]/, 1)[0]!
+        .trimEnd();
       const raw = nodeText(node);
       const indentLines = (text: string): string =>
         indent.length === 0
@@ -706,8 +719,10 @@ function serializeBlock(node: RichDocNode, indent = '', inContainer = false): st
         return `$$\n${raw.trim()}\n$$`;
       }
       const effectiveLang = lang === 'maka-math-dollar' ? 'math' : lang;
-      const fence = raw.includes('```') ? '````' : '```';
-      return `${indent}${fence}${effectiveLang}\n${indentLines(raw)}\n${indent}${fence}`;
+      const marker = effectiveLang.includes('`') ? '~' : '`';
+      const fence = codeFence(raw, marker, 3);
+      const gap = effectiveLang.startsWith(marker) ? ' ' : '';
+      return `${indent}${fence}${gap}${effectiveLang}\n${indentLines(raw)}\n${indent}${fence}`;
     }
     case 'blockquote': {
       const inner = (node.content ?? [])
@@ -755,7 +770,7 @@ function serializeBlock(node: RichDocNode, indent = '', inContainer = false): st
     case 'image': {
       const src = String(node.attrs?.src ?? '');
       const alt = String(node.attrs?.alt ?? '');
-      return `${indent}![${alt}](${src})`;
+      return `${indent}![${alt}](${markdownDestination(src)})`;
     }
     case 'table':
       return serializeTable(node);
@@ -967,4 +982,71 @@ export function computeIncomingDiffHighlights(
     changedBlocks: highlights.length,
     highlights,
   };
+}
+
+const WINDOWS_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/;
+const WINDOWS_UNC_PATH_RE = /^\\\\[^\\/?:.\s][^\\/:\s]*[\\/][^\\/]+/;
+
+function unwrapWindowsVerbatimPath(path: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(path)) {
+    return `\\\\${path.slice(8)}`;
+  }
+  if (/^\\\\\?\\[a-zA-Z]:[\\/]/.test(path)) {
+    return path.slice(4);
+  }
+  return path;
+}
+
+function encodeLocalFileUrlSegments(slashPath: string, preserveLeadingDrive: boolean): string {
+  return slashPath
+    .split('/')
+    .map((segment, index) => {
+      if (preserveLeadingDrive && index === 0 && /^[a-zA-Z]:$/.test(segment)) {
+        return segment;
+      }
+      return encodeURIComponent(segment);
+    })
+    .join('/');
+}
+
+function isLocalFilesystemPath(path: string): boolean {
+  const unwrapped = unwrapWindowsVerbatimPath(path);
+  return (
+    (unwrapped.startsWith('/') && !unwrapped.startsWith('//')) ||
+    WINDOWS_DRIVE_PATH_RE.test(unwrapped) ||
+    WINDOWS_UNC_PATH_RE.test(unwrapped)
+  );
+}
+
+/**
+ * Normalize a user-entered video source (URL or local POSIX/Windows/UNC path)
+ * into a URL suitable for `<Video src={...}>` and Markdown storage.
+ */
+export function normalizeVideoSrcInput(raw: string): string {
+  let trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (isLocalFilesystemPath(inner)) {
+      trimmed = inner;
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || /^(?:data|blob):/i.test(trimmed)) {
+    return trimmed;
+  }
+  const unwrapped = unwrapWindowsVerbatimPath(trimmed);
+  if (WINDOWS_DRIVE_PATH_RE.test(unwrapped)) {
+    return `file:///${encodeLocalFileUrlSegments(unwrapped.replaceAll('\\', '/'), true)}`;
+  }
+  if (WINDOWS_UNC_PATH_RE.test(unwrapped)) {
+    return `file://${encodeLocalFileUrlSegments(unwrapped.slice(2).replaceAll('\\', '/'), false)}`;
+  }
+  if (unwrapped.startsWith('/') && !unwrapped.startsWith('//')) {
+    return `file://${encodeLocalFileUrlSegments(unwrapped, false)}`;
+  }
+  return trimmed;
 }

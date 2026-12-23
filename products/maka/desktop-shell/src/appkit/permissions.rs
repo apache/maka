@@ -20,6 +20,7 @@
 //! Permission setup windows and their application-file drag source. Paths only
 //! enter through the verified workbench request, never component props.
 
+use crate::permission_window::GuidePlacement;
 use maka_workbench::bindings::{PermissionGuide, SystemPermissionWindow};
 use nsh_engine::{CacheOptions, EngineConfig, JsonValue, StorageBackend};
 use nsh_platform_macos::{
@@ -157,6 +158,7 @@ pub(super) fn open(
             &options.components,
             mtm,
             application,
+            lease.is_none(),
             Rc::new(move || {
                 drag_alive.load(Ordering::Acquire)
                     && drag_lease.as_ref().is_none_or(PermissionGuide::active)
@@ -291,7 +293,7 @@ fn open_guide(
     if !guide.active() {
         return;
     }
-    options.size = (400, 144);
+    options.size = (420, 164);
     let closing = guide.clone();
     config
         .host
@@ -299,7 +301,7 @@ fn open_guide(
             closing.close();
             call.resolve(JsonValue::Null);
         });
-    let size = NSSize::new(400., 144.);
+    let size = NSSize::new(f64::from(options.size.0), f64::from(options.size.1));
     // SAFETY: the main thread owns the panel, its engine and its content view.
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
@@ -328,7 +330,7 @@ fn open_guide(
     );
     let placement = crate::permission_window::place_guide(&panel, false);
     view.load_with_config(config);
-    if placement == Some(true) {
+    if placement == GuidePlacement::Visible {
         panel.orderFrontRegardless();
     }
     let moved = Rc::new(std::cell::Cell::new(false));
@@ -343,20 +345,19 @@ fn open_guide(
             observer,
         })
     });
-    follow_settings(id, placement.is_some());
+    follow_settings(id, placement, None);
 }
 
-// None ends the timer after a previously visible Settings window disappears.
-fn settings_presence(seen: bool, placement: Option<bool>) -> Option<bool> {
-    if seen && placement.is_none() {
-        None
-    } else {
-        Some(seen || placement.is_some())
-    }
-}
-
-fn follow_settings(id: uuid::Uuid, seen: bool) {
-    let next = dispatch2::DispatchTime::NOW.time(350_000_000);
+fn follow_settings(
+    id: uuid::Uuid,
+    placement: GuidePlacement,
+    missing_since: Option<std::time::Instant>,
+) {
+    let delay = match placement {
+        GuidePlacement::Visible => 150_000_000,
+        GuidePlacement::Background | GuidePlacement::Missing => 350_000_000,
+    };
+    let next = dispatch2::DispatchTime::NOW.time(delay);
     if let Err(error) = dispatch2::DispatchQueue::main().after(next, move || {
         let panel = GUIDE.with(|slot| {
             let slot = slot.borrow();
@@ -366,18 +367,24 @@ fn follow_settings(id: uuid::Uuid, seen: bool) {
         });
         if let Some((panel, moved)) = panel {
             let placement = crate::permission_window::place_guide(&panel, moved);
-            let Some(seen) = settings_presence(seen, placement) else {
-                close_guide(Some(id));
-                return;
+            let missing_since = if placement == GuidePlacement::Missing {
+                let since = missing_since.unwrap_or_else(std::time::Instant::now);
+                if since.elapsed() >= std::time::Duration::from_secs(10) {
+                    close_guide(Some(id));
+                    return;
+                }
+                Some(since)
+            } else {
+                None
             };
-            let fits = placement == Some(true);
+            let fits = placement == GuidePlacement::Visible;
             if fits && !panel.isVisible() {
                 panel.orderFrontRegardless();
             }
             if !fits && panel.isVisible() {
                 panel.orderOut(None);
             }
-            follow_settings(id, seen);
+            follow_settings(id, placement, missing_since);
         }
     }) {
         eprintln!("maka-desktop-shell: scheduling permission guide placement: {error:?}");

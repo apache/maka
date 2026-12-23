@@ -34,6 +34,7 @@ import { tr } from '../../../../products/maka/workbench/app/locale';
 import { NotesStageView, type NotesRouteParams } from './NotesStageView';
 import { NotesStorageView } from './NotesStorageView';
 import { NotesToolCard, type NotesToolMethod } from './NotesToolCard';
+import { canAccessWorkspaceNotes } from './noteFilters.ts';
 import { createPersonalNotesStore, formatNoteUri, listWorkspaceMarkdownFiles } from './store';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
@@ -73,7 +74,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                 params: { uri: formatNoteUri(note.id) },
               },
             }));
-          if (ctx.sessionId) {
+          if (canAccessWorkspaceNotes(ctx.sessionId, ctx.workspaceAvailable)) {
             const wsFiles = await listWorkspaceMarkdownFiles(host, ctx.sessionId, query);
             for (const file of wsFiles.slice(0, 6)) {
               items.push({

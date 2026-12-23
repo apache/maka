@@ -63,6 +63,54 @@ pub fn updater_transport() -> Option<&'static std::sync::Arc<UpdaterTransport>> 
     TRANSPORT.get()
 }
 
+/// Result of launching Android's package installer for a downloaded APK.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidInstallOutcome {
+    /// The system package installer activity was launched.
+    Launched,
+    /// `REQUEST_INSTALL_PACKAGES` ("Install unknown apps") is not granted.
+    PermissionRequired(String),
+}
+
+/// Platform hook installed by `nsh-platform-android` in `JNI_OnLoad` for
+/// Android APK self-updates (`docs/dev/updater.md`).
+#[doc(hidden)]
+pub trait AndroidUpdater: Send + Sync + 'static {
+    /// Whether this running Android app can install APK updates itself:
+    /// `REQUEST_INSTALL_PACKAGES` is declared, NSH's narrow
+    /// `UpdateApkProvider` is registered for `<package>.nsh-updater`, and the
+    /// shipped APK's `nsh-updater.json` matches `config`.
+    fn can_install(&self, config: &[u8]) -> bool;
+
+    /// App-private cache directory (`<cacheDir>/nsh-updater-apks`) where
+    /// digest-verified APKs are staged read-only for `UpdateApkProvider`.
+    fn staging_dir(&self) -> Option<std::path::PathBuf>;
+
+    /// Hands a staged `apk` to Android's package installer, prompting for
+    /// `REQUEST_INSTALL_PACKAGES` in system settings first if needed.
+    fn install_apk(
+        &self,
+        apk: &std::path::Path,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AndroidInstallOutcome, String>> + Send>,
+    >;
+}
+
+static ANDROID_UPDATER: std::sync::OnceLock<std::sync::Arc<dyn AndroidUpdater>> =
+    std::sync::OnceLock::new();
+
+/// Installs the Android APK updater hook (called once from `JNI_OnLoad`).
+#[doc(hidden)]
+pub fn set_android_updater(updater: std::sync::Arc<dyn AndroidUpdater>) {
+    let _ = ANDROID_UPDATER.set(updater);
+}
+
+#[cfg(all(target_os = "android", feature = "updater"))]
+fn android_updater() -> Option<&'static std::sync::Arc<dyn AndroidUpdater>> {
+    ANDROID_UPDATER.get()
+}
+
 /// What the platform gives the module: the package's update configuration
 /// and HTTP. Both block, and are called off the engine thread.
 pub trait UpdaterHost: Send + Sync + 'static {
@@ -134,6 +182,15 @@ pub trait UpdaterHost: Send + Sync + 'static {
     ) -> Result<PackageVersion, String> {
         let _ = (file, updates, id, roots, newer_than);
         Err("this host runs no extensions".into())
+    }
+
+    /// What the app offers the packages it runs (its runtime, the Rust nshm
+    /// it links, its runtime parts), the profile its launcher checks a
+    /// package against: `checkForPackage` and `checkForExtension` offer only
+    /// a feed entry it meets. The default: this runtime, no nshm, no parts.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
+    fn host_profile(&self) -> nsh_updater::HostProfile {
+        nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION"))
     }
 }
 
@@ -216,13 +273,15 @@ pub(crate) struct AppUpdate {
     /// What changed, as the manifest says it: in the check's `locale` when
     /// the manifest has it.
     pub(crate) notes: Option<String>,
-    /// Where the user can get it by hand: the archive, or a store's page on
-    /// iOS and Android. For `openUrl` when `canInstall` is false.
+    /// Where the user can get it by hand: the archive or APK, or a store's
+    /// page on iOS and Android store builds. For `openUrl` when `canInstall`
+    /// is false.
     pub(crate) url: String,
-    /// Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work
-    /// here: a package on the desktop, installed where the user can write.
-    /// False on iOS and Android, and under a directory only the system
-    /// writes.
+    /// Whether `downloadUpdate` and `installAndRestart` work here (`installOnQuit`
+    /// is desktop only): a packaged desktop app installed where the user can
+    /// write, or a packaged Android APK declaring `REQUEST_INSTALL_PACKAGES`
+    /// when the manifest offers a verified APK (`sha256`). False on iOS,
+    /// Android store bundles (`.aab`) / store links, and system packages.
     pub(crate) can_install: bool,
     /// Whether only the installed app is behind: the package this run's code
     /// came from is already this version or a later one, so the update
@@ -398,10 +457,16 @@ impl Updater {
     }
 
     /// Replaces the installed app with the downloaded update and restarts
-    /// it as `Application.restart()` does: this run quits, and the new
-    /// version starts once it has exited, so the promise settles only on
-    /// failure. Rejects when nothing was downloaded, or when the app cannot
-    /// be replaced, which leaves it as it was.
+    /// it. On the desktop this swaps the app on disk and restarts it as
+    /// `Application.restart()` does (settling only on failure). On Android
+    /// this validates the downloaded APK, prompts for "Install unknown apps"
+    /// permission in system settings if needed, and launches the system
+    /// package installer, resolving once the installer opens. Rejects with
+    /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if the selected update still needs
+    /// downloading, `ERR_NSH_UPDATE_PERMISSION_REQUIRED` on Android if the
+    /// user did not grant install permission, or
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if there is no installable
+    /// update. A failed replacement leaves the app as it was.
     pub(crate) fn install_and_restart(sys: System) -> Later<()> {
         Later::new(native::install(sys))
     }
@@ -410,9 +475,11 @@ impl Updater {
     /// quits, without starting it again: the user's next start opens the
     /// new version. The update is unpacked and checked now, as
     /// `installAndRestart` checks it, and the promise resolves once it
-    /// waits; quitting then only moves it into place. Rejects when nothing
-    /// was downloaded or the update is refused, which leaves the app as it
-    /// was. Calling it again replaces what waits, and `installAndRestart`
+    /// waits; quitting then only moves it into place. Rejects with
+    /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if the selected update still needs
+    /// downloading, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if there is no
+    /// installable update. A refused update leaves the app as it was.
+    /// Calling it again replaces what waits, and `installAndRestart`
     /// installs at once instead. Only a quit of the app installs it: if the
     /// app ends otherwise (a crash, being killed), it is gone, and the next
     /// `checkForUpdate` offers the update again. When moving it into place
@@ -450,7 +517,10 @@ impl Updater {
     /// Asks the source in `nsh.json`'s `"updater"` for a newer build of the
     /// app's code: a signed package newer than the running build (the
     /// running package's, else the one the app shipped with) that this
-    /// runtime runs. With `url`, asks that manifest instead, when the
+    /// app runs: its runtime, the Rust nshm it links and the runtime parts
+    /// it was built with meet what the feed entry says the package needs
+    /// (an entry this app cannot run gives `null`, and the reason is
+    /// logged). With `url`, asks that manifest instead, when the
     /// app lets its code choose (`updater.source` or
     /// `updater.packages.source` set to `"runtime"`). Resolves with it,
     /// or `null` when there is none, the
@@ -489,10 +559,10 @@ impl Updater {
 
     /// Restarts the app into the downloaded package as
     /// `Application.restart()` does: this run quits and the app starts
-    /// again, so the promise settles only on failure. Rejects when nothing
-    /// was downloaded, and with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where
-    /// an app cannot restart itself (iOS, Android): the package runs from
-    /// the app's next start there.
+    /// again, so the promise settles only on failure. With the updater
+    /// enabled, rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
+    /// downloaded package. On iOS and Android, a downloaded package runs at
+    /// the next start and this call rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
     pub(crate) fn restart_to_package(sys: System) -> Later<()> {
         Later::new(native::restart_to_package(sys))
     }
@@ -687,7 +757,8 @@ mod native {
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
-        windows
+        windows,
+        target_os = "android"
     ))]
     async fn wound_down(found: &Found) {
         let winding_down = found.3.borrow_mut().take();
@@ -764,9 +835,26 @@ mod native {
                 Some(url) => Some(get_all(&*worker, &url)?),
                 None => None,
             };
-            let available = config
-                .check(&manifest, signature.as_deref(), &nsh_updater::platform())
+            #[cfg(target_os = "android")]
+            let (available, direct_apk) = {
+                let direct_apk = android_updater().is_some_and(|android| android.can_install(&bytes));
+                let available = select_android_update(
+                    &config,
+                    &manifest,
+                    signature.as_deref(),
+                    direct_apk,
+                    std::env::consts::ARCH,
+                )
                 .map_err(|e| e.to_string())?;
+                (available, direct_apk)
+            };
+            #[cfg(not(target_os = "android"))]
+            let (available, direct_apk) = (
+                config
+                    .check(&manifest, signature.as_deref(), &nsh_updater::platform())
+                    .map_err(|e| e.to_string())?,
+                false,
+            );
             let running = worker.running_package();
             Ok(available.map(|mut available| {
                 let shell = package_covers(running.as_ref(), &available.version);
@@ -774,20 +862,38 @@ mod native {
                 {
                     available.notes = Some(notes);
                 }
-                (bytes, config, available, shell)
+                (bytes, config, available, shell, direct_apk)
             }))
         })
         .await?;
-        let Some((bytes, config, available, shell)) = checked else {
+        let Some((bytes, config, available, shell, direct_apk)) = checked else {
             *found.0.borrow_mut() = None;
+            #[cfg(target_os = "android")]
+            {
+                let updates_dir = sys.data_dir.as_ref().map(|dir| dir.join(UPDATES));
+                let staging_dir = android_updater().and_then(|android| android.staging_dir());
+                if updates_dir.is_some() || staging_dir.is_some() {
+                    let _ = blocking(move || {
+                        if let Some(dir) = updates_dir {
+                            cleanup_stale_downloads(&dir, "", "");
+                        }
+                        if let Some(dir) = staging_dir {
+                            nsh_updater::apk::prune_staged_apks(&dir, None);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                }
+            }
             return Ok(None);
         };
-        // Only the desktops install an update (`can_install` below).
+        // Desktops and packaged Android APKs install updates (`can_install` below).
         #[cfg_attr(
             not(any(
                 all(target_os = "linux", not(target_env = "ohos")),
                 target_os = "macos",
-                windows
+                windows,
+                target_os = "android"
             )),
             allow(unused_mut)
         )]
@@ -838,10 +944,38 @@ mod native {
                 *found = None;
             }
         }
+        #[cfg(target_os = "android")]
+        {
+            let _ = (&bytes, &config);
+            let can_install = direct_apk && available.sha256.is_some();
+            let mut found = found.0.borrow_mut();
+            if let (true, Some(dir)) = (can_install, sys.data_dir.clone()) {
+                update.can_install = true;
+                let same = found.as_ref().is_some_and(|pending| {
+                    pending.available.version == available.version
+                        && pending.available.sha256 == available.sha256
+                        && pending.available.url == available.url
+                        && pending.available.delta == available.delta
+                });
+                if !same {
+                    *found = Some(Rc::new(Pending {
+                        host,
+                        available,
+                        dir: dir.join("updates"),
+                        archive: RefCell::new(None),
+                    }));
+                }
+            } else {
+                *found = None;
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = direct_apk;
         #[cfg(not(any(
             all(target_os = "linux", not(target_env = "ohos")),
             target_os = "macos",
-            windows
+            windows,
+            target_os = "android"
         )))]
         let _ = (bytes, config, host, &found);
         Ok(Some(update))
@@ -1278,10 +1412,39 @@ mod native {
             .truncate(false)
             .open(&path)
             .map_err(|e| e.to_string())?;
+        try_lock_file(&file)?;
+        Ok(file)
+    }
+
+    /// Takes an exclusive, non-blocking lock on `file`. Unix calls `flock`
+    /// directly: `File::try_lock` returns `Unsupported` on Android (#6222),
+    /// though its kernel has `flock`.
+    #[cfg(unix)]
+    fn try_lock_file(file: &std::fs::File) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns a valid descriptor for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Err("another download of this update is in progress".to_owned())
+        } else {
+            Err(err.to_string())
+        }
+    }
+
+    /// Takes an exclusive, non-blocking lock on `file`. A platform without
+    /// file locks downloads unguarded rather than failing every update.
+    #[cfg(not(unix))]
+    fn try_lock_file(file: &std::fs::File) -> Result<(), String> {
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err("another download of this update is in progress".to_owned())
+            }
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Ok(())
             }
             Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
         }
@@ -1563,7 +1726,17 @@ mod native {
                     sha256: &sha256,
                     size,
                 };
-                download_with_retry(&target, RetryPolicy::DEFAULT, &cancel, progress, |_| Ok(()))?;
+                download_with_retry(&target, RetryPolicy::DEFAULT, &cancel, progress, |file| {
+                    #[cfg(target_os = "android")]
+                    {
+                        nsh_updater::apk::validate_apk(file).map_err(|e| e.to_string())
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = file;
+                        Ok(())
+                    }
+                })?;
                 Ok(dest)
             })();
             if result.is_err() && cancel.aborted() {
@@ -1762,7 +1935,7 @@ mod native {
                     &manifest,
                     signature.as_deref(),
                     running_build,
-                    env!("CARGO_PKG_VERSION"),
+                    &worker.host_profile(),
                 )
                 .map_err(|e| e.to_string())?;
             Ok(available.map(|mut available| {
@@ -1860,6 +2033,11 @@ mod native {
         result
     }
 
+    fn not_downloaded(download: &str) -> JsError {
+        JsError::Error(format!("nothing is downloaded: call {download} first"))
+            .with_code(codes::UPDATE_NOT_DOWNLOADED)
+    }
+
     pub(super) async fn restart_to_package(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
@@ -1868,9 +2046,7 @@ mod native {
             .as_ref()
             .is_some_and(|dir| dir.join(UPDATES).join(NEXT).exists());
         if !downloaded {
-            return Err(JsError::Error(
-                "nothing is downloaded: call downloadPackage first".into(),
-            ));
+            return Err(not_downloaded("downloadPackage"));
         }
         restart_into_package().await
     }
@@ -1936,7 +2112,7 @@ mod native {
                     &manifest,
                     signature.as_deref(),
                     installed_build,
-                    env!("CARGO_PKG_VERSION"),
+                    &worker.host_profile(),
                 )
                 .map_err(|e| e.to_string())?;
             Ok(available.map(|mut available| {
@@ -2080,16 +2256,85 @@ mod native {
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
+        windows,
+        target_os = "android"
+    ))]
+    fn downloaded_app(sys: &System) -> Result<(Rc<Pending>, PathBuf), JsError> {
+        let pending = pending(sys)?;
+        let archive = pending
+            .archive
+            .borrow()
+            .clone()
+            .ok_or_else(|| not_downloaded("downloadUpdate"))?;
+        Ok((pending, archive))
+    }
+
+    /// Chooses the Android update entry before exposing it to the app:
+    /// direct-APK builds check `android-<arch>` with `"android"` fallback,
+    /// whereas Play Store / AAB builds (`direct_apk == false`) check only
+    /// `"android"` and accept only a store link (`sha256.is_none()`), never a
+    /// direct APK.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    fn select_android_update(
+        config: &Config,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        direct_apk: bool,
+        arch: &str,
+    ) -> Result<Option<nsh_updater::Available>, nsh_updater::Error> {
+        config.check_android(manifest, signature, direct_apk.then_some(arch))
+    }
+
+    /// Re-verifies `archive`'s SHA-256 digest, expected size, and APK/ZIP
+    /// structure while staging a read-only copy into `android.staging_dir()`
+    /// (`<cacheDir>/nsh-updater-apks/update-<sha256>.apk`).
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    fn prepare_android_apk(
+        android: &dyn AndroidUpdater,
+        archive: &std::path::Path,
+        expected_sha256: &str,
+        expected_size: Option<u64>,
+    ) -> Result<PathBuf, String> {
+        let staging_dir = android
+            .staging_dir()
+            .ok_or_else(|| "Android cache directory is unavailable".to_owned())?;
+        nsh_updater::apk::stage_apk(archive, &staging_dir, expected_sha256, expected_size)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stages a digest-verified read-only copy of the downloaded Android APK
+    /// and hands it to the platform installer.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    async fn run_android_install(
+        android: &Arc<dyn AndroidUpdater>,
+        archive: PathBuf,
+        expected_sha256: String,
+        expected_size: Option<u64>,
+    ) -> Result<(), JsError> {
+        let staged = blocking({
+            let android = android.clone();
+            move || prepare_android_apk(&*android, &archive, &expected_sha256, expected_size)
+        })
+        .await?;
+        match android.install_apk(&staged).await {
+            Ok(AndroidInstallOutcome::Launched) => Ok(()),
+            Ok(AndroidInstallOutcome::PermissionRequired(message)) => {
+                Err(JsError::Error(message).with_code(codes::UPDATE_PERMISSION_REQUIRED))
+            }
+            Err(message) => Err(JsError::Error(message)),
+        }
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
         windows
     ))]
     pub(super) async fn install(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
         wound_down(&found).await;
-        let pending = pending(&sys)?;
-        let archive = pending.archive.borrow().clone().ok_or_else(|| {
-            JsError::Error("nothing is downloaded: call downloadUpdate first".into())
-        })?;
+        let (pending, archive) = downloaded_app(&sys)?;
         let installation = pending.installation.clone();
         // The restart starts the app at the path the user knows: once the
         // directory or `.app` is swapped, this process' executable is the
@@ -2113,10 +2358,28 @@ mod native {
         std::future::pending().await
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) async fn install(sys: System) -> Result<(), JsError> {
+        let found = sys.locals.get::<Found>();
+        let _operation = begin(&found)?;
+        wound_down(&found).await;
+        let (pending, archive) = downloaded_app(&sys)?;
+        let Some(android) = android_updater() else {
+            return Err(unavailable());
+        };
+        let Some(expected_sha256) = pending.available.sha256.clone() else {
+            return Err(JsError::Error(
+                "downloaded Android update has no SHA-256 digest".into(),
+            ));
+        };
+        run_android_install(android, archive, expected_sha256, pending.available.size).await
+    }
+
     #[cfg(not(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
-        windows
+        windows,
+        target_os = "android"
     )))]
     pub(super) async fn install(_: System) -> Result<(), JsError> {
         Err(unavailable())
@@ -2131,10 +2394,7 @@ mod native {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
         wound_down(&found).await;
-        let pending = pending(&sys)?;
-        let archive = pending.archive.borrow().clone().ok_or_else(|| {
-            JsError::Error("nothing is downloaded: call downloadUpdate first".into())
-        })?;
+        let (pending, archive) = downloaded_app(&sys)?;
         let installation = pending.installation.clone();
         // Keep any previously staged exit hook intact until the new stage
         // succeeds; set_at_exit below replaces and drops the superseded Staged.
@@ -2365,6 +2625,42 @@ mod native {
             windows
         ))]
         #[test]
+        fn both_install_modes_identify_an_update_that_needs_downloading() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            let dir = TempDir::new("not-downloaded");
+            let root = dir.path().join("app");
+            let installation =
+                nsh_updater::install::Installation::directory(&root, &root.join("App")).unwrap();
+            // A new check can keep the same version but select another
+            // archive. The new selection starts without a download.
+            *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
+                host: Arc::new(Channels(Default::default())),
+                available: Available::default(),
+                dir: dir.path().join("updates"),
+                archive: RefCell::new(None),
+                installation,
+            }));
+            for error in [
+                rt.block_on(install(sys.clone())).unwrap_err(),
+                rt.block_on(install_on_quit(sys)).unwrap_err(),
+            ] {
+                assert_eq!(error.code(), Some("ERR_NSH_UPDATE_NOT_DOWNLOADED"));
+                assert_eq!(
+                    error.message(),
+                    "nothing is downloaded: call downloadUpdate first"
+                );
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
         fn failed_install_on_quit_refresh_keeps_earlier_staged_exit_hook() {
             // Run in an isolated child process so mutating process-global
             // `AT_EXIT` / `PROGRAM` cannot race with parallel `restart` tests.
@@ -2567,6 +2863,8 @@ mod native {
             installed: Vec<crate::runtime::ExtensionInfo>,
             /// `verify_extension`'s (id, newer than) calls.
             extension_verified: std::sync::Mutex<Vec<(String, u64)>>,
+            /// The profile it reports (`host_profile`).
+            profile: nsh_updater::HostProfile,
         }
 
         enum ScriptedResponse {
@@ -2597,6 +2895,7 @@ mod native {
                     urls: std::sync::Mutex::new(Vec::new()),
                     installed: Vec::new(),
                     extension_verified: std::sync::Mutex::new(Vec::new()),
+                    profile: nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION")),
                 }
             }
 
@@ -2692,6 +2991,10 @@ mod native {
                     version: "2.0.1".into(),
                     build: 5,
                 })
+            }
+
+            fn host_profile(&self) -> nsh_updater::HostProfile {
+                self.profile.clone()
             }
         }
 
@@ -3462,6 +3765,51 @@ mod native {
         }
 
         #[test]
+        fn a_package_check_offers_only_what_the_host_runs() {
+            let entry = |requires: serde_json::Value| {
+                serde_json::to_vec(&serde_json::json!({
+                    "id": "dev.noop.app",
+                    "version": "1.0.1",
+                    "package": {
+                        "version": "1.0.1", "build": 2, "url": "app-2.nshpkg",
+                        "sha256": "ab", "size": 2, "minRuntime": "0.1.0",
+                        "requires": requires,
+                    },
+                }))
+                .unwrap()
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("package-needs");
+            let check = |manifest: Vec<u8>, profile: nsh_updater::HostProfile| {
+                let mut host = ScriptedHost::new(b"", []);
+                host.package_config = Some(
+                    format!(
+                        r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"url":"{STABLE}","publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"]}}}}"#
+                    )
+                    .into_bytes(),
+                );
+                host.package_manifest = Some(manifest);
+                host.profile = profile;
+                let mut sys = System::default().with_updater(Some(Arc::new(host)));
+                sys.data_dir = Some(dir.path().to_path_buf());
+                rt.block_on(check_package(sys, None, None)).unwrap()
+            };
+            let runtime_only = nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION"));
+            let profile = runtime_only
+                .clone()
+                .link(nsh_updater::LinkedNshm::new("acme-ui", "0.3.2"));
+            let fits = entry(serde_json::json!({ "acme-ui": { "version": "0.3.0" } }));
+            let newer = entry(serde_json::json!({ "acme-ui": { "version": "0.4.0" } }));
+            assert_eq!(check(fits.clone(), profile.clone()).unwrap().build, 2.0);
+            assert!(check(newer, profile).is_none());
+            // A host that knows only its runtime links no nshm.
+            assert!(check(fits, runtime_only.clone()).is_none());
+            assert!(check(entry(serde_json::json!({})), runtime_only).is_some());
+        }
+
+        #[test]
         fn a_package_check_reads_the_feed_the_app_names_when_it_opts_in() {
             let payload = b"signed-nshpkg-bytes";
             let manifest = serde_json::to_vec(&serde_json::json!({
@@ -3756,6 +4104,252 @@ mod native {
                     .exists()
             );
             assert!(!dir2.path().join(UPDATES).join(NEXT).exists());
+        }
+
+        #[test]
+        fn android_update_selection_keeps_play_store_builds_off_direct_apks() {
+            let mut config = Config::default();
+            config.id = "com.example.app".into();
+            config.version = "1.0.0".into();
+            config.url = Some("https://updates.example.com/latest.json".into());
+
+            // Mixed feed: per-ABI direct APK + Play Store link under `"android"`.
+            let mixed = serde_json::json!({
+                "id": "com.example.app",
+                "version": "1.1.0",
+                "platforms": {
+                    "android-aarch64": {
+                        "url": "https://updates.example.com/App-1.1.0-android-aarch64.apk",
+                        "sha256": "a".repeat(64),
+                        "size": 1024
+                    },
+                    "android": {
+                        "url": "https://play.google.com/store/apps/details?id=com.example.app"
+                    }
+                }
+            });
+            let mixed_bytes = serde_json::to_vec(&mixed).unwrap();
+
+            // Direct-APK build gets the ABI-specific APK.
+            let direct = select_android_update(&config, &mixed_bytes, None, true, "aarch64")
+                .unwrap()
+                .expect("direct APK build selects android-aarch64");
+            assert_eq!(
+                direct.url,
+                "https://updates.example.com/App-1.1.0-android-aarch64.apk"
+            );
+            assert!(direct.sha256.is_some());
+
+            // Play Store / AAB build (`direct_apk = false`) selects ONLY the Play Store link.
+            let store = select_android_update(&config, &mixed_bytes, None, false, "aarch64")
+                .unwrap()
+                .expect("Play Store build selects android store link");
+            assert_eq!(
+                store.url,
+                "https://play.google.com/store/apps/details?id=com.example.app"
+            );
+            assert!(store.sha256.is_none());
+
+            // Direct-APK build on an ABI absent from the feed falls back to `"android"` store link.
+            let fallback = select_android_update(&config, &mixed_bytes, None, true, "x86_64")
+                .unwrap()
+                .expect("direct APK build falls back to android store link");
+            assert_eq!(
+                fallback.url,
+                "https://play.google.com/store/apps/details?id=com.example.app"
+            );
+            assert!(fallback.sha256.is_none());
+
+            // Universal APK under `"android"` (has sha256) is offered to direct-APK builds only.
+            let universal = serde_json::json!({
+                "id": "com.example.app",
+                "version": "1.1.0",
+                "platforms": {
+                    "android": {
+                        "url": "https://updates.example.com/App-1.1.0-android.apk",
+                        "sha256": "b".repeat(64),
+                        "size": 2048
+                    }
+                }
+            });
+            let universal_bytes = serde_json::to_vec(&universal).unwrap();
+            assert!(
+                select_android_update(&config, &universal_bytes, None, true, "aarch64")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                select_android_update(&config, &universal_bytes, None, false, "aarch64")
+                    .unwrap()
+                    .is_none(),
+                "Play Store build must never be offered a direct APK under android"
+            );
+
+            // Feed with only a per-ABI direct APK offers nothing to a Play Store build.
+            let apk_only = serde_json::json!({
+                "id": "com.example.app",
+                "version": "1.1.0",
+                "platforms": {
+                    "android-aarch64": {
+                        "url": "https://updates.example.com/App-1.1.0-android-aarch64.apk",
+                        "sha256": "c".repeat(64),
+                        "size": 1024
+                    }
+                }
+            });
+            let apk_only_bytes = serde_json::to_vec(&apk_only).unwrap();
+            assert!(
+                select_android_update(&config, &apk_only_bytes, None, false, "aarch64")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn android_apk_install_stages_digest_verified_readonly_copy_and_rejects_tampering() {
+            struct FakeAndroidUpdater {
+                staging: Option<PathBuf>,
+                outcome: Result<AndroidInstallOutcome, String>,
+                installed: std::sync::Mutex<Vec<PathBuf>>,
+            }
+
+            impl AndroidUpdater for FakeAndroidUpdater {
+                fn can_install(&self, _config: &[u8]) -> bool {
+                    true
+                }
+
+                fn staging_dir(&self) -> Option<PathBuf> {
+                    self.staging.clone()
+                }
+
+                fn install_apk(
+                    &self,
+                    apk: &std::path::Path,
+                ) -> std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<Output = Result<AndroidInstallOutcome, String>>
+                            + Send,
+                    >,
+                > {
+                    self.installed.lock().unwrap().push(apk.to_path_buf());
+                    let outcome = self.outcome.clone();
+                    Box::pin(async move { outcome })
+                }
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("android-install");
+            let mut apk_bytes = Vec::new();
+            apk_bytes.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            apk_bytes.extend_from_slice(&[0u8; 26]);
+            apk_bytes.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            apk_bytes.extend_from_slice(&[0u8; 18]);
+            let apk_sha = nsh_updater::sha256(&apk_bytes);
+            let apk_size = apk_bytes.len() as u64;
+
+            let downloaded = dir.path().join("download-raw");
+            std::fs::write(&downloaded, &apk_bytes).unwrap();
+            let staging = dir.path().join("cache/nsh-updater-apks");
+            std::fs::create_dir_all(&staging).unwrap();
+            let stale = staging.join(format!("update-{}.apk", "0".repeat(64)));
+            std::fs::write(&stale, b"stale").unwrap();
+            let keep = staging.join("notes.txt");
+            std::fs::write(&keep, b"keep").unwrap();
+
+            // Always stages into `<staging>/update-<sha256>.apk` and prunes stale staged APKs.
+            let launched_updater = Arc::new(FakeAndroidUpdater {
+                staging: Some(staging.clone()),
+                outcome: Ok(AndroidInstallOutcome::Launched),
+                installed: std::sync::Mutex::new(Vec::new()),
+            });
+            let updater: Arc<dyn AndroidUpdater> = launched_updater.clone();
+            rt.block_on(run_android_install(
+                &updater,
+                downloaded.clone(),
+                apk_sha.clone(),
+                Some(apk_size),
+            ))
+            .unwrap();
+            let expected_staged = staging.join(format!("update-{apk_sha}.apk"));
+            assert_eq!(
+                launched_updater.installed.lock().unwrap().as_slice(),
+                std::slice::from_ref(&expected_staged)
+            );
+            assert!(expected_staged.exists());
+            assert!(
+                std::fs::metadata(&expected_staged)
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            );
+            assert!(!stale.exists());
+            assert!(keep.exists());
+
+            // PermissionRequired maps to `ERR_NSH_UPDATE_PERMISSION_REQUIRED`.
+            let denied_updater = Arc::new(FakeAndroidUpdater {
+                staging: Some(staging.clone()),
+                outcome: Ok(AndroidInstallOutcome::PermissionRequired(
+                    "permission denied".into(),
+                )),
+                installed: std::sync::Mutex::new(Vec::new()),
+            });
+            let updater: Arc<dyn AndroidUpdater> = denied_updater.clone();
+            let err = rt
+                .block_on(run_android_install(
+                    &updater,
+                    downloaded.clone(),
+                    apk_sha.clone(),
+                    Some(apk_size),
+                ))
+                .unwrap_err();
+            assert_eq!(err.code(), Some(codes::UPDATE_PERMISSION_REQUIRED));
+
+            // Tampered file (digest mismatch) is rejected before invoking the installer.
+            let tampered = dir.path().join("download-tampered");
+            let mut bad_bytes = apk_bytes.clone();
+            bad_bytes[10] ^= 0xff;
+            std::fs::write(&tampered, &bad_bytes).unwrap();
+            let never_called = Arc::new(FakeAndroidUpdater {
+                staging: Some(staging.clone()),
+                outcome: Ok(AndroidInstallOutcome::Launched),
+                installed: std::sync::Mutex::new(Vec::new()),
+            });
+            let updater: Arc<dyn AndroidUpdater> = never_called.clone();
+            assert!(
+                rt.block_on(run_android_install(
+                    &updater,
+                    tampered,
+                    apk_sha.clone(),
+                    Some(apk_size),
+                ))
+                .is_err()
+            );
+            assert!(never_called.installed.lock().unwrap().is_empty());
+
+            // Corrupt non-ZIP file is rejected even when its SHA-256 matches.
+            let corrupt = dir.path().join("download-corrupt");
+            std::fs::write(&corrupt, b"not a zip").unwrap();
+            let corrupt_sha = nsh_updater::sha256(b"not a zip");
+            assert!(
+                rt.block_on(run_android_install(&updater, corrupt, corrupt_sha, Some(9),))
+                    .is_err()
+            );
+            assert!(never_called.installed.lock().unwrap().is_empty());
+
+            // Symlinked download source is rejected before invoking the installer.
+            #[cfg(unix)]
+            {
+                let link = dir.path().join("download-link");
+                std::os::unix::fs::symlink(&downloaded, &link).unwrap();
+                assert!(
+                    rt.block_on(run_android_install(&updater, link, apk_sha, Some(apk_size),))
+                        .is_err()
+                );
+                assert!(never_called.installed.lock().unwrap().is_empty());
+            }
         }
     }
 }

@@ -17,10 +17,14 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventMask,
-        NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSCursor, NSEvent, NSEventMask,
+        NSEventModifierFlags, NSEventType, NSTextInputClient, NSTextView, NSView, NSWindow,
+        NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSSize},
+    objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSNotFound, NSPoint, NSProcessInfo, NSRange, NSRect, NSSize,
+        NSString,
+    },
 };
 
 /// Focus and press events, in order, as `focus field` / `press field`.
@@ -71,6 +75,16 @@ fn Page() -> impl IntoElement {
                     .h(px(32.0))
                     .p(px(6.0))
                     .on_focus(|| note("focus quiet")),
+            )
+            .child(
+                input()
+                    .test_id("secure")
+                    .masked(true)
+                    .default_value("Secret")
+                    .w(px(240.0))
+                    .h(px(32.0))
+                    .on_focus(|| note("focus secure"))
+                    .on_press(|| note("press secure")),
             ),
     )
 }
@@ -279,6 +293,77 @@ pub(super) fn run() {
         &[],
         "a click on the padding of an input that does not listen",
     );
+
+    // The first click focuses the field. The second lands on AppKit's
+    // secure editor, whose tracking loop can consume the release.
+    let secure = find(&root, "secure").unwrap();
+    check(
+        &app,
+        &window,
+        &secure,
+        (16.0, 16.0, 16.0),
+        &["focus secure", "press secure"],
+        "a click that focuses a secure input",
+    );
+    EVENTS.lock().unwrap().clear();
+    let point = secure.convertPoint_toView(NSPoint::new(100.0, 16.0), None);
+    let ts = NSProcessInfo::processInfo().systemUptime();
+    let number = window.windowNumber();
+    // Queue the release for the editor's tracking loop. Never send it
+    // separately to the window: doing so would mask a missed release.
+    app.postEvent_atStart(
+        &mouse_event(NSEventType::LeftMouseUp, point, number, ts + 0.01),
+        true,
+    );
+    app.postEvent_atStart(
+        &mouse_event(NSEventType::LeftMouseDown, point, number, ts),
+        true,
+    );
+    // SAFETY: AppKit's immutable default run-loop mode.
+    let mode = unsafe { NSDefaultRunLoopMode };
+    let down = app
+        .nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::LeftMouseDown,
+            None,
+            mode,
+            true,
+        )
+        .unwrap();
+    app.sendEvent(&down);
+
+    let editor = window
+        .firstResponder()
+        .unwrap()
+        .downcast::<NSTextView>()
+        .unwrap();
+    // SAFETY: insert a plain string at the current selection as user typing does.
+    unsafe {
+        editor.insertText_replacementRange(
+            &NSString::from_str("x"),
+            NSRange::new(NSNotFound as usize, 0),
+        );
+    }
+    assert_eq!(editor.selectedRange(), NSRange::new(7, 0));
+
+    // Moving off the field without another click must restore the cursor.
+    NSCursor::IBeamCursor().set();
+    let beside = row.convertPoint_toView(NSPoint::new(320.0, 20.0), None);
+    root.subviews()
+        .firstObject()
+        .unwrap()
+        .mouseMoved(&mouse_event(
+            NSEventType::MouseMoved,
+            beside,
+            window.windowNumber(),
+            NSProcessInfo::processInfo().systemUptime(),
+        ));
+    assert_eq!(NSCursor::currentCursor(), NSCursor::arrowCursor());
+
+    until(&app, "click in the focused secure editor", || {
+        !events().is_empty()
+    });
+    pump(&app, 100);
+    assert_eq!(events(), ["press secure"]);
 
     surface.stop();
     window.close();

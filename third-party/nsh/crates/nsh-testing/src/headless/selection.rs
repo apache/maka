@@ -63,6 +63,8 @@ struct Text {
     lines: Vec<Vec<u32>>,
     /// The list marker beside it (`selection::marker_of`).
     marker: Option<String>,
+    /// It continues the text before it (`continuesText`).
+    continues: bool,
 }
 
 impl Text {
@@ -109,6 +111,7 @@ impl Text {
             line: line.0,
             lines,
             marker: None,
+            continues: false,
         }
     }
 
@@ -156,6 +159,10 @@ impl SelectionTexts for Texts {
         self.0[i].marker.as_deref()
     }
 
+    fn continues(&self, i: usize) -> bool {
+        self.0[i].continues
+    }
+
     fn range_bounds(&self, i: usize, range: Range<u32>) -> Option<Bounds<Points>> {
         let text = &self.0[i];
         let origin = text.frame.origin;
@@ -187,6 +194,7 @@ impl Headless {
                 .into_iter()
                 .map(|(id, text, frame, marker)| Text {
                     marker,
+                    continues: self.screen.continues_text(id),
                     ..Text::new(id, text, frame)
                 })
                 .collect(),

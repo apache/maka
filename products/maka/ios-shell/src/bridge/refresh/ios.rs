@@ -57,7 +57,7 @@ pub(crate) fn install(host: HostChannel, support_dir: PathBuf, runtime: Handle) 
                 }
             };
             if let Ok(uri) = std::env::var("MAKA_IOS_PAIR_URI") {
-                bridge.queue_onboarding_uri(uri);
+                bridge.queue_launch_uri(uri);
             }
             nsh_platform_ios::set_ui_sets(crate::ui_sets(Some(&bridge)));
             super::super::preview::install(&bridge);

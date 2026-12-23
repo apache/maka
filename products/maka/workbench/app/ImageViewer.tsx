@@ -24,8 +24,10 @@ import {
   Image,
   inputAction,
   keymap,
+  platform,
   signal,
   Text,
+  untracked,
   View,
 } from 'nsh';
 import type { FileActions } from './fileActions';
@@ -33,7 +35,7 @@ import { fileActionItems } from './FileActionMenu';
 import { useHost } from './host';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
 import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
-import { WindowDialog } from './ModalDialog';
+import { dialogMotionProps, WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText } from './text';
@@ -388,11 +390,19 @@ export function ImageViewer(props: {
     current.set(next.uri);
     if (size()) resetFit();
   };
+  const open = signal(true);
+  const dismiss = () => {
+    if (platform.idiom === 'terminal') {
+      props.close();
+      return;
+    }
+    if (untracked(open)) open.set(false);
+  };
   // Own the window's zoom/pan/dismiss keys while the full-screen modal is open, even after dragging the canvas.
   // Bind both modified and plain zoom keys because desktop menu bars may claim mod+plus/minus/0.
   const unbind = keymap.bind(
     {
-      escape: props.close,
+      escape: dismiss,
       'mod+plus': () => control({ uri: image().uri, kind: 'in' }),
       'mod+shift+plus': () => control({ uri: image().uri, kind: 'in' }),
       plus: () => control({ uri: image().uri, kind: 'in' }),
@@ -437,16 +447,28 @@ export function ImageViewer(props: {
     }) as const;
   return (
     <WindowDialog
-      animation="none"
+      open={open()}
+      {...dialogMotionProps()}
       onOpen={() => {
         if (alive) closeButton?.focus();
       }}
-      onOpenChange={props.close}
+      onOpenChange={({ open: next }) => {
+        if (!next) dismiss();
+      }}
+      onClose={props.close}
+      backdropStyle={
+        platform.idiom === 'terminal' ? undefined : { backgroundColor: DARK.background }
+      }
       style={{ flex: 1 }}
     >
       <View
         accessibilityLabel={tr('Full screen image viewer')}
-        style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: DARK.background }}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          minHeight: 0,
+          ...(platform.idiom === 'terminal' ? { backgroundColor: DARK.background } : {}),
+        }}
       >
         <Canvas />
         {/* Light mode on Windows/Linux draws dark window caption glyphs in the top-right corner; back them with chrome fill so they remain visible over the dark viewer. */}
@@ -511,7 +533,7 @@ export function ImageViewer(props: {
             }}
             accessibilityLabel={tr('Close full screen image')}
             tooltip={textTooltip(() => tr('Close · Esc'))}
-            onPress={props.close}
+            onPress={dismiss}
             style={{
               ...darkControlStyle(),
               width: 36,

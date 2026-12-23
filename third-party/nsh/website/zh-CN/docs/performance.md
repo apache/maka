@@ -1,7 +1,7 @@
 ---
 title: 性能
 description: NSH 如何让应用保持高速（Rust 应用、原生运行时、批量跨线程、原生动画、虚拟化列表），这对你的代码意味着什么，以及如何在无界面环境和屏幕上测量。
-order: 62
+order: 50
 group: tools
 ---
 

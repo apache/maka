@@ -31,6 +31,7 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
@@ -66,6 +67,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           align="start"
           offset={8}
           margin={8}
+          {...dropdownMotionProps('bottom', 'start')}
           popupStyle={{
             ...floatingStyle(),
             width: 420,

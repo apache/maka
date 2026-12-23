@@ -61,6 +61,7 @@ are methods of the `Scrollable` trait, which lists share.
 | `decelerationRate` | `.deceleration(rate)` | `"normal" \| "fast" \| number` | platform | How fast a fling slows down: the velocity kept per millisecond (`normal` 0.998, `fast` 0.99). |
 | `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content. |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Keeps the scroll indicator this far from the view's edges, clear of bars floating over it; the content still scrolls under them. |
+| `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | Fades the content out over this many points at an edge with more content beyond it (`start`: top or left, `end`: bottom or right); the scroll indicator stays whole. |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | Where it starts. |
 | `contentStyle` | the content view's own styles | `ViewStyle` | | The style of a view around the children that scrolls with them; `flexGrow: 1` makes it at least as tall as the viewport (a centered empty state). |
 | `contentClass` | the content view's own styles | `string` | | The same as classes, e.g. `"grow justify-center p-4"`. |
@@ -206,4 +207,8 @@ changes; their children are mirrored.
   indicator only along the axis it scrolls, and browsers that cannot style their scroll bars (Firefox) ignore it.
   On Android, while every edge is 0 the indicator stays within `contentInset` as before; once any edge is set, it
   follows `scrollbarInset` alone, as on the other platforms.
+- `fadingEdgeLength` fades the content only: the platform's indicator, NSH's own bar and the built-in `scrollbar`
+  stay whole, and an app's own `maskImage` on the view still applies to all of it. GPUI has no alpha mask, so it draws
+  the fade in up to ten steps per edge, at extra drawing cost while a fade shows, and not under a rotated or skewed
+  scroll view; browsers without CSS masks show the content unfaded.
 - iOS redraws texts and canvases at the zoomed resolution when a zoom ends.

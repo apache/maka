@@ -62,6 +62,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{
+    geom::Mat4,
+    render::{DrawCx, rect_f},
+    surface::Surface,
+    view::{NshView, ViewState},
+    window::UiThread,
+};
 pub use nsh_core::image::loader::AssetBase;
 use nsh_core::{
     Command, EventKind, EventPayload, ImageData, ImageOptions, ImageSource, NodeId, ObjectPosition,
@@ -106,14 +113,7 @@ use windows::{
     },
     core::Interface,
 };
-
-use crate::{
-    geom::Mat4,
-    render::{DrawCx, rect_f},
-    surface::Surface,
-    view::{NshView, ViewState},
-    window::UiThread,
-};
+use windows_numerics::Matrix3x2;
 
 /// The longest side of a decoded image, in pixels: larger images are
 /// scaled down as they decode (every Direct3D 10+ device draws bitmaps
@@ -787,7 +787,7 @@ pub(crate) fn load_menu_icon(
     };
     fetch(
         surface,
-        &source.at_pixel_ratio(surface.scale()),
+        &source.at_pixel_ratio(scale),
         nsh_core::desktop::menu_icon::want(scale),
         Frames::First,
         Priority::Visible,
@@ -805,6 +805,8 @@ pub(crate) struct CanvasBitmap {
     /// 1 for a bitmap decoded whole, whose units are its pixels; an SVG's
     /// pixels per point, as it was rasterized.
     pub(crate) scale: f32,
+    /// True when the source is an SVG, which re-rasterizes on display DPI changes.
+    pub(crate) vector: bool,
 }
 
 /// Loads the bitmap `uri` (`https://…`, `asset:/…`, a file path, `data:`)
@@ -825,6 +827,7 @@ pub(crate) fn load_bitmap(
     let done = move |result: Result<(Picture, Lease), String>| {
         done(result.map(|(p, _)| {
             // What it was decoded at over its own size.
+            let vector = matches!(p.natural, Natural::Vector(_));
             let own = match p.natural {
                 Natural::Vector(points) => points.width.0,
                 Natural::Pixels(width, _) => width as f32,
@@ -837,6 +840,7 @@ pub(crate) fn load_bitmap(
             CanvasBitmap {
                 frame: p.frame,
                 scale,
+                vector,
             }
         }))
     };
@@ -960,6 +964,12 @@ pub(crate) struct ImageState {
     /// The surface's key and the view's node id: timers find the view
     /// again with them (and find nothing once it is gone).
     owner: (u64, NodeId),
+    /// The display scale this view last requested a decode at (`0.0`: none yet).
+    loaded_scale: Cell<f32>,
+    /// Display DPI changed while an initial source load was still in flight.
+    rescale_pending: bool,
+    /// A draw-time scale mismatch queued a rescale on the UI thread.
+    rescaling: Cell<bool>,
 }
 
 /// Where an animation is in its timeline: pure bookkeeping, in monotonic
@@ -1188,14 +1198,50 @@ pub(crate) fn create(view: &NshView) {
     view.state_mut().image = Some(ImageState::default());
 }
 
-/// The size `surface` shows an image in a box of `frame` at: the box in
-/// device pixels, fitted by `mode`.
-fn want(surface: &Surface, frame: Size<Points>, mode: ResizeMode) -> Want {
+/// The size a window at `scale` shows an image in a box of `frame` at: the
+/// box in device pixels, fitted by `mode`.
+fn want_at(scale: f32, frame: Size<Points>, mode: ResizeMode) -> Want {
     Want {
         size: frame,
-        scale: surface.scale(),
+        scale,
         mode,
     }
+}
+
+/// The longest-side pixel target `picture` was decoded for (from its cache key
+/// when adopted, falling back to its decoded pixel dimensions).
+fn decoded_longest(picture: &Picture) -> u32 {
+    picture
+        .frame
+        .key
+        .get()
+        .map(|k| k.longest)
+        .filter(|&l| l > 0)
+        .unwrap_or_else(|| {
+            let (w, h) = picture.frame.size();
+            w.max(h)
+        })
+}
+
+/// Exact-size threshold matching `nsh_core::image::decoded`'s icon decode cap.
+const EXACT_ICON_SIDE: u32 = 64;
+
+/// Whether a picture decoded for `current` longest pixels should reload for a
+/// new `target` longest-side requirement.
+///
+/// Normal layout resizes (`scale_changed == false`) only grow so shrinking
+/// animations do not thrash decodes. Display DPI changes (`scale_changed ==
+/// true`) also reload smaller targets for vectors (SVGs) and icon-sized images
+/// so scaling down (e.g. 200% -> 125% or 100%) re-rasterizes 1:1 instead of
+/// bilinearly resampling thin strokes.
+fn should_reload(natural: Natural, current: u32, target: u32, scale_changed: bool) -> bool {
+    if target > current {
+        return true;
+    }
+    if !scale_changed || target == current || target == 0 {
+        return false;
+    }
+    matches!(natural, Natural::Vector(_)) || target <= EXACT_ICON_SIDE
 }
 
 /// An image view's source changed.
@@ -1231,6 +1277,9 @@ pub(crate) fn set(
             image.alpha = 1.0;
             image.fade = None;
             image.playback = None;
+            image.loaded_scale.set(0.0);
+            image.rescale_pending = false;
+            image.rescaling.set(false);
         }
         if !same_placeholder {
             image.placeholder_epoch += 1;
@@ -1280,12 +1329,14 @@ pub(crate) fn set(
 /// Starts the loads `view` waits for: its source's, then its placeholder's
 /// (not needed when the source is in memory).
 fn start(surface: &Rc<Surface>, view: &NshView) {
+    let scale = crate::app_window::window_showing(surface, view).1;
     let (generation, events, owner, source, frame, mode) = {
         let s = view.state();
         let (events, frame) = (s.events, s.frame.size);
         let Some(image) = s.image.as_ref() else {
             return;
         };
+        image.loaded_scale.set(scale);
         let source = image
             .source
             .clone()
@@ -1300,7 +1351,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         )
     };
     let id = owner.1;
-    let want = want(surface, frame, mode);
+    let want = want_at(scale, frame, mode);
     if let Some(source) = source {
         let progress = events.contains(EventKind::Progress).then(|| {
             Box::new(move |loaded: u64, total: u64| {
@@ -1422,67 +1473,169 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
 /// `view`'s frame changed: an image now shown larger than it was decoded
 /// loads the larger size, showing the smaller one meanwhile.
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
-    let (generation, owner, source, want) = {
-        let s = view.state();
-        let frame = s.frame.size;
-        let Some(image) = s.image.as_ref() else {
-            return;
-        };
-        let (Some(picture), Some(source)) = (&image.image, &image.source) else {
-            return;
-        };
-        if image.load.is_some() {
-            return;
-        }
-        let want = want(surface, frame, image.mode);
-        let density = context(surface, &source.uri)
-            .locate(source)
-            .map_or(1.0, |l| l.density());
-        let longest = want.longest(picture.natural, density, source.size);
-        let (w, h) = picture.frame.size();
-        if longest <= w.max(h) {
-            return;
-        }
-        (image.generation, image.owner, source.clone(), want)
-    };
-    let done = move |result: Result<(Picture, Lease), String>| {
-        let Some(view) = owner_view(owner) else {
-            return;
-        };
+    let scale = crate::app_window::window_showing(surface, view).1;
+    reload_for_scale(surface, view, scale, false);
+}
+
+/// The window showing `view` changed display DPI (`WM_DPICHANGED`, moving
+/// between monitors, or opening on a display with another scale): SVGs and
+/// images whose target pixel bucket changed reload at the new scale without
+/// blanking the current frame.
+pub(crate) fn scale_changed(surface: &Rc<Surface>, view: &NshView) {
+    let scale = crate::app_window::window_showing(surface, view).1;
+    scale_changed_to(surface, view, scale);
+}
+
+fn scale_changed_to(surface: &Rc<Surface>, view: &NshView, scale: f32) {
+    reload_for_scale(surface, view, scale, true);
+}
+
+fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_changed: bool) {
+    let (main_reload, placeholder_reload) = {
         let mut s = view.state_mut();
-        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+        let frame = s.frame.size;
+        let Some(image) = s.image.as_mut() else {
             return;
         };
-        image.load = None;
-        let Ok((picture, lease)) = result else { return };
-        // The same image, larger: no new load events; an animation plays
-        // on from the frame it was. A decode that cannot play the same
-        // frames keeps the one playing (its frames are what draws).
-        if let Some(p) = image.playback.as_mut() {
-            match picture.animation.clone() {
-                Some(a) if a.len() == p.animation.len() => p.animation = a,
-                _ => return,
-            }
+        if image.deferred {
+            return;
         }
-        image.image = Some(picture);
-        image.lease = lease;
-        drop(s);
-        view.changed();
+        if scale_changed {
+            image.loaded_scale.set(scale);
+            image.rescaling.set(false);
+        }
+        let want = want_at(scale, frame, image.mode);
+        let main_reload = match (&image.image, &image.source) {
+            (Some(picture), Some(source)) => {
+                // On a DPI change, drop any stale resize reload so rapid scale
+                // transitions converge to the latest scale instead of staying
+                // blocked behind an older in-flight decode.
+                if scale_changed {
+                    image.load = None;
+                    image.rescale_pending = false;
+                }
+                if image.load.is_some() {
+                    None
+                } else {
+                    let density = context(surface, &source.uri)
+                        .locate(source)
+                        .map_or(1.0, |l| l.density());
+                    let longest = want.longest(picture.natural, density, source.size);
+                    let current = decoded_longest(picture);
+                    if should_reload(picture.natural, current, longest, scale_changed) {
+                        image.loaded_scale.set(scale);
+                        Some((image.generation, image.owner, source.clone(), want))
+                    } else {
+                        None
+                    }
+                }
+            }
+            (None, Some(_)) if scale_changed && image.load.is_some() => {
+                image.rescale_pending = true;
+                None
+            }
+            _ => None,
+        };
+        let placeholder_reload = if scale_changed
+            && (image.image.is_none() || image.fade.is_some())
+            && let (Some(placeholder), Some(source)) =
+                (&image.placeholder, &image.options.placeholder)
+        {
+            image.placeholder_load = None;
+            let density = context(surface, &source.uri)
+                .locate(source)
+                .map_or(1.0, |l| l.density());
+            let longest = want.longest(placeholder.natural, density, source.size);
+            let current = decoded_longest(placeholder);
+            if should_reload(placeholder.natural, current, longest, true) {
+                Some((image.placeholder_epoch, image.owner, source.clone(), want))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (main_reload, placeholder_reload)
     };
-    let load = fetch(
-        surface,
-        &source,
-        want,
-        Frames::All,
-        Priority::Visible,
-        None,
-        Box::new(done),
-    );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
-        && i.generation == generation
-    {
-        i.load = Some(load);
+    if let Some((generation, owner, source, want)) = main_reload {
+        let done = move |result: Result<(Picture, Lease), String>| {
+            let Some(view) = owner_view(owner) else {
+                return;
+            };
+            let mut s = view.state_mut();
+            let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+                return;
+            };
+            image.load = None;
+            let Ok((picture, lease)) = result else { return };
+            // The same image, at the new pixel size: no new load events; an
+            // animation plays on from the frame it was. A decode that cannot
+            // play the same frames keeps the one playing (its frames are what
+            // draws).
+            if let Some(p) = image.playback.as_mut() {
+                match picture.animation.clone() {
+                    Some(a) if a.len() == p.animation.len() => p.animation = a,
+                    _ => return,
+                }
+            }
+            image.image = Some(picture);
+            image.lease = lease;
+            drop(s);
+            view.changed();
+        };
+        let load = fetch(
+            surface,
+            &source,
+            want,
+            Frames::All,
+            Priority::Visible,
+            None,
+            Box::new(done),
+        );
+        if let Some(load) = load
+            && let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    }
+    if let Some((placeholder_epoch, owner, source, want)) = placeholder_reload {
+        let done = move |result: Result<(Picture, Lease), String>| {
+            let Some(view) = owner_view(owner) else {
+                return;
+            };
+            let mut s = view.state_mut();
+            let Some(image) = s
+                .image
+                .as_mut()
+                .filter(|i| i.placeholder_epoch == placeholder_epoch)
+            else {
+                return;
+            };
+            image.placeholder_load = None;
+            let Ok((picture, lease)) = result else { return };
+            if image.image.is_none() || image.fade.is_some() {
+                image.placeholder = Some(picture);
+                image.placeholder_lease = lease;
+                drop(s);
+                view.changed();
+            }
+        };
+        let load = fetch(
+            surface,
+            &source,
+            want,
+            Frames::All,
+            Priority::Visible,
+            None,
+            Box::new(done),
+        );
+        if let Some(load) = load
+            && let Some(i) = view.state_mut().image.as_mut()
+            && i.placeholder_epoch == placeholder_epoch
+        {
+            i.placeholder_load = Some(load);
+        }
     }
 }
 
@@ -1552,9 +1705,15 @@ fn loaded(
     if events.contains(EventKind::LoadEnd) {
         surface.event(id, EventKind::LoadEnd, EventPayload::None);
     }
-    // It may have been laid out larger while it loaded.
+    // It may have been laid out larger or moved to another DPI while it loaded.
     if result.is_ok() {
-        resized(surface, view);
+        let rescale = view
+            .state_mut()
+            .image
+            .as_mut()
+            .is_some_and(|i| std::mem::take(&mut i.rescale_pending));
+        let scale = crate::app_window::window_showing(surface, view).1;
+        reload_for_scale(surface, view, scale, rescale);
     }
 }
 
@@ -1753,6 +1912,42 @@ fn effect_blur_sigma(radius: f32, scale: (f32, f32)) -> f32 {
     radius / 2.0 / scale.0.min(scale.1).max(1e-6)
 }
 
+/// For a 1:1 bitmap drawn under a pure 2D translation without blur, snaps the
+/// destination origin to the device-pixel grid Direct2D's aliased clip uses
+/// (`ceil(v - 0.5)`) so crisp SVG and icon strokes are not bilinearly smeared
+/// across half-pixels at 100%, 125% or 150% DPI.
+///
+/// Returns the snapped `(x, y)` in view-local DIPs when 1:1 snapping applies.
+fn snapped_1to1_origin(
+    transform: Matrix3x2,
+    (x, y, fw, fh): (f32, f32, f32, f32),
+    (bw, bh): (f32, f32),
+    scale: f32,
+) -> Option<(f32, f32)> {
+    const EPS: f32 = 1e-4;
+    if !(scale > 0.0 && scale.is_finite()) {
+        return None;
+    }
+    if (transform.M11 - 1.0).abs() > EPS
+        || (transform.M22 - 1.0).abs() > EPS
+        || transform.M12.abs() > EPS
+        || transform.M21.abs() > EPS
+    {
+        return None;
+    }
+    if (fw * scale - bw).abs() > 0.01 || (fh * scale - bh).abs() > 0.01 {
+        return None;
+    }
+    let ox_px = (transform.M31 + x) * scale;
+    let oy_px = (transform.M32 + y) * scale;
+    // Direct2D includes a pixel whose center is inside the clip (`k + 0.5 >=
+    // edge`, so `k = ceil(edge - 0.5)`): the snapped bitmap lands on the same
+    // pixels a `PushAxisAlignedClip(..., ALIASED)` keeps.
+    let sx_px = (ox_px - 0.5).ceil();
+    let sy_px = (oy_px - 0.5).ceil();
+    Some((sx_px / scale - transform.M31, sy_px / scale - transform.M32))
+}
+
 /// Draws one picture with the view's mode, tint and blur.
 fn draw_one(
     cx: &mut DrawCx<'_>,
@@ -1788,30 +1983,46 @@ fn draw_one(
     };
     let blur = image.options.blur_radius.0.max(0.0);
     let tint = state.style.tint_color;
+    let snapped = (blur <= 0.0 && !recording(cx.dc))
+        .then(|| snapped_1to1_origin(cx.transform.to_3x2(), (x, y, fw, fh), (bw, bh), cx.scale))
+        .flatten();
     if blur <= 0.0 && tint.is_none() {
+        let (dst, interp) = match snapped {
+            Some((sx, sy)) => (
+                rect_f(sx, sy, bw / cx.scale, bh / cx.scale),
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            ),
+            None => (rect_f(x, y, fw, fh), interpolation),
+        };
         // SAFETY: a COM call on the live context with a bitmap of its
         // device.
         unsafe {
-            cx.dc.DrawBitmap(
-                &bitmap,
-                Some(&rect_f(x, y, fw, fh)),
-                1.0,
-                interpolation,
-                None,
-                None,
-            )
+            cx.dc
+                .DrawBitmap(&bitmap, Some(&dst), 1.0, interp, None, None)
         };
         return;
     }
     let saved = cx.transform;
     // Effects draw in the image's own pixels, one device pixel each whatever
     // the context's DPI: mapped onto the rectangle by the world transform.
-    let (sx, sy) = effect_scale((fw, fh), (bw, bh), cx.scale);
-    cx.set_transform(Mat4::new().translate(x, y).scale(sx, sy).then(&saved));
+    let (dx, dy, sx, sy, interp) = match snapped {
+        Some((snap_x, snap_y)) => (
+            snap_x,
+            snap_y,
+            1.0,
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        ),
+        None => {
+            let (sx, sy) = effect_scale((fw, fh), (bw, bh), cx.scale);
+            (x, y, sx, sy, interpolation)
+        }
+    };
+    cx.set_transform(Mat4::new().translate(dx, dy).scale(sx, sy).then(&saved));
     if let Ok(input) = bitmap.cast::<ID2D1Image>() {
         let sigma = effect_blur_sigma(blur, (sx, sy));
         with_effects(cx.dc, |effects| {
-            draw_through(cx.dc, effects, input, tint, sigma, interpolation);
+            draw_through(cx.dc, effects, input, tint, sigma, interp);
         });
     }
     cx.set_transform(saved);
@@ -1869,6 +2080,33 @@ fn draw_through(
 /// Draws an image view's picture.
 pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let Some(image) = &state.image else { return };
+    // Belt-and-suspenders: if an image view was moved across monitors/windows
+    // or drawn at a scale other than the one it last decoded for, queue a
+    // rescale once this draw pass releases the view borrow.
+    if image.owner.0 != 0
+        && cx.scale > 0.0
+        && cx.scale.is_finite()
+        && !recording(cx.dc)
+        && image.load.is_none()
+        && image.loaded_scale.get() > 0.0
+        && (image.loaded_scale.get() - cx.scale).abs() > f32::EPSILON
+        && !image.rescaling.replace(true)
+    {
+        let owner = image.owner;
+        let draw_scale = cx.scale;
+        UiThread::current().invoke(move || {
+            let Some(surface) = Surface::by_key(owner.0) else {
+                return;
+            };
+            let Some(view) = surface.view(owner.1) else {
+                return;
+            };
+            if let Some(i) = view.state().image.as_ref() {
+                i.rescaling.set(false);
+            }
+            scale_changed_to(&surface, &view, draw_scale);
+        });
+    }
     let fading = image.fade.is_some();
     if let Some(placeholder) = &image.placeholder
         && (image.image.is_none() || fading)
@@ -2900,5 +3138,226 @@ mod tests {
         })
         .join()
         .expect("isolated image trim thread panicked");
+    }
+
+    #[test]
+    fn snapped_1to1_origin_snaps_native_bitmaps_under_translation() {
+        for (scale, fw, fh) in [
+            (1.0_f32, 20.0_f32, 20.0_f32),
+            (1.25, 16.0, 16.0),
+            (1.5, 16.0, 12.0),
+        ] {
+            let bitmap = ((fw * scale).round(), (fh * scale).round());
+            let t = Matrix3x2::translation(7.0, 9.0);
+            let (sx, sy) = snapped_1to1_origin(t, (0.0, 0.0, fw, fh), bitmap, scale)
+                .expect("a native-size bitmap snaps");
+            let px = (sx + 7.0) * scale;
+            let py = (sy + 9.0) * scale;
+            assert!(
+                (px - px.round()).abs() < 1e-3,
+                "left edge lands on a whole device pixel at scale {scale}: {px}"
+            );
+            assert!(
+                (py - py.round()).abs() < 1e-3,
+                "top edge lands on a whole device pixel at scale {scale}: {py}"
+            );
+            assert!((bitmap.0 - fw * scale).abs() < 0.01);
+            assert!((bitmap.1 - fh * scale).abs() < 0.01);
+        }
+        let t = Matrix3x2::translation(7.0, 9.0);
+        // A bitmap that is not the destination's device pixels keeps the
+        // existing interpolation: a 1× bitmap stretched on a 1.5× display, and
+        // one a pixel short in one direction.
+        assert!(snapped_1to1_origin(t, (0.0, 0.0, 16.0, 16.0), (16.0, 16.0), 1.5).is_none());
+        assert!(snapped_1to1_origin(t, (0.0, 0.0, 16.0, 16.0), (24.0, 23.0), 1.5).is_none());
+        // Scaled or rotated views stay on the existing path.
+        let bitmap = (20.0, 20.0);
+        let scaled = Matrix3x2 {
+            M11: 0.5,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 0.5,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        assert!(snapped_1to1_origin(scaled, (0.0, 0.0, 20.0, 20.0), bitmap, 1.0).is_none());
+        let rotated = Matrix3x2 {
+            M11: 1.0,
+            M12: 0.1,
+            M21: -0.1,
+            M22: 1.0,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        assert!(snapped_1to1_origin(rotated, (0.0, 0.0, 20.0, 20.0), bitmap, 1.0).is_none());
+    }
+
+    fn pump_ui_messages() {
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        // SAFETY: dispatching messages posted to the calling test thread's queue.
+        unsafe {
+            while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                &mut msg,
+                None,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+            )
+            .as_bool()
+            {
+                let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn wait_for_image_size(view: &NshView, expected: (u32, u32)) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if view
+                .state()
+                .image
+                .as_ref()
+                .and_then(|i| i.image.as_ref())
+                .is_some_and(|p| p.frame.size() == expected)
+            {
+                return;
+            }
+            pump_ui_messages();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let actual = view
+            .state()
+            .image
+            .as_ref()
+            .and_then(|i| i.image.as_ref())
+            .map(|p| p.frame.size());
+        panic!("timed out waiting for SVG pixel size {expected:?}, got {actual:?}");
+    }
+
+    #[test]
+    fn svg_image_re_rasterizes_on_dpi_scale_up_and_down() {
+        use nsh_core::{Bounds, MountItem, ViewKind, geometry::point};
+
+        std::thread::spawn(|| {
+            let surface = Surface::new(Default::default());
+            surface.resized((800, 600), 1.0);
+            {
+                let mut m = surface.mounter.borrow_mut();
+                m.apply(
+                    &surface,
+                    &MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Image,
+                    },
+                );
+                m.apply(
+                    &surface,
+                    &MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                );
+                m.apply(
+                    &surface,
+                    &MountItem::Frame {
+                        id: 2,
+                        frame: Bounds::new(
+                            point(Points(12.0), Points(10.0)),
+                            size(Points(16.0), Points(16.0)),
+                        ),
+                    },
+                );
+            }
+            let view = surface.view(2).unwrap();
+            let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="#000"/></svg>"##;
+            let source = ImageSource {
+                uri: "data:image/svg+xml;nsh-key=dpi-rescale-test-svg".into(),
+                data: Some(ImageData::new(svg.to_vec())),
+                ..Default::default()
+            };
+            set(&surface, &view, Some(&source), ResizeMode::Contain, &Default::default());
+            wait_for_image_size(&view, (16, 16));
+
+            // Scale up 100% -> 150% -> 200% with identical 16x16 pt layout frame.
+            surface.resized((1200, 900), 1.5);
+            wait_for_image_size(&view, (24, 24));
+
+            surface.resized((1600, 1200), 2.0);
+            wait_for_image_size(&view, (32, 32));
+
+            // Scale down 200% -> 125% -> 100% must re-rasterize 1:1 instead of
+            // keeping the 32x32 bitmap for bilinear downsampling.
+            surface.resized((1000, 750), 1.25);
+            wait_for_image_size(&view, (20, 20));
+
+            surface.resized((800, 600), 1.0);
+            wait_for_image_size(&view, (16, 16));
+
+            // Rapid consecutive DPI jumps must drop obsolete in-flight reloads
+            // and converge to the final display scale.
+            surface.resized((1000, 750), 1.25);
+            surface.resized((1200, 900), 1.5);
+            surface.resized((1600, 1200), 2.0);
+            wait_for_image_size(&view, (32, 32));
+        })
+        .join()
+        .expect("svg dpi rescale thread panicked");
+    }
+
+    #[test]
+    fn svg_image_uses_owning_app_window_scale() {
+        use nsh_core::{Bounds, MountItem, ViewKind, geometry::point};
+
+        std::thread::spawn(|| {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.resized((800, 600), 1.0);
+            let _hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+            crate::app_window::tests::set_test_scale(surface, 7, 2.0);
+            let win_root = surface.view(7).unwrap();
+
+            {
+                let mut m = surface.mounter.borrow_mut();
+                m.apply(
+                    surface,
+                    &MountItem::Create {
+                        id: 8,
+                        kind: ViewKind::Image,
+                    },
+                );
+                m.apply(
+                    surface,
+                    &MountItem::Frame {
+                        id: 8,
+                        frame: Bounds::new(
+                            point(Points(0.0), Points(0.0)),
+                            size(Points(16.0), Points(16.0)),
+                        ),
+                    },
+                );
+            }
+            let view = surface.view(8).unwrap();
+            view.insert_before(&win_root, None);
+
+            let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#000"/></svg>"##;
+            let source = ImageSource {
+                uri: "data:image/svg+xml;nsh-key=app-window-scale-svg".into(),
+                data: Some(ImageData::new(svg.to_vec())),
+                ..Default::default()
+            };
+            set(surface, &view, Some(&source), ResizeMode::Contain, &Default::default());
+            wait_for_image_size(&view, (32, 32));
+
+            // Window scale changes on that AppWindow subtree directly.
+            crate::app_window::tests::set_test_scale(surface, 7, 1.5);
+            surface.scale_changed_in(&win_root, 1.5);
+            wait_for_image_size(&view, (24, 24));
+
+            crate::app_window::close_all(surface);
+        })
+        .join()
+        .expect("app window svg scale thread panicked");
     }
 }

@@ -783,7 +783,7 @@ Create the directory before writing.
 Do not guess these APIs; read the doc first.
 
 - Title bars and window functions: `website/docs/rust.md`, "Desktop title bars", and `website/modules/nsh-desktop.md`.
-- File dialogs and paths (`pick_paths`, `pick_save_path`, `open_path`, `reveal_path`, `move_to_trash`):
+- File dialogs and paths (`file_dialog()` / `FileDialog`, `open_path`, `reveal_path`, `move_to_trash`):
   `website/docs/rust.md`, "Files and folders". They answer an error on iOS, Android and the web.
 - Exporting components, modules and classes to TSX: `website/docs/rust.md`, "Extending a Rust app with TSX", and
   `examples/rust-exports`.

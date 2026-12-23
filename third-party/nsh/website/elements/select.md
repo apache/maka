@@ -18,6 +18,10 @@ opens the list, presented as each device expects:
   one way on every desktop. The keyboard moves through the items and chooses one.
 - On phones and tablets, a sheet at the bottom of the screen over a backdrop.
 
+`presentation` picks one of the two on any device, for a host whose conventions differ from the device's:
+`"popover"` anchors the list at the trigger on phones and tablets too (a mobile web page that follows the web's
+drop-down lists), `"sheet"` opens it as a sheet on the desktops too. `"auto"`, the default, is the way above.
+
 The select owns the behavior: the value (the app's, or its own), the open state, the keyboard, typeahead, search,
 sections, the highlighted row and what screen readers hear. The look is the app's: it styles the trigger, the popup,
 the list, the rows, the sections' headers and the search field, or draws the rows itself.
@@ -144,13 +148,14 @@ fn fruit_select() -> impl IntoElement {
 
 `Select` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust. In Rust, `select()` makes one
 with a setter per prop (`.items(..)`, `.value(..)`, `.item_style(..)`) and a listener per event (`.on_change(..)`);
-`SelectItem::new(value, title)` makes an item, with `.disabled(..)` and `.group(..)`.
+`SelectItem::new(value, title)` makes an item, with `.keywords(..)`, `.disabled(..)` and `.group(..)`.
 
 ## Items
 
 `items` is the list as data: each item has a `value` (unique among the items: what choosing it sets), a `title` (what
-its row shows, what search and typeahead match and what screen readers say), and optionally `disabled` and a `group`.
-Adjacent items of one `group` form a section under a header with that title:
+its row shows, what search and typeahead match and what screen readers say), and optionally `keywords` (more words
+search matches, such as synonyms or an English name beside a translated title), `disabled` and a `group`. Adjacent items
+of one `group` form a section under a header with that title:
 
 ```tsx
 <Select
@@ -226,9 +231,9 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 
 ## Search
 
-`searchable` puts a search field above the items: typing filters them by title, ignoring case, and a section with no
-match goes with its header. The highlight moves to the first match, the keys keep moving it while the field has the
-keyboard, and Return chooses it. `empty` is what the list shows while nothing matches:
+`searchable` puts a search field above the items: typing filters them by title and `keywords`, ignoring case, and a
+section with no match goes with its header. The highlight moves to the first match, the keys keep moving it while the
+field has the keyboard, and Return chooses it. `empty` is what the list shows while nothing matches:
 
 ```tsx
 <Select
@@ -317,7 +322,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `open` | `.open(..)` | `boolean` | none | Open, owned by the app. |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | Open at first, without `open`. |
 | `placeholder` | `.placeholder(..)` | `string` | none | What the trigger says while no item is chosen: shown by a terminal's trigger without `trigger`, and heard by screen readers as its value. |
-| `searchable` | `.searchable(..)` | `boolean` | `false` | A search field above the items filters them by title. |
+| `searchable` | `.searchable(..)` | `boolean` | `false` | A search field above the items filters them by title and `keywords`. |
 | `searchPlaceholder` | `.search_placeholder(..)` | `string` | none | The search field's placeholder. |
 | `searchAccessibilityLabel` | `.search_accessibility_label(..)` | `string` | none | What screen readers call the search field: what it searches. |
 | `searchTestID` | `.search_test_id(..)` | `string` | none | The id UI tests find the search field by (`id:` in `nsh/test`), as `testID` names the select's own view. |
@@ -327,7 +332,8 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It stays closed: the trigger takes no presses and no keyboard focus, and `disabled:` styles apply to it. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call it: what the choice is about. |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes it (its error or help line), read on the trigger after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
-| `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | Desktops: the side of the trigger the list goes on, the other side when only that one has room. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the list presents itself: `"auto"` a popup on the desktops and a sheet on phones and tablets, `"popover"` always a popup at the trigger, `"sheet"` always a sheet at the bottom over a backdrop, as [Menu](./menu.md)'s. A change while it is open applies at its next opening. |
+| `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | As a popup: the side of the trigger the list goes on, the other side when only that one has room. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | Desktops: how it lines up with the trigger. |
 | `offset` | `.offset(..)` | `number` | `0` | Desktops: the gap between the trigger and the list. |
 | `margin` | `.margin(..)` | `number` | `0` | Desktops: the distance it keeps from the edges of the safe area. |
@@ -335,7 +341,8 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup (desktops) or the sheet (touch screens) the list is in. |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look in its first frame, over its own: its transitions run from it. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look once closed, over its own: it stays while its transitions run. |
-| `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Touch screens: the backdrop behind the sheet. |
+| `popupMacos`, `popupWindows` | `.popup_macos(..)`, `.popup_windows(..)` | `MacOSProps`, `WindowsProps` | none | The view props of that platform for the popup (or the sheet), as a view's `macos` / `windows` take: `backdrop` gives it the system's material, `{ material: "menu", blending: "behindWindow" }` on macOS, `{ material: "blur" }` on Windows 11. Give the popup a translucent background, or none, for it to show. |
+| `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the backdrop behind it. |
 | `listClass`, `listStyle` | `.list_class(..)`, `.list_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The list, the scroll view of the rows. |
 | `itemClass`, `itemStyle` | `.item_class(..)`, `.item_style(..)` | `string`, `StyleProp<TextStyle>` | none | Each item's row, its text styles inherited by its title: `focus:` while highlighted, `selected:` while chosen, `disabled:` while it cannot be. |
 | `groupClass`, `groupStyle` | `.group_class(..)`, `.group_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Each section's header. |
@@ -358,6 +365,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | The list opened or closed, with why. Set `open` to follow it. |
 | `onOpen` | `.on_open(\|\| ..)` | The list is shown; as a sheet, once it came in. |
 | `onClose` | `.on_close(\|\| ..)` | The list is gone; as a sheet, once it went. Also when the app closed it. |
+| `onPosition` | `.on_position(\|e\| ..)` | As a popup: the popup was placed: `placement` (the side it went on), `bounds` (its frame), `available` (the room on that side). |
 | `onCancel` | `.on_cancel(\|\| ..)` | The user closed the list without choosing (Escape or back, a press outside or on the backdrop). |
 
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then
@@ -369,7 +377,7 @@ They come in this order: `onChange` for a choice, or `onCancel` for a close with
 
 | Type | Members | Description |
 |---|---|---|
-| `SelectItem` | `value: string`, `title: string`, `disabled?: boolean`, `group?: string` | An item of `items`. |
+| `SelectItem` | `value: string`, `title: string`, `keywords?: string[]`, `disabled?: boolean`, `group?: string` | An item of `items`. |
 | `SelectEntry` | `value`, `title`, `disabled`, `group?` (the item's), `index: number` | What `renderItem` gets: the item and its index among the `items`, never its state (the row's `focus:`, `selected:` and `disabled:`). |
 | `SelectGroup` | `title: string` | What `renderGroup` gets: the section's `group`. |
 

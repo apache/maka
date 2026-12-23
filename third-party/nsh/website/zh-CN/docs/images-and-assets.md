@@ -1,7 +1,7 @@
 ---
 title: 图片与资源
 description: 用 TSX 和 Rust 显示图片：应用的资源与 @2x 文件、SVG 图片、远程 URL、缩放模式、占位图、模糊、着色、加载事件，以及读取图片尺寸和预取图片。
-order: 36
+order: 70
 group: ui
 ---
 

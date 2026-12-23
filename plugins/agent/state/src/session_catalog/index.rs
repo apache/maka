@@ -490,52 +490,17 @@ pub(super) fn control(
             actual: revision.to_string(),
         });
     }
-    let event = match &command.edit {
-        ControlEdit::MarkRead { message_id } => {
-            let tail = query::records_in_snapshot(c, catalog, &[session.to_owned()])
-                .map_err(|error| {
-                    error.into_store("snapshot catalog index is unavailable; cold rebuild required")
-                })?
-                .into_iter()
-                .next()
-                .and_then(|record| record.last_message)
-                .map(|message| message.tail_message_id);
-            let resolved_message_id = match message_id.as_deref() {
-                Some(expected) => {
-                    if tail.as_deref() != Some(expected) {
-                        return Err(invalid(
-                            "read marker must name the current durable message tail",
-                        ));
-                    }
-                    expected.to_owned()
-                }
-                None => {
-                    tail.ok_or_else(|| invalid("read marker requires a durable message tail"))?
-                }
-            };
-            let through_sequence: i64 = c.query_row(
-                "SELECT last_sequence FROM agent_catalog_sessions WHERE owner=? AND session=?",
-                params![owner, session],
-                |r| r.get(0),
-            )?;
-            Event::ReadThrough {
-                message_id: resolved_message_id,
-                through_sequence: unsigned_integer(through_sequence)?,
-            }
-        }
-        ControlEdit::EstablishLineage {
-            lineage: requested,
-            source,
-        } => {
-            check_source(c, catalog, session, requested, source)?;
-            if lineage.is_some() {
-                return Err(StoreError::EventConflict);
-            }
-            Event::LineageEstablished {
-                lineage: requested.clone(),
-                source: source.clone(),
-            }
-        }
+    let ControlEdit::EstablishLineage {
+        lineage: requested,
+        source,
+    } = &command.edit;
+    check_source(c, catalog, session, requested, source)?;
+    if lineage.is_some() {
+        return Err(StoreError::EventConflict);
+    }
+    let event = Event::LineageEstablished {
+        lineage: requested.clone(),
+        source: source.clone(),
     };
     let next = revision
         .checked_add(1)
@@ -544,6 +509,131 @@ pub(super) fn control(
     c.execute("INSERT INTO agent_catalog_events(owner,session,revision,id,at,schema_version,command_json,event_json) VALUES(?,?,?,?,?,?,?,?)",params![owner,session,sqlite_integer(next)?,command.id.to_string(),command.at.0,CATALOG_SCHEMA_VERSION,encoded,serde_json::to_string(&event)?])?;
     fold_event(c, &owner, session, next, &event)?;
     Ok((next, true))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MarkReadCommand<'a> {
+    id: FactId,
+    at: UnixMillis,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_message_id: Option<&'a str>,
+}
+
+pub(super) fn mark_read(
+    c: &Connection,
+    catalog: &SessionCatalog,
+    session: &str,
+    id: FactId,
+    at: UnixMillis,
+    expected_message_id: Option<&str>,
+) -> Result<Option<(Record, bool)>, StoreError> {
+    catalog.check_session(session)?;
+    if at.0 < 0 {
+        return Err(invalid("invalid catalog decision timestamp"));
+    }
+    let owner = catalog.owner_key()?;
+    let encoded = serde_json::to_string(&MarkReadCommand {
+        id,
+        at,
+        expected_message_id,
+    })?;
+    let previous: Option<(u32, String)> = c
+        .query_row(
+            "SELECT schema_version,command_json FROM agent_catalog_events WHERE owner=? AND session=? AND id=?",
+            params![owner, session, id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((version, original)) = previous {
+        if version != CATALOG_SCHEMA_VERSION {
+            return Err(invalid("unsupported catalog decision schema"));
+        }
+        if original != encoded {
+            return Err(StoreError::EventConflict);
+        }
+        return Ok(catalog
+            .record_in_tx(c, session)?
+            .map(|record| (record, false)));
+    }
+    let Some(record) = catalog.record_in_tx(c, session)? else {
+        return Ok(None);
+    };
+    let tail = record
+        .last_message
+        .as_ref()
+        .map(|message| message.tail_message_id.as_str());
+    let resolved_message_id = match expected_message_id {
+        Some(expected) => {
+            if tail != Some(expected)
+                || (!record.read_state.has_unread
+                    && !record.status.late_evidence
+                    && record.read_state.last_read_message_id.as_deref() == Some(expected))
+            {
+                return Ok(Some((record, false)));
+            }
+            expected.to_owned()
+        }
+        None => {
+            let Some(tail) = tail else {
+                return Ok(Some((record, false)));
+            };
+            if !record.read_state.has_unread && !record.status.late_evidence {
+                return Ok(Some((record, false)));
+            }
+            tail.to_owned()
+        }
+    };
+    let revision: i64 = c
+        .query_row(
+            "SELECT revision FROM agent_catalog_controls WHERE owner=? AND session=?",
+            params![owner, session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let revision = unsigned_integer(revision)?;
+    let canonical_revision: i64 = c.query_row(
+        "SELECT COALESCE(MAX(revision),0) FROM agent_catalog_events WHERE owner=? AND session=?",
+        params![owner, session],
+        |r| r.get(0),
+    )?;
+    if unsigned_integer(canonical_revision)? != revision {
+        return Err(invalid(
+            "catalog decision index absent; explicit rebuild required",
+        ));
+    }
+    let through_sequence: i64 = c.query_row(
+        "SELECT last_sequence FROM agent_catalog_sessions WHERE owner=? AND session=?",
+        params![owner, session],
+        |r| r.get(0),
+    )?;
+    let event = Event::ReadThrough {
+        message_id: resolved_message_id,
+        through_sequence: unsigned_integer(through_sequence)?,
+    };
+    let next = revision
+        .checked_add(1)
+        .filter(|r| *r <= 9_007_199_254_740_991)
+        .ok_or_else(|| invalid("catalog decision revision exhausted"))?;
+    c.execute(
+        "INSERT INTO agent_catalog_events(owner,session,revision,id,at,schema_version,command_json,event_json) VALUES(?,?,?,?,?,?,?,?)",
+        params![
+            owner,
+            session,
+            sqlite_integer(next)?,
+            id.to_string(),
+            at.0,
+            CATALOG_SCHEMA_VERSION,
+            encoded,
+            serde_json::to_string(&event)?
+        ],
+    )?;
+    fold_event(c, &owner, session, next, &event)?;
+    let updated = catalog
+        .record_in_tx(c, session)?
+        .ok_or(StoreError::SessionNotFound)?;
+    Ok(Some((updated, true)))
 }
 
 pub(super) fn rebuild(

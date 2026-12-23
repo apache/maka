@@ -230,7 +230,14 @@ impl<M: TextEngine> Core<M> {
         }
         let layout = layout.expect("list layout");
         let list = self.nodes[key as usize].list.as_mut().expect("list");
+        let watched = list.watches_scroll_ownership();
         list.set_parent(parent);
+        // Switching modes changes whether the list watches the scroll
+        // lifecycle itself.
+        if watched != list.watches_scroll_ownership() {
+            self.mark(key, dirty::EVENTS);
+        }
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
         if parent {
             let len = list.content_len();
             let spacer = self.layout.new_leaf(spacer_style(list.horizontal, len));

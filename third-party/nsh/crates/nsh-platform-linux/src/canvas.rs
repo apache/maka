@@ -65,7 +65,7 @@ use nsh_core::{
     },
     geometry::{Corners, Points, Radians, size},
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     surface::Surface,
@@ -111,6 +111,8 @@ pub(crate) struct CanvasState {
     /// The images the drawing names, by URI: `None` while loading (or
     /// when they failed to load).
     images: FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    /// Those of `images` that failed to load.
+    failed: FxHashSet<Arc<str>>,
     /// Pango layouts of `fillText` / `strokeText`.
     text: RefCell<TextCache>,
     /// The drawing rasterized, and what of it must be drawn again.
@@ -142,6 +144,7 @@ impl Default for CanvasState {
             drawing: None,
             args: Vec::new(),
             images: FxHashMap::default(),
+            failed: FxHashSet::default(),
             text: RefCell::default(),
             raster: RefCell::new(None),
             split: 0,
@@ -206,21 +209,40 @@ pub(crate) fn reveal() {
 /// Whether some of `view` may show: false only when it lies wholly
 /// outside a clipping ancestor (a scroll view, `overflow: hidden`) or the
 /// window.
+///
+/// Its box is carried up one widget at a time: a shared element's move
+/// draws its children scaled ([`crate::view::ViewState::content_scale`])
+/// in its snapshot, which GTK's transforms do not know, while their
+/// allocations stay the ones they are laid out at.
 pub(crate) fn in_sight(view: &NshView) -> bool {
-    let mut widget = view.parent();
-    while let Some(ancestor) = widget {
-        widget = ancestor.parent();
-        let Some(a) = ancestor.downcast_ref::<NshView>() else {
-            continue;
-        };
-        // The root's bounds are the window's.
-        let root = widget.as_ref().is_none_or(|p| !p.is::<NshView>());
-        if !(root || a.state().clips()) {
-            continue;
-        }
-        let Some(b) = view.compute_bounds(a) else {
+    let mut b = graphene::Rect::new(0.0, 0.0, view.width() as f32, view.height() as f32);
+    let mut at: gtk::Widget = view.clone().upcast();
+    while let Some(ancestor) = at.parent() {
+        let Some(m) = at.compute_transform(&ancestor) else {
             return true;
         };
+        b = m.transform_bounds(&b);
+        at = ancestor;
+        let Some(a) = at.downcast_ref::<NshView>() else {
+            continue;
+        };
+        let (clips, scale) = {
+            let s = a.state();
+            (s.clips(), s.content_scale())
+        };
+        if let Some((k, o)) = scale {
+            b = graphene::Rect::new(
+                o.x.0 + k * b.x(),
+                o.y.0 + k * b.y(),
+                k * b.width(),
+                k * b.height(),
+            );
+        }
+        // The root's bounds are the window's.
+        let root = at.parent().is_none_or(|p| !p.is::<NshView>());
+        if !(root || clips) {
+            continue;
+        }
         let (w, h) = (a.width() as f32, a.height() as f32);
         if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0 {
             return false;
@@ -340,6 +362,8 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         // Images no longer drawn are let go.
         c.images
             .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
+        let images = &c.images;
+        c.failed.retain(|uri| images.contains_key(uri));
         for image in drawing.images() {
             if !c.images.contains_key(&image.uri) {
                 c.images.insert(image.uri.clone(), None);
@@ -368,7 +392,12 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             let image = match result.and_then(CanvasBitmap::new) {
                 Ok(image) => image,
                 Err(e) => {
-                    log::warn!("canvas: {e}");
+                    log::warn!("canvas: image `{key}` failed: {e}");
+                    if let Some(c) = view.state_mut().canvas.as_mut()
+                        && c.images.contains_key(&key)
+                    {
+                        c.failed.insert(key);
+                    }
                     return;
                 }
             };
@@ -387,6 +416,16 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
     if !hidden {
         view.changed();
     }
+}
+
+/// The bitmaps `canvas`'s drawing names that are still loading, by URI.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(canvas: &CanvasState) -> impl Iterator<Item = String> + '_ {
+    canvas
+        .images
+        .iter()
+        .filter(|(uri, image)| image.is_none() && !canvas.failed.contains(*uri))
+        .map(|(uri, _)| uri.to_string())
 }
 
 /// Animated value slots changed (`(slot, value)`, every bound slot on each
@@ -2436,6 +2475,16 @@ fn box_pass(data: &mut [u8], step: usize, n: usize, r: usize, scratch: &mut [u8]
 mod tests {
     use super::*;
 
+    #[test]
+    fn loading_leaves_out_loaded_and_failed_bitmaps() {
+        let mut canvas = CanvasState::default();
+        for uri in ["asset:/loading.png", "asset:/failed.png"] {
+            canvas.images.insert(uri.into(), None);
+        }
+        canvas.failed.insert("asset:/failed.png".into());
+        assert_eq!(loading(&canvas).collect::<Vec<_>>(), ["asset:/loading.png"]);
+    }
+
     fn gradient(stops: &[(f32, u32)]) -> CanvasGradient {
         stops.iter().fold(
             CanvasGradient::conic(Radians(0.0), nsh_core::Point::default()),
@@ -3101,6 +3150,78 @@ mod tests {
                 }],
             );
             assert!(crate::gtk_test::wait_until(|| !hidden(&view)));
+        });
+    }
+
+    /// A shared element's scaled move draws its children where the scale
+    /// puts them, not where they are laid out: a canvas laid out beyond the
+    /// moving bounds, but scaled into them, is in sight.
+    #[test]
+    fn a_canvas_scaled_into_a_shared_move_is_in_sight() {
+        use nsh_core::{LayoutCurve, LayoutTransition, MountItem, ROOT_ID, SharedResize, ViewKind};
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 200.0, 200.0);
+            let (card, near, far) = (9020, 9021, 9022);
+            let canvas = |id, y| {
+                [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: card,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::gtk_test::frame(0.0, y, 100.0, 40.0),
+                    },
+                ]
+            };
+            let mut items = vec![
+                MountItem::Create {
+                    id: card,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: card,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: card,
+                    frame: crate::gtk_test::frame(0.0, 0.0, 100.0, 50.0),
+                },
+            ];
+            items.extend(canvas(near, 120.0));
+            items.extend(canvas(far, 180.0));
+            crate::gtk_test::apply(&surface, &items);
+            let (card, near, far) = (
+                crate::gtk_test::view(&surface, card),
+                crate::gtk_test::view(&surface, near),
+                crate::gtk_test::view(&surface, far),
+            );
+            let _window = crate::gtk_test::show(&surface);
+            assert!(crate::gtk_test::wait_until(|| {
+                near.is_mapped() && near.width() > 0 && card.height() > 0
+            }));
+            // Its content is laid out for 200 × 200 and shown at 100 × 50:
+            // half size, moved up 25 points to center it. The near canvas
+            // (laid out at 120..160) shows at 35..55, in the card's 50
+            // points; the far one (180..220) at 65..85, below them.
+            let mut live = crate::transition::Live::default();
+            live.move_frame(
+                crate::gtk_test::frame(0.0, 0.0, 100.0, 50.0),
+                crate::gtk_test::frame(0.0, 0.0, 200.0, 200.0),
+                LayoutTransition::new(LayoutCurve::Linear, 1000.0),
+            );
+            live.follow_content(SharedResize::Scale, size(Points(200.0), Points(200.0)));
+            card.state_mut().live = Some(Box::new(live));
+            assert!(card.state().clips());
+            assert!(in_sight(&near), "a canvas scaled into the bounds shows");
+            assert!(!in_sight(&far), "a canvas scaled below the bounds does not");
         });
     }
 }

@@ -29,7 +29,6 @@ import {
   C,
   captionTextStyle,
   floatingStyle,
-  interactiveTransition,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
@@ -206,7 +205,6 @@ export function SidebarUpdateButton() {
               accessibilityLabel={tr('Full release notes')}
               onPress={openReleaseNotes}
               style={{
-                ...interactiveTransition(),
                 height: 22,
                 paddingHorizontal: 6,
                 borderRadius: radius(PILL),

@@ -320,7 +320,9 @@ export function ProjectFilesScreen(props: {
                   {(file, index) => {
                     const source = `diff-row-${nextDiffSource++}`;
                     const zoomSource = () =>
-                      Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()
+                      platform.os === 'ios' &&
+                      Number.parseInt(platform.version, 10) >= 18 &&
+                      !reduceMotion()
                         ? source
                         : undefined;
                     const b = () => statusBadgeProps(file().status);
@@ -332,6 +334,7 @@ export function ProjectFilesScreen(props: {
                     return (
                       <GroupRow
                         sharedElement={zoomSource()}
+                        first={index() === 0}
                         leading={
                           <View
                             style={{

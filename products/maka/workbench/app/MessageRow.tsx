@@ -48,10 +48,14 @@ import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
+import { isInvitationOnly } from './RoomInviteCard';
+import { formatGuestAgentName } from './roomMessage';
 import { UserMessageBody } from './UserMessageBody';
+import { useLiveMessageStyle } from './roomMotion';
 import {
-  durations,
-  easeOut,
+  animateDisclosure,
+  dropdownMotionProps,
+  motion,
   chatBodyTextStyle,
   C,
   captionTextStyle,
@@ -248,6 +252,8 @@ export function MessageRow({
   conversationTitle,
   multiSelect,
   multiSelectId,
+  isLive,
+  testID,
 }: {
   item: () => Row;
   compactChat?: boolean;
@@ -293,7 +299,7 @@ export function MessageRow({
   /** Quotes a selected passage and focuses its inline comment editor. */
   commentMessage?(quote: QuoteRef): boolean;
   /** Starts a side question from a selected passage of an assistant reply. */
-  askSelection?(row: Row, passage: string): boolean | void;
+  askSelection?(row: Row, passage: string, anchorTop?: number): boolean | void;
   /** Whether a side question can currently be started from this assistant reply. */
   canAskSelection?(row: Row): boolean;
   /** Monotonic counter bumped when the transcript scrolls, dismissing stale floating overlays. */
@@ -307,6 +313,9 @@ export function MessageRow({
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
   multiSelectId?: () => string;
+  /** True only when a message genuinely arrives live after session hydration. */
+  isLive?: () => boolean;
+  testID?: string;
 }) {
   const host = useHost();
   const rowKey = (row: Row) => ownerKey?.() ?? messageKey(row);
@@ -365,6 +374,7 @@ export function MessageRow({
         };
         const setExpanded = (action: MessageRowToggle) => {
           if (!ownsRow(action)) return;
+          animateDisclosure();
           expanded.set(action.value);
         };
         const replyActions = () => isReplyWithActions(row()) && Boolean(row().position);
@@ -404,15 +414,24 @@ export function MessageRow({
               const roomName = rawOrigin.rootId
                 ? remoteLabel(rawOrigin.rootId, rawOrigin.sessionId)
                 : sessionTitle(rawOrigin.sessionId, senders);
-              if (rawOrigin.author.kind === 'human') {
+              if (rawOrigin.author.kind === 'human' || rawOrigin.author.kind === 'remote_human') {
                 return tr('From room human', { room: roomName });
               }
+              const sender =
+                rawOrigin.author.kind === 'guest_human'
+                  ? rawOrigin.author.displayName
+                  : rawOrigin.author.kind === 'guest_agent'
+                    ? formatGuestAgentName(
+                        rawOrigin.author.displayName,
+                        rawOrigin.author.ownerName,
+                        tr('Guest agent'),
+                      )
+                    : rawOrigin.author.kind === 'remote'
+                      ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
+                      : sessionTitle(rawOrigin.author.execution.sessionId, senders);
               return tr('From room agent', {
                 room: roomName,
-                sender:
-                  rawOrigin.author.kind === 'remote'
-                    ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
-                    : sessionTitle(rawOrigin.author.execution.sessionId, senders),
+                sender,
               });
             }
             return senderLabel(sender()!, senders);
@@ -421,12 +440,14 @@ export function MessageRow({
             if (expanded()) return '';
             const value = row();
             if (value.fragments && value.fragments[0]?.offset !== 0) return '';
-            const start = /\S[\s\S]{0,239}/u.exec(value.text)?.[0];
-            return start
-              ? TextView.plainText(TextView.parse(start, { streaming: true }))
-                  .replace(/\s+/g, ' ')
-                  .trim()
-              : '';
+            const match = /\S[\s\S]{0,239}/u.exec(value.text);
+            const start = match?.[0];
+            if (!start) return '';
+            const truncated = match.index + start.length < value.text.length;
+            const streaming = truncated || value.closedAt === null || Boolean(value.preview);
+            return TextView.plainText(TextView.parse(start, { streaming }))
+              .replace(/\s+/g, ' ')
+              .trim();
           });
           const original = computed<OriginalMessage | null>(() => {
             if (!expanded()) return null;
@@ -576,11 +597,17 @@ export function MessageRow({
         const text = computed(() => row().text);
         const thinking = () => row().field === 'thinking' || row().role === 'thinking';
         const firstLine = computed(() => (thinking() ? /\S[^\r\n]*/.exec(text()) : null));
-        const preview = computed(() =>
-          TextView.plainText(TextView.parse(firstLine()?.[0] ?? '', { streaming: true }))
+        const preview = computed(() => {
+          const line = firstLine();
+          if (!line) return '';
+          const value = row();
+          const streaming =
+            (value.closedAt === null || Boolean(value.preview)) &&
+            line.index + line[0].length >= text().length;
+          return TextView.plainText(TextView.parse(line[0], { streaming }))
             .replace(/\s+/g, ' ')
-            .trim(),
-        );
+            .trim();
+        });
         // A thought still being written passes through a short window under its
         // first line, unless the whole of it is open.
         const streamingThought = () => {
@@ -715,6 +742,7 @@ export function MessageRow({
           <ContextMenu
             offset={4}
             margin={8}
+            {...dropdownMotionProps()}
             popupStyle={floatingStyle()}
             onOpenChange={({ open }) => selection.holdForMenu(open)}
             trigger={trigger}
@@ -751,24 +779,29 @@ export function MessageRow({
             </If>
           </ContextMenu>
         );
+        const enterStyle = useLiveMessageStyle(Boolean(isLive?.()));
         const userTopSpacer = () => user() && !compactChat;
         const message = (
           <View
+            testID={testID}
             class={menu && 'group'}
             // Launcher questions share a line with their hover actions and leave
             // 12 pt before the reply. The full transcript has actions underneath.
-            style={{
-              paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
-              paddingBottom: user()
-                ? compactChat
-                  ? 12
-                  : platform.idiom === 'terminal'
-                    ? 16
-                    : 0
-                : 0,
-              gap: 0,
-              width: '100%',
-            }}
+            style={[
+              {
+                paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
+                paddingBottom: user()
+                  ? compactChat
+                    ? 12
+                    : platform.idiom === 'terminal'
+                      ? 16
+                      : 0
+                  : 0,
+                gap: 0,
+                width: '100%',
+              },
+              enterStyle,
+            ]}
           >
             <If
               when={user()}
@@ -779,7 +812,7 @@ export function MessageRow({
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+                          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
                           : undefined
                       }
                       style={{
@@ -961,7 +994,7 @@ export function MessageRow({
                         <Disclosure
                           label={summary()}
                           tooltip={summary()}
-                          leading="none"
+                          leading={platform.idiom === 'terminal' ? 'none' : 'blank'}
                           foldable={detailed()}
                           open={expanded() && detailed()}
                           onPress={inputAction(setExpanded, {
@@ -1090,13 +1123,18 @@ export function MessageRow({
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+                          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
                           : undefined
                       }
                       style={{
                         alignSelf: compactChat ? 'center' : 'flex-end',
                         maxWidth: '78%',
-                        width: userPresentation().kind === 'markdown' ? '78%' : undefined,
+                        width:
+                          userPresentation().kind === 'markdown'
+                            ? isInvitationOnly(row().text)
+                              ? 352
+                              : '78%'
+                            : undefined,
                         paddingHorizontal: 16,
                         paddingVertical: compactChat ? 10 : 16,
                         gap: 8,
@@ -1264,7 +1302,7 @@ export function MessageRow({
                 }
                 onAsk={
                   askSelection && row().role === 'assistant' && canAskSelection?.(row()) !== false
-                    ? (passage) => askSelection(row(), passage)
+                    ? (passage, anchorTop) => askSelection(row(), passage, anchorTop)
                     : undefined
                 }
               />

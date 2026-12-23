@@ -232,6 +232,9 @@ impl Model {
                     iteration <= 2,
                     "finite Goal must not dispatch a third iteration"
                 );
+                if iteration == 2 {
+                    assert!(has_user(&format!("Updated {}", self.marker)));
+                }
                 return Ok(plan_text("Budgeted iteration complete."));
             }
             if let Producer::Goal { pending_steering } = self.producer
@@ -249,6 +252,9 @@ impl Model {
                     if iteration == 2 {
                         return Ok(plan_text("Correction handled."));
                     }
+                }
+                if !pending_steering {
+                    assert!(has_user(&format!("Revised {}", self.marker)));
                 }
                 return match iteration - usize::from(pending_steering) {
                     2 => Ok(TurnPlan::new()
@@ -881,7 +887,11 @@ async fn body(
             ))?;
             let budget = 110 * iteration;
             assert_eq!(settled["id"], id);
-            assert_eq!(settled["objective"], model.marker);
+            if iteration == 1 {
+                assert_eq!(settled["objective"], model.marker);
+            } else {
+                assert_eq!(settled["objective"], format!("Updated {}", model.marker));
+            }
             assert_eq!(settled["iterations"], iteration);
             assert_eq!(settled["tokenBudget"], budget);
             assert_eq!(settled["consumed"], json!({"known":budget,"missing":0}));
@@ -951,8 +961,18 @@ async fn body(
                 "finite streams are not held across faults"
             );
             if iteration == 1 {
+                let blank = mutate(client, "agent", "changeGoal", json!({
+                    "kind":"edit","sessionId":parent,"goalId":id,"revision":reopened["current"]["revision"],
+                    "objective":"  "
+                }), Attachments::new()).await?;
+                assert_eq!(blank["kind"], "rejected", "{blank}");
+                let edited = mutate(client, "agent", "changeGoal", json!({
+                    "kind":"edit","sessionId":parent,"goalId":id,"revision":reopened["current"]["revision"],
+                    "objective":format!("Updated {}", model.marker)
+                }), Attachments::new()).await?;
+                assert_eq!(edited["kind"], "committed", "{edited}");
                 let changed = mutate(client, "agent", "changeGoal", json!({
-                    "kind":"control","sessionId":parent,"goalId":id,"revision":reopened["current"]["revision"],
+                    "kind":"control","sessionId":parent,"goalId":id,"revision":edited["revision"],
                     "action":"set_budget","budget":{"tokenBudget":220}
                 }), Attachments::new()).await?;
                 assert_eq!(changed["kind"], "committed");
@@ -1151,6 +1171,28 @@ async fn body(
                 goal["current"]["consumed"]["missing"].as_u64().unwrap() > 0,
                 "unfinished usage must be reported as missing"
             );
+            if matches!(
+                producer,
+                Producer::Goal {
+                    pending_steering: false
+                }
+            ) {
+                let edit = json!({
+                    "kind":"edit","sessionId":session,"goalId":domain_id,
+                    "revision":goal["current"]["revision"],"objective":format!("Revised {}", model.marker)
+                });
+                let changed = mutate(
+                    client,
+                    "agent",
+                    "changeGoal",
+                    edit.clone(),
+                    Attachments::new(),
+                )
+                .await?;
+                assert_eq!(changed["kind"], "committed", "{changed}");
+                let stale = mutate(client, "agent", "changeGoal", edit, Attachments::new()).await?;
+                assert_eq!(stale["kind"], "conflict", "{stale}");
+            }
             None
         }
         Producer::Automation => unreachable!(),
@@ -1280,6 +1322,11 @@ async fn body(
                             .is_some_and(|count| count <= 2)
                     );
                     if current["status"] == "achieved" && current["pending"] == false {
+                        let ended = mutate(client, "agent", "changeGoal", json!({
+                            "kind":"edit","sessionId":session,"goalId":domain_id,
+                            "revision":current["revision"],"objective":"Cannot rewrite a finished goal"
+                        }), Attachments::new()).await?;
+                        assert_eq!(ended["kind"], "rejected", "{ended}");
                         return Ok(());
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;

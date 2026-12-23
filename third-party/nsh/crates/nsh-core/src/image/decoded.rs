@@ -4,7 +4,9 @@
 //! shows them.
 //!
 //! An image is decoded at the [`bucket`] covering what its view needs
-//! ([`Want`]), never above its natural size (an SVG: within
+//! ([`Want`]) — except a small one (an icon), which decodes at exactly
+//! the device pixels its view shows, so no second resample at draw
+//! time softens a thin stroke — never above its natural size (an SVG: within
 //! [`crate::svg::MAX_SIDE`]), and kept by (source key, bucket, frames)
 //! ([`Key`]): views of similar sizes share an entry, one that grows asks
 //! for the next bucket. One decode per key runs at a time; the natural sizes
@@ -32,6 +34,34 @@ use crate::{
 
 /// The longest side an SVG is drawn at (`svg::MAX_SIDE`).
 const VECTOR_SIDE: u32 = 8192;
+
+/// At or below this many device pixels on its longest side, and from a
+/// source at most [`EXACT_NATURAL`] pixels on its longest side (or a
+/// vector, rasterized at the ask), an image decodes at exactly the
+/// device pixels its view shows instead of at the bucket above them.
+/// The bucket exists so similar sizes share one decode and a view
+/// growing by a pixel does not reload; but a bucket above the box
+/// forces a second, bilinear resample when the texture is drawn, and
+/// that reconstruction — not the decode's own downscale — is what
+/// softens a stroke a pixel or two wide (an icon's whole body at
+/// 15px) into grey. At these sizes a decode is cheap, so the sharing
+/// buys nothing. A large source shown tiny keeps the bucket:
+/// re-decoding it at every pixel of a resize is not cheap.
+///
+/// The cap is icon-sized (64 device px), not larger, so the reloads
+/// exact decode adds while a view grows stay bounded: a view growing
+/// through the exact range reloads at each device pixel (at most 64
+/// such steps, each a decode of at most 64px from a source of at most
+/// [`EXACT_NATURAL`]px), and past it the bucket absorbs growth again
+/// (a handful of reloads to 500px, as before). Exact decode only
+/// fixes the growth-side double resample at a stable size: a view
+/// that shrinks keeps its larger texture and the draw still
+/// resamples it.
+const EXACT_SIDE: u32 = 64;
+
+/// The largest natural longest side that still decodes exactly
+/// ([`EXACT_SIDE`]).
+const EXACT_NATURAL: u32 = 1024;
 
 /// Which frames of an animated image a decode keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -65,7 +95,10 @@ impl Want {
     }
 
     /// The longest side, in pixels, to decode an image of `natural` size
-    /// at (`declared`: the size its source gives, in points).
+    /// at (`declared`: the size its source gives, in points). A small
+    /// boxed image ([`EXACT_SIDE`]/[`EXACT_NATURAL`]) decodes at exactly
+    /// the device pixels its box shows; any other boxed image decodes
+    /// at the [`bucket`] covering its box.
     pub fn longest(&self, natural: Natural, density: f32, declared: Option<Size<Points>>) -> u32 {
         let points = declared
             .filter(|s| {
@@ -76,6 +109,21 @@ impl Want {
             })
             .unwrap_or_else(|| natural.points(density));
         let mut px = (wanted(points, self.size, self.mode) as f32 * self.scale).ceil() as u32;
+        let exact = px > 0
+            && px <= EXACT_SIDE
+            && match natural {
+                Natural::Pixels(w, h) => w.max(h) <= EXACT_NATURAL,
+                Natural::Vector(_) => true,
+            };
+        if exact {
+            // The texture comes out at the size it is drawn at: the
+            // draw samples it 1:1 and nothing is resampled twice.
+            return match natural {
+                Natural::Pixels(w, h) => px.min(w.max(h)),
+                // `exact` already requires px > 0, so no floor is needed.
+                Natural::Vector(_) => px.min(VECTOR_SIDE),
+            };
+        }
         match natural {
             Natural::Pixels(w, h) => bucket(w.max(h), px),
             Natural::Vector(points) => {
@@ -479,6 +527,146 @@ mod tests {
                 "{width}x{height}"
             );
         }
+    }
+
+    #[test]
+    fn small_boxed_images_decode_at_their_device_size_large_ones_bucket() {
+        let boxed = |w: f32, h: f32, scale: f32| Want {
+            size: crate::geometry::size(Points(w), Points(h)),
+            scale,
+            mode: ResizeMode::Contain,
+        };
+        // A 15pt box at 1x needs 15 device pixels. From a source a
+        // decode is cheap from, it decodes at exactly 15 — not at the
+        // 16 bucket, which the draw then resamples bilinearly into 15
+        // and greys a 15px icon's strokes out.
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(192, 192), 1.0, None),
+            15
+        );
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            15
+        );
+        assert_eq!(
+            boxed(15.0, 15.0, 2.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            30
+        );
+        // An SVG in the same box rasterizes at the same exact size.
+        let icon = Natural::Vector(crate::geometry::size(Points(24.0), Points(24.0)));
+        assert_eq!(boxed(15.0, 15.0, 1.0).longest(icon, 1.0, None), 15);
+        // Never above the natural size.
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(20, 20), 1.0, None),
+            15
+        );
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(10, 10), 1.0, None),
+            10
+        );
+        // A large source shown tiny keeps the bucket: its decode is not
+        // cheap, and a thumbnail has no stroke to grey.
+        assert_eq!(
+            boxed(15.0, 15.0, 1.0).longest(Natural::Pixels(4000, 3000), 1.0, None),
+            16
+        );
+        // At EXACT_SIDE (64) device pixels the decode is still exact...
+        assert_eq!(
+            boxed(64.0, 64.0, 1.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            64
+        );
+        assert_eq!(
+            boxed(32.0, 32.0, 2.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            64
+        );
+        // ...past it, the bucket as before. The cap bounds the
+        // per-pixel reloads exact decode adds while a view grows
+        // (see growth_reloads_stay_bounded_under_the_exact_cap).
+        assert_eq!(
+            boxed(65.0, 65.0, 1.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            91
+        );
+        assert_eq!(
+            boxed(100.0, 100.0, 1.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            128
+        );
+        assert_eq!(
+            boxed(200.0, 200.0, 2.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            512
+        );
+        assert_eq!(
+            boxed(300.0, 300.0, 2.0).longest(Natural::Pixels(512, 512), 1.0, None),
+            512
+        );
+        // A vector past the cap buckets too, as before (200 -> 256).
+        assert_eq!(boxed(200.0, 200.0, 1.0).longest(icon, 1.0, None), 256);
+        assert_eq!(
+            boxed(800.0, 800.0, 1.0).longest(Natural::Pixels(4000, 3000), 1.0, None),
+            1024
+        );
+        // No box: the natural size, uncapped, as before.
+        assert_eq!(
+            Want::natural(1.0).longest(Natural::Pixels(4000, 3000), 1.0, None),
+            4000
+        );
+    }
+
+    #[test]
+    fn growth_reloads_stay_bounded_under_the_exact_cap() {
+        // Synthetic growth simulation (no window needed): a square
+        // view growing 1 device px at a time. A reload fires only
+        // when the ask exceeds the texture already held — the
+        // platforms' growth check (`longest <= current texture` keeps
+        // it) — so this counts distinct decode keys triggered and the
+        // total decoded pixels (longest^2 for a square) for three
+        // policies: the old bucket (`exact_side` 0), the submitted
+        // 512-exact, and the capped [`EXACT_SIDE`] policy. 1px steps
+        // are the worst case; coarser frame sampling reloads less.
+        fn ask(px: u32, natural: u32, exact_side: u32) -> u32 {
+            if exact_side > 0 && px <= exact_side && natural <= EXACT_NATURAL {
+                px.min(natural)
+            } else {
+                bucket(natural, px)
+            }
+        }
+        fn growth(start: u32, end: u32, natural: u32, exact_side: u32) -> (u32, u64) {
+            let (mut reloads, mut pixels, mut current) = (0u32, 0u64, 0u32);
+            for px in start..=end {
+                let asked = ask(px, natural, exact_side);
+                if asked > current {
+                    reloads += 1;
+                    pixels += u64::from(asked) * u64::from(asked);
+                    current = asked;
+                }
+            }
+            (reloads, pixels)
+        }
+        let natural = 512;
+        // The simulation's capped policy is the real `Want::longest`.
+        for px in 15..=500u32 {
+            let want = Want {
+                size: crate::geometry::size(Points(px as f32), Points(px as f32)),
+                scale: 1.0,
+                mode: ResizeMode::Contain,
+            };
+            assert_eq!(
+                want.longest(Natural::Pixels(natural, natural), 1.0, None),
+                ask(px, natural, EXACT_SIDE),
+                "{px}px"
+            );
+        }
+        // 15 -> 500px: bucket 11 reloads, 512-exact reloads on every
+        // pixel (486), the 64 cap adds only the exact steps up to 64
+        // plus the usual buckets above it (56), at ~1.15x the pixels.
+        assert_eq!(growth(15, 500, natural, 0), (11, 524_080));
+        assert_eq!(growth(15, 500, natural, 512), (486, 41_790_735));
+        assert_eq!(growth(15, 500, natural, EXACT_SIDE), (56, 604_575));
+        // Window resize 40 -> 500px: same shape, smaller absolute count.
+        assert_eq!(growth(40, 500, natural, 0), (8, 522_271));
+        assert_eq!(growth(40, 500, natural, EXACT_SIDE), (31, 585_050));
+        // Growth confined to the exact range reloads per pixel, but
+        // every decode is at most 64px from a <=1024px source.
+        assert_eq!(growth(15, 64, natural, EXACT_SIDE), (50, 88_425));
     }
 
     #[test]

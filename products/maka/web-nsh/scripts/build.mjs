@@ -19,15 +19,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildPdfViewerAssets } from '../../workbench/scripts/build-pdf-viewer.mjs';
@@ -126,17 +118,6 @@ if (process.platform === 'darwin' && !env.CC_wasm32_unknown_unknown) {
   }
 }
 
-const wbAssetsDir = resolve(appDir, '../workbench/app/assets');
-const webAssetsDir = resolve(appDir, 'assets');
-mkdirSync(webAssetsDir, { recursive: true });
-for (const entry of readdirSync(wbAssetsDir)) {
-  const src = join(wbAssetsDir, entry);
-  const dst = join(webAssetsDir, entry);
-  if (!existsSync(dst) || Buffer.compare(readFileSync(src), readFileSync(dst)) !== 0) {
-    copyFileSync(src, dst);
-  }
-}
-
 const defaultNshBin = join(
   nshRoot,
   'target',
@@ -155,6 +136,7 @@ if (!process.env.NSH_BIN) {
 }
 
 const rawInputsPath = inputsOut ?? join(outDir, '.nsh-bundle-inputs.json');
+env.NSH_ASSET_ROOT = repoRoot;
 env.NSH_BUNDLE_INPUTS_OUT = rawInputsPath;
 
 const pkg = spawnSync(nshBin, ['package', appDir, '--target', 'web', '-o', outDir], {

@@ -23,6 +23,7 @@ use maka_agent_facts::accounting::ModelTotals;
 use maka_agent_facts::accounting::Pending;
 use maka_agent_facts::accounting::ProviderSummary;
 use maka_agent_facts::accounting::Selection;
+use maka_agent_facts::accounting::ToolScope;
 use maka_agent_facts::accounting::ToolSummary;
 use maka_agent_facts::accounting::ToolTotals;
 use maka_agent_facts::accounting::{Activity, Group};
@@ -81,11 +82,13 @@ pub struct Page {
     pub next_cursor: Option<UsageActivityCursor>,
 }
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsUsageSummaryRead")]
 pub struct SummaryRead {
     pub range: Range,
     pub group: Group,
+    #[serde(default)]
+    pub tool_scope: ToolScope,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<UsageGroupCursor>")]
     pub cursor: Option<UsageGroupCursor>,
@@ -146,7 +149,12 @@ pub(crate) async fn summary(log: &RootStore, input: Value) -> Result<Value, Stri
             .map_err(|_| "settings_usage_unavailable")?,
     );
     let report = store
-        .summary(input.range.into(), input.group, input.cursor)
+        .summary(
+            input.range.into(),
+            input.group,
+            input.tool_scope,
+            input.cursor,
+        )
         .await
         .map_err(|_| "settings_usage_unavailable")?;
     let summary = report.summary;
