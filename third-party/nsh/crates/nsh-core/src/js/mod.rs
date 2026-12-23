@@ -23,6 +23,7 @@ pub const NATIVE_MODULES: &[&str] = &[
     "nsh/extensions",
     "nsh/i18n",
     "nsh/mobile",
+    "nsh/rtc",
     "nsh/web",
 ];
 

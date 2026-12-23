@@ -29,6 +29,7 @@ import {
   composerToolbarChevronSize,
   composerToolbarControlStyle,
   composerToolbarIconSize,
+  dropdownMotionProps,
   floatingStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -87,6 +88,7 @@ export function RecentWorkspaces(props: {
       align="start"
       offset={8}
       margin={8}
+      {...dropdownMotionProps('top', 'start')}
       popupStyle={{
         ...floatingStyle(),
         width: 260,

@@ -208,7 +208,7 @@ pub(crate) fn lifecycle(
 
 /// `open` as `shown` turns true and `close` as it turns false, in the
 /// change itself; its first value only counts when it is true.
-fn flips(
+pub(crate) fn flips(
     shown: impl Fn() -> bool + 'static,
     open: impl Fn() + 'static,
     close: impl Fn() + 'static,
@@ -227,9 +227,7 @@ fn flips(
 /// How long a popup waits for its first display frame before it counts as
 /// past it without one (a surface not on screen), as a toast does.
 const FIRST_FRAME_MS: u64 = 50;
-/// The longest a popup stays mounted through its exit, whatever its
-/// transitions say, and the longest a sheet's motion counts as running
-/// when the platform reports no end for it ([`SheetMotion`]).
+/// The longest a sheet waits when the platform reports no end ([`SheetMotion`]).
 const EXIT_CAP: Duration = Duration::from_secs(2);
 
 /// `class` with every utility important (`opacity-0` is `opacity-0!`): a
@@ -256,6 +254,7 @@ pub(crate) fn important(class: &str) -> SharedString {
 /// `transitionStatus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
+    Closed,
     /// Just mounted: its first frame, with its starting look.
     Starting,
     /// Open.
@@ -339,21 +338,18 @@ pub(crate) fn note_focus_origin(open: impl Fn() -> bool + 'static, trigger: Elem
 /// its ending look (taking no presses, nor Escape or back, nor keys once
 /// its component gave the focus back: [`Self::focus_back_on_close`]) for
 /// as long as its transitions then run (the core says,
-/// [`ElementRef::transition_time`]; two seconds at most), then goes.
+/// [`ElementRef::transition_time`]), then goes.
 /// Opened again on its way out, it is taken back (its transitions run
 /// back). Without a look for a state, or when the user
 /// asked for less motion, it skips that state: a popup with no ending look
 /// goes at once, as one with no motion did.
 #[derive(Clone, Copy)]
 pub(crate) struct PopupPresence {
-    /// Mounted: open, or on its way out.
-    mounted: Signal<bool>,
+    mounted: Memo<bool>,
     status: Signal<Status>,
     looks: StateLooks,
     /// The popup part, whose transitions its exit waits for.
     popup: ElementRef,
-    /// A stale frame, timer or exit cannot finish a newer change.
-    generation: Stored<u64>,
     /// The next opening skips the starting look ([`Self::with_at_once`]).
     at_once: Stored<bool>,
 }
@@ -374,103 +370,63 @@ impl PopupPresence {
         looks: StateLooks,
         at_once: Stored<bool>,
     ) -> Self {
+        let status = signal(Status::Closed);
         let presence = Self {
-            mounted: signal(false),
-            status: signal(Status::Open),
+            mounted: computed(move || status.get() != Status::Closed),
+            status,
             looks,
             popup: element_ref(),
-            generation: stored(0),
             at_once,
         };
-        // Runs again only when it opens or closes (not when what `open`
-        // reads changes and it stays as it was): each run is a change, and
-        // the frames, timers and exit it starts belong to it, ended by the
-        // next.
         let open = computed(open);
         effect(move || {
             let open = open.get();
-            untracked(|| presence.follow(open));
+            let reduced = reduce_motion();
+            untracked(|| presence.follow(open, reduced));
         });
         presence
     }
 
-    fn follow(self, open: bool) {
+    fn follow(self, open: bool, reduced: bool) {
         let status = self.status.get_untracked();
         if open {
-            if self.mounted.get_untracked() {
-                // Opened again on its way out: back to open.
-                if status == Status::Ending {
-                    self.next_change();
-                    self.status.set(Status::Open);
-                }
-                return;
-            }
-            let generation = self.next_change();
-            let at_once = self.at_once.replace(false);
-            let starting = !reduce_motion() && !at_once && self.looks.has_starting();
-            self.status.set(if starting {
-                Status::Starting
-            } else {
-                Status::Open
-            });
-            self.mounted.set(true);
-            if starting {
-                // Open from the next display frame, or a frame's time
-                // where none comes, whichever is first.
-                let enter = move || {
-                    if self.generation.get() == generation
-                        && self.status.get_untracked() == Status::Starting
-                    {
-                        self.status.set(Status::Open);
-                    }
-                };
-                request_animation_frame(move |_| enter());
-                set_timeout(Duration::from_millis(FIRST_FRAME_MS), enter);
-            }
-        } else if self.mounted.get_untracked() && status != Status::Ending {
-            let generation = self.next_change();
-            if reduce_motion() || !self.looks.has_ending() {
-                self.mounted.set(false);
+            let starting = status == Status::Closed
+                && !self.at_once.replace(false)
+                && !reduced
+                && self.looks.has_starting();
+            if !starting {
                 self.status.set(Status::Open);
                 return;
             }
+            self.status.set(Status::Starting);
+            // A surface off screen may never get a display frame. Both
+            // tasks belong to this effect run, including on reversal.
+            let enter = move || self.status.set(Status::Open);
+            request_animation_frame(move |_| enter());
+            set_timeout(Duration::from_millis(FIRST_FRAME_MS), enter);
+        } else if status != Status::Closed {
+            if reduced || !self.looks.has_ending() {
+                self.status.set(Status::Closed);
+                return;
+            }
             self.status.set(Status::Ending);
-            // Gone once: a later change, or the other way here, finds it
-            // gone already.
-            let finish = move || {
-                if self.generation.get() == generation
-                    && self.status.get_untracked() == Status::Ending
-                {
-                    self.mounted.set(false);
-                    // Its look while closed (a tooltip's view stays).
-                    self.status.set(Status::Open);
-                }
-            };
-            // Gone once its transitions with its ending look ran: the core
-            // answers once this change is styled.
-            let popup = self.popup;
             spawn(async move {
-                let time = popup.transition_time().await.min(EXIT_CAP);
+                let time = self.popup.transition_time().await;
                 if !time.is_zero() {
                     timer(time).await;
                 }
-                finish();
+                self.status.set(Status::Closed);
             });
-            // And at the latest after the cap, whatever the answer.
-            set_timeout(EXIT_CAP, finish);
         }
-    }
-
-    /// A new change: what an older one left pending no longer acts.
-    fn next_change(self) -> u64 {
-        let next = self.generation.get().wrapping_add(1);
-        self.generation.replace(next);
-        next
     }
 
     /// Whether the popup is mounted (tracked): open, or on its way out.
     pub(crate) fn mounted(self) -> bool {
         self.mounted.get()
+    }
+
+    pub(crate) fn starting(self) -> bool {
+        self.status.get() == Status::Starting
     }
 
     /// [`Self::mounted`], untracked.
@@ -532,10 +488,10 @@ impl PopupPresence {
 
     /// The part's classes now: its own with its state's over them
     /// (important), and none of its presses while it goes.
-    fn class(self) -> Option<SharedString> {
+    pub(crate) fn class(self) -> Option<SharedString> {
         let own = self.looks.class.and_then(|c| c.get());
         let state = match self.status.get() {
-            Status::Open => return own,
+            Status::Open | Status::Closed => return own,
             Status::Starting => self.looks.starting_class.get().map(|c| important(&c)),
             Status::Ending => Some(
                 match self.looks.ending_class.get() {
@@ -552,10 +508,10 @@ impl PopupPresence {
     }
 
     /// The part's inline style now: its own with its state's over it.
-    fn style(self) -> Style {
+    pub(crate) fn style(self) -> Style {
         let own = self.looks.style.map(|s| s.get()).unwrap_or_default();
         match self.status.get() {
-            Status::Open => own,
+            Status::Open | Status::Closed => own,
             Status::Starting => own.then(&self.looks.starting_style.get()),
             Status::Ending => own.then(&self.looks.ending_style.get()),
         }

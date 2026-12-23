@@ -39,6 +39,7 @@ use maka_remote_pairing::{
 use rustls::pki_types::ServerName;
 use std::{
     collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -47,6 +48,7 @@ pub const SLEEP_WATCH_TICK: Duration = Duration::from_secs(2);
 
 const MAX_CONCURRENT_BIDI_STREAMS: u32 = 1024;
 const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(15);
+const ROOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 const SLEEP_JUMP_MARGIN: Duration = Duration::from_secs(4);
 
@@ -193,12 +195,30 @@ pub(crate) fn validate_bearer(token: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct PeerEndpoint {
     pub(crate) endpoint: Endpoint,
     pub(crate) local_key: DevicePublicKey,
+    delegated: Arc<Mutex<Vec<Weak<DelegatedEndpoint>>>>,
+    relay_only: bool,
     routes: BTreeMap<RelayUrl, RelayEndpoint>,
     relay_map: RelayMap,
     min_grant_exp_unix_secs: Option<u64>,
+}
+
+struct DelegatedEndpoint {
+    routes: RoomRoutes,
+    bound: tokio::sync::OnceCell<PeerEndpoint>,
+}
+
+impl Drop for DelegatedEndpoint {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.bound.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move { endpoint.close().await });
+        }
+    }
 }
 
 impl PeerEndpoint {
@@ -300,6 +320,8 @@ impl PeerEndpoint {
         let min_grant_exp_unix_secs = relays.iter().filter_map(Relay::grant_exp_unix_secs).min();
         Ok(Self {
             endpoint: builder.bind().await?,
+            delegated: Default::default(),
+            relay_only,
             local_key: identity.public_key(),
             routes,
             relay_map: map,
@@ -340,11 +362,73 @@ impl PeerEndpoint {
         false
     }
 
+    pub(crate) async fn connect_delegated(
+        &self,
+        peer: &str,
+        routes: &RoomRoutes,
+        alpn: &[u8],
+    ) -> Result<Connection> {
+        if (!self.relay_only || !routes.relays.is_empty())
+            && routes
+                .relays
+                .iter()
+                .all(|route| self.has_route(&route.endpoint))
+        {
+            return self.connect_routes_alpn(peer, routes, alpn).await;
+        }
+        // iroh relays deactivate the previous client when the same EndpointId registers twice.
+        let temporary = {
+            let mut endpoints = self.delegated.lock().unwrap();
+            endpoints.retain(|endpoint| endpoint.strong_count() != 0);
+            endpoints
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|endpoint| {
+                    endpoint.routes.relays == routes.relays
+                        && endpoint.routes.direct_addrs.is_empty() == routes.direct_addrs.is_empty()
+                })
+                .unwrap_or_else(|| {
+                    let endpoint = Arc::new(DelegatedEndpoint {
+                        routes: routes.clone(),
+                        bound: tokio::sync::OnceCell::new(),
+                    });
+                    endpoints.push(Arc::downgrade(&endpoint));
+                    endpoint
+                })
+        };
+        let endpoint = temporary
+            .bound
+            .get_or_try_init(|| async {
+                let identity =
+                    DeviceIdentity::from_secret(self.endpoint.secret_key().to_bytes().into());
+                Self::bind_room(&identity, routes).await
+            })
+            .await?;
+        let connection = endpoint.connect_routes_alpn(peer, routes, alpn).await?;
+        let closed = connection.weak_handle().closed();
+        tokio::spawn(async move {
+            closed.await;
+            drop(temporary);
+        });
+        Ok(connection)
+    }
+
     pub async fn connect_routes_alpn(
         &self,
         peer_id: &str,
         routes: &RoomRoutes,
         alpn: &[u8],
+    ) -> Result<Connection> {
+        self.connect_routes_alpn_with_timeout(peer_id, routes, alpn, ROOM_CONNECT_TIMEOUT)
+            .await
+    }
+
+    async fn connect_routes_alpn_with_timeout(
+        &self,
+        peer_id: &str,
+        routes: &RoomRoutes,
+        alpn: &[u8],
+        budget: Duration,
     ) -> Result<Connection> {
         let key = parse_peer_id(peer_id)?;
         let mut target = EndpointAddr::new(EndpointId::from_bytes(key.as_bytes())?)
@@ -357,10 +441,13 @@ impl PeerEndpoint {
             target = target.with_relay_url(url);
         }
         let dial = self.connect_addr(target, alpn);
-        if routes.direct_addrs.is_empty() {
-            self.with_relay_auth(dial).await
+        if routes.relays.is_empty() {
+            timeout(budget, dial)
+                .await
+                .map_err(|_| room_connect_timeout_error(budget))?
         } else {
-            dial.await
+            self.with_exclusive_relay_auth(dial, !routes.direct_addrs.is_empty(), Some(budget))
+                .await
         }
     }
 
@@ -554,7 +641,17 @@ impl PeerEndpoint {
 
     pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
         self.require_relays()?;
-        let dial = self.dial(host_key);
+        self.with_exclusive_relay_auth(self.dial(host_key), false, None)
+            .await
+    }
+
+    async fn with_exclusive_relay_auth<T>(
+        &self,
+        dial: impl Future<Output = Result<T>>,
+        has_direct_addrs: bool,
+        budget: Option<Duration>,
+    ) -> Result<T> {
+        self.require_relays()?;
         let mut home = self.endpoint.home_relay_status();
         let mut rejected = BTreeMap::new();
         let no_home = self.check_relays_without_home();
@@ -563,37 +660,61 @@ impl PeerEndpoint {
             tokio::pin!(no_home);
             let mut statuses = home.get();
             let mut checked_without_home = false;
+            let mut all_relays_denied = false;
+            let deadline = tokio::time::sleep(budget.unwrap_or(Duration::ZERO));
+            tokio::pin!(deadline);
+            let has_budget = budget.is_some();
+
             loop {
-                for status in &statuses {
-                    let url = status.url();
-                    if !self.routes.contains_key(url)
-                        || rejected.contains_key(url)
-                        || !relay_auth_denied(status)
-                    {
-                        continue;
+                if !all_relays_denied {
+                    for status in &statuses {
+                        let url = status.url();
+                        if !self.routes.contains_key(url)
+                            || rejected.contains_key(url)
+                            || !relay_auth_denied(status)
+                        {
+                            continue;
+                        }
+                        if rejected.len() + 1 == self.routes.len() {
+                            all_relays_denied = true;
+                            break;
+                        }
+                        // iroh reports one home per transport. Remove only a
+                        // confirmed rejection so discovery can select the next home.
+                        if let Some(config) = self.endpoint.remove_relay(url).await {
+                            rejected.insert(url.clone(), config);
+                        }
                     }
-                    if rejected.len() + 1 == self.routes.len() {
+                    if all_relays_denied && !has_direct_addrs {
                         return Err(Box::new(RelayAuthRejected) as _);
-                    }
-                    // iroh reports one home per transport. Remove only a
-                    // confirmed rejection so discovery can select the next home.
-                    if let Some(config) = self.endpoint.remove_relay(url).await {
-                        rejected.insert(url.clone(), config);
                     }
                 }
                 tokio::select! {
                     biased;
-                    update = home.updated() => statuses = update.map_err(|_| "relay status watcher closed")?,
                     result = &mut dial => return result,
-                    denied = &mut no_home, if !checked_without_home => {
+                    () = &mut deadline, if has_budget => {
+                        return Err(if all_relays_denied {
+                            Box::new(RelayAuthRejected) as _
+                        } else {
+                            room_connect_timeout_error(budget.unwrap_or_default())
+                        });
+                    }
+                    update = home.updated(), if !all_relays_denied => {
+                        statuses = update.map_err(|_| "relay status watcher closed")?;
+                    }
+                    denied = &mut no_home, if !checked_without_home && !all_relays_denied => {
                         if denied? {
-                            return Err(Box::new(RelayAuthRejected) as _);
+                            all_relays_denied = true;
+                            if !has_direct_addrs {
+                                return Err(Box::new(RelayAuthRejected) as _);
+                            }
                         }
                         checked_without_home = true;
                     }
                 }
             }
-        }.await;
+        }
+        .await;
         for (url, config) in rejected {
             self.endpoint.insert_relay(url, config).await;
         }
@@ -841,6 +962,18 @@ impl std::fmt::Display for RelayAuthRejected {
 
 impl std::error::Error for RelayAuthRejected {}
 
+fn room_connect_timeout_error(budget: Duration) -> Box<dyn std::error::Error + Send + Sync> {
+    let label = if budget.subsec_nanos() == 0 {
+        format!("{}s", budget.as_secs())
+    } else {
+        format!("{}ms", budget.as_millis())
+    };
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("room connection timed out after {label}"),
+    ))
+}
+
 #[cfg(any(feature = "host", feature = "relay-server"))]
 fn relay_auth_rejected() -> Box<dyn std::error::Error + Send + Sync> {
     Box::new(RelayAuthRejected)
@@ -1002,7 +1135,7 @@ pub(crate) fn export_sas(
 #[cfg(feature = "host")]
 use maka_host_runtime::application::host::{Channel, Client, OpenChannel, PeerPairingReceipt};
 #[cfg(feature = "host")]
-use std::{io, sync::Arc};
+use std::io;
 
 #[cfg(feature = "host")]
 impl PeerConnection {
@@ -1359,5 +1492,209 @@ mod tests {
         })
         .await
         .expect("stream budget timeout test timed out");
+    }
+
+    async fn spawn_http_401_relay() -> (
+        maka_remote_pairing::RelayEndpoint,
+        std::sync::Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let denied = std::sync::Arc::new(tokio::sync::Notify::new());
+        let denied_tx = denied.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let denied_tx = denied_tx.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match stream.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if line == "\r\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let _ = stream
+                        .get_mut()
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    denied_tx.notify_waiters();
+                });
+            }
+        });
+        let endpoint = maka_remote_pairing::RelayEndpoint {
+            url: format!("http://127.0.0.1:{port}"),
+            cert_sha256: None,
+            quic_port: None,
+        };
+        (endpoint, denied, task)
+    }
+
+    #[tokio::test]
+    async fn connect_routes_alpn_times_out_with_stale_direct_and_unreachable_relay() {
+        let stale_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stale_direct = stale_udp.local_addr().unwrap();
+        drop(stale_udp);
+
+        let closed_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_tcp.local_addr().unwrap().port();
+        drop(closed_tcp);
+
+        let routes = RoomRoutes::from_endpoints(
+            vec![maka_remote_pairing::RelayEndpoint {
+                url: format!("http://127.0.0.1:{closed_port}"),
+                cert_sha256: None,
+                quic_port: None,
+            }],
+            vec![stale_direct],
+        );
+        let guest = PeerEndpoint::bind_room(&DeviceIdentity::generate().unwrap(), &routes)
+            .await
+            .unwrap();
+        let target_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+
+        let err = timeout(
+            Duration::from_secs(4),
+            guest.connect_routes_alpn_with_timeout(
+                &target_peer,
+                &routes,
+                crate::ROOM_ALPN_V2,
+                Duration::from_millis(600),
+            ),
+        )
+        .await
+        .expect("connect_routes_alpn must terminate within bounded timeout")
+        .err()
+        .expect("unreachable direct and relay routes must fail");
+
+        let io_err = err
+            .downcast_ref::<std::io::Error>()
+            .expect("timeout failure must return io::ErrorKind::TimedOut");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("timed out"), "{err}");
+        guest.close().await;
+    }
+
+    #[tokio::test]
+    async fn connect_routes_alpn_reports_relay_auth_rejected_with_stale_direct_and_denied_relay() {
+        let (relay_endpoint, _denied, relay_task) = spawn_http_401_relay().await;
+        let target_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+
+        // Relay-only route must fail fast via check_relays_without_home without waiting for budget.
+        let relay_only = RoomRoutes::from_endpoints(vec![relay_endpoint.clone()], vec![]);
+        let relay_guest =
+            PeerEndpoint::bind_room(&DeviceIdentity::generate().unwrap(), &relay_only)
+                .await
+                .unwrap();
+        let relay_err = timeout(
+            Duration::from_secs(6),
+            relay_guest.connect_routes_alpn_with_timeout(
+                &target_peer,
+                &relay_only,
+                crate::ROOM_ALPN_V2,
+                Duration::from_secs(15),
+            ),
+        )
+        .await
+        .expect("relay-only route must report auth rejection before full budget")
+        .err()
+        .expect("401 relay-only route must fail");
+        assert!(
+            relay_err.is::<RelayAuthRejected>(),
+            "expected RelayAuthRejected for relay-only route, got: {relay_err:#}"
+        );
+        relay_guest.close().await;
+
+        // Hybrid route with stale direct address lets direct run to the full budget, then
+        // surfaces RelayAuthRejected instead of a generic timeout once the budget expires.
+        let stale_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stale_direct = stale_udp.local_addr().unwrap();
+        drop(stale_udp);
+        let hybrid = RoomRoutes::from_endpoints(vec![relay_endpoint], vec![stale_direct]);
+        let hybrid_guest = PeerEndpoint::bind_room(&DeviceIdentity::generate().unwrap(), &hybrid)
+            .await
+            .unwrap();
+        let hybrid_err = timeout(
+            Duration::from_secs(8),
+            hybrid_guest.connect_routes_alpn_with_timeout(
+                &target_peer,
+                &hybrid,
+                crate::ROOM_ALPN_V2,
+                Duration::from_secs(4),
+            ),
+        )
+        .await
+        .expect("hybrid route must terminate at connect budget")
+        .err()
+        .expect("stale direct + 401 relay must fail");
+        assert!(
+            hybrid_err.is::<RelayAuthRejected>(),
+            "expected RelayAuthRejected at hybrid budget expiry, got: {hybrid_err:#}"
+        );
+        hybrid_guest.close().await;
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_routes_alpn_succeeds_over_delayed_direct_even_after_relay_denies_auth() {
+        let (relay_endpoint, relay_denied, relay_task) = spawn_http_401_relay().await;
+        let home_id = DeviceIdentity::generate().unwrap();
+        // Reserve a loopback UDP port so early QUIC Initial packets get dropped until after the
+        // relay has returned 401 and >2s have elapsed, proving direct fallback is never cut off early.
+        let held_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let direct_addr = held_udp.local_addr().unwrap();
+        let routes = RoomRoutes::from_endpoints(vec![relay_endpoint], vec![direct_addr]);
+        let guest = PeerEndpoint::bind_room(&DeviceIdentity::generate().unwrap(), &routes)
+            .await
+            .unwrap();
+        let target_peer = home_id.public_key().to_string();
+
+        let (client, server) = timeout(Duration::from_secs(12), async {
+            tokio::try_join!(
+                guest.connect_routes_alpn_with_timeout(
+                    &target_peer,
+                    &routes,
+                    crate::ROOM_ALPN_V2,
+                    Duration::from_secs(10),
+                ),
+                async move {
+                    relay_denied.notified().await;
+                    tokio::time::sleep(Duration::from_millis(2200)).await;
+                    drop(held_udp);
+                    let home = Endpoint::builder(presets::Minimal)
+                        .crypto_provider(tls::provider())
+                        .secret_key(SecretKey::from_bytes(home_id.secret_bytes()))
+                        .alpns(vec![crate::ROOM_ALPN_V2.to_vec()])
+                        .relay_mode(RelayMode::Disabled)
+                        .clear_ip_transports()
+                        .bind_addr(direct_addr)?
+                        .bind()
+                        .await?;
+                    let incoming = home.accept().await.ok_or("home endpoint closed")?;
+                    let conn = incoming.await?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((home, conn))
+                }
+            )
+        })
+        .await
+        .expect("delayed direct path must connect within total budget after relay 401")
+        .expect("delayed direct path must succeed despite earlier relay 401");
+
+        let (home, server_conn) = server;
+        assert_eq!(client.alpn(), crate::ROOM_ALPN_V2);
+        assert_eq!(server_conn.alpn(), crate::ROOM_ALPN_V2);
+        drop((client, server_conn));
+        guest.close().await;
+        home.close().await;
+        relay_task.abort();
     }
 }

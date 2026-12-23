@@ -106,8 +106,12 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   The iOS multiline Input accepts an `appendParagraph` native command to insert
   at UIKit’s live document end without relying on a selection from a JS snapshot.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
+- **iOS pan activation:** Non-edge horizontal pans and their responder gates
+  yield touches on selection handles and horizontally scrollable descendants.
 - **iOS keyboard:** The iOS test agent also finds native controls in the
   active input accessory.
+  Programmatic Input selection leaves marked text and its caret alone, just
+  like insertion. Multiline replacements use UIKit’s own undo manager.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
@@ -267,6 +271,26 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   size, within the same bounds, without another download or app load event.
   Natural-size decodes keep Canvas crop coordinates intact when the raster
   fits the byte budget, even past the view-sized long-edge limit.
+- **Isolated `<PluginSurface>` sub-surfaces:** `nsh-core`, `nsh-js`,
+  `nsh-engine`, `nsh-platform-macos`, `nsh-platform-windows`, and `nsh-testing`
+  provide a first-class `<PluginSurface>` element that verifies optional
+  SHA-256 `contentHash` and compiles untrusted JS source on the child engine
+  thread into a bounded, content-addressed process-local bytecode cache (never
+  loading external bytecode), then executes it inside a dedicated sandboxed
+  QuickJS VM with enforced heap/stack/CPU limits, physically stripped
+  host/system modules and globals, and a frozen `SpaceBridge` primitive
+  (`postMessage`, `postBinary`, `onMessage`, `onBinary`) supporting zero-JSON
+  `Uint8Array` binary framing with bounded pre-copy validation and microtask
+  draining (`run_jobs`). Detaching (`Remove`) stops the child VM immediately
+  without waiting for JS GC, re-inserting (`Insert`) restarts cleanly from
+  retained props, and child `env.window` tracks each surface's own laid-out
+  bounds. On Windows the plugin renders into a DirectComposition portal
+  in host paint order. A message-only HWND receives engine and frame wakeups.
+  The displaying window routes pointer, keyboard, and IME input through NSH.
+  `nsh-platform-ios` `SurfaceOptions::ui_sets` / `AppOptions::ui_sets`
+  allow selecting per-surface native registries so guest surfaces never
+  inherit host-private modules, and `nsh-platform-web` / `nsh-platform-android`
+  keep event and JNI batch encodings aligned.
 
 ## Maintenance and verification
 

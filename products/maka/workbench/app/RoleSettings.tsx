@@ -32,6 +32,7 @@ import {
   captionTextStyle,
   controlStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   lineWidth,
   menuDetailTextStyle,
@@ -481,6 +482,7 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
       align="start"
       offset={4}
       margin={8}
+      {...dropdownMotionProps('bottom', 'start')}
       popupStyle={{
         ...floatingStyle(),
         width: Math.min(420, Math.max(0, windowSize().width - 16)),
@@ -612,6 +614,7 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
             align="end"
             offset={4}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{
               ...floatingStyle(),
               width: Math.min(420, Math.max(0, windowSize().width - 16)),

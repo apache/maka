@@ -183,9 +183,12 @@ impl<M: TextEngine> Core<M> {
             // A native component draws itself where the platform
             // registered one, and is blank where it did not.
             Kind::Image => terminal_layout::LeftOut::Picture,
-            Kind::Video | Kind::WebView | Kind::Shader | Kind::GpuView | Kind::Canvas => {
-                terminal_layout::LeftOut::IfIcon
-            }
+            Kind::Video
+            | Kind::WebView
+            | Kind::PluginSurface
+            | Kind::Shader
+            | Kind::GpuView
+            | Kind::Canvas => terminal_layout::LeftOut::IfIcon,
             _ => terminal_layout::LeftOut::No,
         };
         let control = self.is_control(key);
@@ -302,6 +305,7 @@ impl<M: TextEngine> Core<M> {
                     | Kind::Image
                     | Kind::Video
                     | Kind::WebView
+                    | Kind::PluginSurface
                     | Kind::Shader
                     | Kind::GpuView
             ),

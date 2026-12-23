@@ -3,6 +3,7 @@
 //!
 //! - Each surface draws into one window ([`create`]): top-level for
 //!   [`crate::run_app`], or a child of the embedding app's window.
+//!   A plugin only receives messages here and draws into a DComp portal.
 //!   `GWLP_USERDATA` holds a [`WindowData`] that finds the surface.
 //! - The engine thread wakes the surface with [`WM_NSH_WAKE`] ([`wake`]);
 //!   worker threads run closures on a UI thread with [`UiThread::invoke`]
@@ -133,6 +134,9 @@ struct WindowData {
     last_press: Cell<Option<MousePress>>,
     /// A high surrogate waiting for its low half (`WM_CHAR`).
     surrogate: Cell<u16>,
+    /// ImmNotifyIME can synchronously send the last composition messages
+    /// after the plugin has lost the host's keyboard focus.
+    notifying_plugin: Cell<Option<u64>>,
     /// The Alt key combination just handled: its `WM_SYSCHAR` (Alt+Return
     /// makes one) must not reach `DefWindowProc`, which beeps for a menu
     /// mnemonic it cannot find.
@@ -269,6 +273,7 @@ pub(crate) fn create(
         buttons: Cell::new(0),
         last_press: Cell::new(None),
         surrogate: Cell::new(0),
+        notifying_plugin: Cell::new(None),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
         margins: Cell::new(None),
@@ -290,6 +295,7 @@ pub(crate) fn create(
             WS_EX_NOREDIRECTIONBITMAP,
         ),
         None => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
+        Some(HWND_MESSAGE) => (WINDOW_STYLE(0), WINDOW_EX_STYLE(0)),
         Some(_) => (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, WINDOW_EX_STYLE(0)),
     };
     let raw = Rc::into_raw(data.clone());
@@ -321,6 +327,9 @@ pub(crate) fn create(
         }
     };
     surface.set_hwnd(hwnd);
+    if parent == Some(HWND_MESSAGE) {
+        return Ok(hwnd);
+    }
     if transparent && parent.is_none() {
         // SetWindowPos can synchronously paint through WM_SIZE. Composition
         // must exist before that first frame chooses its swap chain.
@@ -391,6 +400,7 @@ pub(crate) fn create_app_window(
         buttons: Cell::new(0),
         last_press: Cell::new(None),
         surrogate: Cell::new(0),
+        notifying_plugin: Cell::new(None),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
         margins: Cell::new(None),
@@ -1377,6 +1387,21 @@ fn data(hwnd: HWND) -> Option<Rc<WindowData>> {
     }
 }
 
+pub(crate) fn notifying_plugin(hwnd: HWND, surface: &Surface) -> Option<impl Drop> {
+    if surface.portal.get()?.owner() != hwnd {
+        return None;
+    }
+    struct Restore(Rc<WindowData>, Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.notifying_plugin.set(self.1);
+        }
+    }
+    let window = data(hwnd)?;
+    let previous = window.notifying_plugin.replace(Some(surface.key()));
+    Some(Restore(window, previous))
+}
+
 fn lo(l: isize) -> i32 {
     (l & 0xFFFF) as i16 as i32
 }
@@ -1837,7 +1862,7 @@ fn handle(
         // focused window of the app's own, where the app is working.
         WM_NSH_MENU => crate::chrome::show_popup(
             surface,
-            crate::app_window::focused_hwnd(surface).unwrap_or(hwnd),
+            crate::app_window::focused_hwnd(surface).unwrap_or_else(|| surface.display_hwnd()),
         ),
         crate::tray::WM_NSH_TRAY => {
             crate::tray::message(surface, hwnd, wparam, lparam);
@@ -1877,7 +1902,7 @@ fn handle(
             // the same frame again.
             // SAFETY: a plain call on this window.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
-            if is_paintable(hwnd) {
+            if surface.paintable() {
                 surface.paint();
             }
             return Some(LRESULT(0));
@@ -2126,7 +2151,14 @@ fn handle(
             } else {
                 String::from_utf16_lossy(&[unit])
             };
-            crate::text_input::char_input(surface, &text);
+            if let Some(child) = data.notifying_plugin.get().and_then(Surface::by_key) {
+                // The normal focus fence would hold the IME result until
+                // after the old editor has gone.
+                crate::text_input::char_input_now(&child, &text);
+            } else {
+                let plugin = crate::keyboard::focused_plugin(surface, surface.input_root().id());
+                crate::text_input::char_input(plugin.as_ref().unwrap_or(surface), &text);
+            }
             return Some(LRESULT(0));
         }
         WM_IME_SETCONTEXT
@@ -2135,7 +2167,18 @@ fn handle(
         | WM_IME_ENDCOMPOSITION
         | WM_IME_NOTIFY
         | WM_IME_REQUEST => {
-            return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
+            let plugin = data
+                .notifying_plugin
+                .get()
+                .and_then(Surface::by_key)
+                .or_else(|| crate::keyboard::focused_plugin(surface, surface.input_root().id()));
+            return crate::text_input::ime(
+                plugin.as_ref().unwrap_or(surface),
+                hwnd,
+                msg,
+                wparam,
+                lparam,
+            );
         }
         WM_ACTIVATE => surface.activation_changed(activation_active(wparam)),
         WM_SETFOCUS if surface.terminal_active.get().is_none() => {
@@ -2144,9 +2187,18 @@ fn handle(
             // SAFETY: plain query on windows of this thread.
             let from_child = !prev.is_invalid() && unsafe { IsChild(hwnd, prev).as_bool() };
             crate::keyboard::window_activated(surface, from_child);
+            if let Some(child) = crate::keyboard::focused_plugin(surface, surface.input_root().id())
+            {
+                crate::text_input::window_focus(&child, true);
+                crate::keyboard::window_activated(&child, from_child);
+            }
         }
         WM_KILLFOCUS if surface.terminal_active.get().is_none() => {
             crate::text_input::window_focus(surface, false);
+            if let Some(child) = crate::keyboard::focused_plugin(surface, surface.input_root().id())
+            {
+                crate::text_input::window_focus(&child, false);
+            }
         }
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
@@ -3135,7 +3187,9 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
         return;
     }
     // The window may show its own dialog root rather than the host surface.
-    if !surface_of(hwnd).is_some_and(|owner| Rc::ptr_eq(&owner, surface)) {
+    if !surface_of(hwnd)
+        .is_some_and(|owner| Rc::ptr_eq(&owner, surface) || hwnd == surface.display_hwnd())
+    {
         return;
     }
     // SAFETY: plain calls with a local value; the hit test is the window's

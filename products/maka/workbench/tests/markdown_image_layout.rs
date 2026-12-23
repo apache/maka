@@ -124,7 +124,11 @@ fn inline_and_block_markdown_images_fit_their_containing_width() {
     }
 
     app.wait_until("all images loaded", Duration::from_secs(3), |screen| {
-        !screen.texts().iter().any(|t| t.contains("Loading image"))
+        !screen.layout_nodes().iter().any(|node| {
+            node.text
+                .as_ref()
+                .is_some_and(|text| text.text.text.contains("Loading image"))
+        })
     })
     .unwrap();
 

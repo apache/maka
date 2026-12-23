@@ -140,6 +140,10 @@ test('the drawn scroll bar\'s thumb has no fade transition under reduced motion'
           root.className=reduce?'nsh-root nsh-desktop nsh-reduce':'nsh-root nsh-desktop';
           list.className='nsh-v nsh-scroll'; bar.className='nsh-bar';
           bar.append(thumb); list.append(bar); root.append(list); document.body.append(root);
+          list.style.cssText='transition:opacity 150ms;animation:nsh-pulse 1s infinite';
+          const view=getComputedStyle(list);
+          if (view.transitionDuration!=='0.15s' || view.animationName!=='nsh-pulse')
+            throw Error('view motion overridden');
           const duration=getComputedStyle(thumb).transitionDuration;
           root.remove();
           return duration;

@@ -727,3 +727,158 @@ async fn codex_reads_zstd_rollouts_and_skips_modern_non_conversation_response_it
         Err(Error::Unsupported(_))
     ));
 }
+
+#[tokio::test]
+async fn codex_reads_delegated_thread_call_outputs_and_skips_configuration_update() {
+    let raw = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"turn_context","payload":{"turn_id":"t1","model":"gpt-6"}}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_1",
+            "name":"create_thread",
+            "namespace":"codex_app",
+            "output":"<codex_delegation>\n  <input>Review UTF-8 BOM patch</input>\n</codex_delegation>"
+        }}),
+        json!({"type":"response_item","payload":{"type":"configuration_update","reasoning":{"effort":"xhigh"}}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_1","name":"exec","input":"git diff"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_1","output":"ok"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looks good."}]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"msg_1","content":[{"type":"Text","text":"Looks good."}]}}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+        json!({"type":"turn_context","payload":{"turn_id":"t2","model":"gpt-6"}}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_2",
+            "name":"send_message_to_thread",
+            "namespace":"codex_app",
+            "output":[{"type":"output_text","text":"Follow-up check"}]
+        }}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Confirmed."}]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"AgentMessage","id":"msg_2","content":[{"type":"Text","text":"Confirmed."}]}}}),
+    ]);
+
+    let (exact, sink) = read_exact(&raw, "source").await.unwrap();
+    assert_eq!(sink.raw_records, 15);
+    assert_eq!(
+        sink.messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![
+            maka_agent_facts::history_snapshot::HistoricalRole::Context,
+            maka_agent_facts::history_snapshot::HistoricalRole::Assistant,
+            maka_agent_facts::history_snapshot::HistoricalRole::Tool,
+            maka_agent_facts::history_snapshot::HistoricalRole::Assistant,
+            maka_agent_facts::history_snapshot::HistoricalRole::Context,
+            maka_agent_facts::history_snapshot::HistoricalRole::Assistant,
+        ]
+    );
+    assert!(exact.title.contains("codex_delegation"));
+
+    // Legacy reader also accepts delegated `function_call_output` without `call_id`.
+    let legacy = read(&raw, "source").await.unwrap();
+    assert!(legacy.records.iter().any(|record| matches!(
+        &record.content,
+        Content::Note { text } if text.contains("Review UTF-8 BOM patch")
+    )));
+    assert!(legacy.records.iter().any(|record| matches!(
+        &record.content,
+        Content::Note { text } if text == "Follow-up check"
+    )));
+
+    // Without explicit `turn_id` events, consecutive delegated prompts split into distinct derived turns.
+    let implicit_turns = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_1",
+            "name":"create_thread",
+            "namespace":"codex_app",
+            "output":"First delegated prompt"
+        }}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First reply"}]}}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_2",
+            "name":"send_message_to_thread",
+            "namespace":"codex_app",
+            "output":"Second delegated prompt"
+        }}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second reply"}]}}),
+    ]);
+    let (_, implicit_sink) = read_exact(&implicit_turns, "source").await.unwrap();
+    assert_eq!(implicit_sink.messages.len(), 4);
+    assert_eq!(
+        implicit_sink.messages[0].turn_ordinal,
+        implicit_sink.messages[1].turn_ordinal
+    );
+    assert_ne!(
+        implicit_sink.messages[0].turn_ordinal,
+        implicit_sink.messages[2].turn_ordinal
+    );
+    assert_eq!(
+        implicit_sink.messages[2].turn_ordinal,
+        implicit_sink.messages[3].turn_ordinal
+    );
+
+    // Malformed `function_call_output` without `call_id` or `name` still fails closed.
+    let malformed = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_bad","output":"orphan"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&malformed, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        read(&malformed, "source").await,
+        Err(Error::Invalid(_))
+    ));
+
+    // `custom_tool_call_output` missing `call_id` always fails closed even with `id` + `name`.
+    let malformed_custom = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","id":"cto_1","name":"exec","output":"orphan"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&malformed_custom, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        read(&malformed_custom, "source").await,
+        Err(Error::Decode { .. })
+    ));
+
+    // Delegated `function_call_output` with null output or unknown block type fails closed.
+    let null_output = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_null","name":"create_thread","output":null}}),
+    ]);
+    assert!(matches!(
+        read_exact(&null_output, "source").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        read(&null_output, "source").await,
+        Err(Error::Invalid(_))
+    ));
+
+    let unknown_block = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_blk","name":"create_thread","output":[{"type":"mystery_block"}]}}),
+    ]);
+    assert!(matches!(
+        read_exact(&unknown_block, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // A normal `function_call_output` with a `call_id` that has no matching call still fails closed.
+    let unmatched = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_missing","name":"create_thread","output":"orphan"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&unmatched, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+}

@@ -1479,8 +1479,7 @@ async fn host_shutdown_allows_recoverable_activation_to_confirm_while_sibling_dr
         .await
         .expect("recovering activation must run close immediately while sibling still drains");
 
-    // Hold sibling's pending call longer than the 200ms post-drain grace window to prove
-    // the grace countdown only begins after sibling drains its pending calls and closes.
+    tokio::time::pause();
     tokio::time::sleep(Duration::from_millis(350)).await;
     assert!(
         !shutdown_task.is_finished(),
@@ -1488,13 +1487,15 @@ async fn host_shutdown_allows_recoverable_activation_to_confirm_while_sibling_dr
     );
 
     sibling_release_tx.send(()).unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(5), call_task)
+    tokio::time::timeout(Duration::from_secs(5), call_task)
         .await
-        .expect("sibling call must complete");
+        .expect("sibling call must complete")
+        .expect("sibling task panicked")
+        .expect("sibling call failed");
 
-    // Simulate post-Shell teardown latency (e.g. V8 unwind + Interrupted write) within the grace window.
     tokio::time::sleep(Duration::from_millis(40)).await;
     recovery_tx.send(Ok(())).unwrap();
+    tokio::time::resume();
 
     tokio::time::timeout(Duration::from_secs(5), shutdown_task)
         .await

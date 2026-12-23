@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, signal, Text, token, View } from 'nsh';
+import { cleanup, signal, Text, token, View, type ViewRef } from 'nsh';
 import { Input } from 'nsh/base';
 import type { InteractionAnswer } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { AgentQuestionItem } from '../bridge';
@@ -61,6 +61,7 @@ export function questionDraft() {
 }
 
 export function QuestionFields(props: {
+  headingRef?: (node: ViewRef) => void;
   questions: AgentQuestionItem[];
   busy: boolean;
   draft: ReturnType<typeof questionDraft>;
@@ -86,7 +87,13 @@ export function QuestionFields(props: {
                   {formatCount(index() + 1) + ' / ' + formatCount(props.questions.length)}
                 </Text>
               </If>
-              <Text role="header" style={{ ...type.headline, color: token('foreground') }}>
+              <Text
+                ref={(node) => {
+                  if (index() === 0) props.headingRef?.(node);
+                }}
+                role="header"
+                style={{ ...type.headline, color: token('foreground') }}
+              >
                 {question().question}
               </Text>
             </View>
@@ -170,6 +177,7 @@ export function QuestionFields(props: {
 }
 
 export function QuestionForm(props: {
+  headingRef: (node: ViewRef) => void;
   insetSubmit: boolean;
   draft: ReturnType<typeof questionDraft>;
   questions: AgentQuestionItem[];
@@ -180,7 +188,12 @@ export function QuestionForm(props: {
   cleanup(draft.endComposition);
   return (
     <View style={{ gap: 12 }}>
-      <QuestionFields questions={props.questions} busy={props.busy} draft={draft} />
+      <QuestionFields
+        headingRef={props.headingRef}
+        questions={props.questions}
+        busy={props.busy}
+        draft={draft}
+      />
       <View
         style={
           props.insetSubmit

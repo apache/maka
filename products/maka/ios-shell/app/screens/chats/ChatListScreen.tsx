@@ -18,6 +18,8 @@
  */
 
 import {
+  announce,
+  lifecycle,
   type AnimatedValue,
   cleanup,
   createAnimatedValue,
@@ -90,7 +92,7 @@ import {
   readRoom,
   type ScopedSession,
 } from '../../state/sessions';
-import { spacing, type } from '../../theme/tokens';
+import { motion, spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
   BannerNotice,
@@ -218,6 +220,7 @@ function ChatTabs(props: {
                 <Tab
                   testID={'chat-tab-' + tab().id}
                   selected={active()}
+                  class={`transition-colors duration-${motion.release} motion-reduce:transition-none`}
                   accessibilityLabel={count() ? label() + ', ' + formatCount(count()) : label()}
                   onLayout={({ bounds }) => {
                     frames.set(tab().id, bounds);
@@ -392,7 +395,7 @@ function SessionRow(props: {
       class={
         disabled()
           ? undefined
-          : 'active:bg-row-pressed transition-colors duration-150 motion-reduce:transition-none'
+          : `active:bg-row-pressed transition-colors duration-${motion.release} motion-reduce:transition-none`
       }
       style={{
         minHeight: 70,
@@ -413,7 +416,7 @@ function SessionRow(props: {
             else={<View style={{ width: 12, height: 2, backgroundColor: token('glass-muted') }} />}
           >
             <View
-              class="transition-colors duration-150 motion-reduce:transition-none"
+              class={`transition-colors duration-${motion.release} motion-reduce:transition-none`}
               style={{
                 width: 24,
                 height: 24,
@@ -836,6 +839,17 @@ export function ChatListScreen(props: {
     props.active();
     selectionEpoch++;
     selection.reset();
+  });
+  let announcedCount: number | null = null;
+  const selectedCount = computed(() => (selection.editing() ? selection.count() : null));
+  effect(() => {
+    const count = selectedCount();
+    if (count === announcedCount) return;
+    if (count !== null) {
+      if (!props.active() || lifecycle() !== 'active') return;
+      announce(tr('{count} selected', { count: formatCount(count) }));
+    }
+    announcedCount = count;
   });
   const beginSelection = () => {
     if (selection.begin()) selectionEpoch++;

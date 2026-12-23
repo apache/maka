@@ -19,7 +19,10 @@
 use super::*;
 use maka_agent_facts::{external_effects::ExternalEffectEvent, tool_output::ToolOutput};
 fn id(run: RunId, key: &maka_agent_facts::external_effects::ExternalEffectKey) -> String {
-    format!("external:{run}:{}:{}", key.task, key.operation)
+    format!(
+        "{EXTERNAL_TOOL_PREFIX}:{run}:{}:{}",
+        key.task, key.operation
+    )
 }
 pub(super) fn index(
     c: &Connection,

@@ -85,6 +85,8 @@ pub enum Tag {
     /// under its children (`<gpuview>`, TS: `gpuView` of `nsh`;
     /// [`crate::gpu`]).
     GpuView,
+    /// An isolated plugin sub-surface (`<pluginsurface>`, TS: `PluginSurface`).
+    PluginSurface,
 }
 
 impl Tag {
@@ -115,6 +117,7 @@ impl Tag {
             "screeneffect" => Tag::ScreenEffect,
             "screentransition" => Tag::ScreenTransition,
             "gpuview" => Tag::GpuView,
+            "pluginsurface" => Tag::PluginSurface,
             _ => return None,
         })
     }
@@ -297,6 +300,9 @@ events! {
     ShareText = "onShareText": "Text another app shared to this app (root only; payload: `text`, `subject`, [`crate::share_text`]); the core keeps what came before the app listened ([`crate::element::next_open_text`]).",
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
+    Binary = "onBinary": "A `<PluginSurface>` posted a raw binary frame (payload: [`EventPayload::Binary`], delivered as `Uint8Array`).",
+    PointerLockChange = "onPointerLockChange": "Pointer lock state changed on this view (payload: `{ locked: boolean }`). Escape always releases pointer lock immediately.",
+    PointerDelta = "onPointerDelta": "Relative pointer motion while pointer lock is active on this view (payload: `{ deltaX: number, deltaY: number }`).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -1616,6 +1622,8 @@ pub enum EventPayload {
     },
     /// A JSON value handed to JS as it is ([`EventKind::Host`]).
     Json(crate::JsonValue),
+    /// Raw bytes handed directly to JS as a `Uint8Array` without JSON encoding.
+    Binary(Vec<u8>),
 }
 
 impl EventPayload {
@@ -3272,6 +3280,12 @@ pub enum Command {
     },
     /// Send a message to a web view's page (`window.onmessage` data).
     PostMessage(String),
+    /// Send a JSON-compatible control message to a `<PluginSurface>` via `SpaceBridge.onMessage`.
+    PluginMessage(crate::JsonValue),
+    /// Send raw bytes to a `<PluginSurface>` via `SpaceBridge.onBinary` without JSON encoding.
+    PluginBinary(Vec<u8>),
+    /// Request or release pointer lock on this view. Pressing Escape always releases pointer lock immediately.
+    SetPointerLock(bool),
     /// Give a web view's page input as the user's own (trusted events).
     SendInput(WebInput),
     /// Load a page in a web view with headers on its request.
@@ -3972,7 +3986,7 @@ pub enum Prop {
     /// or transition's pictures (`sample_content`, `sample_from`, ...).
     /// An effect without one draws its children as they are; a transition
     /// without one runs its `fallback`.
-    #[prop(js = "source", on = SHADER)]
+    #[prop(js = "source", on = SHADER, shared)]
     ShaderSource(Option<Arc<str>>),
     /// A compiled shader, as Rust sets it (TS sets `source`).
     Shader(Option<crate::shader::Shader>),
@@ -4539,6 +4553,9 @@ pub enum Prop {
     /// popover). Unset, the views that take presses are stops.
     #[prop(js = "focusable")]
     Focusable(Option<bool>),
+    /// `pointerLock`: requests relative pointer lock on this view while `true`. Pressing Escape always releases lock immediately.
+    #[prop(js = "pointerLock", on = VIEW)]
+    PointerLock(bool),
     /// `captureKeys`: the hardware keys this view or a focused descendant
     /// consumes before native defaults run: `"none"`, `"all"`, or the
     /// canonical keystrokes (`"mod+k"`, `"shift+tab"`) it takes. Decided
@@ -4770,6 +4787,18 @@ pub enum NativeProp {
         on = VIDEO
     )]
     AudioSession(crate::AudioSession),
+    /// `source` (`<PluginSurface>`): JS source code compiled locally inside the guest sandbox.
+    #[prop(js = "source", on = PLUGIN_SURFACE, shared)]
+    PluginSource(Option<String>),
+    /// `contentHash` (`<PluginSurface>`): optional 64-hex SHA-256 digest (optional `sha256:` prefix); when non-empty, verified against `source` and used for local compilation caching.
+    #[prop(js = "contentHash", on = PLUGIN_SURFACE)]
+    ContentHash(Option<String>),
+    /// `limits` (`<PluginSurface>`): per-VM memory, stack, and CPU time ceilings.
+    #[prop(js = "limits", on = PLUGIN_SURFACE)]
+    PluginLimits(Option<crate::space_bridge::PluginSurfaceLimits>),
+    /// Parent-only media scope resolved by the embedding host for this plugin instance.
+    #[prop(js = "mediaScope", on = PLUGIN_SURFACE)]
+    MediaScope(Option<String>),
 }
 
 /// A static subtree decoded once and created whole by each
