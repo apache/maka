@@ -475,9 +475,7 @@ fn launch_error(error: std::io::Error) -> ToolError {
 
 pub fn validate_command(command: &str) -> Result<(), ToolError> {
     if command.trim().is_empty() || command.contains('\0') {
-        return Err(failed(
-            "Shell requires a nonempty command of at most 64 KiB without NUL",
-        ));
+        return Err(failed("Shell requires a nonempty command without NUL"));
     }
     Ok(())
 }
