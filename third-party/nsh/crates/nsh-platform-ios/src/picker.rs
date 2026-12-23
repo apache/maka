@@ -217,7 +217,14 @@ define_class!(
                 self.forget();
                 return;
             }
-            if paths.len() != urls.count() || paths.len() > request.limit as usize {
+            if urls.count() > request.limit as usize {
+                let mut file = PickedFile::default();
+                file.status = nsh_core::picker::PickedStatus::OverLimit;
+                answer(control, *id, vec![file]);
+                self.forget();
+                return;
+            }
+            if paths.len() != urls.count() {
                 answer(control, *id, failed("Cannot read the complete selection"));
                 self.forget();
                 return;

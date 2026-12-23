@@ -757,6 +757,7 @@
   "Preview {name}": "{name} in der Vorschau öffnen",
   "Adjust sheet height": "Höhe des Bedienfelds anpassen",
   "Add attachments": "Anhänge hinzufügen",
+  "Memory full": "Speicher voll",
   "Not enough attachment memory. Try fewer or smaller files.": "Nicht genug Arbeitsspeicher für Anhänge. Wähle weniger oder kleinere Dateien.",
   "Attachments ({count})": "Anhänge ({count})",
   "Attachments ({count}) · Upload failed": "Anhänge ({count}) · Upload fehlgeschlagen",

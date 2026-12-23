@@ -45,6 +45,25 @@ export function availableBytes(drafts: ReadonlyMap<string, readonly DraftAttachm
   return Math.max(0, bytes);
 }
 
+type Drafts = Parameters<typeof availableBytes>[0];
+
+export function canOpenPicker(picker: PickerKind, drafts: Drafts) {
+  return picker !== 'camera' || availableBytes(drafts) >= maxBytes;
+}
+
+export function classifyPick(size: number, file: File | null, drafts: Drafts) {
+  if (size > maxBytes) return 'too_large';
+  if (!file || file.size > availableBytes(drafts)) return 'memory';
+  return file;
+}
+
+export function prepareFailure(code: string | undefined, recording: boolean, loadedVideo: boolean) {
+  if (code === 'memory' && !recording) return 'memory';
+  if (recording && (code === 'too_large' || !loadedVideo)) return 'captureFailed';
+  if (loadedVideo && code !== 'too_large') return 'encodeFailed';
+  return code === 'too_large' ? 'too_large' : 'invalid_file';
+}
+
 export function reviewBatch(
   files: DroppedFile[],
   drafts: ReadonlyMap<string, readonly DraftAttachment[]>,
@@ -61,7 +80,11 @@ export function reviewBatch(
     bytes += file.size;
   }
   if (bytes > availableBytes(drafts)) return { kind: 'memory' } as const;
-  return { kind: 'review', accepted, bytes } as const;
+  return {
+    kind: 'review',
+    accepted,
+    fits: (current: Drafts) => bytes <= availableBytes(current),
+  } as const;
 }
 
 export function pasteBatch({ files, tooLarge, uris }: PasteEvent) {

@@ -1150,17 +1150,15 @@ export function ChatScreen(
     const bound = generation();
     if (!attachments || !canDraftImage() || !attachments.canPick() || bound === undefined) return;
     return (file: File) => {
-      if (
-        !canDraftImage() ||
-        !attachments.addDraftImage({
-          rootId,
-          sessionId,
-          generation: bound,
-          name: file.name,
-          blob: file,
-        })
-      )
-        return false;
+      if (!canDraftImage()) return false;
+      const result = attachments.addDraftImage({
+        rootId,
+        sessionId,
+        generation: bound,
+        name: file.name,
+        blob: file,
+      });
+      if (result !== true) return result;
       attachmentPreview.close();
       inputRef?.focus();
       return true;
@@ -1173,7 +1171,7 @@ export function ChatScreen(
     return {
       issue: attachments.draftImageIssue(image),
       add() {
-        if (!attachments.addDraftImage(image)) return;
+        if (attachments.addDraftImage(image) !== true) return;
         attachmentPreview.close();
         inputRef?.focus();
       },

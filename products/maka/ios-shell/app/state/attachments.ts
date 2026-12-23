@@ -40,6 +40,9 @@ import type {
 import { tr } from '../locale';
 import {
   availableBytes,
+  canOpenPicker,
+  classifyPick,
+  prepareFailure,
   maxBytes,
   pickerBatch,
   selectionLimit,
@@ -142,7 +145,7 @@ function fitsDrafts(bytes: number) {
   return bytes <= availableBytes(drafts());
 }
 
-function memoryIssue() {
+export function memoryIssue() {
   return tr('Not enough attachment memory. Try fewer or smaller files.');
 }
 
@@ -392,7 +395,7 @@ export function createAttachmentComposer(
       if (result.kind === 'memory') return showToast(memoryIssue());
       if (result.kind === 'too_large')
         return showToast(tr('{name} exceeds 16 MiB', { name: result.name }));
-      const { accepted, bytes } = result;
+      const { accepted, fits } = result;
       const entries: LocalEntry[] = [];
       const release = () => {
         for (const entry of entries) URL.revokeObjectURL(entry.local.url);
@@ -426,7 +429,7 @@ export function createAttachmentComposer(
           batch(() => {
             if (!take()) return;
             if (bound() !== connection || lease !== dropLease) return release();
-            if (!fitsDrafts(bytes)) {
+            if (!fits(drafts())) {
               release();
               return showToast(memoryIssue());
             }
@@ -470,6 +473,7 @@ export function createAttachmentComposer(
       if (!current()) return;
       if (!fitsDrafts(file.size) && picker !== 'camera') {
         media.dispose();
+        showToast(memoryIssue());
         replace({ key, info, kind: 'failed', reason: 'memory', action: 'pick', picker });
         return;
       }
@@ -488,17 +492,22 @@ export function createAttachmentComposer(
     } catch (cause) {
       if (!current()) return;
       const code = (cause as { code?: string }).code;
-      const tooLarge = code === 'too_large';
-      if (code === 'memory' && !(picker === 'camera' && media.video)) {
-        media.dispose();
-        replace({ key, info, kind: 'failed', reason: 'memory', action: 'pick', picker });
-      } else if (picker === 'camera' && media.video && (tooLarge || !video)) {
-        replace({ key, info, video, media, picker, kind: 'captureFailed', tooLarge });
-      } else if (video && !tooLarge) {
-        replace({ ...entry, video, kind: 'encodeFailed' });
+      const reason = prepareFailure(code, picker === 'camera' && media.video, !!video);
+      if (reason === 'captureFailed') {
+        replace({
+          key,
+          info,
+          video,
+          media,
+          picker: 'camera',
+          kind: reason,
+          tooLarge: code === 'too_large',
+        });
+      } else if (reason === 'encodeFailed') {
+        replace({ ...entry, video, kind: reason });
       } else {
         media.dispose();
-        const reason = tooLarge ? 'too_large' : 'invalid_file';
+        if (reason === 'memory') showToast(memoryIssue());
         replace({ key, info, kind: 'failed', reason, action: 'pick', picker });
       }
     }
@@ -509,7 +518,7 @@ export function createAttachmentComposer(
     const bound = generation();
     const pickingLease = lease;
     if (bound === undefined || !pickingLease || !pickerAvailable()) return;
-    if (picker === 'camera' && !fitsDrafts(maxBytes)) {
+    if (!canOpenPicker(picker, drafts())) {
       showToast(memoryIssue());
       return;
     }
@@ -558,22 +567,20 @@ export function createAttachmentComposer(
           ? await scanDocument()
           : await Picker.pickFiles({ multiple: limit > 1, limit, maxSize: maxBytes });
       if (!valid()) return;
-      if (selected.length > limit) {
-        showToast(tr('Select up to {count} files at a time.', { count: limit }));
-        return;
-      }
       if (selected.length) animateAttachmentChange();
+      let memory = false;
       for (const picked of selected) {
-        const file = picked.file;
+        const file = classifyPick(picked.size, picked.file, drafts());
         const name = picked.name;
         const key = replace ?? ++nextKey;
-        if (!file || file.size > maxBytes || !fitsDrafts(file.size)) {
+        if (typeof file === 'string') {
+          memory ||= file === 'memory';
           put(
             {
               key,
               info: { name, mimeType: picked.type, bytes: picked.size },
               kind: 'failed',
-              reason: picked.size > maxBytes ? 'too_large' : 'memory',
+              reason: file,
               action: 'pick',
               picker,
             },
@@ -591,9 +598,13 @@ export function createAttachmentComposer(
           replace,
         );
       }
+      if (memory) showToast(memoryIssue());
     } catch (cause) {
       if (lease !== pickingLease) return;
       const code = (cause as { code?: string })?.code;
+      if (code === 'PICK_LIMIT')
+        return showToast(tr('Select up to {count} files at a time.', { count: limit }));
+      if (code === 'memory') return showToast(memoryIssue());
       if (code === 'SCAN_TOO_LARGE') {
         showToast(tr('Scan up to 10 pages and 16 MiB at a time.'));
         return;
@@ -630,10 +641,11 @@ export function createAttachmentComposer(
         !active() ||
         !lease ||
         picking() ||
-        !belongsToDraft(image, rootId, sessionId, generation()) ||
-        draftImageIssue(image)
+        !belongsToDraft(image, rootId, sessionId, generation())
       )
         return false;
+      const issue = draftImageIssue(image);
+      if (issue) return { issue };
       animateAttachmentChange();
       begin(imageEntry(image, ++nextKey), image.generation);
       return true;

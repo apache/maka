@@ -757,6 +757,7 @@
   "Preview {name}": "{name} 미리보기",
   "Adjust sheet height": "시트 높이 조절",
   "Add attachments": "첨부 추가",
+  "Memory full": "메모리 부족",
   "Not enough attachment memory. Try fewer or smaller files.": "첨부 파일 메모리가 부족합니다. 더 적거나 작은 파일을 선택하세요.",
   "Attachments ({count})": "첨부({count}개)",
   "Attachments ({count}) · Upload failed": "첨부({count}개) · 업로드 실패",

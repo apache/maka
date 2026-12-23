@@ -757,6 +757,7 @@
   "Preview {name}": "{name}をプレビュー",
   "Adjust sheet height": "シートの高さを調整",
   "Add attachments": "添付ファイルを追加",
+  "Memory full": "メモリ不足",
   "Not enough attachment memory. Try fewer or smaller files.": "添付用のメモリが不足しています。ファイル数を減らすか、小さいファイルを選んでください。",
   "Attachments ({count})": "添付ファイル（{count} 件）",
   "Attachments ({count}) · Upload failed": "添付ファイル（{count} 件）・アップロード失敗",

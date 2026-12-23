@@ -1892,7 +1892,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("html", paste.html.as_str())?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in paste.files.iter().enumerate() {
-                let blob = crate::web::blob::Blob::new(file.data.clone(), file.mime.clone());
+                let blob = crate::web::blob::Blob::shared(file.data.clone(), file.mime.clone());
                 let made = crate::web::blob::new_file(
                     cx.as_raw().as_ptr(),
                     blob,

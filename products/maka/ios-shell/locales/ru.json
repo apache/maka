@@ -757,6 +757,7 @@
   "Preview {name}": "Просмотреть {name}",
   "Adjust sheet height": "Изменить высоту панели",
   "Add attachments": "Добавить вложения",
+  "Memory full": "Память заполнена",
   "Not enough attachment memory. Try fewer or smaller files.": "Недостаточно памяти для вложений. Выберите меньше файлов или файлы меньшего размера.",
   "Attachments ({count})": "Вложения ({count})",
   "Attachments ({count}) · Upload failed": "Вложения ({count}) · Ошибка загрузки",

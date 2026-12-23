@@ -561,6 +561,33 @@ test('paste and drop review whole batches; picks preserve order across batches a
   for (const item of items) URL.revokeObjectURL(item.local.url);
 });
 
+test('picker, camera and staged drop recheck capacity across drafts', () => {
+  const drafts = new Map();
+  const file = new File([new Uint8Array(intake.maxBytes)], 'full.jpg', { type: 'image/jpeg' });
+  const entries = Array.from({ length: 4 }, (_, key) =>
+    uploaded(policy.imageEntry({ blob: file, name: file.name }, key), String(key)),
+  );
+  try {
+    drafts.set('chat', entries.slice(0, 3));
+    assert.equal(intake.canOpenPicker('camera', drafts), true);
+    const review = intake.reviewBatch([{ file, name: file.name, status: 'read' }], drafts);
+    assert.equal(review.kind, 'review');
+    drafts.set('other', entries.slice(3));
+    assert.equal(review.fits(drafts), false);
+    assert.equal(intake.canOpenPicker('camera', drafts), false);
+    assert.equal(intake.classifyPick(file.size, file, drafts), 'memory');
+    assert.equal(intake.classifyPick(file.size, null, drafts), 'memory');
+    assert.equal(intake.classifyPick(file.size + 1, null, drafts), 'too_large');
+    assert.equal(intake.prepareFailure('memory', false, true), 'memory');
+    assert.equal(intake.prepareFailure('memory', true, true), 'encodeFailed');
+    drafts.delete('other');
+    assert.equal(review.fits(drafts), true);
+    assert.equal(intake.classifyPick(file.size, file, drafts), file);
+  } finally {
+    for (const entry of entries) URL.revokeObjectURL(entry.local.url);
+  }
+});
+
 test('Markup rechecks the shared resident budget at save and removal restores capacity', async () => {
   const drafts = new Map();
   const full = new File([new Uint8Array(16 * MiB)], 'original.jpg', { type: 'image/jpeg' });

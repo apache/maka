@@ -757,6 +757,7 @@
   "Preview {name}": "Vista previa de {name}",
   "Adjust sheet height": "Ajustar la altura del panel",
   "Add attachments": "Añadir archivos adjuntos",
+  "Memory full": "Memoria llena",
   "Not enough attachment memory. Try fewer or smaller files.": "Memoria insuficiente para los adjuntos. Prueba con menos archivos o archivos más pequeños.",
   "Attachments ({count})": "Archivos adjuntos ({count})",
   "Attachments ({count}) · Upload failed": "Archivos adjuntos ({count}) · Error de subida",

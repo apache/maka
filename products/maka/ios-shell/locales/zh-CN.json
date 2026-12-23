@@ -757,6 +757,7 @@
   "Preview {name}": "预览{name}",
   "Adjust sheet height": "调整面板高度",
   "Add attachments": "添加附件",
+  "Memory full": "内存不足",
   "Not enough attachment memory. Try fewer or smaller files.": "附件占用的内存过多，请减少文件数量或选择较小的文件。",
   "Attachments ({count})": "附件（{count}）",
   "Attachments ({count}) · Upload failed": "附件（{count}）· 上传失败",
