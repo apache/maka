@@ -20,7 +20,7 @@
 import { Buffer } from 'buffer';
 import { mount, signal, Text, View } from 'nsh';
 import type { AgentHistoryChunk } from '../app/bridge';
-import { ReplyActions } from '../app/screens/chats/ChatQuotes';
+import { createReplyActions, ReplyActions } from '../app/screens/chats/ChatQuotes';
 import { createMessageSelection } from '../app/screens/chats/messageSelection';
 import { MessageSelectionBar } from '../app/screens/chats/MessageSelectionBar';
 import { finalReply, projectReply, replyShare } from '../app/screens/chats/replyShare';
@@ -145,7 +145,13 @@ mount(() => {
       </Button>
       <ReplyActions
         bodies={bodies}
-        limitReached
+        actions={createReplyActions(
+          () => reply,
+          async () => bodies,
+          () => true,
+        )}
+        details={{ label: 'Details', onSelect: () => status.set('details') }}
+        drag={() => {}}
         onQuote={() => false}
         share={{
           ...share,
