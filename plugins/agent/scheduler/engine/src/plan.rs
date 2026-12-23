@@ -88,6 +88,8 @@ pub struct TaskPlan<E, A> {
     last_dedupe_key: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     consecutive_errors: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cleared_script_notice: bool,
     #[serde(default)]
     pub authorization: Option<A>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +109,15 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
     }
     pub fn consecutive_errors(&self) -> u32 {
         self.consecutive_errors
+    }
+    fn script_notice_handled(&self) -> bool {
+        self.consecutive_errors > 0
+            && (self.cleared_script_notice
+                || self.task.runs.first().is_some_and(|run| {
+                    // Pre-admission blocks have no session; a cancelled queued message does.
+                    run.id.starts_with(SCRIPT_ERROR_PREFIX)
+                        && (run.outcome != Outcome::Blocked || run.session_id.is_some())
+                }))
     }
     pub fn validate(&self) -> Result<(), Error> {
         crate::task::text(&self.task.id)?;
@@ -195,6 +206,7 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
             script_state: None,
             last_dedupe_key: None,
             consecutive_errors: 0,
+            cleared_script_notice: false,
             authorization: None,
             pause_source: None,
         })
@@ -288,7 +300,7 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
         }
         match result {
             Ok(outcome) => {
-                self.consecutive_errors = 0;
+                self.reset_script_errors();
                 self.task.last_error = None;
                 match outcome.state_update {
                     StateUpdate::Unchanged => {}
@@ -317,14 +329,9 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
                 }
             }
             Err(error) => {
+                let suppress_notice = self.script_notice_handled();
                 self.task.last_error = Some(error);
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-                let suppress_notice = self.consecutive_errors > 1
-                    && self.task.runs.first().is_some_and(|run| {
-                        // Pre-admission blocks have no session; a cancelled queued message does.
-                        run.id.starts_with(SCRIPT_ERROR_PREFIX)
-                            && (run.outcome != Outcome::Blocked || run.session_id.is_some())
-                    });
                 if !suppress_notice && let Some((effect, body)) = error_notice(self) {
                     self.pending = Some(Fire {
                         id: format!("{SCRIPT_ERROR_PREFIX}{}", uuid::Uuid::new_v4()),

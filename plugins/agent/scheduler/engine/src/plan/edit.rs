@@ -120,7 +120,8 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
         }
         next
     }
-    fn reset_script_errors(&mut self) {
+    pub(super) fn reset_script_errors(&mut self) {
+        self.cleared_script_notice = false;
         if self.consecutive_errors > 0 {
             self.consecutive_errors = 0;
             self.task.last_error = None;
@@ -170,6 +171,7 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
     }
     pub fn clear_history(&self, now: i64) -> Self {
         let mut next = self.clone();
+        next.cleared_script_notice = self.script_notice_handled();
         next.task.runs.clear();
         next.task.last_error = None;
         next.task.updated_at = next.task.updated_at.max(now);

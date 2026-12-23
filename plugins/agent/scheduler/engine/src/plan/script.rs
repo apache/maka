@@ -317,6 +317,11 @@ mod tests {
             run_id: None,
         })
         .unwrap();
+        let cleared = plan.clear_history(2_000);
+        let mut cleared: TaskPlan<DummyEffect, ()> =
+            serde_json::from_value(serde_json::to_value(cleared).unwrap()).unwrap();
+        check(&mut cleared, 61_000);
+        assert!(cleared.pending.is_some());
         let mut restored: TaskPlan<DummyEffect, ()> =
             serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
         check(&mut restored, 60_999);
@@ -343,6 +348,25 @@ mod tests {
             })
             .unwrap();
             assert_eq!(plan.task.next_fire_at, Some(181_000));
+            let legacy = serde_json::to_value(&plan).unwrap();
+            assert!(legacy.get("clearedScriptNotice").is_none());
+            let legacy: TaskPlan<DummyEffect, ()> = serde_json::from_value(legacy).unwrap();
+            let cleared = legacy.clear_history(62_000).clear_history(63_000);
+            let mut cleared: TaskPlan<DummyEffect, ()> =
+                serde_json::from_value(serde_json::to_value(cleared).unwrap()).unwrap();
+            assert!(cleared.task.runs.is_empty());
+            assert_eq!(cleared.task.last_error, None);
+            assert_eq!(cleared.task.next_fire_at, Some(181_000));
+            check(&mut cleared, 181_000);
+            assert!(cleared.pending.is_none());
+            assert_eq!(cleared.consecutive_errors(), 3);
+            assert_eq!(cleared.task.fire_count, 0);
+            cleared
+                .record_condition(421_000, Ok(false.into()), |_| None)
+                .unwrap();
+            assert_eq!(cleared.consecutive_errors(), 0);
+            check(&mut cleared, 481_000);
+            assert!(cleared.pending.is_some());
             check(&mut plan, 181_000);
             assert!(plan.pending.is_none());
             assert_eq!(plan.task.fire_count, 0);
@@ -375,6 +399,14 @@ mod tests {
         check(&mut plan, 61_000);
         assert_eq!(plan.task.runs.len(), 1);
         assert_eq!(plan.task.next_fire_at, Some(181_000));
+
+        let mut resumed = plan
+            .clear_history(62_000)
+            .pause(63_000)
+            .resume(64_000)
+            .unwrap();
+        check(&mut resumed, 121_000);
+        assert_eq!(resumed.task.runs.len(), 1);
 
         let paused = plan.pause(62_000);
         assert_eq!(paused.task.last_error.as_deref(), Some("offline"));
