@@ -163,7 +163,7 @@ impl Schedule {
         {
             let delay = i64::from(*every_seconds) * 1_000;
             let next = match settled_at {
-                Some(at) => at.checked_add(delay).map(|at| at.max(after)),
+                Some(at) => at.checked_add(delay).map(|at| at.max(after).max(*start_at)),
                 None if *start_at > after => Some(*start_at),
                 None => after.checked_add(delay),
             };
@@ -306,5 +306,26 @@ fn calendar(
             return Ok(Some(at));
         }
         offset += i64::from(direction);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_completion_respects_both_start_and_previous_completion_delay() {
+        let due = |start_at| {
+            Schedule::Interval {
+                every_seconds: 60,
+                start_at,
+                cadence: IntervalCadence::AfterCompletion,
+            }
+            .next_due(2_000, &TimeZone::UTC, Some(1_000))
+            .unwrap()
+        };
+        assert_eq!(due(3_601_000), Some(3_601_000));
+        assert_eq!(due(30_000), Some(61_000));
+        assert_eq!(due(0), Some(61_000));
     }
 }
