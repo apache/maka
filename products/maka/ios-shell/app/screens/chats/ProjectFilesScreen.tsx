@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
+import {
+  cleanup,
+  effect,
+  platform,
+  reduceMotion,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+} from 'nsh';
 import { NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import { formatCount, tr } from '../../locale';
@@ -54,11 +65,13 @@ function statusBadgeProps(status: ParsedDiffFile['status']): {
   }
 }
 
+let nextDiffSource = 0;
+
 export function ProjectFilesScreen(props: {
   item: ScopedSession;
   fileDragScope: () => string | undefined;
   onBack: () => void;
-  onOpenDiff: (file: ParsedDiffFile) => void;
+  onOpenDiff: (file: ParsedDiffFile, zoomSource: string | undefined) => void;
   onQuotedBackToChat: () => void;
 }) {
   const rootId = props.item.rootId;
@@ -306,6 +319,13 @@ export function ProjectFilesScreen(props: {
               <InsetGroup header={tr('Modified files')}>
                 <Each of={diffFiles()} key={(f) => f.path}>
                   {(file, index) => {
+                    const source = `diff-row-${nextDiffSource++}`;
+                    const zoomSource = () =>
+                      platform.os === 'ios' &&
+                      Number.parseInt(platform.version, 10) >= 18 &&
+                      !reduceMotion()
+                        ? source
+                        : undefined;
                     const b = () => statusBadgeProps(file().status);
                     const fileName = () => file().path.split('/').pop() || file().path;
                     const dirPart = () => {
@@ -314,6 +334,8 @@ export function ProjectFilesScreen(props: {
                     };
                     return (
                       <GroupRow
+                        sharedElement={zoomSource()}
+                        first={index() === 0}
                         leading={
                           <View
                             style={{
@@ -372,7 +394,7 @@ export function ProjectFilesScreen(props: {
                         accessibilityLabel={tr('Diff: {path}', { path: file().path })}
                         onPress={() => {
                           hapticSelection();
-                          props.onOpenDiff(file());
+                          props.onOpenDiff(file(), zoomSource());
                         }}
                       />
                     );

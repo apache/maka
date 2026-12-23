@@ -59,7 +59,7 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
 | Quote return and latest controls | Shift the return button toward the unbadged arrow with the normal ease-out timing; place it immediately under Reduce Motion. Reserve a separate row below the floating computer preview. |
 | Feedback symbols | Replace the copy glyph with a check on success (iOS 17+). Rotate chat disclosure chevrons in place. Set the final state immediately on mount and under Reduce Motion. |
-| Code blocks | Present the reader full screen with a fade, immediately under Reduce Motion. Keep wrap, line numbers and copy feedback in place; the editor owns scrolling. |
+| Code blocks | On iOS 18+, zoom the full-screen reader from its code block. Fade without a source and present immediately under Reduce Motion. Use the close button or Escape to dismiss, not a vertical swipe. Keep wrap, line numbers and copy feedback in place; the editor owns scrolling. |
 | Hold a chat file, image or link | UIKit owns the lift, cancellation and dismissal, including Reduce Motion. Commit through the same action as a tap after dismissal. |
 | Computer preview | Tap the live frame to zoom full screen. UIKit owns dismissal back to the floating preview; disable the transition and corner snap spring under Reduce Motion. Resize from the preview menu. |
 | Attachment preview and image reply | On iOS 18+, zoom from the tapped thumbnail or file icon even while loading. Fade without a source. Reduce Motion skips both transitions and the drag reset animation. UIKit owns Quick Look and Markup transitions. Update the draft strip in place. |

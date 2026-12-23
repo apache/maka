@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { safeAreaInsets, signal, Text, View, token, type ViewRef } from 'nsh';
+import { reduceMotion, safeAreaInsets, signal, Text, View, token, type ViewRef } from 'nsh';
 import { DiffView, NavPage } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import {
@@ -38,6 +38,7 @@ export function DiffScreen(props: {
   sessionId: string;
   canQuote: boolean;
   file: ParsedDiffFile;
+  zoomSource?: string;
   onBack: () => void;
   onQuotedBackToChat: () => void;
 }) {
@@ -72,6 +73,7 @@ export function DiffScreen(props: {
 
   return (
     <NavPage
+      ios={{ zoomTransition: reduceMotion() ? undefined : props.zoomSource }}
       style={{ flex: 1 }}
       title={fileName()}
       hidesBottomBarWhenPushed

@@ -2581,6 +2581,8 @@ export interface TextViewCodeActionEvent {
   id: string;
   /** The code block. */
   code: TextViewCodeBlock;
+  /** The presenting block's shared element key when codeBlockZoom is enabled. */
+  zoomSource?: string | null;
 }
 
 /** A block of code. */
@@ -5949,6 +5951,8 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   codeBlockScrollbar?: boolean;
   /** Whether code blocks name their language where the view shows it: in a terminal, a label above the code (default true). Off where the app names the language itself, around the view (a header of its own over a view that shows only the code); the code is highlighted by its language either way. */
   codeBlockLanguageLabel?: boolean;
+  /** Give each built-in code block a shared element key for its action's zoom transition. */
+  codeBlockZoom?: boolean;
   /** Whether tables show the scroll indicator of their horizontal scroll view (default true). */
   tableScrollbar?: boolean;
   /** Shown inline at the end of the last block (a streaming reply's caret). */

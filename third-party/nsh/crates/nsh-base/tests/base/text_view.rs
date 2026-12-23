@@ -42,6 +42,8 @@ fn AnnotatedCode() -> impl IntoElement {
     fallback.id = Some("fallback".into());
     fallback.content = vec![Inline::text("replacement")];
     let pressed = signal(String::new());
+    let first_source = signal(None);
+    let zoom = signal(true);
     view()
         .child(
             text_view()
@@ -49,8 +51,18 @@ fn AnnotatedCode() -> impl IntoElement {
                     Block::CodeBlock(code),
                     Block::CodeBlock(fallback),
                 ]))
+                .code_block_zoom(zoom)
                 .code_block_actions(vec![TextViewCodeAction::new("export").with_label("Export")])
                 .on_code_block_action(move |e: &TextViewCodeActionEvent| {
+                    let Some(source) = e.zoom_source.clone() else {
+                        pressed.set("without zoom".into());
+                        return;
+                    };
+                    if let Some(first) = first_source.get() {
+                        assert_eq!(source == first, e.code.id.as_deref() == Some("annotated"));
+                    } else {
+                        first_source.set(Some(source));
+                    }
                     pressed.set(format!(
                         "{} {}: {}",
                         e.id,
@@ -59,6 +71,7 @@ fn AnnotatedCode() -> impl IntoElement {
                     ));
                 }),
         )
+        .child(text("Toggle zoom").on_press(move || zoom.update(|enabled| *enabled = !*enabled)))
         .child(text(move || format!("Pressed {}", pressed.get())))
 }
 
@@ -79,6 +92,16 @@ fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
     );
     app.press("label:Export >> nth=0").unwrap();
     app.wait_for("Pressed export annotated: prefix 日本語 suffix")
+        .unwrap();
+    app.press("Toggle zoom").unwrap();
+    app.press("label:Export >> nth=0").unwrap();
+    app.wait_for("Pressed without zoom").unwrap();
+    app.press("Toggle zoom").unwrap();
+    app.press("label:Export >> nth=0").unwrap();
+    app.wait_for("Pressed export annotated: prefix 日本語 suffix")
+        .unwrap();
+    app.press("label:Export >> nth=1").unwrap();
+    app.wait_for("Pressed export fallback: literal <tag>")
         .unwrap();
 }
 

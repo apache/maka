@@ -723,6 +723,30 @@ define_class!(
     }
 );
 
+fn visible_zoom_source(source: Retained<UIView>) -> Option<Retained<UIView>> {
+    if objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled() {
+        return None;
+    }
+    let window = source.window()?;
+    let mut visible = source.convertRect_toView(source.bounds(), Some(&window));
+    visible = objc2_core_graphics::CGRectIntersection(visible, window.bounds());
+    let mut view = Some(source.clone());
+    while let Some(v) = view {
+        if v.isHidden() || v.alpha() < 0.01 {
+            return None;
+        }
+        if v.clipsToBounds() {
+            let clip = v.convertRect_toView(v.bounds(), Some(&window));
+            visible = objc2_core_graphics::CGRectIntersection(visible, clip);
+        }
+        if visible.is_empty() {
+            return None;
+        }
+        view = v.superview();
+    }
+    Some(source)
+}
+
 impl ModalController {
     fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ModalIvars {
@@ -772,28 +796,7 @@ impl ModalController {
     }
 
     fn zoom_source(&self) -> Option<Retained<UIView>> {
-        if objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled() {
-            return None;
-        }
-        let source = self.ivars().zoom_source.borrow().load()?;
-        let window = source.window()?;
-        let mut visible = source.convertRect_toView(source.bounds(), Some(&window));
-        visible = objc2_core_graphics::CGRectIntersection(visible, window.bounds());
-        let mut view = Some(source.clone());
-        while let Some(v) = view {
-            if v.isHidden() || v.alpha() < 0.01 {
-                return None;
-            }
-            if v.clipsToBounds() {
-                let clip = v.convertRect_toView(v.bounds(), Some(&window));
-                visible = objc2_core_graphics::CGRectIntersection(visible, clip);
-            }
-            if visible.is_empty() {
-                return None;
-            }
-            view = v.superview();
-        }
-        Some(source)
+        visible_zoom_source(self.ivars().zoom_source.borrow().load()?)
     }
 
     fn zoom_alignment(&self) -> Option<CGRect> {
@@ -3637,10 +3640,18 @@ impl ScreenHost {
         // cell); UIKit then zooms from the page's center.
         let source = objc2::rc::Weak::from(source);
         type Context = objc2_ui_kit::UIZoomTransitionSourceViewProviderContext;
-        let provider = block2::RcBlock::new(move |_: std::ptr::NonNull<Context>| -> *mut UIView {
-            // Autoreleased, as the block's return is not retained.
+        let provider = block2::RcBlock::new(move |context: NonNull<Context>| -> *mut UIView {
+            // SAFETY: UIKit supplies a live context for the duration of this callback.
+            let context = unsafe { context.as_ref() };
             source
                 .load()
+                .and_then(visible_zoom_source)
+                .filter(|view| {
+                    context
+                        .sourceViewController(view.mtm())
+                        .viewIfLoaded()
+                        .is_some_and(|root| view.isDescendantOfView(&root))
+                })
                 .map_or(std::ptr::null_mut(), Retained::autorelease_return)
         });
         // SAFETY: the block returns a view or null, as UIKit expects.
