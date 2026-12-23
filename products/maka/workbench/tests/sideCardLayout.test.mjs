@@ -317,3 +317,18 @@ test('panes overlay only below the width that leaves 560 points after insets and
   assert.equal(layout.insetLayout(1440, 240, 1, true).canDock, true);
   assert.equal(layout.insetLayout(1440, 320, 1, true).canDock, false);
 });
+
+test('terminal split actions follow the space left by navigation and Stage', () => {
+  for (const [columns, stage, capacity] of [
+    [100, false, 0],
+    [128, false, 1],
+    [128, true, 0],
+    [168, true, 1],
+    [216, true, 2],
+  ]) {
+    const view = layout.terminalWorkbenchLayout(columns * layout.WORKBENCH_CELL, 256, stage);
+    assert.equal(view.sideLimit, capacity);
+    assert.equal(view.slots, capacity);
+    assert.equal(view.sideOverlay, false);
+  }
+});

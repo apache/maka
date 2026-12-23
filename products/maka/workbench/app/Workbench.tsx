@@ -65,15 +65,13 @@ import {
   topChromeEdgePadding,
 } from './chrome';
 import {
-  BROWSER_MAX,
+  terminalWorkbenchLayout,
   insetLayout,
   PAGE_MIN,
   PAGE_RADIUS,
   SECOND_MIN,
   SECOND_WIDTH,
   BROWSER_MIN,
-  canDockBrowserWidth,
-  canDockPreviewWidth,
   CENTER_MIN,
   computeFloatingSideCardFrame,
   computeFloatingSideCardWidth,
@@ -83,7 +81,6 @@ import {
   SIDE_CARD_EDGE_INSET,
   SIDE_CARD_WIDTH,
   SIDE_CARD_Z_INDEX,
-  sidePaneRoomWidth,
   WORKBENCH_CELL,
 } from './sideCardLayout';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
@@ -109,17 +106,7 @@ export function workbenchLayout(sidebar: number, sides: number, preview: boolean
   if (!terminal) {
     return insetLayout(usableWidth(), sidebar, sides, preview);
   }
-  const canDock = canDockBrowserWidth(available(), preview, GAP);
-  const previewDocked = preview && canDockPreviewWidth(available(), GAP);
-  return {
-    canDock,
-    previewDocked,
-    sideLimit: 0,
-    slots: sidePaneRoomWidth(available(), canDock, previewDocked),
-    sideOverlay: false,
-    maxSidebar: BROWSER_MAX,
-    navigationWidth: sidebar,
-  };
+  return terminalWorkbenchLayout(available(), sidebar, preview);
 }
 
 export const isBrowserDocked = (options: {
@@ -432,6 +419,7 @@ export function Workbench(props: {
   const mobileDrawer = () => !terminal && isCompactViewport() && props.expanded() && !fullscreen();
   const covered = () => sideOverlay() || previewOverlay();
   const preferredSide = () => (preview() ? (props.preferredSide?.() ?? -1) : -1);
+  const closeSideOverlay = () => props.closeSide?.(Math.max(0, preferredSide()));
   const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
   const focused = signal(false);
   effect(() => {
@@ -447,7 +435,7 @@ export function Workbench(props: {
       'escape',
       () => {
         if (previewOverlay()) props.closePreview();
-        else props.closeSide?.(Math.max(0, preferredSide()));
+        else closeSideOverlay();
       },
       { when: 'notEditing' },
     );
@@ -482,14 +470,16 @@ export function Workbench(props: {
   });
   const effectiveCardWidth = () =>
     computeFloatingSideCardWidth(sideCardWidth(), paneWidth(), SIDE_CARD_EDGE_INSET);
-  const splitDirection = () =>
-    terminal
-      ? {}
-      : {
-          direction: 'ltr' as const,
-          flexDirection: isRtlLayout() ? ('row-reverse' as const) : ('row' as const),
-        };
-  const contentDirection = () => (isRtlLayout() ? ('rtl' as const) : ('ltr' as const));
+  const rtl = computed(() => !terminal && isRtlLayout());
+  const splitDirection = terminal
+    ? {}
+    : { direction: 'ltr' as const, flexDirection: 'row' as const };
+  const contentDirection = (): 'rtl' | 'ltr' => (rtl() ? 'rtl' : 'ltr');
+  const panels = (...items: Array<() => JSX.Element>) => (
+    <Each of={rtl() ? items.slice().reverse() : items} key={(panel) => panel}>
+      {(panel) => panel()()}
+    </Each>
+  );
   const cardStyle = () =>
     terminal
       ? { minHeight: 0 }
@@ -501,168 +491,195 @@ export function Workbench(props: {
           backgroundColor: C.panel,
         };
   const overlayWidth = () => Math.min(SECOND_WIDTH, available());
-  const panes = () => (
-    <>
-      <ResizablePanel
-        visible={!fullscreen()}
-        minSize={centerMin()}
+  const primaryPanel = () => (
+    <ResizablePanel visible={!fullscreen()} minSize={centerMin()} style={cardStyle()}>
+      <View
+        disabled={covered()}
         accessibilityElementsHidden={covered()}
-        style={{ ...cardStyle(), pointerEvents: covered() ? 'none' : 'auto' }}
-      >
-        <View
-          disabled={covered()}
-          ref={(node) => {
-            paneRef = node;
-          }}
-          onLayout={({ bounds }) => {
-            paneWidth.set(bounds.size.width);
-            paneHeight.set(bounds.size.height);
-            measurePaneTop();
-          }}
-          style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}
-        >
-          <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{props.children}</View>
-          <Presence
-            when={card() !== null}
-            onClose={() => {
-              if (card() === null) displayedCard.set(null);
-            }}
-            class={
-              terminal
-                ? undefined
-                : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
-            }
-            startingClass={
-              terminal
-                ? undefined
-                : isCompactViewport()
-                  ? 'opacity-0 translate-y-[12px]'
-                  : 'opacity-0 translate-x-[16px] scale-[0.98]'
-            }
-            endingClass={
-              terminal
-                ? undefined
-                : isCompactViewport()
-                  ? `opacity-0 translate-y-[10px] duration-${motion.overlayExit}`
-                  : `opacity-0 translate-x-[12px] scale-[0.98] duration-${motion.overlayExit}`
-            }
-            style={[
-              {
-                position: 'absolute',
-                top: 0,
-                right: 0,
-                bottom: 0,
-                left: 0,
-                zIndex: SIDE_CARD_Z_INDEX,
-              },
-              { pointerEvents: card() !== null ? 'box-none' : 'none' },
-            ]}
-          >
-            <Each of={displayedCard() ? [displayedCard()!] : []} key={(shown) => shown}>
-              {(shown) => {
-                const frame = () =>
-                  computeFloatingSideCardFrame({
-                    containerHeight: paneHeight(),
-                    containerTop: paneTop(),
-                    anchorTop: shown().anchorTop,
-                    minTop: TITLE_BAR_HEIGHT + SIDE_CARD_EDGE_INSET,
-                  });
-                return (
-                  <View
-                    style={
-                      isCompactViewport()
-                        ? [
-                            {
-                              position: 'absolute',
-                              top: 0,
-                              right: 0,
-                              bottom: 0,
-                              left: 0,
-                              backgroundColor: C.panel,
-                              padding: SIDE_CARD_EDGE_INSET,
-                            },
-                            { pointerEvents: card() !== null ? 'auto' : 'none' },
-                          ]
-                        : [
-                            {
-                              position: 'absolute',
-                              top: frame().top,
-                              end: SIDE_CARD_EDGE_INSET,
-                              bottom: frame().bottom,
-                              width: effectiveCardWidth(),
-                              minHeight: 0,
-                            },
-                            { pointerEvents: card() !== null ? 'box-none' : 'none' },
-                          ]
-                    }
-                  >
-                    {shown().render()}
-                  </View>
-                );
-              }}
-            </Each>
-          </Presence>
-        </View>
-      </ResizablePanel>
-      <Each of={props.sides?.() ?? []} key={(pane) => pane}>
-        {(pane, index) => (
-          <ResizablePanel
-            visible={
-              !fullscreen() && sidePaneVisible(index(), sideOverlay() ? 1 : room(), preferredSide())
-            }
-            minSize={terminal ? CENTER_MIN : sideOverlay() ? 0 : SECOND_MIN}
-            size={terminal ? undefined : SECOND_WIDTH}
-            style={
-              sideOverlay()
-                ? {
-                    ...cardStyle(),
-                    position: 'absolute',
-                    top: 0,
-                    bottom: 0,
-                    start: Math.max(0, paneWidth() - overlayWidth()),
-                    width: overlayWidth(),
-                    zIndex: 10,
-                    borderStartWidth: 1,
-                    borderStartColor: C.lineSoft,
-                  }
-                : cardStyle()
-            }
-          >
-            <View
-              disabled={previewOverlay()}
-              accessibilityElementsHidden={previewOverlay()}
-              style={{ flex: 1, minHeight: 0 }}
-            >
-              {pane().render()}
-            </View>
-          </ResizablePanel>
-        )}
-      </Each>
-      <ResizablePanel
-        visible={preview() || previewOverlay()}
-        size={fullscreen() ? undefined : preferredPreviewWidth()}
-        minSize={terminal ? PREVIEW_MIN : previewOverlay() ? 0 : SECOND_MIN}
-        onResize={({ size }) => {
-          if (!fullscreen()) preferredPreviewWidth.set(size);
+        ref={(node) => {
+          paneRef = node;
         }}
-        style={
-          previewOverlay()
-            ? {
-                ...cardStyle(),
-                position: 'absolute',
-                top: 0,
-                bottom: 0,
-                left: 0,
-                right: 0,
-                zIndex: 11,
-              }
-            : cardStyle()
-        }
+        onLayout={({ bounds }) => {
+          paneWidth.set(bounds.size.width);
+          paneHeight.set(bounds.size.height);
+          measurePaneTop();
+        }}
+        style={{
+          position: 'relative',
+          flex: 1,
+          minWidth: 0,
+          minHeight: 0,
+          pointerEvents: covered() ? 'none' : 'auto',
+        }}
       >
-        <If when={terminal ? preview() : props.previewShown()}>{props.preview(preview)}</If>
-      </ResizablePanel>
-    </>
+        <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{props.children}</View>
+        <Presence
+          when={card() !== null}
+          onClose={() => {
+            if (card() === null) displayedCard.set(null);
+          }}
+          class={
+            terminal
+              ? undefined
+              : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+          }
+          startingClass={
+            terminal
+              ? undefined
+              : isCompactViewport()
+                ? 'opacity-0 translate-y-[12px]'
+                : 'opacity-0 translate-x-[16px] scale-[0.98]'
+          }
+          endingClass={
+            terminal
+              ? undefined
+              : isCompactViewport()
+                ? `opacity-0 translate-y-[10px] duration-${motion.overlayExit}`
+                : `opacity-0 translate-x-[12px] scale-[0.98] duration-${motion.overlayExit}`
+          }
+          style={[
+            {
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              zIndex: SIDE_CARD_Z_INDEX,
+            },
+            { pointerEvents: card() !== null ? 'box-none' : 'none' },
+          ]}
+        >
+          <Each of={displayedCard() ? [displayedCard()!] : []} key={(shown) => shown}>
+            {(shown) => {
+              const frame = () =>
+                computeFloatingSideCardFrame({
+                  containerHeight: paneHeight(),
+                  containerTop: paneTop(),
+                  anchorTop: shown().anchorTop,
+                  minTop: TITLE_BAR_HEIGHT + SIDE_CARD_EDGE_INSET,
+                });
+              return (
+                <View
+                  style={
+                    isCompactViewport()
+                      ? [
+                          {
+                            position: 'absolute',
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                            left: 0,
+                            backgroundColor: C.panel,
+                            padding: SIDE_CARD_EDGE_INSET,
+                          },
+                          { pointerEvents: card() !== null ? 'auto' : 'none' },
+                        ]
+                      : [
+                          {
+                            position: 'absolute',
+                            top: frame().top,
+                            end: SIDE_CARD_EDGE_INSET,
+                            bottom: frame().bottom,
+                            width: effectiveCardWidth(),
+                            minHeight: 0,
+                          },
+                          { pointerEvents: card() !== null ? 'box-none' : 'none' },
+                        ]
+                  }
+                >
+                  {shown().render()}
+                </View>
+              );
+            }}
+          </Each>
+        </Presence>
+      </View>
+      <If when={sideOverlay() && !previewOverlay()}>
+        <View
+          role="button"
+          accessibilityLabel={tr('Close side pane')}
+          onPress={closeSideOverlay}
+          style={{
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            left: 0,
+            right: 0,
+            backgroundColor: C.scrim,
+            opacity: 0.5,
+          }}
+        />
+      </If>
+    </ResizablePanel>
   );
+  const sides = () => props.sides?.() ?? [];
+  const sidePanels = () => (
+    <Each of={rtl() ? sides().slice().reverse() : sides()} key={(pane) => pane}>
+      {(pane, index) => (
+        <ResizablePanel
+          visible={
+            !fullscreen() &&
+            sidePaneVisible(
+              rtl() ? sides().length - 1 - index() : index(),
+              sideOverlay() ? 1 : room(),
+              preferredSide(),
+            )
+          }
+          minSize={terminal ? CENTER_MIN : sideOverlay() ? 0 : SECOND_MIN}
+          size={terminal ? undefined : SECOND_WIDTH}
+          style={
+            sideOverlay()
+              ? {
+                  ...cardStyle(),
+                  position: 'absolute',
+                  top: 0,
+                  bottom: 0,
+                  [rtl() ? 'right' : 'left']: Math.max(0, paneWidth() - overlayWidth()),
+                  width: overlayWidth(),
+                  zIndex: 10,
+                  borderStartWidth: 1,
+                  borderStartColor: C.lineSoft,
+                }
+              : cardStyle()
+          }
+        >
+          <View
+            disabled={previewOverlay()}
+            accessibilityElementsHidden={previewOverlay()}
+            style={{ flex: 1, minHeight: 0 }}
+          >
+            {pane().render()}
+          </View>
+        </ResizablePanel>
+      )}
+    </Each>
+  );
+  const previewPanel = () => (
+    <ResizablePanel
+      visible={preview() || previewOverlay()}
+      size={fullscreen() ? undefined : preferredPreviewWidth()}
+      minSize={terminal ? PREVIEW_MIN : previewOverlay() ? 0 : SECOND_MIN}
+      onResize={({ size }) => {
+        if (!fullscreen()) preferredPreviewWidth.set(size);
+      }}
+      style={
+        previewOverlay()
+          ? {
+              ...cardStyle(),
+              position: 'absolute',
+              top: 0,
+              bottom: 0,
+              left: 0,
+              right: 0,
+              zIndex: 11,
+            }
+          : cardStyle()
+      }
+    >
+      <If when={terminal ? preview() : props.previewShown()}>{props.preview(preview)}</If>
+    </ResizablePanel>
+  );
+  const panes = () => panels(primaryPanel, sidePanels, previewPanel);
   const panesMin = () =>
     centerMin() +
     (fullscreen() ? 0 : (visibleSideCount() + Number(preview())) * (SECOND_MIN + PANEL_INSET)) +
@@ -728,6 +745,88 @@ export function Workbench(props: {
           if (finished && !open) peekMounted.set(false);
         });
     });
+  const sidebarPanel = () => (
+    <ResizablePanel
+      visible={browser()}
+      size={props.sidebarWidth()}
+      minSize={BROWSER_MIN}
+      maxSize={Math.max(BROWSER_MIN, layout().maxSidebar)}
+      onResize={({ size }) => props.setSidebarWidth(size)}
+      style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
+    >
+      {terminal ? (
+        <If when={browser()}>{props.navigation()}</If>
+      ) : (
+        <View
+          style={{ flex: 1 }}
+          onLayout={({ bounds }) => {
+            if (bounds.size.width > 0) navigationWidth.set(bounds.size.width);
+          }}
+        />
+      )}
+    </ResizablePanel>
+  );
+  const pagePanel = () =>
+    terminal ? (
+      panes()
+    ) : (
+      <ResizablePanel minSize={panesMin()} style={{ minHeight: 0 }}>
+        <View
+          ref={(node) => {
+            pageFrame = node;
+          }}
+          style={{
+            flex: 1,
+            minHeight: 0,
+            direction: contentDirection(),
+            margin: inset(),
+            marginStart: browser() ? 0 : inset(),
+          }}
+        >
+          <ResizablePanelGroup
+            axis="horizontal"
+            handleAccessibilityLabel={tr('Resize workspace panels')}
+            disabled={covered()}
+            handleStyle={{ backgroundColor: 'transparent' }}
+            style={{
+              ...splitDirection,
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              gap: PANEL_INSET,
+            }}
+          >
+            {panes()}
+          </ResizablePanelGroup>
+          <Presence
+            when={showFloatingComposer()}
+            class={
+              terminal
+                ? undefined
+                : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+            }
+            startingClass={terminal ? undefined : 'opacity-0 translate-y-[12px] scale-[0.97]'}
+            endingClass={
+              terminal
+                ? undefined
+                : `opacity-0 translate-y-[10px] scale-[0.97] duration-${motion.overlayExit}`
+            }
+            style={[
+              {
+                position: 'absolute',
+                left: 24,
+                right: 24,
+                bottom: 16,
+                alignItems: 'center',
+              },
+              { pointerEvents: showFloatingComposer() ? 'box-none' : 'none' },
+            ]}
+          >
+            {props.floatingComposer?.()}
+          </Presence>
+        </View>
+      </ResizablePanel>
+    );
   const SidebarHoverHoldProvider = sidebarHoverHoldContext().Provider;
   return (
     <View
@@ -793,7 +892,7 @@ export function Workbench(props: {
           handleAccessibilityLabel={tr('Resize workspace panels')}
           handleStyle={{ backgroundColor: platform.idiom === 'terminal' ? C.line : 'transparent' }}
           style={{
-            ...splitDirection(),
+            ...splitDirection,
             flex: 1,
             minWidth: 0,
             minHeight: 0,
@@ -801,85 +900,7 @@ export function Workbench(props: {
             pointerEvents: 'box-none',
           }}
         >
-          <ResizablePanel
-            visible={browser()}
-            size={props.sidebarWidth()}
-            minSize={BROWSER_MIN}
-            maxSize={Math.max(BROWSER_MIN, layout().maxSidebar)}
-            onResize={({ size }) => props.setSidebarWidth(size)}
-            style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
-          >
-            {terminal ? (
-              <If when={browser()}>{props.navigation()}</If>
-            ) : (
-              <View
-                style={{ flex: 1 }}
-                onLayout={({ bounds }) => {
-                  if (bounds.size.width > 0) navigationWidth.set(bounds.size.width);
-                }}
-              />
-            )}
-          </ResizablePanel>
-          {platform.idiom === 'terminal' ? (
-            panes()
-          ) : (
-            <ResizablePanel minSize={panesMin()} style={{ minHeight: 0 }}>
-              <View
-                ref={(node) => {
-                  pageFrame = node;
-                }}
-                style={{
-                  flex: 1,
-                  minHeight: 0,
-                  direction: contentDirection(),
-                  margin: inset(),
-                  marginStart: browser() ? 0 : inset(),
-                }}
-              >
-                <ResizablePanelGroup
-                  axis="horizontal"
-                  handleAccessibilityLabel={tr('Resize workspace panels')}
-                  disabled={covered()}
-                  handleStyle={{ backgroundColor: 'transparent' }}
-                  style={{
-                    ...splitDirection(),
-                    flex: 1,
-                    minWidth: 0,
-                    minHeight: 0,
-                    gap: PANEL_INSET,
-                  }}
-                >
-                  {panes()}
-                </ResizablePanelGroup>
-                <Presence
-                  when={showFloatingComposer()}
-                  class={
-                    terminal
-                      ? undefined
-                      : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
-                  }
-                  startingClass={terminal ? undefined : 'opacity-0 translate-y-[12px] scale-[0.97]'}
-                  endingClass={
-                    terminal
-                      ? undefined
-                      : `opacity-0 translate-y-[10px] scale-[0.97] duration-${motion.overlayExit}`
-                  }
-                  style={[
-                    {
-                      position: 'absolute',
-                      left: 24,
-                      right: 24,
-                      bottom: 16,
-                      alignItems: 'center',
-                    },
-                    { pointerEvents: showFloatingComposer() ? 'box-none' : 'none' },
-                  ]}
-                >
-                  {props.floatingComposer?.()}
-                </Presence>
-              </View>
-            </ResizablePanel>
-          )}
+          {panels(sidebarPanel, pagePanel)}
         </ResizablePanelGroup>
       </View>
       <If when={terminal && isCompactViewport() && props.expanded() && !browser()}>

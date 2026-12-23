@@ -83,6 +83,21 @@ export const sidePaneRoomWidth = (availableWidth: number, browser: boolean, prev
     ) - 1,
   );
 
+export function terminalWorkbenchLayout(width: number, sidebar: number, preview: boolean) {
+  const canDock = canDockBrowserWidth(width, preview, WORKBENCH_CELL);
+  const previewDocked = preview && canDockPreviewWidth(width, WORKBENCH_CELL);
+  const slots = sidePaneRoomWidth(width, canDock, previewDocked);
+  return {
+    canDock,
+    previewDocked,
+    sideLimit: slots,
+    slots,
+    sideOverlay: false,
+    maxSidebar: BROWSER_MAX,
+    navigationWidth: sidebar,
+  };
+}
+
 /**
  * Clamps the floating side-chat card width to the measured conversation pane so
  * both left and right edge insets stay visible even when the pane narrows to CENTER_MIN.

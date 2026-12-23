@@ -360,7 +360,13 @@ export function RoomView(props: {
             of={resources.shown() && resources.sessionId() ? [resources.instance()] : []}
             key={(id) => id}
           >
-            {() => <ResourcePane resources={resources} docked={docked()} />}
+            {() => (
+              <ResourcePane
+                resources={resources}
+                docked={docked()}
+                sidebarDocked={navigationDocked()}
+              />
+            )}
           </Each>
         )}
       >

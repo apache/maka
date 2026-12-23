@@ -4135,6 +4135,9 @@ export function createConversationUi(
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
+          get sidebarDocked() {
+            return navigationDocked();
+          },
           get docked() {
             return input.docked;
           },

@@ -145,6 +145,7 @@ export function StageOverlays(props: { resources: Resources; visible?(): boolean
 export function ResourcePane(props: {
   resources: Resources;
   docked: boolean;
+  sidebarDocked?: boolean;
   fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
 }) {
   const resources = props.resources;
@@ -422,7 +423,11 @@ export function ResourcePane(props: {
           height: PANEL_HEADER_HEIGHT,
           paddingLeft: 8,
           paddingRight: paddingRight(),
-          ...headerInsets(!props.docked || resources.fullscreen(), true, 8),
+          ...headerInsets(
+            !props.sidebarDocked && (!props.docked || resources.fullscreen()),
+            true,
+            8,
+          ),
           borderBottomWidth: 1,
           borderBottomColor: C.lineSoft,
           flexDirection: 'row',

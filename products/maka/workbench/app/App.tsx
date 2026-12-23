@@ -615,6 +615,10 @@ function App(
   const restoredSides = platform.idiom === 'terminal' ? [] : (saved?.sideSessionIds ?? []);
   const sides = signal<SidePane[]>(restoredSides.map((id) => createSide(id)));
   const besides = () => sides().map((pane) => pane.id());
+  const besideSessionIds = () => {
+    const card = sideCard()?.pane()?.id();
+    return card ? [...besides(), card] : besides();
+  };
   const sideFor = (id: string) => sides().find((pane) => pane.id() === id);
   function createSide(
     id: string,
@@ -2404,16 +2408,12 @@ function App(
       return true;
     },
     get openBeside() {
-      return platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
+      return sideRoom() > 0 ? openBeside : undefined;
     },
+    besideSessionIds,
     ...(platform.idiom === 'terminal'
       ? {}
       : {
-          // The side question in its card is beside the conversation too.
-          besideSessionIds: () => {
-            const card = sideCard()?.pane()?.id();
-            return card ? [...besides(), card] : besides();
-          },
           askBeside,
           openSideQuestion,
           sideQuestionId: () => sideCard()?.pane()?.id() ?? null,
@@ -3043,16 +3043,12 @@ function App(
     connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
     openSession: (id) => openSessionOn(localRootId, id),
     get openBeside() {
-      return isLocal() && platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
+      return isLocal() && sideRoom() > 0 ? openBeside : undefined;
     },
+    besideSessionIds: () => (isLocal() ? besideSessionIds() : []),
     ...(platform.idiom === 'terminal'
       ? {}
       : {
-          besideSessionIds: () => {
-            if (!isLocal()) return [];
-            const card = sideCard()?.pane()?.id();
-            return card ? [...besides(), card] : besides();
-          },
           askBeside,
           openSideQuestion: (sessionId, parent) =>
             isLocal() ? openSideQuestion(sessionId, parent) : openSessionOn(localRootId, sessionId),
