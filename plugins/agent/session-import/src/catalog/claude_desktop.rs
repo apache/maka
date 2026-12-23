@@ -109,14 +109,11 @@ fn scan_root(
         Err(Error::Read(ReadError::Io(error)))
             if matches!(
                 error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::NotADirectory
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
             return Ok(false);
         }
-        Err(Error::Read(ReadError::Invalid(_))) => return Ok(false),
         Err(error) => return Err(error),
     }
 

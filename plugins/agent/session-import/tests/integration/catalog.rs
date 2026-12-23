@@ -985,5 +985,69 @@ async fn claude_desktop_catalog_discovers_local_agent_mode_sessions_and_applies_
         .unwrap();
     assert_eq!(exact_without_meta.cwd, None);
 
+    // 5. Top-level scan_root surfaces access errors on direct roots and does not fall back to
+    // scanning parent directories when `local-agent-mode-sessions` itself is rejected.
+    let denied_parent_dir = tempfile::tempdir().unwrap();
+    let denied_desktop_dir = denied_parent_dir.path().join("local-agent-mode-sessions");
+    std::fs::create_dir_all(&denied_desktop_dir).unwrap();
+    let decoy_cli = "aa999999-9999-4999-8999-999999999999";
+    write(
+        denied_parent_dir.path(),
+        "decoy-org/00000000/local_99999999-9999-4999-8999-999999999999.json",
+        serde_json::to_vec(&json!({
+            "sessionId": "local_99999999-9999-4999-8999-999999999999",
+            "cliSessionId": decoy_cli,
+            "title": "Should not be scanned via fallback",
+            "isArchived": false
+        }))
+        .unwrap()
+        .as_slice(),
+        70_000,
+    );
+    write(
+        denied_parent_dir.path(),
+        &format!("decoy-org/00000000/99999999/.claude/projects/session/{decoy_cli}.jsonl"),
+        &claude_desktop_transcript(decoy_cli, "/workspace/decoy", "Decoy"),
+        70_000,
+    );
+
+    let denied_desktop_policy = std::sync::Arc::new(
+        maka_sandbox::filesystem::Policy {
+            default: maka_sandbox::filesystem::Access::Read,
+            rules: vec![maka_sandbox::filesystem::Rule::subtree(
+                maka_sandbox::policy_path_from_resolved(&denied_desktop_dir).unwrap(),
+                maka_sandbox::filesystem::Access::Deny,
+            )],
+            deny_globs: vec![],
+        }
+        .compile()
+        .unwrap(),
+    );
+    let restricted_parent = ReadRoot::open(denied_parent_dir.path())
+        .await
+        .unwrap()
+        .restrict(denied_desktop_policy.clone())
+        .unwrap();
+    let restricted_parent_view = restricted_parent.bind_scope(&owner);
+    assert!(
+        catalog::list(&restricted_parent_view, Format::ClaudeCode, query())
+            .await
+            .is_err(),
+        "rejected local-agent-mode-sessions must return Err instead of falling back to parent"
+    );
+
+    let restricted_direct = ReadRoot::open(&denied_desktop_dir)
+        .await
+        .unwrap()
+        .restrict(denied_desktop_policy)
+        .unwrap();
+    let restricted_direct_view = restricted_direct.bind_scope(&owner);
+    assert!(
+        catalog::list(&restricted_direct_view, Format::ClaudeCode, query())
+            .await
+            .is_err(),
+        "rejected direct local-agent-mode-sessions root must return Err"
+    );
+
     owner.finish().await.unwrap();
 }

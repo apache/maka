@@ -97,6 +97,16 @@ export const IMPORT_DEFAULT_PROBES: readonly ImportDefaultProbe[] = [
     candidates: {
       windows: [
         ['AppData', 'Roaming', 'Claude', 'local-agent-mode-sessions'],
+        [
+          'AppData',
+          'Local',
+          'Packages',
+          'Claude_pzs8sxrjxfjjc',
+          'LocalCache',
+          'Roaming',
+          'Claude',
+          'local-agent-mode-sessions',
+        ],
         ['AppData', 'Local', 'Claude-3p', 'local-agent-mode-sessions'],
         ['AppData', 'Local', 'Claude', 'local-agent-mode-sessions'],
       ],
@@ -157,6 +167,8 @@ export function inferImportProbeId(
     normalized.endsWith('/appdata/roaming/claude') ||
     normalized.endsWith('/appdata/local/claude') ||
     normalized.endsWith('/appdata/local/claude-3p') ||
+    normalized.endsWith('/localcache/roaming/claude') ||
+    normalized.endsWith('/localcache/roaming/claude-3p') ||
     normalized.endsWith('/.config/claude') ||
     normalized.endsWith('/.config/claude-3p') ||
     source.name === 'Claude Desktop'
