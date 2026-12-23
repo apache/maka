@@ -866,13 +866,16 @@ function deliverDraft(
   );
 }
 
-function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, isBot = false) {
+function sendRejection(
+  result: Extract<AgentSendResult, { kind: 'rejected' }>,
+  isBot: () => boolean,
+) {
   switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
       return tr(
-        isBot
+        isBot()
           ? 'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
@@ -989,7 +992,7 @@ function settledSend(
   { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
   startsRun: boolean,
   result: AgentSendResult | undefined,
-  isBot = false,
+  isBot: () => boolean,
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
@@ -1016,7 +1019,7 @@ onRecoveredSend((receipt) => {
       pending,
       pending.attempt.startsRun,
       'value' in receipt ? receipt.value : undefined,
-      isHostBotSession(receipt.rootId, receipt.sessionId),
+      () => isHostBotSession(receipt.rootId, receipt.sessionId),
     );
     return { ...all, [key]: sends.with(index, settled) };
   });
@@ -2389,7 +2392,7 @@ export function createConversationController(
         send,
         startsRun,
         result,
-        isBot() || isHostBotSession(rootId, sessionId),
+        () => isBot() || isHostBotSession(rootId, sessionId),
       );
       if (terminal.state === 'failed') {
         if (settle(terminal) && foreground()) hapticNotification('error');
