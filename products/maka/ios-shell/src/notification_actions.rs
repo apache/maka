@@ -54,7 +54,7 @@ pub(crate) fn register(view: &str, remind: &str) {
     const FOREGROUND: usize = 1 << 2;
     // SAFETY: UserNotifications is linked on iOS. These documented factories
     // and the thread-safe center retain the objects they need after this call.
-    unsafe {
+    objc2::rc::autoreleasepool(|_| unsafe {
         let action = |id: &str, title: &str| -> Retained<AnyObject> {
             msg_send![class!(UNNotificationAction),
                 actionWithIdentifier: &*NSString::from_str(id),
@@ -70,5 +70,5 @@ pub(crate) fn register(view: &str, remind: &str) {
         let center: Retained<AnyObject> =
             msg_send![class!(UNUserNotificationCenter), currentNotificationCenter];
         let () = msg_send![&*center, setNotificationCategories: &*categories];
-    }
+    });
 }

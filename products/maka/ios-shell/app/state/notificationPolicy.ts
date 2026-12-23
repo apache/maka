@@ -119,6 +119,7 @@ export function notificationSlot(
     : group;
   return {
     id,
+    dismissOnView: !later,
     key: later ? id : group,
     retire: later && bannerRequest === requestId ? group : undefined,
   };

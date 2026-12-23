@@ -112,6 +112,7 @@ const delivered = new Map<
     sequence?: number;
     requestId?: string;
     id: string;
+    dismissOnView: boolean;
   }
 >();
 // A resolution can race UserNotifications' asynchronous add completion.
@@ -126,7 +127,8 @@ function viewing({ rootId, sessionId }: Target) {
 }
 export function viewingSession(target?: Target) {
   visible = target;
-  if (target) for (const [id, item] of delivered) if (viewing(item)) close(id);
+  if (target)
+    for (const [id, item] of delivered) if (item.dismissOnView && viewing(item)) close(id);
 }
 
 const titles = {
@@ -151,7 +153,7 @@ function notify(
   // Request-specific iOS ids keep old actions from targeting a replacement banner.
   // A snoozed request has its own slot so new banners don't cancel its trigger.
   const group = ['maka', category, binding, sessionId].join(':');
-  const { id, key, retire } = notificationSlot(
+  const { id, key, retire, dismissOnView } = notificationSlot(
     group,
     requestId,
     later,
@@ -161,8 +163,8 @@ function notify(
   // Mounted and finishing watches can report the same run, or resolve out of order.
   const previous = delivered.get(key)?.sequence;
   if (sequence !== undefined && previous !== undefined && sequence <= previous) return;
-  const item = { rootId, sessionId, category, binding, sequence, requestId, id };
-  if (!notificationEnabled(category) || (!later && viewing(item))) return close(key);
+  const item = { rootId, sessionId, category, binding, sequence, requestId, id, dismissOnView };
+  if (!notificationEnabled(category) || (dismissOnView && viewing(item))) return close(key);
   if (delivered.get(key)?.id !== id) close(key);
   delivered.delete(key);
   if (delivered.size >= 64) close(delivered.keys().next().value!);
@@ -368,7 +370,7 @@ export function startNotifications() {
   });
   // No request ledger survives a cold launch. Retire the previous process's
   // NSH notices; the first complete inbox for each connection is a baseline.
-  void Notifications.closeAll().catch(report);
+  writes = writes.then(() => Notifications.closeAll()).catch(report);
   void Storage.getItem(key).then((value) => {
     const saved = value?.split(',');
     enabled.set(new Set(categories.filter((category) => saved?.includes(category))));

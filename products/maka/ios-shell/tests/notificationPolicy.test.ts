@@ -69,6 +69,10 @@ test('snoozing retires only the matching banner; resolution retires its reminder
     assert.equal(reminder.id, banner.id + ':later');
     assert.equal(reminder.retire, banner.key);
     assert.notEqual(reminder.key, banner.key);
+    assert.deepEqual(
+      [banner, reminder].filter((slot) => slot.dismissOnView),
+      [banner],
+    );
     assert.equal(notificationSlot(group, next.requestId, true, old.requestId).retire, undefined);
     const notices = [next, old].map(
       (item) =>
