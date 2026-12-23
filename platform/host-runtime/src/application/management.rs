@@ -391,7 +391,7 @@ impl Manager {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("managed source not found")?;
-        let packages = loaded
+        let mut packages: Vec<_> = loaded
             .packages()
             .iter()
             .filter(|package| !package.manifest().room_spaces.is_empty())
@@ -405,6 +405,29 @@ impl Manager {
                 }
             })
             .collect();
+        // Loaded packages are grouped by ID but ordered by digest, not installation.
+        for builds in packages.chunk_by_mut(|a, b| a.package.id == b.package.id) {
+            if builds.len() == 1 {
+                continue;
+            }
+            let order = self
+                .store
+                .application_package_install_order_at(
+                    &metadata.source.reference,
+                    &builds[0].package.id,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if order.is_empty() {
+                return Err("managed source not found".into());
+            }
+            let rank: BTreeMap<_, _> = order
+                .into_iter()
+                .enumerate()
+                .map(|(i, pkg)| (pkg, i))
+                .collect();
+            builds.sort_by_key(|build| rank[&build.package]);
+        }
         serde_json::to_value(InstalledRoomSpaces {
             source: metadata.source.reference,
             packages,

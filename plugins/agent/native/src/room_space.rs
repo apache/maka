@@ -28,7 +28,7 @@ use maka_agent_api::contract::{
     RoomSpaceObserveInput, RoomSpaceObserveOutput, RoomSpaceSendInput, RoomSpaceSendOutput,
 };
 use maka_agent_state::room::{RoomStore, core::AgentTarget};
-use maka_event_log::RootStore;
+use maka_event_log::{CommitTopic, RootStore, root_store::RootSubscription};
 use maka_host_runtime::application::Context;
 use maka_js_runtime::plugin::{Limits, Module, Vm};
 use maka_packages::Package;
@@ -140,6 +140,7 @@ pub fn build_asset_frames(
 
 #[derive(Clone, Debug)]
 pub struct ResolvedSpaceAssets {
+    pub package_revision: String,
     pub summary: RoomSpaceSummary,
     pub host_source: String,
     pub ui_bytes: Vec<u8>,
@@ -1013,6 +1014,7 @@ fn extract_assets_from_package(
     };
 
     Ok(Some(ResolvedSpaceAssets {
+        package_revision: package.digest().to_owned(),
         summary: space.into(),
         host_source,
         ui_bytes,
@@ -1026,7 +1028,12 @@ fn extract_assets_from_package(
     }))
 }
 
-type InstanceSlot = Arc<AsyncMutex<Option<Arc<SpaceInstance>>>>;
+struct LiveSpace {
+    instance: Arc<SpaceInstance>,
+    deployments: RootSubscription,
+}
+
+type InstanceSlot = Arc<AsyncMutex<Option<LiveSpace>>>;
 
 struct BridgeLease<'a> {
     hub: &'a RoomSpaceHub,
@@ -1270,7 +1277,7 @@ impl RoomSpaceHub {
         room_id: &str,
         space_id: &str,
         slot: &InstanceSlot,
-        guard: &Option<Arc<SpaceInstance>>,
+        guard: &Option<LiveSpace>,
     ) {
         if guard.is_some() {
             return;
@@ -1293,11 +1300,37 @@ impl RoomSpaceHub {
     ) -> Result<Arc<SpaceInstance>, String> {
         let slot = self.instance_slot(room_id, binding.id.as_str());
         let mut guard = slot.lock().await;
-        if let Some(existing) = guard.as_ref()
-            && existing.binding == *binding
-            && !existing.is_retired()
+        let existing = guard
+            .as_mut()
+            .filter(|live| live.instance.binding == *binding && !live.instance.is_retired());
+        if let Some(live) = &existing
+            && self.override_packages.read().unwrap().is_empty()
+            && !live.deployments.has_changed().map_err(|e| e.to_string())?
         {
-            return Ok(existing.clone());
+            return Ok(live.instance.clone());
+        }
+
+        // Subscribe before resolution so an install racing the read remains visible.
+        let deployments = self.store.subscribe_topic(CommitTopic::Deployments);
+        let pinned_rev = binding
+            .config
+            .get("packageRevision")
+            .and_then(Value::as_str);
+        let assets = match self
+            .resolve_assets_with_revision(binding.package.as_str(), &binding.entry, pinned_rev)
+            .await
+        {
+            Ok(assets) => assets,
+            Err(err) => {
+                self.remove_empty_slot(room_id, binding.id.as_str(), &slot, &guard);
+                return Err(err);
+            }
+        };
+        if let Some(live) = existing
+            && live.instance.assets.package_revision == assets.package_revision
+        {
+            live.deployments = deployments;
+            return Ok(live.instance.clone());
         }
 
         // Subscribe to committed notifications and verify authoritative Room liveness + Space
@@ -1350,20 +1383,6 @@ impl RoomSpaceHub {
             None
         };
 
-        let pinned_rev = binding
-            .config
-            .get("packageRevision")
-            .and_then(Value::as_str);
-        let assets = match self
-            .resolve_assets_with_revision(binding.package.as_str(), &binding.entry, pinned_rev)
-            .await
-        {
-            Ok(assets) => assets,
-            Err(err) => {
-                self.remove_empty_slot(room_id, binding.id.as_str(), &slot, &guard);
-                return Err(err);
-            }
-        };
         let started = match SpaceInstance::start(room_id, binding.clone(), assets).await {
             Ok(inst) => inst,
             Err(err) => {
@@ -1372,8 +1391,11 @@ impl RoomSpaceHub {
             }
         };
 
-        if let Some(previous) = guard.replace(started.clone()) {
-            previous.retire();
+        if let Some(previous) = guard.replace(LiveSpace {
+            instance: started.clone(),
+            deployments,
+        }) {
+            previous.instance.retire();
         }
         drop(guard);
 
@@ -1459,12 +1481,12 @@ impl RoomSpaceHub {
         let Some(slot) = slot else { return };
         let mut guard = slot.lock().await;
         let matches = match (guard.as_ref(), target.upgrade()) {
-            (Some(current), Some(expected)) => Arc::ptr_eq(current, &expected),
+            (Some(current), Some(expected)) => Arc::ptr_eq(&current.instance, &expected),
             _ => false,
         };
         if matches {
             if let Some(removed) = guard.take() {
-                removed.retire();
+                removed.instance.retire();
             }
             self.remove_empty_slot(room_id, space_id, &slot, &guard);
         }
@@ -1478,7 +1500,7 @@ impl RoomSpaceHub {
         if let Some(slot) = slot {
             let mut guard = slot.lock().await;
             if let Some(removed) = guard.take() {
-                removed.retire();
+                removed.instance.retire();
             }
         }
     }
@@ -2197,6 +2219,7 @@ mod tests {
         }))
         .unwrap();
         let assets = ResolvedSpaceAssets {
+            package_revision: "test".into(),
             summary: serde_json::from_value(json!({"id":"arena","displayName":"Arena"})).unwrap(),
             ui_bytes: vec![],
             ui_sha256: [0; 32],

@@ -31,6 +31,7 @@ function Fixture() {
   const idleStream = () => ({ next: () => new Promise(() => {}), async close() {} });
   let primary = 'chat';
   let revision = 0;
+  const deployment = signal(1);
   const reads = signal(0);
   const connections = signal(0);
   const lastSend = signal('');
@@ -49,7 +50,11 @@ function Fixture() {
   const context = {
     configuration: {},
     services: {},
-    runtime: { reloading: () => false, contributions: () => [] },
+    runtime: {
+      source: () => ({ revision: deployment() }),
+      reloading: () => false,
+      contributions: () => [],
+    },
     application: {
       rootId: 'local',
       hasService: () => false,
@@ -65,6 +70,16 @@ function Fixture() {
           return { ok: true };
         }
         if (method === 'observe') return { session: room };
+        if (method === 'roomSpaces') {
+          const packages = ['first', 'second', 'rebuild']
+            .slice(0, deployment())
+            .map((revision) => ({
+              package: { id: 'maka.room.poker', revision },
+              version: revision === 'first' ? '1.0.0' : '1.1.0',
+              spaces: [{ id: 'main', displayName: 'Poker' }],
+            }));
+          return { packages };
+        }
         if (method === 'roomState') return { topic: '', members: [], pinned: [] };
         if (method === 'history')
           return { kind: 'room', page: { items: [], before: null, after: null } };
@@ -168,6 +183,7 @@ function Fixture() {
       >
         <View style={{ flexDirection: 'row' }}>
           <Button onPress={openRooms}>Rooms</Button>
+          <Button onPress={() => deployment.update((n) => n + 1)}>Deploy</Button>
           <Button onPress={() => showSpace('poker')}>Poker</Button>
           <Button onPress={() => showSpace('arena')}>Arena</Button>
           <Button onPress={() => showSpace('chat')}>Chat only</Button>

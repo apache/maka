@@ -237,6 +237,26 @@ test('mount, switch, toggle companion chat, and unmount preserve valid room layo
   assert.equal(hasChatSpace(solo), false);
 });
 
+test('room spaces prefer valid SemVer, then the last installed build of that version', () => {
+  const pkg = (version, revision) => ({
+    package: { id: 'community.poker', revision },
+    version,
+    spaces: [{ id: 'poker' }],
+  });
+  const dev = pkg('dev', 'dev-build');
+  const old = pkg('0.9.0', 'old');
+  const released = pkg('1.0.0', 'fff');
+  const rebuilt = pkg('1.0.0', 'aaa');
+  const revisions = (...packages) =>
+    flattenInstalledRoomSpaces({ packages }).map((space) => space.packageRevision);
+
+  assert.deepEqual(revisions(old, released), ['fff']);
+  assert.deepEqual(revisions(dev, released), ['fff']);
+  assert.deepEqual(revisions(released, dev, old), ['fff']);
+  assert.deepEqual(revisions(released, rebuilt), ['aaa']);
+  assert.deepEqual(revisions(dev, pkg(null, 'unversioned')), ['unversioned']);
+});
+
 test('flattenInstalledRoomSpaces extracts safe metadata without hostEntry', () => {
   const flattened = flattenInstalledRoomSpaces({
     source: {

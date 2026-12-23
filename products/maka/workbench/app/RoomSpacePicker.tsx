@@ -20,6 +20,7 @@
 import {
   batch,
   cleanup,
+  computed,
   effect,
   reduceMotion,
   Scroll,
@@ -43,6 +44,7 @@ import { Checkbox } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import type { SpaceMediaCommand } from '../../../../packages/plugin-sdk/src/rtc.js';
 import type { Host } from './host';
+import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
@@ -53,6 +55,7 @@ import { Input } from './Workbench';
 import { currentLocale, tr } from './locale';
 import {
   CHAT_PACKAGE,
+  communityRoomAction,
   createRoomMediaDispatcher,
   createRoomSpaceViewEvents,
   isLocalSpaceMessage,
@@ -69,6 +72,7 @@ import {
   type MediaPrompt,
   type RoomLayout,
 } from './roomSpacesCore';
+import { formatVersionLabel, formatVersionTransition } from './pluginLifecycle';
 import type { CommunityPluginRepo } from './pluginSettingsState';
 import {
   ActionButton,
@@ -213,6 +217,7 @@ export function RoomSpaceStage(props: {
   host: Host;
   roomId: string;
   spaceId: string;
+  packageRevision: string | undefined;
   title: string;
   hasChatDrawer: boolean;
   chatDrawerOpen: () => boolean;
@@ -314,6 +319,13 @@ export function RoomSpaceStage(props: {
     const roomId = props.roomId;
     const spaceId = props.spaceId;
     void retrySeq();
+    // Inventory may arrive after connect. Only a change to a known revision requires a new stream.
+    let connectedRevision = untracked(() => props.packageRevision);
+    effect(() => {
+      const revision = props.packageRevision;
+      if (connectedRevision === undefined) connectedRevision = revision;
+      else if (revision !== connectedRevision) retrySeq.update((n) => n + 1);
+    });
     let active = true;
     let registeredWebMountId: string | null = null;
     const assetAssembler = new SpaceAssetAssembler();
@@ -667,6 +679,7 @@ export function RoomSpacesModal(props: {
   guest: boolean;
   layout: () => RoomLayout;
   installed: () => readonly InstalledRoomSpaceOption[];
+  installedError: () => string;
   escapedFromSpace?: () => boolean;
   onReturnToSpace?: () => void;
   chatDrawerOpen: () => boolean;
@@ -762,7 +775,6 @@ export function RoomSpacesModal(props: {
     }
     return map;
   };
-  const installedPackageIds = () => new Set(props.installed().map((item) => item.packageId));
   const unmountedInstalled = () => {
     const mountedKeys = new Set(normalizedLayout().spaces.map((s) => `${s.package}:${s.entry}`));
     return props
@@ -835,6 +847,12 @@ export function RoomSpacesModal(props: {
         }
       />
 
+      <If when={props.installedError()}>
+        <InlineCallout
+          message={props.installedError()}
+          action={{ label: tr('Retry'), onPress: () => void props.onRefreshInstalled() }}
+        />
+      </If>
       <If when={tab() === 'room'}>
         <Scroll style={{ maxHeight: 400 }}>
           <View style={{ gap: 14, paddingVertical: 4 }}>
@@ -1142,9 +1160,21 @@ export function RoomSpacesModal(props: {
                 >
                   <Each of={discoverRows()} key={(repo) => repo.name}>
                     {(repo) => {
-                      const alreadyInstalled = () =>
-                        Boolean(repo().id && installedPackageIds().has(repo().id!));
+                      const installed = computed(() =>
+                        props.installed().find((item) => item.packageId === repo().id),
+                      );
+                      const action = computed(() => communityRoomAction(repo(), installed()));
+                      const version = () =>
+                        action() === 'update'
+                          ? formatVersionTransition(installed()?.version, repo().version)
+                          : formatVersionLabel(installed()?.version ?? repo().version);
                       const isInstalling = () => installingRepo() === repo().name;
+                      const label = () => {
+                        if (action() === 'installed') return tr('Installed');
+                        if (action() === 'update')
+                          return isInstalling() ? tr('Updating…') : tr('Update');
+                        return isInstalling() ? tr('Installing…') : tr('Install');
+                      };
                       return (
                         <View
                           style={{
@@ -1171,9 +1201,9 @@ export function RoomSpacesModal(props: {
                               >
                                 {repo().title || repo().name}
                               </Text>
-                              <If when={repo().version}>
+                              <If when={version()}>
                                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                                  {`v${String(repo().version).replace(/^v/i, '')}`}
+                                  {version()!}
                                 </Text>
                               </If>
                             </View>
@@ -1184,17 +1214,13 @@ export function RoomSpacesModal(props: {
                             </If>
                           </View>
                           <ActionButton
-                            label={
-                              isInstalling()
-                                ? tr('Installing…')
-                                : alreadyInstalled()
-                                  ? tr('Installed')
-                                  : tr('Install')
-                            }
-                            tone={alreadyInstalled() ? 'default' : 'primary'}
+                            label={label()}
+                            tone={action() === 'installed' ? 'default' : 'primary'}
                             loading={isInstalling()}
                             disabled={
-                              !repo().installable || installingRepo() !== null || alreadyInstalled()
+                              !repo().installable ||
+                              installingRepo() !== null ||
+                              action() === 'installed'
                             }
                             onPress={() => void installRepo(repo())}
                           />

@@ -26,6 +26,11 @@ import type {
   SpaceBinding as SdkSpaceBinding,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host, Input, Output } from './host';
+import {
+  isNewerVersion,
+  preferLaterInstall,
+  type CommunityRepoMetadata,
+} from './pluginLifecycle.ts';
 import { createSerialQueue } from './roomMessage.ts';
 import { settingsValue } from './settingsReply.ts';
 
@@ -218,11 +223,32 @@ export function toggleCompanionChatInLayout(layout: RoomLayout, enabled: boolean
   return unmountSpaceFromLayout(normalized, chatSpace.id);
 }
 
+export function latestRoomPackages(response: InstalledRoomSpacesResponse) {
+  const latest = new Map<string, InstalledRoomSpacesResponse['packages'][number]>();
+  for (const pkg of response.packages) {
+    const current = latest.get(pkg.package.id);
+    if (!current || preferLaterInstall(current.version, pkg.version)) {
+      latest.set(pkg.package.id, pkg);
+    }
+  }
+  return latest;
+}
+
+export function communityRoomAction(
+  repo: CommunityRepoMetadata,
+  installed: { version: string | null } | null | undefined,
+) {
+  if (!installed) return 'install';
+  return repo.installable && isNewerVersion(installed.version, repo.version)
+    ? 'update'
+    : 'installed';
+}
+
 export function flattenInstalledRoomSpaces(
   response: InstalledRoomSpacesResponse,
 ): InstalledRoomSpaceOption[] {
   const options: InstalledRoomSpaceOption[] = [];
-  for (const pkg of response.packages ?? []) {
+  for (const pkg of latestRoomPackages(response).values()) {
     for (const space of pkg.spaces ?? []) {
       options.push({
         packageId: pkg.package.id,

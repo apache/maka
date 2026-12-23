@@ -527,7 +527,6 @@ async fn datagram_queue_drops_oldest_and_committed_notifications_retire_space_an
     .unwrap();
 
     let hub = Arc::new(RoomSpaceHub::new(store.clone(), deployment));
-    // Register v0.1.0 and v0.2.0 under same package ID -> must pick v0.2.0
     let make_ver_pkg = |ver: &str, ui_body: &str| {
         let m = json!({
             "id": "m4n5ter.room-poker",
@@ -554,8 +553,25 @@ async fn datagram_queue_drops_oldest_and_committed_notifications_retire_space_an
         files.insert("dist/room.ui.js".into(), ui_body.as_bytes().to_vec());
         Package::new(files).unwrap()
     };
-    hub.register_package(make_ver_pkg("0.1.0", "export default 'v1';"));
-    hub.register_package(make_ver_pkg("0.2.0", "export default 'v2';"));
+    let input = || serde_json::from_value(json!({"instances": {}})).unwrap();
+    let first = make_ver_pkg("0.1.0", "export default 'v1';");
+    let second = make_ver_pkg("0.2.0", "export default 'v2';");
+    store
+        .commit_application(deployment, 0, input(), vec![], vec![first.clone()])
+        .await
+        .unwrap();
+    let mut pinned = layout.spaces[0].clone();
+    pinned.config = json!({"packageRevision": first.digest()});
+    let fixed = hub.ensure_instance("room-pinned", &pinned).await.unwrap();
+    let old = hub
+        .ensure_instance_monitored("room-lc", &layout.spaces[0], Some(rooms.clone()))
+        .await
+        .unwrap();
+    assert_eq!(old.ui_metadata().ui_bytes, b"export default 'v1';");
+    store
+        .commit_application(deployment, 1, input(), vec![], vec![first, second])
+        .await
+        .unwrap();
 
     let resolved = hub
         .resolve_assets("m4n5ter.room-poker", "poker")
@@ -567,6 +583,11 @@ async fn datagram_queue_drops_oldest_and_committed_notifications_retire_space_an
         .ensure_instance_monitored("room-lc", &layout.spaces[0], Some(rooms.clone()))
         .await
         .unwrap();
+    assert_eq!(instance.ui_metadata().ui_bytes, b"export default 'v2';");
+    assert!(old.is_retired());
+    let still_fixed = hub.ensure_instance("room-pinned", &pinned).await.unwrap();
+    assert_eq!(still_fixed.ui_metadata().ui_bytes, b"export default 'v1';");
+    assert!(!fixed.is_retired());
     let aid = agent_id("room-lc", "agent-evict");
     let seat_id = format!("home:{aid}");
     instance
