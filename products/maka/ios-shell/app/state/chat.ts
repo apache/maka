@@ -25,6 +25,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { fileQuote, prepareQuote } from '../draftQuotes';
 import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
 import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
@@ -523,16 +524,17 @@ export function appendDraftQuotes(
   const { quotes } = getDraft(rootId, sessionId);
   const next = [...quotes];
   for (const { sourceKey, reference, anchor } of additions) {
-    const text = trimHostWhitespace(reference.text);
-    if (!text) return false;
-    if (next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text))
+    const prepared = prepareQuote(reference);
+    if (!prepared) return false;
+    if (
+      next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === reference.text)
+    )
       continue;
     if (next.length >= quoteLimit) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
       return false;
     }
-    const label = trimHostWhitespace(reference.label ?? '') || undefined;
-    next.push(draftQuote(sourceKey, { ...reference, text, label }, anchor));
+    next.push(draftQuote(sourceKey, prepared, anchor));
   }
   if (next.length === quotes.length) {
     showToast(tr('Already quoted'));
@@ -557,14 +559,10 @@ export function appendFileQuote(
   rootId: string,
   sessionId: string,
   path: string,
-  line: number,
+  line: number | string,
   snippet?: { side: 'old' | 'new'; text: string },
 ): boolean {
-  const label = path + ':' + String(line);
-  return appendDraftQuote(rootId, sessionId, 'file:' + (snippet?.side ?? '') + ':' + label, {
-    label,
-    text: trimHostWhitespace(snippet?.text ?? '') || label,
-  });
+  return appendDraftQuotes(rootId, sessionId, [fileQuote(path, line, snippet)]);
 }
 
 export interface ParsedDiffFile {
@@ -719,41 +717,6 @@ export function parseUnifiedDiffFiles(fullPatch: string): ParsedDiffFile[] {
     files.push({ path: path ?? 'changes.diff', oldPath, status, added, deleted, patch });
   }
   return files;
-}
-
-export function extractPatchLineText(
-  patch: string,
-  side: 'old' | 'new',
-  targetLine: number,
-): string {
-  const lines = patch.split('\n');
-  let oldCur = 0;
-  let newCur = 0;
-  let inHunk = false;
-  for (const line of lines) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) {
-      oldCur = Number(hunk[1]);
-      newCur = Number(hunk[2]);
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) continue;
-    if (line.startsWith('+')) {
-      if (side === 'new' && newCur === targetLine) return line.slice(1);
-      newCur += 1;
-    } else if (line.startsWith('-')) {
-      if (side === 'old' && oldCur === targetLine) return line.slice(1);
-      oldCur += 1;
-    } else if (!line.startsWith('\\')) {
-      if ((side === 'new' && newCur === targetLine) || (side === 'old' && oldCur === targetLine)) {
-        return line.startsWith(' ') ? line.slice(1) : line;
-      }
-      oldCur += 1;
-      newCur += 1;
-    }
-  }
-  return '';
 }
 
 export async function fetchGitWorkspaceDiff(

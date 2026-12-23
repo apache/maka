@@ -812,6 +812,7 @@ function MainTabShell() {
     if (route.name === 'diff') {
       return (
         <DiffScreen
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           rootId={route.item.rootId}
           sessionId={route.item.session.id}
           canQuote={route.item.session.kind !== 'room'}

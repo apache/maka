@@ -575,6 +575,8 @@
   "Settings": "設定",
   "Shadowed": "上書き済み",
   "Share or export full reply…": "返信全体を共有または書き出す…",
+  "Extend selection up": "選択範囲を上に広げる",
+  "Extend selection down": "選択範囲を下に広げる",
   "Select messages": "複数のメッセージを選択",
   "Select message": "メッセージを選択",
   "Deselect message": "メッセージの選択を解除",
