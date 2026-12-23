@@ -407,13 +407,16 @@ test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
   assert.ok(!md.includes('\\\\|'), md);
 });
 test('serializeDocToMarkdown fences code longer than any backtick run inside it', () => {
-  const block = (text) => ({
+  const block = (text, language = 'md') => ({
     type: 'doc',
-    content: [{ type: 'codeBlock', attrs: { language: 'md' }, content: [{ type: 'text', text }] }],
+    content: [{ type: 'codeBlock', attrs: { language }, content: [{ type: 'text', text }] }],
   });
   assert.equal(serializeDocToMarkdown(block('````\n# inside')), '`````md\n````\n# inside\n`````\n');
   assert.equal(serializeDocToMarkdown(block('x\n```\ny')), '````md\nx\n```\ny\n````\n');
   assert.equal(serializeDocToMarkdown(block('plain')), '```md\nplain\n```\n');
+  assert.equal(serializeDocToMarkdown(block('~~~~', 'foo`bar')), '~~~~~foo`bar\n~~~~\n~~~~~\n');
+  assert.equal(serializeDocToMarkdown(block('x', '~foo`bar')), '~~~ ~foo`bar\nx\n~~~\n');
+  assert.equal(serializeDocToMarkdown(block('x', 'ts\r\n# extra')), '```ts\nx\n```\n');
   const span = (text) => ({
     type: 'doc',
     content: [{ type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'code' }] }] }],
@@ -423,6 +426,12 @@ test('serializeDocToMarkdown fences code longer than any backtick run inside it'
   assert.equal(serializeDocToMarkdown(span('`x')), '`` `x ``\n');
   assert.equal(serializeDocToMarkdown(span(' a ')), '`  a  `\n');
   assert.equal(serializeDocToMarkdown(span('a`b')), '``a`b``\n');
+  assert.equal(serializeDocToMarkdown(span(' ')), '` `\n');
+  assert.equal(serializeDocToMarkdown(span('  ')), '`  `\n');
+  assert.equal(serializeDocToMarkdown(span(' \t ')), '`  \t  `\n');
+  assert.equal(serializeDocToMarkdown(span('x`')), '`` x` ``\n');
+  assert.equal(serializeDocToMarkdown(span(' `')), '``  ` ``\n');
+  assert.equal(serializeDocToMarkdown(span('` ')), '`` `  ``\n');
   assert.equal(serializeDocToMarkdown(span('ab')), '`ab`\n');
 });
 
