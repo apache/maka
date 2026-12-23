@@ -19,7 +19,9 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
+import './settingsTestHost.mjs';
+
+const {
   CHAT_PACKAGE,
   CHAT_SPACE_ID,
   buildInitialRoomLayout,
@@ -29,6 +31,7 @@ import {
   encodeBase64Bytes,
   flattenInstalledRoomSpaces,
   hasChatSpace,
+  installCommunityRoomPlugin,
   isChatPrimary,
   isLocalSpaceMessage,
   isRoomModelShareRequest,
@@ -36,7 +39,7 @@ import {
   switchPrimarySpace,
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
-} from '../app/roomSpacesCore.ts';
+} = await import('../app/roomSpacesCore.ts');
 
 test('only the parent can authorize media capture and select the shared microphone', async () => {
   const dispatchRoomMedia = createRoomMediaDispatcher();
@@ -200,7 +203,6 @@ test('base64 binary helpers round-trip arbitrary non-UTF8 bytes cleanly', () => 
   assert.deepEqual(Array.from(decodeBase64Bytes('')), []);
 });
 
-await import('./settingsTestHost.mjs');
 const { dispatchRoomModelShare } = await import('../app/roomModelShare.ts');
 const { createSpaceClient } = await import('../../../../packages/plugin-sdk/src/space.ts');
 
@@ -221,16 +223,79 @@ function roomClient(host) {
   });
 }
 
-function recorded(value) {
-  return {
-    reply: {
-      receipt: {
-        kind: 'recorded',
-        outcome: { kind: 'returned', result: { kind: 'success', value } },
-      },
-    },
-  };
+function recordedOutcome(outcome) {
+  return { reply: { receipt: { kind: 'recorded', outcome } } };
 }
+
+function recorded(value) {
+  return recordedOutcome({ kind: 'returned', result: { kind: 'success', value } });
+}
+
+test('installing a community room plugin refreshes the committed package and returns its spaces', async () => {
+  const calls = [];
+  const installed = await installCommunityRoomPlugin(
+    {
+      query: () => ({ source: { reference: { revision: 7 } } }),
+      settingsMutation(endpoint, method, input) {
+        calls.push([endpoint, method, input]);
+        return recorded({
+          status: 'committed',
+          value: {
+            package: { id: 'm4n5ter.room-poker' },
+            entries: { roomSpaces: [{ id: 'poker' }, { id: 'lobby' }] },
+          },
+        });
+      },
+      refresh: () => calls.push('refresh'),
+    },
+    'm4n5ter/room-poker',
+  );
+  assert.deepEqual(installed, { packageId: 'm4n5ter.room-poker', spaces: ['poker', 'lobby'] });
+  assert.deepEqual(calls, [
+    [
+      'management',
+      'installUrl',
+      {
+        expectedRevision: 7,
+        url: 'https://github.com/m4n5ter/room-poker/releases/latest/download/plugin.maka-plugin',
+      },
+    ],
+    'refresh',
+  ]);
+});
+
+test('room plugin installation reports management and operation failures without refreshing', async () => {
+  const failure = { kind: 'failure', diagnostic: 'Host stopped' };
+  for (const [attempt, message] of [
+    [
+      recorded({ status: 'rejected', reason: 'download_failed', diagnostic: 'HTTP 404' }),
+      'HTTP 404',
+    ],
+    [recorded({ status: 'rejected', reason: 'invalid_bundle' }), 'invalid_bundle'],
+    [
+      recorded({ status: 'conflict', currentRevision: 8 }),
+      'Plugin configuration changed (current revision 8). Refresh and try again.',
+    ],
+    [recordedOutcome({ kind: 'returned', result: failure }), 'Host stopped'],
+    [recordedOutcome({ kind: 'unknown', diagnostic: 'Lost contact' }), 'Lost contact'],
+    [
+      { reply: { receipt: { kind: 'unavailable', diagnostic: 'Journal offline' } } },
+      'Journal offline',
+    ],
+  ]) {
+    await assert.rejects(
+      installCommunityRoomPlugin(
+        {
+          query: () => ({ source: { reference: { revision: 7 } } }),
+          settingsMutation: () => attempt,
+          refresh: () => assert.fail('unexpected refresh'),
+        },
+        'm4n5ter/room-poker',
+      ),
+      { message },
+    );
+  }
+});
 
 test('room prize uses Settings progress, increases 50M to 100M, redeems privately and revokes', async () => {
   const calls = [];

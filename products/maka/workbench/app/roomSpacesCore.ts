@@ -27,6 +27,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host, Output } from './host';
 import { createSerialQueue } from './roomMessage.ts';
+import { settingsValue } from './settingsOperations';
 
 export const CHAT_PACKAGE = 'maka.room.chat';
 export const CHAT_SPACE_ID = 'chat';
@@ -251,26 +252,20 @@ export async function installCommunityRoomPlugin(
 ): Promise<{ packageId: string; spaces: string[] }> {
   const read = await host.query('management', 'read', {});
   const url = `https://github.com/${repo}/releases/latest/download/plugin.maka-plugin`;
-  const observed = await host.settingsMutation('management', 'installUrl', {
+  const { reply } = await host.settingsMutation('management', 'installUrl', {
     expectedRevision: read.source.reference.revision,
     url,
   });
-  const reply = observed.reply as { kind?: string; value?: unknown };
-  if (reply?.kind !== 'returned') {
-    throw new Error('Could not install room plugin.');
-  }
-  const installed = reply.value as Output<'management', 'installUrl'>;
-  if (installed.status !== 'committed') {
+  const installed = settingsValue(reply) as Output<'management', 'installUrl'>;
+  if (installed.status === 'conflict')
     throw new Error(
-      (installed as { diagnostic?: string; reason?: string }).diagnostic ??
-        (installed as { reason?: string }).reason ??
-        'Could not install room plugin.',
+      `Plugin configuration changed (current revision ${installed.currentRevision}). Refresh and try again.`,
     );
-  }
+  if (installed.status === 'rejected') throw new Error(installed.diagnostic ?? installed.reason);
   await host.refresh();
   return {
     packageId: installed.value.package.id,
-    spaces: (installed.value.entries?.roomSpaces ?? []).map((s: { id: string }) => s.id),
+    spaces: (installed.value.entries?.roomSpaces ?? []).map((space) => space.id),
   };
 }
 
