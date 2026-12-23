@@ -446,7 +446,7 @@ async function acp(id, method, params) {
       return exec(`await tools.todo_read({}); ${hold} await tools.todo_read({});`);
     if (job.label === 'ACP-nested' || job.label === 'ACP-nested-pair') {
       const nested = exec(
-        "await tools.Shell({command:'sleep 30',title:'Hold child',login:false});",
+        "await tools.Shell({command:'echo started > nested-shell-started; sleep 30',title:'Hold child',login:false});",
       );
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }

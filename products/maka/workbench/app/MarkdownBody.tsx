@@ -288,7 +288,7 @@ export function MarkdownBody(props: {
                       })()}
                       contentStyle={{ rowGap: blockGap }}
                       options={{
-                        streaming: props.interactiveBlocks !== false,
+                        streaming: props.interactiveBlocks !== false && isStreaming(),
                         preserveLineBreaks: true,
                       }}
                       streamReveal={(() => {

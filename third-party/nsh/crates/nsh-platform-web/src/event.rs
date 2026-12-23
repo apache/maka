@@ -37,6 +37,7 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
                 DevicePixels(num("height") as i32),
             ))
         }
+        EventKind::Ready => EventPayload::None,
         EventKind::Error => EventPayload::Error {
             message: text("message"),
         },

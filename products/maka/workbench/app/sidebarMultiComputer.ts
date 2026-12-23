@@ -17,7 +17,10 @@
  * under the License.
  */
 
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentSession,
+  AgentRecallPassage,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { BrowserProject } from './browsing';
 import type { ConversationGroup, CustomGroupItem } from './conversationGroups';
 import type {
@@ -1057,12 +1060,36 @@ export async function selectBotOnRoot(input: {
   );
 }
 
-export function resolveMultiComputerTargetRoot(input: {
+type ComputerTarget = {
   computerFilter: string | null;
   activeRootId: string | null;
   localRootId: string | null;
   roots: readonly RootInfo[];
-}): string | null {
+};
+
+export function resolveSidebarSearch(input: ComputerTarget, mounted: boolean) {
+  const preferred = input.computerFilter ?? input.activeRootId;
+  const root = input.roots.find((item) => item.rootId === preferred);
+  if (root?.mirrored && !root.connected) return { kind: 'mirror' } as const;
+  const rootId = resolveMultiComputerTargetRoot(input);
+  if (!rootId) return { kind: 'unavailable' } as const;
+  if (mounted && rootId === input.activeRootId) return { kind: 'session' } as const;
+  return { kind: 'shell', rootId } as const;
+}
+
+export type RecallResult =
+  | { kind: 'title'; session: AgentSession }
+  | { kind: 'passage'; passage: AgentRecallPassage };
+
+export function recallDestination(rootId: string, result: RecallResult) {
+  const session = result.kind === 'title' ? result.session : result.passage.session;
+  const ref: ScopedSessionRef = { rootId, sessionId: session.id, kind: session.kind };
+  if (result.kind === 'title') return { ref };
+  const { anchorMessageId, anchorPosition, through } = result.passage;
+  return { ref, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
+}
+
+export function resolveMultiComputerTargetRoot(input: ComputerTarget): string | null {
   const { computerFilter, activeRootId, localRootId, roots } = input;
   const usable = (id: string | null): string | null => {
     if (!id) return null;

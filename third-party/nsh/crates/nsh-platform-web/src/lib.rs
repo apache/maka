@@ -137,6 +137,37 @@ thread_local! {
     /// The running app's persistent browser filesystem namespace (for lazy [`nsh_std_fs`]).
     #[cfg(feature = "browser-core")]
     static FS_NAMESPACE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Queued `Command::PluginBinary` frames waiting for `nsh.js` to copy them out.
+    static PLUGIN_BINARY_OUTBOX: RefCell<(
+        u32,
+        std::collections::VecDeque<u32>,
+        rustc_hash::FxHashMap<u32, Vec<u8>>,
+    )> = RefCell::new((
+        0,
+        std::collections::VecDeque::new(),
+        rustc_hash::FxHashMap::default(),
+    ));
+}
+
+const MAX_PLUGIN_BINARY_OUTBOX: usize = 256;
+
+pub(crate) fn store_plugin_binary(bytes: Vec<u8>) -> u32 {
+    PLUGIN_BINARY_OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        while outbox.2.len() >= MAX_PLUGIN_BINARY_OUTBOX {
+            if let Some(oldest) = outbox.1.pop_front() {
+                outbox.2.remove(&oldest);
+            } else {
+                outbox.2.clear();
+                break;
+            }
+        }
+        outbox.0 = outbox.0.wrapping_add(1).max(1);
+        let handle = outbox.0;
+        outbox.1.push_back(handle);
+        outbox.2.insert(handle, bytes);
+        handle
+    })
 }
 
 /// What [`ui_sets!`] gives.
@@ -1629,6 +1660,11 @@ pub extern "C" fn nsh_stop() {
     encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
+    PLUGIN_BINARY_OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        outbox.1.clear();
+        outbox.2.clear();
+    });
     PENDING_SUBMITS.with(|p| p.borrow_mut().clear());
     #[cfg(feature = "browser-core")]
     FS_NAMESPACE.with(|n| n.borrow_mut().take());
@@ -1860,6 +1896,75 @@ pub unsafe extern "C" fn nsh_event(
         return pump();
     };
     send(|app| app.control.dispatch_event(id, kind, payload))
+}
+
+/// Byte length of a queued `Command::PluginBinary` frame (`0` when absent).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_plugin_binary_len(handle: u32) -> usize {
+    PLUGIN_BINARY_OUTBOX.with(|o| o.borrow().2.get(&handle).map_or(0, Vec::len))
+}
+
+/// Copies and removes queued `Command::PluginBinary` frame `handle` into `dst`.
+///
+/// # Safety
+///
+/// `dst..dst + len` must be writable WASM memory at least as large as the frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_take_plugin_binary(handle: u32, dst: *mut u8, len: usize) -> usize {
+    let Some(frame) = PLUGIN_BINARY_OUTBOX.with(|o| {
+        let mut outbox = o.borrow_mut();
+        let frame = outbox.2.remove(&handle);
+        if frame.is_some()
+            && let Some(pos) = outbox.1.iter().position(|&h| h == handle)
+        {
+            outbox.1.remove(pos);
+        }
+        frame
+    }) else {
+        return 0;
+    };
+    let n = frame.len().min(len);
+    if n > 0 && !dst.is_null() {
+        // SAFETY: caller allocated `dst` with at least `len >= n` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), dst, n) };
+    }
+    n
+}
+
+/// Dispatches a JSON message from a `<PluginSurface>` (`SpaceBridge.postMessage`).
+///
+/// # Safety
+///
+/// `ptr..ptr + len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_event_plugin_message(id: u32, ptr: *const u8, len: usize) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    let json = unsafe { string(ptr, len) };
+    let Ok(value) = serde_json::from_str::<nsh_core::JsonValue>(&json) else {
+        return pump();
+    };
+    send(|app| {
+        app.control
+            .dispatch_event(id, EventKind::Message, EventPayload::Json(value))
+    })
+}
+
+/// Dispatches a raw binary frame from a `<PluginSurface>` (`SpaceBridge.postBinary`).
+///
+/// # Safety
+///
+/// `ptr..ptr + len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_event_plugin_binary(id: u32, ptr: *const u8, len: usize) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    let data = unsafe { bytes(ptr, len) };
+    if data.len() > nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES {
+        return pump();
+    }
+    send(|app| {
+        app.control
+            .dispatch_event(id, EventKind::Binary, EventPayload::Binary(data.to_vec()))
+    })
 }
 
 /// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:

@@ -373,36 +373,33 @@ const replyActionStyle = {
   alignItems: 'center',
 } as const;
 
-export function ReplyActions(props: {
-  bodies: readonly HistoryRow[];
-  share?: ReplyShare;
-  details: MessageDetailsAction;
-  onSelectMessages?: () => void;
-  loadBodies?: () => Promise<HistoryRow[] | undefined>;
-  limitReached: boolean;
-  onQuote: (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
-  onAskSide?: () => void;
-  fork?: { disabled: boolean; onPress: () => void };
-}) {
-  const sources = computed(() => props.bodies.filter(isQuotable));
+type QuoteMessage = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
+
+export function createReplyActions(
+  turn: () => { bodies: readonly HistoryRow[]; folded?: AgentHistoryChunk },
+  load: (
+    anchor: AgentHistoryChunk,
+    bodies: readonly HistoryRow[],
+  ) => Promise<HistoryRow[] | undefined>,
+  limitReached: () => boolean,
+  canLoad: () => boolean,
+) {
+  const sources = computed(() => turn().bodies.filter(isQuotable));
   const canQuote = () =>
     sources().length > 0 &&
-    !props.limitReached &&
-    (props.loadBodies !== undefined || sources().every(isCompleteHistoryRow));
+    !limitReached() &&
+    (turn().folded !== undefined ? canLoad() : sources().every(isCompleteHistoryRow));
   const withReply = async (action: (bodies: readonly HistoryRow[]) => void | Promise<void>) => {
     try {
-      const bodies = props.loadBodies ? await props.loadBodies() : props.bodies;
-      if (bodies?.length && bodies.every(isCompleteHistoryRow)) await action(bodies);
+      const { bodies, folded } = turn();
+      const rows = folded ? await load(folded, bodies) : bodies;
+      if (rows?.length && rows.every(isCompleteHistoryRow)) await action(rows);
     } catch (cause) {
       showToast(cause instanceof Error ? cause.message : String(cause));
     }
   };
-  const copy = createTextCopy();
-  const copyReply = () =>
-    void withReply((bodies) => copy(bodies.map((row) => row.text).join('\n\n'), tr('Copied')));
-  const quoteReply = () => {
+  const quoteReply = (onQuote: QuoteMessage) => {
     if (!canQuote()) return;
-    const onQuote = props.onQuote;
     void withReply((bodies) => {
       const rows = bodies.filter(isQuotable);
       if (rows.length)
@@ -413,6 +410,23 @@ export function ReplyActions(props: {
         );
     });
   };
+  return { sources, canQuote, withReply, quoteReply };
+}
+
+export function ReplyActions(props: {
+  details: MessageDetailsAction;
+  bodies: readonly HistoryRow[];
+  share?: ReplyShare;
+  onSelectMessages?: () => void;
+  actions: ReturnType<typeof createReplyActions>;
+  onQuote: QuoteMessage;
+  onAskSide?: () => void;
+  fork?: { disabled: boolean; onPress: () => void };
+}) {
+  const { sources, canQuote, withReply, quoteReply } = props.actions;
+  const copy = createTextCopy();
+  const copyReply = () =>
+    void withReply((bodies) => copy(bodies.map((row) => row.text).join('\n\n'), tr('Copied')));
   const items = computed(() => {
     const menu: MenuButtonItem[] = [];
     if (sources().length)
@@ -444,7 +458,7 @@ export function ReplyActions(props: {
     return menu;
   });
   const select = ({ id }: { id: string }) => {
-    if (id === 'quote') quoteReply();
+    if (id === 'quote') quoteReply(props.onQuote);
     else if (id === props.share?.id) void props.share.onSelect();
     else if (id === 'copy') copyReply();
     else if (id === 'details') props.details.onSelect();

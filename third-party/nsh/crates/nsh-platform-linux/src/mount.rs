@@ -90,6 +90,7 @@ impl Mounter {
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
         crate::selectable_view::end_batch(surface);
+        crate::native::end_batch(surface, &self.views);
         crate::view::warm_spares();
     }
 
@@ -110,9 +111,10 @@ impl Mounter {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
                     ViewKind::Image => crate::image::create(&view),
-                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
-                        crate::native::create(surface, &view)
-                    }
+                    ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::PluginSurface => crate::native::create(surface, &view),
                     _ => {}
                 }
                 self.views.insert(*id, view);
@@ -195,6 +197,7 @@ impl Mounter {
                     crate::text_input::removing(surface, view);
                     crate::selectable_view::touched(surface, view);
                     crate::input::removed(surface, view);
+                    crate::native::removing_with_views(surface, view, &self.views);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
                         self.detach(surface, view);
@@ -276,6 +279,7 @@ impl Mounter {
                         crate::shader::resized(view);
                         crate::image::resized(surface, view);
                     }
+                    ViewKind::PluginSurface => crate::native::plugin_resized(surface, view),
                     _ => {
                         crate::shader::resized(view);
                         crate::gpu::resized(surface, view);
@@ -284,7 +288,14 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
-                let was_draw_extra = view.uses_draw_extra();
+                let allocation_extra = || {
+                    if view.uses_draw_extra() {
+                        None
+                    } else {
+                        view.state().live.as_ref().and_then(|live| live.extra())
+                    }
+                };
+                let old_extra = allocation_extra();
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
                 crate::input::style_changed(view);
                 crate::transition::style_changed(surface, view, &old);
@@ -294,7 +305,7 @@ impl Mounter {
                 // Only a transform places the view anew (`size_allocate`);
                 // any other style (a hover background) only redraws it, so
                 // its siblings are not allocated again on every change.
-                let placed = was_draw_extra != view.uses_draw_extra() || {
+                let placed = old_extra != allocation_extra() || {
                     let s = &view.state().style;
                     s.transform != old.transform || s.transform_origin != old.transform_origin
                 };
@@ -632,6 +643,8 @@ impl Mounter {
             | Command::Evaluate { .. }
             | Command::CancelEvaluate { .. }
             | Command::PostMessage(_)
+            | Command::PluginMessage(_)
+            | Command::PluginBinary(_)
             | Command::Load(_)
             | Command::WebViewRequest(_)
             | Command::Seek(_)

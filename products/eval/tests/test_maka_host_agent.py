@@ -126,7 +126,6 @@ class _FakeEnvironment:
 
         self.exec_handler = None
         self.upload_error: BaseException | None = None
-        self.prepare_error: BaseException | None = None
         self.download_handler = None
 
     async def exec(
@@ -165,15 +164,15 @@ class _FakeEnvironment:
         dst = Path(target_path)
         self.downloaded_files.append((source_path, dst))
         if self.download_handler is not None:
-            self.download_handler(source_path, dst)
+            res = self.download_handler(source_path, dst)
+            if asyncio.iscoroutine(res):
+                await res
 
     def is_path_mounted(self, _container_path: PurePosixPath, _host_path: Path) -> bool:
         return self.mounted
 
     async def prepare_logs_for_host(self) -> None:
         self.prepared_logs = True
-        if self.prepare_error is not None:
-            raise self.prepare_error
 
 
 def _make_agent(logs_dir: Path, **overrides: object) -> MakaHostAgent:
@@ -306,10 +305,9 @@ class MakaHostAgentTests(unittest.TestCase):
         env.exec_handler = _exec_handler
         with self.assertRaises(asyncio.CancelledError):
             self._run_async(agent.run("task", env, _StubAgentContext()))
-        rm_calls = [c for c in env.exec_calls if "rm -f " in str(c["command"])]
-        self.assertEqual(len(rm_calls), 1)
-        self.assertEqual(rm_calls[0]["user"], "root")
-        self.assertEqual(rm_calls[0]["timeout_sec"], 5)
+        self.assertFalse(env.prepared_logs)
+        self.assertEqual(env.downloaded_files, [])
+        self._assert_request_cleaned(env)
 
     def test_run_clears_request_uploaded_after_zero_exit_and_validates_artifacts(self) -> None:
         agent = _make_agent(self.logs_dir)
@@ -445,6 +443,45 @@ class MakaHostAgentTests(unittest.TestCase):
         )
         rm_calls = [c for c in env_expired.exec_calls if "rm -f " in str(c["command"])]
         self.assertEqual(len(rm_calls), 1)
+        self.assertEqual(rm_calls[0]["user"], "root")
+        self.assertEqual(rm_calls[0]["timeout_sec"], 5)
+
+    def test_run_persists_guest_failure_without_syncing_logs(self) -> None:
+        def _exec(command: str, **_kw):
+            if command == "id -u && id -g":
+                return _ExecResult(0, "1000\n1000\n", "")
+            if "guest-run" in command:
+                return _ExecResult(42, "", "cold-start-sentinel")
+            return _ExecResult(0, "", "")
+
+        for mounted in (False, True):
+            with self.subTest(mounted=mounted):
+                logs_dir = self.logs_dir / str(mounted)
+                env = _FakeEnvironment(mounted=mounted)
+                env.exec_handler = _exec
+                with self.assertRaises(MakaInfraError) as raised:
+                    self._run_async(
+                        _make_agent(logs_dir).run("task", env, _StubAgentContext())
+                    )
+                self.assertEqual(
+                    str(raised.exception),
+                    "maka-eval guest-run exited with 42: cold-start-sentinel",
+                )
+                self.assertIsNone(raised.exception.__cause__)
+                self.assertEqual(
+                    (logs_dir / "maka" / "guest-run.stderr.log").read_text(encoding="utf-8"),
+                    "cold-start-sentinel",
+                )
+                self._assert_request_cleaned(env)
+                self.assertFalse(env.prepared_logs)
+                self.assertEqual(env.downloaded_files, [])
+
+    def _assert_request_cleaned(self, env: _FakeEnvironment) -> None:
+        [(local_req, remote_req, _payload)] = env.uploaded_files
+        self.assertFalse(local_req.exists())
+        rm_calls = [c for c in env.exec_calls if str(c["command"]).startswith("rm -f ")]
+        self.assertEqual(len(rm_calls), 1)
+        self.assertEqual(rm_calls[0]["command"], f"rm -f {remote_req}")
         self.assertEqual(rm_calls[0]["user"], "root")
         self.assertEqual(rm_calls[0]["timeout_sec"], 5)
 

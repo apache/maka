@@ -19,7 +19,7 @@
 
 import { computed, inputAction } from 'nsh';
 import { BrandIcon } from './BrandIcon';
-import type { GeneralAction, GeneralSettingsOwner, PredictionEdit } from './generalSettingsState';
+import type { GeneralSettingsOwner, PredictionEdit } from './generalSettingsState';
 import { tr } from './locale';
 import { settingsModelKey } from './settingsModels';
 import {
@@ -37,11 +37,10 @@ import {
 
 const FALLBACK_MODEL_NONE = '__none__';
 
-export function PredictionSettings(props: { owner: GeneralSettingsOwner; request: GeneralAction }) {
+export function PredictionSettings(props: { owner: GeneralSettingsOwner }) {
   const owner = props.owner;
-  const request = props.request;
   const form = owner.predictionEditor;
-  const edit = (change: PredictionEdit) => owner.editPrediction(request, change);
+  const edit = (change: PredictionEdit) => owner.editPrediction(owner.action(), change);
   const modelsByKey = computed(
     () =>
       new Map(
@@ -88,14 +87,14 @@ export function PredictionSettings(props: { owner: GeneralSettingsOwner; request
           saveLabel={tr('Save prediction settings')}
           canSave={!owner.disabled() && owner.dirty()}
           busy={owner.busy()}
-          save={inputAction(owner.save, request)}
-          cancel={inputAction(owner.cancel, request)}
+          save={inputAction(owner.save, owner.action())}
+          cancel={inputAction(owner.cancel, owner.action())}
           extra={
             <SettingsButton
               label={tr('Restore prediction defaults')}
               tone="quiet"
               disabled={owner.disabled()}
-              onPress={inputAction(owner.restorePredictions, request)}
+              onPress={inputAction(owner.restorePredictions, owner.action())}
             />
           }
         />
@@ -195,7 +194,7 @@ export function PredictionSettings(props: { owner: GeneralSettingsOwner; request
           disabled={owner.disabled()}
           change={(value) =>
             value === 'default'
-              ? owner.restorePredictionPrompt(request)
+              ? owner.restorePredictionPrompt(owner.action())
               : edit({ field: 'prompt', value: form()?.prompt ?? '' })
           }
         />

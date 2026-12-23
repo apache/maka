@@ -1062,6 +1062,36 @@ fn resize_cursors_keep_their_shapes() {
 }
 
 #[test]
+fn transition_shorthand_obeys_motion_reduce_and_last_match() {
+    for classes in [
+        "[transition:none] duration-200",
+        "duration-200 [transition:none]",
+    ] {
+        assert_eq!(styled(classes).view.transitions().count(), 0);
+    }
+    let classes = "[transition:all_250ms,opacity_150ms_ease-out] motion-reduce:transition-none";
+    let normal = styled(classes);
+    let tracks = normal.view.transitions().collect::<Vec<_>>();
+    assert_eq!(tracks.len(), 2);
+    assert!(!tracks[0].properties.has(crate::TransitionProps::OPACITY));
+    assert_eq!(tracks[1].duration, 150.0);
+    let exit = styled("[transition:opacity_150ms,transform_250ms] duration-100");
+    assert_eq!(
+        exit.view
+            .transitions()
+            .map(|t| t.duration)
+            .collect::<Vec<_>>(),
+        [100.0, 100.0]
+    );
+    let env = ClassEnvironment {
+        reduce_motion: true,
+        ..Default::default()
+    };
+    let (reduced, _) = styled_with(classes, env, (800.0, 600.0), 0);
+    assert_eq!(reduced.view.transitions().count(), 0);
+}
+
+#[test]
 fn transitions_and_animations() {
     let s = styled("transition-colors duration-300 ease-out delay-75");
     let t = s.view.transition.unwrap();
@@ -1223,25 +1253,16 @@ fn arbitrary_transition_properties() {
         TransitionProps(TransitionProps::TRANSFORM | TransitionProps::SHADOW)
     );
 
-    // `none` or non-animatable properties clear the transition.
-    assert!(
-        styled("transition-all transition-[none]")
-            .view
-            .transition
-            .is_none()
-    );
-    assert!(
-        styled("transition-all transition-[pointer-events]")
-            .view
-            .transition
-            .is_none()
-    );
-    assert!(
-        styled("transition-[transform,box-shadow] transition-none")
-            .view
-            .transition
-            .is_none()
-    );
+    // Explicit `none` must survive later timing overrides.
+    for classes in [
+        "transition-all transition-[none]",
+        "transition-all transition-[pointer-events]",
+        "transition-[transform,box-shadow] transition-none",
+    ] {
+        let view = styled(classes).view;
+        assert_eq!(view.transition.unwrap().properties, TransitionProps(0));
+        assert!(view.transitions().next().is_none());
+    }
 
     for unknown in [
         "transition-[]",

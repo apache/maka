@@ -706,13 +706,11 @@ fn session_is_eligible_for_freeze(
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND (a.pending=1 OR a.cleanup_pending=1)))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_approvals a WHERE a.run=r.run AND a.pending=1))
-                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1 AND NOT (json_extract(b.body,'$.reason.kind')='external_effect_unknown' AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=b.run AND e.task=json_extract(b.body,'$.reason.task') AND e.operation=json_extract(b.body,'$.reason.operation') AND json_extract(e.body,'$.admitted')=0))))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1))
-                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1 AND json_extract(e.body,'$.admitted')=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_external_steering s WHERE s.run=r.run AND s.admitted_fact IS NULL))
-                OR EXISTS(SELECT 1 FROM agent_cells cell WHERE cell.session=?1 AND cell.pending=1)
+                OR EXISTS(SELECT 1 FROM agent_cells cell LEFT JOIN agent_runs r ON r.run=cell.run WHERE cell.session=?1 AND cell.pending=1 AND (cell.run IS NULL OR r.run IS NULL OR r.owner<>?2 OR r.local=0))
                 OR EXISTS(SELECT 1 FROM agent_cell_notifications n WHERE n.session=?1 AND n.consumed_step IS NULL)
-                OR EXISTS(SELECT 1 FROM agent_interaction_pending p JOIN agent_interaction_requests req ON req.request=p.request WHERE req.session=?1)
+                OR EXISTS(SELECT 1 FROM agent_interaction_pending p JOIN agent_interaction_requests req ON req.request=p.request JOIN agent_runs r ON r.run=req.run WHERE req.session=?1 AND r.terminal IS NULL)
                 OR EXISTS(
                     SELECT 1 FROM agent_continuation_successors cs
                     JOIN agent_run_specs src ON src.run = cs.source_run
@@ -722,7 +720,37 @@ fn session_is_eligible_for_freeze(
                 )",
         )?
         .query_row(params![session, owner_json], |r| r.get(0))?;
-    Ok(!blocked)
+    if blocked {
+        return Ok(false);
+    }
+    // Unary + on r.owner keeps SQLite on agent_runs_session(session) instead of scanning agent_runs_due(owner).
+    let mut pending_runs = c.prepare_cached(
+        "SELECT r.run FROM agent_runs r
+         WHERE +r.owner=?2 AND r.session=?1
+           AND EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1
+               AND NOT (json_extract(b.body,'$.reason.kind')='external_effect_unknown'
+                   AND EXISTS(SELECT 1 FROM agent_external_effects e
+                       WHERE e.run=b.run AND e.task=json_extract(b.body,'$.reason.task')
+                         AND e.operation=json_extract(b.body,'$.reason.operation')
+                         AND json_extract(e.body,'$.admitted')=0)))
+         UNION
+         SELECT r.run FROM agent_runs r
+         WHERE +r.owner=?2 AND r.session=?1
+           AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1 AND json_extract(e.body,'$.admitted')=1)
+         UNION
+         SELECT cell.run FROM agent_cells cell
+         JOIN agent_runs r ON r.run=cell.run
+         WHERE cell.session=?1 AND cell.pending=1 AND r.owner=?2 AND r.local=1",
+    )?;
+    let mut rows = pending_runs.query(params![session, owner_json])?;
+    while let Some(row) = rows.next()? {
+        let run: maka_agent_facts::durable::RunId =
+            serde_json::from_value(serde_json::Value::String(row.get(0)?))?;
+        if !crate::sql::load(c, run, &[], false)?.settled_for_cold_archive() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct BlobCollector {

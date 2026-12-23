@@ -861,12 +861,14 @@ impl Store {
     pub async fn missing_external_returns(
         &self,
         spec: &RunSpec,
+        scope: crate::external_effects::MissingReturnScope,
     ) -> Result<Vec<crate::external_effects::MissingReturn>, StoreError> {
         self.data
             .query(crate::external_effects::MissingReturns {
                 owner: spec.owner.clone(),
                 session: spec.session_id.clone(),
                 binding: spec.permission_basis.binding.id,
+                scope,
             })
             .await
     }

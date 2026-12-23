@@ -16,6 +16,9 @@ mod hit;
 #[allow(dead_code)]
 mod wrap;
 
+#[path = "../../src/encode/motion.rs"]
+mod motion;
+
 #[path = "../../src/encode/input.rs"]
 mod input;
 

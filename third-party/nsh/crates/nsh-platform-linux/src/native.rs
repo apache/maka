@@ -336,6 +336,8 @@ enum Host {
     /// A web view's placeholder (kept by the view).
     #[cfg(not(feature = "webview"))]
     Web,
+    /// An isolated `<PluginSurface>` sub-surface.
+    PluginSurface(crate::plugin_surface::PluginSurfaceHost),
     /// A registered component; `None` until named, or when unknown.
     Component(Option<Box<dyn NativeComponent>>),
 }
@@ -370,6 +372,9 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             label.set_can_target(false);
             fill(view, label.upcast_ref());
             Host::Web
+        }
+        ViewKind::PluginSurface => {
+            Host::PluginSurface(crate::plugin_surface::PluginSurfaceHost::new(surface, view))
         }
         _ => Host::Component(None),
     };
@@ -423,6 +428,9 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         // Nothing to configure on the placeholder.
         #[cfg(not(feature = "webview"))]
         (Some(Host::Web), NativeProps::WebView(_)) => {}
+        (Some(Host::PluginSurface(plugin)), NativeProps::PluginSurface(p)) => {
+            plugin.set(p, view.state().frame.size);
+        }
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -474,6 +482,26 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         Command::CaptureFrame { request, time } => {
             if let Some(Host::Video(video)) = surface.native.hosts.borrow().get(&view.id()) {
                 video.capture_frame(request, *time);
+            }
+        }
+        Command::PluginMessage(data) => {
+            if let Some(Host::PluginSurface(plugin)) =
+                surface.native.hosts.borrow_mut().get_mut(&view.id())
+            {
+                if is_plugin_attached(view) {
+                    plugin.reconcile(true, view.state().frame.size);
+                }
+                plugin.send_message(data.clone());
+            }
+        }
+        Command::PluginBinary(bytes) => {
+            if let Some(Host::PluginSurface(plugin)) =
+                surface.native.hosts.borrow_mut().get_mut(&view.id())
+            {
+                if is_plugin_attached(view) {
+                    plugin.reconcile(true, view.state().frame.size);
+                }
+                plugin.send_binary(bytes.clone());
             }
         }
         Command::Native { name, args } => {
@@ -842,8 +870,83 @@ fn put_component(surface: &Surface, id: NodeId, component: Box<dyn NativeCompone
     }
 }
 
+pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform::Environment) {
+    for host in surface.native.hosts.borrow().values() {
+        if let Host::PluginSurface(plugin) = host {
+            plugin.sync_environment(env);
+        }
+    }
+}
+
+pub(crate) fn sync_plugin_tokens(surface: &Surface, tokens: Option<nsh_engine::Tokens>) {
+    for host in surface.native.hosts.borrow().values() {
+        if let Host::PluginSurface(plugin) = host {
+            plugin.sync_tokens(tokens.clone());
+        }
+    }
+}
+
+fn is_plugin_attached(view: &NshView) -> bool {
+    let mut at: Option<gtk::Widget> = Some(view.clone().upcast());
+    while let Some(w) = at {
+        if let Ok(v) = w.clone().downcast::<NshView>() {
+            if v.state().live.as_ref().is_some_and(|l| l.dying()) {
+                return false;
+            }
+            if v.id() == nsh_core::ROOT_ID {
+                return true;
+            }
+            if v.kind() == ViewKind::Modal {
+                return v.root().is_some() || v.parent().is_some();
+            }
+        }
+        at = w.parent();
+    }
+    false
+}
+
+pub(crate) fn removing_with_views(
+    surface: &Surface,
+    view: &NshView,
+    views: &rustc_hash::FxHashMap<NodeId, NshView>,
+) {
+    let ancestor: &gtk::Widget = view.upcast_ref();
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host {
+            let in_subtree = id == view.id()
+                || views
+                    .get(&id)
+                    .is_some_and(|child| child.is_ancestor(ancestor))
+                || plugin.widget().is_ancestor(ancestor);
+            if in_subtree {
+                plugin.detach();
+            }
+        }
+    }
+}
+
+pub(crate) fn end_batch(surface: &Surface, views: &rustc_hash::FxHashMap<NodeId, NshView>) {
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host {
+            let view = views.get(&id);
+            let attached = view.is_some_and(is_plugin_attached);
+            let size = view.map(|v| v.state().frame.size).unwrap_or_default();
+            plugin.reconcile(attached, size);
+        }
+    }
+}
+
+pub(crate) fn plugin_resized(surface: &Surface, view: &NshView) {
+    if let Some(Host::PluginSurface(plugin)) = surface.native.hosts.borrow_mut().get_mut(&view.id())
+    {
+        plugin.resized(view.state().frame.size);
+    }
+}
+
 /// Hosts `widget` in `view`, filling it at every frame.
-fn fill(view: &NshView, widget: &gtk::Widget) {
+pub(crate) fn fill(view: &NshView, widget: &gtk::Widget) {
     host(view, widget, false);
 }
 

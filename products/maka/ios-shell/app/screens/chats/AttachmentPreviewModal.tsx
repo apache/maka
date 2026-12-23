@@ -42,7 +42,9 @@ import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, useLiquidGlass, Icon } from '../../ui';
+import { PreviewSession } from '../../state/previewSession';
 import { sizeLabel } from './AttachmentStrip';
+import { PreviewImage } from './PreviewImage';
 
 function previewGlass(interactive = false) {
   if (useLiquidGlass()) return glassSurfaceStyle(22, { interactive });
@@ -56,6 +58,7 @@ function previewGlass(interactive = false) {
 type PreviewProps = {
   preview: AttachmentPreview;
   onRemove?: () => void;
+  markup?: (file: File) => boolean;
   draftAction?: { issue?: string; add(): void };
 };
 
@@ -91,33 +94,39 @@ export function AttachmentPreviewModal(props: PreviewProps) {
   );
 }
 
-export function createPreviewActions(
+function createPreviewActions(
   url: () => string | null,
   openDocument: () => ReturnType<typeof iosAttachments.documentPreview>,
+  markup: () => PreviewProps['markup'],
 ) {
-  const document = signal<ReturnType<typeof iosAttachments.documentPreview>>(null);
+  const document = signal<PreviewSession<
+    NonNullable<ReturnType<typeof iosAttachments.documentPreview>>
+  > | null>(null);
   const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
   const sharing = () => action() === 'share' || action() === 'preview';
   const quickLook = async (source: string) => {
-    const handle = document();
-    if (!handle || source !== url() || sharing()) return;
+    const opening = document();
+    if (!opening || source !== url() || sharing()) return;
+    const addCopy = markup();
     action.set('preview');
     try {
-      await handle.present(source);
-      if (document() === handle) action.set(null);
+      const result = await opening.present(source, url, opening.handle.present(source), addCopy);
+      if (document() !== opening || result === undefined) return;
+      action.set(result);
     } catch (cause) {
-      if (document() !== handle) return;
+      if (document() !== opening) return;
       console.warn('Could not preview document', cause);
       action.set('previewFailed');
     }
   };
   effect(() => {
     const handle = openDocument();
-    document.set(handle);
+    const session = handle ? new PreviewSession(handle) : null;
+    document.set(session);
     action.update((current) => (current === 'share' ? current : null));
     cleanup(() => {
       document.set(null);
-      handle?.dispose();
+      session?.dispose();
     });
   });
   return { document, action, sharing, quickLook };
@@ -142,11 +151,15 @@ function PreviewBody(
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
   };
-  const { document, action, sharing, quickLook } = createPreviewActions(url, () => {
-    const state = props.preview.state();
-    if (state?.kind !== 'ready' || image() || video()) return null;
-    return iosAttachments.documentPreview(state.request.info.mimeType, state.request.info.name);
-  });
+  const { document, action, sharing, quickLook } = createPreviewActions(
+    url,
+    () => {
+      const state = props.preview.state();
+      if (state?.kind !== 'ready' || video()) return null;
+      return iosAttachments.documentPreview(state.request.info.mimeType, state.request.info.name);
+    },
+    () => props.markup,
+  );
   const shareFailed = () => action() === 'shareFailed';
   const addToDraft = (source: string | null) => {
     if (source && source === url() && !sharing()) props.draftAction?.add();
@@ -314,7 +327,7 @@ function PreviewBody(
                 scrollbar={false}
                 style={{ flex: 1 }}
               >
-                <Image
+                <PreviewImage
                   testID="chat-image-preview"
                   sharedElement={zoomSource(props.preview)}
                   src={file()}
@@ -447,6 +460,19 @@ function PreviewBody(
               {tr('Could not share attachment')}
             </Text>
           </If>
+          <If when={image() && action() === 'previewFailed'}>
+            <Text style={{ ...type.footnote, color: token('image-viewer-destructive') }}>
+              {tr('Could not add marked-up copy')}
+            </Text>
+          </If>
+          <If when={image() && document() && props.markup}>
+            <PreviewAction
+              icon="compose"
+              label={tr('Mark up a copy')}
+              disabled={sharing()}
+              onPress={inputAction(quickLook, url()!)}
+            />
+          </If>
           <If when={props.draftAction}>
             {(draft) => (
               <PreviewAction
@@ -471,7 +497,7 @@ function PreviewBody(
 
 function PreviewAction(props: {
   label: string;
-  icon: 'plus' | 'share';
+  icon: 'plus' | 'share' | 'compose';
   disabled: boolean;
   onPress: () => void;
 }) {

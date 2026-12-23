@@ -5157,6 +5157,26 @@ export interface PopoverProps extends ComponentHostProps {
 /** Content anchored to a trigger, shown on top of everything in its root view (the surface, or the dialog it is in) whatever clips the trigger: pressing the trigger toggles it, a press outside, Escape and the Android back button close it. It goes on the `placement` side of the trigger, on the other side when only that one has room, kept inside the safe area, and follows the trigger as it scrolls. It looks like nothing: style the popup with `popupClass` / `popupStyle` and the content as you like; its entrance and exit are the app's `transition` classes between the popup's look and its starting and ending looks (`popupStartingClass`, `popupEndingClass`). */
 export declare const Popover: ((props: PopoverProps) => JSX.Element);
 
+export interface PresenceProps extends ComponentHostProps {
+  /** Show the children. Reopening during exit keeps the same children. */
+  when: boolean;
+  /** Classes for the first frame. */
+  startingClass?: string | null;
+  /** Inline style for the first frame. */
+  startingStyle?: StyleProp<ViewStyle>;
+  /** Classes applied while exiting. Without an ending look removal is immediate. */
+  endingClass?: string | null;
+  /** Inline style applied while exiting. */
+  endingStyle?: StyleProp<ViewStyle>;
+  /** Created on entry and released after exit. */
+  children?: JSX.Element;
+  /** The children have been removed. */
+  onClose?: () => void;
+}
+
+/** Mount children while `when` is true. Put the transition on this view. The starting and ending looks override its regular classes and style. Reduced motion skips both looks. */
+export declare const Presence: ((props: PresenceProps) => JSX.Element);
+
 export interface ProgressProps extends Omit<ComponentHostProps, "accessibilityLabel"> {
   /** How far the work is, as a percentage from 0 to 100 (clamped). The app owns the value; the indicator is that share of the track's width, and screen readers say it. */
   value?: number;
@@ -7419,7 +7439,7 @@ export interface DialogProps extends DialogHostProps {
   onClose?: () => void;
   /** The user tried to close it (Escape, back, a backdrop press, a swipe
    * down), whether or not a `closeOn*` flag let it close. */
-  onCancel?: () => void;
+  onCancel?: (event: { reason: DialogChangeReason }) => void;
   /** The user closed it (the `closeOn*` flag of what they did let it
    * close): it closes whatever `open` says, so keep `open` in sync (set it
    * to false here); while `open` stays true it stays closed, and it opens
