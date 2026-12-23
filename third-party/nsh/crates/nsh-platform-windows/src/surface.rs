@@ -389,7 +389,9 @@ pub(crate) struct Surface {
     /// A [`Surface::stop`] arrived while `mounter` or `nav` was borrowed and
     /// was deferred to [`Self::ui_thread`].
     stop_deferred: Cell<bool>,
-    /// The window drawn into (shared with the engine's sink).
+    pub(crate) portal: std::cell::OnceCell<crate::compose::Portal>,
+    /// The engine sink and frame scheduler post to this HWND. A portal
+    /// uses a message-only HWND so it has no Win32 airspace.
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
     /// Pixels per point.
     scale: Cell<f32>,
@@ -591,6 +593,7 @@ impl Surface {
             draining: Cell::new(false),
             drain_deferred: Cell::new(false),
             stop_deferred: Cell::new(false),
+            portal: Default::default(),
             hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
             scale: Cell::new(1.0),
             pixels: Cell::new((0, 0)),
@@ -842,9 +845,23 @@ impl Surface {
         *self.backdrop_places.borrow_mut() = placed;
     }
 
-    /// The window it draws into (invalid before it has one).
+    /// The window receiving engine and frame messages (invalid before attachment).
     pub(crate) fn hwnd(&self) -> HWND {
         HWND(self.hwnd.load(Ordering::Acquire) as *mut _)
+    }
+
+    pub(crate) fn display_hwnd(&self) -> HWND {
+        self.portal
+            .get()
+            .map_or_else(|| self.hwnd(), crate::compose::Portal::owner)
+    }
+
+    pub(crate) fn placed(&self) -> bool {
+        self.portal.get().is_none_or(|p| p.placement().is_some())
+    }
+
+    pub(crate) fn paintable(&self) -> bool {
+        self.placed() && crate::window::is_paintable(self.display_hwnd())
     }
 
     /// Attaches the surface to its window.
@@ -983,7 +1000,7 @@ impl Surface {
         crate::image::set_assets(self, config.assets.clone());
         // The main window's state and the displays are known from the
         // first frame on (an embedded surface's window is the host's).
-        let top_level = crate::window_state::top_level(self.hwnd());
+        let top_level = self.portal.get().is_none() && crate::window_state::top_level(self.hwnd());
         if top_level {
             crate::window_state::report_main(self);
         }
@@ -1510,8 +1527,7 @@ impl Surface {
             self.repaint.set(true);
             return;
         }
-        let hwnd = self.hwnd();
-        if !crate::window::is_paintable(hwnd) {
+        if !self.paintable() {
             return;
         }
         refill_retry_budget(&self.retry_count, &self.retry_armed);
@@ -1523,12 +1539,31 @@ impl Surface {
             self.repaint.set(true);
             return;
         }
-        let hwnd = self.hwnd();
-        if !crate::window::is_paintable(hwnd) {
+        if !self.paintable() {
             return;
         }
         if !self.invalid.replace(true) {
-            crate::window::invalidate(hwnd);
+            if self.portal.get().is_some() {
+                // Message-only windows never receive WM_PAINT.
+                self.post_paint();
+            } else {
+                crate::window::invalidate(self.hwnd());
+            }
+        }
+    }
+
+    fn post_paint(&self) {
+        // SAFETY: the surface owns this dispatcher on the UI thread.
+        if let Err(err) = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(self.hwnd()),
+                crate::window::WM_NSH_PAINT,
+                Default::default(),
+                Default::default(),
+            )
+        } {
+            self.invalid.set(false);
+            log::error!("cannot request paint: {err}");
         }
     }
 
@@ -1568,7 +1603,7 @@ impl Surface {
 
     /// Whether any window of this surface is visible and not minimized.
     pub(crate) fn has_paintable_window(&self) -> bool {
-        crate::window::is_paintable(self.hwnd()) || crate::app_window::any_paintable(self)
+        self.paintable() || crate::app_window::any_paintable(self)
     }
 
     /// Whether this surface or any of its app windows is mid-frame.
@@ -1581,20 +1616,24 @@ impl Surface {
     /// caret blink timer, and trims thread-local Direct2D/DXGI resources once
     /// no window on this thread is paintable or mid-frame.
     pub(crate) fn visibility_changed(self: &Rc<Self>) {
-        let hwnd = self.hwnd();
-        let paintable = crate::window::is_paintable(hwnd);
+        let paintable = self.paintable();
         // Treat an actively borrowed/painting swap as resident so a hide
         // arriving mid-frame still queues `pending_release` instead of leaking
         // the swap chain once the frame exits.
         let may_have_swap = self.painting.get()
             || self.retry_armed.get()
             || self.swap.try_borrow().map_or(true, |s| s.is_some());
-        if !paintable && may_have_swap {
+        if !paintable && (may_have_swap || (self.portal.get().is_some() && self.invalid.get())) {
             self.release_surface();
         } else if paintable && !may_have_swap {
             self.request_paint();
         }
         crate::app_window::sync_visibility(self);
+        for plugin in crate::native::plugins(self) {
+            if let Some(child) = plugin.child() {
+                child.visibility_changed();
+            }
+        }
         crate::text_input::update_blink();
         // Re-evaluate hidden shaders whenever visibility, uncloak, session, or
         // display state changes — a shell-uncloaked window still holds its
@@ -1650,7 +1689,7 @@ impl Surface {
             };
         }
         self.retry_armed.set(false);
-        if crate::window::is_paintable(hwnd) {
+        if self.paintable() {
             self.paint();
         } else {
             self.retry_count.set(0);
@@ -1686,7 +1725,7 @@ impl Surface {
             result
         };
         let hwnd = self.hwnd();
-        if self.pending_release.replace(false) && !crate::window::is_paintable(hwnd) {
+        if self.pending_release.replace(false) && !self.paintable() {
             self.release_surface();
             self.visibility_changed();
             return;
@@ -1694,31 +1733,21 @@ impl Surface {
         match result {
             crate::render::FrameResult::Done => {
                 cancel_retry(hwnd, &self.retry_count, &self.retry_armed);
-                if self.repaint.replace(false) && crate::window::is_paintable(hwnd) {
+                if self.repaint.replace(false) && self.paintable() {
                     // What changed while the frame was drawn (a text field's text
                     // services laying out as they draw) is drawn by the next one.
                     self.invalid.set(true);
-                    if !hwnd.is_invalid() {
-                        // SAFETY: a plain call on a window of this thread.
-                        let _ = unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                Some(hwnd),
-                                crate::window::WM_NSH_PAINT,
-                                windows::Win32::Foundation::WPARAM(0),
-                                windows::Win32::Foundation::LPARAM(0),
-                            )
-                        };
-                    }
+                    self.post_paint();
                 }
             }
             crate::render::FrameResult::Deferred => {
                 cancel_retry(hwnd, &self.retry_count, &self.retry_armed);
-                if crate::window::is_paintable(hwnd) && self.swap.borrow().is_some() {
+                if self.paintable() && self.swap.borrow().is_some() {
                     self.invalid.set(true);
                 }
             }
             crate::render::FrameResult::Retry => {
-                if crate::window::is_paintable(hwnd)
+                if self.paintable()
                     && !schedule_retry(hwnd, &self.retry_count, &self.retry_armed, &self.invalid)
                 {
                     log::warn!("swap-chain retry budget exhausted for main window");
@@ -1741,7 +1770,7 @@ impl Surface {
         drawn: Vec<(Rc<dyn Hosted>, RECT)>,
         redrawn: Option<&[RECT]>,
     ) {
-        items_placed(self.hwnd(), &self.placed, drawn, redrawn);
+        items_placed(self.display_hwnd(), &self.placed, drawn, redrawn);
     }
 
     /// The window is see-through where the app draws nothing: it is shown
@@ -1750,13 +1779,14 @@ impl Surface {
     /// host's before its app's `window` options came, or after they
     /// dropped the backdrop) draws on its opaque background.
     pub(crate) fn transparent(&self) -> bool {
-        self.base.borrow().is_some()
-            && crate::window::shell(self.hwnd()).is_none_or(|shell| {
-                let attrs = shell.attrs();
-                attrs.transparent
-                    || crate::shell::system_backdrop(attrs.backdrop)
-                        != nsh_core::desktop::Backdrop::None
-            })
+        self.portal.get().is_some()
+            || self.base.borrow().is_some()
+                && crate::window::shell(self.hwnd()).is_none_or(|shell| {
+                    let attrs = shell.attrs();
+                    attrs.transparent
+                        || crate::shell::system_backdrop(attrs.backdrop)
+                            != nsh_core::desktop::Backdrop::None
+                })
     }
 
     /// The window's composition, if it has web views or composed components.
@@ -1766,7 +1796,6 @@ impl Surface {
 
     /// The window's composition, made for a web view or a composed component
     /// if there is none.
-    #[cfg_attr(not(feature = "webview"), allow(dead_code))]
     pub(crate) fn compose(&self) -> windows::core::Result<Rc<crate::compose::Composition>> {
         if let Some(c) = self.composition() {
             return Ok(c);
@@ -1796,7 +1825,13 @@ impl Surface {
         composed: Vec<crate::render::Composed>,
         layers: &[usize],
     ) {
-        composed_placed(self.hwnd(), &self.composed, composition, composed, layers);
+        composed_placed(
+            self.display_hwnd(),
+            &self.composed,
+            composition,
+            composed,
+            layers,
+        );
     }
 
     /// Applies what the engine sent (`WM_NSH_WAKE`).
@@ -3924,6 +3959,16 @@ mod tests {
         hwnd: HWND,
         composition: Option<&crate::compose::Composition>,
     ) -> Option<(Vec<u8>, u32, u32)> {
+        capture_when(hwnd, composition, |rgba, w, h| {
+            is_blue(sample_rgb(rgba, w, w / 10, h / 10))
+        })
+    }
+
+    fn capture_when(
+        hwnd: HWND,
+        composition: Option<&crate::compose::Composition>,
+        ready: impl Fn(&[u8], u32, u32) -> bool,
+    ) -> Option<(Vec<u8>, u32, u32)> {
         use windows::Win32::Graphics::Dwm::DwmFlush;
 
         if let Some(c) = composition {
@@ -3944,8 +3989,7 @@ mod tests {
             let captured = capture_window_rgba(hwnd);
             match captured {
                 Ok((rgba, w, h)) => {
-                    let corner = sample_rgb(&rgba, w, w / 10, h / 10);
-                    if is_blue(corner) || std::time::Instant::now() >= deadline {
+                    if ready(&rgba, w, h) || std::time::Instant::now() >= deadline {
                         return Some((rgba, w, h));
                     }
                 }
@@ -4166,6 +4210,262 @@ mod tests {
                 "restored main window expected painted blue frame, got RGB {center:?}"
             );
         }
+    }
+
+    #[test]
+    fn plugin_surface_composes_below_overlay_and_routes_input() {
+        use nsh_core::{Color, InputConfig, NativeProps, PluginSurfaceProps, ViewKind};
+
+        use crate::geom::rect;
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH plugin composition", (320, 200), None, false)
+                .unwrap(),
+        );
+        let hwnd = window.0;
+        let (w, h) = surface.size();
+        let viewport = rect(12.0, 8.0, w * 0.75 - 12.0, h - 16.0);
+        surface.root.state_mut().style.background_color = Color::rgba(20, 220, 30, 255);
+        let insert = |child| MountItem::Insert {
+            parent: ROOT_ID,
+            child,
+            before: None,
+        };
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::PluginSurface,
+                },
+                insert(2),
+                MountItem::Frame {
+                    id: 2,
+                    frame: viewport,
+                },
+                MountItem::NativeProps {
+                    id: 2,
+                    props: NativeProps::PluginSurface(Box::new(PluginSurfaceProps {
+                        source: Some(String::new()),
+                        ..Default::default()
+                    })),
+                },
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::View,
+                },
+                insert(4),
+                MountItem::Frame {
+                    id: 4,
+                    frame: rect(w * 0.25, h * 0.25, w * 0.5, h * 0.5),
+                },
+            ],
+        });
+        let overlay = surface.view(4).unwrap();
+        overlay.state_mut().style.background_color = Color::rgba(235, 30, 30, 255);
+        overlay.state_mut().events.set(EventKind::Press, true);
+        surface.record_events();
+        let child = crate::native::plugin_child(&surface, &surface.view(2).unwrap()).unwrap();
+        let dispatcher = child.hwnd();
+        child.root.state_mut().style.background_color = Color::rgba(20, 40, 230, 255);
+        let field = rect(0.0, h * 0.5 - 28.0, viewport.size.width.0, 40.0);
+        child.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 6,
+                    kind: ViewKind::Input,
+                },
+                insert(6),
+                MountItem::Frame {
+                    id: 6,
+                    frame: field,
+                },
+                MountItem::Input {
+                    id: 6,
+                    config: Box::new(InputConfig::default()),
+                },
+                MountItem::InputContent {
+                    id: 6,
+                    content: rect(0.0, 0.0, viewport.size.width.0, 40.0),
+                },
+            ],
+        });
+        let input = child.view(6).unwrap();
+        input.state_mut().events.set(EventKind::Wheel, true);
+        overlay.state_mut().events.set(EventKind::Wheel, true);
+        child.record_events();
+        // SAFETY: these handles belong to this test thread.
+        unsafe {
+            assert!(!IsChild(hwnd, dispatcher).as_bool());
+            SetWindowPos(
+                hwnd,
+                None,
+                80,
+                80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        type Rgb = (u8, u8, u8);
+        let check_frame = |expected: fn(Rgb, Rgb, Rgb) -> bool| {
+            pump();
+            let samples = |rgba: &[u8], w, h| {
+                (
+                    sample_rgb(rgba, w, w / 10, h / 10),
+                    sample_rgb(rgba, w, w / 2, h / 2),
+                    sample_rgb(rgba, w, w * 9 / 10, h / 2),
+                )
+            };
+            // Holding a strong composition reference across Remove would
+            // keep the last overlay layer alive and mask stale base pixels.
+            if let Some((rgba, w, h)) =
+                capture_when(hwnd, surface.composition().as_deref(), |rgba, w, h| {
+                    let (corner, center, side) = samples(rgba, w, h);
+                    expected(corner, center, side)
+                })
+            {
+                let (corner, center, side) = samples(&rgba, w, h);
+                assert!(
+                    expected(corner, center, side),
+                    "corner={corner:?} center={center:?} side={side:?}"
+                );
+            }
+        };
+        check_frame(|corner, center, _| is_blue(corner) && is_red(center));
+        let type_char = |ch: char| {
+            // SAFETY: dispatch a UTF-16 unit to the actual host window.
+            unsafe { SendMessageW(hwnd, WM_CHAR, Some(WPARAM(ch as usize)), None) };
+        };
+        let exposed = (32.0, h * 0.5);
+        let covered = (w * 0.5, h * 0.5);
+        let wheel = |(x, y)| {
+            crate::input::wheel(
+                &surface,
+                crate::input::WheelEvent {
+                    x,
+                    y,
+                    dx: 0.0,
+                    dy: 48.0,
+                    precise: false,
+                    modifiers: Default::default(),
+                    time: surface.clock(),
+                },
+            )
+        };
+        wheel(exposed);
+        wheel(covered);
+        assert!(child.take_events().iter().any(|(id, _, payload)| {
+            matches!(payload, EventPayload::Wheel(event) if *id == 6 && event.page_position.x == Points(20.0))
+        }));
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(id, kind, _)| *id == 4 && *kind == EventKind::Wheel)
+        );
+        crate::window::click(&surface, exposed, exposed);
+        type_char('字');
+        assert_eq!(crate::text_input::text_for_test(&input), "字");
+        // SAFETY: exercise the host's actual window procedure on this UI thread.
+        unsafe { SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, None, None) };
+        assert!(crate::text_input::composing_focused(&child));
+        let (_, log) = crate::text_input::with_ime_reply_for_test(
+            |child, owner| {
+                // SAFETY: synchronous IME replies to the window being notified.
+                unsafe { SendMessageW(owner, WM_IME_ENDCOMPOSITION, None, None) };
+                assert!(!crate::text_input::composing_focused(child));
+                // SAFETY: the result is one UTF-16 unit.
+                unsafe { SendMessageW(owner, WM_CHAR, Some(WPARAM('文' as usize)), None) };
+            },
+            || crate::window::click(&surface, covered, covered),
+        );
+        assert_eq!(
+            log,
+            vec![(hwnd, windows::Win32::UI::Input::Ime::CPS_COMPLETE)]
+        );
+        assert_eq!(crate::text_input::text_for_test(&input), "字文");
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(id, kind, _)| *id == 4 && *kind == EventKind::Press)
+        );
+        type_char('x');
+        assert_eq!(crate::text_input::text_for_test(&input), "字文");
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 4,
+                frame: rect(w * 0.82, h * 0.25, w * 0.16, h * 0.5),
+            }],
+        });
+        check_frame(|corner, center, side| is_blue(corner) && is_blue(center) && is_red(side));
+        crate::window::click(&surface, covered, covered);
+        assert_eq!(crate::text_input::focused(&child), Some(input.clone()));
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 8,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::ModalConfig {
+                    id: 8,
+                    config: nsh_core::ModalConfig {
+                        animation: nsh_core::ModalAnimation::None,
+                        ..Default::default()
+                    },
+                },
+                insert(8),
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 8,
+                    child: 10,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 10,
+                    frame: rect(w * 0.4, h * 0.4, w * 0.2, h * 0.2),
+                },
+            ],
+        });
+        let scrim = surface.view(8).unwrap();
+        scrim.state_mut().style.background_color = Color::rgba(0, 0, 0, 128);
+        let button = surface.view(10).unwrap();
+        button.state_mut().style.background_color = Color::rgba(235, 30, 30, 255);
+        button.state_mut().events.set(EventKind::Press, true);
+        scrim.changed();
+        check_frame(|(r, g, b), center, _| {
+            r < 35 && g < 45 && (100..=130).contains(&b) && is_red(center)
+        });
+        type_char('y');
+        crate::window::click(&surface, covered, covered);
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(id, kind, _)| *id == 10 && *kind == EventKind::Press)
+        );
+        assert_eq!(crate::text_input::text_for_test(&input), "字文");
+        assert!(crate::text_input::focused(&child).is_none());
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Remove { id: 8 }],
+        });
+        check_frame(|corner, center, side| is_blue(corner) && is_blue(center) && is_red(side));
+        let weak = Rc::downgrade(&child);
+        drop(child);
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Remove { id: 2 }],
+        });
+        // SAFETY: querying the handle the removed plugin owned.
+        assert!(!unsafe { IsWindow(Some(dispatcher)) }.as_bool());
+        assert!(weak.upgrade().is_none());
+        assert!(surface.composition().is_none());
+        check_frame(|_, (r, g, b), side| r <= 60 && g >= 180 && b <= 60 && is_red(side));
     }
 
     #[test]

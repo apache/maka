@@ -747,7 +747,7 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), NativeProps::WebView(p)) => web.set(surface, view, p),
         (Some(HostRef::PluginSurface(plugin)), NativeProps::PluginSurface(p)) => {
-            plugin.set(p, view.state().frame.size);
+            plugin.set(p);
         }
         _ => log::debug!("native: props for a view of another kind"),
     }
@@ -872,8 +872,8 @@ impl Host {
     }
 }
 
-pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform::Environment) {
-    let plugins: Vec<_> = surface
+pub(crate) fn plugins(surface: &Surface) -> Vec<Rc<crate::plugin_surface::PluginSurfaceHost>> {
+    surface
         .native
         .hosts
         .borrow()
@@ -882,24 +882,17 @@ pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform
             Host::PluginSurface(p) => Some(p.clone()),
             _ => None,
         })
-        .collect();
-    for plugin in plugins {
+        .collect()
+}
+
+pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform::Environment) {
+    for plugin in plugins(surface) {
         plugin.sync_environment(env);
     }
 }
 
 pub(crate) fn sync_plugin_tokens(surface: &Surface, tokens: Option<nsh_engine::Tokens>) {
-    let plugins: Vec<_> = surface
-        .native
-        .hosts
-        .borrow()
-        .values()
-        .filter_map(|h| match h {
-            Host::PluginSurface(p) => Some(p.clone()),
-            _ => None,
-        })
-        .collect();
-    for plugin in plugins {
+    for plugin in plugins(surface) {
         plugin.sync_tokens(tokens.clone());
     }
 }
@@ -922,17 +915,7 @@ fn is_plugin_attached(view: &NshView) -> bool {
 }
 
 pub(crate) fn removing(surface: &Surface, ancestor: &NshView) {
-    let plugins: Vec<_> = surface
-        .native
-        .hosts
-        .borrow()
-        .values()
-        .filter_map(|h| match h {
-            Host::PluginSurface(p) => Some(p.clone()),
-            _ => None,
-        })
-        .collect();
-    for plugin in plugins {
+    for plugin in plugins(surface) {
         let in_subtree =
             plugin.id() == ancestor.id() || plugin.view().is_some_and(|v| v.is_under(ancestor));
         if in_subtree {
@@ -942,17 +925,7 @@ pub(crate) fn removing(surface: &Surface, ancestor: &NshView) {
 }
 
 pub(crate) fn end_batch(surface: &Surface) {
-    let plugins: Vec<_> = surface
-        .native
-        .hosts
-        .borrow()
-        .values()
-        .filter_map(|h| match h {
-            Host::PluginSurface(p) => Some(p.clone()),
-            _ => None,
-        })
-        .collect();
-    for plugin in plugins {
+    for plugin in plugins(surface) {
         let view = plugin.view();
         let attached = view.as_ref().is_some_and(is_plugin_attached);
         let size = view.map(|v| v.state().frame.size).unwrap_or_default();
@@ -960,13 +933,10 @@ pub(crate) fn end_batch(surface: &Surface) {
     }
 }
 
-pub(crate) fn plugin_resized(surface: &Surface, view: &NshView) {
-    let plugin = match surface.native.hosts.borrow().get(&view.id()) {
-        Some(Host::PluginSurface(p)) => Some(p.clone()),
+pub(crate) fn plugin_child(surface: &Surface, view: &NshView) -> Option<Rc<Surface>> {
+    match surface.native.hosts.borrow().get(&view.id()) {
+        Some(Host::PluginSurface(plugin)) => plugin.child(),
         _ => None,
-    };
-    if let Some(plugin) = plugin {
-        plugin.resized(view.state().frame.size);
     }
 }
 
@@ -1000,7 +970,10 @@ pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<
 /// child (including an out-of-process WebView2) of its own window has it.
 pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     let hwnd = if window == nsh_core::ROOT_ID {
-        surface.hwnd()
+        if surface.portal.get().is_some() && !crate::text_input::window_active_in(surface, window) {
+            return;
+        }
+        surface.display_hwnd()
     } else if let Some(hwnd) = crate::app_window::hwnd_of(surface, window) {
         hwnd
     } else {
@@ -1572,18 +1545,13 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
         item.parent.set(reparented.then_some(main));
         item.hide_placement();
     }
-    let plugins: Vec<_> = surface
-        .native
-        .hosts
-        .borrow()
-        .values()
-        .filter_map(|h| match h {
-            Host::PluginSurface(p) => Some(p.clone()),
-            _ => None,
-        })
-        .collect();
-    for plugin in plugins {
-        plugin.reparent_if_closing(hwnd, main);
+    for plugin in plugins(surface) {
+        if plugin
+            .child()
+            .is_some_and(|child| child.display_hwnd() == hwnd)
+        {
+            plugin.detach();
+        }
     }
 }
 
@@ -1611,7 +1579,7 @@ pub(crate) fn adopt(parent: HWND, child: HWND) -> bool {
 /// Where a child window (a web view's, a component's) was last put: it
 /// follows its view after every frame, and only moves when that changed.
 #[derive(Default)]
-pub(crate) struct Placement {
+struct Placement {
     /// The window rectangle, the shape it was cut to and the owner's scale
     /// (pixels per point); `None` while hidden.
     last: RefCell<Option<(RECT, Shape, f32)>>,
@@ -1639,11 +1607,7 @@ impl Placement {
     /// Puts `hwnd` at `rect` (window pixels of `owner`, `None`: the view was
     /// not drawn), clipped to `owner`'s client area and its view's clipping
     /// ancestors and rounded with its corners. Returns whether the placement changed.
-    pub(crate) fn clear(&self) {
-        self.last.borrow_mut().take();
-    }
-
-    pub(crate) fn apply(
+    fn apply(
         &self,
         surface: &Surface,
         owner: HWND,
