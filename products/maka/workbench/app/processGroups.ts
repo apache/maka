@@ -250,7 +250,8 @@ export function canonicalCallForTool(
     const rowIds = group.rowIds;
     for (let i = rowIds.length - 1; i >= 0; i -= 1) {
       const stepRow = row(rowIds[i]);
-      const candidate = stepRow?.tool;
+      if (!stepRow) continue;
+      const candidate = stepRow.tool;
       if (!candidate?.call) continue;
       if (candidate.toolUseId === tool.toolUseId) {
         stepMatch = { call: candidate.call, row: stepRow };
@@ -335,7 +336,8 @@ function freshPendingGroupCall(
   const workCall = work?.lastCall;
   for (let i = group.rowIds.length - 1; i >= 0; i -= 1) {
     const stepRow = row(group.rowIds[i]);
-    const candidate = stepRow?.tool;
+    if (!stepRow) continue;
+    const candidate = stepRow.tool;
     if (!candidate?.call?.pending || candidate.result) continue;
     if (
       stepRow.position !== undefined &&

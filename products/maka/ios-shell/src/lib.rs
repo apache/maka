@@ -94,6 +94,51 @@ fn shell_config(
     }
 }
 
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn document_pages_keep_message_order_and_retry_the_original_history_address() {
+    use serde_json::json;
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/documentPages.tsx", host);
+    let room = |index: usize| json!({"kind":"room","messageId":"message","attachmentIndex":index});
+    let history = |index: usize| {
+        json!({"kind":"history","through":12,"attachmentIndex":index,
+        "position":{"kind":"live","sequence":3,"fact":"five","itemIndex":1}})
+    };
+    let page = |source, corrupt: bool| {
+        let call = reads
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            call.data(),
+            &json!({
+                "rootId":"root","generation":1,"endpoint":"agent","method":"readFileRange",
+                "input":{"sessionId":"chat","path":{"attachment":source},"offset":0,"limit":262144}
+            })
+        );
+        assert!(reads.try_recv().is_err(), "parallel document read");
+        call.resolve(json!({"value":{
+            "kind":"ready","offset":0,"eof":true,"bytesRead":3,
+            "dataBase64":if corrupt { "YmFk" } else { "cGRm" }, "totalBytes":3, "mimeType":"application/pdf",
+            "version":"sha256:c35b21d6ca39aa7cc3b79a705d989f1a6e88b99ab43988d74048799e3db926a3"
+        }}));
+    };
+    page(room(2), false);
+    app.wait_for("text:swiped").unwrap();
+    page(room(0), false);
+    page(room(3), false);
+    app.wait_for("text:disconnected").unwrap();
+    page(room(0), false);
+    app.press("role:button[Reconnect]").unwrap();
+    page(history(0), false);
+    page(history(1), true);
+    page(history(1), false);
+    app.wait_for("text:verified").unwrap();
+    assert!(reads.try_recv().is_err());
+}
+
 #[cfg(target_os = "ios")]
 pub fn run() {
     use nsh_platform_ios::{AppOptions, AppSource, run_app};
@@ -130,18 +175,11 @@ pub fn run() {
 }
 
 #[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
-    use nsh_testing::DialogAnswer;
-    use serde_json::json;
-    use std::{
-        path::Path,
-        time::{Duration, Instant},
-    };
-
+fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
+    use std::path::Path;
     let out = tempfile::tempdir().unwrap();
     let fixture = maka_ui_build::compile_cached_with_modules(
-        Path::new("tests/shareReply.tsx"),
+        Path::new(path),
         out.path(),
         Some(Path::new("../../..")),
         "fixture",
@@ -156,11 +194,25 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     assert!(caps.fs.read.is_empty());
     assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    let mut app = nsh_testing::Headless::start(EngineConfig {
+    nsh_testing::Headless::start(EngineConfig {
+        host,
         ui_sets: ui_sets(None),
         ..EngineConfig::new(bundle)
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
+    use nsh_testing::DialogAnswer;
+    use serde_json::json;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    let mut app = preview_fixture("tests/shareReply.tsx", HostChannel::new());
     app.wait_for("text:ready").unwrap();
     app.set_clipboard(Some("sentinel".into()));
     let fake = "nsh-extra/share";
