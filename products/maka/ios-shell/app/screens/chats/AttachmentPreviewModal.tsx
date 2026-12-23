@@ -40,10 +40,12 @@ import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
+import { documentCandidate, documentResult, documentRoute } from '../../state/documentPreview';
 import { spacing, type } from '../../theme/tokens';
-import { Button, glassSurfaceStyle, useLiquidGlass, Icon } from '../../ui';
 import { PreviewSession } from '../../state/previewSession';
+import { ActionButton, Button, glassSurfaceStyle, Icon, useLiquidGlass } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
+import { ChatSheet } from './ChatSheet';
 import { PreviewImage } from './PreviewImage';
 
 function previewGlass(interactive = false) {
@@ -70,6 +72,44 @@ function zoomSource(preview: AttachmentPreview) {
 }
 
 export function AttachmentPreviewModal(props: PreviewProps) {
+  const actions = createPreviewActions(props);
+  return (
+    <>
+      <If when={actions.route() === 'download'}>
+        <ChatSheet
+          title={tr('Attachment preview')}
+          scrollId="document-download"
+          onClose={props.preview.close}
+        >
+          <View style={{ alignItems: 'center', gap: 8 }}>
+            <If
+              when={props.preview.state()?.kind === 'failed'}
+              else={
+                <View role="progressbar" accessibilityLabel={tr('Loading…')}>
+                  <Text style={{ ...type.body, color: token('foreground') }}>{tr('Loading…')}</Text>
+                </View>
+              }
+            >
+              <Text style={{ ...type.body, color: token('foreground') }}>
+                {tr('Could not load attachment')}
+              </Text>
+              <ActionButton title={tr('Retry')} onPress={props.preview.retry} />
+            </If>
+          </View>
+        </ChatSheet>
+      </If>
+      <If when={actions.route() === 'viewer'}>
+        <PreviewDialog {...props} actions={actions} />
+      </If>
+    </>
+  );
+}
+
+type ViewerProps = PreviewProps & {
+  actions: ReturnType<typeof createPreviewActions>;
+};
+
+function PreviewDialog(props: ViewerProps) {
   const zoomed = signal(false);
   const nativeZoom = signal<boolean | undefined>(undefined);
   // `onOpen` is empty on other platforms; iOS reports what it installed.
@@ -94,46 +134,87 @@ export function AttachmentPreviewModal(props: PreviewProps) {
   );
 }
 
-function createPreviewActions(
-  url: () => string | null,
-  openDocument: () => ReturnType<typeof iosAttachments.documentPreview>,
-  markup: () => PreviewProps['markup'],
-) {
-  const document = signal<PreviewSession<
-    NonNullable<ReturnType<typeof iosAttachments.documentPreview>>
-  > | null>(null);
+function createPreviewActions(props: PreviewProps) {
+  const preview = props.preview;
+  const url = () => {
+    const state = preview.state();
+    return state?.kind === 'ready' ? state.url : null;
+  };
+  type Session = PreviewSession<NonNullable<ReturnType<typeof iosAttachments.documentPreview>>>;
+  const route = signal<'download' | 'viewer' | 'native' | null>(null);
+  const document = signal<Session | null>(null);
   const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
   const sharing = () => action() === 'share' || action() === 'preview';
-  const quickLook = async (source: string) => {
-    const opening = document();
-    if (!opening || source !== url() || sharing()) return;
-    const addCopy = markup();
+  const present = async (session: Session, source: string) => {
     action.set('preview');
+    const image = isPreviewableImage(preview.state()?.request.info?.mimeType ?? '');
+    let failure: { cause: unknown } | undefined;
     try {
-      const result = await opening.present(source, url, opening.handle.present(source), addCopy);
-      if (document() !== opening || result === undefined) return;
-      action.set(result);
+      const result = await session.present(
+        source,
+        url,
+        session.handle.present(source),
+        props.markup,
+      );
+      if (result === undefined || document() !== session) return;
+      if (image) {
+        action.set(result);
+        return;
+      }
     } catch (cause) {
-      if (document() !== opening) return;
-      console.warn('Could not preview document', cause);
-      action.set('previewFailed');
+      failure = { cause };
     }
+    const next = documentResult(
+      document(),
+      session,
+      failure ? 'failed' : 'dismissed',
+      preview.state()?.request.draftKey,
+    );
+    if (!next) return;
+    if (next.route === 'close') return preview.close();
+    if (failure) console.warn('Could not preview document', failure.cause);
+    action.set(next.action);
+    route.set(next.route);
+  };
+  const quickLook = (source: string) => {
+    const session = document();
+    const state = preview.state();
+    if (session && state?.kind === 'ready' && source === state.url && !sharing())
+      void present(session, source);
   };
   effect(() => {
-    const handle = openDocument();
-    const session = handle ? new PreviewSession(handle) : null;
-    document.set(session);
+    const state = preview.state();
+    if (!state) return;
     action.update((current) => (current === 'share' ? current : null));
-    cleanup(() => {
-      document.set(null);
-      session?.dispose();
-    });
+    const info = documentCandidate(state.request.info);
+    const candidate =
+      info ??
+      (state.kind === 'ready' && isPreviewableImage(state.request.info.mimeType)
+        ? state.request.info
+        : null);
+    const native = candidate
+      ? iosAttachments.documentPreview(candidate.mimeType, candidate.name)
+      : null;
+    const session = native ? new PreviewSession(native) : null;
+    const next = documentRoute(state, !!info && !!session, state.request.draftKey);
+    if (session) {
+      document.set(session);
+      cleanup(() => {
+        document.set(null);
+        session.dispose();
+      });
+    }
+    route.set(next.kind);
+    if (session && next.kind === 'native') void present(session, next.url);
   });
-  return { document, action, sharing, quickLook };
+  return { route, document, action, sharing, quickLook };
 }
 
 function PreviewBody(
-  props: PreviewProps & { zoomed: Signal<boolean>; nativeZoom: Signal<boolean | undefined> },
+  props: ViewerProps & {
+    zoomed: Signal<boolean>;
+    nativeZoom: Signal<boolean | undefined>;
+  },
 ) {
   const info = () => props.preview.state()?.request.info;
   const replyImage = () => {
@@ -151,15 +232,7 @@ function PreviewBody(
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
   };
-  const { document, action, sharing, quickLook } = createPreviewActions(
-    url,
-    () => {
-      const state = props.preview.state();
-      if (state?.kind !== 'ready' || video()) return null;
-      return iosAttachments.documentPreview(state.request.info.mimeType, state.request.info.name);
-    },
-    () => props.markup,
-  );
+  const { document, action, sharing, quickLook } = props.actions;
   const shareFailed = () => action() === 'shareFailed';
   const addToDraft = (source: string | null) => {
     if (source && source === url() && !sharing()) props.draftAction?.add();

@@ -29,6 +29,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as documents from '../products/maka/ios-shell/app/state/documentPreview.ts';
 
 const file = new URL('../products/maka/ios-shell/app/state/attachmentPreview.ts', import.meta.url);
 const { code } = transformSync(readFileSync(file, 'utf8'), { loader: 'ts', format: 'cjs' });
@@ -465,6 +466,7 @@ function attachmentDraft({ upload, pickMedia, pickFiles, showToast }) {
     },
     '../locale': { tr: (s) => s },
     './hostPool': { showToast },
+    './documentPreview': documents,
   };
   const mod = { exports: {} };
   compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
