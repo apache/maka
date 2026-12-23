@@ -18,7 +18,13 @@
  */
 
 import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
-import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
+import {
+  registerNotificationActions,
+  hasAgentEndpoint,
+  hostQuery,
+  type AgentObservation,
+  type AgentSession,
+} from './bridge';
 import {
   cleanup,
   computed,
@@ -1340,6 +1346,11 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  effect(() => {
+    void registerNotificationActions(tr('View request'), tr('Remind me in 10 minutes')).catch(
+      (cause) => console.warn('iOS notifications', cause),
+    );
+  });
   startNotifications();
 
   return (

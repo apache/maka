@@ -18,7 +18,8 @@
  */
 
 import type { AgentDelivery } from '../../../../../packages/plugin-sdk/src/generated/runtime';
-import type { SavedHostItem, AgentInteractionSummary } from '../bridge';
+import type { InboxItem } from './inbox';
+import type { AgentInteractionRecord, SavedHostItem, AgentInteractionSummary } from '../bridge';
 
 export const categories = ['approvals', 'questions', 'completed', 'failed'] as const;
 export type Category = (typeof categories)[number];
@@ -34,7 +35,7 @@ export function requestCategory({ summary }: Pending) {
   return summary.kind === 'question' || summary.kind === 'form' ? 'questions' : 'approvals';
 }
 
-export function pendingGroups(rows: Pending[]) {
+function pendingGroups(rows: Pending[]) {
   const groups = new Map<string, Set<string>>();
   for (const row of rows) {
     const key = requestCategory(row) + ':' + row.sessionId;
@@ -89,7 +90,7 @@ export function notificationBinding(host: SavedHostItem | undefined) {
   return host.mirrored ? (host.serverBinding ?? undefined) : host.pairingId;
 }
 
-export function notificationTarget(id: string, hosts: SavedHostItem[]) {
+function notificationTarget(id: string, hosts: SavedHostItem[]) {
   const match =
     /^maka:(approvals|questions|completed|failed):(server-[a-f0-9]{64}|[a-f0-9-]+):([a-zA-Z0-9_-]+)(?::[^:]+(?::later)?)?$/.exec(
       id,
@@ -99,4 +100,95 @@ export function notificationTarget(id: string, hosts: SavedHostItem[]) {
   const matches = hosts.filter((h) => notificationBinding(h) === binding);
   const host = matches.length === 1 ? matches[0] : undefined;
   if (host) return { rootId: host.rootId, binding, sessionId: match[3]! };
+}
+
+export function pendingNotices(items: Pending[]) {
+  const pending = pendingGroups(items);
+  return (item: { category: Category; sessionId: string; requestId?: string }) =>
+    !item.requestId || !!pending.get(item.category + ':' + item.sessionId)?.has(item.requestId);
+}
+
+export function notificationSlot(
+  group: string,
+  requestId?: string,
+  later = false,
+  bannerRequest?: string,
+) {
+  const id = requestId
+    ? group + ':' + encodeURIComponent(requestId) + (later ? ':later' : '')
+    : group;
+  return {
+    id,
+    key: later ? id : group,
+    retire: later && bannerRequest === requestId ? group : undefined,
+  };
+}
+
+export function notificationPress(
+  id: string,
+  hosts: SavedHostItem[],
+  inbox: Record<string, InboxItem[]>,
+) {
+  const match = /:action:(view|remind)$/.exec(id);
+  const notice = match ? id.slice(0, match.index) : id;
+  const target = notificationTarget(notice, hosts);
+  if (!target) return { kind: 'ignore' } as const;
+  if (!match) return { kind: 'open', target } as const;
+  const [, category, , , request] = notice.split(':');
+  if (!request || (category !== 'approvals' && category !== 'questions'))
+    return { kind: 'ignore' } as const;
+  const { rootId, sessionId, binding } = target;
+  const items = inbox[rootId];
+  if (!items) return { kind: 'wait' } as const;
+  const item = items.find(
+    (row) => row.sessionId === sessionId && encodeURIComponent(row.summary.requestId) === request,
+  );
+  if (!item || category !== requestCategory(item)) return { kind: 'unavailable' } as const;
+  return {
+    kind: 'read',
+    action: match[1] === 'view' ? 'view' : 'remind',
+    category,
+    binding,
+    item,
+    rootId,
+    generation: item.generation,
+    input: { sessionId, requestId: item.summary.requestId },
+  } as const;
+}
+
+export type RequestRead = Extract<ReturnType<typeof notificationPress>, { kind: 'read' }>;
+
+export function finishRequest(
+  read: RequestRead,
+  record: AgentInteractionRecord | null,
+  host: SavedHostItem | undefined,
+  generation: number | undefined,
+  items: InboxItem[] | undefined,
+) {
+  const {
+    item,
+    input: { sessionId, requestId },
+    binding,
+    category,
+  } = read;
+  if (
+    !record ||
+    record.outcome != null ||
+    record.execution.sessionId !== sessionId ||
+    record.requestId !== requestId ||
+    record.request.kind !== item.summary.kind ||
+    generation !== read.generation ||
+    notificationBinding(host) !== binding ||
+    !items?.some(
+      (row) =>
+        row.sessionId === sessionId &&
+        row.summary.requestId === requestId &&
+        row.generation === generation &&
+        row.summary.kind === item.summary.kind,
+    )
+  )
+    return;
+  if (read.action === 'view')
+    return { kind: 'view', review: { item: { ...item, record }, binding } } as const;
+  return { kind: 'remind', item, category, notice: { requestId, later: true } } as const;
 }

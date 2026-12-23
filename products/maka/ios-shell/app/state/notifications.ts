@@ -21,7 +21,6 @@ import { effect, lifecycle, Notifications, signal, Storage, untracked } from 'ns
 import { AppSettings } from 'nsh/mobile';
 import {
   hostQuery,
-  registerNotificationActions,
   watchHost,
   type AgentInteractionRecord,
   type AgentDeliveryPage,
@@ -43,9 +42,12 @@ import { inboxSnapshot, reliablePendingCount, type InboxItem } from './inbox';
 import {
   categories,
   notificationBinding,
-  notificationTarget,
+  notificationSlot,
+  notificationPress,
+  finishRequest,
+  type RequestRead,
   newRequests,
-  pendingGroups,
+  pendingNotices,
   requestCategory,
   trackTurns,
   type AlertSource,
@@ -149,11 +151,13 @@ function notify(
   // Request-specific iOS ids keep old actions from targeting a replacement banner.
   // A snoozed request has its own slot so new banners don't cancel its trigger.
   const group = ['maka', category, binding, sessionId].join(':');
-  const id = requestId
-    ? group + ':' + encodeURIComponent(requestId) + (later ? ':later' : '')
-    : group;
-  const key = later ? id : group;
-  if (later && delivered.get(group)?.requestId === requestId) close(group);
+  const { id, key, retire } = notificationSlot(
+    group,
+    requestId,
+    later,
+    delivered.get(group)?.requestId,
+  );
+  if (retire) close(retire);
   // Mounted and finishing watches can report the same run, or resolve out of order.
   const previous = delivered.get(key)?.sequence;
   if (sequence !== undefined && previous !== undefined && sequence <= previous) return;
@@ -298,53 +302,30 @@ export function watchConversation(
 
 export const requestedReview = signal<{ item: InboxItem; binding: string }>();
 
-async function requestAction(
-  target: Target & { binding: string },
-  item: InboxItem,
-  category: 'approvals' | 'questions',
-  action: 'view' | 'remind',
-  current: () => boolean,
-) {
-  const { rootId, sessionId, binding } = target;
-  const {
-    generation,
-    summary: { requestId },
-  } = item;
+async function requestAction(read: RequestRead, current: () => boolean) {
+  const { rootId, generation, input } = read;
   const record = await hostQuery<AgentInteractionRecord | null>(
     'agent',
     'interaction',
-    { sessionId, requestId },
+    input,
     rootId,
     generation,
   );
   if (!current()) return;
-  if (
-    !record ||
-    record.outcome != null ||
-    record.execution.sessionId !== sessionId ||
-    record.requestId !== requestId ||
-    record.request.kind !== item.summary.kind ||
-    activeHostInfo(rootId)?.generation !== generation ||
-    notificationBinding(hostById(rootId)) !== binding ||
-    !inboxSnapshot()[rootId]?.some(
-      (row) =>
-        row.sessionId === sessionId &&
-        row.summary.requestId === requestId &&
-        row.generation === generation,
-    )
-  )
-    return showToast(tr('Request is unavailable'));
-  if (action === 'view') requestedReview.set({ item: { ...item, record }, binding });
-  else if (notificationEnabled(category))
-    notify(rootId, item, category, { requestId, later: true });
+  const result = finishRequest(
+    read,
+    record,
+    hostById(rootId),
+    activeHostInfo(rootId)?.generation,
+    inboxSnapshot()[rootId],
+  );
+  if (!result) return showToast(tr('Request is unavailable'));
+  if (result.kind === 'view') requestedReview.set(result.review);
+  else if (notificationEnabled(result.category))
+    notify(rootId, result.item, result.category, result.notice);
 }
 
 export function startNotifications() {
-  effect(() => {
-    void registerNotificationActions(tr('View request'), tr('Remind me in 10 minutes')).catch(
-      report,
-    );
-  });
   const pressed = signal<string>();
   let pressSequence = 0;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -365,35 +346,18 @@ export function startNotifications() {
     const id = pressed();
     if (!id || !isBootstrapped()) return;
     if (id.split(':')[2]?.startsWith('server-') && joinedServer()?.sync === 'loading') return;
-    const match = /:action:(view|remind)$/.exec(id);
-    const notice = match ? id.slice(0, match.index) : id;
-    const target = notificationTarget(notice, savedHosts());
-    if (!match || !target) {
-      clearTimeout(expiry);
-      pressed.set(undefined);
-      if (target) openNotification(target);
-      return;
-    }
-    const [, category, , , request] = notice.split(':');
-    if (!request || (category !== 'approvals' && category !== 'questions')) {
-      clearTimeout(expiry);
-      return pressed.set(undefined);
-    }
-    const items = inboxSnapshot()[target.rootId];
-    if (!items || !enabled() || !permission()) return;
+    const press = notificationPress(id, savedHosts(), inboxSnapshot());
+    if (press.kind === 'wait' || (press.kind === 'read' && (!enabled() || !permission()))) return;
     pressed.set(undefined);
-    const item = items.find(
-      (row) =>
-        row.sessionId === target.sessionId && encodeURIComponent(row.summary.requestId) === request,
-    );
-    if (!item || category !== requestCategory(item)) {
+    if (press.kind !== 'read') {
       clearTimeout(expiry);
-      return showToast(tr('Request is unavailable'));
+      if (press.kind === 'open') openNotification(press.target);
+      if (press.kind === 'unavailable') showToast(tr('Request is unavailable'));
+      return;
     }
     const sequence = pressSequence;
     const current = () => sequence === pressSequence;
-    const action = match[1] === 'view' ? 'view' : 'remind';
-    void requestAction(target, item, category, action, current)
+    void requestAction(press, current)
       .catch((cause) => {
         report(cause);
         if (current()) showToast(tr('Request is unavailable'));
@@ -437,14 +401,9 @@ export function startNotifications() {
         for (const [rootId, items] of Object.entries(next)) {
           const before = previous[rootId];
           if (items === before) continue;
-          const pending = pendingGroups(items);
+          const pending = pendingNotices(items);
           for (const [key, item] of delivered) {
-            if (
-              item.rootId === rootId &&
-              item.requestId &&
-              !pending.get(item.category + ':' + item.sessionId)?.has(item.requestId)
-            )
-              close(key);
+            if (item.rootId === rootId && !pending(item)) close(key);
           }
           if (!before) continue;
           for (const source of newRequests(before, items))

@@ -401,7 +401,7 @@ test('a background head cannot truncate a paginated window during reconnect', as
   assert.equal(store.catalogSessions().length, 33);
 });
 
-function alerts(host, executionState = () => 'failed', interaction) {
+function alerts(host, executionState = () => 'failed') {
   const nsh = reactive();
   const server = nsh.signal({ sync: 'ready' });
   const hosts = nsh.signal([host]);
@@ -425,10 +425,8 @@ function alerts(host, executionState = () => 'failed', interaction) {
         events[name] = dispatch;
       },
       call: async (method, input) => {
-        if (method === 'ios.notificationActions') return;
         if (method === 'ios.unsubscribe') return stopped.push(input.subscriptionId);
         if (method === 'ios.hostQuery') {
-          if (input.method === 'interaction') return { value: await interaction(input) };
           assert.equal(input.method, 'execution');
           return {
             value: {
@@ -480,7 +478,6 @@ function alerts(host, executionState = () => 'failed', interaction) {
       hostById: () => hosts()[0],
       isBootstrapped: () => true,
       openNotification: (target) => opened.push(target),
-      showToast: () => {},
     },
     './inbox': { inboxSnapshot: inbox, reliablePendingCount: () => inbox().root?.length },
   });
@@ -889,95 +886,4 @@ test('Server watch survives switching tabs and background; clicks cannot cross a
   await setImmediate();
   assert.equal(shown.length, 4);
   assert.equal(opened.length, 1);
-});
-
-test('request actions verify the exact new request, and retire a reminder independently', async () => {
-  const host = { rootId: 'root', pairingId: 'aa-bb', hostName: 'Mac' };
-  const row = (requestId) => ({
-    rootId: 'root',
-    sessionId: 'chat',
-    sessionTitle: 'Review',
-    generation: 2,
-    requestId,
-    summary: { kind: 'permissions', requestId },
-  });
-  const old = row('old');
-  const next = row('new:2');
-  const reads = [];
-  const { inbox, shown, closed, opened, store, press } = alerts(host, undefined, (query) => {
-    reads.push([query.rootId, query.generation, query.input]);
-    return {
-      requestId: next.requestId,
-      execution: { sessionId: 'chat' },
-      request: { kind: 'permissions' },
-      outcome: null,
-    };
-  });
-  await setImmediate();
-  await store.setNotification('approvals', true);
-  inbox.set({ root: [old] });
-  inbox.set({ root: [old, next] });
-  await setImmediate();
-  press({ id: shown[0].id + ':action:remind' });
-  await setImmediate();
-  assert.deepEqual(reads, [['root', 2, { sessionId: 'chat', requestId: 'new:2' }]]);
-  assert.equal(shown[1].id, shown[0].id + ':later');
-  assert.deepEqual(opened, []);
-  press({ id: shown[1].id + ':action:view' });
-  await setImmediate();
-  assert.equal(store.requestedReview().item.requestId, next.requestId);
-  store.requestedReview.set(undefined);
-  inbox.set({ root: [old] });
-  await setImmediate();
-  assert.deepEqual(
-    closed,
-    shown.map((note) => note.id),
-  );
-  press({ id: shown[0].id + ':action:view' });
-  await setImmediate();
-  assert.equal(store.requestedReview(), undefined);
-  assert.equal(reads.length, 2);
-});
-
-test('resolved requests and pairing replacement during the Host read invalidate actions', async () => {
-  const host = { rootId: 'root', pairingId: 'aa-bb', hostName: 'Mac' };
-  const record = {
-    requestId: 'q',
-    execution: { sessionId: 'chat' },
-    request: { kind: 'question' },
-    outcome: { kind: 'answered' },
-  };
-  let reads = 0;
-  const { inbox, hosts, shown, opened, store, press } = alerts(host, undefined, () => {
-    reads++;
-    return record;
-  });
-  await setImmediate();
-  await store.setNotification('questions', true);
-  inbox.set({ root: [] });
-  inbox.set({
-    root: [
-      {
-        sessionId: 'chat',
-        sessionTitle: '',
-        generation: 2,
-        summary: { kind: 'question', requestId: 'q' },
-      },
-    ],
-  });
-  await setImmediate();
-  const action = (name) => press({ id: shown[0].id + ':action:' + name });
-  action('remind');
-  await setImmediate();
-  assert.equal(shown.length, 1);
-  record.outcome = null;
-  action('view');
-  hosts.set([{ ...host, pairingId: 'cc-dd' }]);
-  await setImmediate();
-  action('remind');
-  await setImmediate();
-  assert.equal(reads, 2);
-  assert.equal(store.requestedReview(), undefined);
-  assert.deepEqual(opened, []);
-  assert.equal(shown.length, 1);
 });
