@@ -767,7 +767,7 @@ function MainTabShell() {
     if (route.name === 'chat') {
       return (
         <ChatScreen
-          covered={runningOpen()}
+          covered={runningOpen() || Boolean(choosingLinkHost())}
           item={route.item}
           backToChat={chatsNav.routes().indexOf(route) > 1}
           mainChat={route.main}

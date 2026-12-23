@@ -240,7 +240,7 @@ import { ChatSheet, ConversationSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
-import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
+import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../state/chatSearch';
 import { botRows, visibleBotRead, type BotOutbox } from './botTranscript';
 import { chatDrag } from './chatDrag';
 import { dragScope, dragReference } from './dragReference';
@@ -1722,12 +1722,10 @@ export function ChatScreen(
   );
   const computer = signal<RunTarget | null>(null);
   const closeComputer = () => computer.set(null);
-  const inlineAvailable = () =>
+  const chatUnobstructed = () =>
     !pending &&
     lifecycle() === 'active' &&
     !isPairingModalOpen() &&
-    network().online &&
-    !searching() &&
     composerAvailable() &&
     !codeBlockOpen() &&
     !attachmentPreview.state() &&
@@ -1740,6 +1738,7 @@ export function ChatScreen(
     !thinkingOpen() &&
     !composerSheet() &&
     moving() === null;
+  const inlineAvailable = () => chatUnobstructed() && network().online && !searching();
   const deckAvailable = () => inlineAvailable() && !computer() && !queueEditor();
   const previewRun = () =>
     inlineAvailable() &&
@@ -2899,6 +2898,27 @@ export function ChatScreen(
             },
           ],
   }));
+  const searchKeyScope = (focused: boolean) =>
+    chatSearchKeyScope({
+      unobstructed:
+        chatUnobstructed() &&
+        !dictation.active() &&
+        !composing() &&
+        !suggestions.visible() &&
+        !mentionChoices().length,
+      covered: props.covered,
+      room: ctrl.isRoom()
+        ? { pluginSpaceActive: roomSpace.pluginSpaceActive(), spacesOpen: roomSpace.spacesOpen() }
+        : undefined,
+      focused,
+    });
+  effect(() => {
+    if (searching()) return;
+    const when = searchKeyScope(suggestions.focused());
+    if (!when) return;
+    cleanup(keymap.bind('mod+f', () => selectNavigationAction('search'), { when }));
+  });
+
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
       <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).menuItem}>
@@ -4321,6 +4341,7 @@ export function ChatScreen(
             }}
           >
             <ChatSearchBar
+              keyScope={searchKeyScope}
               active={props.active()}
               rows={transcript()}
               hasEarlier={hasMoreBefore()}
