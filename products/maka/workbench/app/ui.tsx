@@ -38,12 +38,15 @@ import {
   windowSize,
 } from 'nsh';
 import { Icon } from './Icon';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   controlsLeft,
   headerShowsSidebarToggle,
+  headerInsets,
+  sidebarShortcut,
+  sidebarRowHeight,
   inlineTitleBar,
   PANEL_HEADER_HEIGHT,
-  PANEL_INSET,
   TITLE_BAR_HEIGHT,
   topChromeBar,
   windowDrag,
@@ -1691,6 +1694,8 @@ export function SidebarTitleRow(props: {
 
 /** Shows or hides the session browser; its icon previews the change on hover. */
 export function SidebarToggle(props: {
+  menu?: boolean;
+  buttonRef?: (node: ViewRef) => void;
   expanded: boolean;
   toggle(): void;
   hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
@@ -1712,16 +1717,22 @@ export function SidebarToggle(props: {
   return (
     <Button
       class="group/sidebar-toggle"
+      ref={(node) => props.buttonRef?.(node)}
+      testID="sidebar-toggle"
+      expanded={props.expanded}
       onPress={props.toggle}
       onMouseEnter={props.hover ? () => setHovered(true) : undefined}
       onMouseLeave={props.hover ? () => setHovered(false) : undefined}
       accessibilityLabel={label()}
-      tooltip={textTooltip(label, 'bottom')}
-      selected={props.expanded}
+      tooltip={textTooltip(
+        () => (platform.idiom === 'terminal' ? label() : shortcut(label(), sidebarShortcut)),
+        'bottom',
+      )}
       style={{
         ...controlStyle(),
-        width: isTouchIdiom() ? 36 : 32,
-        height: isTouchIdiom() ? 36 : 32,
+        borderRadius: radius(CONTROL_RADIUS),
+        width: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
+        height: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
         paddingHorizontal: 8,
         paddingVertical: 0,
         alignItems: 'center',
@@ -1734,17 +1745,28 @@ export function SidebarToggle(props: {
     >
       <View
         accessibilityElementsHidden
-        style={[{ width: 16, height: 16 }, { pointerEvents: 'none' }]}
+        style={[{ width: 18, height: 18 }, { pointerEvents: 'none' }]}
       >
         <View class="group-hover/sidebar-toggle:opacity-0">
-          <Icon name="sidebar" color={platform.idiom === 'terminal' ? C.secondary : C.muted} />
+          <Icon
+            name={props.menu && props.expanded ? 'close' : 'sidebar'}
+            size={18}
+            color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+          />
         </View>
         <View
           class="opacity-0 group-hover/sidebar-toggle:opacity-100"
           style={{ position: 'absolute', left: 0, top: 0 }}
         >
           <Icon
-            name={props.expanded ? 'sidebarCollapse' : 'sidebarExpand'}
+            name={
+              props.menu && props.expanded
+                ? 'close'
+                : props.expanded
+                  ? 'sidebarCollapse'
+                  : 'sidebarExpand'
+            }
+            size={18}
             color={platform.idiom === 'terminal' ? C.secondary : C.muted}
           />
         </View>
@@ -1856,16 +1878,7 @@ export function Header(props: {
         .at(-1) || path
     );
   };
-  const toggle = () => headerShowsSidebarToggle(props.browser);
-  // On macOS (inlineTitleBar), the panel is inset from the window's edges, so
-  // left traffic lights over it need only what reaches past that inset.
-  const paddingLeft = () =>
-    !desktop
-      ? 16
-      : toggle()
-        ? Math.max(8, controlsLeft(inlineTitleBar && !props.browser.navigationDocked) - PANEL_INSET)
-        : 16;
-  const paddingRight = () => (desktop ? 8 : 16);
+  const toggle = () => !desktop && headerShowsSidebarToggle(props.browser);
   return (
     <View
       accessibilityElementsHidden={props.browser.hidden}
@@ -1874,8 +1887,12 @@ export function Header(props: {
         opacity: props.browser.hidden ? 0 : 1,
         flexDirection: 'row',
         alignItems: 'center',
-        paddingLeft: paddingLeft(),
-        paddingRight: paddingRight(),
+        paddingLeft: 16,
+        paddingRight: desktop ? 8 : 16,
+        ...headerInsets(
+          !props.browser.navigationDocked && !props.browser.close,
+          !props.browser.previewDocked,
+        ),
         height: desktop
           ? narrow() || isTouchIdiom()
             ? 44

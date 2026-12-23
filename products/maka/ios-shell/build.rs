@@ -24,6 +24,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/symbols.m");
         println!("cargo:rustc-link-lib=framework=Symbols");
         println!("cargo:rerun-if-changed=src/catalog_search.m");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=BackgroundTasks");
         println!("cargo:rerun-if-changed={source}");
         println!("cargo:rerun-if-changed=src/live_activity.m");
