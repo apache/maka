@@ -1139,7 +1139,12 @@ define_class!(
                 }
                 DockReopen::Deliver { show_host } => {
                     let (window, surface) = running.expect("runner");
-                    if show_host && !window.isVisible() {
+                    // AppKit reports no visible windows even when the app has
+                    // retained a hidden window for its reopen listener.
+                    if show_host
+                        && !window.isVisible()
+                        && surface.windows.try_borrow().is_ok_and(|windows| windows.is_empty())
+                    {
                         window.makeKeyAndOrderFront(None);
                     }
                     surface.event(
