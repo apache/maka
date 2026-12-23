@@ -172,16 +172,19 @@ impl Owner {
         if !self.bot.is(&source.session_id) || !self.owns(worker) {
             return Ok(Vec::new());
         }
-        match self
-            .session(&source.session_id)
-            .await?
-            .configuration
-            .backend
-            .as_ref()
-        {
-            Some(preference) => NotificationBackend::from_preference(preference).map(drop),
-            None => self.return_route(source).await.map(drop),
-        }?;
+        let backend = if source.is_automation() {
+            self.automation_backend(&source.session_id).await?
+        } else {
+            self.session(&source.session_id)
+                .await?
+                .configuration
+                .backend
+        };
+        if let Some(preference) = backend {
+            NotificationBackend::from_preference(&preference)?;
+        } else if !source.is_automation() {
+            self.return_route(source).await?;
+        }
         self.bot
             .watch_mutation(worker)
             .await

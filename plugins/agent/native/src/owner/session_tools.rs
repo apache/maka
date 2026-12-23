@@ -1665,9 +1665,20 @@ impl Owner {
     ) -> Result<NativeMutation<SendResult>, String> {
         let (root, session) = cross_root::session_target(input.root_id.take(), &input.session_id)?;
         input.session_id = session;
+        let automation = scope
+            .identity
+            .agent()
+            .is_some_and(ExecutionIdentity::is_automation);
+        if automation && input.on_complete.is_none() {
+            input.on_complete = Some(SessionNotifyMode::None);
+        }
         if let Some(target) = root
             && target != self.data_source.state_domain
         {
+            if automation && matches!(input.on_complete, Some(SessionNotifyMode::NotifyCaller)) {
+                self.completion_request(scope, &input.session_id, Some(OnComplete::NotifyCaller))
+                    .await?;
+            }
             if let Some(member) = self.joined(&target, &input.session_id, scope).await? {
                 if input.backend.is_some() || input.expected_run_id.is_some() {
                     return Err("Room posts have no backend or run".into());
