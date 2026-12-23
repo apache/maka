@@ -252,7 +252,7 @@ export function SessionInspector(props: {
       if (wsDiff || st) {
         const counts = wsDiff ? countPatchLines(wsDiff.patch) : { added: 0, deleted: 0 };
         diffStats.set({
-          files: st?.entries.length ?? 0,
+          files: st ? new Set(st.entries.map((entry) => entry.path.bytesBase64)).size : 0,
           added: counts.added,
           deleted: counts.deleted,
         });
