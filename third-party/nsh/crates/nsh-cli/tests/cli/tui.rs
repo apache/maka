@@ -75,9 +75,9 @@ fn tui_shows_startup_progress_and_keeps_running_host_diagnostics_in_its_log() {
             }),
             "{shown}"
         );
-        assert!(!shown.contains("built"), "{shown}");
+        assert!(!shown.contains("Built"), "{shown}");
         let progress = String::from_utf8(output.stderr).unwrap();
-        assert!(progress.contains("built"), "{progress}");
+        assert!(progress.contains("Built"), "{progress}");
         assert!(!progress.contains("host-diagnostic"), "{progress}");
         let logs = fs::read_to_string(app.0.join(".nsh/tui.log")).unwrap();
         assert!(logs.contains("host-diagnostic"), "{logs}");

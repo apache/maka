@@ -22,6 +22,16 @@ mod fixture {
         Muted,
     }
 
+    /// A tagged row change.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(tag = "kind")]
+    pub enum SampleChange {
+        /// Updates a row.
+        Update { id: u32 },
+        /// Clears all rows.
+        Reset,
+    }
+
     /// A labelled range.
     #[derive(Debug, Default, Clone, PartialEq, JsObject)]
     pub struct RangeSpec {
@@ -99,6 +109,11 @@ mod fixture {
         pub fn status(_cx: &mut ModuleCx) -> u32 {
             200
         }
+
+        /// Echoes a tagged change.
+        pub fn echo_change(change: SampleChange) -> SampleChange {
+            change
+        }
     }
 
     /// A documented sample class.
@@ -120,7 +135,7 @@ mod fixture {
     }
 }
 
-use fixture::{RangeSpec, Sample, SampleClass, SampleModule, Tone};
+use fixture::{RangeSpec, Sample, SampleChange, SampleClass, SampleModule, Tone};
 use nsh_core::{
     animation::PRESETS,
     element::{DECLARATIONS, JsValue, PropKind, Registry, TsTypes, declarations},
@@ -194,6 +209,7 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
     let mut types = TsTypes::default();
     let tone_ts = Tone::ts_type(&mut types);
     let range_ts = RangeSpec::ts_type(&mut types);
+    let change_ts = SampleChange::ts_type(&mut types);
 
     let mut host_types = TsTypes::default();
     let mut host_specs = Vec::new();
@@ -214,8 +230,15 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert_eq!(format_member.overloads.len(), 1);
         assert_eq!(tone_ts, "Tone");
         assert_eq!(range_ts, "RangeSpec");
+        assert_eq!(change_ts, "SampleChange");
         assert!(!host_specs.is_empty());
-        assert!(!declarations(&registry, &[]).is_empty());
+        let dts = declarations(&registry, &[]);
+        assert!(
+            dts.contains("export type SampleChange =")
+                && dts.contains(r#"| { kind: "update"; id: number }"#)
+                && dts.contains(r#"| { kind: "reset" }"#),
+            "{dts}"
+        );
         assert!(!nsh_core::js::host::declarations().is_empty());
         assert!(!nsh_core::js::style::declarations().is_empty());
         assert!(!nsh_core::js::animation::declarations().is_empty());
@@ -246,6 +269,13 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert!(format_member.overloads.is_empty());
         assert!(tone_ts.is_empty());
         assert!(range_ts.is_empty());
+        assert!(change_ts.is_empty());
+        let sample = SampleChange::Update { id: 42 };
+        let round_trip = nsh_core::element::from_json::<SampleChange>(
+            &nsh_core::element::to_json(&sample).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(round_trip, sample);
         assert!(host_specs.is_empty());
         assert!(declarations(&registry, &[]).is_empty());
         assert!(registry.undocumented().is_empty());

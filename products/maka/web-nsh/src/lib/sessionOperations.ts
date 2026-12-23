@@ -115,6 +115,7 @@ export type WebIntakeInput =
       kind: 'paste';
       uris: string[];
       files: { name: string; mime: string; data: Uint8Array }[];
+      fallbackText?: string | null;
       tooLarge?: { name: string }[];
     }
   | { kind: 'files'; paths: string[] };

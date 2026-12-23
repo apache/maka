@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
   canSubmitInteraction,
@@ -24,6 +25,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
 import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
 import {
@@ -32,9 +34,7 @@ import {
   MutationNotSubmitted,
   MutationRejected,
   onRecoveredSend,
-  watchHost,
   onWatchAvailability,
-  type HostWatch,
   type AgentBackendPreference,
   type AgentDeliveryPage,
   type AgentFork,
@@ -65,11 +65,13 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
 import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
+  isHostBotSession,
   listHostModels,
   manageRoom,
   readRoom,
@@ -130,6 +132,7 @@ import {
   type ReadyAttachment,
 } from './attachments';
 
+import { isActiveBotOutboxHead } from '../screens/chats/chatWorkspaceChrome';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
 export { conversationKey };
@@ -269,15 +272,6 @@ export function historyQuote(row: HistoryRow, text: string): QuoteRef {
 export function isCompleteHistoryRow(row: HistoryRow): boolean {
   const { last } = row;
   return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
-}
-
-export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
-  const position = chunk.position;
-  const id = position.kind === 'imported' ? chunk.importedTurn : chunk.turnId;
-  if (id == null) return null;
-  return JSON.stringify(
-    position.kind === 'live' ? ['live', id] : [position.kind, position.path, position.snapshot, id],
-  );
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;
@@ -865,12 +859,16 @@ function deliverDraft(
   );
 }
 
-function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>) {
+function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, isBot = false) {
   switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
-      return tr('Not sent. Choose a workspace, then retry.');
+      return tr(
+        isBot
+          ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
+          : 'Not sent. Choose a workspace, then retry.',
+      );
     case 'model_unavailable':
       return tr('The selected model is unavailable. Try again or choose another model.');
     case 'original_operation_unsettled':
@@ -984,11 +982,12 @@ function settledSend(
   { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
   startsRun: boolean,
   result: AgentSendResult | undefined,
+  isBot = false,
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
   if (result.kind === 'rejected')
-    return { ...send, state: 'failed', detail: sendRejection(result) };
+    return { ...send, state: 'failed', detail: sendRejection(result, isBot) };
   const { messageId } = result;
   return result.kind === 'queued'
     ? { ...send, state: 'queued', messageId, startsRun, revision: result.revision }
@@ -1010,6 +1009,7 @@ onRecoveredSend((receipt) => {
       pending,
       pending.attempt.startsRun,
       'value' in receipt ? receipt.value : undefined,
+      isHostBotSession(receipt.rootId, receipt.sessionId),
     );
     return { ...all, [key]: sends.with(index, settled) };
   });
@@ -1020,12 +1020,9 @@ export function sendPreview(draft: DraftContent) {
     trimHostWhitespace(draft.input.text) ||
     draft.quotes[0]?.reference.text ||
     draft.links[0]?.title ||
-    draft.attachments[0]?.name ||
     ''
   );
 }
-
-let watchSeq = 0;
 
 export function createConversationController(
   rootId: string,
@@ -1071,17 +1068,12 @@ export function createConversationController(
       ? snapshot.value
       : undefined;
   };
-  const visibleQueue = computed(
+  const order = computed(() => queueOrder(queue()));
+  const queuedMessages = computed(
     () =>
       queue()?.entries.filter(
-        (entry) =>
-          entry.kind !== 'in_flight' &&
-          entry.origin?.kind !== 'session_completion' &&
-          entry.origin?.kind !== 'goal',
+        (entry) => (entry.kind === 'followup' || entry.kind === 'held') && entry.origin == null,
       ) ?? [],
-  );
-  const queuedMessages = computed(() =>
-    visibleQueue().filter((entry) => entry.kind === 'followup' || entry.kind === 'held'),
   );
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
@@ -1261,7 +1253,7 @@ export function createConversationController(
     pageEpoch++;
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
-  let stopSubscription: HostWatch | undefined;
+  let stopSubscription: ReturnType<typeof watchConversation> | undefined;
   let activeGeneration = -1;
 
   const stopWatch = () => {
@@ -1779,19 +1771,20 @@ export function createConversationController(
   const startWatch = (gen: number) => {
     stopWatch();
     const fence = historyFence();
-    const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
     const historyThrough = fence?.generation === gen ? (fence.through ?? 0) : 0;
     const input = {
       sessionId,
       after: isRoom() ? historyThrough : accumulator.replayAfter(historyThrough, observation()),
     };
     let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
-    stopSubscription = watchHost<AgentDeliveryPage>(
+    stopSubscription = watchConversation(
       rootId,
       gen,
-      subId,
-      'watch',
       input,
+      fence?.generation === gen && fence.through != null
+        ? Math.max(fence.through, observation()?.through ?? 0)
+        : undefined,
+      observation()?.run?.runId,
       (page) => {
         if (page.kind === 'interactions') {
           if (!isCurrent(gen)) return;
@@ -1809,11 +1802,9 @@ export function createConversationController(
           return;
         }
         applyWatchItem(page, gen, historyThrough);
-        // through can be ahead of the last delivered page during catch-up.
-        if (page.kind === 'events') input.after = page.nextAfter;
-        if (page.kind === 'room') input.after = page.through;
       },
-      (cause) => console.warn('Could not watch conversation', cause),
+      observation()?.session,
+      observation()?.through,
     );
   };
 
@@ -2053,10 +2044,15 @@ export function createConversationController(
   // A Bot is also an agent. The host-wide outbox may still be cold and only
   // names the current Bot; a session-scoped head also identifies former Bots.
   const nonBotGeneration = signal<number>();
+  const botGeneration = signal<number>();
   const nonBotSession = () => {
     const snapshot = observed();
     if (snapshot && snapshot.generation === nonBotGeneration() && isCurrent(snapshot.generation))
       return snapshot.value.session;
+  };
+  const isBot = () => {
+    const generation = botGeneration();
+    return generation !== undefined && isCurrent(generation);
   };
   const checkBotIdentity = async () => {
     const generation = activeHostInfo(rootId)?.generation;
@@ -2075,7 +2071,10 @@ export function createConversationController(
         rootId,
         generation,
       );
-      if (isCurrent(generation) && head.isBot === false) nonBotGeneration.set(generation);
+      if (!isCurrent(generation)) return;
+      if (isActiveBotOutboxHead(head, sessionId)) botGeneration.set(generation);
+      else if (botGeneration() === generation) botGeneration.set(undefined);
+      if (head.isBot === false) nonBotGeneration.set(generation);
     } catch (cause) {
       if (isCurrent(generation)) console.warn('Could not check Bot identity', cause);
     }
@@ -2366,7 +2365,12 @@ export function createConversationController(
         }
         return false;
       }
-      const terminal = settledSend(send, startsRun, result);
+      const terminal = settledSend(
+        send,
+        startsRun,
+        result,
+        isBot() || isHostBotSession(rootId, sessionId),
+      );
       if (terminal.state === 'failed') {
         if (settle(terminal) && foreground()) hapticNotification('error');
         return false;
@@ -2458,6 +2462,22 @@ export function createConversationController(
       return true;
     });
   };
+  const checkingSend = signal<number | null>(null);
+  const checkPendingSend = async (id: number) => {
+    const send = failedSend(id);
+    const generation = activeHostInfo(rootId)?.generation;
+    if (send?.state !== 'unknown' || generation === undefined || checkingSend() !== null) return;
+    checkingSend.set(id);
+    const messageId = sentMessageId(send);
+    if (messageId !== undefined && deliveryChecks.get(messageId)?.kind !== 'pending')
+      deliveryChecks.delete(messageId);
+    try {
+      await Promise.all([refreshQueue(generation), loadHistory()]);
+    } finally {
+      if (!disposed && checkingSend() === id) checkingSend.set(null);
+    }
+  };
+
   const retryPendingSend = (id: number) => {
     const send = failedSend(id);
     if (send && canRetryPendingSend(send)) return submit(send.draft, send.delivery, id);
@@ -2797,10 +2817,7 @@ export function createConversationController(
   const reportQueueError = (generation: number, detail: string) => {
     if (isCurrent(generation)) queueNotice.set({ generation, detail });
   };
-  const changeQueue = async (
-    edit: Exclude<AgentQueueAction, { kind: 'reorder' }>,
-    expectedRevision = queue()?.revision,
-  ) => {
+  const changeQueue = async (edit: AgentQueueAction, expectedRevision = queue()?.revision) => {
     const generation = activeHostInfo(rootId)?.generation;
     if (disposed || generation === undefined || expectedRevision === undefined || queueBusy())
       return false;
@@ -2985,7 +3002,12 @@ export function createConversationController(
           if (!obs?.run && sequence > observedThrough) needsObserve = true;
         }
         if (sequence <= observedThrough) continue;
-        if (fact.kind === 'step_ended') needsObserve = true;
+        if (
+          fact.kind === 'step_ended' ||
+          fact.kind === 'transport_fallback' ||
+          fact.kind === 'stop_requested'
+        )
+          needsObserve = true;
         if (fact.kind === 'opened' || fact.kind === 'executor_started' || fact.kind === 'ended') {
           if (fact.kind === 'ended') completedEventTurn.set(fact.failed ? null : ev.turnId);
           needsObserve = true;
@@ -3069,7 +3091,8 @@ export function createConversationController(
 
   cleanup(() => {
     disposed = true;
-    stopWatch();
+    stopSubscription?.leave();
+    stopSubscription = undefined;
   });
 
   const forking = signal(false);
@@ -3198,6 +3221,7 @@ export function createConversationController(
     openRoomWindow,
     leaveRoomWindow,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
+    isBot,
     nonBotSession,
     isRoom,
     hasMoreBefore: () => visibleEarlier() !== null,
@@ -3215,6 +3239,8 @@ export function createConversationController(
     pendingSends,
     editPendingSend,
     retryPendingSend,
+    checkPendingSend,
+    checkingSend,
     dismissPendingSend,
     queueBusy,
     queueError,
@@ -3245,6 +3271,16 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
+    moveQueuedMessage: (request: QueueMove) => {
+      if (disposed || queueBusy()) return;
+      const edit = order().move(request);
+      if (edit) void changeQueue(edit, request.revision);
+      else {
+        const generation = activeHostInfo(rootId)?.generation;
+        if (generation !== undefined) reportQueueError(generation, queueChanged());
+      }
+    },
     promoteQueuedMessage: (messageId: string) => changeQueue({ kind: 'promote', messageId }),
     updateQueuedMessage: (messageId: string, revision: number, message: string) =>
       changeQueue({ kind: 'update', messageId, message }, revision),

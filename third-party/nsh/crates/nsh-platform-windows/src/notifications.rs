@@ -358,6 +358,8 @@ fn show(notification: &Notification) -> Result<bool> {
     let toast = ToastNotification::CreateToastNotification(&document)?;
     toast.SetTag(&HSTRING::from(tag(&notification.id)))?;
     toast.SetGroup(&HSTRING::from(GROUP))?;
+    // A headless app's goes to the notification center without a banner.
+    toast.SetSuppressPopup(crate::headless::is_enabled())?;
     notifier.Show(&toast)?;
     Ok(true)
 }

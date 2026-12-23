@@ -74,12 +74,7 @@ impl Owner {
                 let source = match (&input, &reader) {
                     (CopySource::External(selection), Some(reader)) => {
                         maka_agent_facts::import::Source {
-                            adapter: match &reader.source.location {
-                                ImportLocation::Codex { .. } => "codex",
-                                ImportLocation::ClaudeCode { .. } => "claude-code",
-                                ImportLocation::OpenCode { .. } => "opencode",
-                            }
-                            .into(),
+                            adapter: super::adapter_name(&reader.source.location).into(),
                             session_id: selection.entry.session_id.clone(),
                         }
                     }

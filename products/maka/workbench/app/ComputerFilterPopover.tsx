@@ -24,6 +24,8 @@ import { wslStateCaption } from './ComputerModals';
 import { Popover } from './Workbench';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import type { Host } from './host';
+import type { RecallAnchor } from './RecallSearch';
 import type { RootCatalog } from './rootCatalog';
 import type { FleetMarkReadTarget } from './sidebarMultiComputer';
 import type {
@@ -66,7 +68,7 @@ export type WorkspaceBrowserFleet = {
   activateWsl(distro: string): void;
   connectComputer?(): void;
   openRemoteSettings(): void;
-  openSettingsOn?(root: RootInfo): void;
+  openSettingsOn?(root: RootInfo, page?: string): void;
   openRoomsOn?(root: RootInfo): void;
   openBotOn?(rootId?: string | null): void;
   activateWslForBot?(distro: string): void;
@@ -76,6 +78,12 @@ export type WorkspaceBrowserFleet = {
   activatingAutomationsWsl?(): string | null;
   automationsActive?(): boolean;
   openOfflineMirror(root: RootInfo): void;
+  recall?: {
+    search(): void;
+    resolveHost(rootId: string): Promise<Host>;
+    open(ref: ScopedSessionRef, anchor?: RecallAnchor): Promise<boolean>;
+    takeAnchor(rootId: string, sessionId: string): RecallAnchor | undefined;
+  };
   searchAcrossComputers?(): void;
   confirmRemoteSessionRemoval?(ref: ScopedSessionRef, current: () => boolean): Promise<boolean>;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;

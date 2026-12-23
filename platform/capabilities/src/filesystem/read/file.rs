@@ -217,7 +217,7 @@ pub struct PinnedReader<'a> {
     source: &'a CancellationToken,
 }
 impl PinnedReader<'_> {
-    fn check(&self) -> Result<(), ReadError> {
+    pub fn check(&self) -> Result<(), ReadError> {
         if self.closed.is_cancelled() || self.source.is_cancelled() {
             Err(ReadError::Retired)
         } else {

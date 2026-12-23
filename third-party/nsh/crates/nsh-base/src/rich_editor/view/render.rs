@@ -94,6 +94,23 @@ fn rect(b: Bounds<Points>) -> View {
         .pointer_events(PointerEvents::None)
 }
 
+/// `b` as the absolute placement of a box in the content.
+fn bounds_style(b: Bounds<Points>) -> Style {
+    let at = |key: StyleKey, value: Points| {
+        let value = key.number_value(value.0);
+        (key, value.unwrap_or(PropertyValue::Default))
+    };
+    Style::from_decls(
+        [
+            at(StyleKey::Left, b.origin.x),
+            at(StyleKey::Top, b.origin.y),
+            at(StyleKey::Width, b.size.width),
+            at(StyleKey::Height, b.size.height),
+        ]
+        .map(|(key, value)| StyleDecl::Set(key, value)),
+    )
+}
+
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
@@ -225,7 +242,15 @@ fn content(rv: Rv) -> impl IntoElement {
             // The presses below are the pointer's: a press focuses the
             // sink, which takes the keys and is the editor's one stop of
             // Tab, not this box.
-            .focusable(false),
+            .focusable(false)
+            // Nor is the box an element for screen readers, which have the
+            // sink as the editor's text box: the platforms make a view that
+            // takes presses a button, named by the text drawn in it, which
+            // the text box reads too. What else it holds is reached on its
+            // own: the controls the editor draws (a task's checkbox, a
+            // `details` marker, a block image's description), the app's
+            // block node views and its `content_layer`.
+            .accessible(false),
         &rv,
         Part::Content,
     )
@@ -390,6 +415,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(table::drop_line(rv.clone()))
     .child(gap_cursor(rv.clone()))
     .child(drop_cursor(rv.clone()))
+    .child(reveal_target(rv.clone()))
     .child(caret(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
@@ -425,20 +451,7 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 rv.sel_rev.get();
                 rv.layout_rev.get();
                 rv.doc_rev.get();
-                let b = rv.selection_box().unwrap_or_default();
-                let at = |key: StyleKey, value: Points| {
-                    let value = key.number_value(value.0);
-                    (key, value.unwrap_or(PropertyValue::Default))
-                };
-                Style::from_decls(
-                    [
-                        at(StyleKey::Left, b.origin.x),
-                        at(StyleKey::Top, b.origin.y),
-                        at(StyleKey::Width, b.size.width),
-                        at(StyleKey::Height, b.size.height),
-                    ]
-                    .map(|(key, value)| StyleDecl::Set(key, value)),
-                )
+                bounds_style(rv.selection_box().unwrap_or_default())
             };
             let box_ = view()
                 .element_ref(&anchor)
@@ -1417,6 +1430,8 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
         Some(
             marker
                 .pointer_events(PointerEvents::None)
+                // Drawn for the eye, as the items' text is (`text_block`).
+                .accessibility_elements_hidden(true)
                 .inline_style(move || {
                     props
                         .styles
@@ -1928,6 +1943,12 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
     let (frame_rv, lines_rv, spans_rv, sel_rv) = (rv.clone(), rv.clone(), rv.clone(), rv);
     // The text's box: its selection boxes, then the text over them.
     let text = text("")
+        // The document's text as drawn: the sink's value is that text for
+        // screen readers (`DocText`), so it is not read a second time here.
+        // The inline images, node views and mark views drawn in it go with
+        // it; the value reads them (`read_leaf`: a node's text, an image's
+        // `alt`).
+        .accessibility_elements_hidden(true)
         // The engine's layout: its lines without the placeholders of
         // spans' padding, so their offsets are the text's, and its own hit
         // testing, caret edges and range boxes.
@@ -2445,7 +2466,7 @@ fn leaf(
                     }
                     None => false,
                 };
-                selected.set(is_sel);
+                untracked(|| selected.set(is_sel));
             });
         }
         // What its position follows: the document (its block moving) and
@@ -2547,14 +2568,15 @@ fn node_view_block(
                 if !untracked(|| view.update(&it.node, &list)) {
                     generation.update(|g| *g += 1);
                 }
-                node.set(it.node.clone());
+                untracked(|| node.set(it.node.clone()));
             }
-            decorations.set(list);
+            untracked(|| decorations.set(list));
         });
     }
     {
         effect(move || {
-            selected.set(active.get().0);
+            let on = active.get().0;
+            untracked(|| selected.set(on));
         });
     }
     {
@@ -2750,6 +2772,19 @@ fn drop_cursor(rv: Rv) -> impl IntoElement {
     })
 }
 
+/// The selection reveal's box in the content, invisible: the core reveals it
+/// in the editor's scroll view and the scroll views around the editor, so
+/// the caret stays in view inside a scroll view around an auto-height editor
+/// (`Rv::scroll_into_view`, which places it).
+fn reveal_target(rv: Rv) -> impl IntoElement {
+    let (anchor, rect) = (rv.reveal_target, rv.reveal_rect);
+    view()
+        .element_ref(&anchor)
+        .absolute()
+        .pointer_events(PointerEvents::None)
+        .inline_style(move || bounds_style(rect.get()))
+}
+
 /// The caret, blinking while the editor has the focus.
 fn caret(rv: Rv) -> impl IntoElement {
     let (blink, focused) = (rv.blink, rv.focused);
@@ -2838,28 +2873,28 @@ fn sink(rv: Rv) -> impl IntoElement {
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
             let size = rv.viewport.get();
-            let y = anchor.y - rv.scroll_y.get();
-            Point::new(
-                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
-                y.min(size.height - px(1.0)).max(px(0.0)),
-            )
+            let position = Point::new(anchor.x, anchor.y - rv.scroll_y.get());
+            let at = Point::new(
+                position.x.min(size.width - px(1.0)).max(px(0.0)),
+                position.y.min(size.height - px(1.0)).max(px(0.0)),
+            );
+            (at, anchor + (at - position))
         })
     };
-    // Relative to the sink, which moves with the caret and the scroll: a
-    // scroll moves both alike, so it changes neither the rects nor the
-    // value (the platform places them by the sink's frame).
+    // The sink's origin in the content box changes on scroll only when
+    // clamped. While it follows the caret, reuse the selection rects.
+    let sink_origin = computed(move || at.get().1);
     let text_selection_rects = {
         let rv = rv.clone();
         computed(move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
-            let origin = sink_anchor(&rv);
+            let origin = sink_origin.get();
             let rects: Vec<Bounds<Points>> = rv
                 .accessible_selection_rects()
                 .into_iter()
                 .map(|mut b| {
-                    b.origin.x -= origin.x;
-                    b.origin.y -= origin.y;
+                    b.origin -= origin;
                     b
                 })
                 .collect();
@@ -2927,8 +2962,8 @@ fn sink(rv: Rv) -> impl IntoElement {
         .element_ref(&rv.input)
         .focusable(true)
         .absolute()
-        .left(move || Length::from(at.get().x))
-        .top(move || Length::from(at.get().y))
+        .left(move || Length::from(at.get().0.x))
+        .top(move || Length::from(at.get().0.y))
         .w(px(1.0))
         .h(px(SINK_HEIGHT))
         .pointer_events(PointerEvents::None)
@@ -2969,7 +3004,17 @@ fn sink(rv: Rv) -> impl IntoElement {
                 ..Default::default()
             })
         })
-        .label(move || props.accessibility_label.get().unwrap_or_default())
+        // Without a label of the app's, the placeholder names the editor, as
+        // a text box's names it on the web: it is drawn in a textblock, and
+        // the blocks are hidden from screen readers (`text_block`).
+        .label(move || {
+            props
+                .accessibility_label
+                .get()
+                .filter(|label| !label.is_empty())
+                .or_else(|| props.placeholder.get())
+                .unwrap_or_default()
+        })
         // The keyboard is the sink's, so the editor's accessory is too;
         // unset, the empty id (as the label's).
         .input_accessory(move || {
@@ -3209,21 +3254,94 @@ mod tests {
         }
     }
 
+    /// The starter schema with Tiptap's `mention` (drawn as `@label`).
+    fn mention_schema() -> crate::rich_editor::model::Schema {
+        use crate::rich_editor::{extensions::suggestion::mention_node, model::Schema};
+        let mut spec = starter::schema_spec();
+        spec.nodes.push(mention_node("mention", "@"));
+        Schema::new(spec).unwrap()
+    }
+
+    /// The whole document read at once, what [`DocText`]'s cache keeps up
+    /// with.
+    fn whole_reading(doc: &Node) -> String {
+        doc_reading(doc, 0, doc.content().size()).0
+    }
+
     #[test]
     fn the_documents_text_is_made_again_from_the_changed_blocks() {
         use crate::rich_editor::tables::test_util::{doc, p};
         let mut cache = DocText::default();
         let blocks: Vec<Node> = (0..50).map(|i| p(&format!("block {i} "))).collect();
         let first = doc(blocks.clone());
-        assert_eq!(&*cache.of(&first), first.text_content());
+        let lines: Vec<String> = (0..50).map(|i| format!("block {i} ")).collect();
+        assert_eq!(&*cache.of(&first), lines.join("\n"));
         let mut edited = blocks.clone();
         edited[10] = p("typed");
         edited.splice(20..22, [p("one"), p("two"), p("three")]);
         edited.remove(0);
         edited.push(p("last"));
         for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
-            assert_eq!(&*cache.of(&d), d.text_content());
+            assert_eq!(&*cache.of(&d), whole_reading(&d));
         }
+    }
+
+    #[test]
+    fn a_screen_reader_reads_a_mention_as_drawn_and_each_textblock_on_its_line() {
+        let schema = mention_schema();
+        let rule = json!({"type": "horizontalRule"});
+        let para =
+            |text: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": text}]});
+        let item = |text: &str| json!({"type": "listItem", "content": [para(text)]});
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                rule,
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "hi "},
+                    {"type": "mention", "attrs": {"id": "a", "label": "Alice"}},
+                    {"type": "text", "text": " see"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "this"},
+                ]},
+                {"type": "paragraph"},
+                {"type": "bulletList", "content": [item("one"), item("two")]},
+                rule,
+                para("end"),
+            ]}))
+            .unwrap();
+        // The mention as its `@label`; a line each for the textblocks,
+        // the empty one too, the list's included; the rules have no text
+        // and take no line, as `text_between` gives them none.
+        let text = "hi @Alice see\nthis\n\none\ntwo\nend";
+        assert_eq!(whole_reading(&d), text);
+        assert_eq!(&*DocText::default().of(&d), text);
+    }
+
+    #[test]
+    fn a_kept_block_takes_a_break_only_after_a_block_that_takes_a_line() {
+        use crate::rich_editor::{
+            model::Fragment,
+            tables::test_util::{doc, p, schema},
+        };
+        let rule = schema()
+            .node("horizontalRule", None, Fragment::empty(), vec![])
+            .unwrap();
+        let (start, end) = (p("start"), p("end"));
+        let mut cache = DocText::default();
+        assert_eq!(
+            &*cache.of(&doc(vec![start.clone(), rule.clone(), end.clone()])),
+            "start\nend"
+        );
+        // The rule and `end` are kept (the same nodes): nothing before
+        // `end` takes a line any more.
+        assert_eq!(
+            &*cache.of(&doc(vec![rule.clone(), rule.clone(), end.clone()])),
+            "end"
+        );
+        assert_eq!(
+            &*cache.of(&doc(vec![rule.clone(), start, end])),
+            "start\nend"
+        );
     }
 
     #[test]
@@ -3233,12 +3351,92 @@ mod tests {
         // "ab" at 1..3, "cdé😀" at 5..10 (the emoji two units, one
         // position each per UTF-16 unit).
         let d = doc(vec![p("ab"), p("cdé😀")]);
-        assert_eq!(&*cache.of(&d), "abcdé😀");
+        assert_eq!(&*cache.of(&d), "ab\ncdé😀");
         let offsets: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 99]
             .into_iter()
             .map(|pos| cache.offset(pos))
             .collect();
-        assert_eq!(offsets, [0, 0, 1, 2, 2, 2, 3, 5, 7, 7, 7]);
+        // Between the blocks (4) before the break, inside the second (5)
+        // past it.
+        assert_eq!(offsets, [0, 0, 1, 2, 2, 3, 4, 6, 8, 8, 8]);
+    }
+
+    #[test]
+    fn a_position_past_a_mention_counts_the_text_it_reads_as() {
+        let schema = mention_schema();
+        // "hi " at 1..4, the mention 4..5, "!" 5..6; "b" at 8..9.
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "hi "},
+                    {"type": "mention", "attrs": {"id": "a", "label": "Alice"}},
+                    {"type": "text", "text": "!"},
+                ]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "b"}]},
+            ]}))
+            .unwrap();
+        let mut cache = DocText::default();
+        assert_eq!(&*cache.of(&d), "hi @Alice!\nb");
+        let offsets: Vec<u32> = [1, 4, 5, 6, 7, 8, 9, 10]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [0, 3, 9, 10, 10, 11, 12, 12]);
+    }
+
+    #[test]
+    fn an_inline_image_reads_as_its_alt() {
+        let schema = starter::schema();
+        // "Look at " at 1..9, the image 9..10, " here" 10..15; the second
+        // paragraph's image, which has no `alt`, at 17..18, "!" 18..19.
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Look at "},
+                    {"type": "image", "attrs": {"src": "c.png", "alt": "Q3 revenue chart"}},
+                    {"type": "text", "text": " here"},
+                ]},
+                {"type": "paragraph", "content": [
+                    {"type": "image", "attrs": {"src": "d.png"}},
+                    {"type": "text", "text": "!"},
+                ]},
+            ]}))
+            .unwrap();
+        let mut cache = DocText::default();
+        // Its description where it stands; one without reads as nothing.
+        assert_eq!(&*cache.of(&d), "Look at Q3 revenue chart here\n!");
+        // Past it, a position counts the description.
+        let offsets: Vec<u32> = [9, 10, 15, 17, 18, 19]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [8, 24, 29, 30, 30, 31]);
+    }
+
+    #[test]
+    fn a_block_image_is_not_read_in_the_text() {
+        use crate::rich_editor::model::Schema;
+        // An app's image that is a block: an element of its own, which its
+        // `alt` names (`image_of`), not drawn in a textblock's text.
+        let mut spec = starter::schema_spec();
+        let (_, image) = spec
+            .nodes
+            .iter_mut()
+            .find(|(name, _)| name == "image")
+            .expect("the starter's image");
+        image.inline = false;
+        image.group = Some("block".into());
+        let schema = Schema::new(spec).unwrap();
+        let para =
+            |text: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": text}]});
+        let d = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                para("before"),
+                {"type": "image", "attrs": {"src": "c.png", "alt": "Q3 revenue chart"}},
+                para("after"),
+            ]}))
+            .unwrap();
+        assert_eq!(&*DocText::default().of(&d), "before\nafter");
     }
 
     #[test]
@@ -4089,16 +4287,66 @@ mod marker_tests {
     }
 }
 
-/// The document's text (its `text_content`), the editor's accessibility
-/// value: kept for the last document, and made again from the text of
-/// its top-level blocks, of which only the changed ones are read again.
-/// The value is read on every edit, and the whole document's text of a
-/// long one takes milliseconds (#3950).
+/// What a screen reader reads of the document, the editor's accessibility
+/// value: each textblock a line (`text_between` with [`BLOCK_BREAK`]
+/// between blocks), and each leaf as it reads ([`read_leaf`]: a mention
+/// as its `@name`). Kept for the last document, and made again from the
+/// text of its top-level blocks, of which only the changed ones are read
+/// again. The value is read on every edit, and the whole document's text
+/// of a long one takes milliseconds (#3950).
 #[derive(Default)]
 struct DocText {
     doc: Option<Node>,
     text: Option<Arc<str>>,
-    blocks: Vec<(Node, String)>,
+    /// Each top-level block, its text and whether it takes a line (a
+    /// textblock, or a leaf with text, is in it): a [`BLOCK_BREAK`] goes
+    /// before each one that does but the first.
+    blocks: Vec<(Node, String, bool)>,
+}
+
+/// What separates two blocks' text in [`DocText`]: a line break, as in a
+/// native text view's value.
+const BLOCK_BREAK: &str = "\n";
+
+/// The text of `doc` from `from` to `to` (positions in its content) as
+/// [`DocText`] reads it, and whether a block that takes a line starts
+/// there.
+fn doc_reading(doc: &Node, from: usize, to: usize) -> (String, bool) {
+    doc.content()
+        .text_between_with(from, to, Some(BLOCK_BREAK), &mut read_leaf)
+}
+
+/// Writes what leaf `node` reads as: the text it is drawn as (a
+/// one-character `leaf_text`, as a line break draws it, else its type's
+/// `render_text`, a mention's `@name`), else its type's `leaf_text`, else
+/// an inline image's `alt` ([`inline_image_alt`]). A leaf that a node view
+/// or an image draws reads as its text too ([`Rv::leaf_text`] draws none
+/// for it).
+fn read_leaf(node: &Node, text: &mut String) {
+    let spec = node.ty().spec();
+    let leaf_text = spec.leaf_text.as_deref();
+    if let Some(t) = leaf_text.filter(|t| utf16_len(t) == 1) {
+        text.push_str(t);
+        return;
+    }
+    let drawn = spec.render_text.as_ref().map(|render| render.text(node));
+    match drawn {
+        Some(drawn) if !drawn.is_empty() => text.push_str(&drawn),
+        _ => text.push_str(leaf_text.or_else(|| inline_image_alt(node)).unwrap_or("")),
+    }
+}
+
+/// What an inline image reads as: its `alt`, the description [`image_of`]
+/// gives the image. Drawn in a textblock's text, which screen readers do
+/// not reach (`text_block`), it is read where it stands in the text, as a
+/// browser's editable text reads an `img`'s `alt`. A block image is drawn
+/// as an element of its own, which its `alt` names, so it reads as nothing
+/// here.
+fn inline_image_alt(node: &Node) -> Option<&str> {
+    if !node.is_inline() || render_kind(node) != Some("image") {
+        return None;
+    }
+    node.attrs().get("alt").and_then(Value::as_str)
 }
 
 impl DocText {
@@ -4124,14 +4372,32 @@ impl DocText {
             tail += 1;
         }
         let mut old = old.into_iter();
-        let mut blocks: Vec<(Node, String)> = old.by_ref().take(head).collect();
+        let mut blocks: Vec<(Node, String, bool)> = old.by_ref().take(head).collect();
+        // Read in the document, not in the block, so that the block's own
+        // start (a textblock takes a line) counts as its descendants' do.
+        let mut start: usize = blocks.iter().map(|(b, ..)| b.node_size()).sum();
         for i in head..new_len - tail {
             let child = content.child(i);
-            blocks.push((child.clone(), child.text_content()));
+            let end = start + child.node_size();
+            let (text, line) = doc_reading(doc, start, end);
+            blocks.push((child.clone(), text, line));
+            start = end;
         }
         blocks.extend(old.skip(old_len - tail - head));
-        let mut text = String::with_capacity(blocks.iter().map(|(_, t)| t.len()).sum());
-        for (_, t) in &blocks {
+        let mut text = String::with_capacity(
+            blocks
+                .iter()
+                .map(|(_, t, _)| t.len() + BLOCK_BREAK.len())
+                .sum(),
+        );
+        let mut lines = false;
+        for (_, t, line) in &blocks {
+            if *line {
+                if lines {
+                    text.push_str(BLOCK_BREAK);
+                }
+                lines = true;
+            }
             text.push_str(t);
         }
         let text: Arc<str> = text.into();
@@ -4142,19 +4408,34 @@ impl DocText {
     }
 
     /// The UTF-16 offset in the text ([`DocText::of`]) of document
-    /// position `pos`: the top-level blocks before it whole, and the text
-    /// of the one it is in up to it. Read after [`DocText::of`] for the
+    /// position `pos`: the top-level blocks before it whole, with the
+    /// breaks between them, and the text of the one it is in up to it: a
+    /// position inside a textblock is past the break before it, one
+    /// between two blocks before it. Read after [`DocText::of`] for the
     /// same document.
     fn offset(&self, pos: usize) -> u32 {
+        let Some(doc) = &self.doc else {
+            return 0;
+        };
         let mut offset = 0;
         let mut start = 0;
-        for (block, text) in &self.blocks {
+        let mut lines = false;
+        for (block, text, line) in &self.blocks {
             let end = start + block.node_size();
             if pos < end {
-                // Inside the block: past its opening token.
-                let inner = pos.saturating_sub(start + 1).min(block.content().size());
-                let before = block.text_between(0, inner, Some(""), None);
-                return (offset + utf16_len(&before)) as u32;
+                let (before, started) = doc_reading(doc, start, pos);
+                let gap = if started && lines {
+                    utf16_len(BLOCK_BREAK)
+                } else {
+                    0
+                };
+                return (offset + gap + utf16_len(&before)) as u32;
+            }
+            if *line {
+                if lines {
+                    offset += utf16_len(BLOCK_BREAK);
+                }
+                lines = true;
             }
             offset += utf16_len(text);
             start = end;

@@ -24,7 +24,7 @@ use maka_agent_facts::{durable::*, session::Lineage};
 use maka_event_log::{
     StoreError,
     connection::Query,
-    root_store::{DataChange, DataWriter},
+    root_store::DataWriter,
     sessions::{CatalogFilter, CatalogScope, SessionRecord},
     writeback::{Notification, Prepared, Statement},
 };
@@ -166,15 +166,7 @@ pub struct IdPage {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Catalog commands are serialized individually; keep lineage payloads inline"
-)]
 pub enum ControlEdit {
-    MarkRead {
-        #[serde(default)]
-        message_id: Option<String>,
-    },
     EstablishLineage {
         lineage: Lineage,
         source: HistoryCut,
@@ -349,8 +341,6 @@ impl SessionCatalog {
             })
             .await
     }
-    /// Preparing neither writes the marker nor replays a handler. Host may
-    /// atomically commit this decision with its original provider receipt.
     pub fn record_in_tx(
         &self,
         c: &Connection,
@@ -364,11 +354,18 @@ impl SessionCatalog {
             .into_iter()
             .next())
     }
+    pub fn mark_read_in_tx(
+        &self,
+        c: &Connection,
+        session: &str,
+        id: FactId,
+        at: UnixMillis,
+        expected_message_id: Option<&str>,
+    ) -> Result<Option<(Record, bool)>, StoreError> {
+        index::mark_read(c, self, session, id, at, expected_message_id)
+    }
     pub fn control_statement(&self, session: String, command: ControlCommand) -> ControlStatement {
         ControlStatement(self.clone(), session, command)
-    }
-    pub fn prepare(&self, session: String, command: ControlCommand) -> DataChange {
-        self.data.prepare(self.control_statement(session, command))
     }
     pub async fn apply(&self, session: String, command: ControlCommand) -> Result<u64, StoreError> {
         self.data

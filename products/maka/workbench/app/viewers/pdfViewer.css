@@ -117,9 +117,23 @@ body {
   z-index: 2;
   user-select: text;
   -webkit-user-select: text;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
   --min-font-size: 1;
   --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
   --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.textLayer[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.textLayer[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.textLayer[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
 }
 
 .textLayer :is(span, br) {
@@ -175,4 +189,25 @@ body {
 .textLayer .pdf-match-active {
   background: var(--pdf-match-active);
   outline: 1px solid var(--pdf-accent);
+}
+
+.pdf-quote {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  z-index: 1;
+}
+
+.pdf-quote > div {
+  position: absolute;
+  background: rgba(255, 202, 40, 0.38);
+  border-bottom: 1px solid #ad7200;
+}
+
+@media (forced-colors: active) {
+  .pdf-quote > div {
+    forced-color-adjust: none;
+    outline: 2px solid Highlight;
+  }
 }

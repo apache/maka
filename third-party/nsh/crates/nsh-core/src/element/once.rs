@@ -88,17 +88,34 @@ impl super::Input {
         scope: Scope<E>,
         handle: impl Fn(&crate::PasteEvent) -> Option<E> + 'static,
     ) -> Self {
-        self.on_paste(move |paste: &crate::PasteEvent| {
-            let Some(event) = handle(paste) else { return };
-            if paste.uris.is_empty() {
-                scope.emit(event);
-            } else {
-                let event = FilePasteEvent {
-                    event,
-                    uris: paste.uris.clone(),
-                };
-                super::reactive::emit(scope.host, Box::new(event));
+        self.__on_paste_forward(scope, move |paste, emit| {
+            if let Some(event) = handle(paste) {
+                emit(event);
             }
+        })
+    }
+
+    /// Reports a native paste through `scope`, granting `paste.uris` to a
+    /// listening JS runtime only if conversion succeeds, while letting the
+    /// component choose when the event is emitted relative to its own edit.
+    #[doc(hidden)]
+    pub fn __on_paste_forward<E: Event>(
+        self,
+        scope: Scope<E>,
+        handle: impl Fn(&crate::PasteEvent, &dyn Fn(E)) + 'static,
+    ) -> Self {
+        self.on_paste(move |paste: &crate::PasteEvent| {
+            handle(paste, &|event| {
+                if paste.uris.is_empty() {
+                    scope.emit(event);
+                } else {
+                    let event = FilePasteEvent {
+                        event,
+                        uris: paste.uris.clone(),
+                    };
+                    super::reactive::emit(scope.host, Box::new(event));
+                }
+            });
         })
     }
 }
@@ -318,7 +335,9 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
             };
             let held = props.held();
             *props = held.clone();
-            C::view(held, scope).into_element().0
+            crate::reactive::component_body(super::reactive::Rust, || {
+                C::view(held, scope).into_element().0
+            })
         })
     }
 

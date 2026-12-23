@@ -1,5 +1,5 @@
-//! The open and save panels an app has up (`file_requests.rs`: `pick_paths`,
-//! `pick_save_path`, `Picker.pickFiles`; `picker.rs`: `Picker.pickImages`),
+//! The open and save panels an app has up (`file_requests.rs`: `FileDialog`,
+//! `Picker.pickFiles`; `picker.rs`: `Picker.pickImages`),
 //! by surface. The user closes a panel by answering it. If the app stops or
 //! its surface drops first, the panel would stay on the host's window and
 //! block it, and its answer would go to an engine that is gone. [`close`]

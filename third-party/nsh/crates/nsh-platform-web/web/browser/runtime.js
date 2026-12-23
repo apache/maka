@@ -80,13 +80,15 @@ export function createBrowserHost(player) {
   let current, pageRealmUsed = false;
   return {
     // The web views' bridge, loaded by URL (`op_web`).
-    webBridge: new URL("./web-bridge.js", import.meta.url).href,
+    webBridge: player.options?.pluginUrls ? "" : new URL("./web-bridge.js", import.meta.url).href,
     bind(wasm) {
       return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name,
         typeof value === "function" && name !== "nsh_browser_trace"
           ? (...args) => {
             const app = current;
-            return app?.values ? app.values.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value(...args);
+            return app?.values
+              ? app.values.boundary(() => value(...args), () => wasm.nsh_browser_trace(), name !== "nsh_browser_read" && name !== "nsh_browser_write")
+              : value(...args);
           } : value,
       ]));
     },
@@ -104,7 +106,7 @@ export function createBrowserHost(player) {
     // their files (a published app's, `web::publish_modules`), so the realm
     // needs no import map and no blob URL, which a strict `script-src`
     // refuses; its chunk loader still maps chunk ids to `chunks`.
-    async run(entry, { appId = "", capabilities = "", imports: moduleMap = {}, chunks = {}, nativeExports = {}, linked = false, params } = {}, owned = []) {
+    async run(entry, { appId = "", capabilities = "", imports: moduleMap = {}, chunks = {}, nativeExports = {}, linked = false, params, sandbox = false, spaceBridge = null } = {}, owned = []) {
       if (current?.stopping) throw new Error("cannot start an app during disposal");
       const [width, height] = player.reset();
       let values;
@@ -143,29 +145,43 @@ export function createBrowserHost(player) {
         },
       };
       try {
-        frame = document.createElement("iframe");
-        frame.hidden = true;
-        frame.setAttribute("aria-hidden", "true");
-        // In the document's body, not the player's container: a page that
-        // keeps one player moves `player.root` from view to view, and the
-        // container the player was made in leaves the document with its
-        // view. A frame outside the document has no window. Nor in the
-        // root, which moves: moving a frame discards its document.
-        (document.body ?? document.documentElement).append(frame);
-        let realm = frame.contentWindow, doc;
-        try { doc = realm.document; } catch (error) {
-          // A page with an opaque origin (a `sandbox` without
-          // `allow-same-origin`) cannot reach its own frames, so the app
-          // runs in the page's realm. A document keeps the modules and the
-          // import map it loaded, so that realm runs one app. Any other
-          // failure is not that.
-          if (error?.name !== "SecurityError") throw error;
-          if (pageRealmUsed) throw new Error("this page has an opaque origin and runs one app; reload it to run another");
+        let realm, doc;
+        if (sandbox) {
+          // Sandboxed plugins must execute inside a dedicated opaque-origin
+          // <iframe sandbox="allow-scripts"> document (no allow-same-origin).
+          if (location.origin !== "null") {
+            throw new Error("sandboxed plugin requires an opaque-origin sandbox iframe");
+          }
+          if (pageRealmUsed) throw new Error("this opaque-origin plugin iframe runs one plugin; recreate it to run another");
           pageRealmUsed = true;
-          frame.remove();
           frame = null;
           realm = window;
           doc = document;
+        } else {
+          frame = document.createElement("iframe");
+          frame.hidden = true;
+          frame.setAttribute("aria-hidden", "true");
+          // In the document's body, not the player's container: a page that
+          // keeps one player moves `player.root` from view to view, and the
+          // container the player was made in leaves the document with its
+          // view. A frame outside the document has no window. Nor in the
+          // root, which moves: moving a frame discards its document.
+          (document.body ?? document.documentElement).append(frame);
+          realm = frame.contentWindow;
+          try { doc = realm.document; } catch (error) {
+            // A page with an opaque origin (a `sandbox` without
+            // `allow-same-origin`) cannot reach its own frames, so the app
+            // runs in the page's realm. A document keeps the modules and the
+            // import map it loaded, so that realm runs one app. Any other
+            // failure is not that.
+            if (error?.name !== "SecurityError") throw error;
+            if (pageRealmUsed) throw new Error("this page has an opaque origin and runs one app; reload it to run another");
+            pageRealmUsed = true;
+            frame.remove();
+            frame = null;
+            realm = window;
+            doc = document;
+          }
         }
         if (frame) stopped.push(delegateFrames(realm, window));
         // An `about:blank` frame resolves against its creator's base
@@ -220,7 +236,7 @@ export function createBrowserHost(player) {
           // Match module scripts' CORS loading so a CDN bootstrap's execution
           // errors retain their filename and original rejection value.
           bootstrap.crossOrigin = "anonymous";
-          bootstrap.src = new URL("./bootstrap.js", import.meta.url).href;
+          bootstrap.src = player.options?.pluginUrls?.bootstrapUrl ?? new URL("./bootstrap.js", import.meta.url).href;
           bootstrap.onerror = async () => {
             let detail = bootstrap.src;
             // A stalled probe must not hide the load failure. Stop it early.
@@ -250,6 +266,7 @@ export function createBrowserHost(player) {
           createHost, createStandard, createResource, createLists, configureAPIs, createHot } = scope;
         values = new Values();
         values.trace = () => player.wasm.nsh_browser_trace();
+        values.attachReactive(player.wasm, values.trace);
         values.report = report;
         current.values = values;
         current.imports = values.imports(() => player.wasm.memory);
@@ -305,7 +322,7 @@ export function createBrowserHost(player) {
         // any of the app's code runs.
         const network = !!player.testing;
         scope.installTesting(realm, call, { active, wake: requestPump, network });
-        scope.installFetch(realm, call, { active, wake: requestPump, network, base: player.siteBase });
+        if (!sandbox) scope.installFetch(realm, call, { active, wake: requestPump, network, base: player.siteBase });
         lists = createLists(call, values, reactive, dom, active, requestPump);
         dom.rt.list = lists.render;
         components = createComponents(call, values, reactive, dom);
@@ -313,11 +330,14 @@ export function createBrowserHost(player) {
         // A UI set a later gate registers fills this namespace in place.
         for (const specifier of Object.keys(nativeExports)) if (!modules.exports.has(specifier)) modules.exports.set(specifier, Object.create(null));
         dom.setMeasure((node, what) => modules.measure(node, what));
-        animation = createAnimation(call, active, requestPump, env);
+        animation = createAnimation(call, active, requestPump, env, done => player.afterLayout(done));
         const nsh = modules.exports.get("nsh") ?? {};
         const canvas = createCanvas(call, reactive, dom, active, requestPump, (op, receiver, args) => modules.request(op, receiver, args));
         Object.assign(nsh, animation.api, canvas, { PanResponder: gestures.PanResponder });
-        Object.assign(nsh, reactive, env.api, { List: lists.render, mount: dom.mount, resource: createResource(call, reactive, active, requestPump), keymap: createKeymap(call, reactive, dom, env.api.platform, requestPump, hot) });
+        const resource = createResource(call, reactive, active, requestPump);
+        // An `async` function makes a resource (`computed(async fn)`), as in nsh-js.
+        const computed = (fn, options) => typeof fn === "function" && fn[Symbol.toStringTag] === "AsyncFunction" ? resource.tracked(fn, options) : reactive.computed(fn, options);
+        Object.assign(nsh, reactive, env.api, { computed, List: lists.render, mount: dom.mount, resource, keymap: createKeymap(call, reactive, dom, env.api.platform, requestPump, hot) });
         host = createHost(call, reactive, dom, env, active, nsh.host);
         nsh.host = host.host;
         configureAPIs(nsh, modules, dom, active, env, {
@@ -351,6 +371,7 @@ export function createBrowserHost(player) {
         namespaces.set("nsh/android", { ...mobile, isAvailable: false });
         namespaces.set("nsh/ios", { ...mobile, isAvailable: false });
         namespaces.set("nsh", nsh);
+        namespaces.set("nsh/rtc", { MediaSurface: nsh.MediaSurface });
         namespaces.set("nsh/web", page.exports);
         namespaces.set("nsh:rt", dom.rt);
         // Development bundles import it for `__nsh_hot`, the global their
@@ -361,11 +382,21 @@ export function createBrowserHost(player) {
         } });
         for (const [specifier, namespace] of Object.entries(env.modules)) namespaces.set(specifier, namespace);
         namespaces.set("nsh/i18n", i18n.api);
-        namespaces.set("nsh/host", { host: nsh.host });
-        namespaces.set("nsh/native", { nativeComponent: nsh.nativeComponent, nativeModule: nsh.nativeModule });
         namespaces.set("nsh/keymap", { keymap: nsh.keymap });
         namespaces.set("nsh/animated", animation.api);
         namespaces.set("nsh/gesture", { PanResponder: gestures.PanResponder });
+        if (sandbox) {
+          const allowed = new Set(["nsh", "nsh/base", "nsh:rt", "nsh/i18n", "nsh/keymap", "nsh/animated", "nsh/gesture", "buffer"]);
+          for (const key of [...namespaces.keys()]) {
+            if (!allowed.has(key)) namespaces.delete(key);
+          }
+          for (const stripped of ["host", "nativeComponent", "nativeModule", "Clipboard", "Picker", "Notifications", "Audio", "Linking", "UrlScheme", "Updater", "LoginItem", "Windows", "FileDialog", "Storage", "MediaSession", "ScreenColor"]) {
+            delete nsh[stripped];
+          }
+        } else {
+          namespaces.set("nsh/host", { host: nsh.host });
+          namespaces.set("nsh/native", { nativeComponent: nsh.nativeComponent, nativeModule: nsh.nativeModule });
+        }
         // Namespace imports and development bundles need the full module
         // catalog too. One map covers these and the late-bound exports of
         // published chunks, including browsers that accept only one map.
@@ -378,18 +409,22 @@ export function createBrowserHost(player) {
         if (!linked) addImportMap(doc, { imports: map });
         const finished = new Promise((resolve, reject) => {
           rejectLoad = reject;
-          Object.defineProperty(realm, "__nsh_browser_realm", { value: Object.freeze({
-            entry: entryURL.href, base: chunkBase.href, modules: namespaces, watch: watcher => { watchers.push(watcher); },
-            // A chunk's URL by the one its id resolves to (the import map's
-            // keys), for the chunk loader of a linked app.
-            resolve: url => map[url] ?? url,
-            setImporter: load => { app.importModule = load; },
-            live: active, prepareChunk: id => player.options.prepareChunk?.(id), ready: resolve, failed: reject,
-          }) });
+          Object.defineProperty(realm, "__nsh_browser_realm", {
+            configurable: true,
+            value: Object.freeze({
+              entry: entryURL.href, base: chunkBase.href, modules: namespaces, watch: watcher => { watchers.push(watcher); },
+              // A chunk's URL by the one its id resolves to (the import map's
+              // keys), for the chunk loader of a linked app.
+              resolve: url => map[url] ?? url,
+              setImporter: load => { app.importModule = load; },
+              live: active, sandbox, spaceBridge,
+              prepareChunk: id => player.options.prepareChunk?.(id), ready: resolve, failed: reject,
+            }),
+          });
         });
         const script = doc.createElement("script");
         script.type = "module";
-        script.src = new URL("./realm.js", import.meta.url).href;
+        script.src = player.options?.pluginUrls?.realmUrl ?? new URL("./realm.js", import.meta.url).href;
         script.onerror = () => rejectLoad?.(new Error("could not load the app realm"));
         doc.head.append(script);
         await finished;

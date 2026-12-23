@@ -173,6 +173,18 @@ pub enum RemoteClientError {
     NoNativeRoute,
 }
 
+impl RemoteClientError {
+    pub fn is_stream_budget_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(source)
+                if source
+                    .downcast_ref::<maka_remote_transport::StreamBudgetExhausted>()
+                    .is_some()
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDeploymentRef {
@@ -1319,6 +1331,11 @@ impl RemoteHostConnection {
                 "unexpected anchor response".into(),
             )),
         }
+    }
+
+    /// Immediately close the underlying peer transport without waiting on the anchor.
+    pub fn abort(self) {
+        self.handle.link.close();
     }
 
     /// Gracefully detach this remote session without stopping the Host.

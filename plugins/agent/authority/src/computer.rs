@@ -52,7 +52,16 @@ impl NativeCallContext {
     }
 }
 
+pub struct RoomResource {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
 pub trait NativeCallAccess: Access {
+    fn read_joined_room<'a>(
+        &'a self,
+        address: &'a maka_agent_facts::read::QualifiedResourceAddress,
+        context: &'a Context,
+    ) -> BoxFuture<'a, Result<Option<RoomResource>, ToolError>>;
     fn call(&self) -> &ToolCallContext;
     /// Original data owner observation; live capability and Root checks still apply.
     fn run_owner(&self) -> &maka_agent_facts::durable::RunOwner;

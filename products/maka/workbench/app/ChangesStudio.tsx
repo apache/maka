@@ -99,6 +99,7 @@ import {
   controlDisabledStyle,
   controlStyle,
   DisclosureChevron,
+  dropdownMotionProps,
   floatingStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -1438,6 +1439,7 @@ export function ChangesStudio(props: {
               align="start"
               offset={4}
               margin={8}
+              {...dropdownMotionProps('bottom', 'start')}
               style={{ flexShrink: 0 }}
               popupStyle={{ ...floatingStyle(), width: 168 }}
               trigger={
@@ -1546,6 +1548,7 @@ export function ChangesStudio(props: {
                 align="start"
                 offset={4}
                 margin={8}
+                {...dropdownMotionProps('bottom', 'start')}
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
                   ...floatingStyle(),
@@ -1673,6 +1676,7 @@ export function ChangesStudio(props: {
                 align="start"
                 offset={4}
                 margin={8}
+                {...dropdownMotionProps('bottom', 'start')}
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
                   ...floatingStyle(),
@@ -1803,6 +1807,7 @@ export function ChangesStudio(props: {
             align="end"
             offset={4}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{ ...floatingStyle(), width: 220 }}
             trigger={
               <Button
@@ -1904,6 +1909,7 @@ export function ChangesStudio(props: {
             align="end"
             offset={4}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{ ...floatingStyle(), width: 208 }}
             trigger={
               <Button

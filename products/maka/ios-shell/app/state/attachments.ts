@@ -30,6 +30,7 @@ import {
   signal,
   untracked,
   type Accessor,
+  type PasteEvent,
 } from 'nsh';
 import { iosAttachments, type MediaPick } from 'maka/host';
 import type {
@@ -38,6 +39,13 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import { tr } from '../locale';
 import { motion } from '../theme/tokens';
+import {
+  belongsToDraft,
+  type DraftImage,
+  imageEntry,
+  putAttachment,
+  snapshot,
+} from './attachmentPolicy';
 import { showToast } from './hostPool';
 
 export const attachmentLimit = 4;
@@ -59,14 +67,6 @@ export type AttachmentInfo = Pick<AgentAttachment, 'name' | 'mimeType' | 'bytes'
 export type ReadyAttachment = AttachmentInfo & { id: string };
 export type PickerKind = 'photos' | 'camera' | 'files' | 'scan';
 type Local = { url: string; picker?: PickerKind | 'drop' };
-type ReplyImage = {
-  rootId: string;
-  sessionId: string;
-  generation: number;
-  artifactId: string;
-  name: string;
-  blob: Blob;
-};
 type Entry = {
   key: number;
   info: AttachmentInfo;
@@ -154,8 +154,7 @@ function remove(owner: string, key: number) {
 }
 
 export function takeAttachmentSnapshot(owner: string): readonly ReadyAttachment[] | null {
-  const items = draftAttachments(owner);
-  return items.every((item) => item.kind === 'ready') ? items.map((item) => item.info) : null;
+  return snapshot(draftAttachments(owner));
 }
 
 export function consumeAttachments(owner: string, snapshot: readonly ReadyAttachment[]) {
@@ -380,10 +379,7 @@ export function createAttachmentComposer(
     }
   });
   const put = (item: DraftAttachment, replace?: number) => {
-    update(owner, (items) => {
-      if (replace === undefined) return [...items, item];
-      return items.map((previous) => (previous.key === replace ? item : previous));
-    });
+    update(owner, (items) => putAttachment(items, item, replace));
   };
   const begin = (entry: LocalEntry, bound: number, replace?: number) => {
     const item = {
@@ -423,12 +419,11 @@ export function createAttachmentComposer(
       if (!listening()) return;
       offered.set(mimeTypes.length);
     };
-    const receive = ({ files }: { files: DroppedFile[] }) => {
-      leave();
+    const stage = (files: DroppedFile[], readError: string) => {
       const connection = bound();
       const dropLease = lease;
       if (connection === undefined || review() || !dropLease) return;
-      if (!files.length) return showToast(tr('Could not read the dropped files.'));
+      if (!files.length) return showToast(readError);
       if (files.length > slots()) return limitNotice();
       const accepted: File[] = [];
       for (const { file, name, status } of files) {
@@ -452,8 +447,8 @@ export function createAttachmentComposer(
         }
       } catch (cause) {
         release();
-        console.warn('Could not stage dropped attachments', cause);
-        return showToast(tr('Could not read the dropped files.'));
+        console.warn('Could not stage attachments', cause);
+        return showToast(readError);
       }
 
       // Until confirm takes this exact batch, no draft or Host call owns its URLs.
@@ -481,7 +476,27 @@ export function createAttachmentComposer(
       };
       review.set(pending);
     };
-    return { listening, slots, hovering, enter, leave, receive, review };
+    const receive = ({ files }: { files: DroppedFile[] }) => {
+      leave();
+      stage(files, tr('Could not read the dropped files.'));
+    };
+    const paste = ({ files, tooLarge, uris }: PasteEvent) => {
+      if (!files.length && !tooLarge.length && !uris.length) return;
+      const batch: DroppedFile[] = files.map((file) => ({ file, name: file.name, status: 'read' }));
+      for (const { name } of tooLarge) batch.push({ file: null, name, status: 'tooLarge' });
+      stage(batch, tr('Could not select attachments.'));
+    };
+    return {
+      listening,
+      slots,
+      hovering,
+      enter,
+      leave,
+      receive,
+      review,
+      paste,
+      pasteMaxSize: maxBytes,
+    };
   }
 
   const prepare = async (
@@ -642,8 +657,11 @@ export function createAttachmentComposer(
       picking.set(null);
     }
   };
-  const replyImageIssue = (image: ReplyImage) => {
-    if (items().some((item) => item.replyImageId === image.artifactId))
+  const draftImageIssue = (image: DraftImage) => {
+    if (
+      image.artifactId !== undefined &&
+      items().some((item) => item.replyImageId === image.artifactId)
+    )
       return tr('Already in draft');
     if (image.blob.size > maxBytes) return tr('{name} exceeds 16 MiB', { name: image.name });
     if (items().length >= attachmentLimit)
@@ -654,28 +672,18 @@ export function createAttachmentComposer(
     dropTarget,
     scanAvailable,
     picking: () => picking() !== null,
-    replyImageIssue,
-    addReplyImage(image: ReplyImage) {
+    draftImageIssue,
+    addDraftImage(image: DraftImage) {
       if (
         !active() ||
         !lease ||
         picking() ||
-        image.rootId !== rootId ||
-        image.sessionId !== sessionId ||
-        image.generation !== generation() ||
-        replyImageIssue(image)
+        !belongsToDraft(image, rootId, sessionId, generation()) ||
+        draftImageIssue(image)
       )
         return false;
       animateAttachmentChange();
-      begin(
-        {
-          key: ++nextKey,
-          replyImageId: image.artifactId,
-          info: { name: image.name, mimeType: image.blob.type, bytes: image.blob.size },
-          local: { url: URL.createObjectURL(image.blob) },
-        },
-        image.generation,
-      );
+      begin(imageEntry(image, ++nextKey), image.generation);
       return true;
     },
     canReplace,

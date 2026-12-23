@@ -115,6 +115,7 @@ const coveredExtensions = new Map([
   ['.css', ['block']],
   ['.ftl', ['hash']],
   ['.html', ['html']],
+  ['.java', ['block']],
   ['.js', ['block']],
   ['.jsonc', ['slash']],
   ['.md', ['html']],
@@ -260,7 +261,9 @@ export const exclusionRules = [
     id: 'generated-files',
     justification:
       'Mechanically derived from a generator in this repository. A hand-written header would be reverted by the next regeneration; the generators themselves carry the header.',
-    matches: isOneOf('Cargo.lock', 'third-party/termina/Cargo.lock'),
+    matches: (path) =>
+      isOneOf('Cargo.lock', 'third-party/termina/Cargo.lock')(path) ||
+      isUnder('products/maka/workbench/.nsh/types', '.d.ts')(path),
   },
   {
     id: 'verbatim-runtime-payloads',
@@ -303,8 +306,8 @@ export const exclusionRules = [
   {
     id: 'binary-files',
     justification:
-      'Binary image and database content. There is no text position in these formats where a header could be added without corrupting the file.',
-    matches: hasExtension('.ico', '.png', '.sqlite'),
+      'Binary image, video, and database content. There is no text position in these formats where a header could be added without corrupting the file.',
+    matches: hasExtension('.ico', '.mp4', '.png', '.sqlite', '.webp'),
   },
   {
     id: 'binary-compression-dictionaries',

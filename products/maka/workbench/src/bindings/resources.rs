@@ -28,9 +28,10 @@ pub(super) fn settings(
     input: &Value,
     secret: Option<String>,
 ) -> Result<Attachments, String> {
-    let (required, error) = match (endpoint, method) {
-        ("web", "saveKey") => (true, "web.saveKey requires a secret"),
+    let (slot, required, error) = match (endpoint, method) {
+        ("web", "saveKey") => ("secret", true, "web.saveKey requires a secret"),
         ("decisions_api", "credential") => (
+            "secret",
             match input.get("change").and_then(Value::as_str) {
                 Some("replace") => true,
                 Some("remove") => false,
@@ -39,6 +40,7 @@ pub(super) fn settings(
             "decisions_api.credential accepts a required secret only when replacing a credential",
         ),
         ("settings", "updateNetwork") => (
+            "secret",
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => true,
                 Some("keep" | "delete") => false,
@@ -47,6 +49,7 @@ pub(super) fn settings(
             "settings.updateNetwork accepts a required secret only when replacing its credential",
         ),
         ("settings", "channelSave") => (
+            "secret",
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => true,
                 Some("keep" | "delete") => false,
@@ -54,13 +57,19 @@ pub(super) fn settings(
             },
             "settings.channelSave accepts a required secret only when replacing its credential",
         ),
+        ("settings", "connectModelShare") => (
+            "ticket",
+            true,
+            "settings.connectModelShare requires a ticket",
+        ),
         _ => (
+            "secret",
             endpoint == "settings" && matches!(method, "saveCredential" | "saveUsageCredential"),
-            "only Settings credential mutations accept a required secret",
+            "only Settings credential or model share connect mutations accept a required resource",
         ),
     };
     match (required, secret) {
-        (true, Some(secret)) => Ok(text("secret", secret)),
+        (true, Some(secret)) => Ok(text(slot, secret)),
         (false, None) => Ok(Attachments::new()),
         _ => Err(error.into()),
     }
@@ -189,5 +198,33 @@ mod tests {
             None,
         );
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn connect_model_share_attaches_ticket_slot() {
+        let attached = settings(
+            "settings",
+            "connectModelShare",
+            &json!({}),
+            Some("maka://model/test-ticket".into()),
+        )
+        .expect("connectModelShare with ticket should succeed");
+        assert!(attached.get("secret").is_none());
+        let resource = attached.get("ticket").expect("ticket attachment present");
+        assert_eq!(
+            resource.read(0..resource.bytes()).unwrap(),
+            b"maka://model/test-ticket"
+        );
+
+        let missing = settings("settings", "connectModelShare", &json!({}), None);
+        assert!(missing.is_err());
+
+        let rejected = settings(
+            "settings",
+            "createModelShareInvite",
+            &json!({}),
+            Some("unexpected".into()),
+        );
+        assert!(rejected.is_err());
     }
 }

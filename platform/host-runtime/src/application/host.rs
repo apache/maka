@@ -49,7 +49,6 @@ use maka_config::access::PeerGrant;
 pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::deployment::DeploymentRef;
-use maka_remote_pairing::RelayEndpoint;
 pub use maka_remote_pairing::default_host_name;
 use protocol::{Connected, Opening, Request, Response, SessionControl};
 use sha2::Digest;
@@ -143,7 +142,6 @@ pub struct Host {
     root_streams: Arc<RootStreamRegistry>,
     local_peers: Arc<local_peers::LocalPeerRouter>,
     access_gate: tokio::sync::Mutex<()>,
-    native_relays: Mutex<Vec<RelayEndpoint>>,
     remote_access: remote_access::Runtime,
     revoked_peers: broadcast::Sender<PeerId>,
     epoch: Uuid,
@@ -409,7 +407,6 @@ impl Host {
                 root_streams,
                 local_peers,
                 access_gate: tokio::sync::Mutex::new(()),
-                native_relays: Mutex::new(Vec::new()),
                 remote_access: remote_access::Runtime::default(),
                 // Keep room for a burst of peer revocations without disconnecting
                 // healthy peers. Subscribers still fail closed if they fall behind.
@@ -618,6 +615,11 @@ impl Host {
 
     pub fn root_owner(&self) -> &Arc<maka_event_log::root::RootOwner> {
         &self.root
+    }
+
+    /// Trusted embedding lookup for registered bidirectional native stream handlers.
+    pub fn root_stream_handler(&self, channel: &str) -> Option<super::RootStreamHandler> {
+        self.root_streams.get(channel)
     }
 
     pub fn root_id(&self) -> &str {
@@ -985,9 +987,19 @@ impl Host {
             }
             Request::UpdateRemoteAccess(update) => {
                 authority.local()?;
+                let result = self
+                    .request_remote_access_update(update)
+                    .await
+                    .map(|receipt| receipt.config);
+                wire::write(&mut output, &Response::RemoteAccessUpdated(result)).await
+            }
+            Request::UpdateRemoteAccessWithReceipt(update) => {
+                authority.local()?;
                 wire::write(
                     &mut output,
-                    &Response::RemoteAccessUpdated(self.request_remote_access_update(update).await),
+                    &Response::RemoteAccessUpdatedReceipt(
+                        self.request_remote_access_update(update).await,
+                    ),
                 )
                 .await
             }
@@ -998,8 +1010,13 @@ impl Host {
             }
             Request::LeaveServer => {
                 authority.local()?;
-                let result = self.request_server_leave().await;
+                let result = self.request_server_leave().await.map(|_| ());
                 wire::write(&mut output, &Response::ServerLeft(result)).await
+            }
+            Request::LeaveServerWithReceipt => {
+                authority.local()?;
+                let result = self.request_server_leave().await;
+                wire::write(&mut output, &Response::ServerLeftReceipt(result)).await
             }
             Request::BuiltinServerStatus => {
                 authority.local()?;
@@ -1149,14 +1166,14 @@ impl Host {
                         id,
                         grant: PeerGrant::Root(root_id),
                     } => (
-                        RootStreamPeer {
+                        RootStreamPeer::Server {
                             root_id,
                             co_located: false,
                         },
                         Some(id),
                     ),
                     Principal::CoLocatedRoot { root_id, .. } => (
-                        RootStreamPeer {
+                        RootStreamPeer::Server {
                             root_id,
                             co_located: true,
                         },

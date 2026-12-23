@@ -1748,14 +1748,17 @@ pub(crate) fn install(cx: Ctx) -> R<()> {
             let func = js::function(cx, name, *f, *length)?;
             // SAFETY: the property takes the function; non-enumerable, as
             // built-in methods are.
-            unsafe {
+            let r = unsafe {
                 qjs::JS_DefinePropertyValueStr(
                     cx,
                     proto.raw(),
                     name.as_ptr(),
                     func.take(),
                     (qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE) as c_int,
-                );
+                )
+            };
+            if r < 0 {
+                return Err(js::Throw);
             }
         }
     }

@@ -40,7 +40,7 @@ pub async fn read(file: &PinnedFile, expected_session_id: &str) -> Result<Transc
     file.with_reader(move |reader| {
         Ok((|| {
             let mut converter = Converter::new(expected);
-            let fingerprint = jsonl::scan(reader, length, |line| converter.accept(line))?;
+            let fingerprint = jsonl::scan_zstd(reader, length, |line| converter.accept(line))?;
             if !converter.has_meta {
                 return Err(Error::Invalid("Codex session metadata is missing"));
             }
@@ -243,10 +243,16 @@ impl Converter {
                         namespace,
                         input,
                     } => Some(self.call(line.number, call_id, name, namespace, input)?),
-                    Response::Output {
+                    Response::CustomOutput {
                         call_id,
                         output,
                         id,
+                    }
+                    | Response::FunctionOutput {
+                        call_id: Some(call_id),
+                        output,
+                        id,
+                        ..
                     } => {
                         identity(&call_id)?;
                         source_id = id;
@@ -274,6 +280,43 @@ impl Converter {
                         self.track_turn(&record.source_turn_id)?;
                         self.records.push(record)?;
                         return Ok(());
+                    }
+                    Response::FunctionOutput {
+                        call_id: None,
+                        output,
+                        id: Some(id),
+                        name: Some(name),
+                    } => {
+                        identity(&id)?;
+                        identity(&name)?;
+                        if output.is_null() {
+                            return Err(Error::Invalid("Codex tool output is absent"));
+                        }
+                        source_id = Some(id);
+                        let text = match output {
+                            serde_json::Value::String(text) => text,
+                            serde_json::Value::Array(items) => {
+                                let extracted = items
+                                    .iter()
+                                    .filter_map(|item| {
+                                        item.as_str().or_else(|| {
+                                            item.get("text").and_then(serde_json::Value::as_str)
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if extracted.is_empty() {
+                                    serde_json::to_string(&items)?
+                                } else {
+                                    extracted
+                                }
+                            }
+                            other => serde_json::to_string(&other)?,
+                        };
+                        Some(Content::Note { text })
+                    }
+                    Response::FunctionOutput { call_id: None, .. } => {
+                        return Err(Error::Invalid("missing Codex tool call_id"));
                     }
                     Response::Other => None,
                 }

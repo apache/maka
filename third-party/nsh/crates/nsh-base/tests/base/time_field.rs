@@ -13,7 +13,7 @@ use std::{
 
 use chrono::NaiveTime;
 use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, time_field};
-use nsh_core::{MountItem, NodeId, Size, platform::Os, prelude::*};
+use nsh_core::{MountItem, NodeId, Size, keymap::When, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
@@ -591,4 +591,77 @@ fn disabled_time_field_blocks_edits_and_drops_focus() {
     assert!(app.screen().shows("10"));
     assert!(app.screen().shows("30"));
     assert_eq!(log(&app), "10:30:00");
+}
+
+#[component]
+fn BoundedToggleDisabledTime() -> impl IntoElement {
+    let disabled = signal(false);
+    let changes = signal(Vec::<String>::new());
+    on_key_with(
+        "f7",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| disabled.update(|d| *d = !*d),
+    );
+    view()
+        .child(
+            time_field()
+                .test_id("field")
+                .accessibility_label("Alarm")
+                .default_value(at(9, 30).unwrap())
+                .min(at(9, 15))
+                .max(at(17, 45))
+                .disabled(disabled)
+                .w(px(200.0))
+                .h(px(30.0))
+                .on_change(move |t: &TimeOfDay| {
+                    changes.update(|list| list.push(t.0.to_string()));
+                }),
+        )
+        .child(text(move || format!("Log: {}", changes.get().join(" "))))
+}
+
+#[test]
+fn disabled_time_field_does_not_commit_on_blur_or_keep_pending_digit() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<BoundedToggleDisabledTime>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:09").unwrap();
+
+    // Focus the hour segment and type an incomplete out-of-range digit ("1" -> 01:30).
+    app.press("text:09").unwrap();
+    app.press_key("1").unwrap();
+    app.wait_for("text:01").unwrap();
+    assert_eq!(log(&app), "01:30:00");
+
+    // Disable while focused: the resulting blur must not clamp 01:30 to min (09:15)
+    // or emit Change while disabled.
+    app.press_key("f7").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.screen().shows("01"));
+    assert!(app.screen().shows("30"));
+    assert_eq!(log(&app), "01:30:00");
+
+    // Re-enable, focus via Tab (keeping hour selected), and type "2":
+    // stale pending_digit (Some(1)) must not combine into 12:30.
+    app.press_key("f7").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    app.press_key("tab").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    app.press_key("2").unwrap();
+    app.wait_for("text:02").unwrap();
+    assert!(app.screen().shows("30"));
+    assert_eq!(log(&app), "01:30:00 02:30:00");
+
+    // A normal blur while enabled still commits and clamps 02:30 to min (09:15).
+    app.press_key("escape").unwrap();
+    app.wait_for("text:09").unwrap();
+    assert!(app.screen().shows("15"));
+    assert_eq!(log(&app), "01:30:00 02:30:00 09:15:00");
 }

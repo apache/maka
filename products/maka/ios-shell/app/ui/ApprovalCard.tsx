@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { cleanup, fontScale, reduceMotion, signal, Text, View, token, windowSize } from 'nsh';
-import { spacing, type } from '../theme/tokens';
+import { cleanup, fontScale, signal, Text, View, token, windowSize } from 'nsh';
+import { motion, spacing, type } from '../theme/tokens';
 import { tr } from '../locale';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
@@ -62,12 +62,11 @@ export function ApprovalButton(props: {
         if (props.busy) return;
         props.onPress();
       }}
+      pressScale={props.floating ? 'none' : 'default'}
       class={
         props.floating
-          ? 'disabled:opacity-45'
-          : reduceMotion()
-            ? 'active:opacity-85 disabled:opacity-45'
-            : 'active:scale-[0.96] active:opacity-85 disabled:opacity-45 transition duration-150'
+          ? `transition-colors duration-${motion.release} motion-reduce:transition-none disabled:opacity-45`
+          : `active:opacity-85 transition-[opacity,transform] duration-${motion.release} motion-reduce:transition-none disabled:opacity-45`
       }
       activeStyle={
         props.floating

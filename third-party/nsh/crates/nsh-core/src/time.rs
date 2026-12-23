@@ -58,7 +58,7 @@ pub fn current() -> Clock {
 /// the display's frames moves by each frame ([`Clock::with_frames`]).
 pub const FRAME: Duration = Duration::from_nanos(16_666_667);
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The clock of the engine on this thread.
     static CURRENT: RefCell<Option<Clock>> = const { RefCell::new(None) };
 }
@@ -253,9 +253,17 @@ fn epoch_ms(at: SystemTime) -> f64 {
 /// Milliseconds since the Unix epoch (the system's wall clock).
 #[cfg(not(target_arch = "wasm32"))]
 fn system_unix_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_millis() as f64)
+    whole_unix_ms(SystemTime::now())
+}
+
+/// `at` in whole milliseconds since the Unix epoch, rounded down: negative
+/// before it, as `Date.now()` has it, not the epoch's 0.
+#[cfg(not(target_arch = "wasm32"))]
+fn whole_unix_ms(at: SystemTime) -> f64 {
+    match at.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(since) => since.as_millis() as f64,
+        Err(before) => -(before.duration().as_nanos().div_ceil(1_000_000) as f64),
+    }
 }
 
 /// Milliseconds since the Unix epoch (the system's wall clock).
@@ -400,6 +408,23 @@ mod tests {
         // The system's clock is not one to hold.
         Clock::default().move_with_frames(false);
         assert!(!Clock::default().moves_with_frames());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_system_s_wall_time_before_1970_is_negative_not_the_epoch() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        assert_eq!(
+            whole_unix_ms(epoch + Duration::from_micros(1_999_900)),
+            1_999.0
+        );
+        assert_eq!(whole_unix_ms(epoch), 0.0);
+        assert_eq!(
+            whole_unix_ms(epoch - Duration::from_millis(1_500)),
+            -1_500.0
+        );
+        // Rounded down, as `Date.now()` is.
+        assert_eq!(whole_unix_ms(epoch - Duration::from_micros(1_400)), -2.0);
     }
 
     #[test]

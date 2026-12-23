@@ -50,8 +50,10 @@ pub(crate) fn compute_replacements(
         // This sentinel is not present in `original_lines` because `SourceFile`
         // stores the terminator on the preceding line rather than as an extra
         // trailing element. If a direct search fails and the pattern ends with
-        // an empty string, retry without that final element so modifications
-        // touching the end‑of‑file can be located reliably.
+        // an empty context line that also ends `new_lines`, retry without that
+        // final element so modifications touching the end‑of‑file can be
+        // located reliably; an explicit deletion of a blank line must still
+        // match and must not be retried away.
 
         let mut pattern: &[String] = &chunk.old_lines;
         let mut found =
@@ -59,7 +61,16 @@ pub(crate) fn compute_replacements(
 
         let mut new_slice: &[String] = &chunk.new_lines;
 
-        if found.is_none() && pattern.last().is_some_and(String::is_empty) {
+        let trailing_empty_context = pattern.len() > 1
+            && pattern.last().is_some_and(String::is_empty)
+            && chunk
+                .context_line_indices
+                .last()
+                .is_some_and(|&(old_idx, new_idx)| {
+                    old_idx + 1 == pattern.len() && new_idx + 1 == new_slice.len()
+                });
+
+        if found.is_none() && trailing_empty_context {
             // Retry without the trailing empty line which represents the final
             // newline in the file.
             pattern = &pattern[..pattern.len() - 1];

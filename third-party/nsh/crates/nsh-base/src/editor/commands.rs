@@ -300,6 +300,22 @@ fn normalize(text: &str) -> String {
     }
 }
 
+/// Where a vertical move starts and the column goal it keeps. Extending
+/// keeps the head and goal; otherwise a selection collapses to its edge
+/// in the direction of travel and drops an old goal.
+fn vertical_origin(selection: Selection, select: bool, rows: isize) -> Selection {
+    if select || selection.is_empty() {
+        selection
+    } else {
+        let offset = if rows < 0 {
+            selection.start()
+        } else {
+            selection.end()
+        };
+        Selection::caret(offset)
+    }
+}
+
 impl Editing<'_> {
     /// Runs `command` at every selection.
     pub(crate) fn run(&mut self, command: Command) -> Outcome {
@@ -712,8 +728,9 @@ impl Editing<'_> {
             .all()
             .iter()
             .map(|&s| {
+                let origin = vertical_origin(s, select, rows);
                 let (head, goal) =
-                    movement::vertical(self.buffer, self.layout, s.head, s.goal, rows);
+                    movement::vertical(self.buffer, self.layout, origin.head, origin.goal, rows);
                 let anchor = if select { s.anchor } else { head };
                 Selection {
                     anchor,
@@ -733,9 +750,11 @@ impl Editing<'_> {
             .all()
             .iter()
             .map(|&s| {
-                let (row, _) = self.layout.locate(self.buffer.clip(s.head));
+                let origin = vertical_origin(s, select, rows);
+                let (row, _) = self.layout.locate(self.buffer.clip(origin.head));
                 let by = self.layout.paged(row, rows) - row as isize;
-                let (head, goal) = movement::vertical(self.buffer, self.layout, s.head, s.goal, by);
+                let (head, goal) =
+                    movement::vertical(self.buffer, self.layout, origin.head, origin.goal, by);
                 let anchor = if select { s.anchor } else { head };
                 Selection {
                     anchor,
@@ -2088,6 +2107,259 @@ mod tests {
         t.assert("(aˇ)");
         t.run(Command::MatchingBracket);
         t.assert("ˇ(a)");
+    }
+
+    #[test]
+    fn vertical_moves_collapse_multiline_selections_in_travel_direction() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff";
+        let forward = Selection::new(6, 23);
+        let backward = Selection::new(23, 6);
+
+        for selection in [forward, backward] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Up { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 1,
+                    head: 1,
+                    goal: Some(px(10.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Down { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 28,
+                    head: 28,
+                    goal: Some(px(30.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_moves_discard_stale_goal_on_same_line_selections() {
+        let text = "0123456789\nabcdefghij\nABCDEFGHIJ";
+        let stale_goal = Some(px(80.0));
+
+        for selection in [
+            Selection {
+                anchor: 13,
+                head: 16,
+                goal: stale_goal,
+            },
+            Selection {
+                anchor: 16,
+                head: 13,
+                goal: stale_goal,
+            },
+        ] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Up { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 2,
+                    head: 2,
+                    goal: Some(px(20.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::Down { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 27,
+                    head: 27,
+                    goal: Some(px(50.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_moves_clamp_selections_at_document_boundaries() {
+        let text = "abcd\nefgh\nijkl";
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::single(Selection::new(1, 7));
+        t.run(Command::Up { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[Selection {
+                anchor: 0,
+                head: 0,
+                goal: Some(px(10.0)),
+            }]
+        );
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::single(Selection::new(13, 7));
+        t.run(Command::Down { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[Selection {
+                anchor: 14,
+                head: 14,
+                goal: Some(px(30.0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn page_moves_collapse_selections_from_travel_direction() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh";
+        let forward = Selection::new(6, 28);
+        let backward = Selection::new(28, 6);
+
+        for selection in [forward, backward] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::PageUp { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 0,
+                    head: 0,
+                    goal: Some(px(10.0)),
+                }]
+            );
+
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(Command::PageDown { select: false });
+            assert_eq!(
+                t.selections.all(),
+                &[Selection {
+                    anchor: 39,
+                    head: 39,
+                    goal: Some(px(30.0)),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn shift_vertical_moves_extend_from_head_and_keep_goal() {
+        let text = "0123456789\n1234567890\nabcdefghij\nABCDEFGHIJ\nklmnopqrst\nuvwxyzABCD\nEFGHIJKLMN\nOPQRSTUVWX";
+        let goal = Some(px(60.0));
+        let forward = Selection {
+            anchor: 13,
+            head: 37,
+            goal,
+        };
+        let backward = Selection {
+            anchor: 37,
+            head: 13,
+            goal,
+        };
+
+        for (selection, command, expected) in [
+            (
+                forward,
+                Command::Up { select: true },
+                Selection {
+                    anchor: 13,
+                    head: 28,
+                    goal,
+                },
+            ),
+            (
+                forward,
+                Command::PageUp { select: true },
+                Selection {
+                    anchor: 13,
+                    head: 6,
+                    goal,
+                },
+            ),
+            (
+                backward,
+                Command::Down { select: true },
+                Selection {
+                    anchor: 37,
+                    head: 28,
+                    goal,
+                },
+            ),
+            (
+                backward,
+                Command::PageDown { select: true },
+                Selection {
+                    anchor: 37,
+                    head: 50,
+                    goal,
+                },
+            ),
+        ] {
+            let mut t = Test::plain(text);
+            t.selections = Selections::single(selection);
+            t.run(command);
+            assert_eq!(t.selections.all(), &[expected]);
+        }
+    }
+
+    #[test]
+    fn vertical_moves_collapse_each_selection_and_merge_carets() {
+        let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh";
+        let selections = vec![Selection::new(1, 17), Selection::new(36, 22)];
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(selections.clone(), 0);
+        t.run(Command::Up { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[
+                Selection {
+                    anchor: 0,
+                    head: 0,
+                    goal: Some(px(10.0)),
+                },
+                Selection {
+                    anchor: 17,
+                    head: 17,
+                    goal: Some(px(20.0)),
+                },
+            ]
+        );
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(selections, 0);
+        t.run(Command::Down { select: false });
+        assert_eq!(
+            t.selections.all(),
+            &[
+                Selection {
+                    anchor: 22,
+                    head: 22,
+                    goal: Some(px(20.0)),
+                },
+                Selection {
+                    anchor: 39,
+                    head: 39,
+                    goal: Some(px(10.0)),
+                },
+            ]
+        );
+
+        let text = "abcd\nefgh\nij\nkl";
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(vec![Selection::new(0, 2), Selection::new(5, 11)], 0);
+        t.run(Command::Up { select: false });
+        assert_eq!(t.selections.all(), &[Selection::caret(0)]);
+
+        let mut t = Test::plain(text);
+        t.selections = Selections::new(vec![Selection::new(15, 13), Selection::new(13, 1)], 0);
+        t.run(Command::Down { select: false });
+        assert_eq!(t.selections.all(), &[Selection::caret(15)]);
     }
 
     #[test]

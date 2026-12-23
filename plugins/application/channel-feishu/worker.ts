@@ -767,7 +767,8 @@ export class FeishuAccountWorker {
 
     const inbound = parseFeishuInboundEvent(payload, this.config.chatScope, this.botOpenId);
     if (!inbound) return;
-    if (this.dedup.hasOrAdd(inbound.eventId) || this.dedup.hasOrAdd(`msg:${inbound.messageId}`)) {
+    const messageKey = `msg:${inbound.messageId}`;
+    if (this.dedup.has(inbound.eventId) || this.dedup.has(messageKey)) {
       return;
     }
 
@@ -790,6 +791,11 @@ export class FeishuAccountWorker {
       this.stop();
       return;
     }
+    if (admission.outcome === 'backpressure') return;
+
+    // The inbound drain is serial. Only remember completed admissions so retries can proceed.
+    this.dedup.add(inbound.eventId);
+    this.dedup.add(messageKey);
     if (admission.outcome === 'accepted') {
       this.nudgeOutbox();
       return;

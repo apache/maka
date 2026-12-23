@@ -22,6 +22,8 @@ import type { SettingsProviderSummary } from '../../../../packages/plugin-sdk/sr
 import { sameValue } from '../../../../plugins/shared/value';
 import { BrandIcon } from './BrandIcon';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
+import { Icon } from './Icon';
+import type { ModelShareSettingsOwner } from './modelShareState';
 import { InlineCallout } from './Feedback';
 import { SettingsSkeleton } from './Loading';
 import { currentLocale, tr } from './locale';
@@ -74,6 +76,7 @@ export function CatalogProviderRow(p: {
 export function ProviderPicker(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
+  modelShares?: ModelShareSettingsOwner;
 }) {
   const o = props.owner;
   let input: InputRef | undefined;
@@ -147,21 +150,61 @@ export function ProviderPicker(props: {
       <If when={!o.loading() && !!o.error() && !has()}>
         <SettingsProblem message={o.error()} retry={() => void retry()} />
       </If>
-      <If when={!!q() && has()}>
+      <If when={props.modelShares && !q()}>
         <SettingsSection>
-          <Each of={hits()} key={(m) => m.entry.id}>
-            {(m) => row(() => ({ e: m().entry, t: m().target, te: m().targetExternal }))}
-          </Each>
-          <If when={!hits().length && !o.loading()}>
-            <SettingsRow
-              label={tr('No matching providers.')}
-              tone="muted"
-              trailing={
-                <SettingsButton label={tr('Clear search')} disabled={dis()} onPress={clear} />
-              }
-            />
-          </If>
+          <SettingsRow
+            label={tr('Add shared models')}
+            description={tr('Paste a maka://model/… link from another Maka server')}
+            leading={<Icon name="link" color={C.secondary} />}
+            opens
+            disabled={dis()}
+            onPress={() => props.modelShares!.openConnect(null)}
+          />
         </SettingsSection>
+      </If>
+      <If when={!!q() && has()}>
+        {() => {
+          const matchesShare = () =>
+            Boolean(
+              props.modelShares &&
+                ['share', 'shared', 'link', 'maka://model', tr('Add shared models')].some(
+                  (term) =>
+                    term.toLowerCase().includes(q().toLowerCase()) ||
+                    q().toLowerCase().startsWith('maka://model'),
+                ),
+            );
+          return (
+            <SettingsSection>
+              <If when={matchesShare()}>
+                <SettingsRow
+                  label={tr('Add shared models')}
+                  description={tr('Paste a maka://model/… link from another Maka server')}
+                  leading={<Icon name="link" color={C.secondary} />}
+                  opens
+                  disabled={dis()}
+                  onPress={() => {
+                    props.modelShares!.openConnect(null);
+                    if (q().toLowerCase().startsWith('maka://model')) {
+                      props.modelShares!.setConnectUri(q());
+                    }
+                  }}
+                />
+              </If>
+              <Each of={hits()} key={(m) => m.entry.id}>
+                {(m) => row(() => ({ e: m().entry, t: m().target, te: m().targetExternal }))}
+              </Each>
+              <If when={!hits().length && !matchesShare() && !o.loading()}>
+                <SettingsRow
+                  label={tr('No matching providers.')}
+                  tone="muted"
+                  trailing={
+                    <SettingsButton label={tr('Clear search')} disabled={dis()} onPress={clear} />
+                  }
+                />
+              </If>
+            </SettingsSection>
+          );
+        }}
       </If>
       <If when={!q() && has()}>
         <Each of={secs()} key={(s) => s.id}>

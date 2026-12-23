@@ -36,6 +36,8 @@ const types = {
   '.js': 'text/javascript',
   '.woff2': 'font/woff2',
   '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
   '.svg': 'image/svg+xml',
 };
 
@@ -54,29 +56,36 @@ const server = http.createServer((request, response) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
-// The scene only: the README carries the headline, the lede and the links as
-// its own text, and reduced motion shows every event of the turn at once.
-// The social preview: the brand, the headline and the scene, centred in the
-// 1200×630 frame link previews are cut to. Light only, since a preview shows
-// on the sharing site's own background, and the sections below the hero are
-// dropped so the frame ends where the scene does.
+// Social preview frame (1200x630): dark canvas with brand, display headline,
+// and the top slice of the live desktop workbench screenshot.
 const socialOnly = `
-  .lede, .cta, .fine, .hero ~ *, footer { display: none !important; }
+  .eyebrow, .lede, .cta, .fine, .stage-bar, .cinema-caption-bar, .cinema-tabs, .hero ~ *, footer { display: none !important; }
+  .nav-shell { position: static !important; border-bottom: 0 !important; background: transparent !important; }
+  .nav { height: 54px !important; justify-content: center !important; }
   .nav > :not(.brand) { display: none !important; }
-  html, body { overflow: hidden !important; }
+  .nav .brand { margin-right: 0 !important; }
+  html, body { overflow: hidden !important; height: 630px !important; }
   .hero {
-    box-sizing: border-box !important;
-    min-height: 570px !important;
-    padding: 0 0 12px !important;
-    display: flex !important;
-    flex-direction: column !important;
-    justify-content: center !important;
+    padding: 12px 0 0 !important;
+    gap: 0 !important;
   }
-  .scene { margin-top: 28px !important; }
+  .display {
+    font-size: 46px !important;
+    max-width: 24ch !important;
+    line-height: 1.08 !important;
+  }
+  .hero-stage {
+    margin-top: 24px !important;
+    max-width: 980px !important;
+  }
+  .shot-frame, .cinema-frame {
+    border-radius: 16px 16px 0 0 !important;
+  }
+  .cinema-video::-webkit-media-controls {
+    display: none !important;
+  }
 `;
 
-// npm ci installs the Playwright package but not a browser, so a clean
-// checkout has to be able to fetch one before this command can run.
 const executable = (() => {
   try {
     return chromium.executablePath();
@@ -105,19 +114,32 @@ try {
     const page = await browser.newPage({
       viewport: { width: 1200, height: 630 },
       deviceScaleFactor: 2,
-      colorScheme: 'light',
+      colorScheme: 'dark',
       reducedMotion: 'reduce',
     });
     await page.goto(`${origin}/${locale}/`);
     await page.addStyleTag({ content: socialOnly });
-    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      const video = document.querySelector('.cinema-panel[data-active="true"] video');
+      const poster = video?.getAttribute('poster');
+      if (video && poster) {
+        const img = document.createElement('img');
+        img.src = poster;
+        img.alt = '';
+        img.className = 'cinema-video';
+        await new Promise((resolve) => {
+          img.onload = resolve;
+          img.onerror = resolve;
+        });
+        video.replaceWith(img);
+      }
+    });
     const path = join(social, `social.${locale}.png`);
     await page.screenshot({ path });
     console.log(path);
     await page.close();
   }
-  // The copy these images were made from, so the site test can tell when the
-  // pages have moved on and the committed images have not.
   manifest.headline = headlines;
   const path = join(social, 'social-preview.json');
   writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);

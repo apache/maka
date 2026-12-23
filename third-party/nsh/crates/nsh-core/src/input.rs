@@ -12,8 +12,8 @@
 //! Windows, GPUI, Linux and macOS backends use it.
 
 use crate::{
-    Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation, Point, Points,
-    ROOT_ID, Size, ViewKind,
+    AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation,
+    Point, Points, ROOT_ID, Size, ViewKind,
     geometry::Radians,
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
 };
@@ -61,6 +61,200 @@ pub fn tap_feedback_delay(
         return None;
     }
     TAP_FEEDBACK.checked_sub(elapsed).filter(|d| !d.is_zero())
+}
+
+/// Whether `at` stays within Euclidean [`PRESS_SLOP`] of `start`.
+#[inline]
+pub fn within_press_slop(start: Point<Points>, at: Point<Points>) -> bool {
+    (at.x.0 - start.x.0).hypot(at.y.0 - start.y.0) <= PRESS_SLOP.0
+}
+
+/// Next release sequence tag for [`AuxClickEvent::with_press_target`].
+#[doc(hidden)]
+pub fn next_aux_sequence() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Completed non-primary mouse release from [`AuxClickTracker::release`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuxClickRelease<V> {
+    /// Monotonic release sequence tag shared by all listeners of this release.
+    pub sequence: u64,
+    /// Original pressed view (innermost entry of the press hit chain).
+    pub target: V,
+    /// Live listening views from the nearest live shared ancestor outward.
+    pub listeners: Vec<V>,
+}
+
+/// Tracks active non-primary mouse button presses for [`EventKind::AuxClick`]
+/// independently by `(surface, pointer, button)`.
+///
+/// Crossing [`PRESS_SLOP`] irreversibly drops an active press so moving back
+/// near the origin cannot revive it. On release, [`Self::release`] returns the
+/// original press target and the live listening views from the nearest live
+/// view shared by the press and release hit chains outwards, provided the
+/// original press target is still live.
+#[derive(Debug, Clone)]
+pub struct AuxClickTracker<V, S = NodeId, P = u32> {
+    entries: Vec<AuxPressEntry<V, S, P>>,
+}
+
+#[derive(Debug, Clone)]
+struct AuxPressEntry<V, S, P> {
+    surface: S,
+    pointer: P,
+    button: AuxClickButton,
+    start: Point<Points>,
+    chain: Vec<V>,
+}
+
+impl<V, S, P> Default for AuxClickTracker<V, S, P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V, S, P> AuxClickTracker<V, S, P> {
+    /// An empty tracker.
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Whether no non-primary press is currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Cancels every tracked press across all surfaces and pointers.
+    pub fn cancel_all(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Cancels tracked presses of `button` across all surfaces and pointers.
+    pub fn cancel_any_button(&mut self, button: AuxClickButton) {
+        self.entries.retain(|entry| entry.button != button);
+    }
+
+    /// Cancels every tracked press whose original target satisfies
+    /// `is_removed`.
+    pub fn cancel_removed(&mut self, mut is_removed: impl FnMut(&V) -> bool) {
+        self.entries
+            .retain(|entry| !entry.chain.first().is_some_and(&mut is_removed));
+    }
+}
+
+impl<V, S: PartialEq, P> AuxClickTracker<V, S, P> {
+    /// Cancels every tracked press on `surface` (for example when that window
+    /// loses activation or closes).
+    pub fn cancel_surface(&mut self, surface: &S) {
+        self.entries.retain(|entry| entry.surface != *surface);
+    }
+
+    /// Cancels tracked presses of `button` on `surface` (for example when a
+    /// bubble-phase gesture on that window claims back navigation).
+    pub fn cancel_surface_button(&mut self, surface: &S, button: AuxClickButton) {
+        self.entries
+            .retain(|entry| !(entry.surface == *surface && entry.button == button));
+    }
+}
+
+impl<V, S: PartialEq, P: PartialEq> AuxClickTracker<V, S, P> {
+    /// Records a non-primary `button` press at `start` with `chain` (hit view
+    /// first, then ancestors outward), replacing any stale entry for the same
+    /// `(surface, pointer, button)`. An empty `chain` records nothing.
+    pub fn press(
+        &mut self,
+        surface: S,
+        pointer: P,
+        button: AuxClickButton,
+        start: Point<Points>,
+        chain: Vec<V>,
+    ) {
+        self.cancel_button(&surface, &pointer, button);
+        if !chain.is_empty() {
+            self.entries.push(AuxPressEntry {
+                surface,
+                pointer,
+                button,
+                start,
+                chain,
+            });
+        }
+    }
+
+    /// Updates `pointer` on `surface` to `at`, irreversibly cancelling any
+    /// tracked button on that pointer whose distance from its press origin
+    /// exceeds [`PRESS_SLOP`].
+    pub fn move_pointer(&mut self, surface: &S, pointer: &P, at: Point<Points>) {
+        self.entries.retain(|entry| {
+            !(entry.surface == *surface
+                && entry.pointer == *pointer
+                && !within_press_slop(entry.start, at))
+        });
+    }
+
+    /// Cancels a single `(surface, pointer, button)` sequence.
+    pub fn cancel_button(&mut self, surface: &S, pointer: &P, button: AuxClickButton) {
+        self.entries.retain(|entry| {
+            !(entry.surface == *surface && entry.pointer == *pointer && entry.button == button)
+        });
+    }
+
+    /// Cancels every tracked button for `pointer` on `surface` (pointer
+    /// capture loss or `pointercancel`).
+    pub fn cancel_pointer(&mut self, surface: &S, pointer: &P) {
+        self.entries
+            .retain(|entry| !(entry.surface == *surface && entry.pointer == *pointer));
+    }
+}
+
+impl<V: Clone + PartialEq, S: PartialEq, P: PartialEq> AuxClickTracker<V, S, P> {
+    /// Completes `(surface, pointer, button)` at `at` over `release_chain`
+    /// (innermost first), returning the original press target and the live
+    /// views listening to [`EventKind::AuxClick`] from the nearest live shared
+    /// ancestor outward, or `None` when cancelled or unlistened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release(
+        &mut self,
+        surface: &S,
+        pointer: &P,
+        button: AuxClickButton,
+        at: Point<Points>,
+        release_chain: &[V],
+        mut is_live: impl FnMut(&V) -> bool,
+        mut listens: impl FnMut(&V) -> bool,
+    ) -> Option<AuxClickRelease<V>> {
+        let index = self.entries.iter().position(|entry| {
+            entry.surface == *surface && entry.pointer == *pointer && entry.button == button
+        })?;
+        let entry = self.entries.swap_remove(index);
+        if !within_press_slop(entry.start, at) {
+            return None;
+        }
+        let target = entry.chain.first()?.clone();
+        if !is_live(&target) {
+            return None;
+        }
+        let shared = release_chain
+            .iter()
+            .position(|view| is_live(view) && entry.chain.contains(view))?;
+        let listeners: Vec<V> = release_chain[shared..]
+            .iter()
+            .filter(|view| is_live(view) && listens(view))
+            .cloned()
+            .collect();
+        if listeners.is_empty() {
+            return None;
+        }
+        Some(AuxClickRelease {
+            sequence: next_aux_sequence(),
+            target,
+            listeners,
+        })
+    }
 }
 
 /// Estimates a pointer's velocity from its recent positions (points).
@@ -1125,6 +1319,23 @@ impl<V: Clone> WheelLatch<V> {
 
 // --- The keyboard -------------------------------------------------------------------
 
+/// How the keyboard focus reached a native component that takes it
+/// (`focusable` on its element), passed to the platforms'
+/// `NativeComponent::focus`: the component focuses the control of its own
+/// that the direction calls for, as WinUI's `NavigateFocus`, AppKit's key
+/// view loop and Android's `focusSearch` do for what they host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FocusDirection {
+    /// Tab reached it from the stop before it: its first control.
+    Forward,
+    /// Shift + Tab reached it from the stop after it: its last control.
+    Backward,
+    /// The app (`ref.focus()`) or a press gave it the focus: the control
+    /// it had last, or its first.
+    Programmatic,
+}
+
 /// The views under `root` (itself first) in Tab order: depth first, each
 /// before its children in the order `children` gives them, except that a
 /// shown overlay's view (`tab_after`: its [`crate::ViewProps::tab_after`])
@@ -2176,5 +2387,165 @@ mod tests {
         );
         assert_eq!(tap_feedback_delay(Duration::ZERO, true, false), None);
         assert_eq!(tap_feedback_delay(Duration::ZERO, false, true), None);
+    }
+
+    #[test]
+    fn aux_click_tracker_handles_slop_overlap_removal_and_common_ancestor() {
+        use std::collections::HashSet;
+
+        use crate::{AuxClickButton, MouseButton};
+
+        assert_eq!(AuxClickButton::from_mouse_button(MouseButton::Left), None);
+        assert_eq!(
+            AuxClickButton::from_mouse_button(MouseButton::Middle),
+            Some(AuxClickButton::Middle)
+        );
+        assert_eq!(AuxClickButton::Middle.native_button(), None);
+        assert_eq!(AuxClickButton::Other(5).native_button(), Some(5));
+        assert_eq!(AuxClickButton::Other(5).name(), "other");
+
+        let mut tracker: AuxClickTracker<u32> = AuxClickTracker::new();
+        let live: HashSet<u32> = [1, 10, 11, 12, 20].into_iter().collect();
+        let listening: HashSet<u32> = [1, 10, 11, 12, 20].into_iter().collect();
+
+        // Tab A (11) -> Tab B (12) inside TabStrip (10) -> Root (1): only
+        // TabStrip and Root fire, inside out, carrying Tab A (11) as target.
+        tracker.press(1, 7, AuxClickButton::Middle, p(50.0, 20.0), vec![11, 10, 1]);
+        let released = tracker
+            .release(
+                &1,
+                &7,
+                AuxClickButton::Middle,
+                p(56.0, 28.0), // hypot(6, 8) == 10.0 == PRESS_SLOP
+                &[12, 10, 1],
+                |v| live.contains(v),
+                |v| listening.contains(v),
+            )
+            .expect("within slop with live shared ancestors");
+        assert_eq!(released.target, 11);
+        assert_eq!(released.listeners, vec![10, 1]);
+
+        // Moving past Euclidean PRESS_SLOP cancels irreversibly even if the
+        // pointer moves back to the origin before release.
+        tracker.press(1, 7, AuxClickButton::Middle, p(50.0, 20.0), vec![11, 10, 1]);
+        tracker.move_pointer(&1, &7, p(56.1, 28.0)); // > 10.0 pt
+        tracker.move_pointer(&1, &7, p(50.0, 20.0));
+        assert!(
+            tracker
+                .release(
+                    &1,
+                    &7,
+                    AuxClickButton::Middle,
+                    p(50.0, 20.0),
+                    &[11, 10, 1],
+                    |v| live.contains(v),
+                    |v| listening.contains(v),
+                )
+                .is_none()
+        );
+
+        // Overlapping non-primary buttons on the same pointer complete
+        // independently with distinct release sequence tags.
+        tracker.press(1, 7, AuxClickButton::Middle, p(10.0, 10.0), vec![11, 10, 1]);
+        tracker.press(
+            1,
+            7,
+            AuxClickButton::Other(5),
+            p(12.0, 10.0),
+            vec![12, 10, 1],
+        );
+        let first = tracker
+            .release(
+                &1,
+                &7,
+                AuxClickButton::Other(5),
+                p(12.0, 12.0),
+                &[12, 10, 1],
+                |v| live.contains(v),
+                |v| listening.contains(v),
+            )
+            .unwrap();
+        assert_eq!((first.target, first.listeners), (12, vec![12, 10, 1]));
+        let second = tracker
+            .release(
+                &1,
+                &7,
+                AuxClickButton::Middle,
+                p(11.0, 11.0),
+                &[11, 10, 1],
+                |v| live.contains(v),
+                |v| listening.contains(v),
+            )
+            .unwrap();
+        assert_eq!((second.target, second.listeners), (11, vec![11, 10, 1]));
+        assert_ne!(first.sequence, second.sequence);
+
+        // Removing the press target before or during onMouseUp cancels even
+        // when a shared ancestor remains live.
+        tracker.press(1, 7, AuxClickButton::Right, p(10.0, 10.0), vec![11, 10, 1]);
+        let live_without_target: HashSet<u32> = [1, 10, 12].into_iter().collect();
+        assert!(
+            tracker
+                .release(
+                    &1,
+                    &7,
+                    AuxClickButton::Right,
+                    p(10.0, 10.0),
+                    &[10, 1],
+                    |v| live_without_target.contains(v),
+                    |v| listening.contains(v),
+                )
+                .is_none()
+        );
+
+        // Surface, button, pointer and removed-view cancellations isolate to
+        // their targets.
+        tracker.press(1, 7, AuxClickButton::Back, p(0.0, 0.0), vec![11, 10, 1]);
+        tracker.press(1, 7, AuxClickButton::Forward, p(0.0, 0.0), vec![11, 10, 1]);
+        tracker.press(2, 7, AuxClickButton::Back, p(0.0, 0.0), vec![20]);
+        tracker.cancel_surface_button(&1, AuxClickButton::Back);
+        assert!(
+            tracker
+                .release(
+                    &1,
+                    &7,
+                    AuxClickButton::Back,
+                    p(0.0, 0.0),
+                    &[11, 10, 1],
+                    |v| live.contains(v),
+                    |v| listening.contains(v),
+                )
+                .is_none()
+        );
+        tracker.cancel_removed(|v| *v == 20);
+        assert!(
+            tracker
+                .release(
+                    &2,
+                    &7,
+                    AuxClickButton::Back,
+                    p(0.0, 0.0),
+                    &[20],
+                    |v| live.contains(v),
+                    |v| listening.contains(v),
+                )
+                .is_none()
+        );
+        assert_eq!(
+            tracker
+                .release(
+                    &1,
+                    &7,
+                    AuxClickButton::Forward,
+                    p(0.0, 0.0),
+                    &[11, 10, 1],
+                    |v| live.contains(v),
+                    |v| listening.contains(v),
+                )
+                .unwrap()
+                .listeners,
+            vec![11, 10, 1]
+        );
+        assert!(tracker.is_empty());
     }
 }

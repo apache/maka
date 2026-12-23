@@ -43,6 +43,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.sticky_changed = true;
         if was != is {
+            self.invalidate_parent_column(key);
             self.sync_reclaim_self(key);
             self.restack(key);
         }

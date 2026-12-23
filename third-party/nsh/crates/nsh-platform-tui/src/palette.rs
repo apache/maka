@@ -470,8 +470,10 @@ impl Ramp {
     pub(crate) fn band(&self, own: Color, level: usize, target: usize) -> Color {
         let step = Self::above(level, target);
         let band = self.level(step);
-        let Color::Rgb(r, g, b) = own else {
-            return band;
+        let rgb @ [r, g, b] = match own {
+            Color::Rgb(r, g, b) => [r, g, b],
+            Color::Indexed(index @ 16..=231) => indexed_rgb(index),
+            _ => return band,
         };
         if r.max(g).max(b) - r.min(g).min(b) < TINTED {
             return band;
@@ -481,10 +483,11 @@ impl Ramp {
             self.mix(LADDER[level.min(LADDER.len() - 1)]),
         );
         let lifted: Rgb = std::array::from_fn(|i| {
-            let channel = i16::from([r, g, b][i]) + i16::from(to[i]) - i16::from(from[i]);
+            let channel = i16::from(rgb[i]) + i16::from(to[i]) - i16::from(from[i]);
             channel.clamp(0, 255) as u8
         });
-        convert(lifted, self.depth)
+        let skip = if step > level { own } else { Color::Reset };
+        keep_hue_except(lifted, rgb, self.depth, skip)
     }
 
     /// The step a band of `target` takes over a surface at `level`: the
@@ -575,7 +578,7 @@ impl Ramp {
     /// [`TINT_SHARE`] into that step.
     pub(crate) fn tint(&self, rgb: Rgb, level: usize) -> Color {
         let under = self.mix(LADDER[level.min(LADDER.len() - 1)]);
-        convert(mix(under, rgb, TINT_SHARE), self.depth)
+        keep_hue(mix(under, rgb, TINT_SHARE), rgb, self.depth)
     }
 
     /// The band of a saturated fill of `alpha` that is no control's (a
@@ -816,6 +819,10 @@ fn mix(from: Rgb, to: Rgb, share: f32) -> Rgb {
 /// the tint is lost; the nearest entry of the cube whose strongest channel
 /// is `hue`'s keeps it.
 fn keep_hue(tinted: Rgb, hue: Rgb, depth: ColorDepth) -> Color {
+    keep_hue_except(tinted, hue, depth, Color::Reset)
+}
+
+fn keep_hue_except(tinted: Rgb, hue: Rgb, depth: ColorDepth, skip: Color) -> Color {
     if depth != ColorDepth::Ansi256 {
         return convert(tinted, depth);
     }
@@ -834,17 +841,24 @@ fn keep_hue(tinted: Rgb, hue: Rgb, depth: ColorDepth) -> Color {
         (max > min).then(|| self::hue(r, g, b, max, min))
     };
     let near = |index: u8| {
-        let (Some(own), Some(entry)) = (angle(hue), angle(indexed_rgb(index))) else {
+        let rgb = indexed_rgb(index);
+        if skip != Color::Reset
+            && (0..3).any(|i| hue[i] < hue[strongest] && rgb[i] >= rgb[strongest])
+        {
+            return false;
+        }
+        let (Some(own), Some(entry)) = (angle(hue), angle(rgb)) else {
             return false;
         };
         let apart = (own - entry).abs();
         apart.min(360.0 - apart) <= HUE_KEPT
     };
-    let index = (16..232u8)
+    let entries = || (16..232u8).filter(|&index| Color::Indexed(index) != skip);
+    let index = entries()
         .filter(|&index| near(index))
         .min_by_key(|&index| distance(indexed_rgb(index)))
         .or_else(|| {
-            (16..232u8)
+            entries()
                 .filter(|&index| {
                     let rgb = indexed_rgb(index);
                     (0..3).all(|channel| channel == strongest || rgb[strongest] > rgb[channel])

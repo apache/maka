@@ -82,6 +82,8 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.ackMutationProgress",
     "ios.subscribe",
     "ios.unsubscribe",
+    "ios.registerSpaceWebAssets",
+    "ios.unregisterSpaceWebAssets",
 ];
 
 #[derive(Deserialize)]
@@ -573,6 +575,7 @@ struct Bridge {
     chat_mutation_timeout: Duration,
     tasks: TaskTracker,
     runtime: Handle,
+    web_mounts: maka_plugin_core::space_web::SpaceWebMountScope<'static>,
 }
 
 impl HostBridge {
@@ -602,7 +605,6 @@ impl HostBridge {
         let dictation_path = support_dir.join("dictation.json");
         let paused_directory_path = support_dir.join("paused-directory-hosts.json");
         let server_path = support_dir.join("maka-server.json");
-        let server = ServerConnection::load(&server_path).await.map_err(error)?;
         let (identity, saved, paused_directory_hosts, grants) = tokio::task::spawn_blocking({
             let support_dir = support_dir.clone();
             let profile_path = profile_path.clone();
@@ -622,6 +624,9 @@ impl HostBridge {
         })
         .await
         .map_err(error)??;
+        let server = ServerConnection::load_with_identity(&server_path, Some(&identity))
+            .await
+            .map_err(error)?;
         let journal = PendingOperationJournal::open(support_dir.join("pending-operations.sqlite3"))
             .await
             .map_err(error)?;
@@ -655,6 +660,7 @@ impl HostBridge {
             shutdown: CancellationToken::new(),
             chat_mutation_timeout,
             tasks: TaskTracker::new(),
+            web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
         });
         for &name in ALLOWED_HOST_CALLS {
             let bridge = bridge.clone();
@@ -678,6 +684,7 @@ impl HostBridge {
     }
 
     fn stop(&self) {
+        self.bridge.web_mounts.clear();
         if !self.bridge.shutdown.is_cancelled() {
             for name in ALLOWED_HOST_CALLS {
                 self.bridge.channel.remove_handler(name);
@@ -687,9 +694,12 @@ impl HostBridge {
         }
     }
 
-    pub fn queue_onboarding_uri(&self, uri: String) {
-        if uri.starts_with("maka://pair/v1?payload=") || uri.starts_with("maka://server/v1?") {
-            *self.bridge.pending_uri.lock().expect("pairing URI lock") = Some(uri);
+    pub fn queue_launch_uri(&self, uri: String) {
+        if uri.starts_with("maka://pair/v1?payload=")
+            || uri.starts_with("maka://server/v1?")
+            || uri.starts_with("maka://room-invite/v1?")
+        {
+            *self.bridge.pending_uri.lock().expect("launch URI lock") = Some(uri);
         }
     }
 }
@@ -853,6 +863,7 @@ impl Bridge {
                     "hostName": host.host_name(),
                     "platform": host.platform(),
                     "peerId": host.host_peer_id(),
+                    "pairingId": host.pairing_id(),
                     "endpoints": host.direct_endpoints(),
                     "relays": host.relays().iter().map(|relay| json!({
                         "url": relay.url, "quicPort": relay.quic_port,
@@ -861,13 +872,22 @@ impl Bridge {
                 })
             })
             .collect();
-        if let Some(directory) = state.directory() {
+        if let (Some(server), Some(directory)) = (&state.server, state.directory()) {
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
                 let status = connections.entry(root.to_owned()).or_insert_with(|| {
                     json!({"status": "offline", "autoReconnect": !state.reconnect_paused(root, host.peer_id.as_str())})
                 });
+                // A same-peer independent connection can outlive a directory refresh.
+                let binding = match state.connections.get(root) {
+                    Some(active) if active.authority != Authority::Server => None,
+                    _ => consent::Scope::notification_binding(
+                        server.connection.enrollment_id(),
+                        host,
+                    ),
+                };
                 hosts.push(json!({
+                    "serverBinding": binding,
                     "rootId": root, "hostName": host.display_name, "peerId": host.peer_id,
                     "endpoints": [], "mirrored": true, "status": status["status"],
                 }));
@@ -920,8 +940,8 @@ impl Bridge {
             "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
-                if let Some(uri) = self.pending_uri.lock().expect("pairing URI lock").take() {
-                    snapshot["pendingPairUri"] = Value::String(uri);
+                if let Some(uri) = self.pending_uri.lock().expect("launch URI lock").take() {
+                    snapshot["pendingUri"] = Value::String(uri);
                 }
                 Ok(snapshot)
             }
@@ -1074,6 +1094,40 @@ impl Bridge {
                     sub.abort();
                 }
                 Ok(json!({"cancelled": subscription.is_some()}))
+            }
+            "ios.registerSpaceWebAssets" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct RegisterSpaceWebAssetsInput {
+                    space_id: String,
+                    entry_path: String,
+                    files: std::collections::BTreeMap<String, String>,
+                }
+                let input: RegisterSpaceWebAssetsInput = decode(data)?;
+                crate::register_space_web_scheme();
+                let mut decoded = std::collections::BTreeMap::new();
+                for (path, b64) in input.files {
+                    let bytes =
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                            .map_err(|e| {
+                                format!("invalid base64 for space web asset {path}: {e}")
+                            })?;
+                    decoded.insert(path, bytes);
+                }
+                let mount_id =
+                    self.web_mounts
+                        .register(&input.space_id, &input.entry_path, decoded)?;
+                Ok(json!({"ok": true, "mountId": mount_id}))
+            }
+            "ios.unregisterSpaceWebAssets" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct UnregisterSpaceWebAssetsInput {
+                    mount_id: String,
+                }
+                let input: UnregisterSpaceWebAssetsInput = decode(data)?;
+                self.web_mounts.unregister(&input.mount_id);
+                Ok(json!({"ok": true}))
             }
             _ => unreachable!("registered iOS Host call"),
         }
@@ -1464,13 +1518,18 @@ impl Bridge {
             let mut directory = match response {
                 Ok(directory) => directory,
                 Err(cause) => {
-                    if cause.is_auth_rejected() {
+                    let auth_rejected = cause.is_auth_rejected();
+                    if auth_rejected {
                         self.deny_server(&mut state, DirectorySync::AccessDenied);
                     } else if !state.server.as_ref().unwrap().sync.denied() {
                         let last = state.directory().cloned();
                         state.server.as_mut().unwrap().sync = DirectorySync::Unavailable(last);
                     }
                     let snapshot = self.snapshot(&state);
+                    drop(state);
+                    if auth_rejected {
+                        server.clear_relay_grants().await;
+                    }
                     self.emit("ios.hostState", snapshot.clone());
                     return if manual_root.is_some() {
                         Err(error(cause))
@@ -1501,6 +1560,8 @@ impl Bridge {
                     .collect();
                 self.deny_server(&mut state, DirectorySync::DeviceDenied(denial, roots));
                 let snapshot = self.snapshot(&state);
+                drop(state);
+                server.clear_relay_grants().await;
                 self.emit("ios.hostState", snapshot.clone());
                 return if manual_root.is_some() {
                     Err(error(denial))
