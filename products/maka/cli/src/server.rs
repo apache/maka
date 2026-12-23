@@ -20,12 +20,16 @@
 mod membership;
 mod update;
 
-pub(super) use membership::{BuiltinLocalEnrollment, Membership, enroll, enroll_builtin_local};
+pub(super) use membership::{
+    BuiltinLocalEnrollment, Membership, MembershipFile, RelayRefresh, RoamOutcome, enroll,
+    enroll_builtin_local,
+};
 
+use crate::args::{OptionalRoot, OutputMode};
 use clap::{Args, Subcommand, ValueEnum};
 use maka_host_runtime::{
     HostError,
-    application::host::remote_access::{JoinServer, ServerTrust},
+    application::host::remote_access::{JoinServer, JoinedServer, ServerTrust},
 };
 use maka_remote_transport::{
     maka_server::WebGatewayLimits,
@@ -237,15 +241,33 @@ fn parse_peer(value: &str) -> Result<ServerPeerId, maka_remote_pairing::PairingE
 pub(super) struct ServerUp {
     #[arg(long)]
     state_dir: PathBuf,
+    /// External relay used for the native control API and peer connections.
+    #[arg(long)]
+    relay: Vec<String>,
+    #[arg(long, requires = "relay")]
+    relay_cert_sha256: Option<String>,
+    /// Root Bearer secret for external --relay endpoints used to mint scoped peer grants.
+    #[arg(
+        long,
+        requires = "relay",
+        conflicts_with = "control_relay_auth_token_env"
+    )]
+    control_relay_auth_token: Option<String>,
+    /// Environment variable containing the root Bearer secret for external --relay endpoints.
+    #[arg(long, requires = "relay", conflicts_with = "control_relay_auth_token")]
+    control_relay_auth_token_env: Option<String>,
     /// Plain HTTP relay listener.
     #[arg(long)]
     http: Option<SocketAddr>,
     /// HTTPS relay listener.
     #[arg(long)]
     https: Option<SocketAddr>,
-    /// UDP listener for QUIC address discovery.
+    /// UDP listener for QUIC address discovery (defaults to port 7842 on the --https bind IP when --https is set, or an ephemeral port when --https uses :0).
     #[arg(long, requires = "https")]
     quic: Option<SocketAddr>,
+    /// Disable default QUIC address discovery when --https is enabled.
+    #[arg(long, conflicts_with = "quic")]
+    no_quic: bool,
     /// Loopback HTTP control API listener. Defaults to the next port for HTTP-only.
     #[arg(long)]
     api_http: Option<SocketAddr>,
@@ -322,6 +344,9 @@ pub(super) struct CreateInvite {
     control: bool,
     #[command(flatten)]
     trust: TrustArgs,
+    /// Print raw JSON even in an interactive terminal.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -358,14 +383,17 @@ pub(super) struct MirrorSessionsArgs {
 
 #[derive(Args)]
 pub(super) struct HostJoin {
-    server_url: String,
+    #[arg(required_unless_present = "invite_link")]
+    server_url: Option<String>,
+    #[arg(long, conflicts_with_all=["server_url","token","token_stdin"])]
+    invite_link: Option<String>,
     /// Additional Maka Server addresses (repeatable).
     #[arg(long = "alt-url")]
     server_urls: Vec<String>,
     /// Invitation token.
     #[arg(
         long,
-        required_unless_present = "token_stdin",
+        required_unless_present_any = ["token_stdin","invite_link"],
         conflicts_with = "token_stdin"
     )]
     token: Option<String>,
@@ -373,7 +401,7 @@ pub(super) struct HostJoin {
     #[arg(long)]
     pub(super) token_stdin: bool,
     #[command(flatten)]
-    root: crate::args::Root,
+    root: OptionalRoot,
     #[arg(long)]
     name: Option<String>,
     /// Keep this Host's projects and sessions out of the server mirror.
@@ -384,6 +412,18 @@ pub(super) struct HostJoin {
     no_config_sync: bool,
     #[command(flatten)]
     trust: TrustArgs,
+    /// Print raw JSON even in an interactive terminal.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct HostLeave {
+    #[command(flatten)]
+    root: OptionalRoot,
+    /// Print raw JSON even in an interactive terminal.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -426,7 +466,7 @@ impl TrustArgs {
 }
 
 impl ServerCommand {
-    pub async fn run(self) -> Result<(), HostError> {
+    pub async fn run(self, stdout_tty: bool) -> Result<(), HostError> {
         match self {
             Self::Up(args) => args.run().await,
             Self::Config(ConfigCommand::Publish {
@@ -517,6 +557,9 @@ impl ServerCommand {
                         query.append_pair("pin", pin);
                     }
                 }
+                if let Some(profile) = &invite.profile {
+                    profile.append_to(&mut link)?;
+                }
                 #[derive(serde::Serialize)]
                 #[serde(rename_all = "camelCase")]
                 struct InviteOutput {
@@ -524,13 +567,21 @@ impl ServerCommand {
                     invite: maka_remote_transport::maka_server::Invite,
                     invite_link: String,
                 }
-                println!(
-                    "{}",
-                    serde_json::to_string(&InviteOutput {
-                        invite,
-                        invite_link: link.into(),
-                    })?
-                );
+                let invite_link: String = link.into();
+                if OutputMode::resolve(args.json, stdout_tty) == OutputMode::Json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&InviteOutput {
+                            invite,
+                            invite_link,
+                        })?
+                    );
+                } else {
+                    print!(
+                        "{}",
+                        format_server_invite_human(&invite, &invite_link, args.role, args.ttl_secs)
+                    );
+                }
                 Ok(())
             }
             Self::Hosts(Hosts {
@@ -843,6 +894,10 @@ impl ServerCommand {
 }
 
 impl ServerUp {
+    fn effective_quic(&self) -> Option<SocketAddr> {
+        crate::relay::resolve_quic_addr(self.https, self.quic, self.no_quic)
+    }
+
     async fn run(mut self) -> Result<(), HostError> {
         if self.http.is_none() && self.https.is_none() {
             self.http = Some(([127, 0, 0, 1], 3340).into());
@@ -862,6 +917,7 @@ impl ServerUp {
                 self.api_http = Some(api);
             }
         }
+        self.quic = self.effective_quic();
 
         let cancel = CancellationToken::new();
         let _signals = crate::signals::watch(cancel.clone())?;
@@ -894,7 +950,28 @@ impl ServerUp {
             tickets: self.web_tickets.unwrap_or(defaults.tickets),
             host_offers: self.web_host_offers.unwrap_or(defaults.host_offers),
         };
-        let (server, ready) = MakaServer::bind(MakaServerConfig {
+        let control_relay_auth_token = match self.control_relay_auth_token_env {
+            Some(name) => Some(std::env::var(&name).map_err(|error| {
+                format!("cannot read control relay Bearer token from {name}: {error}")
+            })?),
+            None => self.control_relay_auth_token,
+        };
+        let relays = self
+            .relay
+            .into_iter()
+            .map(|url| {
+                maka_remote_transport::Relay::new(
+                    &maka_remote_pairing::RelayEndpoint {
+                        url,
+                        quic_port: None,
+                        cert_sha256: self.relay_cert_sha256.clone(),
+                    },
+                    None,
+                    control_relay_auth_token.clone(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let options = MakaServerConfig {
             state_dir: self.state_dir,
             relay_http: self.http,
             relay_https: self.https,
@@ -915,8 +992,8 @@ impl ServerUp {
             updates,
             web_ui: self.web.then(embedded_web_assets),
             allow_insecure_http: self.allow_insecure_http,
-        })
-        .await?;
+        };
+        let (server, ready) = MakaServer::bind_with_control_relays(options, &relays).await?;
         let initialize_host = async {
             let mut event = serde_json::to_value(&ready)?;
             event["kind"] = "ready".into();
@@ -1034,19 +1111,271 @@ fn adjacent(mut address: SocketAddr) -> Result<SocketAddr, HostError> {
     Ok(address)
 }
 
-impl HostJoin {
-    pub async fn run(self) -> Result<(), HostError> {
-        use crate::host_client::HostClient;
-        use std::io::ErrorKind;
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaveOutput {
+    left: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_url: Option<String>,
+    live: bool,
+}
 
-        let (trust, allow_insecure_http) = self.trust.read_server_trust().await?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpHostClass {
+    Loopback,
+    Tailscale,
+    PrivateNetwork,
+    Public,
+}
+
+fn classify_http_host(url: &reqwest::Url) -> HttpHostClass {
+    let Some(host) = url.host_str() else {
+        return HttpHostClass::Public;
+    };
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                if v4.is_loopback() {
+                    HttpHostClass::Loopback
+                } else if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
+                    HttpHostClass::Tailscale
+                } else if v4.is_private() || v4.is_link_local() {
+                    HttpHostClass::PrivateNetwork
+                } else {
+                    HttpHostClass::Public
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                if v6.is_loopback() {
+                    HttpHostClass::Loopback
+                } else if segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0 {
+                    HttpHostClass::Tailscale
+                } else if (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80 {
+                    HttpHostClass::PrivateNetwork
+                } else {
+                    HttpHostClass::Public
+                }
+            }
+        };
+    }
+    let lower = bare.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('.');
+    if trimmed == "localhost" {
+        HttpHostClass::Loopback
+    } else if trimmed.ends_with(".ts.net") {
+        HttpHostClass::Tailscale
+    } else if trimmed.ends_with(".local")
+        || trimmed.ends_with(".internal")
+        || trimmed.ends_with(".lan")
+    {
+        HttpHostClass::PrivateNetwork
+    } else {
+        HttpHostClass::Public
+    }
+}
+
+fn is_non_loopback_http(raw: &str) -> bool {
+    reqwest::Url::parse(raw).ok().is_some_and(|url| {
+        url.scheme() == "http" && classify_http_host(&url) != HttpHostClass::Loopback
+    })
+}
+
+fn check_join_http_policy(
+    server_url: &str,
+    server_urls: &[String],
+    allow_insecure_http: bool,
+) -> Result<(), HostError> {
+    if allow_insecure_http {
+        return Ok(());
+    }
+    if maka_remote_transport::ServerProfile::from_url(server_url)?.is_some() {
+        return Ok(());
+    }
+    if maka_remote_transport::maka_server::dedupe_server_urls(server_url, server_urls, false).len()
+        > 1
+    {
+        return Ok(());
+    }
+    let Ok(parsed) = reqwest::Url::parse(server_url) else {
+        return Ok(());
+    };
+    if parsed.scheme() != "http" {
+        return Ok(());
+    }
+    let class = classify_http_host(&parsed);
+    if class == HttpHostClass::Loopback {
+        return Ok(());
+    }
+    let origin = parsed.origin().ascii_serialization();
+    let message = match class {
+        HttpHostClass::Tailscale => format!(
+            "Refusing plaintext HTTP to Tailscale/CGNAT server {origin} without explicit opt-in.\n\
+             Note: 100.64.0.0/10 is shared with ISP CGNAT; only opt in over an encrypted tunnel (such as Tailscale or WireGuard).\n\
+             Re-run your command with --allow-insecure-http."
+        ),
+        HttpHostClass::PrivateNetwork => format!(
+            "Refusing plaintext HTTP to private network server {origin} without explicit opt-in.\n\
+             Prefer HTTPS on shared LANs. If this path is protected by an encrypted VPN/Tailscale tunnel, re-run your command with --allow-insecure-http."
+        ),
+        HttpHostClass::Public => format!(
+            "Refusing plaintext HTTP to public server {origin}: invitation and host tokens would be exposed in cleartext.\n\
+             Use https:// instead. Only append --allow-insecure-http if traffic is wrapped in an encrypted VPN tunnel."
+        ),
+        HttpHostClass::Loopback => unreachable!(),
+    };
+    Err(message.into())
+}
+
+fn format_join_human(
+    joined: &JoinedServer,
+    live: bool,
+    explicit_root: Option<&std::path::Path>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let root_flag = crate::args::root_flag_suffix(explicit_root);
+    let _ = writeln!(
+        out,
+        "Joined Maka Server: {}",
+        membership::display_server_url(&joined.server_url)
+    );
+    let _ = writeln!(out, "  Root ID:     {}", joined.root_id.as_str());
+    let _ = writeln!(out, "  Peer ID:     {}", joined.peer_id.as_str());
+    if !joined.relay_urls.is_empty() {
+        let relays: Vec<&str> = joined.relay_urls.iter().map(|r| r.url.as_str()).collect();
+        let _ = writeln!(out, "  Relays:      {}", relays.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "  Mirror:      {} · Config sync: {}",
+        if joined.mirror_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if joined.config_sync_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+    );
+    if live {
+        let _ = writeln!(out, "Live Host updated and syncing with the server.");
+    } else {
+        let _ = writeln!(
+            out,
+            "Host is stopped; membership saved and will activate on next start (e.g. maka host setup --mode supervised{root_flag})."
+        );
+    }
+    let _ = writeln!(out, "Leave anytime with: maka host leave{root_flag}");
+    out
+}
+
+fn format_leave_human(output: &LeaveOutput) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if output.left {
+        match &output.server_url {
+            Some(url) => {
+                let _ = writeln!(out, "Left Maka Server ({url}).");
+            }
+            None => {
+                let _ = writeln!(out, "Left external Maka Server.");
+            }
+        }
+        if output.live {
+            let _ = writeln!(
+                out,
+                "Live Host disconnected and cleared server-managed access."
+            );
+        } else {
+            let _ = writeln!(out, "Host is stopped; removed saved server membership.");
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "Host is not currently joined to an external Maka Server."
+        );
+    }
+    out
+}
+
+fn format_server_invite_human(
+    invite: &maka_remote_transport::maka_server::Invite,
+    invite_link: &str,
+    role: Role,
+    ttl_secs: u64,
+) -> String {
+    use std::fmt::Write as _;
+
+    let role_str = match role {
+        Role::Host => "host",
+        Role::Device => "device",
+        Role::Any => "any",
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Maka Server invite created (role: {role_str}, uses: {}, valid for {ttl_secs}s)",
+        invite.max_uses
+    );
+    let _ = writeln!(
+        out,
+        "  Server URL:   {}",
+        membership::display_server_url(&invite.server_url)
+    );
+    let _ = writeln!(out, "  Invite link:  {invite_link}");
+    if matches!(role, Role::Host | Role::Any) {
+        let insecure = if is_non_loopback_http(&invite.server_url) {
+            " --allow-insecure-http"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "Join a headless Host:");
+        let _ = writeln!(
+            out,
+            "  maka host join --invite-link '<INVITE_LINK>'{insecure}"
+        );
+    }
+    if matches!(role, Role::Device | Role::Any) {
+        let _ = writeln!(
+            out,
+            "Desktop / iOS: paste the invite link in Remote Access -> Join a Maka Server."
+        );
+    }
+    out
+}
+
+impl HostJoin {
+    pub async fn run(self, stdout_tty: bool) -> Result<(), HostError> {
+        use crate::host_client::{HostClient, HostTarget};
+
+        let mut trust = self.trust;
+        let (server_url, server_urls, invite) = if let Some(uri) = self.invite_link {
+            let link = maka_remote_transport::ServerInvitation::parse(&uri)?;
+            trust.cert_sha256 = link.cert_sha256;
+            (link.server_url, link.server_urls, link.token)
+        } else {
+            (
+                self.server_url.expect("required by clap"),
+                self.server_urls,
+                match self.token {
+                    Some(token) => token,
+                    None => read_join_token().await?,
+                },
+            )
+        };
+        let (trust, allow_insecure_http) = trust.read_server_trust().await?;
+        check_join_http_policy(&server_url, &server_urls, allow_insecure_http)?;
         let request = JoinServer {
-            server_url: self.server_url,
-            server_urls: self.server_urls,
-            invite: match self.token {
-                Some(token) => token,
-                None => read_join_token().await?,
-            },
+            server_url,
+            server_urls,
+            invite,
             name: self.name,
             trust,
             no_mirror: self.no_mirror,
@@ -1054,32 +1383,40 @@ impl HostJoin {
             allow_insecure_http,
             companion_device: None,
         };
-        let path = &self.root.root;
-        let unavailable = |error: &HostError, kinds: &[ErrorKind]| {
-            error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| kinds.contains(&error.kind()))
+        let explicit_root = self.root.root.as_deref();
+        let path = self.root.resolve().await?;
+        let (result, live) = match HostClient::resolve_target(&path, true).await? {
+            HostTarget::Live(host) => (host.join_server(request).await?, true),
+            HostTarget::Offline(owner) => (membership::join(owner, request).await?, false),
         };
-        let result = match HostClient::connect(path, None).await {
-            Ok(host) => host.join_server(request).await?,
-            Err(error)
-                if unavailable(&error, &[ErrorKind::NotFound, ErrorKind::ConnectionRefused]) =>
-            {
-                match crate::serve::open_owner(path, None).await {
-                    Ok(owner) => membership::join(owner, request).await?,
-                    // A Host may publish its registration between discovery and leasing.
-                    Err(error) if unavailable(&error, &[ErrorKind::WouldBlock]) => {
-                        HostClient::connect(path, None)
-                            .await?
-                            .join_server(request)
-                            .await?
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
+        if OutputMode::resolve(self.json, stdout_tty) == OutputMode::Json {
+            println!("{}", serde_json::to_string(&result)?);
+        } else {
+            print!("{}", format_join_human(&result, live, explicit_root));
+        }
+        Ok(())
+    }
+}
+
+impl HostLeave {
+    pub async fn run(self, stdout_tty: bool) -> Result<(), HostError> {
+        use crate::host_client::{HostClient, HostTarget};
+
+        let path = self.root.resolve().await?;
+        let (receipt, live) = match HostClient::resolve_target(&path, false).await? {
+            HostTarget::Live(host) => (host.leave_server().await?, true),
+            HostTarget::Offline(owner) => (membership::leave(owner).await?, false),
         };
-        println!("{}", serde_json::to_string(&result)?);
+        let output = LeaveOutput {
+            left: receipt.left,
+            server_url: receipt.server_url,
+            live,
+        };
+        if OutputMode::resolve(self.json, stdout_tty) == OutputMode::Json {
+            println!("{}", serde_json::to_string(&output)?);
+        } else {
+            print!("{}", format_leave_human(&output));
+        }
         Ok(())
     }
 }
@@ -1108,7 +1445,125 @@ pub(super) async fn read_join_token() -> Result<String, HostError> {
 
 #[cfg(test)]
 mod tests {
+    use super::ServerUp;
     use clap::{Parser, error::ErrorKind};
+    use std::net::SocketAddr;
+
+    #[derive(Parser)]
+    struct TestServerUp {
+        #[command(flatten)]
+        up: ServerUp,
+    }
+
+    fn parse_server_up_quic(args: &[&str]) -> Result<Option<SocketAddr>, ErrorKind> {
+        let base = ["--state-dir", "state"];
+        let cli_result = crate::args::Cli::try_parse_from(
+            ["maka", "server", "up"]
+                .into_iter()
+                .chain(base)
+                .chain(args.iter().copied()),
+        );
+        let parsed = TestServerUp::try_parse_from(
+            ["up"].into_iter().chain(base).chain(args.iter().copied()),
+        );
+        match (cli_result, parsed) {
+            (Ok(_), Ok(test)) => Ok(test.up.effective_quic()),
+            (Err(cli_err), Err(test_err)) => {
+                assert_eq!(cli_err.kind(), test_err.kind());
+                Err(cli_err.kind())
+            }
+            (cli, test) => panic!(
+                "Cli and TestServerUp parse results diverged: cli={:?}, test={:?}",
+                cli.err(),
+                test.err()
+            ),
+        }
+    }
+
+    #[test]
+    fn server_up_quic_defaults_and_overrides() {
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("0.0.0.0:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "[::]:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("[::]:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "[fe80::1%3]:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("[fe80::1%3]:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "127.0.0.1:0",
+                "--self-signed",
+                "--tls-san",
+                "127.0.0.1"
+            ]),
+            Ok(Some("127.0.0.1:0".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--no-quic",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--quic",
+                "0.0.0.0:8443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("0.0.0.0:8443".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--quic",
+                "0.0.0.0:8443",
+                "--no-quic",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Err(ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(
+            parse_server_up_quic(&["--http", "127.0.0.1:3340"]),
+            Ok(None)
+        );
+        assert_eq!(parse_server_up_quic(&[]), Ok(None));
+    }
 
     #[test]
     fn host_join_requires_exactly_one_token_source() {
@@ -1133,5 +1588,112 @@ mod tests {
                 crate::args::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()));
             assert_eq!(result.err().map(|error| error.kind()), error);
         }
+    }
+
+    #[test]
+    fn http_policy_classifies_tailscale_private_loopback_and_public_without_leaking_secrets() {
+        use super::check_join_http_policy;
+        assert!(check_join_http_policy("http://127.0.0.1:3341", &[], false).is_ok());
+        assert!(check_join_http_policy("http://localhost:3341", &[], false).is_ok());
+        assert!(check_join_http_policy("http://[::1]:3341", &[], false).is_ok());
+        assert!(check_join_http_policy("https://100.64.0.10:3341", &[], false).is_ok());
+        assert!(check_join_http_policy("http://100.64.0.10:3341", &[], true).is_ok());
+
+        let ts_err = check_join_http_policy("http://100.64.0.10:3341/?token=secret", &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(ts_err.contains("Tailscale/CGNAT"));
+        assert!(ts_err.contains("http://100.64.0.10:3341"));
+        assert!(ts_err.contains("--allow-insecure-http"));
+        assert!(!ts_err.contains("secret"));
+
+        let ts_dns = check_join_http_policy("http://box.tail1234.ts.net:3341", &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(ts_dns.contains("Tailscale/CGNAT"));
+        assert!(ts_dns.contains("--allow-insecure-http"));
+
+        let ts_v6 = check_join_http_policy("http://[fd7a:115c:a1e0::1]:3341", &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(ts_v6.contains("Tailscale/CGNAT"));
+
+        let lan_err = check_join_http_policy("http://192.168.1.25:3341", &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(lan_err.contains("private network"));
+        assert!(lan_err.contains("--allow-insecure-http"));
+
+        let pub_err = check_join_http_policy("http://203.0.113.10:3341", &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(pub_err.contains("public server"));
+        assert!(pub_err.contains("Use https://"));
+    }
+
+    #[test]
+    fn join_human_output_redacts_relay_grants_and_preserves_explicit_root() {
+        use super::{JoinedServer, format_join_human};
+        use maka_remote_pairing::{DeviceIdentity, RelayEndpoint};
+        use maka_remote_transport::ServerProfile;
+        use std::collections::BTreeMap;
+
+        let id = DeviceIdentity::generate().unwrap();
+        let peer_id = id.public_key().to_string();
+        let secret_grant = "grant-secret-do-not-print";
+        let profile = ServerProfile {
+            control_peer_id: peer_id.clone(),
+            control_relays: vec![RelayEndpoint {
+                url: "https://relay.example.com".into(),
+                quic_port: None,
+                cert_sha256: None,
+            }],
+            relay_grants: BTreeMap::from([(
+                "https://relay.example.com/".into(),
+                secret_grant.into(),
+            )]),
+        };
+        let joined = JoinedServer {
+            root_id: "0".repeat(64).parse().unwrap(),
+            peer_id: peer_id.clone().try_into().unwrap(),
+            server_url: profile.locator().unwrap(),
+            server_urls: Vec::new(),
+            relay_urls: Vec::new(),
+            mirror_enabled: true,
+            config_sync_enabled: true,
+            device_token: None,
+        };
+        let rendered = format_join_human(
+            &joined,
+            false,
+            Some(std::path::Path::new("/tmp/custom root")),
+        );
+        assert!(
+            rendered.contains(&format!("maka://{peer_id}/")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(secret_grant), "{rendered}");
+        assert!(rendered.contains("--root '/tmp/custom root'"), "{rendered}");
+    }
+
+    #[test]
+    fn server_invite_human_output_prints_uri_once_and_adds_insecure_http_flag() {
+        use super::{InviteRole, Role, format_server_invite_human};
+        let invite = maka_remote_transport::maka_server::Invite {
+            token: "tok".into(),
+            role: InviteRole::Host,
+            server_url: "http://100.64.0.10:3341".into(),
+            server_urls: vec!["http://100.64.0.10:3341".into()],
+            cert_sha256: None,
+            expires_at_ms: 999999,
+            max_uses: 1,
+            profile: None,
+        };
+        let link = "maka://server/v1?url=http%3A%2F%2F100.64.0.10%3A3341&invite=tok";
+        let rendered = format_server_invite_human(&invite, link, Role::Host, 3600);
+        assert_eq!(rendered.matches(link).count(), 1, "{rendered}");
+        assert!(
+            rendered.contains("maka host join --invite-link '<INVITE_LINK>' --allow-insecure-http")
+        );
     }
 }

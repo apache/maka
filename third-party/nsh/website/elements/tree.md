@@ -155,6 +155,7 @@ chevron turns with a transition.
 | `onExpand` | `.on_expand(..)` | `{ id: string }` | The user expanded the item of `id`, after `onExpandedChange`. |
 | `onCollapse` | `.on_collapse(..)` | `{ id: string }` | The user collapsed the item of `id`, after `onExpandedChange`. |
 | `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on a selected leaf (not a folder, including empty `expandable` folders), or a double click or double tap on any item, after the press's own events. Disabled items and a disabled tree never report it. |
+| `onItemPress` | `.on_item_press(\|event: &TreeItemPress\| ..)` | `{ id: string, clicks: number }` | An enabled item's row was pressed: each press, after the selection and expansion it makes and before a double press's `onAction`. `clicks` is 1 for a click or tap, 2 for a double one, 0 for a screen reader's activation. The keys never report it. |
 
 The selection follows the arrow keys, so a file explorer opens a file in `onAction`, not in `onSelectedChange`:
 moving through the files previews them one by one, Return or a double click opens the one the user wants.
@@ -163,6 +164,18 @@ moving through the files previews them one by one, Return or a double click open
 <Tree
   items={files}
   onSelectedChange={({ selected }) => preview.set(selected)}
+  onAction={({ id }) => openFile(id)}
+/>
+```
+
+A sidebar that opens a file on a single press, as code editors do, opens it in `onItemPress` as well. `clicks` below 2
+covers a click, a tap and a screen reader's activation; a double press reports a press of 2 clicks and `onAction`, so
+opening a file that is already open should do nothing:
+
+```tsx
+<Tree
+  items={files}
+  onItemPress={({ id, clicks }) => clicks < 2 && isFile(id) && openFile(id)}
   onAction={({ id }) => openFile(id)}
 />
 ```

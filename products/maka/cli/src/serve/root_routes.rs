@@ -20,8 +20,9 @@
 use maka_agent_api::contract::cross_root::{DELIVER, ENDPOINT, LIST, READ};
 use maka_host_runtime::application::{
     Attachments, PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, RootStream,
-    host::{PeerId, call_root_client, open_root_stream},
+    host::{PeerId, call_root_client, open_root_stream, remote_access::PathSource},
 };
+use maka_remote_pairing::RelayEndpoint;
 use maka_remote_pairing::directory::{RevokedHost, ServerHostEntry};
 use maka_remote_transport::{PeerConnection, PeerEndpoint};
 use serde_json::Value;
@@ -39,23 +40,35 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 struct HostRoute {
+    relay_urls: Vec<RelayEndpoint>,
     peer: PeerId,
     name: String,
     online: bool,
     revision: u64,
 }
 
+struct Dialer {
+    endpoint: Arc<PeerEndpoint>,
+    generation: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RouteKey {
+    peer: PeerId,
+    relay: RelayEndpoint,
+    dialer_gen: u64,
+}
+
 #[derive(Clone)]
 struct CachedConnection {
     id: u64,
-    peer: PeerId,
-    dialer_gen: u64,
+    key: RouteKey,
     connection: PeerConnection,
 }
 
 pub(crate) struct DirectoryRouter {
     hosts: RwLock<BTreeMap<String, HostRoute>>,
-    dialer: RwLock<Option<Arc<PeerEndpoint>>>,
+    dialers: RwLock<BTreeMap<PathSource, Dialer>>,
     dialer_gen: AtomicU64,
     next_conn_id: AtomicU64,
     connections: RwLock<BTreeMap<String, CachedConnection>>,
@@ -68,7 +81,7 @@ impl Default for DirectoryRouter {
         let (online_tx, _) = broadcast::channel(64);
         Self {
             hosts: RwLock::new(BTreeMap::new()),
-            dialer: RwLock::new(None),
+            dialers: RwLock::default(),
             dialer_gen: AtomicU64::new(0),
             next_conn_id: AtomicU64::new(1),
             connections: RwLock::new(BTreeMap::new()),
@@ -100,6 +113,7 @@ impl DirectoryRouter {
                 routes.insert(
                     String::from(host.root_id),
                     HostRoute {
+                        relay_urls: host.relay_urls,
                         peer,
                         name: host.display_name,
                         online: host.online,
@@ -125,12 +139,14 @@ impl DirectoryRouter {
                 .map(|(root, _)| root.clone())
                 .collect();
             let evicted: Vec<PeerConnection> = {
+                let dialers = self.dialers.read().unwrap();
                 let mut conns = self.connections.write().unwrap();
                 let mut removed = Vec::new();
                 conns.retain(|root, cached| {
                     let keep = routes
                         .get(root)
-                        .is_some_and(|route| route.peer == cached.peer);
+                        .and_then(|host| Self::select(host, &dialers))
+                        .is_some_and(|(key, _)| key == cached.key);
                     if !keep {
                         removed.push(cached.connection.clone());
                     }
@@ -160,7 +176,7 @@ impl DirectoryRouter {
             let mut conns = self.connections.write().unwrap();
             let mut removed = Vec::new();
             conns.retain(|_, cached| {
-                let keep = !revoked.contains(&cached.peer);
+                let keep = !revoked.contains(&cached.key.peer);
                 if !keep {
                     removed.push(cached.connection.clone());
                 }
@@ -184,16 +200,78 @@ impl DirectoryRouter {
         }
     }
 
-    pub(super) fn set_dialer(&self, dialer: Option<Arc<PeerEndpoint>>) {
-        self.dialer_gen.fetch_add(1, Ordering::AcqRel);
-        *self.dialer.write().unwrap() = dialer;
-        let evicted: Vec<PeerConnection> = std::mem::take(&mut *self.connections.write().unwrap())
-            .into_values()
-            .map(|cached| cached.connection)
-            .collect();
-        for conn in evicted {
-            conn.close();
+    pub(super) fn dialer(&self, source: PathSource) -> Option<Arc<PeerEndpoint>> {
+        self.dialers
+            .read()
+            .unwrap()
+            .get(&source)
+            .map(|dialer| dialer.endpoint.clone())
+    }
+
+    pub(super) fn dialer_needs_grant_rotation(
+        &self,
+        source: PathSource,
+        now_unix_secs: u64,
+        next_relays: &[maka_remote_transport::Relay],
+    ) -> bool {
+        self.dialer(source)
+            .is_some_and(|ep| ep.grant_needs_rotation(now_unix_secs, next_relays))
+    }
+
+    pub(super) fn dialer_has_newer_valid_grant(
+        &self,
+        source: PathSource,
+        now_unix_secs: u64,
+        next_relays: &[maka_remote_transport::Relay],
+    ) -> bool {
+        self.dialer(source)
+            .is_some_and(|ep| ep.has_newer_valid_grant(now_unix_secs, next_relays))
+    }
+
+    pub(super) fn set_dialer(&self, source: PathSource, endpoint: Option<Arc<PeerEndpoint>>) {
+        let mut dialers = self.dialers.write().unwrap();
+        let old = dialers.remove(&source);
+        if let Some(endpoint) = endpoint {
+            dialers.insert(
+                source,
+                Dialer {
+                    endpoint,
+                    generation: self.dialer_gen.fetch_add(1, Ordering::Relaxed),
+                },
+            );
         }
+        if let Some(old) = old {
+            let mut evicted = Vec::new();
+            self.connections.write().unwrap().retain(|_, cached| {
+                if cached.key.dialer_gen == old.generation {
+                    evicted.push(cached.connection.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            drop(dialers);
+            for connection in evicted {
+                connection.close();
+            }
+        }
+    }
+
+    fn select(
+        host: &HostRoute,
+        dialers: &BTreeMap<PathSource, Dialer>,
+    ) -> Option<(RouteKey, Arc<PeerEndpoint>)> {
+        dialers.values().find_map(|dialer| {
+            let relay = dialer.endpoint.shared_relay(&host.relay_urls)?.clone();
+            Some((
+                RouteKey {
+                    peer: host.peer.clone(),
+                    relay,
+                    dialer_gen: dialer.generation,
+                },
+                dialer.endpoint.clone(),
+            ))
+        })
     }
 
     async fn acquire_connection(
@@ -201,27 +279,27 @@ impl DirectoryRouter {
         root: &str,
         replace_id: Option<u64>,
     ) -> Result<(PeerId, u64, PeerConnection, bool), RootCallError> {
-        let lookup = || -> Result<(PeerId, u64), RootCallError> {
-            let peer = self
-                .hosts
+        let lookup = || {
+            let hosts = self.hosts.read().unwrap();
+            let host = hosts.get(root).ok_or_else(|| {
+                RootCallError::Unavailable(format!(
+                    "Root {root} is absent from the enrolled directory"
+                ))
+            })?;
+            Self::select(host, &self.dialers.read().unwrap()).ok_or_else(|| {
+                RootCallError::Unavailable(format!("Root {root} has no shared relay"))
+            })
+        };
+        let cached = |key: &RouteKey| {
+            self.connections
                 .read()
                 .unwrap()
                 .get(root)
-                .map(|route| route.peer.clone())
-                .ok_or_else(|| {
-                    RootCallError::Unavailable(format!(
-                        "Root {root} is absent from the enrolled directory"
-                    ))
-                })?;
-            Ok((peer, self.dialer_gen.load(Ordering::Acquire)))
+                .filter(|cached| cached.key == *key && replace_id != Some(cached.id))
+                .cloned()
         };
-        let (peer, dialer_gen) = lookup()?;
-        if let Some(cached) = self.connections.read().unwrap().get(root).cloned()
-            && cached.peer == peer
-            && cached.dialer_gen == dialer_gen
-            && replace_id != Some(cached.id)
-        {
-            return Ok((peer, cached.id, cached.connection, true));
+        if let Some(hit) = cached(&lookup()?.0) {
+            return Ok((hit.key.peer, hit.id, hit.connection, true));
         }
 
         let lock = {
@@ -234,30 +312,23 @@ impl DirectoryRouter {
         };
         let _guard = lock.lock().await;
 
-        let (peer, dialer_gen) = lookup()?;
-        if let Some(cached) = self.connections.read().unwrap().get(root).cloned()
-            && cached.peer == peer
-            && cached.dialer_gen == dialer_gen
-            && replace_id != Some(cached.id)
-        {
-            return Ok((peer, cached.id, cached.connection, true));
+        let (selected, dialer) = lookup()?;
+        if let Some(hit) = cached(&selected) {
+            return Ok((hit.key.peer, hit.id, hit.connection, true));
         }
-        let dialer = self.dialer.read().unwrap().clone().ok_or_else(|| {
-            RootCallError::Unavailable("enrolled Host transport is starting".into())
-        })?;
+        let peer = selected.peer.clone();
         let key = maka_remote_pairing::parse_peer_id(peer.as_str())
             .map_err(|e| RootCallError::Rejected(e.to_string()))?;
         let connection = dialer
-            .connect(&key)
+            .connect_route(&key, &selected.relay)
             .await
             .map_err(|e| RootCallError::Unavailable(e.to_string()))?;
-        let still_valid = self.dialer_gen.load(Ordering::Acquire) == dialer_gen
-            && self
-                .hosts
-                .read()
-                .unwrap()
-                .get(root)
-                .is_some_and(|route| route.peer == peer);
+        let hosts = self.hosts.read().unwrap();
+        let dialers = self.dialers.read().unwrap();
+        let still_valid = hosts
+            .get(root)
+            .and_then(|host| Self::select(host, &dialers))
+            .is_some_and(|(key, _)| key == selected);
         if !still_valid {
             connection.close();
             return Err(RootCallError::Unavailable(format!(
@@ -269,8 +340,7 @@ impl DirectoryRouter {
             root.to_owned(),
             CachedConnection {
                 id,
-                peer: peer.clone(),
-                dialer_gen,
+                key: selected,
                 connection: connection.clone(),
             },
         );
@@ -285,8 +355,14 @@ impl DirectoryRouter {
     }
 
     pub(super) async fn network_change(&self) {
-        let dialer = self.dialer.read().unwrap().clone();
-        if let Some(dialer) = dialer {
+        let dialers: Vec<_> = self
+            .dialers
+            .read()
+            .unwrap()
+            .values()
+            .map(|d| d.endpoint.clone())
+            .collect();
+        for dialer in dialers {
             dialer.network_change().await;
         }
     }
@@ -309,6 +385,7 @@ impl RootRouter for DirectoryRouter {
                 root_id: root_id.clone(),
                 name: route.name.clone(),
                 online: route.online,
+                underlying_root_id: None,
             })
             .collect()
     }

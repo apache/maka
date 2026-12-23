@@ -87,7 +87,7 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update
           sudo apt-get install -y \
             clang libclang-dev build-essential pkg-config \
             libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
@@ -179,3 +179,78 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: examples/embed-gpui
         run: cargo clippy --all-targets -- -D warnings
+
+  # GPUI's windows on Windows with nothing of them on the screen
+  # (`nsh test --target gpui --headless`) still get frames, input and
+  # pictures. GPUI opens no window without a desktop, which the self-hosted
+  # runners, services, do not have: always on GitHub's. Linux runs the
+  # gallery's tests in windows (linux.yml).
+  headless-windows:
+    needs: changed
+    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
+    # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
+    # push cancels this run before it takes one.
+    environment:
+      name: ci-debounce
+      deployment: false
+    runs-on: windows-latest
+    env:
+      # As in the job above.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUST_MIN_STACK: "268435456"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo
+        uses: ./.github/actions/cargo
+        with:
+          cache: gpui
+          lockfiles: "**/Cargo.lock"
+
+      - name: Run tests in GPUI windows off the screen
+        run: |
+          cargo build -p nsh-cli --locked
+          run() { ./target/debug/nsh test "$@" --target gpui --headless; }
+          run examples/counter
+          for file in gestures hover photos timers; do
+            run "examples/gallery/tests/$file.test.tsx"
+          done
+
+      # TEMPORARY: what the desktop shows of a run.
+      - name: Picture the desktop
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          New-Item -ItemType Directory -Force pictures | Out-Null
+          function Shot($name) {
+            $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $p = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($p).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $p.Save("$pwd/pictures/$name.png")
+          }
+          Shot "before"
+          foreach ($target in "gpui", "windows") {
+            foreach ($mode in "headless", "shown") {
+              $a = @("run", "examples/counter", "--target", $target)
+              if ($mode -eq "headless") { $a += "--headless" }
+              $r = Start-Process ./target/debug/nsh.exe $a -PassThru -NoNewWindow -RedirectStandardOutput "pictures/$target-$mode.log" -RedirectStandardError "pictures/$target-$mode.err"
+              for ($i = 0; $i -lt 900; $i++) {
+                Start-Sleep 1
+                if ($r.HasExited) { break }
+                if (Get-Process | Where-Object { $_.Name -like "nsh*host*" }) { Start-Sleep 12; break }
+              }
+              Shot "$target-$mode"
+              taskkill /T /F /PID $r.Id
+              Start-Sleep 3
+              Get-Process | Where-Object { $_.Name -like "nsh*" } | Format-Table Name, Id
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: headless-pictures
+          path: pictures

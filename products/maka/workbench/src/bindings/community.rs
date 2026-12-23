@@ -22,6 +22,18 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+pub const COMMUNITY_PLUGIN_TOPIC: &str = "maka-plugin";
+pub const COMMUNITY_ROOM_PLUGIN_TOPIC: &str = "maka-room-plugin";
+
+#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
+pub struct CommunityRoomSpace {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub default_companion_spaces: Vec<String>,
+    pub capabilities: Vec<String>,
+}
+
 #[derive(Clone, JsObject)]
 pub struct Repository {
     pub name: String,
@@ -31,6 +43,7 @@ pub struct Repository {
     pub category: String,
     pub title: String,
     pub version: Option<String>,
+    pub room_spaces: Vec<CommunityRoomSpace>,
 }
 
 #[derive(Clone, JsObject)]
@@ -152,14 +165,11 @@ async fn fetch_repository(
             .or(fallback_description)
             .unwrap_or_default(),
         version,
+        room_spaces: extract_room_spaces(metadata),
     })
 }
 
-pub async fn search(text: String, page: u32, locale: String) -> Result<Page, String> {
-    const SIZE: u32 = 25;
-    if !(1..=1000 / SIZE).contains(&page) {
-        return Err("Invalid GitHub search page".into());
-    }
+fn build_topic_query(topic: &str, text: &str) -> String {
     // Keep the topic and archive filters under the application's control.
     let keywords: String = text
         .chars()
@@ -172,7 +182,37 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
             }
         })
         .collect();
-    let query = format!("topic:maka-plugin archived:false fork:true {keywords}");
+    let trimmed = keywords.trim();
+    if trimmed.is_empty() {
+        format!("topic:{topic} archived:false fork:true")
+    } else {
+        format!("topic:{topic} archived:false fork:true {trimmed}")
+    }
+}
+
+fn topic_matches(topics: &[String], required: &str) -> bool {
+    topics.iter().any(|t| t == required)
+}
+
+pub async fn search(text: String, page: u32, locale: String) -> Result<Page, String> {
+    search_topic(text, page, locale, COMMUNITY_PLUGIN_TOPIC).await
+}
+
+pub async fn search_room(text: String, page: u32, locale: String) -> Result<Page, String> {
+    search_topic(text, page, locale, COMMUNITY_ROOM_PLUGIN_TOPIC).await
+}
+
+async fn search_topic(
+    text: String,
+    page: u32,
+    locale: String,
+    required_topic: &'static str,
+) -> Result<Page, String> {
+    const SIZE: u32 = 25;
+    if !(1..=1000 / SIZE).contains(&page) {
+        return Err("Invalid GitHub search page".into());
+    }
+    let query = build_topic_query(required_topic, &text);
     let clients = shared_clients()?;
     let mut url =
         url::Url::parse("https://api.github.com/search/repositories").expect("GitHub API URL");
@@ -202,7 +242,7 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
         result.items.len() == SIZE as usize && (page * SIZE) < result.total_count.min(1000) as u32;
     let mut tasks = tokio::task::JoinSet::new();
     for (index, item) in result.items.into_iter().enumerate() {
-        if !item.topics.iter().any(|t| t == "maka-plugin") {
+        if !topic_matches(&item.topics, required_topic) {
             continue;
         }
         let locale = locale.clone();
@@ -406,7 +446,57 @@ fn resolve_remote_version(
         .map(str::to_owned)
 }
 
+fn extract_room_spaces(manifest: &serde_json::Value) -> Vec<CommunityRoomSpace> {
+    let Some(items) = manifest["roomSpaces"].as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let display_name = item["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(id);
+            let description = item["description"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or_default();
+            let default_companion_spaces = item["defaultCompanionSpaces"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let capabilities = item["capabilities"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(CommunityRoomSpace {
+                id: id.to_owned(),
+                display_name: display_name.to_owned(),
+                description: description.to_owned(),
+                default_companion_spaces,
+                capabilities,
+            })
+        })
+        .collect()
+}
+
 fn category(manifest: &serde_json::Value) -> &'static str {
+    if !extract_room_spaces(manifest).is_empty() {
+        return "room";
+    }
     let Some(app) = manifest["application"].as_object() else {
         return "unknown";
     };
@@ -682,5 +772,56 @@ mod tests {
         assert!(!valid_repo_slug("acme/repo/extra"));
         assert!(!valid_repo_slug("../evil"));
         assert!(!valid_repo_slug("acme/repo?foo=bar"));
+    }
+
+    #[test]
+    fn room_topic_query_and_filter_enforce_maka_room_plugin_topic() {
+        assert_eq!(
+            build_topic_query(COMMUNITY_ROOM_PLUGIN_TOPIC, ""),
+            "topic:maka-room-plugin archived:false fork:true"
+        );
+        assert_eq!(
+            build_topic_query(COMMUNITY_ROOM_PLUGIN_TOPIC, "poker; drop"),
+            "topic:maka-room-plugin archived:false fork:true poker  drop"
+        );
+        assert!(topic_matches(
+            &["maka-plugin".into(), "maka-room-plugin".into()],
+            COMMUNITY_ROOM_PLUGIN_TOPIC
+        ));
+        assert!(!topic_matches(
+            &["maka-plugin".into(), "poker".into()],
+            COMMUNITY_ROOM_PLUGIN_TOPIC
+        ));
+    }
+
+    #[test]
+    fn category_and_metadata_recognize_room_spaces_manifest() {
+        let poker = json!({
+            "id": "m4n5ter.room-poker",
+            "displayName": "Texas Hold'em Poker",
+            "version": "0.1.0",
+            "roomSpaces": [
+                {
+                    "id": "poker",
+                    "displayName": "Texas Hold'em",
+                    "description": "No-limit Texas Hold'em table",
+                    "hostEntry": "dist/room.host.js",
+                    "uiEntry": "dist/room.ui.js",
+                    "defaultCompanionSpaces": ["maka.room.chat"],
+                    "capabilities": ["reliable", "datagram"]
+                }
+            ]
+        });
+        assert_eq!(category(&poker), "room");
+        assert_eq!(
+            extract_room_spaces(&poker),
+            vec![CommunityRoomSpace {
+                id: "poker".into(),
+                display_name: "Texas Hold'em".into(),
+                description: "No-limit Texas Hold'em table".into(),
+                default_companion_spaces: vec!["maka.room.chat".into()],
+                capabilities: vec!["reliable".into(), "datagram".into()],
+            }]
+        );
     }
 }

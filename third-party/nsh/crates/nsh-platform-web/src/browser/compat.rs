@@ -17,6 +17,7 @@ impl Exception {
     pub(super) fn throw_type(_: &Ctx<'_>, message: &str) -> PropError {
         PropError(message.into())
     }
+    #[allow(dead_code)]
     pub(super) fn throw_range(_: &Ctx<'_>, message: &str) -> PropError {
         PropError(message.into())
     }

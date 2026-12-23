@@ -17,6 +17,12 @@ export default function BaseNavStackChange() {
       <Button onPress={() => nav.pop()}>
         <Text>Pop</Text>
       </Button>
+      <Button onPress={() => nav.popToRoot()}>
+        <Text>Root</Text>
+      </Button>
+      <Button onPress={() => nav.remove("missing")}>
+        <Text>Remove missing</Text>
+      </Button>
       <NavStack state={nav} style={{ height: 200 }} onChange={({ routes }) => changes.set([...changes(), routes.join(">")])}>
         {(route) => (
           <NavPage>

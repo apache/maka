@@ -266,6 +266,7 @@ tap text:SelectTrigger
 expect Kiwi
 style parent:scroll:label:Kiwi opacity 0
 style parent:scroll:label:Kiwi backgroundColor #ff0000ff
+expect Side: select bottom 100 true
 wait 100
 nostyle parent:scroll:label:Kiwi opacity
 nostyle parent:scroll:label:Kiwi backgroundColor
@@ -281,11 +282,13 @@ covers [props] Select.popupStartingClass
 covers [props] Select.popupStartingStyle
 covers [props] Select.popupEndingClass
 covers [props] Select.popupEndingStyle
+covers [events] Select.onPosition
 # A combobox's list, the same.
 tap text:ComboTrigger
 expect Lime
 style parent:scroll:label:Lime opacity 0
 style parent:scroll:label:Lime backgroundColor #ff0000ff
+expect Side: combobox bottom 200 true
 wait 100
 nostyle parent:scroll:label:Lime opacity
 tap text:ComboTrigger
@@ -298,6 +301,7 @@ covers [props] Combobox.popupStartingClass
 covers [props] Combobox.popupStartingStyle
 covers [props] Combobox.popupEndingClass
 covers [props] Combobox.popupEndingStyle
+covers [events] Combobox.onPosition
 # A date picker's calendar, the same.
 tap text:DateTrigger
 expect Someday
@@ -319,6 +323,7 @@ covers [props] DatePicker.popupEndingStyle
 # The browser-JS backend shares the app's brands and preserves queued jobs.
 tap id:case-runtime-identities
 expect Buffer brand: true
+expect Buffer exports: true
 expect Cleanup identity: true
 expect Callback error: TypeError
 expect Ticks: 0
@@ -455,3 +460,18 @@ event id:row onContextMenu position.x=5 position.y=5 pointerType=mouse
 expect Row: menu
 absent KeptItem
 covers [props] Menu.closeOnPressOutside
+# base-context-menu-press-outside-desktop
+tap id:case-base-context-menu-press-outside-desktop
+event id:row-A onContextMenu position.x=5 position.y=5 pointerType=mouse
+expect ItemA
+# A press outside a context menu that says not to close is only reported.
+touch start text:RowB 5 5
+touch end
+expect Cancel: A
+expect ItemA
+# A secondary click on the other row opens its menu and closes this one,
+# in one click.
+event id:row-B onContextMenu position.x=5 position.y=5 pointerType=mouse
+expect ItemB
+absent ItemA
+covers [props] ContextMenu.closeOnPressOutside

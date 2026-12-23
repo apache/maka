@@ -67,6 +67,12 @@ function StreamRevealHarness() {
   const loaderState = signal<AgentLoaderState>('thinking');
   const softEdgeMd = signal('');
   const softEdgeStreaming = signal(false);
+  const numberLiveText = signal('');
+  const numberLiveStreaming = signal(false);
+  const numberAppendVisible = signal(false);
+  const numberAppendText = signal('');
+  const numberAppendStreaming = signal(false);
+  const numberHistoryText = signal('');
   const timers: ReturnType<typeof setTimeout>[] = [];
 
   const clearTimers = () => {
@@ -194,6 +200,21 @@ function StreamRevealHarness() {
     schedule(700, () => loaderState.set('done'));
   };
 
+  const startSingleNumber = () => {
+    clearTimers();
+    numberHistoryText.set('1');
+    numberLiveStreaming.set(true);
+    numberLiveText.set('13');
+    numberAppendVisible.set(true);
+    numberAppendStreaming.set(true);
+    numberAppendText.set('');
+    schedule(40, () => numberAppendText.set('5'));
+    schedule(120, () => {
+      numberLiveStreaming.set(false);
+      numberAppendStreaming.set(false);
+    });
+  };
+
   return (
     <View style={{ flex: 1, backgroundColor: C.panel, padding: 16, gap: 12 }}>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
@@ -226,6 +247,9 @@ function StreamRevealHarness() {
         </Button>
         <Button accessibilityLabel="Cycle loader" onPress={cycleLoader}>
           <Text style={captionTextStyle}>CycleLoader</Text>
+        </Button>
+        <Button accessibilityLabel="Single number" onPress={startSingleNumber}>
+          <Text style={captionTextStyle}>Number</Text>
         </Button>
       </View>
 
@@ -271,6 +295,33 @@ function StreamRevealHarness() {
         </If>
         <If when={thinkingText().length > 0}>
           <ThinkingPeek text={thinkingText} inset={0} />
+        </If>
+        <If when={numberHistoryText().length > 0}>
+          <MarkdownBody
+            row={() => makeRow('number-history', numberHistoryText(), false)}
+            sourceId="number-history-source"
+            sessionId="demo"
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </If>
+        <If when={numberLiveText().length > 0}>
+          <MarkdownBody
+            row={() => makeRow('number-live', numberLiveText(), numberLiveStreaming())}
+            sourceId="number-live-source"
+            sessionId="demo"
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </If>
+        <If when={numberAppendVisible()}>
+          <MarkdownBody
+            row={() => makeRow('number-append', numberAppendText(), numberAppendStreaming())}
+            sourceId="number-append-source"
+            sessionId="demo"
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
         </If>
         <If when={answerText().length > 0}>
           <MarkdownBody

@@ -17,32 +17,23 @@
  * under the License.
  */
 
+import { hostQuery, type AgentSessionPage } from '../bridge';
 import {
-  hostQuery,
-  type AgentSession,
-  type ServiceMethods,
-  type AgentSessionPage,
-} from '../bridge';
+  catalogHead,
+  catalogInput,
+  catalogPages,
+  catalogRetry,
+  type CatalogScope,
+  type CatalogFilter,
+  type CatalogWindow,
+} from './sessionCatalogCore';
 
-type List = ServiceMethods['agent']['list']['input'];
-export type CatalogFilter = List['filter'];
-type CatalogScope = NonNullable<List['scope']>;
-
-export function catalogInput(
-  filter: CatalogFilter,
-  position: List['position'] = { kind: 'start' },
-  scope: CatalogScope = { kind: 'all' },
-) {
-  return {
-    kind: null,
-    filter,
-    includeArchived: filter === 'archived',
-    rootsOnly: filter === 'all' && scope.kind === 'all',
-    scope,
-    titleQuery: '',
-    position,
-  } satisfies List;
-}
+export {
+  catalogHead,
+  catalogInput,
+  type CatalogFilter,
+  type CatalogWindow,
+} from './sessionCatalogCore';
 
 export function listSessionPage(rootId: string, filter: CatalogFilter, scope?: CatalogScope) {
   return hostQuery<AgentSessionPage>(
@@ -53,55 +44,19 @@ export function listSessionPage(rootId: string, filter: CatalogFilter, scope?: C
   );
 }
 
-function catalogChanged(cause: unknown): boolean {
-  const message = cause instanceof Error ? cause.message : String(cause);
-  return (
-    message.replace(/^Host rejected call or control request: /, '') === 'agent_catalog_changed'
-  );
-}
-
-function pageCursor(
-  page: Pick<AgentSessionPage, 'after' | 'sessions'>,
-  seen: ReadonlySet<string>,
-): string | null {
-  if (page.after == null) return null;
-  if (!page.after || seen.has(page.after) || page.sessions.length === 0)
-    throw new Error('Conversation paging did not advance');
-  return page.after;
-}
-
-async function nextSessionPage(
+function nextSessionPage(
   rootId: string,
   filter: CatalogFilter,
   revision: string,
   cursor: string,
   scope?: CatalogScope,
 ) {
-  const page = await hostQuery<AgentSessionPage>(
+  return hostQuery<AgentSessionPage>(
     'agent',
     'list',
     catalogInput(filter, { kind: 'after', revision, cursor }, scope),
     rootId,
   );
-  if (page.revision !== revision) throw new Error('agent_catalog_changed');
-  return page;
-}
-
-export interface CatalogWindow {
-  revision: string;
-  sessions: AgentSession[];
-  after: string | null;
-  seen: ReadonlySet<string>;
-}
-
-export function catalogHead(page: AgentSessionPage): CatalogWindow {
-  const seen = new Set<string>();
-  return {
-    revision: page.revision,
-    sessions: page.sessions,
-    after: pageCursor(page, seen),
-    seen,
-  };
 }
 
 type CatalogStart =
@@ -122,24 +77,24 @@ export async function readCatalog(
           ? start.window
           : (start.page ?? (await listSessionPage(rootId, filter, scope)));
       if (!current()) return;
-      const rows = new Map(head.sessions.map((session) => [session.id, session]));
-      const seen = new Set(start.kind === 'extend' ? start.window.seen : undefined);
       const revision = head.revision;
-      let after = pageCursor(head, seen);
-      while (after !== null) {
-        seen.add(after);
-        const next = await nextSessionPage(rootId, filter, revision, after, scope);
+      const pages = catalogPages(
+        head,
+        start.kind,
+        start.kind === 'extend' ? start.window.seen : undefined,
+      );
+      while (pages.cursor !== null) {
+        const next = await nextSessionPage(rootId, filter, revision, pages.cursor, scope);
         if (!current()) return;
-        for (const session of next.sessions) rows.set(session.id, session);
-        after = pageCursor(next, seen);
-        if (start.kind === 'extend') break;
+        pages.next(next);
       }
-      return { revision, sessions: [...rows.values()], after, seen };
+      return pages.result();
     } catch (cause) {
       if (!current()) return;
-      if (attempt !== 0 || !catalogChanged(cause)) throw cause;
+      const retry = catalogRetry(cause, attempt, start.kind);
+      if (retry === 'throw') throw cause;
       // A new push can supersede this retry; never stitch two revisions together.
-      if (start.kind === 'extend') {
+      if (retry === 'refresh') {
         const page = await listSessionPage(rootId, filter, scope);
         return current() ? catalogHead(page) : undefined;
       }

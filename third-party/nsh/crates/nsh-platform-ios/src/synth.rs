@@ -341,6 +341,48 @@ fn keyboard() -> Option<Retained<AnyObject>> {
     unsafe { msg_send![class, activeInstance] }
 }
 
+/// Whether the software keyboard types into the focused text input yet: it
+/// attaches to one after it got the focus, seconds after on a simulator that
+/// has just started, and what is typed before is lost.
+pub(crate) fn keyboard_attached(window: &UIWindow) -> bool {
+    let (Some(keyboard), Some(responder)) = (keyboard(), first_responder(window)) else {
+        return true;
+    };
+    // SAFETY: NSObject's method, which both have.
+    let (types, tells): (bool, bool) = unsafe {
+        (
+            msg_send![&*responder, respondsToSelector: sel!(insertText:)],
+            msg_send![&*keyboard, respondsToSelector: sel!(delegate)],
+        )
+    };
+    if !types || !tells {
+        return true;
+    }
+    // SAFETY: UIKeyboardImpl's input, checked above.
+    let input: Option<Retained<AnyObject>> = unsafe { msg_send![&*keyboard, delegate] };
+    input.is_some_and(|input| std::ptr::eq(&*input, &*responder))
+}
+
+/// Whether the software keyboard has handled every key typed so far.
+pub(crate) fn keyboard_idle() -> bool {
+    let Some(keyboard) = keyboard() else {
+        return true;
+    };
+    // SAFETY: NSObject's method, then UIKeyboardImpl's queue of what it has
+    // yet to do, which answers whether it is empty; each is asked only of an
+    // object that has it.
+    unsafe {
+        let tells: bool = msg_send![&*keyboard, respondsToSelector: sel!(taskQueue)];
+        if !tells {
+            return true;
+        }
+        let queue: Option<Retained<AnyObject>> = msg_send![&*keyboard, taskQueue];
+        let Some(queue) = queue else { return true };
+        let tells: bool = msg_send![&*queue, respondsToSelector: sel!(isEmpty)];
+        !tells || msg_send![&*queue, isEmpty]
+    }
+}
+
 /// The first responder, when it implements `action` (`insertText:`,
 /// `deleteBackward`, `selectAll:`), to `what` in. What has the focus need
 /// not be a text input (the root of a sheet over the field has it), and

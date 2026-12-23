@@ -34,8 +34,16 @@ globalThis.__makaTestNsh = {
     };
     return read;
   },
+  computed(fn) {
+    return () => fn();
+  },
   batch(fn) {
     return fn();
+  },
+  Clipboard: {
+    writeText() {
+      return Promise.resolve('copied');
+    },
   },
   cleanup(fn) {
     cleanupHandlers.push(fn);
@@ -75,7 +83,7 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source:
-          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl, platform } = api;',
+          'const api = globalThis.__makaTestNsh; export const { signal, computed, batch, Clipboard, cleanup, effect, untracked, openUrl, platform } = api;',
       };
     }
     if (url === 'maka-test:///maka-host') {

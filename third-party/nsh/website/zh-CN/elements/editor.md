@@ -115,7 +115,7 @@ fn native(registry: &mut Registry) {
 - **撤销** 以一整段输入为单位：一个单词、一次删除、一个命令。移动或点击开始新的一步。
 - **折叠。** 后面跟着缩进更深的行的那一行，可以用行号栏中的标记把这些行折叠起来：`⌄` 折叠，`›` 和行后的 `⋯` 展开。光标移入折叠处时，折叠会打开（[折叠](#folding)）。
 - **点击。** 使用指针时，单击放置光标，双击选中一个单词，三击选中一行，Shift 点击扩展选区，拖动按点击所选的单位选择。Alt+Shift 拖动（Option+Shift；Linux 上也可用 Control+Alt）选择一个矩形块：每行一个选区，列的范围相同，在较短的行末尾之后也保持这些列。在触摸屏上，轻点放置光标，双击或长按选中手指下的单词，选区两端的手柄随手指拖动移动各自的一端（手柄周围的文本仍可用手指滚动）。
-- **剪贴板。** 没有选区时复制和剪切取光标所在的整行，粘贴时这些行会作为整行插入到光标所在行的上方。
+- **剪贴板。** 没有选区时复制和剪切取光标所在的整行，粘贴时这些行会作为整行插入到光标所在行的上方。`onPaste` 在插入文本之前报告每次粘贴的内容（`{ text, html, files, tooLarge, uris }`，与 [`Input`](./input.md) 相同）。设置 `pasteBehavior="report"` 可阻止默认插入，由应用处理粘贴内容并通过 `insert(...)` 自行插入。在原生平台上，送达 `onPaste` 的本地 `file:` URL 会按精确路径获得只读的 `fs/promises` 访问权限。
 
 `readOnly` 保持文本不变，同时仍可选择、搜索和复制。
 
@@ -281,7 +281,7 @@ const range = (line: number, start: number, end: number) => ({ start: { line, co
 
 ### 字体
 
-装饰的 `fontFamily` 和 `fontSize` 设置其文本的字体，于是基于 `Editor` 的 Markdown 笔记应用可以让行内代码和代码块用等宽字体、让标题更大。编辑器用这个字体测量文本：光标、选区、点击和软换行都随之而定。一行的高度取其中最大的文本所需：编辑器的 `lineHeight` 按字号等比放大（13 点、行高 20 点的编辑器中，26 点的标题占 40 点的一行），且不低于 `lineHeight`。带字体的装饰重叠时，最内层装饰的字体族和字号胜出，两者各自取（内层的 `fontFamily` 保留外层的 `fontSize`）。字体请在这里设置，不要用 `class` 或 `style`，编辑器不会按它们测量。在终端中文本保持在其单元格中。
+装饰的 `fontFamily`、`fontSize` 和 `fontWeight` 设置其文本的字体，于是基于 `Editor` 的 Markdown 笔记应用可以让行内代码和代码块用等宽字体、让标题更大更粗。编辑器用这个字体测量文本：光标、选区、点击和软换行都随之而定。一行的高度取其中最大的文本所需：编辑器的 `lineHeight` 按字号等比放大（13 点、行高 20 点的编辑器中，26 点的标题占 40 点的一行），且不低于 `lineHeight`。带字体的装饰重叠时，最内层装饰的字体族、字号和字重胜出，三者各自取（内层的 `fontFamily` 保留外层的 `fontSize` 和 `fontWeight`）。字体和字重请在这里设置，不要用 `class` 或 `style`，编辑器不会按它们测量（比例字体下把加粗写在 `class` 里会让字形画得比测宽更宽，导致光标和选区偏移）。在终端中文本保持在其单元格中。
 
 ```tsx
 <Editor
@@ -291,7 +291,7 @@ const range = (line: number, start: number, end: number) => ({ start: { line, co
   fontSize={15}
   lineHeight={24}
   decorations={[
-    { range: range(0, 0, 14), fontSize: 22, class: "font-semibold" },
+    { range: range(0, 0, 14), fontSize: 22, fontWeight: 600 },
     { range: range(2, 8, 20), fontFamily: "Menlo", class: "bg-zinc-500/10" },
   ]}
   class="flex-1"
@@ -343,7 +343,7 @@ const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "titl
 
 ### 标签
 
-装饰的 `label` 在其范围的位置显示一段文字：写成 `⏰ 2026-11-25 09:00` 的日期显示为「明天 09:00」标签，链接的源文本显示为它的标题。`labelClass` 和 `labelStyle` 设置标签框的样式（背景、圆角、内边距），标签框位于行内、与文本居中对齐，宽度按它排版的结果。标签文字使用其所在位置由装饰的 `fontFamily` / `fontSize` 设置的字体（标题中的日期与标题同样大小），除非 `labelClass` 另行设置。当编辑器有焦点、且有光标或选区接触到这个范围（在范围内或在它的任一端）时，改为显示范围的原文，光标像在其他文本中一样在其中移动和编辑；光标离开后，标签重新出现。文本仍属于文档：复制、撤销、搜索和屏幕阅读器读到的都是原文。在空范围（`start == end`）上，标签以行内虚拟文本的形式插入而不隐藏任何原文（如参数提示、行尾诊断），光标接触到它时仍保持显示。非空范围必须位于同一行内；与前面一个替换标签重叠的范围显示原文，落在生效替换标签内部的空范围标签也会跳过显示。
+装饰的 `label` 在其范围的位置显示一段文字：写成 `⏰ 2026-11-25 09:00` 的日期显示为「明天 09:00」标签，链接的源文本显示为它的标题。`labelClass` 和 `labelStyle` 设置标签框的样式（背景、圆角、内边距），标签框位于行内、与文本居中对齐，宽度按它排版的结果。标签文字使用其所在位置由装饰的 `fontFamily` / `fontSize` / `fontWeight` 设置的字体（标题中的日期与标题同样大小和字重），除非 `labelClass` 另行设置。当编辑器有焦点、且有光标或选区接触到这个范围（在范围内或在它的任一端）时，改为显示范围的原文，光标像在其他文本中一样在其中移动和编辑；光标离开后，标签重新出现。文本仍属于文档：复制、撤销、搜索和屏幕阅读器读到的都是原文。在空范围（`start == end`）上，标签以行内虚拟文本的形式插入而不隐藏任何原文（如参数提示、行尾诊断），光标接触到它时仍保持显示。非空范围必须位于同一行内；与前面一个替换标签重叠的范围显示原文，落在生效替换标签内部的空范围标签也会跳过显示。
 
 ```tsx
 <Editor
@@ -809,6 +809,7 @@ let editor!: EditorRef;
 | `completion` | `.completion(..)` | `boolean` | `false` | 编辑器请求建议并把它们显示为列表（[补全](#补全)）。 |
 | `completionTriggerCharacters` | `.completion_trigger_characters(..)` | `string[]` | `[]` | 输入时还会请求补全的字符。 |
 | `inlineCompletionDelay` | `.inline_completion_delay(..)` | `number` | `300` | 停止输入多少毫秒后请求行内补全。 |
+| `pasteBehavior` | `.paste_behavior(PasteBehavior::Report)` | `"insert" \| "report"` | `"insert"` | 粘贴做什么：`"insert"` 在触发 `onPaste` 后插入粘贴的文本，`"report"` 不插入任何内容，由应用处理 `onPaste` 报告的内容。图片和文件从不插入。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | | 编辑器的盒子。 |
 
 <a id="events"></a>
@@ -834,12 +835,13 @@ let editor!: EditorRef;
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | 编辑器请求一个定义：`{ id, position, offset, range, trigger }`（[跳转到定义](#跳转到定义与代码操作)）。 |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | 用户请求代码操作：`{ range, position, bounds? }`。 |
 | `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | 文本滚动了，或者内容或视口的尺寸变了：`{ offset, contentSize, size }`，与 `Scroll` 的相同（Rust 中为 `EditorEvent::Scroll(offset, content_size, size)`）。编辑器完成布局时触发一次，之后其中任何一项变化时再触发（[尺寸与滚动](#size-and-scrolling)）。 |
+| `onPaste` | `.on_paste(\|e: &PasteEvent\| ..)` | 用户粘贴了内容：`{ text, html, files, tooLarge, uris }`，与 [`Input`](./input.md) 的 `onPaste` 相同（图片作为 `File` 在 `files` 中，本地文件为 `file:` URL）。在插入文本的 `onChange` 之前触发。 |
 
 <a id="accessibility"></a>
 
 ## 无障碍
 
-读屏软件用 `accessibilityLabel` 称呼编辑器；它的焦点就是一个文本输入框的焦点，所以平台的文本服务（输入法、听写、软键盘）都能在其中使用。
+读屏软件用 `accessibilityLabel` 称呼编辑器；它的焦点就是一个文本输入框的焦点，所以平台的文本服务（输入法、听写、软键盘）都能在其中使用。平台还会拿到整篇文档作为编辑器的文本值，以及主选区的范围和位置，因此读屏软件可以读到文本及选区所在的位置。
 
 <a id="related"></a>
 

@@ -98,6 +98,8 @@ export function createPermissionSettings(client: Client) {
   const actionError = signal('');
   const busy = signal(false);
   const nextStep = signal<Grant | null>(null);
+  const requested = signal<ReadonlySet<string>>(new Set());
+  const attempted = (subject: Subject, grant: Grant) => requested().has(subject + '/' + grant);
   async function reveal(subject: Subject) {
     if (!active || busy() || (subject === 'host' && !host()?.local)) return;
     const token = generation;
@@ -115,6 +117,7 @@ export function createPermissionSettings(client: Client) {
   let active = false;
   let generation = 0;
   let observation = 0;
+  let refreshing = false;
   let guide: {
     subject: Subject;
     grant: GuidedGrant;
@@ -129,71 +132,82 @@ export function createPermissionSettings(client: Client) {
     if (previous) {
       const release = client
         .performPermissionSetting(previous.subject, 'end', previous.grant)
-        .catch(() => {});
+        .catch((error) => console.warn('Could not close the permission guide', error));
       ending = release;
       void release.then(() => {
         if (ending === release) ending = undefined;
       });
     }
   }
-  function poll(target: NonNullable<typeof guide>, remaining = 32) {
-    timer = setTimeout(async () => {
-      if (target !== guide || !active) return;
-      try {
-        const state = await client.observePermissionSetting(target.subject, target.grant);
-        if (target !== guide) return;
-        if (!state) {
-          stopGuide();
-          return;
-        }
-        if (target.subject === 'desktop') {
-          const d = desktop();
-          if (
-            d?.supported &&
-            (state === 'missing' || state === 'effective' || state === 'pendingRestart')
-          ) {
-            desktop.set({ ...d, [target.grant]: state });
-          }
-        } else {
-          const h = host();
-          if (!h?.local) {
+  function poll(target: NonNullable<typeof guide>, attempt = 0) {
+    const again = () => {
+      if (attempt < 33) poll(target, attempt + 1);
+      else stopGuide();
+    };
+    timer = setTimeout(
+      async () => {
+        if (target !== guide || !active) return;
+        if (refreshing) return again();
+        const version = observation;
+        try {
+          const state = await client.observePermissionSetting(target.subject, target.grant);
+          if (target !== guide) return;
+          if (version !== observation) return again();
+          if (!state) {
             stopGuide();
             return;
           }
-          if (state === 'missing' || state === 'effective' || state === 'pendingHost') {
-            host.set({
-              ...h,
-              status: {
-                ...h.status,
-                grants: h.status.grants.map((g) =>
-                  g.grant === target.grant ? { ...g, state } : g,
-                ),
-              },
-            });
+          if (target.subject === 'desktop') {
+            const d = desktop();
+            if (
+              d?.supported &&
+              (state === 'missing' || state === 'effective' || state === 'pendingRestart')
+            ) {
+              desktop.set({ ...d, [target.grant]: state });
+            }
+          } else {
+            const h = host();
+            if (!h?.local) {
+              stopGuide();
+              return;
+            }
+            if (state === 'missing' || state === 'effective' || state === 'pendingHost') {
+              host.set({
+                ...h,
+                status: {
+                  ...h.status,
+                  grants: h.status.grants.map((g) =>
+                    g.grant === target.grant ? { ...g, state } : g,
+                  ),
+                },
+              });
+            }
+          }
+          if (
+            target.awaitingGrant &&
+            (state === 'effective' || state === 'pendingRestart' || state === 'pendingHost')
+          ) {
+            stopGuide();
+            return;
+          }
+          again();
+        } catch (e) {
+          if (target === guide) {
+            if (version !== observation) return again();
+            const message = String(e);
+            const sectionError = target.subject === 'desktop' ? desktopError() : hostError();
+            if (sectionError !== message) actionError.set(message);
+            stopGuide();
           }
         }
-        if (
-          target.awaitingGrant &&
-          (state === 'effective' || (target.subject === 'desktop' && state === 'pendingRestart'))
-        ) {
-          stopGuide();
-          return;
-        }
-        if (remaining > 1) poll(target, remaining - 1);
-        else stopGuide();
-      } catch (e) {
-        if (target === guide) {
-          const message = String(e);
-          const sectionError = target.subject === 'desktop' ? desktopError() : hostError();
-          if (sectionError !== message) actionError.set(message);
-          stopGuide();
-        }
-      }
-    }, 1250);
+      },
+      attempt < 4 ? 500 : 1250,
+    );
   }
   async function refresh() {
     if (!active) return;
     const token = ++observation;
+    refreshing = true;
     async function read<T>(
       query: () => Promise<T>,
       store: (v: T | null) => void,
@@ -227,12 +241,16 @@ export function createPermissionSettings(client: Client) {
       ),
     ]);
     if (token !== observation) return;
+    refreshing = false;
     const d = desktop();
     if (
       guide?.subject === 'host' &&
       (!host()?.local ||
         (guide.awaitingGrant &&
-          host()?.status.grants.some((g) => g.grant === guide?.grant && g.state === 'effective')))
+          host()?.status.grants.some(
+            (g) =>
+              g.grant === guide?.grant && (g.state === 'effective' || g.state === 'pendingHost'),
+          )))
     )
       stopGuide();
     if (
@@ -245,6 +263,7 @@ export function createPermissionSettings(client: Client) {
   }
   async function act(subject: Subject, action: Action, grant: Grant) {
     if (!active || busy() || (subject === 'host' && !host()?.local)) return;
+    if (action === 'request' && attempted(subject, grant)) return;
     if (grant === 'notifications' && (subject !== 'desktop' || action !== 'open')) return;
     const d = desktop();
     if (subject === 'desktop' && !d?.supported) return;
@@ -289,7 +308,10 @@ export function createPermissionSettings(client: Client) {
       microphonePending = subject === 'desktop' && action === 'request' && grant === 'microphone';
       await client.performPermissionSetting(subject, action, grant);
       if (token !== generation) return;
-      if (subject === 'host' && action === 'request') nextStep.set(grant);
+      if (action === 'request' && guide) {
+        requested.set(new Set(requested()).add(subject + '/' + grant));
+        if (subject === 'host') nextStep.set(grant);
+      }
       if (guide && (action === 'open' || action === 'request')) poll(guide);
     } catch (e) {
       if (token === generation && (action === 'open' || action === 'request')) stopGuide();
@@ -317,6 +339,7 @@ export function createPermissionSettings(client: Client) {
     desktop,
     reveal,
     nextStep,
+    attempted,
     host,
     desktopError,
     hostError,
@@ -330,12 +353,14 @@ export function createPermissionSettings(client: Client) {
     },
     deactivate() {
       active = false;
+      requested.set(new Set());
       if (microphonePending) client.cancelMicrophoneRequest();
       microphonePending = false;
       nextStep.set(null);
       stopGuide();
       generation++;
       observation++;
+      refreshing = false;
       desktop.set(null);
       host.set(null);
       busy.set(false);

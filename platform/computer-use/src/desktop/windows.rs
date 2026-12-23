@@ -29,11 +29,17 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
-        Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-        System::Ole::*,
+        Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute},
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            Ole::*,
+        },
         UI::{
-            Accessibility::{IAccessible, IUIAutomationElement},
-            HiDpi::{GetDpiForSystem, GetDpiForWindow},
+            Accessibility::{CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement},
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
+                GetDpiForWindow, SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
+            },
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
         },
@@ -43,10 +49,42 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::{FILETIME, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{
-        CreateMutexW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        ReleaseMutex, WaitForSingleObject,
+        AttachThreadInput, CreateMutexW, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, ReleaseMutex, WaitForSingleObject,
     },
 };
+
+/// Opt the current process into Per-Monitor V2 DPI awareness so Win32 metrics,
+/// DWM frame bounds, UIA coordinates, capture, and SendInput all agree on
+/// physical pixels on HiDPI displays.
+pub(super) fn enable_process_dpi_awareness() {
+    // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is a predefined
+    // pseudo-handle. `ERROR_ACCESS_DENIED` when already configured is harmless.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// RAII thread-level Per-Monitor V2 DPI context guard for blocking worker
+/// threads in hosts where process-level DPI awareness was not configured.
+pub(super) struct DpiAwarenessGuard(DPI_AWARENESS_CONTEXT);
+
+impl DpiAwarenessGuard {
+    pub(super) fn enter() -> Self {
+        // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is a predefined
+        // pseudo-handle; a null return means the OS rejected it and Drop is a no-op.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        Self(previous)
+    }
+}
+
+impl Drop for DpiAwarenessGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0` was returned by `SetThreadDpiAwarenessContext` on this thread.
+            let _ = unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}
 
 pub(super) struct DeviceLock(OwnedHandle, std::marker::PhantomData<*mut ()>);
 
@@ -176,6 +214,14 @@ fn geometry_for(origin: Point, width: i32, height: i32, dpi: u32) -> Geometry {
         scale,
     }
 }
+fn strip_exe_suffix(name: &str) -> &str {
+    name.len()
+        .checked_sub(4)
+        .and_then(|start| name.get(start..))
+        .filter(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+        .map_or(name, |_| &name[..name.len() - 4])
+}
+
 pub(super) fn windows(pid: Option<u32>) -> Result<Vec<Window>> {
     let names: HashMap<_, _> = win32::list_processes()
         .into_iter()
@@ -189,7 +235,7 @@ pub(super) fn windows(pid: Option<u32>) -> Result<Vec<Window>> {
             if dpi == 0 || w.width <= 0 || w.height <= 0 {
                 return None;
             }
-            let app = names.get(&w.pid)?.trim_end_matches(".exe").to_owned();
+            let app = strip_exe_suffix(names.get(&w.pid)?).to_owned();
             Some(Window {
                 owner: Identity {
                     id: w.hwnd,
@@ -248,12 +294,105 @@ pub(super) fn front() -> Result<Option<u64>> {
     let hwnd = unsafe { GetForegroundWindow() }.0;
     Ok((!hwnd.is_null()).then_some(hwnd as u64))
 }
+unsafe fn force_foreground_attached(target: HWND) -> bool {
+    let cur = unsafe { GetForegroundWindow() };
+    if cur == target {
+        return true;
+    }
+    let my_tid = unsafe { GetCurrentThreadId() };
+    let cur_tid = if !cur.0.is_null() && !unsafe { IsHungAppWindow(cur) }.as_bool() {
+        unsafe { GetWindowThreadProcessId(cur, None) }
+    } else {
+        0
+    };
+    let attached =
+        cur_tid != 0 && cur_tid != my_tid && unsafe { AttachThreadInput(my_tid, cur_tid, 1) } != 0;
+    let _ = unsafe { SetForegroundWindow(target) };
+    if attached {
+        let _ = unsafe { AttachThreadInput(my_tid, cur_tid, 0) };
+    }
+    unsafe { GetForegroundWindow() == target }
+}
+
+unsafe fn force_foreground_assisted(target: HWND) -> bool {
+    if unsafe { force_foreground_attached(target) } {
+        return true;
+    }
+    // Claim the most-recent-input token with a reserved no-name key (matching
+    // platform-windows's force_foreground_assisted) and retry boundedly.
+    const VK_NONAME: VIRTUAL_KEY = VIRTUAL_KEY(0xFC);
+    let assist = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_NONAME,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_NONAME,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    let _ = unsafe { SendInput(&assist, size_of::<INPUT>() as i32) };
+    for _ in 0..3 {
+        if unsafe { force_foreground_attached(target) } {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
 pub(super) fn activate(id: &Identity) -> Result<()> {
-    // SAFETY: Windows validates the opaque handle.
     ensure!(
-        unsafe { SetForegroundWindow(HWND(id.id as _)) }.as_bool(),
+        win32::window_owner_pid(id.id) == Some(id.pid),
+        "Window closed"
+    );
+    let target = HWND(id.id as _);
+    // SAFETY: `target` was verified above as an existing window owned by `id.pid`.
+    let was_minimized = unsafe { IsIconic(target) }.as_bool();
+    if was_minimized {
+        let _ = unsafe { ShowWindowAsync(target, SW_RESTORE) };
+        for _ in 0..20 {
+            ensure!(
+                win32::window_owner_pid(id.id) == Some(id.pid),
+                "Window closed"
+            );
+            if !unsafe { IsIconic(target) }.as_bool() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        ensure!(
+            win32::window_owner_pid(id.id) == Some(id.pid),
+            "Window closed"
+        );
+        ensure!(
+            !unsafe { IsIconic(target) }.as_bool(),
+            "Windows did not restore minimized window"
+        );
+    }
+    // SAFETY: `target` is a valid HWND and `force_foreground_assisted` always
+    // detaches any thread-input attachment before returning.
+    ensure!(
+        unsafe { force_foreground_assisted(target) },
         "Windows refused foreground activation"
     );
+    if was_minimized {
+        // SAFETY: `DwmFlush` takes no pointer arguments and waits for the restored
+        // surface to present before subsequent geometry/capture queries.
+        let _ = unsafe { DwmFlush() };
+    }
     Ok(())
 }
 pub(super) fn capture(id: &Identity) -> Result<Vec<u8>> {
@@ -289,17 +428,27 @@ fn runtime_id(element: &IUIAutomationElement) -> windows::core::Result<Vec<i32>>
         result
     }
 }
+fn focused_runtime_id() -> Option<HandleId> {
+    // SAFETY: `uia::walk_tree` initializes COM on this thread before returning UIA nodes.
+    unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let focused = automation.GetFocusedElement().ok()?;
+        runtime_id(&focused).ok()
+    }
+}
 pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
-    Ok(uia::walk_tree(id.id, None)
-        .nodes
+    let nodes = uia::walk_tree(id.id, None).nodes;
+    let focused_id = (!nodes.is_empty()).then(focused_runtime_id).flatten();
+    Ok(nodes
         .into_iter()
         .filter_map(|n| {
             if n.element_ptr == 0 {
                 return None;
             }
-            // SAFETY: Each walk node owns one COM reference, including non-actionable labels.
+            // SAFETY: `n.is_msaa` tags whether `element_ptr` owns an `IAccessible` or `IUIAutomationElement`.
             let element = unsafe {
-                if n.msaa_role.is_some() {
+                if n.is_msaa {
                     drop(IAccessible::from_raw(n.element_ptr as _));
                     return None;
                 }
@@ -324,6 +473,9 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
             } else {
                 return None;
             };
+            let focused = focused_id
+                .as_ref()
+                .is_some_and(|focused| handle.as_ref() == Some(focused));
             Some(Element {
                 handle,
                 bounds: [x, y, r - x, b - y],
@@ -333,7 +485,7 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
                 checked,
                 secure: n.is_password == Some(true),
                 enabled: n.enabled != Some(false),
-                focused: n.focused == Some(true),
+                focused,
             })
         })
         .collect())
@@ -403,6 +555,49 @@ fn vk(key: &str) -> Result<VIRTUAL_KEY> {
         _ => bail!("Unknown key {key}"),
     })
 }
+fn is_extended_vk(code: VIRTUAL_KEY) -> bool {
+    matches!(
+        code,
+        VK_DELETE
+            | VK_INSERT
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_UP
+            | VK_DOWN
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_RCONTROL
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+            | VK_NUMLOCK
+            | VK_SNAPSHOT
+    )
+}
+
+fn keyboard_input(code: VIRTUAL_KEY, scan: u16, down: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if is_extended_vk(code) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: code,
+                wScan: scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Device;
 impl Device {
@@ -433,20 +628,10 @@ impl Device {
                 },
             }
         } else {
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk(key)?,
-                        dwFlags: if down {
-                            KEYBD_EVENT_FLAGS(0)
-                        } else {
-                            KEYEVENTF_KEYUP
-                        },
-                        ..Default::default()
-                    },
-                },
-            }
+            let code = vk(key)?;
+            // SAFETY: `MapVirtualKeyW` accepts scalar arguments and returns 0 when unmapped.
+            let scan = unsafe { MapVirtualKeyW(u32::from(code.0), MAPVK_VK_TO_VSC) } as u16;
+            keyboard_input(code, scan, down)
         };
         // SAFETY: The union arm matches the input tag and the slice remains live during SendInput.
         ensure!(
@@ -456,13 +641,98 @@ impl Device {
         Ok(())
     }
 }
-struct Interrupt(CancellationToken);
+struct Interrupt {
+    cancel: CancellationToken,
+    state: Arc<super::super::InterruptState>,
+}
 impl InterruptionSink for Interrupt {
-    fn notify(&self, _: PhysicalInput) -> std::result::Result<(), String> {
-        self.0.cancel();
+    fn notify(&self, input: PhysicalInput) -> std::result::Result<(), String> {
+        self.state.record(match input {
+            PhysicalInput::Escape => super::super::PhysicalStop::Escape,
+            PhysicalInput::Activity => super::super::PhysicalStop::Activity,
+        });
+        self.cancel.cancel();
         Ok(())
     }
 }
-pub(super) fn listen(cancel: CancellationToken) -> Result<WindowsInterruptionMonitor> {
-    WindowsInterruptionMonitor::start(Arc::new(Interrupt(cancel))).map_err(anyhow::Error::msg)
+pub(super) fn listen(
+    cancel: CancellationToken,
+) -> Result<(
+    WindowsInterruptionMonitor,
+    Arc<super::super::InterruptState>,
+)> {
+    let state = Arc::new(super::super::InterruptState::default());
+    let monitor = WindowsInterruptionMonitor::start(Arc::new(Interrupt {
+        cancel,
+        state: Arc::clone(&state),
+    }))
+    .map_err(anyhow::Error::msg)?;
+    Ok((monitor, state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::HiDpi::{AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext};
+
+    #[test]
+    fn keyboard_input_sets_extended_flag_for_navigation_and_win_keys() {
+        for key in [
+            "left", "right", "up", "down", "home", "end", "pageup", "pagedown", "insert", "delete",
+            "win",
+        ] {
+            let code = vk(key).unwrap();
+            assert!(is_extended_vk(code), "{key} should be extended");
+
+            let down = keyboard_input(code, 0x4B, true);
+            let down_ki = unsafe { down.Anonymous.ki };
+            assert_eq!(down_ki.wVk, code);
+            assert_eq!(down_ki.wScan, 0x4B);
+            assert_eq!(down_ki.dwFlags, KEYEVENTF_EXTENDEDKEY);
+
+            let up = keyboard_input(code, 0x4B, false);
+            let up_ki = unsafe { up.Anonymous.ki };
+            assert_eq!(up_ki.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+        }
+
+        for key in ["shift", "ctrl", "alt", "enter", "esc", "a"] {
+            let code = vk(key).unwrap();
+            assert!(!is_extended_vk(code), "{key} should not be extended");
+
+            let down = keyboard_input(code, 0x1E, true);
+            let down_ki = unsafe { down.Anonymous.ki };
+            assert_eq!(down_ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+
+            let up = keyboard_input(code, 0x1E, false);
+            let up_ki = unsafe { up.Anonymous.ki };
+            assert_eq!(up_ki.dwFlags, KEYEVENTF_KEYUP);
+        }
+    }
+
+    #[test]
+    fn dpi_awareness_guard_enters_per_monitor_v2_and_restores_previous_context() {
+        std::thread::spawn(|| {
+            let before = unsafe { GetThreadDpiAwarenessContext() };
+            {
+                let _guard = DpiAwarenessGuard::enter();
+                assert!(platform_windows::dpi::current_thread_uses_per_monitor_v2());
+            }
+            let after = unsafe { GetThreadDpiAwarenessContext() };
+            assert!(unsafe { AreDpiAwarenessContextsEqual(before, after) }.as_bool());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn strip_exe_suffix_is_case_insensitive_and_utf8_safe() {
+        assert_eq!(strip_exe_suffix("notepad.exe"), "notepad");
+        assert_eq!(strip_exe_suffix("EXCEL.EXE"), "EXCEL");
+        assert_eq!(strip_exe_suffix("WinWord.Exe"), "WinWord");
+        assert_eq!(strip_exe_suffix("应用.EXE"), "应用");
+        assert_eq!(strip_exe_suffix("中文"), "中文");
+        assert_eq!(strip_exe_suffix("code"), "code");
+        assert_eq!(strip_exe_suffix(".EXE"), "");
+        assert_eq!(strip_exe_suffix("a"), "a");
+    }
 }

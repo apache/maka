@@ -18,6 +18,7 @@
  */
 
 import { host as fixture, keymap, mount, signal, Text, View, type JSX } from 'nsh';
+import { Input } from 'nsh/base';
 import { createResources } from '../../app/stage/resources';
 import { ResourcePane } from '../../app/stage/ResourcePane';
 import { HostProvider, type Host } from '../../app/host';
@@ -81,6 +82,7 @@ let occupied = false;
 let listOffline = false;
 const starts = signal(0);
 let failStart = false;
+let failedStartReceipt = false;
 const phases = ['list', 'pending', 'recovery', 'start', 'receipt', 'ready'] as const;
 let delayed: (typeof phases)[number] | null = null;
 let failStop = false;
@@ -320,7 +322,34 @@ const host = {
               failStart = false;
               throw new Error('Start failed');
             }
-            const shell = makeShell('exec "$SHELL" -l', 'user', 'running', shells.length + 1);
+            if (failedStartReceipt) {
+              failedStartReceipt = false;
+              const startingShell = makeShell(
+                '"/bin/zsh" -l',
+                'user',
+                'starting',
+                shells.length + 1,
+              );
+              startingShell.result.ref = 'shell-' + ++nextShell;
+              const index = shells.length;
+              shells.push(startingShell);
+              notifyList?.();
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              const failedShell: ResourceUpdate = {
+                ...startingShell,
+                result: {
+                  ...startingShell.result,
+                  revision: startingShell.result.revision + 1,
+                  status: 'failed',
+                  exitCode: 1,
+                },
+              };
+              shells[index] = failedShell;
+              notifyList?.();
+              value = failedShell;
+              break;
+            }
+            const shell = makeShell('"/bin/zsh" -l', 'user', 'running', shells.length + 1);
             shell.result.ref = 'shell-' + ++nextShell;
             if (delayed === 'ready') {
               const index = shells.length;
@@ -361,6 +390,7 @@ const host = {
               if (input.input.includes('\r'))
                 received.set(`${++keyboardEvents}: Enter reached ${ref}`);
               if (input.input.includes('\x03')) received.set(`Interrupt reached ${ref}`);
+              if (input.input.includes('\x17')) received.set(`Word delete reached ${ref}`);
             }
             for (const action of input.actions ?? []) {
               if (action.type === 'key' && action.key === 'enter')
@@ -404,14 +434,30 @@ function Fixture() {
   fixture.on('resize', (value: TerminalSize) => {
     ptySize = value;
   });
+  fixture.on('failed-start-receipt', (value: boolean) => {
+    failedStartReceipt = value;
+  });
+  const blocked = signal(false);
+  fixture.on('blocked', (value: boolean) => blocked.set(value));
   keymap.bind('ctrl+c', () => received.set('Workbench interrupt'), { when: 'always' });
   const sessions = signal([sessionId]);
   const resources = createResources(host, {
     sessions,
-    blocked: () => false,
+    blocked,
     directory: () => cwd,
     report: (reason) => error.set(String(reason)),
   });
+  fixture.on('open-image', (uri: string) =>
+    resources.openImage({
+      uri,
+      width: 1,
+      height: 1,
+      source: {
+        kind: 'attachment-image',
+        read: { sessionId, source: { kind: 'artifact', id: uri }, offset: 0 },
+      },
+    }),
+  );
   return (
     <HostProvider value={host}>
       <View style={{ width: '100%', height: '100%', gap: 4 }}>
@@ -467,6 +513,7 @@ function Fixture() {
         </View>
         <View style={{ flexDirection: 'row', gap: 8, flexShrink: 0 }}>
           <Text>{'Starts: ' + starts()}</Text>
+          <Input testID="composer-input" value="" style={{ width: 60, height: 18 }} />
           <View testID="files" onPress={() => resources.openFiles({ sessionId })}>
             <Text>Files</Text>
           </View>

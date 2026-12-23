@@ -16,7 +16,10 @@ use nsh_base::{
     ColorChannel, ColorFormat, ColorPickerEvent, ColorSpace, color_area, color_eye_dropper,
     color_field, color_picker, color_slider, color_swatch,
 };
-use nsh_core::{MountItem, NodeId, Size, geometry::point, platform::Os, prelude::*};
+use nsh_core::{
+    Color, EventKind, EventPayload, MountItem, NodeId, Size, element::input, geometry::point,
+    platform::Os, prelude::*,
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless, Screen};
 
@@ -837,4 +840,334 @@ fn toggling_picker_disabled_updates_swatch_panel_and_track() {
     assert!(app.screen().press_target("id:swatch").unwrap().is_some());
     app.press("id:swatch").unwrap();
     app.wait_for("text:Swatch 2").unwrap();
+}
+
+/// A picker with whole-color and channel `ColorField`s whose field-level and
+/// picker-level `disabled` flags toggle without stealing focus, plus an
+/// external input to move focus away.
+#[component]
+fn ToggleDisabledFields() -> impl IntoElement {
+    let color = signal(Hsla::from(rgb(0x3b82f6)));
+    let picker_disabled = signal(false);
+    let field_disabled = signal(false);
+    let changes = signal(0usize);
+    let ends = signal(Vec::<String>::new());
+    view()
+        .child(
+            color_picker()
+                .value(move || Some(color.get()))
+                .format(ColorFormat::Hex)
+                .disabled(move || picker_disabled.get())
+                .on_change(move |e: &ColorPickerEvent| {
+                    if let ColorPickerEvent::Change(value, _) = e {
+                        color.set(*value);
+                        changes.update(|n| *n += 1);
+                    }
+                })
+                .on_change_end(move |e: &ColorPickerEvent| {
+                    if let ColorPickerEvent::ChangeEnd(_, formatted) = e {
+                        ends.update(|log| log.push(formatted.to_string()));
+                    }
+                })
+                .child(
+                    color_field()
+                        .accessibility_label("Color")
+                        .disabled(move || field_disabled.get())
+                        .w(px(200.0))
+                        .h(px(30.0)),
+                )
+                .child(
+                    color_field()
+                        .color_space(ColorSpace::Rgb)
+                        .channel(ColorChannel::Red)
+                        .accessibility_label("Red")
+                        .disabled(move || field_disabled.get())
+                        .w(px(200.0))
+                        .h(px(30.0)),
+                ),
+        )
+        .child(input().label("Other").w(px(200.0)).h(px(30.0)))
+        .child(
+            view()
+                .test_id("toggle-field")
+                .focusable(false)
+                .size(px(20.0))
+                .on_press(move || field_disabled.update(|d| *d = !*d)),
+        )
+        .child(
+            view()
+                .test_id("toggle-picker")
+                .focusable(false)
+                .size(px(20.0))
+                .on_press(move || picker_disabled.update(|d| *d = !*d)),
+        )
+        .child(text(move || {
+            format!("Hex #{:06x}", Color::from(color.get()).0 >> 8)
+        }))
+        .child(text(move || format!("Changes {}", changes.get())))
+        .child(text(move || format!("Ends {}", ends.get().join(", "))))
+        .child(text(move || {
+            format!("FieldDisabled {}", field_disabled.get())
+        }))
+        .child(text(move || {
+            format!("PickerDisabled {}", picker_disabled.get())
+        }))
+}
+
+fn start_toggle_disabled_fields() -> Headless {
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ToggleDisabledFields>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Hex #3b82f6").unwrap();
+    app
+}
+
+#[test]
+fn disabling_color_field_or_picker_discards_draft_and_blocks_commit() {
+    let mut app = start_toggle_disabled_fields();
+
+    // Type an uncommitted hex draft, then disable `ColorField` before blur.
+    app.clear("label:Color").unwrap();
+    app.type_text("label:Color", "#00ff00").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Color").unwrap(),
+        Some("#00ff00")
+    );
+    assert!(app.shows("Hex #3b82f6"));
+    assert!(app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+
+    app.press("id:toggle-field").unwrap();
+    app.wait_for("text:FieldDisabled true").unwrap();
+    app.settle();
+
+    // Moving focus away and delivering blur/submit/change while disabled must
+    // neither mutate the color nor emit `Change`/`ChangeEnd`, and the displayed
+    // text must revert to the real color.
+    app.type_text("label:Other", "x").unwrap();
+    let color_id = app.screen().id("label:Color").unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(color_id, EventKind::Blur, EventPayload::None);
+    app.engine().control().dispatch_event(
+        color_id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "#00ff00".into(),
+            count: 10,
+        },
+    );
+    app.engine().control().dispatch_event(
+        color_id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "#00ff00".into(),
+            count: 11,
+        },
+    );
+    app.engine().control().dispatch_event(
+        color_id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "#00ff00".into(),
+            count: 11,
+        },
+    );
+    app.settle();
+    assert!(app.shows("Hex #3b82f6"));
+    assert!(app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+    assert_eq!(
+        app.screen().input_text("label:Color").unwrap(),
+        Some("#3b82f6")
+    );
+
+    // Re-enabling must not resurrect the discarded draft.
+    app.press("id:toggle-field").unwrap();
+    app.wait_for("text:FieldDisabled false").unwrap();
+    app.settle();
+    assert_eq!(
+        app.screen().input_text("label:Color").unwrap(),
+        Some("#3b82f6")
+    );
+    app.submit("label:Color").unwrap();
+    app.settle();
+    assert!(app.shows("Hex #3b82f6"));
+    assert!(app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+
+    // Disabling the parent `ColorPicker` while editing immediately discards
+    // the draft and blocks later blur/submit/change commits.
+    app.clear("label:Color").unwrap();
+    app.type_text("label:Color", "#ff00ff").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Color").unwrap(),
+        Some("#ff00ff")
+    );
+    app.press("id:toggle-picker").unwrap();
+    app.wait_for("text:PickerDisabled true").unwrap();
+    app.settle();
+    assert_eq!(
+        app.screen().input_text("label:Color").unwrap(),
+        Some("#3b82f6")
+    );
+    app.type_text("label:Other", "y").unwrap();
+    app.engine().control().dispatch_event(
+        color_id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "#ff00ff".into(),
+            count: 20,
+        },
+    );
+    app.settle();
+    assert!(app.shows("Hex #3b82f6"));
+    assert!(app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+    assert_eq!(
+        app.screen().input_text("label:Color").unwrap(),
+        Some("#3b82f6")
+    );
+
+    // Regression guard: re-enabled `ColorField` still commits on Enter and blur.
+    app.press("id:toggle-picker").unwrap();
+    app.wait_for("text:PickerDisabled false").unwrap();
+    app.clear("label:Color").unwrap();
+    app.type_text("label:Color", "#00ff00").unwrap();
+    app.submit("label:Color").unwrap();
+    app.wait_for("text:Hex #00ff00").unwrap();
+    assert!(app.shows("Changes 1"));
+    assert_eq!(ends(app.screen()), vec!["#00ff00"]);
+
+    app.clear("label:Color").unwrap();
+    app.type_text("label:Color", "#112233").unwrap();
+    app.type_text("label:Other", "z").unwrap();
+    app.wait_for("text:Hex #112233").unwrap();
+    assert!(app.shows("Changes 2"));
+    assert_eq!(ends(app.screen()), vec!["#00ff00", "#112233"]);
+}
+
+#[test]
+fn disabled_channel_color_field_ignores_edits_and_commits() {
+    let mut app = start_toggle_disabled_fields();
+    assert_eq!(app.screen().input_text("label:Red").unwrap(), Some("59"));
+
+    // Create an uncommitted empty draft in the channel field, then disable it.
+    app.clear("label:Red").unwrap();
+    assert_eq!(app.screen().input_text("label:Red").unwrap(), Some(""));
+    assert!(app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+
+    app.press("id:toggle-field").unwrap();
+    app.wait_for("text:FieldDisabled true").unwrap();
+    app.settle();
+
+    // Blur, submit and change events while disabled must not mutate the color
+    // or emit `Change`/`ChangeEnd`, and the displayed value reverts to `59`.
+    app.type_text("label:Other", "x").unwrap();
+    let red_id = app.screen().id("label:Red").unwrap();
+    app.engine().control().dispatch_event(
+        red_id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "200".into(),
+            count: 10,
+        },
+    );
+    app.engine().control().dispatch_event(
+        red_id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "200".into(),
+            count: 10,
+        },
+    );
+    app.engine()
+        .control()
+        .dispatch_event(red_id, EventKind::Blur, EventPayload::None);
+    app.settle();
+    assert!(app.shows("Hex #3b82f6"));
+    assert!(app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+    assert_eq!(app.screen().input_text("label:Red").unwrap(), Some("59"));
+
+    // Parent `ColorPicker.disabled = true` also blocks channel edits/commits.
+    app.press("id:toggle-field").unwrap();
+    app.wait_for("text:FieldDisabled false").unwrap();
+    app.press("id:toggle-picker").unwrap();
+    app.wait_for("text:PickerDisabled true").unwrap();
+    app.settle();
+    app.engine().control().dispatch_event(
+        red_id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "255".into(),
+            count: 20,
+        },
+    );
+    app.engine()
+        .control()
+        .dispatch_event(red_id, EventKind::Blur, EventPayload::None);
+    app.settle();
+    assert!(app.shows("Hex #3b82f6"));
+    assert!(app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+
+    // Regression guard: enabled channel field still edits and commits normally.
+    app.press("id:toggle-picker").unwrap();
+    app.wait_for("text:PickerDisabled false").unwrap();
+    app.clear("label:Red").unwrap();
+    app.type_text("label:Red", "255").unwrap();
+    app.submit("label:Red").unwrap();
+    app.wait_for("text:Hex #ff82f6").unwrap();
+    assert_eq!(ends(app.screen()), vec!["#ff82f6"]);
+}
+
+#[test]
+fn disabling_channel_color_field_mid_edit_ends_the_change() {
+    let mut app = start_toggle_disabled_fields();
+    assert_eq!(app.screen().input_text("label:Red").unwrap(), Some("59"));
+
+    // A channel field applies each typed number live as `Change`.
+    app.clear("label:Red").unwrap();
+    app.type_text("label:Red", "200").unwrap();
+    app.wait_for("text:Hex #c882f6").unwrap();
+    assert!(!app.shows("Changes 0"));
+    assert!(ends(app.screen()).is_empty());
+
+    // Disabling mid-edit closes the published change with one `ChangeEnd`.
+    app.press("id:toggle-field").unwrap();
+    app.wait_for("text:FieldDisabled true").unwrap();
+    app.settle();
+    assert_eq!(ends(app.screen()), vec!["#c882f6"]);
+    let changes = changes_text(app.screen());
+
+    // Nothing more after the field is disabled.
+    let red_id = app.screen().id("label:Red").unwrap();
+    app.engine().control().dispatch_event(
+        red_id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "10".into(),
+            count: 30,
+        },
+    );
+    app.engine()
+        .control()
+        .dispatch_event(red_id, EventKind::Blur, EventPayload::None);
+    app.settle();
+    assert!(app.shows("Hex #c882f6"));
+    assert_eq!(ends(app.screen()), vec!["#c882f6"]);
+    assert_eq!(changes_text(app.screen()), changes);
+}
+
+fn changes_text(screen: &Screen) -> String {
+    screen
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Changes "))
+        .unwrap_or_default()
+        .to_owned()
 }

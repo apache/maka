@@ -87,7 +87,11 @@ pub(super) fn pure_runtime(health: &Arc<Health>, limits: &Limits) -> Result<JsRu
     runtime
         .execute_script(
             "maka-pure-globals",
-            "delete globalThis.Deno; delete globalThis.__bootstrap; delete globalThis.console; delete globalThis.WebAssembly;",
+            r#"delete globalThis.Deno;
+            delete globalThis.__bootstrap;
+            delete globalThis.console;
+            delete WebAssembly.compileStreaming;
+            delete WebAssembly.instantiateStreaming;"#,
         )
         .map_err(failed)?;
     Ok(runtime)
@@ -177,6 +181,65 @@ fn no_imports<'s>(
     _: v8::Local<'s, v8::Module>,
 ) -> Option<v8::Local<'s, v8::Module>> {
     None
+}
+
+pub(super) fn binary(
+    runtime: &mut JsRuntime,
+    module: &Module,
+    export: &str,
+    inputs: Vec<Vec<u8>>,
+    mut remaining: usize,
+) -> Result<Vec<Vec<u8>>> {
+    deno_core::scope!(scope, runtime);
+    v8::tc_scope!(scope, scope);
+    let mut object = v8::Local::new(scope, &module.0);
+    let mut path = export.split('.').peekable();
+    let function = loop {
+        let part = path.next().unwrap();
+        let key =
+            v8::String::new(scope, part).ok_or_else(|| failed("export name allocation failed"))?;
+        let value = object
+            .get(scope, key.into())
+            .ok_or_else(|| failed("binary export lookup failed"))?;
+        if path.peek().is_none() {
+            break v8::Local::<v8::Function>::try_from(value)
+                .map_err(|_| failed("binary export is not callable"))?;
+        }
+        object = v8::Local::<v8::Object>::try_from(value).map_err(failed)?;
+    };
+    let mut outputs = Vec::with_capacity(inputs.len());
+    // External Vec backing stores bypass V8's bounded allocator. Keep them call-scoped.
+    let key = v8::Symbol::new(scope, None);
+    for bytes in inputs {
+        let len = bytes.len();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        buffer.set_detach_key(key.into());
+        let result = (|| {
+            let input = v8::Uint8Array::new(scope, buffer, 0, len)
+                .ok_or_else(|| failed("invalid binary input"))?;
+            let Some(result) = function.call(scope, object.into(), &[input.into()]) else {
+                return Err(if scope.has_terminated() {
+                    failed("binary tick terminated")
+                } else if let Some(exception) = scope.exception() {
+                    rejected(exception.to_rust_string_lossy(scope))
+                } else {
+                    failed("binary tick did not return")
+                });
+            };
+            let view = v8::Local::<v8::Uint8Array>::try_from(result)
+                .map_err(|_| rejected("binary tick must return Uint8Array"))?;
+            remaining = remaining
+                .checked_sub(view.byte_length())
+                .ok_or_else(|| rejected("binary output exceeds heap budget"))?;
+            let mut output = vec![0; view.byte_length()];
+            view.copy_contents(&mut output);
+            Ok(output)
+        })();
+        buffer.detach(Some(key.into()));
+        outputs.push(result?);
+    }
+    Ok(outputs)
 }
 
 pub(super) fn call(

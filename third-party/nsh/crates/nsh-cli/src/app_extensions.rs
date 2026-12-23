@@ -12,7 +12,7 @@
 //! seals it: on iOS devices with its own provisioning profile and entitlements
 //! ([`crate::provisioning`]), in the iOS simulator ad hoc, and on macOS with
 //! the package's signing identity (Hardened Runtime when signed with a
-//! certificate, or ad hoc).
+//! certificate, or ad hoc; an unsigned package leaves them unsigned).
 
 use std::{
     fs,
@@ -430,16 +430,23 @@ pub(crate) fn sign_macos_bundle(
 }
 
 /// Signs the extensions of a macOS package with `identity`, each with its
-/// own entitlements; `out` holds the entitlements files.
-pub(crate) fn sign_macos(embedded: &[Embedded], identity: &str, out: &Path) -> anyhow::Result<()> {
+/// own entitlements; `out` holds the entitlements files. With no identity
+/// (an unsigned package) only the entitlements files are written, for the
+/// signing that follows elsewhere.
+pub(crate) fn sign_macos(
+    embedded: &[Embedded],
+    identity: Option<&str>,
+    out: &Path,
+) -> anyhow::Result<()> {
     for extension in embedded {
         let (entitlements, section) = &extension.entitlements;
         let mut path = None;
         if !entitlements.is_empty() {
-            if !extension
-                .bundle
-                .join("Contents/embedded.provisionprofile")
-                .is_file()
+            if let Some(identity) = identity
+                && !extension
+                    .bundle
+                    .join("Contents/embedded.provisionprofile")
+                    .is_file()
             {
                 for key in entitlements.keys() {
                     if crate::apple::needs_profile(key) {
@@ -463,7 +470,9 @@ pub(crate) fn sign_macos(embedded: &[Embedded], identity: &str, out: &Path) -> a
             plist::Value::Dictionary(entitlements.clone()).to_file_xml(&file)?;
             path = Some(file);
         }
-        sign_macos_bundle(&extension.bundle, identity, path.as_deref())?;
+        if let Some(identity) = identity {
+            sign_macos_bundle(&extension.bundle, identity, path.as_deref())?;
+        }
     }
     Ok(())
 }
