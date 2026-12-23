@@ -38,13 +38,24 @@ impl NativeComponent for Rotors {
         &self.0
     }
 
-    fn set_prop(&mut self, _: &str, value: Option<&Value>) {
+    fn set_prop(&mut self, name: &str, value: Option<&Value>) {
+        if name != "labels" {
+            return;
+        }
         let labels = value
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|label| NSString::from_str(label.as_str().expect("rotor label")))
-            .collect::<Vec<_>>();
+            .and_then(|labels| {
+                labels
+                    .iter()
+                    .map(|label| {
+                        label
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(NSString::from_str)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_default();
         // SAFETY: Only the component factory constructs this view, on main.
         unsafe { maka_rotors_labels(&self.0, &NSArray::from_retained_slice(&labels)) };
     }

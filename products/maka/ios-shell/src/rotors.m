@@ -70,12 +70,24 @@ static void collect(UIView *view, NSString *marker, NSMutableArray<UIView *> *ma
     for (UIView *child in view.subviews) collect(child, marker, matches);
 }
 
+// Recycled cells may be out of order. Center-aligned header controls can differ in height.
+static BOOL precedes(CGRect a, CGRect b) {
+    CGFloat band = MIN(CGRectGetHeight(a), CGRectGetHeight(b)) / 2;
+    if (fabs(CGRectGetMidY(a) - CGRectGetMidY(b)) < band) {
+        return CGRectGetMinX(a) < CGRectGetMinX(b);
+    }
+    return CGRectGetMinY(a) < CGRectGetMinY(b);
+}
+
 @implementation MakaChatRotors
 
 - (UIAccessibilityCustomRotorItemResult *)find:(NSString *)marker
                                     predicate:(UIAccessibilityCustomRotorSearchPredicate *)predicate {
     UIView *list = self.list;
-    if (!visible(list)) return nil;
+    if (!list.window) return nil;
+    for (UIView *parent = list.superview; parent; parent = parent.superview) {
+        if (!visible(parent)) return nil;
+    }
     id current = predicate.currentItem.targetElement;
     UIView *origin = [current isKindOfClass:UIView.class] ? current : nil;
     if ([current isKindOfClass:UIAccessibilityElement.class]) origin = [current accessibilityContainer];
@@ -84,24 +96,23 @@ static void collect(UIView *view, NSString *marker, NSMutableArray<UIView *> *ma
     NSMutableArray<UIView *> *matches = [NSMutableArray array];
     collect(list, marker, matches);
 
-    // Recycled list cells need not be in subview order.
-    CGFloat start = inside ? CGRectGetMinY([current accessibilityFrame]) : 0;
-    CGFloat best = CGFLOAT_MAX;
+    CGRect start = inside ? [current accessibilityFrame] : CGRectZero;
+    CGRect best = CGRectZero;
     id target = nil;
     UIView *row = nil;
     for (UIView *scope in matches) {
         if (inside && [origin isDescendantOfView:scope]) continue;
         id element = firstElement(scope);
         if (!element || element == current) continue;
-        CGFloat y = CGRectGetMinY([element accessibilityFrame]);
-        CGFloat distance = (next ? 1 : -1) * (y - start);
-        if ((inside && distance <= 0) || distance >= best) continue;
+        CGRect frame = [element accessibilityFrame];
+        if (inside && !(next ? precedes(start, frame) : precedes(frame, start))) continue;
+        if (target && !(next ? precedes(frame, best) : precedes(best, frame))) continue;
         UIView *cell = scope;
         while (cell && cell != list && ![cell.accessibilityIdentifier hasPrefix:@"chat-row:"]) {
             cell = cell.superview;
         }
         if (!cell || cell == list) continue;
-        best = distance;
+        best = frame;
         target = element;
         row = cell;
     }
@@ -113,7 +124,11 @@ static void collect(UIView *view, NSString *marker, NSMutableArray<UIView *> *ma
 
 - (void)install {
     NSArray *markers = @[@"chat-user", @"chat-agent", @"chat-code", @"chat-error"];
-    if (!self.list || self.labels.count != markers.count) return;
+    if (!self.list) return;
+    if (self.labels.count != markers.count) {
+        self.list.accessibilityCustomRotors = nil;
+        return;
+    }
     NSMutableArray *rotors = [NSMutableArray array];
     __weak MakaChatRotors *owner = self;
     for (NSUInteger i = 0; i < markers.count; i++) {
