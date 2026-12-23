@@ -48,6 +48,7 @@ declare module 'maka/host' {
       dispose(): void;
     } | null;
     share(blobUrl: string, name: string): Promise<void>;
+    liveText(image: import('nsh').ViewRef): void;
     scanAvailable(): Promise<boolean>;
     scanDocument(): Promise<File | null>;
     cancelScan(): void;
