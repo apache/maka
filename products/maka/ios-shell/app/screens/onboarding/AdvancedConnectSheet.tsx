@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Clipboard, keyboardFrame, effect, Scroll, signal, Text, View, token } from 'nsh';
+import { keyboardFrame, effect, Scroll, signal, Text, View, token } from 'nsh';
 import { Input, Sheet, type SheetDetent } from 'nsh/base';
 import { tr } from '../../locale';
 import {
@@ -31,7 +31,8 @@ import {
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { Button, ActionButton, BannerNotice, GroupDivider, Icon, InsetGroup } from '../../ui';
+import { ActionButton, BannerNotice, GroupDivider, Icon, InsetGroup } from '../../ui';
+import { LinkPaste } from '../../ui/LinkPaste';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
 export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?: () => boolean }) {
@@ -54,19 +55,6 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
       uri.set(incoming);
     }
   });
-
-  const handlePaste = async () => {
-    try {
-      const previous = uri();
-      const text = await Clipboard.readText();
-      if (!text || !isAdvancedSheetOpen() || uri() !== previous) return;
-      const next = text.trim();
-      hapticSelection(uri(), next);
-      uri.set(next);
-    } catch (cause) {
-      console.warn('Could not read clipboard', cause);
-    }
-  };
 
   const handleBeginPairing = async () => {
     const ticket = await startPairingFromUri(uri(), relayUrl(), relayToken());
@@ -181,6 +169,9 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
           <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
             <Input
               accessibilityLabel={tr('Pairing URI input')}
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoComplete="off"
               value={uri()}
               placeholder="maka://pair/v1?payload=…"
               onChange={({ value }) => uri.set(value)}
@@ -193,25 +184,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
               }}
             />
           </View>
-          <GroupDivider inset={16} />
-          <Button
-            accessibilityLabel={tr('Paste from Clipboard')}
-            onPress={() => void handlePaste()}
-            activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
-            style={{
-              minHeight: spacing.rowMinHeight,
-              backgroundColor: token('surface-elevated'),
-              paddingHorizontal: 16,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
-            }}
-          >
-            <Icon name="clipboard" color={token('glass-accent')} size={17} />
-            <Text style={{ ...type.bodyMedium, color: token('glass-accent') }}>
-              {tr('Paste from Clipboard')}
-            </Text>
-          </Button>
+          <LinkPaste link={uri} disabled={!isAdvancedSheetOpen() || isPairingBusy()} />
         </InsetGroup>
 
         <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 24 }}>

@@ -30,6 +30,8 @@ mod media;
 #[cfg(target_os = "ios")]
 mod notification_actions;
 #[cfg(target_os = "ios")]
+mod paste;
+#[cfg(target_os = "ios")]
 mod rotors;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
@@ -144,6 +146,7 @@ pub fn run() {
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
         bridge::preview::register(components);
+        paste::register(components);
         symbols::register(components);
         scanner::register(components);
         rotors::register(components);
