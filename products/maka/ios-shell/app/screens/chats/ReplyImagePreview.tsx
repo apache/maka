@@ -26,6 +26,7 @@ import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton } from '../../ui';
 import { SheetHeader } from '../../ui/SheetHeader';
+import { chatDrag } from './chatDrag';
 import { ImageTooLarge, renderReplyImage, replyImageWidth } from './replyImage';
 import { PreviewImage } from './PreviewImage';
 
@@ -37,7 +38,7 @@ export function ReplyImagePreview(props: {
   const image = signal<{ url: string; png: Blob; aspect: number; accessible: string } | null>(null);
   const width = signal(0);
   const zoomed = signal(false);
-  const phase = signal<'loading' | 'ready' | 'copying' | 'sharing' | 'shareFailed'>('loading');
+  const phase = signal<'idle' | 'copying' | 'sharing' | 'shareFailed'>('idle');
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -76,14 +77,20 @@ export function ReplyImagePreview(props: {
   };
   void render();
 
-  const ready = () => alive && (phase() === 'ready' || phase() === 'shareFailed');
+  // Exports read the rendered PNG, not the preview view's decoded pixels.
+  const ready = () =>
+    alive && image() !== null && (phase() === 'idle' || phase() === 'shareFailed');
+  const drag = chatDrag(() => {
+    const current = image();
+    if (current && ready()) return { image: current.url };
+  });
   const share = async () => {
     const current = image();
     if (!current || !ready()) return;
     phase.set('sharing');
     try {
       await iosAttachments.share(current.url, 'reply.png');
-      if (alive) phase.set('ready');
+      if (alive) phase.set('idle');
     } catch {
       if (alive) phase.set('shareFailed');
     }
@@ -150,15 +157,13 @@ export function ReplyImagePreview(props: {
                 centerContent
               >
                 <PreviewImage
+                  ref={drag}
                   src={preview().url}
                   accessibilityLabel={preview().accessible}
                   style={{
                     width: Math.min(width(), replyImageWidth),
                     height: Math.min(width(), replyImageWidth) * preview().aspect,
                     objectFit: 'contain',
-                  }}
-                  onLoad={() => {
-                    if (phase() === 'loading') phase.set('ready');
                   }}
                   onError={() => finish(tr('Could not load image'))}
                 />

@@ -166,7 +166,7 @@ type ChatsRoute =
   | MirrorDetail
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
   | { name: 'sideDraft'; request: SideDraftRequest }
-  | { name: 'files'; item: ScopedSession }
+  | { name: 'files'; item: ScopedSession; fileDragScope: () => string | undefined }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
@@ -780,13 +780,16 @@ function MainTabShell() {
           onOpenSideQuestion={(main, session, zoomSource) =>
             chatsNav.push(wireSide(main, session, zoomSource))
           }
-          onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
+          onOpenProjectFiles={(item, fileDragScope) =>
+            chatsNav.push({ name: 'files', item, fileDragScope })
+          }
         />
       );
     }
     if (route.name === 'files') {
       return (
         <ProjectFilesScreen
+          fileDragScope={route.fileDragScope}
           item={route.item}
           onBack={() => chatsNav.pop()}
           onOpenDiff={(file) => chatsNav.push({ name: 'diff', item: route.item, file })}

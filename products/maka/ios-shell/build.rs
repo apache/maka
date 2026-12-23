@@ -19,6 +19,7 @@
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        println!("cargo:rerun-if-changed=src/attachments/drag.m");
         let source = "src/attachments/document_scan.m";
         println!("cargo:rerun-if-changed=src/refresh.m");
         println!("cargo:rerun-if-changed=src/symbols.m");
@@ -30,6 +31,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/live_activity.m");
         cc::Build::new()
             .object(live_text())
+            .file("src/attachments/drag.m")
             .file(source)
             .file("src/refresh.m")
             .file("src/symbols.m")
