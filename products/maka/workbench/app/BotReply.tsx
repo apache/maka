@@ -86,10 +86,9 @@ import {
   chatBodyTextStyle,
   controlStyle,
   disclosureInset,
-  durations,
-  easeOut,
+  dropdownMotionProps,
+  motion,
   floatingStyle,
-  interactiveTransition,
   isTouchIdiom,
   layered,
   menuDetailTextStyle,
@@ -159,7 +158,7 @@ export function BotReply(props: {
     <View
       class={
         props.highlighted && !reduceMotion()
-          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
           : undefined
       }
       style={{
@@ -291,6 +290,7 @@ export function BotReply(props: {
                             <ContextMenu
                               offset={4}
                               margin={8}
+                              {...dropdownMotionProps()}
                               popupStyle={floatingStyle()}
                               onOpenChange={({ open }) => selection.holdForMenu(open)}
                               trigger={
@@ -497,6 +497,7 @@ export function BotReply(props: {
                           <ContextMenu
                             offset={4}
                             margin={8}
+                            {...dropdownMotionProps()}
                             popupStyle={floatingStyle()}
                             trigger={
                               <View>
@@ -761,7 +762,6 @@ export function BotReply(props: {
             accessibilityLabel={recordLabel()}
             style={{
               ...controlStyle(),
-              ...interactiveTransition(),
               paddingHorizontal: disclosureInset(0),
               flex: 1,
               minWidth: 0,

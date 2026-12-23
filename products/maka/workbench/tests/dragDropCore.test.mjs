@@ -266,6 +266,48 @@ test('computeReorderProjection and moveArrayItem handle horizontal/vertical slot
   assert.deepEqual(moveArrayItem(['a', 'b', 'c'], 1, 1), ['a', 'b', 'c']);
 });
 
+test('a tab gesture commits either a reference or a reorder, never both', async () => {
+  const actions = [];
+  let state;
+  const core = createReorderCore({
+    onChange: (next) => {
+      state = next;
+    },
+    onCommit: (id, index) => actions.push(['move', id, index]),
+    onDrop: (id) => actions.push(['reference', id]),
+  });
+  const tab = { pageX: 150, pageY: 20 };
+  const composer = { pageX: 85, pageY: 20 };
+  const track = {
+    axis: 'horizontal',
+    rect: { left: 100, top: 10, width: 200, height: 30 },
+    slots: [
+      { id: 'a', start: 100, size: 100 },
+      { id: 'b', start: 200, size: 100 },
+    ],
+    dropRect: { left: 10, top: 10, width: 80, height: 80 },
+  };
+  core.start('a', 'Tab A', 0, tab, Promise.resolve(track));
+  await Promise.resolve();
+  core.move(composer);
+  assert.equal(state.overDropTarget, true);
+  assert.equal(state.insideTrack, false);
+  core.release({ pageX: 290, pageY: 20 });
+  assert.deepEqual(actions, [['move', 'a', 2]]);
+
+  const single = { ...track, slots: track.slots.slice(0, 1) };
+  for (const action of ['cancel', 'outside', 'drop']) {
+    core.start('a', 'Tab A', 0, tab, Promise.resolve(single));
+    core.move(composer);
+    if (action === 'cancel') core.cancel();
+    else core.release(action === 'drop' ? composer : { pageX: 20, pageY: 300 });
+    await Promise.resolve();
+    assert.equal(state, null);
+    assert.equal(actions.length, action === 'drop' ? 2 : 1);
+  }
+  assert.deepEqual(actions[1], ['reference', 'a']);
+});
+
 test('createReorderCore commits after async track measure and invalidates on scroll', async () => {
   const commits = [];
   const core = createReorderCore({

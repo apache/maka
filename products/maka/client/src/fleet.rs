@@ -2034,7 +2034,7 @@ mod tests {
     }
 
     async fn make_local_fleet(dir: &std::path::Path) -> (FleetClient, tokio::task::JoinHandle<()>) {
-        let socket = dir.join("local-host.sock");
+        let socket = crate::test_local_socket(dir, "local-host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let epoch = Uuid::new_v4();
         let session = Uuid::new_v4();

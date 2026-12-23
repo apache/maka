@@ -98,6 +98,10 @@ expect Over the scene
 frame id:scene 0 64 200 100
 frame id:label 10 10 180 17
 covers [nsh] gpuView
+expect Local camera
+frame id:camera 0 164 160 90
+covers [nsh] MediaSurface
+covers [nsh/rtc] MediaSurface
 # core-shader
 tap id:case-core-shader
 # frameRate affects drawing only. The shader and its children keep

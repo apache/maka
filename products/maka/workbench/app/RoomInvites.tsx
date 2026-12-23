@@ -29,19 +29,27 @@ import {
   View,
   type JSX,
 } from 'nsh';
+import { Input } from 'nsh/base';
 import type { Host, Output } from './host';
 import { tr } from './locale';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { PairingCode } from './PairingCode';
 import { pairingQr } from './pairingQr';
 import { roomInviteNavigation } from './roomInviteNavigation';
-import { guestMember, roomResult } from './roomMessage';
+import {
+  guestMember,
+  MAX_ROOM_INVITE_USES,
+  parseRoomInviteMaxUses,
+  roomResult,
+} from './roomMessage';
 import {
   ActionButton,
   bodyTextStyle,
   Button,
   C,
   captionTextStyle,
+  inputBorderRadius,
+  inputTextStyle,
   lineWidth,
   ViewSegment,
   ViewSegmentGroup,
@@ -84,8 +92,25 @@ function Choice(props: { label: string; children: JSX.Element }) {
 
 function InviteDialog(props: Props & { close(): void }) {
   const hours = signal(24);
-  const maxUses = signal(1);
+  const usesPreset = signal<'1' | '10' | 'custom'>('1');
+  const customUses = signal('');
   const mode = signal<'collaborate' | 'chat_only'>('collaborate');
+  const parsedCustomUses = computed(() => parseRoomInviteMaxUses(customUses()));
+  const resolvedMaxUses = () => {
+    const preset = usesPreset();
+    if (preset === '1') return 1;
+    if (preset === '10') return 10;
+    const parsed = parsedCustomUses();
+    return parsed.ok ? parsed.value : null;
+  };
+  const customUsesError = () => {
+    if (usesPreset() !== 'custom') return '';
+    const parsed = parsedCustomUses();
+    if (parsed.ok || parsed.reason === 'empty') return '';
+    return parsed.reason === 'too_large'
+      ? tr('Maximum is {max} uses.', { max: String(MAX_ROOM_INVITE_USES) })
+      : tr('Enter a whole number between 1 and {max}.', { max: String(MAX_ROOM_INVITE_USES) });
+  };
   const status = signal<Invites | null>(null);
   const active = signal<{
     id: string;
@@ -124,15 +149,17 @@ function InviteDialog(props: Props & { close(): void }) {
     guests();
     untracked(() => void run());
   });
-  const issue = () =>
-    run(async () => {
+  const issue = () => {
+    const maxUses = resolvedMaxUses();
+    if (maxUses === null) return;
+    void run(async () => {
       const expiresAt = Date.now() + hours() * hour;
       const result = roomResult<Output<'agent', 'createRoomInvite'>>(
         (
           await props.host.control('createRoomInvite', {
             sessionId,
             mode: mode(),
-            maxUses: maxUses(),
+            maxUses,
             expiresAtMs: expiresAt,
           })
         ).reply,
@@ -140,6 +167,7 @@ function InviteDialog(props: Props & { close(): void }) {
       copied.set(false);
       active.set({ id: result.inviteId, uri: result.uri, expiresAt, qr: pairingQr(result.uri) });
     });
+  };
   const revoke = (inviteId: string) =>
     run(async () => {
       roomResult((await props.host.control('revokeRoomInvite', { sessionId, inviteId })).reply);
@@ -165,7 +193,10 @@ function InviteDialog(props: Props & { close(): void }) {
   const sharing = () => !!active() && active()!.expiresAt > now();
   return (
     <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
-      <DialogHeader title={tr('Invite another computer')} />
+      <DialogHeader
+        title={tr('Invite another computer')}
+        trailing={<DialogClose onPress={props.close} />}
+      />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If
           when={sharing()}
@@ -188,18 +219,69 @@ function InviteDialog(props: Props & { close(): void }) {
                   onPress={() => hours.set(168)}
                 />
               </Choice>
-              <Choice label={tr('Uses')}>
-                <ViewSegment
-                  label={tr('Single use')}
-                  selected={maxUses() === 1}
-                  onPress={() => maxUses.set(1)}
-                />
-                <ViewSegment
-                  label={tr('Up to 10')}
-                  selected={maxUses() === 10}
-                  onPress={() => maxUses.set(10)}
-                />
-              </Choice>
+              <View style={{ gap: 6 }}>
+                <Choice label={tr('Uses')}>
+                  <ViewSegment
+                    label={tr('Single use')}
+                    selected={usesPreset() === '1'}
+                    onPress={() => {
+                      usesPreset.set('1');
+                      error.set('');
+                    }}
+                  />
+                  <ViewSegment
+                    label={tr('Up to 10')}
+                    selected={usesPreset() === '10'}
+                    onPress={() => {
+                      usesPreset.set('10');
+                      error.set('');
+                    }}
+                  />
+                  <ViewSegment
+                    label={tr('Custom')}
+                    selected={usesPreset() === 'custom'}
+                    onPress={() => {
+                      usesPreset.set('custom');
+                      error.set('');
+                    }}
+                  />
+                </Choice>
+                <If when={usesPreset() === 'custom'}>
+                  <View style={{ gap: 4 }}>
+                    <Input
+                      autoFocus
+                      accessibilityLabel={tr('Custom uses')}
+                      placeholder={`1–${MAX_ROOM_INVITE_USES}`}
+                      value={customUses()}
+                      readonly={busy()}
+                      onChange={({ value }) => {
+                        customUses.set(value);
+                        error.set('');
+                      }}
+                      onSubmit={() => {
+                        if (!busy() && resolvedMaxUses() !== null) issue();
+                      }}
+                      style={{
+                        ...inputTextStyle,
+                        color: C.text,
+                        placeholderColor: C.muted,
+                        backgroundColor: C.raised,
+                        borderWidth: lineWidth(),
+                        borderColor: customUsesError() ? C.danger : C.line,
+                        borderRadius: inputBorderRadius(),
+                        paddingHorizontal: 10,
+                        paddingVertical: 7,
+                      }}
+                      focusStyle={{ borderColor: customUsesError() ? C.danger : C.accent }}
+                    />
+                    <If when={Boolean(customUsesError())}>
+                      <Text style={{ ...captionTextStyle, color: C.danger }}>
+                        {customUsesError()}
+                      </Text>
+                    </If>
+                  </View>
+                </If>
+              </View>
               <Choice label={tr('Permissions')}>
                 <ViewSegment
                   label={tr('Collaborate')}
@@ -274,17 +356,18 @@ function InviteDialog(props: Props & { close(): void }) {
         </If>
       </Scroll>
       <DialogFooter>
-        <ActionButton
-          tone="quiet"
-          label={sharing() ? tr('Back') : tr('Close')}
-          onPress={() => (sharing() ? active.set(null) : props.close())}
-        />
+        <If when={sharing()}>
+          <ActionButton tone="quiet" label={tr('Back')} onPress={() => active.set(null)} />
+        </If>
         <ActionButton
           tone="primary"
-          disabled={busy()}
+          disabled={busy() || (!sharing() && resolvedMaxUses() === null)}
           icon={sharing() ? 'copy' : 'link'}
           label={sharing() ? (copied() ? tr('Copied') : tr('Copy link')) : tr('Create link')}
-          onPress={() => void (sharing() ? copy() : issue())}
+          onPress={() => {
+            if (sharing()) void copy();
+            else issue();
+          }}
         />
       </DialogFooter>
     </ModalDialog>

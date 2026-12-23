@@ -322,10 +322,9 @@ impl Owner {
             .durable
             .quiescence_guard(self.run_owner(), input.session_id.clone())
             .map_err(|error| error.to_string())?;
-        if !guard
-            .observe()
-            .await
-            .map_err(|error| error.to_string())?
+        if !self
+            .observe_quiescence_with_repair(&guard)
+            .await?
             .is_quiescent()
         {
             return Ok(session_rejected(Rejection::Busy));
@@ -336,10 +335,9 @@ impl Owner {
                 .durable
                 .quiescence_guard(self.run_owner(), descendant.clone())
                 .map_err(|error| error.to_string())?;
-            if !descendant_guard
-                .observe()
-                .await
-                .map_err(|error| error.to_string())?
+            if !self
+                .observe_quiescence_with_repair(&descendant_guard)
+                .await?
                 .is_quiescent()
             {
                 return Ok(session_rejected(Rejection::Busy));

@@ -123,6 +123,10 @@ impl Policy {
         if settings.enabled {
             return Self::from_settings(settings, password);
         }
+        Self::from_environment_and_system().await
+    }
+
+    pub async fn from_environment_and_system() -> Result<Self, Error> {
         let environment = Environment::capture(|name| std::env::var(name))?;
         let system = if environment.is_empty() {
             System::capture().await?

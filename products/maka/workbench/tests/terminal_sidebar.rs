@@ -167,7 +167,7 @@ fn switching_stage_tabs_keeps_terminal_alive_without_unmounting() {
     app.wait_for("text:Loading files…").unwrap();
     assert_eq!(closed.try_iter().count(), 0);
     // Switching back restores Terminal immediately with zero second start.
-    press(&mut app, "Terminal");
+    app.press("role:tab[Terminal]").unwrap();
     app.wait_for("id:terminal-cursor").unwrap();
     app.wait_for("text:Starts: 1").unwrap();
 }
@@ -219,7 +219,7 @@ fn closing_the_terminal_section_stops_only_personal_ptys_and_falls_back() {
     app.wait_for("text:cargo test").unwrap();
     absent(&app, &button("Close Terminal"));
     app.wait_for("text:Starts: 3").unwrap();
-    assert!(app.screen().selected(&button("Agent commands")).unwrap());
+    assert!(app.screen().selected("role:tab[Agent commands]").unwrap());
     press(&mut app, "Close Agent commands");
     gone(&mut app, "id:agent-terminal-page");
 }
@@ -352,6 +352,7 @@ fn tool_card_opens_read_only_output_and_commands_stop_only_on_request() {
     press(&mut app, "Confirm stop terminal process");
     app.wait_for("text:Stopped: print log").unwrap();
     gone(&mut app, &button("Stop command…"));
+    gone(&mut app, &button("Confirm stop terminal process"));
     press(&mut app, "Back to Agent commands");
     press(&mut app, "Open terminal cargo test");
     app.wait_for("id:terminal-canvas").unwrap();
@@ -408,7 +409,7 @@ fn a_shell_that_exited_while_browsing_files_never_requests_a_stale_lease() {
     app.press("id:files").unwrap();
     app.wait_for("text:Loading files…").unwrap();
     app.press("id:natural").unwrap();
-    press(&mut app, "Terminal");
+    app.press("role:tab[Terminal]").unwrap();
     app.wait_for("id:terminal-exit-bar").unwrap();
     app.wait_for("text:Exit 7").unwrap();
     assert_eq!(leases.try_iter().count(), 0);
@@ -429,7 +430,7 @@ fn a_new_lease_restores_the_view_size_only_if_the_remote_pty_changed() {
         app.press("id:commands").unwrap();
         app.wait_for("text:cargo test").unwrap();
         app.send_host_event("resize", remote.clone()).unwrap();
-        press(&mut app, "Terminal");
+        app.press("role:tab[Terminal]").unwrap();
         app.wait_for("id:terminal-cursor").unwrap();
         let sizes: Vec<_> = resizes.try_iter().collect();
         if remote == &other {
@@ -487,7 +488,7 @@ fn paste_is_filtered_and_an_interrupted_transfer_never_replays_on_a_new_lease() 
     app.press("id:commands").unwrap();
     app.wait_for("text:cargo test").unwrap();
     app.press("id:resume").unwrap();
-    press(&mut app, "Terminal");
+    app.press("role:tab[Terminal]").unwrap();
     app.wait_for("id:terminal-cursor").unwrap();
     click_canvas(&mut app);
     app.press_key("ctrl+c").unwrap();

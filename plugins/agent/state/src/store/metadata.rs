@@ -423,18 +423,33 @@ fn terminal_needs_catalog(
         run,
         "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND pending=1",
         tool_needs_catalog,
-    )? || any_pending::<CellView>(
+    )? {
+        return Ok(true);
+    }
+    let blocking_cells = any_pending::<CellView>(
         c,
         run,
         "SELECT maka_content_text(body,body_encoding) FROM agent_cells WHERE run=? AND pending=1",
         |cell| cell.blocks_session_retirement(Some(terminal)),
-    )? || any_pending::<ExternalEffect>(
+    )?;
+    let unsettled_effects = any_pending::<ExternalEffect>(
         c,
         run,
         "SELECT body FROM agent_external_effects WHERE run=? AND pending=1",
         |effect| effect.unsettled(),
-    )? {
-        return Ok(true);
+    )?;
+    if blocking_cells || unsettled_effects {
+        let view = crate::sql::load(c, run, &[], false)?;
+        if (blocking_cells && !view.settled_interrupted_host_calls())
+            || (unsettled_effects
+                && view.external.as_ref().is_some_and(|task| {
+                    task.effects
+                        .values()
+                        .any(|effect| !view.external_effect_retired(effect))
+                }))
+        {
+            return Ok(true);
+        }
     }
     if let Some(body) = external {
         let task: ExternalTask = serde_json::from_str(body)?;

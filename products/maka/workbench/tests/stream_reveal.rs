@@ -280,3 +280,27 @@ fn soft_edge_async_thinking_and_five_state_loader_transition_cleanly() {
         "AgentLoader should preserve the same Canvas mount across state transitions"
     );
 }
+
+#[test]
+fn single_number_replies_render_for_closed_and_finished_streaming_rows() {
+    let mut app = start_demo(false);
+    app.wait_for("role:button[Single number]").unwrap();
+    app.press("role:button[Single number]").unwrap();
+
+    // Closed historical row renders its lone digit immediately; streaming rows hold digits until closed.
+    app.run_for(Duration::from_millis(80)).unwrap();
+    app.wait_for("text:1").unwrap();
+    assert_eq!(app.screen().matches("text:13"), Ok(false));
+    assert_eq!(app.screen().matches("text:5"), Ok(false));
+
+    for _ in 0..10 {
+        app.run_for(Duration::from_millis(100)).unwrap();
+    }
+    app.wait_for("text:13").unwrap();
+    app.wait_for("text:5").unwrap();
+    let texts = app.screen().texts();
+    assert!(
+        texts.iter().all(|t| !t.contains('￼')),
+        "expected finished numeric reply to settle into plain text, got: {texts:?}"
+    );
+}

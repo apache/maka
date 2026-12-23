@@ -4,6 +4,8 @@
 // restricted patch grammar and preserved line endings. SOURCE.md records
 // the exact upstream files/revisions and file-specific changes.
 
+pub(super) const BOM: char = '\u{feff}';
+
 pub(super) type Replacement = (usize, usize, Vec<String>);
 
 #[derive(Clone, Copy)]
@@ -29,6 +31,7 @@ struct SourceLine {
 }
 
 pub(super) struct SourceFile {
+    preserve_bom: bool,
     lines: Vec<SourceLine>,
     preferred_ending: LineEnding,
 }
@@ -38,11 +41,12 @@ impl SourceFile {
     ///
     /// The first existing ending becomes the preferred style for inserted
     /// lines; files without an ending default to LF.
-    pub(super) fn parse(contents: &str) -> Self {
+    pub(super) fn parse(contents: &str, matches_bom: bool) -> Self {
+        let preserve_bom = !matches_bom && contents.starts_with(BOM);
         let mut lines = Vec::new();
         let mut preferred_ending = None;
-        let mut line_start = 0;
-        let mut cursor = 0;
+        let mut line_start = if preserve_bom { BOM.len_utf8() } else { 0 };
+        let mut cursor = line_start;
 
         while cursor < contents.len() {
             let (ending, ending_len) = match contents.as_bytes()[cursor] {
@@ -73,6 +77,7 @@ impl SourceFile {
         }
 
         Self {
+            preserve_bom,
             lines,
             preferred_ending: preferred_ending.unwrap_or(LineEnding::Lf),
         }
@@ -98,6 +103,13 @@ impl SourceFile {
                 new_lines.push(line);
             }
             for _ in source_lines.by_ref().take(*old_len) {}
+            if new_lines.is_empty()
+                && new_segment
+                    .first()
+                    .is_some_and(|line| line.starts_with(BOM))
+            {
+                self.preserve_bom = false;
+            }
             new_lines.extend(new_segment.iter().map(|text| SourceLine {
                 text: text.clone(),
                 ending: Some(self.preferred_ending),
@@ -116,6 +128,9 @@ impl SourceFile {
 
     pub(super) fn into_contents(self) -> String {
         let mut contents = String::new();
+        if self.preserve_bom {
+            contents.push(BOM);
+        }
         for line in self.lines {
             contents.push_str(&line.text);
             if let Some(ending) = line.ending {

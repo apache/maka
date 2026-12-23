@@ -19,11 +19,7 @@
 
 use super::*;
 use futures_util::future::BoxFuture;
-use maka_agent_facts::{
-    executor::{Selection, TurnUsage},
-    history_snapshot::SnapshotId,
-    model::PromptCacheUsage,
-};
+use maka_agent_facts::{history_snapshot::SnapshotId, model::PromptCacheUsage};
 use projection::Field;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -439,7 +435,7 @@ async fn project_item(
                 let mut timing = timing(&data, &source, stop).await?;
                 cache.views.clear();
                 cache.executor = None;
-                if let BackendSpec::Executor { selection, .. } = &source.spec.backend {
+                if let BackendSpec::Executor { .. } = &source.spec.backend {
                     let (view, transcript) = data
                         .executor_view(source.run, &mut cache.executors)
                         .await
@@ -449,12 +445,12 @@ async fn project_item(
                         .as_ref()
                         .and_then(|task| task.turn_usage.clone())
                         .map(Box::new);
-                    if let Some(usage) = timing.executor_usage.as_deref_mut()
-                        && let Some(cache) = executor_prompt_cache(selection, usage)
-                    {
-                        usage.tokens.input_tokens = Some(cache.input_tokens);
-                        timing.prompt_cache = Some(cache);
-                    }
+                    timing.prompt_cache = timing.executor_usage.as_ref().and_then(|usage| {
+                        PromptCacheUsage::new(
+                            usage.tokens.input_tokens?,
+                            usage.tokens.cache_read_tokens?,
+                        )
+                    });
                     cache.views.insert(source.run, view);
                     cache.executor = Some(transcript);
                 }
@@ -614,20 +610,7 @@ async fn timing(
         executor_usage: None,
     })
 }
-fn executor_prompt_cache(selection: &Selection, usage: &TurnUsage) -> Option<PromptCacheUsage> {
-    let read = usage.tokens.cache_read_tokens?;
-    let input = usage.tokens.input_tokens?;
-    let total = match (
-        selection.executor.as_str(),
-        selection.settings.runtime.as_deref(),
-    ) {
-        ("external", Some("antigravity" | "claude")) => input
-            .checked_add(read)?
-            .checked_add(usage.tokens.cache_write_tokens?)?,
-        _ => input,
-    };
-    PromptCacheUsage::new(total, read)
-}
+
 pub(super) struct SupersededAnchor {
     pub(super) winner: OrderedRow,
     pub(super) call: Option<OrderedRow>,
