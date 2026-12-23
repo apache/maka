@@ -1160,21 +1160,36 @@ export function ChatScreen(
       attachmentPreview.close();
     }
   });
+  const canDraftImage = () =>
+    composerAvailable() && !dictation.active() && !session().archived && !ctrl.sending();
+  const markupAction = () => {
+    const bound = generation();
+    if (!attachments || !canDraftImage() || !attachments.canPick() || bound === undefined) return;
+    return (file: File) => {
+      if (
+        !canDraftImage() ||
+        !attachments.addDraftImage({
+          rootId,
+          sessionId,
+          generation: bound,
+          name: file.name,
+          blob: file,
+        })
+      )
+        return false;
+      attachmentPreview.close();
+      inputRef?.focus();
+      return true;
+    };
+  };
   const imageDraftAction = () => {
-    if (
-      !attachments ||
-      !composerAvailable() ||
-      dictation.active() ||
-      session().archived ||
-      ctrl.sending()
-    )
-      return;
+    if (!attachments || !canDraftImage()) return;
     const image = attachmentPreview.replyImage();
     if (!image) return;
     return {
-      issue: attachments.replyImageIssue(image),
+      issue: attachments.draftImageIssue(image),
       add() {
-        if (!attachments.addReplyImage(image)) return;
+        if (!attachments.addDraftImage(image)) return;
         attachmentPreview.close();
         inputRef?.focus();
       },
@@ -4826,6 +4841,7 @@ export function ChatScreen(
           <AttachmentPreviewModal
             preview={attachmentPreview}
             draftAction={imageDraftAction()}
+            markup={markupAction()}
             onRemove={
               attachmentPreview.state()?.request.draftKey === undefined
                 ? undefined
