@@ -39,6 +39,16 @@ test("a dialog is cancelled unless the test answers it", async () => {
   await expect(() => app.press("Update")).rejects.toThrow("cannot be dismissed");
 });
 
+test("a dialog's answer may come later, as a promise", async () => {
+  const app = await open("./App.tsx");
+  app.onDialog(async (dialog) => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return dialog.title === "Delete?" ? "Delete" : null;
+  });
+  await app.press("Delete");
+  await app.waitFor("Answer: delete");
+});
+
 test("a dialog without a cancel button needs an answer", async () => {
   const app = await open("./App.tsx");
   await expect(() => app.press("Update")).rejects.toThrow("needs an answer");

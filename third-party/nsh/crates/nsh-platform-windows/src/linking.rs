@@ -50,7 +50,10 @@ use windows::{
         },
         System::{
             DataExchange::COPYDATASTRUCT,
-            Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW},
+            Registry::{
+                HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW,
+                RegSetKeyValueW,
+            },
         },
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -115,6 +118,13 @@ pub(crate) fn start(
     instance_key: Option<&[u8]>,
     preclaimed: Option<&PreclaimedInstance>,
 ) -> Start {
+    // Before the early return: an app that dropped its file types removes
+    // the folder verb an earlier version wrote.
+    if !cfg!(feature = "dev")
+        && let Err(err) = register_folders(id, name, file_types)
+    {
+        log::warn!("links: cannot register the app for folders: {err}");
+    }
     if schemes.is_empty() && file_types.is_empty() && preclaimed.is_none() {
         return Start::Run(None);
     }
@@ -279,8 +289,8 @@ fn take_over(handle: &OwnedHandle) -> bool {
 }
 
 /// The URL `arg` hands the app: a URL of one of `schemes`, or the
-/// `file://` URL of an existing file of one of `file_types` (relative to
-/// `cwd`).
+/// `file://` URL of an existing file of one of `file_types` or, when one of
+/// them is folders, of a folder (relative to `cwd`).
 fn launch_url(
     arg: &str,
     cwd: Option<&std::path::Path>,
@@ -298,7 +308,7 @@ fn launch_url(
         Some(cwd) if path.is_relative() => cwd.join(path),
         _ => path.to_path_buf(),
     };
-    if !path.is_file() || !file_types.iter().any(|t| t.matches(&path)) {
+    if !nsh_core::file_type::opens_path(file_types, &path) {
         return None;
     }
     url::Url::from_file_path(&path).ok().map(String::from)
@@ -604,6 +614,38 @@ fn register_file_types(id: &str, file_types: &[FileType]) -> Result<()> {
     Ok(())
 }
 
+/// The key of the app `id`'s verb on folders' context menu.
+fn folder_verb_key(id: &str) -> String {
+    format!("Software\\Classes\\Directory\\shell\\{}", sanitize(id))
+}
+
+/// Adds "Open with <name>" to folders' context menu in Explorer
+/// (`Directory\shell\<id>`), running this executable with the folder, when
+/// one of `file_types` is folders ([`FileType::is_folder`]); written again
+/// when its command is not this executable's. Without a folder type, removes
+/// the verb when this executable wrote it, so an app that stops opening
+/// folders leaves no entry that does nothing.
+fn register_folders(id: &str, name: &str, file_types: &[FileType]) -> Result<()> {
+    let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
+    let command = format!("\"{}\" \"%1\"", exe.display());
+    let key = folder_verb_key(id);
+    let command_key = format!("{key}\\command");
+    let current = read_value(&command_key);
+    if !file_types.iter().any(FileType::is_folder) {
+        if current.as_deref() == Some(command.as_str()) {
+            // SAFETY: a valid key name under the current user's hive.
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) }.ok()?;
+        }
+        return Ok(());
+    }
+    if current.as_deref() == Some(command.as_str()) {
+        return Ok(());
+    }
+    set_value(&key, None, &format!("Open with {name}"))?;
+    set_value(&key, Some("Icon"), &format!("{},0", exe.display()))?;
+    set_value(&command_key, None, &command)
+}
+
 /// The default string value of `key` under `HKEY_CURRENT_USER`.
 fn read_value(key: &str) -> Option<String> {
     let key = HSTRING::from(key);
@@ -692,6 +734,30 @@ mod tests {
         assert_eq!(launch_url("missing.mp4", Some(&dir), &[], &types), None);
         assert_eq!(launch_url("clip.mp4", Some(&dir), &[], &[]), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folders_are_file_urls_only_when_declared() {
+        let dir = std::env::temp_dir().join(format!("nsh-links-dir-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        let video = nsh_core::file_type::file_types_from_json(
+            &serde_json::json!([{ "name": "Video", "extensions": ["mp4"] }]),
+        );
+        let folders = nsh_core::file_type::file_types_from_json(&serde_json::json!([
+            { "name": "Video", "extensions": ["mp4"] },
+            { "name": "Folder", "contentTypes": ["public.folder"], "mimeTypes": ["inode/directory"] },
+        ]));
+        assert_eq!(launch_url("project", Some(&dir), &[], &video), None);
+        let url = launch_url("project", Some(&dir), &[], &folders).unwrap();
+        assert!(
+            url.starts_with("file:///") && url.ends_with("/project"),
+            "{url}"
+        );
+        assert_eq!(
+            folder_verb_key("com.example app"),
+            "Software\\Classes\\Directory\\shell\\com.example_app"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

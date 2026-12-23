@@ -22,8 +22,10 @@ import CoreReactive from "./core-reactive";
 import CoreClearSelection from "./core-clear-selection";
 import CoreSelectAll from "./core-select-all";
 import CoreRef from "./core-ref";
+import CoreLoading from "./core-loading";
 import CoreResource from "./core-resource";
 import CoreReveal from "./core-reveal";
+import CoreSharedResize from "./core-shared-resize";
 import CoreGpuView from "./core-gpu-view";
 import CoreShader from "./core-shader";
 import CoreShaderEffects from "./core-shader-effects";
@@ -56,8 +58,10 @@ const cases: Record<string, () => JSX.Element> = {
   "core-clear-selection": CoreClearSelection,
   "core-select-all": CoreSelectAll,
   "core-ref": CoreRef,
+  "core-loading": CoreLoading,
   "core-resource": CoreResource,
   "core-reveal": CoreReveal,
+  "core-shared-resize": CoreSharedResize,
   "core-gpu-view": CoreGpuView,
   "core-shader": CoreShader,
   "core-shader-effects": CoreShaderEffects,

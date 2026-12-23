@@ -18,11 +18,13 @@
  */
 
 import {
+  announce,
   cleanup,
   computed,
   effect,
   type InputRef,
   keymap,
+  lifecycle,
   signal,
   Text,
   token,
@@ -49,6 +51,7 @@ export function matchLabel(hit: SearchHit | null, hasEarlier: boolean) {
 
 export function ChatSearchBar(props: {
   keysEnabled: boolean;
+  active: boolean;
   rows: readonly SearchRow[];
   hasEarlier: boolean;
   busy: boolean;
@@ -87,6 +90,23 @@ export function ChatSearchBar(props: {
       if (next && jump) props.onJump(next.index);
     });
     previous = index;
+  });
+  const resultLabel = computed(() => matchLabel(props.hit, props.hasEarlier));
+  let announced: { query: string; result: string } | undefined;
+  effect(() => {
+    const query = normalized();
+    if (!query) {
+      announced = undefined;
+      return;
+    }
+    const result = resultLabel();
+    if (announced?.query === query && announced.result === result) return;
+    if (!props.active || props.busy || lifecycle() !== 'active') return;
+    const timer = setTimeout(() => {
+      announced = { query, result };
+      announce(result);
+    }, 350);
+    cleanup(() => clearTimeout(timer));
   });
   const canMove = computed(() => (props.hit?.total ?? 0) > 1);
   const move = (step: -1 | 1) => {

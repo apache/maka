@@ -178,11 +178,9 @@ impl Decoder {
         };
         let mut codes: Vec<u16> = (0..units).map(unit).collect();
         let mut cut = bytes.len() % 2;
+        let trailing_high = codes.last().is_some_and(|&u| (0xD800..0xDC00).contains(&u));
         // A high surrogate at the end may pair with the next chunk.
-        if stream
-            && let Some(&last) = codes.last()
-            && (0xD800..0xDC00).contains(&last)
-        {
+        if stream && trailing_high {
             codes.pop();
             cut += 2;
         }
@@ -199,7 +197,11 @@ impl Decoder {
         if stream {
             self.pending = bytes[bytes.len() - cut..].to_vec();
         }
-        if !stream && cut > 0 {
+        // WHATWG Encoding Standard §14.2.1 (shared UTF-16 decoder): if either
+        // a lead surrogate or a lead byte remains at end-of-queue, both clear
+        // and emit a single error. When `trailing_high` is set, `decode_utf16`
+        // above already emitted that error.
+        if !stream && cut > 0 && !trailing_high {
             if self.fatal {
                 return Err(Malformed);
             }
@@ -486,5 +488,97 @@ mod tests {
         let mut d = Decoder::new(Encoding::Utf8, true, false);
         assert_eq!(d.decode(b"\xE4\xB8", true).ok().unwrap(), "");
         assert!(d.decode(&[], false).is_err());
+    }
+
+    #[test]
+    fn utf16_trailing_high_surrogate_and_odd_byte_emit_one_replacement() {
+        // Non-streaming high surrogate + odd trailing byte (LE and BE).
+        let mut le = Decoder::new(Encoding::Utf16Le, false, false);
+        assert_eq!(le.decode(b"\x3D\xD8\x41", false).ok().unwrap(), "\u{FFFD}");
+        // State (including BOM tracking and pending bytes) resets on `!stream`.
+        assert_eq!(le.decode(b"\xFF\xFE\x41\x00", false).ok().unwrap(), "A");
+
+        let mut be = Decoder::new(Encoding::Utf16Be, false, false);
+        assert_eq!(be.decode(b"\xD8\x3D\x41", false).ok().unwrap(), "\u{FFFD}");
+        assert_eq!(be.decode(b"\xFE\xFF\x00\x41", false).ok().unwrap(), "A");
+
+        // Streaming: high surrogate in chunk 1, odd trailing byte in final chunk.
+        let mut le = Decoder::new(Encoding::Utf16Le, false, false);
+        assert_eq!(le.decode(b"\x3D\xD8", true).ok().unwrap(), "");
+        assert_eq!(le.decode(b"\x41", false).ok().unwrap(), "\u{FFFD}");
+        assert_eq!(le.decode(b"\x42\x00", false).ok().unwrap(), "B");
+
+        let mut be = Decoder::new(Encoding::Utf16Be, false, false);
+        assert_eq!(be.decode(b"\xD8\x3D", true).ok().unwrap(), "");
+        assert_eq!(be.decode(b"\x41", false).ok().unwrap(), "\u{FFFD}");
+        assert_eq!(be.decode(b"\x00\x42", false).ok().unwrap(), "B");
+
+        // Streaming: high surrogate + odd byte in chunk 1, empty flush finishes stream.
+        let mut le = Decoder::new(Encoding::Utf16Le, false, false);
+        assert_eq!(le.decode(b"\x3D\xD8\x41", true).ok().unwrap(), "");
+        assert_eq!(le.decode(&[], false).ok().unwrap(), "\u{FFFD}");
+        assert_eq!(le.decode(b"\xFF\xFE\x43\x00", false).ok().unwrap(), "C");
+
+        let mut be = Decoder::new(Encoding::Utf16Be, false, false);
+        assert_eq!(be.decode(b"\xD8\x3D\x41", true).ok().unwrap(), "");
+        assert_eq!(be.decode(&[], false).ok().unwrap(), "\u{FFFD}");
+        assert_eq!(be.decode(b"\xFE\xFF\x00\x43", false).ok().unwrap(), "C");
+
+        // Valid surrogate pair + odd trailing byte still emits one replacement for the odd byte.
+        let mut le = Decoder::new(Encoding::Utf16Le, false, false);
+        assert_eq!(
+            le.decode(b"\x3D\xD8\x4B\xDC\x41", false).ok().unwrap(),
+            "👋\u{FFFD}"
+        );
+        let mut be = Decoder::new(Encoding::Utf16Be, false, false);
+        assert_eq!(
+            be.decode(b"\xD8\x3D\xDC\x4B\x41", false).ok().unwrap(),
+            "👋\u{FFFD}"
+        );
+
+        // Lone low surrogate + odd trailing byte emits two separate replacements.
+        let mut le = Decoder::new(Encoding::Utf16Le, false, false);
+        assert_eq!(
+            le.decode(b"\x00\xDC\x41", false).ok().unwrap(),
+            "\u{FFFD}\u{FFFD}"
+        );
+        let mut be = Decoder::new(Encoding::Utf16Be, false, false);
+        assert_eq!(
+            be.decode(b"\xDC\x00\x41", false).ok().unwrap(),
+            "\u{FFFD}\u{FFFD}"
+        );
+
+        // Two high surrogates + odd trailing byte: first high errors on the second,
+        // and the second merges with the odd byte at end-of-queue.
+        let mut le = Decoder::new(Encoding::Utf16Le, false, false);
+        assert_eq!(
+            le.decode(b"\x3D\xD8\x3D\xD8\x41", false).ok().unwrap(),
+            "\u{FFFD}\u{FFFD}"
+        );
+        let mut be = Decoder::new(Encoding::Utf16Be, false, false);
+        assert_eq!(
+            be.decode(b"\xD8\x3D\xD8\x3D\x41", false).ok().unwrap(),
+            "\u{FFFD}\u{FFFD}"
+        );
+        let mut le = Decoder::new(Encoding::Utf16Le, false, false);
+        assert_eq!(
+            le.decode(b"\x3D\xD8\x3D\xD8\x41", true).ok().unwrap(),
+            "\u{FFFD}"
+        );
+        assert_eq!(le.decode(&[], false).ok().unwrap(), "\u{FFFD}");
+
+        // Fatal mode returns Err and resets decoder state for subsequent calls.
+        let mut le = Decoder::new(Encoding::Utf16Le, true, false);
+        assert!(le.decode(b"\x3D\xD8\x41", false).is_err());
+        assert_eq!(le.decode(b"\xFF\xFE\x44\x00", false).ok().unwrap(), "D");
+
+        let mut be = Decoder::new(Encoding::Utf16Be, true, false);
+        assert!(be.decode(b"\xD8\x3D\x41", false).is_err());
+        assert_eq!(be.decode(b"\xFE\xFF\x00\x44", false).ok().unwrap(), "D");
+
+        let mut le = Decoder::new(Encoding::Utf16Le, true, false);
+        assert_eq!(le.decode(b"\x3D\xD8\x41", true).ok().unwrap(), "");
+        assert!(le.decode(&[], false).is_err());
+        assert_eq!(le.decode(b"\x45\x00", false).ok().unwrap(), "E");
     }
 }

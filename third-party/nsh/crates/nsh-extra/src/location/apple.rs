@@ -33,7 +33,7 @@ const POLL: Duration = Duration::from_millis(250);
 /// moment ago is the device's position still.
 const FRESH: Duration = Duration::from_secs(10);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The manager, made once on the main thread.
     static MANAGER: RefCell<Option<Retained<CLLocationManager>>> = const { RefCell::new(None) };
     /// The reads running, on the main thread.

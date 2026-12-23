@@ -143,7 +143,7 @@ impl Checkout {
                 }
                 Ok(Self {
                     source: SourceSnapshot::Directory {
-                        path: root.to_string_lossy().into_owned(),
+                        path: crate::display_path(&root).to_string_lossy().into_owned(),
                     },
                     root,
                     _temporary: None,
@@ -301,7 +301,10 @@ impl Checkout {
                     &path
                 })
                 .map_err(|error| error.to_string())?;
-            if checkout.root.join(&resolved).starts_with(private) {
+            if crate::path_within(
+                &crate::join_canonical_relative(&checkout.root, &resolved),
+                private,
+            ) {
                 continue;
             }
             let directory = root

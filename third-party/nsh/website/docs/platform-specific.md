@@ -1,7 +1,7 @@
 ---
 title: Platform-specific code
 description: Writing one app for phones, desktops and browsers - platform-only props in ios={{}} / android={{}} / macos={{}} / windows={{}} / desktop={{}} / web={{}}, the nsh/mobile and nsh/desktop modules, platform.os and platform.select, and platform Tailwind variants.
-order: 17
+order: 110
 group: platforms
 ---
 

@@ -313,6 +313,36 @@ pub(crate) async fn read_attachment_bytes(
             .map_err(|error| error.to_string())?
             .transpose()?
             .unwrap_or(AttachmentReadOutcome::Absent),
+        ui::AttachmentImageSource::RoomAvatar { avatar_id } => {
+            if !maka_agent_facts::room::is_valid_room_avatar_id(avatar_id) {
+                return Err("agent_image_source_invalid".into());
+            }
+            let artifact_id = maka_agent_facts::artifact::upload_artifact_id(session_id, avatar_id);
+            scoped_state(owner, scope)?
+                .artifacts()
+                .with_published_content(
+                    SessionScope {
+                        owner: owner.run_owner(),
+                        session: session_id.to_owned(),
+                    },
+                    artifact_id,
+                    move |record, reader| {
+                        read_bounded_stream(
+                            record,
+                            reader,
+                            true,
+                            expected.as_deref(),
+                            mode,
+                            &cancel,
+                            &stop_token,
+                        )
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .transpose()?
+                .unwrap_or(AttachmentReadOutcome::Absent)
+        }
         ui::AttachmentImageSource::Room {
             message_id,
             attachment_index,
@@ -760,6 +790,13 @@ pub(crate) async fn attachment_chunk(
 ) -> Result<Option<maka_agent_state::artifacts::ArtifactChunk>, String> {
     authorize(owner, scope, session_id).await?;
     let chunk = match source {
+        ui::AttachmentImageSource::RoomAvatar { avatar_id } => {
+            if !maka_agent_facts::room::is_valid_room_avatar_id(avatar_id) {
+                return Err("agent_image_source_invalid".into());
+            }
+            let artifact_id = maka_agent_facts::artifact::upload_artifact_id(session_id, avatar_id);
+            uploaded_chunk(owner, scope, session_id, artifact_id, offset, limit).await?
+        }
         ui::AttachmentImageSource::Room {
             message_id,
             attachment_index,
@@ -863,8 +900,48 @@ pub(crate) async fn attachment_image(
     scope: &Scope,
     input: ui::AttachmentImageRead,
 ) -> Result<ui::AttachmentImagePage, String> {
+    if let ui::AttachmentImageSource::RoomAvatar { avatar_id } = &input.source {
+        if !maka_agent_facts::room::is_valid_room_avatar_id(avatar_id) {
+            return Err("agent_image_source_invalid".into());
+        }
+        if input.session_id.starts_with("maka://root/") {
+            let (mime_type, bytes) = owner
+                .fetch_joined_room_avatar(&input.session_id, avatar_id, scope)
+                .await?;
+            check_cancelled(scope)?;
+            let total_bytes = bytes.len() as u64;
+            let start = usize::try_from(input.offset)
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            let end = start.saturating_add(32 * 1024).min(bytes.len());
+            let slice = &bytes[start..end];
+            let digest = format!(
+                "sha256:{}",
+                avatar_id
+                    .strip_prefix(maka_agent_facts::room::ROOM_AVATAR_ID_PREFIX)
+                    .ok_or("agent_image_source_invalid")?
+            );
+            let mut page = ui::AttachmentImagePage::Ready {
+                source: input.source,
+                offset: input.offset,
+                total_bytes,
+                mime_type,
+                digest,
+                data: String::new(),
+            };
+            let payload = bounded_data(&page, slice)?;
+            let ui::AttachmentImagePage::Ready { data, .. } = &mut page;
+            *data = payload;
+            return Ok(page);
+        }
+    }
     authorize(owner, scope, &input.session_id).await?;
     let image = match &input.source {
+        ui::AttachmentImageSource::RoomAvatar { avatar_id } => {
+            let artifact_id =
+                maka_agent_facts::artifact::upload_artifact_id(&input.session_id, avatar_id);
+            uploaded(owner, scope, &input.session_id, artifact_id, input.offset).await?
+        }
         ui::AttachmentImageSource::Room {
             message_id,
             attachment_index,

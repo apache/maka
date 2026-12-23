@@ -12,6 +12,8 @@ demo: el-combobox
 - 在桌面平台和桌面浏览器上，是输入框下方的弹出层，和输入框所在的字段一样宽（应用的 `popupStyle` / `popupClass` 设置宽度时用它的），高度随条目增加，最多到字段旁边剩余的空间。
 - 在手机和平板上，是屏幕底部、覆盖在背景层之上的 sheet。
 
+`presentation` 可以在任何设备上指定其中一种，供惯例与设备不同的宿主使用：`"popover"` 在手机和平板上也把列表锚定在触发元素处（例如沿用网页下拉列表习惯的移动网页），`"sheet"` 在桌面平台上也以 sheet 打开。默认的 `"auto"` 就是上面的方式。
+
 组合框负责行为：值（应用的，或它自己的）、展开状态、键盘、搜索、分组、高亮的行，以及屏幕阅读器听到的内容。在 `multiple` 时，一次选择会把该条目加入或移出值，列表保持打开，所以可以一次选好多个。外观由应用决定：应用为字段、弹出层、列表、行、分组标题、输入框和底部区域设置样式，或者自己绘制行。
 
 ```tsx tabs
@@ -114,7 +116,7 @@ fn tag_picker() -> impl IntoElement {
 }
 ```
 
-`Combobox` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`combobox()` 创建一个组合框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.multiple(..)`），每个事件有一个监听方法（`.on_change(..)`）。它的条目与 `Select` 的相同：`SelectItem::new(value, title)`，可以用 `.disabled(..)` 和 `.group(..)`，分组方式也和选择框一样（见[条目](./select.md#items)）。
+`Combobox` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`combobox()` 创建一个组合框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.multiple(..)`），每个事件有一个监听方法（`.on_change(..)`）。它的条目与 `Select` 的相同：`SelectItem::new(value, title)`，可以用 `.keywords(..)`、`.disabled(..)` 和 `.group(..)`，分组方式也和选择框一样（见[条目](./select.md#items)）。
 
 <a id="value"></a>
 
@@ -135,11 +137,11 @@ fn tag_picker() -> impl IntoElement {
 
 触发元素是组合框这一行（它的 `class` 和 `style`：字段的边框和填充）中的一个文本输入框，前面是应用的 `prefix`（以标签形式显示的已选条目、一个图标），后面依次是清除按钮、应用的 `triggerButton`（一个箭头）和 `suffix`。
 
-- 输入会打开列表并按标题筛选条目，忽略大小写；没有匹配时显示 `empty`。Down 和 Up 也会打开列表，按触发按钮会打开或关闭它。按输入框也一样，除非其中显示着输入的搜索词：这时按压只放置光标。在触屏设备上，让输入框获得焦点的那次点按会打开它。
+- 输入会打开列表并按标题和 `keywords` 筛选条目，忽略大小写；没有匹配时显示 `empty`。Down 和 Up 也会打开列表，按触发按钮会打开或关闭它。按输入框也一样，除非其中显示着输入的搜索词：这时按压只放置光标。在触屏设备上，让输入框获得焦点的那次点按会打开它。
 - 单个值时，输入框显示已选条目的标题（没有时显示 `placeholder`）。输入框获得焦点时标题被选中，所以输入的内容会替换它。
 - 在 `multiple` 时，输入框显示搜索词；已选条目由应用显示，放在 `prefix` 中或组合框旁边。
 
-搜索词默认属于组合框自己，每次打开从 `defaultQuery`（没有则为空）开始；有 `query` 时由应用持有：`onQueryChange({ query })` 报告输入的内容，应用把 `query` 设为它以跟随，用来按自己的方式筛选，或给出一个起始搜索词。
+搜索词默认属于组合框自己，每次打开从 `defaultQuery`（没有则为空）开始；有 `query` 时由应用持有：`onQueryChange({ query })` 报告输入的内容，应用把 `query` 设为它以跟随，用来按自己的方式筛选，或给出一个起始搜索词。设置 `filterable={false}` 后，组合框会跳过内置筛选，按原样显示 `items` 中的每一项（新的搜索词仍会高亮第一个可用项），便于应用在 `onQueryChange` 中向服务器或自定义匹配器请求结果；等待结果期间设置 `loading`，`empty` 会暂不显示且列表对屏幕阅读器处于忙碌状态。
 
 <a id="footer"></a>
 
@@ -176,14 +178,18 @@ fn tag_picker() -> impl IntoElement {
 | `placeholder` | `.placeholder(..)` | `string` | 无 | 输入框为空时的占位文字。 |
 | `query` | `.query(..)` | `string` | 无 | 搜索词，由应用持有。 |
 | `defaultQuery` | `.default_query(..)` | `string` | 无 | 没有 `query` 时每次打开的初始搜索词。 |
+| `filterable` | `.filterable(..)` | `boolean` | `true` | 用搜索词过滤条目。关闭后显示全部条目：用于由应用自己给出结果的搜索（服务器返回的结果设为 `items`）。新的搜索词仍会高亮第一项。 |
+| `loading` | `.loading(..)` | `boolean` | `false` | 正在搜索：`empty` 暂不显示，列表对屏幕阅读器处于忙碌状态。 |
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | 有已选条目时显示清除按钮；按下会清空值。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 保持关闭，不接受按压和键盘焦点。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 这次选择是关于什么的，供屏幕阅读器使用。 |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述输入框的元素（错误或帮助文字），每次聚焦时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
-| `placement`、`align`、`offset`、`margin` | `.placement(..)` 等 | 同 `Select` | `"bottom"`、`"start"`、0、0 | 桌面平台：弹出层相对字段的位置。 |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | 列表的呈现方式：`"auto"` 在桌面平台上是弹出层、在手机和平板上是 sheet，`"popover"` 始终是触发元素处的弹出层，`"sheet"` 始终是底部 sheet 加背景层，与 [Menu](./menu.md) 的相同。打开时改变它，下次打开时生效。 |
+| `placement`、`align`、`offset`、`margin` | `.placement(..)` 等 | 同 `Select` | `"bottom"`、`"start"`、0、0 | 作为弹出层时：弹出层相对字段的位置。 |
 | `popupClass`、`popupStyle` | `.popup_class(..)`、`.popup_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层（桌面平台）或 sheet（触屏设备）。 |
 | `popupStartingClass`、`popupStartingStyle` | `.popup_starting_class(..)`、`.popup_starting_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 桌面：弹出层第一帧的外观，叠加在它自己的外观之上：它的过渡从这里开始。 |
 | `popupEndingClass`、`popupEndingStyle` | `.popup_ending_class(..)`、`.popup_ending_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 桌面：弹出层关闭后的外观，叠加在它自己的外观之上：过渡播放期间它会保留。 |
+| `popupMacos`、`popupWindows` | `.popup_macos(..)`、`.popup_windows(..)` | `MacOSProps`、`WindowsProps` | 无 | 弹出层（或 sheet）在该平台的视图属性，写法同视图的 `macos` / `windows`：`backdrop` 给它系统材质，macOS 上如 `{ material: "menu", blending: "behindWindow" }`，Windows 11 上如 `{ material: "blur" }`。弹出层的背景要半透明或不设，材质才看得见。 |
 | `backdropClass`、`backdropStyle` | `.backdrop_class(..)`、`.backdrop_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | sheet 后面的背景层。 |
 | `listClass`、`listStyle` | `.list_class(..)`、`.list_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 列表，即行所在的滚动视图。 |
 | `itemClass`、`itemStyle` | `.item_class(..)`、`.item_style(..)` | `string`、`StyleProp<TextStyle>` | 无 | 每个条目的行：高亮时应用 `focus:`，已选时应用 `selected:`，不可选时应用 `disabled:`。 |
@@ -198,7 +204,7 @@ fn tag_picker() -> impl IntoElement {
 | `triggerButton` | `.trigger_button(..)` | `JSX.Element` | 无 | 输入框之后的按钮（一个箭头）：按下打开或关闭列表。 |
 | `prefix` | `.prefix(..)` | `JSX.Element` | 无 | 输入框之前的内容：标签、图标。 |
 | `suffix` | `.suffix(..)` | `JSX.Element` | 无 | 触发按钮之后的内容。 |
-| `empty` | `.empty(..)` | `JSX.Element` | 无 | 没有条目显示时列表显示的内容。 |
+| `empty` | `.empty(..)` | `JSX.Element` | 无 | 没有条目显示时列表显示的内容（`loading` 期间不显示）。 |
 | `footer` | `.footer(..)` | `JSX.Element` | 无 | 显示在行下方的内容。 |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | 无 | 由应用根据条目本身绘制的条目行，从不收到状态：内容用 `group-focus:`、`group-selected:`、`group-disabled:` 跟随行的状态（`itemClass` 里加 `group`），所以高亮移动或切换选中时不再重新绘制；否则显示条目标题。 |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | 无 | 由应用绘制的分组标题；否则显示其标题。 |
@@ -215,6 +221,7 @@ fn tag_picker() -> impl IntoElement {
 | `onQueryChange` | `.on_query_change(\|query\| ..)` | 用户在输入框中输入了内容：`{ query }`。设置 `query` 以跟随它。 |
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | 列表打开或关闭了，以及原因（`{ open, reason }`）。设置 `open` 以跟随它。 |
 | `onOpen`、`onClose` | `.on_open(..)`、`.on_close(..)` | 列表已显示，或已消失。 |
+| `onPosition` | `.on_position(\|e\| ..)` | 以弹出层呈现时：弹出层已放置：`placement`（它所在的一侧）、`bounds`（它的框）、`available`（那一侧的空间）。 |
 | `onCancel` | `.on_cancel(..)` | 用户没有通过会关闭列表的选择而关闭了它（Escape 或返回、在外面或背景层上按压）。 |
 
 它们按这个顺序到来：选择时先是 `onChange`，没有选择就关闭时先是 `onCancel`，然后是 `onOpenChange`，列表关闭时是 `onConfirm`，列表显示或消失之后是 `onOpen` 或 `onClose`。
@@ -259,7 +266,7 @@ fn tag_picker() -> impl IntoElement {
 ## 无障碍
 
 - 输入框对屏幕阅读器来说是一个组合框（combobox）：它的标签是 `accessibilityLabel`，值是已选条目的标题，以逗号连接，并说明列表是否展开。`disabled` 时它显示为不可用。
-- 列表是一个列表框（listbox），每一行是一个选项，以其标题命名；已选的选项为已选状态，不可选的显示为不可用。分组标题是标题。
+- 列表是一个列表框（listbox），每一行是一个选项，以其标题命名；已选的选项为已选状态，不可选的显示为不可用。分组标题是标题。`loading` 期间列表处于忙碌状态。
 - 清除按钮是一个按钮，名称来自 `clearButtonAccessibilityLabel`；它不是 Tab 的一站。触发按钮对屏幕阅读器隐藏，因为输入框已说明列表是否打开，它也不是 Tab 的一站。
 
 关于标签、角色和播报的一般说明，见[无障碍](../docs/accessibility.md)。

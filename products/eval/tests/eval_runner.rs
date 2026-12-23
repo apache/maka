@@ -437,6 +437,10 @@ async fn start_mock_provider(mode: MockMode) -> MockAiServer {
                     if call_idx == 2 {
                         let code = format!(
                             r#"
+                    const missing = await tools.Read({{ path: "missing-eval-fixture.txt" }});
+                    if (missing.kind !== "failed") {{
+                      throw new Error("Read unexpectedly succeeded");
+                    }}
                     const ml = await tools.ModelList({{ request: {{ kind: "start" }} }});
                     const backend = ml.choices.find(c => c.selection.kind === "model").selection;
                     const created = await tools.SessionCreate({{
@@ -447,30 +451,37 @@ async fn start_mock_provider(mode: MockMode) -> MockAiServer {
                     }});
                     const cid = created.session.id;
                     await tools.SessionSend({{ sessionId: cid, message: "DELEGATED_CHILD_PROMPT", onComplete: "none" }});
+                    let reads = 0;
+                    let done = false;
                     for (let i = 0; i < 100; i++) {{
+                      reads++;
                       const h = await tools.SessionRead({{ sessionId: cid, position: "start" }});
-                      if (JSON.stringify(h).includes("CHILD_DONE_TOKEN")) break;
+                      if (JSON.stringify(h).includes("CHILD_DONE_TOKEN")) {{
+                        done = true;
+                        break;
+                      }}
                       await new Promise(r => setTimeout(r, 40));
                     }}
-                    text("DELEGATION_COMPLETE:" + cid);
+                    if (!done) throw new Error("CHILD_DONE_TOKEN not observed");
+                    text("DELEGATION_COMPLETE:" + cid + ":" + reads);
                     "#,
                             serde_json::to_string(workspace_path).unwrap()
                         );
                         TurnPlan::new()
                             .push_tool_call("call_1", "exec", json!({ "code": code }))
-                            .with_usage(usage_with_cache(100, 20, Some(20)))
+                            .with_usage(usage_with_cache(100, 20, Some(20)).with_reasoning(7).with_cache_creation(3))
                             .finish(FinishReason::ToolCalls)
                     } else if msgs.contains("DELEGATED_CHILD_PROMPT")
                         && !msgs.contains("DELEGATION_COMPLETE:")
                     {
                         TurnPlan::new()
                             .push_text("CHILD_DONE_TOKEN")
-                            .with_usage(usage_with_cache(500, 100, Some(20)))
+                            .with_usage(usage_with_cache(500, 100, Some(20)).with_reasoning(13).with_cache_creation(4))
                             .finish(FinishReason::Stop)
                     } else {
                         TurnPlan::new()
                             .push_text("Parent task completed.")
-                            .with_usage(usage_with_cache(150, 30, Some(20)))
+                            .with_usage(usage_with_cache(150, 30, Some(20)).with_reasoning(5).with_cache_creation(2))
                             .finish(FinishReason::Stop)
                     }
                 }
@@ -675,18 +686,156 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
     assert!(completed["settlement"].get("outputTokens").is_none());
     assert_eq!(completed["evidence"]["stepsObserved"], 2);
 
-    let models = &completed["evidence"]["hostUsage"]["summary"]["models"];
+    let evidence = &completed["evidence"];
+    let host_usage = &evidence["hostUsage"];
+    let usage = &host_usage["summary"];
+    assert_eq!(usage["pending"], json!({"models": 0, "tools": 0}));
+    assert_eq!(usage["tools"]["calls"], 1);
+    assert_eq!(usage["tools"]["success"], 1);
+    assert_eq!(usage["tools"]["error"], 0);
+    assert_eq!(
+        usage["byTool"],
+        json!([{"name": "exec", "totals": usage["tools"]}])
+    );
+    assert_eq!(
+        usage["byModel"],
+        json!([{"modelId": "deepseek-chat", "totals": usage["models"]}])
+    );
+    assert_eq!(host_usage["nextCursor"], Value::Null);
+
+    let transcript = read_json(&transcript_path);
+    assert_eq!(transcript.as_object().unwrap().len(), 3);
+    assert!(transcript.get("through").is_some());
+    let root_session_id = transcript["sessionId"].as_str().unwrap();
+    let root_chunks: Vec<_> = transcript["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|page| page["chunks"].as_array().unwrap())
+        .collect();
+    let (cid, reads) = root_chunks
+        .iter()
+        .filter_map(|chunk| chunk["text"].as_str())
+        .find_map(|text| {
+            let (_, marker) = text.split_once("DELEGATION_COMPLETE:")?;
+            let (cid, reads) = marker.split_once(':')?;
+            let reads = reads.split(|ch: char| !ch.is_ascii_digit()).next()?;
+            Some((cid, reads.parse::<u64>().ok()?))
+        })
+        .expect("delegation completed with an observed poll count");
+    assert!(reads > 0);
+    let cell = &evidence["cellTools"];
+    assert_eq!(cell["totals"]["calls"], 4 + reads);
+    assert_eq!(cell["totals"]["success"], 3 + reads);
+    assert_eq!(cell["totals"]["error"], 1);
+    let by_tool: Vec<_> = cell["byTool"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().unwrap(),
+                tool["totals"]["calls"].as_u64().unwrap(),
+                tool["totals"]["error"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_tool,
+        [
+            ("ModelList", 1, 0),
+            ("Read", 1, 1),
+            ("SessionCreate", 1, 0),
+            ("SessionRead", reads, 0),
+            ("SessionSend", 1, 0)
+        ]
+    );
+
+    let models = &usage["models"];
+    let calls = evidence["modelCalls"].as_array().unwrap();
+    assert_eq!(calls.len(), 4);
     assert_eq!(models["calls"], 4);
     assert_eq!(models["success"], 3);
     assert_eq!(models["error"], 1);
-    assert_eq!(models["input"]["known"], 750);
-    assert_eq!(models["output"]["known"], 150);
-    assert_eq!(models["input"]["missing"], 1);
-    assert!(
-        std::fs::read_to_string(&transcript_path)
-            .unwrap()
-            .contains("DELEGATION_COMPLETE:")
+    let run_id = &evidence["execution"]["runId"];
+    let retry = &calls[0];
+    assert_eq!(retry["outcome"], "error");
+    assert_eq!(retry["sessionId"], root_session_id);
+    assert_eq!(retry["inputTokens"], Value::Null);
+    assert_eq!(retry["origin"]["link"]["run"], *run_id);
+    assert_eq!(
+        retry["origin"]["link"]["step"],
+        calls[1]["origin"]["link"]["step"]
     );
+    assert_ne!(
+        retry["origin"]["link"]["attempt"],
+        calls[1]["origin"]["link"]["attempt"]
+    );
+
+    for (call, (input, output, reasoning, cache_write)) in
+        calls[1..]
+            .iter()
+            .zip([(100, 20, 7, 3), (500, 100, 13, 4), (150, 30, 5, 2)])
+    {
+        assert_eq!(call["outcome"], "success");
+        assert_eq!(call["modelId"], "deepseek-chat");
+        assert_eq!(call["inputTokens"], input);
+        assert_eq!(call["cacheReadTokens"], 20);
+        assert_eq!(call["cacheWriteTokens"], cache_write);
+        assert_eq!(call["outputTokens"], output);
+        assert_eq!(call["reasoningTokens"], reasoning);
+        let cost = call["costUsd"].as_f64().unwrap();
+        assert!(cost.is_finite() && cost > 0.0);
+        let duration = call["durationMs"].as_f64().unwrap();
+        assert!(duration.is_finite() && duration >= 0.0);
+    }
+
+    for call in [&calls[1], &calls[3]] {
+        assert_eq!(call["sessionId"], root_session_id);
+        let link = &call["origin"]["link"];
+        assert_eq!(link["run"], *run_id);
+        assert_eq!(
+            root_chunks
+                .iter()
+                .filter(|chunk| {
+                    chunk["runId"] == link["run"]
+                        && chunk["modelPart"]["stepId"] == link["step"]
+                        && chunk["modelPart"]["attemptId"] == link["attempt"]
+                })
+                .count(),
+            1,
+            "expected one transcript model part for {link}"
+        );
+    }
+
+    let child = &calls[2];
+    assert_eq!(child["sessionId"], cid);
+    assert_ne!(child["origin"]["link"]["run"], *run_id);
+
+    for (field, counter) in [
+        ("inputTokens", "input"),
+        ("outputTokens", "output"),
+        ("cacheReadTokens", "cacheRead"),
+        ("cacheWriteTokens", "cacheWrite"),
+        ("reasoningTokens", "reasoning"),
+    ] {
+        let known = calls
+            .iter()
+            .filter_map(|call| call[field].as_u64())
+            .sum::<u64>();
+        let missing = calls.iter().filter(|call| call[field].is_null()).count();
+        assert_eq!(models[counter], json!({"known": known, "missing": missing}));
+    }
+    let duration_ms = calls
+        .iter()
+        .map(|call| call["durationMs"].as_f64().unwrap())
+        .sum::<f64>();
+    assert_eq!(models["durationMs"], duration_ms);
+    let cost_usd = calls
+        .iter()
+        .filter_map(|call| call["costUsd"].as_f64())
+        .sum::<f64>();
+    assert!((cost_usd - models["cost"]["knownUsd"].as_f64().unwrap()).abs() < 1e-12);
 
     assert_eq!(env.host_run_dirs().len(), 1);
     assert_eq!(env.retire_live_hosts().await, 1);
@@ -706,6 +855,10 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
     assert_eq!(summary["reward"], 0.0);
     assert_eq!(summary["guest"]["status"], "completed");
     assert_eq!(summary["guest"]["usage"]["models"]["input"]["known"], 750);
+    assert_eq!(summary["guest"]["usage"]["byTool"], usage["byTool"]);
+    assert_eq!(summary["guest"]["usage"]["byModel"], usage["byModel"]);
+    assert_eq!(summary["guest"]["cellTools"], *cell);
+    assert_eq!(summary["guest"]["modelCalls"], evidence["modelCalls"]);
     let known_usd = summary["guest"]["usage"]["models"]["cost"]["knownUsd"]
         .as_f64()
         .unwrap();
@@ -739,6 +892,26 @@ async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_vali
         stopped["evidence"]["hostUsage"]["summary"]["models"]["input"]["known"],
         80
     );
+    let stopped_summary_usage = &stopped["evidence"]["hostUsage"]["summary"];
+    let calls = stopped["evidence"]["modelCalls"].as_array().unwrap();
+    let settled_calls = stopped_summary_usage["models"]["calls"].as_u64().unwrap();
+    let pending_models = stopped_summary_usage["pending"]["models"].as_u64().unwrap();
+    assert_eq!(calls.len() as u64, settled_calls);
+    assert_eq!(settled_calls + pending_models, 2);
+    assert_eq!(calls[0]["outcome"], "success");
+    assert_eq!(calls[0]["inputTokens"], 80);
+    assert_eq!(calls[0]["cacheReadTokens"], 20);
+    assert_eq!(calls[0]["outputTokens"], 20);
+    match calls.as_slice() {
+        [_] => assert_eq!(pending_models, 1),
+        [_, aborted] => {
+            assert_eq!(aborted["outcome"], "aborted");
+            assert_eq!(aborted["inputTokens"], Value::Null);
+            let duration_ms = aborted["durationMs"].as_f64().unwrap();
+            assert!(duration_ms.is_finite() && duration_ms >= 0.0);
+        }
+        _ => panic!("expected one or two model calls"),
+    }
     assert!(env.host_run_dirs().is_empty());
     assert_eq!(env.retire_live_hosts().await, 0);
 
@@ -758,6 +931,10 @@ async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_vali
     assert_eq!(stopped_summary["guest"]["status"], "subjectStopped");
     assert_eq!(stopped_summary["guest"]["metering"], "lower_bound");
     assert_eq!(stopped_summary["guest"]["costUsd"], Value::Null);
+    assert_eq!(
+        stopped_summary["guest"]["modelCalls"],
+        stopped["evidence"]["modelCalls"]
+    );
 }
 
 #[test]
@@ -780,6 +957,9 @@ fn run_command_persists_summary_and_surfaces_root_cause_on_infra_failure() {
         None,
         &json!({
             "verifier_result": Value::Null,
+            "agent_setup": {"started_at": "2026-12-20T00:00:00Z", "finished_at": "2026-12-20T00:00:01.250Z"},
+            "agent_execution": {"started_at": "2026-12-20T00:00:02Z", "finished_at": "2026-12-20T00:00:04.500Z"},
+            "verifier": {"started_at": "2026-12-20T00:00:05Z", "finished_at": "2026-12-20T00:00:05.500Z"},
             "exception_info": { "exception_type": "MakaInfraError", "message": "guest-run exited with 1" },
         }),
         1,
@@ -790,6 +970,9 @@ fn run_command_persists_summary_and_surfaces_root_cause_on_infra_failure() {
     ));
     assert!(summary_path.is_file());
     let summary = read_json(&summary_path);
+    assert_eq!(summary["agentSetupMs"], 1250);
+    assert_eq!(summary["agentExecutionMs"], 2500);
+    assert_eq!(summary["verifierMs"], 500);
     assert_eq!(summary["guest"]["status"], "infraFailed");
     assert!(summary["guest"].get("usage").is_none());
     assert!(summary["guest"].get("metering").is_none());
@@ -824,6 +1007,18 @@ fn run_cli_config_contract_and_corrupt_guest_result() {
     );
     assert_eq!(task_budget_cfg["agents"][0]["override_timeout_sec"], 40.5);
     assert_eq!(task_budget_cfg["agents"][0]["kwargs"]["timeout_ms"], 10_500);
+    let init_compose = task_budget_summary
+        .parent()
+        .unwrap()
+        .join("harbor-init-compose.yaml");
+    assert_eq!(
+        task_budget_cfg["environment"]["extra_docker_compose"],
+        json!([init_compose])
+    );
+    assert_eq!(
+        std::fs::read_to_string(init_compose).unwrap(),
+        "services:\n  main:\n    init: true\n"
+    );
 
     let (explicit_out, explicit_summary_path) = env.run_harbor_with_args(
         Some(&task_frac),
@@ -979,12 +1174,22 @@ async fn guest_run_forwards_thinking_level_and_settles_complete_metering() {
         String::from_utf8_lossy(&clean_out.stderr)
     );
     let clean_summary = read_json(&clean_summary_path);
+    assert!(clean_summary.get("trajectoryPath").is_none());
+    assert_eq!(clean_summary["guest"]["toolScope"], "provider");
     assert_eq!(clean_summary["reward"], 1.0);
     assert_eq!(clean_summary["guest"]["metering"], "complete");
     assert_eq!(
         clean_summary["guest"]["costUsd"].as_f64().unwrap(),
         known_usd
     );
+
+    let trial = json!({
+        "verifier_result": {"rewards": {"reward": 1.0}}, "reward_valid": false, "exception_info": null
+    });
+    let (rejected, path) = env.run_harbor(Some(&ok_res_path), Some(&ok_transcript_path), &trial, 0);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("reward_valid=false"));
+    assert_eq!(read_json(&path).get("reward"), Some(&Value::Null));
 }
 
 #[tokio::test]
@@ -1072,16 +1277,231 @@ async fn guest_run_provider_401_fails_as_infra_and_retires_host() {
     let env = IsolatedEnv::new(true);
     let mock_server = start_mock_provider(MockMode::Unauthorized401).await;
 
-    let (status, stderr, guest_json, _, _) = env
+    let (status, stderr, guest_json, res_path, _) = env
         .run_guest_live_status(&mock_server.base_url(), None, None)
         .await;
     assert!(!status.success());
     assert!(stderr.contains("401"), "unexpected stderr: {stderr}");
     let infra = &guest_json["infraFailed"];
     assert!(infra.is_object());
-    assert!(infra["infraError"].as_str().unwrap().contains("401"));
+    let infra_error = infra["infraError"].as_str().unwrap();
+    assert!(infra_error.contains("401"));
+    assert!(!infra_error.contains("Host startup ready"), "{infra_error}");
     assert_eq!(infra["evidence"]["execution"]["state"]["kind"], "failed");
     assert!(infra.get("settlement").is_none());
+    let host_stderr = std::fs::read(res_path.parent().unwrap().join("host.stderr.log"))
+        .expect("abnormal session exit must persist host.stderr.log");
+    assert!(!host_stderr.is_empty());
+
+    let blocked_artifacts = env.tmp.join("artifacts-transcript-dir");
+    std::fs::create_dir_all(blocked_artifacts.join("transcript.json")).unwrap();
+    let blocked_req = env.tmp.join("req-transcript-dir.json");
+    let blocked_res = blocked_artifacts.join("guest-result.json");
+    std::fs::write(
+        &blocked_req,
+        serde_json::to_vec(&json!({
+            "instruction": "Execute evaluation task.",
+            "artifactsDir": blocked_artifacts,
+            "baseUrl": mock_server.base_url(),
+            "apiKey": "sk-eval-key",
+            "provider": "deepseek",
+            "modelId": "deepseek-chat",
+            "sandboxMode": "danger-full-access",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut cmd = env.eval_command();
+    cmd.current_dir(&env.workspace)
+        .args(["guest-run", "--request-file"])
+        .arg(&blocked_req)
+        .arg("--result-file")
+        .arg(&blocked_res);
+    let out = tokio::task::spawn_blocking(move || cmd.output().expect("run guest-run"))
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    let blocked_err = read_json(&blocked_res)["infraFailed"]["infraError"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        blocked_err.contains("failed to write transcript"),
+        "{blocked_err}"
+    );
+    assert!(!blocked_err.contains("Host startup ready"), "{blocked_err}");
+    assert!(
+        !std::fs::read(blocked_artifacts.join("host.stderr.log"))
+            .unwrap()
+            .is_empty()
+    );
+
     assert!(env.host_run_dirs().is_empty());
     assert_eq!(env.retire_live_hosts().await, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_run_recovers_host_stderr_and_real_exit_status_on_cold_start_failures() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct ControlDirCleanup(Vec<PathBuf>);
+    impl Drop for ControlDirCleanup {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    let env = IsolatedEnv::new(false);
+    let namespaces = maka_event_log::root::RootNamespaces::for_current_account()
+        .expect("resolve account namespaces");
+    let fake_maka = env.bundle.join("maka");
+    let diagnostic_prefix = env.tmp.join("diagnostic-prefix");
+    let excerpt_marker = b"EXCERPT_TRUNCATED_MARKER\n";
+    let mut prefix = vec![0xff; 34 * 1024];
+    prefix.extend_from_slice(excerpt_marker);
+    prefix.extend_from_slice(&vec![0xff; 6 * 1024]);
+    std::fs::write(&diagnostic_prefix, &prefix).unwrap();
+
+    std::fs::write(
+        &fake_maka,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = "host" ] && [ "$2" = "init" ]; then
+  cat >/dev/null
+  printf '{"rootId":"%s"}\n' "$TEST_ROOT_ID"
+  exit 0
+fi
+[ "$1" = "host" ] && [ "$2" = "serve" ] || exit 1
+if [ "$TEST_FAILURE" = "pre_capture_exit7" ]; then
+  printf 'early root open failure\n' >&2
+  exit 7
+fi
+umask 077
+mkdir -p "$TEST_CONTROL_DIR"
+log="$TEST_CONTROL_DIR/host.stderr.log"
+printf 'Host diagnostics: %s\n' "$log" >&2
+exec 2>>"$log"
+[ "$TEST_FAILURE" = "exit42" ] && cat "$TEST_DIAGNOSTIC_PREFIX" >&2
+printf 'FATAL: cold start fault (%s)\n' "$TEST_FAILURE" >&2
+case "$TEST_FAILURE" in
+  exit42)
+    sleep 30 </dev/null >/dev/null 2>&1 &
+    printf '%s' "$!" >"$TEST_PID_FILE"
+    exit 42
+    ;;
+  sigkill) kill -9 $$ ;;
+  hang)
+    printf '%s' "$$" >"$TEST_PID_FILE"
+    exec sleep 30
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_maka, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sigkill_status = format!("signal {}", libc::SIGKILL);
+    let mut cleanup = ControlDirCleanup(Vec::new());
+    for (mode, expected_status, expect_runner_kill, check_pid) in [
+        ("exit42", "exit code 42", false, true),
+        ("sigkill", sigkill_status.as_str(), false, false),
+        ("hang", sigkill_status.as_str(), true, true),
+        ("pre_capture_exit7", "exit code 7", false, false),
+    ] {
+        let root_id = format!(
+            "{:032x}{:032x}",
+            uuid::Uuid::new_v4().as_u128(),
+            uuid::Uuid::new_v4().as_u128()
+        );
+        let control_dir = namespaces.control.join(&root_id);
+        cleanup.0.push(control_dir.clone());
+        let artifacts = env.tmp.join(format!("cold-start-{mode}"));
+        let req_path = env.tmp.join(format!("cold-req-{mode}.json"));
+        let res_path = artifacts.join("guest-result.json");
+        let pid_file = env.tmp.join(format!("live-{mode}.pid"));
+        std::fs::write(
+            &req_path,
+            serde_json::to_vec(&json!({
+                "instruction": "noop",
+                "artifactsDir": artifacts,
+                "baseUrl": "http://127.0.0.1:9",
+                "apiKey": "sk-test",
+                "provider": "deepseek",
+                "modelId": "deepseek-chat",
+                "sandboxMode": "danger-full-access",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut cmd = env.eval_command();
+        cmd.current_dir(&env.workspace)
+            .env("TEST_ROOT_ID", root_id)
+            .env("TEST_FAILURE", mode)
+            .env("TEST_CONTROL_DIR", control_dir)
+            .env("TEST_DIAGNOSTIC_PREFIX", &diagnostic_prefix)
+            .env("TEST_PID_FILE", &pid_file)
+            .args(["guest-run", "--request-file"])
+            .arg(&req_path)
+            .arg("--result-file")
+            .arg(&res_path);
+        if mode == "hang" {
+            cmd.args(["--timeout-ms", "1500"]);
+        }
+        let out = cmd.output().expect("run guest-run");
+        assert!(!out.status.success(), "mode={mode}");
+        assert!(!req_path.exists(), "mode={mode}");
+
+        let guest = read_json(&res_path);
+        let err = guest["infraFailed"]["infraError"].as_str().unwrap();
+        assert!(err.contains(expected_status), "mode={mode}: {err}");
+        assert!(
+            !err.contains("process group exit is unconfirmed"),
+            "mode={mode}: {err}"
+        );
+        assert_eq!(
+            err.contains("sent SIGKILL to process group"),
+            expect_runner_kill,
+            "mode={mode}: {err}"
+        );
+
+        let persisted_stderr = artifacts.join("host.stderr.log");
+        if mode == "pre_capture_exit7" {
+            assert!(err.contains("early root open failure"), "{err}");
+            assert!(!persisted_stderr.exists());
+            continue;
+        }
+
+        let fatal = format!("FATAL: cold start fault ({mode})");
+        assert!(err.contains(&fatal), "mode={mode}: {err}");
+        assert!(!err.contains("Host diagnostics:"), "mode={mode}: {err}");
+        assert!(
+            !err.contains("EXCERPT_TRUNCATED_MARKER"),
+            "mode={mode}: {err}"
+        );
+
+        let persisted = std::fs::read(&persisted_stderr).unwrap();
+        let tail_line = format!("{fatal}\n");
+        assert!(persisted.ends_with(tail_line.as_bytes()), "mode={mode}");
+        if mode == "exit42" {
+            assert_eq!(persisted.len(), 32 * 1024);
+            assert!(
+                persisted
+                    .windows(excerpt_marker.len())
+                    .any(|w| w == excerpt_marker)
+            );
+        }
+        if check_pid {
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+            // SAFETY: signal 0 probes PID existence without sending a signal.
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "mode={mode}");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+    }
 }

@@ -1046,12 +1046,12 @@ impl ExternalPorts for DriverExecutor {
             } else {
                 content
             };
-            let unresolved = self.access.missing_tool_returns(&self.state).await?;
+            let unresolved = self.access.recent_missing_tool_returns(&self.state).await?;
             if !unresolved.is_empty() {
                 let note = super::external_recovery::context(
                     &self.state,
                     &view.spec.session_id,
-                    unresolved,
+                    &unresolved,
                 )
                 .await?;
                 content.text.push_str("\n\n");

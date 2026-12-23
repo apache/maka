@@ -19,7 +19,7 @@
 
 import { currentLocale, tr } from './locale';
 import { formatDuration } from './duration';
-import type { ActivityPresentation } from './toolActivityPresentation';
+import type { ActivityFieldContext, ActivityPresentation } from './toolActivityPresentation';
 import { scriptReply } from './scriptReply';
 import { record, toolResult, type ToolSection } from './toolCards';
 
@@ -188,82 +188,458 @@ function scheduledTime(value: unknown, timezone?: string): string | null {
   }
 }
 
-function scheduleArguments(value: unknown): ToolSection[] | null {
-  const request = record(record(value)?.request);
-  switch (request?.mode) {
-    case 'list':
-    case 'get':
-    case 'pause':
-    case 'resume':
-    case 'delete':
-      return [];
-    case 'test_script':
-      return section(tr('Script condition'), request.source);
-    case 'create':
-    case 'update': {
-      const timezone = typeof request.timezone === 'string' ? request.timezone : undefined;
-      const schedule = record(request.schedule);
-      const time = scheduledTime(
-        schedule?.runAt ?? schedule?.startAt ?? schedule?.anchorAt,
-        timezone,
-      );
-      const recurrence =
-        schedule?.recurrence === 'daily'
-          ? tr('Daily schedule')
-          : schedule?.recurrence === 'weekly'
-            ? tr('Weekly schedule')
-            : schedule?.recurrence === 'monthly'
-              ? tr('Monthly schedule')
-              : null;
-      return [
-        ...section(tr('Task instructions'), request.intentBody),
-        ...section(tr('Scheduled start'), time),
-        ...section(tr('Schedule time zone'), timezone),
-        ...(typeof schedule?.everySeconds === 'number'
-          ? [
-              {
-                label: tr('Schedule frequency'),
-                text: tr('Runs every {interval}', {
-                  interval: formatDuration(schedule.everySeconds * 1000),
-                }),
-              },
-            ]
-          : section(tr('Schedule frequency'), recurrence)),
-        ...section(tr('Cron expression'), schedule?.expression),
-        ...section(tr('Script condition'), schedule?.source),
-      ];
+function formatJsonBlock(value: unknown): string | null {
+  try {
+    const compact = JSON.stringify(value);
+    if (typeof compact !== 'string') return null;
+    return compact.length <= 72 ? compact : JSON.stringify(value, null, 2);
+  } catch {
+    return null;
+  }
+}
+
+function scheduleStatusLabel(status: unknown): string {
+  switch (status) {
+    case 'completed':
+      return tr('Completed');
+    case 'expired':
+      return tr('Schedule expired');
+    case 'active':
+      return tr('Schedule active');
+    default:
+      return tr('Schedule paused');
+  }
+}
+
+function formatScheduleExpression(
+  schedule: Record<string, unknown> | null | undefined,
+  timezone?: string,
+): string | null {
+  if (!schedule) return null;
+  switch (schedule.kind) {
+    case 'once': {
+      const at = scheduledTime(schedule.runAt, timezone);
+      return at ? tr('Once · {time}', { time: at }) : null;
+    }
+    case 'interval': {
+      if (typeof schedule.everySeconds !== 'number') return null;
+      const base = tr('Runs every {interval}', {
+        interval: formatDuration(schedule.everySeconds * 1000),
+      });
+      return schedule.cadence === 'after_completion' ? `${base} · ${tr('After completion')}` : base;
+    }
+    case 'calendar':
+      return schedule.recurrence === 'daily'
+        ? tr('Daily schedule')
+        : schedule.recurrence === 'weekly'
+          ? tr('Weekly schedule')
+          : schedule.recurrence === 'monthly'
+            ? tr('Monthly schedule')
+            : null;
+    case 'cron':
+      return typeof schedule.expression === 'string' && schedule.expression.trim()
+        ? `Cron · ${schedule.expression.trim()}`
+        : null;
+    case 'script': {
+      const seconds = typeof schedule.everySeconds === 'number' ? schedule.everySeconds : 60;
+      return tr('Script · {interval}', {
+        interval: formatDuration(seconds * 1000),
+      });
     }
     default:
       return null;
   }
 }
 
+function formatScheduleDelivery(
+  effect: unknown,
+  delivery?: unknown,
+  workerTools?: unknown,
+): string | null {
+  if (typeof effect === 'string') {
+    if (effect === 'agent_run') return tr('Start a new conversation');
+    if (effect === 'discovery') {
+      return workerTools === 'read_only'
+        ? `${tr('Proactive discovery')} · ${tr('Read-only')}`
+        : tr('Proactive discovery');
+    }
+    if (effect === 'session') {
+      return delivery === 'followup'
+        ? `${tr('Run in target conversation')} · ${tr('Wait for the next turn')}`
+        : delivery === 'steering'
+          ? `${tr('Run in target conversation')} · ${tr('Steer current turn')}`
+          : tr('Run in target conversation');
+    }
+  }
+  const obj = record(effect);
+  if (obj && typeof obj.kind === 'string') {
+    if (obj.kind === 'agent_run') return tr('Start a new conversation');
+    if (obj.kind === 'executor_session') return tr('Run in target conversation');
+    if (obj.kind === 'session') {
+      return `${tr('Run in target conversation')} · ${tr(
+        obj.delivery === 'followup' ? 'Wait for the next turn' : 'Steer current turn',
+      )}`;
+    }
+    if (obj.kind === 'discovery') {
+      return obj.workerTools === 'read_only'
+        ? `${tr('Proactive discovery')} · ${tr('Read-only')}`
+        : tr('Proactive discovery');
+    }
+  }
+  if (delivery === 'followup') return tr('Wait for the next turn');
+  if (delivery === 'steering') return tr('Steer current turn');
+  return null;
+}
+
+function scheduleArguments(
+  value: unknown,
+  { returned }: ActivityFieldContext,
+): ToolSection[] | null {
+  const request = record(record(value)?.request);
+  switch (request?.mode) {
+    case 'list':
+      return !returned && typeof request.after === 'string' && request.after.trim()
+        ? [{ label: tr('Cursor'), text: request.after, style: 'code' }]
+        : [];
+    case 'get':
+    case 'pause':
+    case 'resume':
+    case 'delete': {
+      if (returned) return [];
+      const rows: ToolSection[] = [];
+      if (typeof request.taskId === 'string' && request.taskId.trim()) {
+        rows.push({ label: tr('Task ID'), text: request.taskId, style: 'code' });
+      }
+      if (typeof request.revision === 'number') {
+        rows.push({
+          label: tr('Status'),
+          text: tr('Revision {rev}', { rev: String(request.revision) }),
+        });
+      }
+      return rows;
+    }
+    case 'test_script': {
+      const rows: ToolSection[] = [];
+      if (typeof request.source === 'string' && request.source.trim()) {
+        rows.push({
+          label: tr('Script condition'),
+          text: request.source,
+          style: 'code',
+          fold: true,
+        });
+      }
+      if (request.state !== undefined && request.state !== null) {
+        const formatted = formatJsonBlock(request.state);
+        if (formatted) {
+          rows.push({
+            label: tr('Input state'),
+            text: formatted,
+            style: 'code',
+            fold: true,
+          });
+        }
+      }
+      return rows;
+    }
+    case 'create':
+    case 'update': {
+      const timezone = typeof request.timezone === 'string' ? request.timezone : undefined;
+      const schedule = record(request.schedule);
+      const expr = formatScheduleExpression(schedule, timezone);
+      const startAt =
+        schedule?.kind === 'once'
+          ? null
+          : scheduledTime(schedule?.startAt ?? schedule?.anchorAt, timezone);
+      const scheduleLines: string[] = [];
+      const primary = [expr, timezone].filter(Boolean).join(' · ');
+      if (primary) scheduleLines.push(primary);
+      if (startAt) scheduleLines.push(`${tr('Scheduled start')}: ${startAt}`);
+      if (request.misfire === 'latest') {
+        scheduleLines.push(`${tr('When a run is missed')}: ${tr('Run latest once')}`);
+      } else if (request.misfire === 'skip' && request.mode === 'update') {
+        scheduleLines.push(`${tr('When a run is missed')}: ${tr('Skip missed runs')}`);
+      }
+      if (typeof request.maxFires === 'number') {
+        scheduleLines.push(`${tr('Maximum runs')}: ${request.maxFires}`);
+      } else if (
+        request.mode === 'update' &&
+        Object.hasOwn(request, 'maxFires') &&
+        request.maxFires === null
+      ) {
+        scheduleLines.push(`${tr('Maximum runs')}: ${tr('Cleared')}`);
+      }
+      if (typeof request.expiresAt === 'number') {
+        const exp = scheduledTime(request.expiresAt, timezone);
+        if (exp) scheduleLines.push(`${tr('Expires on')}: ${exp}`);
+      } else if (
+        request.mode === 'update' &&
+        Object.hasOwn(request, 'expiresAt') &&
+        request.expiresAt === null
+      ) {
+        scheduleLines.push(`${tr('Expires on')}: ${tr('Cleared')}`);
+      }
+
+      const delivery = formatScheduleDelivery(
+        request.effect,
+        request.delivery,
+        request.workerTools,
+      );
+      const rows: ToolSection[] = [];
+      if (request.mode === 'update' && !returned && typeof request.taskId === 'string') {
+        rows.push({ label: tr('Task ID'), text: request.taskId, style: 'code' });
+      }
+      rows.push(...section(tr('Task instructions'), request.intentBody));
+      if (scheduleLines.length) {
+        rows.push({ label: tr('Schedule'), text: scheduleLines.join('\n') });
+      }
+      if (delivery) rows.push({ label: tr('Delivery'), text: delivery });
+      if (typeof schedule?.source === 'string' && schedule.source.trim()) {
+        rows.push({
+          label: tr('Script condition'),
+          text: schedule.source,
+          style: 'code',
+          fold: true,
+        });
+      }
+      return rows;
+    }
+    default:
+      return null;
+  }
+}
+
+function scheduledTestScriptResult(result: Record<string, unknown>): ToolSection[] {
+  const ok = result.ok === true;
+  const triggered = result.triggered === true;
+  const duration =
+    typeof result.durationMs === 'number'
+      ? formatDuration(result.durationMs, 'milliseconds')
+      : null;
+  const statusText = [
+    ok
+      ? triggered
+        ? tr('Script test matched')
+        : tr('Script test not matched')
+      : tr('Script reported an error'),
+    duration,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const rows: ToolSection[] = [
+    {
+      label: tr('Status'),
+      text: statusText,
+      ...(ok ? (triggered ? { tone: 'added' as const } : {}) : { tone: 'error' as const }),
+    },
+  ];
+  if (typeof result.error === 'string' && result.error.trim()) {
+    rows.push({ label: tr('Error'), text: result.error, tone: 'error' });
+  }
+  rows.push(...section(tr('Summary'), result.summary));
+  if (typeof result.dedupeKey === 'string' && result.dedupeKey.trim()) {
+    rows.push({ label: tr('Dedupe key'), text: result.dedupeKey, style: 'code' });
+  }
+  if (result.data !== undefined) {
+    const formatted = formatJsonBlock(result.data);
+    if (formatted) {
+      rows.push({ label: tr('Data'), text: formatted, style: 'code', fold: true });
+    }
+  }
+  if (Object.hasOwn(result, 'state')) {
+    if (result.state === null) {
+      rows.push({ label: tr('Script state'), text: tr('Cleared') });
+    } else {
+      const formatted = formatJsonBlock(result.state);
+      if (formatted) {
+        rows.push({ label: tr('Script state'), text: formatted, style: 'code', fold: true });
+      }
+    }
+  }
+  if (typeof result.stdout === 'string' && result.stdout.trim()) {
+    rows.push({ label: tr('Stdout'), text: result.stdout, style: 'code', fold: true });
+  }
+  if (typeof result.stderr === 'string' && result.stderr.trim()) {
+    rows.push({
+      label: tr('Stderr'),
+      text: result.stderr,
+      style: 'code',
+      tone: 'warning',
+      fold: true,
+    });
+  }
+  return rows;
+}
+
+function scheduledDetailResult(
+  result: Record<string, unknown>,
+  task: Record<string, unknown>,
+): ToolSection[] {
+  const timezone = typeof result.timezone === 'string' ? result.timezone : undefined;
+  const schedule = record(task.schedule);
+  const investigation = record(result.investigation);
+  const phase =
+    investigation?.phase === 'investigating'
+      ? tr('Discovery investigating')
+      : investigation?.phase === 'delivering'
+        ? tr('Delivering message')
+        : investigation?.phase === 'stopping'
+          ? tr('Discovery stopping')
+          : null;
+  const meta = [
+    scheduleStatusLabel(task.status),
+    typeof result.revision === 'number'
+      ? tr('Revision {rev}', { rev: String(result.revision) })
+      : null,
+    result.approved === false ? tr('Waiting for approval') : null,
+    typeof result.pendingFire === 'string' ? tr('Automation is delivering a message') : null,
+    phase,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const rows: ToolSection[] = [
+    {
+      label: tr('Task'),
+      text: [typeof task.title === 'string' ? task.title : '', meta].filter(Boolean).join('\n'),
+    },
+  ];
+
+  const scheduleLines: string[] = [];
+  const expr = formatScheduleExpression(schedule, timezone);
+  const primary = [expr, timezone].filter(Boolean).join(' · ');
+  if (primary) scheduleLines.push(primary);
+  if (result.misfire === 'latest') {
+    scheduleLines.push(`${tr('When a run is missed')}: ${tr('Run latest once')}`);
+  }
+  const next = scheduledTime(task.nextFireAt, timezone);
+  if (next) scheduleLines.push(tr('Schedule next run {time}', { time: next }));
+  const last = scheduledTime(task.lastFireAt, timezone);
+  if (last) scheduleLines.push(tr('Schedule last run {time}', { time: last }));
+  if (typeof task.fireCount === 'number') {
+    const runsText =
+      typeof task.maxFires === 'number'
+        ? `${task.fireCount} / ${task.maxFires}`
+        : String(task.fireCount);
+    if (task.fireCount > 0 || typeof task.maxFires === 'number') {
+      scheduleLines.push(`${tr('Runs')}: ${runsText}`);
+    }
+  }
+  const expires = scheduledTime(task.expiresAt, timezone);
+  if (expires) scheduleLines.push(`${tr('Expires on')}: ${expires}`);
+  if (scheduleLines.length) {
+    rows.push({ label: tr('Schedule'), text: scheduleLines.join('\n') });
+  }
+
+  const delivery = formatScheduleDelivery(task.effect);
+  if (delivery) rows.push({ label: tr('Delivery'), text: delivery });
+
+  rows.push(...section(tr('Task instructions'), record(task.intent)?.body));
+
+  if (typeof schedule?.source === 'string' && schedule.source.trim()) {
+    rows.push({
+      label: tr('Script condition'),
+      text: schedule.source,
+      style: 'code',
+      fold: true,
+    });
+  }
+
+  if (typeof task.lastError === 'string' && task.lastError.trim()) {
+    const streak =
+      typeof result.consecutiveErrors === 'number' && result.consecutiveErrors > 1
+        ? tr('Consecutive errors: {count}', { count: result.consecutiveErrors })
+        : null;
+    rows.push({
+      label: tr('Last error'),
+      text: [task.lastError, streak].filter(Boolean).join('\n'),
+      tone: 'error',
+    });
+  }
+
+  if (result.scriptState !== undefined && result.scriptState !== null) {
+    const formatted = formatJsonBlock(result.scriptState);
+    if (formatted) {
+      rows.push({ label: tr('Script state'), text: formatted, style: 'code', fold: true });
+    }
+  }
+  if (typeof result.lastDedupeKey === 'string' && result.lastDedupeKey.trim()) {
+    rows.push({ label: tr('Dedupe key'), text: result.lastDedupeKey, style: 'code' });
+  }
+
+  if (Array.isArray(task.runs) && task.runs.length > 0) {
+    const runLines = task.runs.flatMap((item) => {
+      const run = record(item);
+      if (!run) return [];
+      const at = scheduledTime(run.at, timezone);
+      const outcome =
+        run.outcome === 'failed'
+          ? tr('Run failed')
+          : run.outcome === 'blocked'
+            ? tr('Run blocked')
+            : tr('Run succeeded');
+      const msg = typeof run.message === 'string' && run.message.trim() ? run.message.trim() : null;
+      return [[at, outcome, msg].filter(Boolean).join(' · ')];
+    });
+    if (runLines.length) {
+      rows.push({ label: tr('Recent runs'), text: runLines.join('\n') });
+    }
+  }
+
+  return rows;
+}
+
 function scheduledResult(value: unknown): ToolSection[] | null {
   const result = record(value);
   if (!result) return null;
-  if (typeof result.taskId === 'string' && typeof result.revision === 'number')
-    return [{ label: tr('Manage scheduled tasks'), text: tr('Schedule change saved') }];
+  if (typeof result.ok === 'boolean' && typeof result.durationMs === 'number') {
+    return scheduledTestScriptResult(result);
+  }
+  const detailTask = record(result.task);
+  if (detailTask && typeof detailTask.id === 'string' && typeof detailTask.title === 'string') {
+    return scheduledDetailResult(result, detailTask);
+  }
+  if (typeof result.taskId === 'string' && typeof result.revision === 'number') {
+    const awaitingApproval = result.approved === false;
+    const summary = [
+      tr('Schedule change saved'),
+      awaitingApproval ? tr('Waiting for approval') : null,
+      tr('Revision {rev}', { rev: String(result.revision) }),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    return [
+      {
+        label: tr('Status'),
+        text: summary,
+        tone: awaitingApproval ? 'warning' : 'added',
+      },
+      { label: tr('Task ID'), text: result.taskId, style: 'code' },
+    ];
+  }
   if (!Array.isArray(result.tasks)) return null;
   const tasks: ToolSection[] = [];
   for (const item of result.tasks) {
     const task = record(item);
     if (!task || typeof task.title !== 'string') return null;
-    const status =
-      task.status === 'completed'
-        ? tr('Completed')
-        : task.status === 'expired'
-          ? tr('Schedule expired')
-          : task.status === 'active'
-            ? tr('Schedule active')
-            : tr('Schedule paused');
-    const next = scheduledTime(task.nextFireAt);
-    const note = typeof task.lastError === 'string' ? task.lastError : null;
+    const timezone = typeof task.timezone === 'string' ? task.timezone : undefined;
+    const status = [
+      scheduleStatusLabel(task.status),
+      formatScheduleExpression(record(task.schedule), timezone),
+      typeof task.fireCount === 'number' && task.fireCount > 0
+        ? `${tr('Runs')}: ${task.fireCount}`
+        : null,
+      task.approved === false ? tr('Waiting for approval') : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const next = scheduledTime(task.nextFireAt, timezone);
+    const note =
+      typeof task.lastError === 'string' && task.lastError.trim() ? task.lastError : null;
     tasks.push({
       label: task.title,
       text: [status, next && tr('Schedule next run {time}', { time: next }), note]
         .filter(Boolean)
         .join('\n'),
-      ...(note ? { tone: 'warning' } : {}),
+      ...(note || task.approved === false ? { tone: 'warning' as const } : {}),
     });
   }
   if (typeof result.nextCursor === 'string')

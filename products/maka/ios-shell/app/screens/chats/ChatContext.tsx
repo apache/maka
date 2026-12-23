@@ -31,12 +31,12 @@ import {
 import { MenuButton } from 'nsh/base';
 import { hostStatusKind, hostStatusText } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
-import { tr } from '../../locale';
+import { formatCount, tr } from '../../locale';
 import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon, StatusDot } from '../../ui';
 
 export type ContextPin = {
-  id: 'goal' | 'family' | 'sides';
+  id: 'goal' | 'family' | 'sides' | `child:${string}`;
   title: string;
   detail: string;
   zoomSource?: string;
@@ -55,21 +55,18 @@ export function ChatContext(props: {
   active: boolean;
   folded: boolean;
   status: string | null;
-  selected?: ContextPin['id'];
+  page: number;
   onSelect: (id: ContextPin['id']) => void;
   onOpen: (id: string) => void;
 }) {
   const height = () => contextPageHeight(props.folded);
   const multiple = () => props.pins.length > 1;
-  const page = () =>
-    Math.max(
-      0,
-      props.pins.findIndex((pin) => pin.id === props.selected),
-    );
+  const needsCount = (id: ContextPin['id']) => id === 'goal' || id === 'sides';
+  const thumbHeight = () => Math.max(3, (height() - 16) / props.pins.length);
   let pages: ScrollRef | undefined;
   const select = (index: number) => {
     const pin = props.pins[index];
-    if (!pin || index === page()) return false;
+    if (!pin || index === props.page) return false;
     props.onSelect(pin.id);
     hapticSelection();
     return true;
@@ -84,7 +81,7 @@ export function ChatContext(props: {
   const layout = () => [height(), ...props.pins.map((pin) => pin.id)].join(':');
   return (
     <View
-      sharedElement={props.pins[page()]?.zoomSource}
+      sharedElement={props.pins[props.page]?.zoomSource}
       style={{
         ...glassSurfaceStyle(spacing.panelRadius),
         width: '100%',
@@ -95,22 +92,29 @@ export function ChatContext(props: {
         paddingRight: multiple() ? 0 : 14,
       }}
     >
-      <View accessibilityElementsHidden style={{ height: height() - 16, width: 3, gap: 2 }}>
-        <Each of={props.pins} key={(pin) => pin.id}>
-          {(_, index) => (
-            <View
-              style={{
-                flex: 1,
-                borderRadius: 2,
-                backgroundColor: token(page() === index() ? 'glass-accent' : 'glass-slider-track'),
-              }}
-            />
-          )}
-        </Each>
+      <View
+        accessibilityElementsHidden
+        style={{
+          height: height() - 16,
+          width: 3,
+          borderRadius: 2,
+          backgroundColor: token('glass-slider-track'),
+        }}
+      >
+        <View
+          style={{
+            height: thumbHeight(),
+            marginTop: multiple()
+              ? ((height() - 16 - thumbHeight()) * props.page) / (props.pins.length - 1)
+              : 0,
+            borderRadius: 2,
+            backgroundColor: token('glass-accent'),
+          }}
+        />
       </View>
       <Each of={[layout()]} key={(key) => key}>
         {() => {
-          const initialOffset = { y: page() * height() };
+          const initialOffset = { y: props.page * height() };
           let userScroll = false;
           return (
             <Scroll
@@ -139,13 +143,13 @@ export function ChatContext(props: {
                     accessibilityLabel={[
                       pin().title,
                       pin().detail,
-                      ...(pin().id !== 'family' && props.working
+                      ...(needsCount(pin().id) && props.working
                         ? [tr('Subagents'), tr('{count} running', { count: props.working })]
                         : []),
                       ...(props.status && props.status !== hostStatusText(props.rootId)
                         ? [props.status]
                         : []),
-                      props.subtitle,
+                      ...(props.subtitle ? [props.subtitle] : []),
                       hostStatusText(props.rootId),
                     ].join(' · ')}
                     onPress={() => open(pin().id)}
@@ -180,7 +184,9 @@ export function ChatContext(props: {
                           minWidth: 0,
                         }}
                       >
-                        {props.status ?? (props.folded ? pin().detail : props.subtitle)}
+                        {props.folded && pin().id.startsWith('child:')
+                          ? pin().detail
+                          : (props.status ?? (props.folded ? pin().detail : props.subtitle))}
                       </Text>
                     </View>
                     <If when={!props.folded}>
@@ -203,13 +209,16 @@ export function ChatContext(props: {
           );
         }}
       </Each>
-      <If when={props.working > 0}>
+      <If when={props.working > 0 && needsCount(props.pins[props.page]?.id)}>
         <RunningChildren count={props.working} active={props.active} />
       </If>
       <If when={multiple()}>
         <MenuButton
           accessibilityLabel={tr('Context')}
-          items={props.pins.map((pin) => ({ id: pin.id, label: pin.title }))}
+          items={props.pins.map((pin) => ({
+            id: pin.id,
+            label: pin.id.startsWith('child:') ? pin.title + ' · ' + pin.detail : pin.title,
+          }))}
           onSelect={({ id }) => open(id)}
         >
           <View
@@ -229,69 +238,29 @@ export function ChatContext(props: {
 }
 
 function RunningChildren(props: { count: number; active: boolean }) {
-  const phase = createAnimatedValue(0);
-  const moving = () => props.active && !reduceMotion();
+  const scale = createAnimatedValue(1);
+  let previous = props.count;
   effect(() => {
-    if (!moving()) return;
-    void phase.keyframes([0, 1], {
-      duration: motion.skeletonPulse,
-      easing: 'linear',
-      iterations: 'infinite',
-      frameRate: 30,
-    });
-    return () => phase.set(0);
+    const count = props.count;
+    if (props.active && !reduceMotion() && count !== previous) {
+      void scale.keyframes([1, 1.14, 1], { duration: motion.normal });
+    }
+    previous = count;
+    return () => scale.set(1);
   });
   return (
     <View
       accessibilityElementsHidden
       style={{ pointerEvents: 'none', flexDirection: 'row', alignItems: 'center', gap: 4 }}
     >
-      <View
-        style={{
-          width: 24,
-          height: 16,
-          overflow: 'hidden',
-          justifyContent: 'center',
-          gap: 2,
-          transform: [{ rotate: '-25deg' }],
-        }}
-      >
-        <Each of={[0, 1, 2].slice(0, props.count)} key={(lane) => lane}>
-          {(lane) => {
-            const travel = phase.sub(lane() * 0.22).mod(1);
-            const x = travel.interpolate({ inputRange: [0, 1], outputRange: [-14, 24] });
-            return (
-              <View
-                style={{
-                  width: 14,
-                  height: 3,
-                  justifyContent: 'center',
-                  transform: [{ translateX: moving() ? x : 7 - lane() * 3 }],
-                }}
-              >
-                <View
-                  style={{
-                    height: 1,
-                    backgroundImage: `linear-gradient(90deg, transparent, ${token('glass-accent')})`,
-                  }}
-                />
-                <View
-                  style={{
-                    position: 'absolute',
-                    right: 0,
-                    top: 0,
-                    width: 3,
-                    height: 3,
-                    borderRadius: 1.5,
-                    backgroundColor: token('glass-accent'),
-                  }}
-                />
-              </View>
-            );
-          }}
-        </Each>
+      <View style={{ scale }}>
+        <Icon name="fork" size={16} color={token('glass-accent')} />
       </View>
-      <Text style={{ ...type.caption, color: token('glass-foreground') }}>{props.count}</Text>
+      <Text
+        style={{ ...type.caption, fontVariant: ['tabular-nums'], color: token('glass-foreground') }}
+      >
+        {formatCount(props.count)}
+      </Text>
     </View>
   );
 }

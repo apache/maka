@@ -43,11 +43,25 @@ pub use crate::run::{RunEvent, run_app};
 pub use crate::{
     app::{
         AccessibleNode, AppOptions, AppView, ColorDepth, Graphics, InputContext,
-        TerminalCapabilities, WakeCallback,
+        TerminalCapabilities, WakeCallback, set_components,
     },
     geometry::CellSize,
     image::{ImageProtocol, ProtocolType},
     input::{CursorStyle, Handled, Input, Modifiers, MouseButton, MouseInput, MouseKind},
-    native::{ComponentFactory, NativeComponent},
+    native::{ComponentFactory, Components, NativeComponent},
     text::{CellTextEngine, PreparedText},
 };
+
+fn grapheme_width(grapheme: &str) -> usize {
+    use ratatui_core::buffer::CellWidth;
+    if grapheme.len() == 1 {
+        1
+    } else {
+        usize::from(grapheme.cell_width())
+    }
+}
+
+fn text_width(text: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).map(grapheme_width).sum()
+}

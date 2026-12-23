@@ -681,7 +681,7 @@ fn hover_dot_view(
             }
         }
         if diameter.get_untracked() != dot.r * 2.0 {
-            diameter.set(dot.r * 2.0);
+            untracked(|| diameter.set(dot.r * 2.0));
         }
     });
     let styled = move || own.style.with(|s| *s != Style::default());

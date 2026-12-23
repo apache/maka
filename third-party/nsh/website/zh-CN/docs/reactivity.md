@@ -1,7 +1,7 @@
 ---
 title: 响应式
-description: TSX 与 Rust 中的 signal、computed、effect、resource、batch、untracked、cleanup 和 context：NSH 如何只更新真正变化的部分，以及需要避开的常见错误。
-order: 31
+description: TSX 与 Rust 中的 signal、computed、linkedSignal、effect、resource、加载边界、batch、untracked、cleanup 和 context：NSH 如何只更新真正变化的部分，以及需要避开的常见错误。
+order: 20
 group: ui
 demo: guide-reactivity
 ---
@@ -13,7 +13,7 @@ NSH 用 **signal** 更新界面：signal 是知道谁在读取自己的值。sig
 Rust 组件从 prelude 中取得本页的所有内容；TSX 从 `nsh` 导入：
 
 ```tsx tabs
-import { batch, cleanup, computed, context, effect, resource, signal, untracked } from "nsh";
+import { batch, cleanup, computed, context, effect, linkedSignal, Loading, resource, signal, untracked } from "nsh";
 ```
 
 ```rust tabs
@@ -141,6 +141,28 @@ text(label)
 ```tsx
 const max = computed((prev: number | undefined) => Math.max(prev ?? 0, speed()));
 ```
+
+## linkedSignal
+
+`linkedSignal(fn)` 是一个也可以写入的 computed 值。它像 `computed` 一样跟随 `fn`；`set` 和 `update` 写入一个本地值，这个值一直保留到 `fn` 读过的某个 signal 变化。那时 `fn` 重新运行，它的结果取代本地值，即使与上一次的结果相等。典型用法是选项变化时重置的选中项：
+
+```tsx tabs
+const options = signal(["Small", "Medium", "Large"]);
+const selected = linkedSignal(() => options()[0]);
+
+selected.set("Large");          // 用户选了一项
+options.set(["S", "M", "L"]);   // 选项变了：selected() 又是 "S"
+```
+
+```rust tabs
+let options = signal(vec!["Small", "Medium", "Large"]);
+let selected = linked_signal(move || options.get()[0]);
+
+selected.set("Large");
+options.set(vec!["S", "M", "L"]); // selected.get() 又是 "S"
+```
+
+用它代替写入 signal 的 effect。Rust 中 `LinkedSignal<T>` 提供 `get`、`with`、`get_untracked`、`set` 和 `update`；TSX 中它就是一个 `Signal<T>`，选项与 `signal` 相同。
 
 ## effect
 
@@ -270,6 +292,28 @@ Rust 的 resource 和 signal 一样是一个 `Copy` 句柄；TSX 的成员已绑
 
 只有最新的一次加载有效。新的加载会放弃正在进行的那次，组件被移除时也一样；在 TSX 中，`info.signal` 会中止交给它的 `fetch`。被取代之后才结束的加载不会改变任何东西。`info.refetching` 表示这次加载是由 `refetch()` 发起的。Rust 的 `resource_with_value(value, source, fetcher)` 和 TSX 的 `{ initialValue }` 让 resource 从一开始就有值。
 
+### 异步 computed
+
+传给 `computed` 的 `async` 函数会生成一个 resource，它的 source 就是函数读取的内容：`computed(async (info) => …)` 返回与 `resource()` 相同的对象。Rust 中 `async_computed(f)` 返回 `Resource<T, E>`；`f` 被追踪，并返回 future：
+
+```tsx tabs
+const user = signal("ada");
+const posts = computed(async ({ signal }) => {
+  const response = await fetch(`/api/${user()}/posts`, { signal });
+  return (await response.json()) as Post[];
+});
+```
+
+```rust tabs
+let user = signal("ada".to_string());
+let posts = async_computed(move || {
+    let user = user.get();
+    async move { api::posts(&user).await }
+});
+```
+
+只有函数在第一个 `await` 之前（Rust：返回 future 之前）读取的内容会被追踪。它们变化时，正在进行的加载被中止，新的加载开始，期间保留上一次的值（`state` 为 `refreshing`）。`refetch`、`mutate`、`loading`、`error` 和 `state` 与 `resource` 相同。TSX 只识别 `async` 函数：返回 promise 的普通函数仍是普通的 computed 值。
+
 ## cleanup
 
 `cleanup(fn)` 注册 `fn`，它会在当前 effect 再次运行之前，或者所属组件或 effect 被移除时运行：
@@ -352,7 +396,9 @@ let save = move || {
 };
 ```
 
-事件处理函数不会自动批处理：按压处理函数中的两次写入，会让读取这两个 signal 的 effect 运行两次。`batch` 返回其函数的返回值。
+每个事件处理函数都已在一次批处理中运行：effect 在处理函数结束后只运行一次。处理函数内的读取仍能看到每次写入；处理函数调用组件方法（ref 的 API）前，会先运行这些写入排队的 effect，组件也能看到它们。`batch` 返回其函数的返回值。
+
+在追踪中的 effect 或组件函数体内写入 signal 时，debug 构建会给出警告；改用 `computed` 或 `linkedSignal` 派生该值。
 
 ## untracked
 
@@ -493,6 +539,22 @@ fn profile_card(user: Signal<Option<User>>) -> impl IntoElement {
 ```
 
 失败交给发生处上方最近的错误边界，fallback 中的失败交给再上一层的错误边界。没有错误边界时，失败作为未捕获的错误报告（开发时的错误浮层、日志）。TSX 中元素形式的 `fallback` 按原样显示（`fallback={<Text>Unavailable</Text>}`），函数形式的则以错误和 `reset` 调用，与它声明了几个参数无关。
+
+## 加载边界
+
+加载边界在其下的数据第一次加载时显示 fallback。TSX 中是 `nsh` 的 `<Loading fallback>`；Rust 中是 `loading(view, fallback)`：
+
+```tsx tabs
+<Loading fallback={<Text>Loading…</Text>}>
+  <PostList />
+</Loading>
+```
+
+```rust tabs
+loading(move || post_list(), || text("Loading…"))
+```
+
+子元素会立即构建（隐藏），让它们的加载开始。边界下创建的任一 resource 的第一次加载进行中时显示 fallback；之后子元素显示并一直显示：refetch 或新的 source 不会再隐藏它们（用 `state` 区分）。有初始值的 resource 不计入，没有加载的边界会立即显示子元素。resource 计入的是它*创建*处上方最近的边界，而不是读取处：在 `<Loading>` 里面的组件中创建 `resource` 或 `computed(async …)`；在边界外创建的不会让边界显示 fallback。`fallback` 可以是元素或函数。
 
 ## 什么会运行，何时运行
 

@@ -24,11 +24,14 @@ import VisionKit
 @MainActor
 private final class LiveText: NSObject, ImageAnalysisInteractionDelegate {
     static var key: UInt8 = 0
+    private static let analyzer = ImageAnalyzer()
+    private weak var image: CGImage?
     private weak var picture: CALayer?
     private let interaction = ImageAnalysisInteraction()
     private var task: Task<Void, Never>?
 
     init(view: UIView, picture: CALayer, image: CGImage) {
+        self.image = image
         self.picture = picture
         super.init()
         interaction.delegate = self
@@ -36,11 +39,18 @@ private final class LiveText: NSObject, ImageAnalysisInteractionDelegate {
         task = Task { [weak self, weak view] in
             do {
                 let configuration = ImageAnalyzer.Configuration([.text, .machineReadableCode])
-                let result = try await ImageAnalyzer().analyze(
+                let result = try await Self.analyzer.analyze(
                     image, orientation: .up, configuration: configuration
                 )
-                guard let self, let view,
-                      result.hasResults(for: .text) || result.hasResults(for: .machineReadableCode)
+                guard let self, let view, !Task.isCancelled,
+                      objc_getAssociatedObject(view, &Self.key) as? LiveText === self else { return }
+                guard view.window != nil,
+                      let bitmap = Self.bitmap(in: view), bitmap.image === image,
+                      bitmap.picture === self.picture else {
+                    Self.update(view)
+                    return
+                }
+                guard result.hasResults(for: .text) || result.hasResults(for: .machineReadableCode)
                 else { return }
                 view.addInteraction(interaction)
                 interaction.analysis = result
@@ -59,10 +69,22 @@ private final class LiveText: NSObject, ImageAnalysisInteractionDelegate {
     }
 
     static func update(_ view: UIView) {
+        let bitmap = view.window == nil ? nil : bitmap(in: view)
         if let current = objc_getAssociatedObject(view, &key) as? LiveText {
-            current.interaction.setContentsRectNeedsUpdate()
-            return
+            if let bitmap, current.image === bitmap.image, current.picture === bitmap.picture {
+                current.interaction.setContentsRectNeedsUpdate()
+                return
+            }
+            current.task?.cancel()
+            view.removeInteraction(current.interaction)
+            objc_setAssociatedObject(view, &key, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
+        guard let bitmap else { return }
+        let liveText = LiveText(view: view, picture: bitmap.picture, image: bitmap.image)
+        objc_setAssociatedObject(view, &key, liveText, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    private static func bitmap(in view: UIView) -> (picture: CALayer, image: CGImage)? {
         // NSH's untinted Image paints the oriented bitmap in a clipped picture layer.
         // Reuse that decode, but never attach a static selection to animated frames.
         for clip in view.layer.sublayers ?? [] {
@@ -70,11 +92,10 @@ private final class LiveText: NSObject, ImageAnalysisInteractionDelegate {
                 guard let contents = picture.contents,
                       CFGetTypeID(contents as CFTypeRef) == CGImage.typeID,
                       picture.animation(forKey: "frames") == nil else { continue }
-                let liveText = LiveText(view: view, picture: picture, image: contents as! CGImage)
-                objc_setAssociatedObject(view, &key, liveText, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-                return
+                return (picture, contents as! CGImage)
             }
         }
+        return nil
     }
 }
 

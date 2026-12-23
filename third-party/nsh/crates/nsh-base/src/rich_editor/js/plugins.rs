@@ -14,6 +14,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -50,7 +51,7 @@ use crate::rich_editor::{
 
 // --- Calls from JS ---------------------------------------------------------
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// How deep the engine thread is in a synchronous call from JS into
     /// the editor's API: hooks are called on the spot only then.
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
@@ -92,13 +93,20 @@ type AppendHook = Callback<(Vec<TransactionJson>, StateJson), Option<Transaction
 pub(crate) struct Hooks {
     pub(crate) filter: Option<Callback<TransactionJson, bool>>,
     pub(crate) append: Option<AppendHook>,
-    pub(crate) keys: Option<Callback<String>>,
+    pub(crate) keys: Option<Callback<String, JsonValue>>,
+    /// The answer of `keys` to the last key it took, until the view that
+    /// had the press takes it ([`take_key_answer`]).
+    pub(crate) key_answer: Rc<RefCell<Option<KeyAnswer>>>,
     pub(crate) dispatch: Option<Callback<TransactionJson>>,
     /// The paste hooks (`transformPasted`, `handlePaste`).
     pub(crate) paste: PasteHooks,
 }
 
-thread_local! {
+// What a `captureKeys` handler returned (any value; a promise settled):
+// only `false` hands the key back.
+type KeyAnswer = nsh_core::element::Answer<Result<JsonValue, String>>;
+
+nsh_core::pooled_thread_local! {
     static HOOKS: RefCell<HashMap<u64, Hooks>> = RefCell::new(HashMap::new());
 }
 
@@ -191,6 +199,13 @@ impl PasteHooks {
 
 /// The paste hooks of `plugin`, when it is a JS plugin with some (on the
 /// thread that made them).
+/// The answer of `plugin`'s `captureKeys` handler to the key it just took,
+/// if it took one: the view awaits it to hand the key back.
+pub(crate) fn take_key_answer(plugin: &Plugin) -> Option<KeyAnswer> {
+    let hooks = plugin.__js_hooks()?.downcast::<HookRef>().ok()?;
+    hooks.get()?.key_answer.borrow_mut().take()
+}
+
 pub(crate) fn paste_hooks(plugin: &Plugin) -> Option<PasteHooks> {
     let hooks = plugin.__js_hooks()?.downcast::<HookRef>().ok()?;
     hooks.get().map(|h| h.paste).filter(PasteHooks::any)
@@ -1015,11 +1030,14 @@ impl RichEditorPlugin {
     }
 
     /// Consumes `keys` (`"ArrowUp"`, `"Enter"`, `"Mod-k"`) while the plugin
-    /// is capturing and tells `handler` which one was pressed, after.
+    /// is capturing and tells `handler` which one was pressed, after. A
+    /// handler that returns `false` hands the key back: the editor does
+    /// with it what it does with a key no plugin takes, unless the
+    /// document or selection changed meanwhile.
     pub(crate) fn capture_keys(
         this: Instance<Self>,
         keys: Vec<String>,
-        #[args(key)] handler: Callback<String>,
+        #[args(key)] handler: Callback<String, JsonValue>,
     ) -> Result<Instance<Self>, String> {
         let hooks = this.with(|p| p.hooks.clone());
         let bindings = keys
@@ -1030,9 +1048,10 @@ impl RichEditorPlugin {
                 let command: BoxCommand = command(move |_, dispatch| {
                     // Only the real press reports, not a dry run.
                     if dispatch.is_some()
-                        && let Some(keys) = hooks.get().and_then(|h| h.keys)
+                        && let Some(h) = hooks.get()
+                        && let Some(keys) = &h.keys
                     {
-                        keys.post(name.clone());
+                        *h.key_answer.borrow_mut() = Some(keys.call_async(name.clone()));
                     }
                     true
                 });

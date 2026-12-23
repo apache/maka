@@ -417,6 +417,8 @@ impl Foreground {
                         catchup = true;
                     }
                     DeliveryFact::TranscriptChanged
+                    | DeliveryFact::TransportFallback { .. }
+                    | DeliveryFact::StopRequested
                     | DeliveryFact::ToolInputReady { .. }
                     | DeliveryFact::ToolRejected { .. }
                     | DeliveryFact::ToolSettled { .. }

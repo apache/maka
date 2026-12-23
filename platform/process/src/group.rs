@@ -47,7 +47,13 @@ impl OwnedChild {
     }
 }
 
-pub(crate) struct Group {
+pub struct ChildStreams {
+    pub stdin: Option<tokio::process::ChildStdin>,
+    pub stdout: Option<tokio::process::ChildStdout>,
+    pub stderr: Option<tokio::process::ChildStderr>,
+}
+
+pub struct Group {
     child: OwnedChild,
     pid: Pid,
     status: Option<ExitStatus>,
@@ -57,7 +63,20 @@ pub(crate) struct Group {
     terminate_on_drop: bool,
 }
 impl Group {
-    pub fn new(child: tokio::process::Child, changed: tokio::signal::unix::Signal) -> Self {
+    pub fn spawn(mut command: tokio::process::Command) -> io::Result<(Self, ChildStreams)> {
+        // Subscribe before spawn so an immediate exit cannot lose its wake.
+        let changed = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+        command.process_group(0).kill_on_drop(false);
+        let mut child = command.spawn()?;
+        let streams = ChildStreams {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+        };
+        Ok((Self::new(child, changed), streams))
+    }
+
+    pub(crate) fn new(child: tokio::process::Child, changed: tokio::signal::unix::Signal) -> Self {
         let pid = Pid::from_raw(child.id().expect("spawned process has a PID") as i32)
             .expect("positive child PID");
         Self {
@@ -72,7 +91,7 @@ impl Group {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn from_pid(pid: Pid, changed: tokio::signal::unix::Signal) -> Self {
+    pub(crate) fn from_pid(pid: Pid, changed: tokio::signal::unix::Signal) -> Self {
         Self {
             child: OwnedChild::Direct {
                 pid,
@@ -88,30 +107,43 @@ impl Group {
         }
     }
     /// An external owner outlives its observer; explicit wait/control remain live.
-    pub(crate) fn detach_on_drop(&mut self) {
+    pub fn detach_on_drop(&mut self) {
         self.terminate_on_drop = false;
     }
 
-    pub fn pid(&self) -> Pid {
+    pub(crate) fn pid(&self) -> Pid {
         self.pid
     }
-    pub fn cleaned(&self) -> bool {
+    pub(crate) fn cleaned(&self) -> bool {
         self.cleaned
     }
-    pub fn reaped(&self) -> bool {
+    pub(crate) fn reaped(&self) -> bool {
         self.status.is_some()
     }
-    fn root_is_exited(&self) -> bool {
-        matches!(
-            waitid(
+    pub fn status(&self) -> Option<ExitStatus> {
+        self.status
+    }
+    pub fn try_root_exited(&self) -> io::Result<bool> {
+        if self.status.is_some() {
+            return Ok(true);
+        }
+        loop {
+            match waitid(
                 WaitId::Pid(self.pid),
                 WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-            ),
-            Ok(Some(_))
-        )
+            ) {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => return Ok(false),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    fn root_is_exited(&self) -> bool {
+        self.try_root_exited().unwrap_or(false)
     }
 
-    pub fn interrupt(&mut self) -> io::Result<bool> {
+    pub(crate) fn interrupt(&mut self) -> io::Result<bool> {
         if self.status.is_some() {
             return Ok(false);
         }
@@ -124,22 +156,11 @@ impl Group {
         }
     }
     pub async fn root_exited(&mut self) -> io::Result<()> {
-        if self.status.is_some() {
-            return Ok(());
-        }
         loop {
-            match waitid(
-                WaitId::Pid(self.pid),
-                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-            ) {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => {
-                    return Err(io::Error::new(
-                        error.kind(),
-                        format!("observe process exit: {error}"),
-                    ));
-                }
+            if self.try_root_exited().map_err(|error| {
+                io::Error::new(error.kind(), format!("observe process exit: {error}"))
+            })? {
+                return Ok(());
             }
             if self.changed.recv().await.is_none() {
                 return Err(io::Error::other("process exit signal closed"));
@@ -288,5 +309,66 @@ impl Drop for Group {
         {
             reap_orphan(*pid, Some(runtime.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Group;
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn wait_reaps_root_and_closes_group_with_orphaned_descendant() {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; exit 42",
+            ])
+            .stdout(Stdio::piped());
+        let (mut group, streams) = Group::spawn(command).unwrap();
+        let mut stdout = BufReader::new(streams.stdout.unwrap());
+        let mut line = String::new();
+        timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let descendant = Pid::from_raw(line.trim().parse().unwrap()).unwrap();
+        timeout(Duration::from_secs(5), group.root_exited())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(test_kill_process(descendant), Ok(()));
+
+        assert_eq!(group.wait().await.unwrap().code(), Some(42));
+        assert_eq!(test_kill_process(descendant), Err(Errno::SRCH));
+    }
+
+    #[tokio::test]
+    async fn detach_on_drop_leaves_child_running() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "read -r line && printf '%s\\n' \"$line\""])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let (mut group, streams) = Group::spawn(command).unwrap();
+        group.detach_on_drop();
+        drop(group);
+
+        let mut stdin = streams.stdin.unwrap();
+        stdin.write_all(b"detached\n").await.unwrap();
+        drop(stdin);
+        let mut stdout = streams.stdout.unwrap();
+        let mut output = String::new();
+        timeout(Duration::from_secs(5), stdout.read_to_string(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, "detached\n");
     }
 }
