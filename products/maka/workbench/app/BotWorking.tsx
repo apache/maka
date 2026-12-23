@@ -31,7 +31,7 @@ export function BotWorking(props: {
       active={props.active}
       state={props.state}
       label={text}
-      style={{ paddingVertical: 8 }}
+      style={{ minHeight: 32, paddingVertical: 6 }}
     />
   );
 }

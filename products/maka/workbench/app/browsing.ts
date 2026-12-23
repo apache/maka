@@ -59,7 +59,7 @@ export type Browsing = {
   projectError(): string;
   setScope(scope: BrowserScope): void;
   setFilter(filter: BrowserFilter): void;
-  setGroupedSessionsActive(active: boolean): void;
+  acquireGroupedSessions(): () => void;
   loadMore(): Promise<'advanced' | 'waiting' | 'complete'>;
   refresh(): Promise<void>;
 };
@@ -145,7 +145,8 @@ export function createBrowsing(
   let projectRead: object | null = null;
   let groupWatchToken: object | null = null;
   let groupStream: GroupSubscription | null = null;
-  let groupedSessionsActive = false;
+  const groupedConsumers = new Set<symbol>();
+  const groupedSessionsActive = () => groupedConsumers.size > 0;
   let groupedStreamToken: object | null = null;
   let groupedStream: Subscription | null = null;
   const checkedMissingProjects = new Set<string>();
@@ -212,12 +213,18 @@ export function createBrowsing(
     close(current);
     current = null;
     projectRead = null;
+    groupedConsumers.clear();
     closeGroupWatch();
     closeGroupedStream();
   });
 
   const syncGroupedSessionsStream = (forceRestart = false) => {
-    if (!alive || !enableSessionGroups || !groupedSessionsActive || sessionGroups().length === 0) {
+    if (
+      !alive ||
+      !enableSessionGroups ||
+      !groupedSessionsActive() ||
+      sessionGroups().length === 0
+    ) {
       closeGroupedStream();
       groupedCatalog.replace(new Map());
       groupedSessionsError.set('');
@@ -637,10 +644,21 @@ export function createBrowsing(
     }
   };
 
-  const setGroupedSessionsActive = (active: boolean) => {
-    if (!alive || !enableSessionGroups || groupedSessionsActive === active) return;
-    groupedSessionsActive = active;
-    syncGroupedSessionsStream();
+  const acquireGroupedSessions = (): (() => void) => {
+    const lease = Symbol('grouped-sessions');
+    if (alive && enableSessionGroups) {
+      const wasEmpty = groupedConsumers.size === 0;
+      groupedConsumers.add(lease);
+      if (wasEmpty) syncGroupedSessionsStream();
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (groupedConsumers.delete(lease) && groupedConsumers.size === 0) {
+        syncGroupedSessionsStream();
+      }
+    };
   };
   const refresh = async () => {
     if (!alive) return;
@@ -691,7 +709,7 @@ export function createBrowsing(
     projectError,
     setScope,
     setFilter,
-    setGroupedSessionsActive,
+    acquireGroupedSessions,
     loadMore,
     refresh,
   };

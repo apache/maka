@@ -10,7 +10,7 @@ use super::{
     document::{CustomNode, Inline},
 };
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Compiled patterns by source: a document is read block by block, and
     /// the same extensions come back for every block and every document,
     /// so each pattern compiles once (an invalid one warns once).

@@ -220,6 +220,57 @@ impl fmt::Debug for WebResourceRequest {
     }
 }
 
+static GLOBAL_URL_SCHEMES: std::sync::OnceLock<std::sync::RwLock<Vec<WebUrlScheme>>> =
+    std::sync::OnceLock::new();
+
+/// Registers a process-wide custom URL scheme served by every `<WebView>`
+/// (for example `maka-space://`). Replaces an earlier handler with the same
+/// scheme name.
+pub fn register_global_url_scheme(scheme: WebUrlScheme) {
+    let lock = GLOBAL_URL_SCHEMES.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = guard.iter_mut().find(|s| s.scheme() == scheme.scheme()) {
+        *slot = scheme;
+    } else {
+        guard.push(scheme);
+    }
+}
+
+/// Returns whether any process-wide custom URL scheme is registered.
+pub fn has_global_url_schemes() -> bool {
+    GLOBAL_URL_SCHEMES
+        .get()
+        .is_some_and(|l| !l.read().unwrap_or_else(|e| e.into_inner()).is_empty())
+}
+
+/// Returns whether `url` uses a scheme registered via [`register_global_url_scheme`].
+pub fn is_global_url_scheme_url(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once("://") else {
+        return false;
+    };
+    let lower = scheme.to_ascii_lowercase();
+    GLOBAL_URL_SCHEMES.get().is_some_and(|l| {
+        l.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|s| s.scheme() == lower)
+    })
+}
+
+/// Merges per-view `local` schemes with process-wide global schemes (local takes precedence).
+pub fn merged_url_schemes(local: &[WebUrlScheme]) -> Vec<WebUrlScheme> {
+    let mut out = local.to_vec();
+    if let Some(lock) = GLOBAL_URL_SCHEMES.get() {
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        for scheme in guard.iter() {
+            if !out.iter().any(|s| s.scheme() == scheme.scheme()) {
+                out.push(scheme.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Cancels a [`WebResourceRequest`] (the platform's side of it). Platform
 /// plumbing, not for apps.
 #[doc(hidden)]

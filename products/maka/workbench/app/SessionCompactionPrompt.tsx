@@ -18,7 +18,7 @@
  */
 
 import { LoadingState } from './Loading';
-import { cleanup, inputAction, platform, signal, Text, View } from 'nsh';
+import { cleanup, inputAction, signal, Text, View } from 'nsh';
 import { useHost } from './host';
 import { tr } from './locale';
 import { SettingsEditor } from './SettingsField';
@@ -31,6 +31,7 @@ import {
   Button,
   C,
   bodyTextStyle,
+  isTouchIdiom,
   captionTextStyle,
   controlStyle,
   controlHoverStyle,
@@ -59,6 +60,7 @@ export function SessionCompactionPrompt(props: {
   const host = useHost();
   const target = props.session;
   const state = signal<State>({ kind: 'unloaded' });
+  const composing = signal(false);
   const error = createText();
   let alive = true;
   cleanup(() => {
@@ -127,7 +129,7 @@ export function SessionCompactionPrompt(props: {
     });
   };
   const close = () => {
-    if (current() && !pending()) props.close();
+    if (current() && !pending() && !composing()) props.close();
   };
   const save = async () => {
     const value = state();
@@ -168,8 +170,10 @@ export function SessionCompactionPrompt(props: {
             label={tr('Conversation compaction prompt')}
             value={editorText(value())}
             change={edit}
+            composing={composing.set}
             disabled={pending()}
-            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
+            autoFocus={!isTouchIdiom()}
+            selectedRange={{ start: 0 }}
           />
         )}
       </Each>

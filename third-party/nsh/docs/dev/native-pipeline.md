@@ -186,6 +186,17 @@ events are the runtime's: they keep the stack in step and call the app's props (
 `onRequestClose`, ...). A dialog renders the app's popup (`class` / `style`) and, while the app styles one
 (`backdropClass` / `backdropStyle`), a backdrop part behind it whose presses are close attempts.
 
+A stack takes the pop animation from its outgoing page. The stack removes a row in the computation pass,
+before the effects that follow its props run. For a reactive `animation`, `pop` and `popToRoot` read just that
+page's memo before changing the routes. In the browser, `navigation.js` keeps one such memo per mounted
+page of the entry and removes it on owner cleanup. Other effects stay batched. The core sends a changed `ScreenConfig`
+before `Remove` or `Delete` in that batch, as a released page is gone by the usual dirty pass.
+
+UIKit can keep an iOS header menu open across updates to either side of the bar. Its actions and queued
+selections retain the original menu's lifetime token, not QuickJS values. The VM releases the callbacks
+when the last token reference goes away or the page owner is disposed. Plain button presses use the
+current binding.
+
 ## Runtime modules
 
 - `PanResponder` (`nsh`): the responder system and `PanResponder` (`touch.rs`), in Rust as it runs on every touch move.

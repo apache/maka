@@ -64,17 +64,25 @@ pub(crate) fn number(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
+/// `s` without the unit `unit` at its end, in any case (CSS units are
+/// ASCII case-insensitive: `4PX` is `4px`).
+pub(crate) fn strip_unit<'a>(s: &'a str, unit: &str) -> Option<&'a str> {
+    let at = s.len().checked_sub(unit.len())?;
+    let (number, suffix) = (s.get(..at)?, s.get(at..)?);
+    suffix.eq_ignore_ascii_case(unit).then_some(number)
+}
+
 /// A length in points: `4`, `4px`, `0.5rem`, `1pt` (CSS's point, 4/3 of
 /// a pixel).
 pub(crate) fn length(s: &str) -> Option<f32> {
     let s = s.trim();
-    if let Some(n) = s.strip_suffix("px") {
+    if let Some(n) = strip_unit(s, "px") {
         return number(n);
     }
-    if let Some(n) = s.strip_suffix("pt") {
+    if let Some(n) = strip_unit(s, "pt") {
         return number(n).map(|n| n * 4.0 / 3.0).filter(|n| n.is_finite());
     }
-    if let Some(n) = s.strip_suffix("rem") {
+    if let Some(n) = strip_unit(s, "rem") {
         return number(n).map(|n| n * REM).filter(|n| n.is_finite());
     }
     number(s)
@@ -91,16 +99,16 @@ pub(crate) fn length_or_percent(s: &str) -> Option<DefiniteLength> {
 /// An angle in degrees: `45deg`, `0.5turn`, `1rad`, `100grad`, `0`.
 pub(crate) fn angle(s: &str) -> Option<f32> {
     let s = s.trim();
-    if let Some(n) = s.strip_suffix("deg") {
+    if let Some(n) = strip_unit(s, "deg") {
         return number(n);
     }
-    if let Some(n) = s.strip_suffix("grad") {
+    if let Some(n) = strip_unit(s, "grad") {
         return number(n).map(|n| n * 0.9);
     }
-    if let Some(n) = s.strip_suffix("rad") {
+    if let Some(n) = strip_unit(s, "rad") {
         return number(n).map(f32::to_degrees).filter(|n| n.is_finite());
     }
-    if let Some(n) = s.strip_suffix("turn") {
+    if let Some(n) = strip_unit(s, "turn") {
         return number(n).map(|n| n * 360.0).filter(|n| n.is_finite());
     }
     number(s).filter(|&n| n == 0.0)
@@ -265,16 +273,21 @@ fn parse_hex(hex: &[u8]) -> Option<Color> {
 }
 
 /// The channels of a color function, either legacy (`1, 2, 3, 0.5`) or
-/// modern (`1 2 3 / 50%`), and the alpha (1 when absent).
+/// modern (`1 2 3 / 50%`), and the alpha (1 when absent). In the modern
+/// syntax a `none` is a missing component, which CSS Color 4 reads as 0.
 fn channels(args: &str) -> Option<([&str; 3], f32)> {
     let (main, alpha) = match args.split_once('/') {
         Some((m, a)) => (m, Some(a.trim())),
         None => (args, None),
     };
-    let parts: Vec<&str> = if main.contains(',') {
+    let legacy = main.contains(',');
+    let alpha = alpha.map(|part| missing_as_zero(part, legacy));
+    let parts: Vec<&str> = if legacy {
         main.split(',').map(str::trim).collect()
     } else {
-        main.split_whitespace().collect()
+        main.split_whitespace()
+            .map(|part| missing_as_zero(part, legacy))
+            .collect()
     };
     let (c, alpha) = match (parts.as_slice(), alpha) {
         ([a, b, c], alpha) => ([*a, *b, *c], alpha),
@@ -286,6 +299,15 @@ fn channels(args: &str) -> Option<([&str; 3], f32)> {
         None => 1.0,
     };
     Some((c, alpha))
+}
+
+/// `part`, or `0` for the `none` of a modern (space-separated) color.
+fn missing_as_zero(part: &str, legacy: bool) -> &str {
+    if !legacy && part.eq_ignore_ascii_case("none") {
+        "0"
+    } else {
+        part
+    }
 }
 
 fn rgb(args: &str) -> Option<Color> {
@@ -323,13 +345,7 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
             Some(p) => number(p)? / 100.0 * 0.4,
             None => number(c[1])?,
         };
-        // `none` is a missing component, which CSS Color 4 reads as 0.
-        let h = if c[2].eq_ignore_ascii_case("none") {
-            0.0
-        } else {
-            angle(c[2]).or_else(|| number(c[2]))?
-        }
-        .to_radians();
+        let h = angle(c[2]).or_else(|| number(c[2]))?.to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
         let axis = |s: &str| -> Option<f32> {
@@ -1542,6 +1558,33 @@ mod tests {
         assert!(color("oklch(0.7 0.1 none)").is_some());
     }
 
+    /// CSS Color 4: `none` is a missing component, read as 0, in the
+    /// space-separated syntax of every color function and its alpha; the
+    /// comma-separated legacy syntax does not take it.
+    #[test]
+    fn none_is_a_missing_component() {
+        for (with_none, zero) in [
+            ("rgb(none 128 255)", "rgb(0 128 255)"),
+            ("rgb(255 0 0 / none)", "rgb(255 0 0 / 0)"),
+            ("hsl(none 100% 50%)", "hsl(0 100% 50%)"),
+            ("hsl(120 none 50%)", "hsl(120 0% 50%)"),
+            ("hsl(120 100% 50% / NONE)", "hsl(120 100% 50% / 0)"),
+            ("oklab(none 0.1 0.1)", "oklab(0 0.1 0.1)"),
+            ("oklch(0.7 none 30)", "oklch(0.7 0 30)"),
+            ("oklch(0.7 0.1 30 / none)", "oklch(0.7 0.1 30 / 0)"),
+        ] {
+            assert!(color(with_none).is_some(), "{with_none}");
+            assert_eq!(color(with_none), color(zero), "{with_none}");
+        }
+        for legacy in [
+            "rgb(none, 0, 0)",
+            "rgba(255, 0, 0, none)",
+            "hsl(none, 100%, 50%)",
+        ] {
+            assert_eq!(color(legacy), None, "{legacy}");
+        }
+    }
+
     /// Whether two packed colors differ by at most one step per channel:
     /// mixes of polar colors go through 8-bit inputs and `f32` math.
     fn near(a: Option<Color>, b: Option<Color>) -> bool {
@@ -2230,6 +2273,17 @@ mod tests {
         // CSS's absolute units: 1pt is 1/72 of an inch, 4/3 of a pixel.
         assert_eq!(length("12pt"), Some(16.0));
         assert_eq!(angle("0.25turn"), Some(90.0));
+        // Units are ASCII case-insensitive, as CSS's keywords are.
+        assert_eq!(length("4PX"), Some(4.0));
+        assert_eq!(length("0.5Rem"), Some(8.0));
+        assert_eq!(length("12PT"), Some(16.0));
+        assert_eq!(angle("45DEG"), Some(45.0));
+        assert_eq!(angle("100Grad"), Some(90.0));
+        assert_eq!(angle("0.25TURN"), Some(90.0));
+        assert!(angle("1RAD").is_some());
+        assert_eq!(color("hsl(120DEG 100% 50%)"), color("hsl(120deg 100% 50%)"));
+        assert_eq!(length("4pxx"), None);
+        assert_eq!(length("é"), None);
         assert_eq!(words("a rgb(0 0 0) b"), ["a", "rgb(0 0 0)", "b"]);
         assert_eq!(split_top("a(1,2), b", ','), ["a(1,2)", "b"]);
     }

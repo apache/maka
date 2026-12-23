@@ -51,7 +51,7 @@ const RESULTS_RECOGNITION: &str = "results_recognition";
 /// session, in milliseconds.
 const STOP_LIMIT_MS: i64 = 3000;
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The session running, on the UI thread.
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }

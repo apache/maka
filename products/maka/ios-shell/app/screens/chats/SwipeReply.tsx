@@ -48,6 +48,7 @@ export function SwipeReply(props: {
   const swipe = createReplySwipe(
     () => enabled() && props.canReply,
     () => hapticImpact('light'),
+    () => x.getValue(),
   );
   const offset = x.interpolate({
     inputRange: [-replyDistance * 3, -replyDistance, 0],
@@ -62,7 +63,10 @@ export function SwipeReply(props: {
     inputRange: [-replyDistance - 12, -replyDistance, -replyDistance + 16],
     outputRange: [1, 1.08, 0.8],
   });
-  const reveal = x.interpolate({ inputRange: [-replyDistance, -18], outputRange: [0, 6] });
+  const reveal = x.interpolate({
+    inputRange: [-replyDistance, 0],
+    outputRange: [0, replyDistance],
+  });
   const top = signal<number>();
   const time = () => {
     const at = props.at;
@@ -76,6 +80,7 @@ export function SwipeReply(props: {
   });
   let area: ViewRef;
   cleanup(() => {
+    swipe.end(0, true);
     void x.stop();
   });
   return (
@@ -87,25 +92,29 @@ export function SwipeReply(props: {
       }
       onPanStart={
         enabled()
-          ? ({ origin, translation }) => {
-              swipe.start(origin.x, translation.x);
+          ? ({ origin }) => {
+              swipe.start();
               void area.measure().then((frame) => {
-                if (frame)
-                  top.set(
-                    Math.max(
-                      0,
-                      Math.min(frame.bounds.size.height - 40, origin.y - frame.pagePosition.y - 20),
+                if (!frame) return;
+                const height = props.canReply ? 40 : 20;
+                top.set(
+                  Math.max(
+                    0,
+                    Math.min(
+                      frame.bounds.size.height - height,
+                      origin.y - frame.pagePosition.y - height / 2,
                     ),
-                  );
+                  ),
+                );
               });
             }
           : undefined
       }
-      onResponderMove={enabled() ? (e) => swipe.move(e.pageX) : undefined}
+      onResponderMove={enabled() ? swipe.move : undefined}
       onPanEnd={
         enabled()
-          ? ({ translation, velocity, cancelled }) => {
-              const reply = swipe.end(translation.x, cancelled);
+          ? ({ value, velocity, cancelled }) => {
+              const reply = swipe.end(value!.x!, cancelled);
               if (reduceMotion()) x.set(0);
               else void x.spring(0, { ...motion.spring, velocity: Math.max(0, velocity.x) });
               if (reply) props.onReply();
@@ -113,48 +122,60 @@ export function SwipeReply(props: {
           : undefined
       }
     >
-      <View style={{ translate: [offset, 0] }}>{props.children}</View>
       <If when={top() !== undefined}>
         <View
           accessibilityElementsHidden
           style={{
             position: 'absolute',
-            right: 6,
-            top: top(),
-            width: 72,
-            height: 40,
-            alignItems: 'center',
-            justifyContent: 'center',
-            opacity,
-            translate: [reveal, 0],
+            top: 0,
+            bottom: 0,
+            right: 0,
+            width: replyDistance,
+            overflow: 'hidden',
             pointerEvents: 'none',
           }}
         >
-          <If when={time()}>
-            {(label) => (
-              <Text
-                adjustsFontSizeToFit
-                maxFontSizeMultiplier={1.25}
-                style={{
-                  ...type.caption,
-                  width: '100%',
-                  numberOfLines: 1,
-                  textAlign: 'center',
-                  color: token('muted-foreground'),
-                  backgroundColor: token('canvas'),
-                }}
-              >
-                {label()}
-              </Text>
-            )}
-          </If>
-          <If when={props.canReply}>
-            <View style={{ opacity: arrow, scale: reduceMotion() ? 1 : arrowScale }}>
-              <Icon name="reply" size={20} color={token('glass-accent')} />
-            </View>
-          </If>
+          <View
+            style={{
+              position: 'absolute',
+              right: 6,
+              top: top(),
+              width: 72,
+              height: props.canReply ? 40 : 20,
+              maxHeight: '100%',
+              alignItems: 'center',
+              justifyContent: 'center',
+              opacity,
+              translate: [reveal, 0],
+              pointerEvents: 'none',
+            }}
+          >
+            <If when={time()}>
+              {(label) => (
+                <Text
+                  adjustsFontSizeToFit
+                  maxFontSizeMultiplier={1.25}
+                  style={{
+                    ...type.caption,
+                    width: '100%',
+                    numberOfLines: 1,
+                    textAlign: 'center',
+                    color: token('muted-foreground'),
+                  }}
+                >
+                  {label()}
+                </Text>
+              )}
+            </If>
+            <If when={props.canReply}>
+              <View style={{ opacity: arrow, scale: reduceMotion() ? 1 : arrowScale }}>
+                <Icon name="reply" size={20} color={token('glass-accent')} />
+              </View>
+            </If>
+          </View>
         </View>
       </If>
+      <View style={{ translate: [offset, 0] }}>{props.children}</View>
     </View>
   );
 }

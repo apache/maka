@@ -1,7 +1,7 @@
 ---
 title: Performance
 description: How NSH keeps apps fast (Rust apps, a native runtime, batched crossings, native animations, virtualized lists), what that means for your code, and how to measure headless and on screen.
-order: 62
+order: 50
 group: tools
 ---
 

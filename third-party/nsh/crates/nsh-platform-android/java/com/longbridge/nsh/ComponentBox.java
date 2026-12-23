@@ -16,6 +16,89 @@ final class ComponentBox extends Box {
         super(context, mounter, id);
     }
 
+    /**
+     * NSH's keyboard focus landed here ({@link #takeKeyFocus}) and has not left the box: the component hears
+     * {@link NshComponent#blur} when it does.
+     */
+    private boolean keyFocused;
+    /** The component took that focus into a view of its own: the box reports it as its node's focus. */
+    private boolean componentFocused;
+    private final android.view.ViewTreeObserver.OnGlobalFocusChangeListener focusLeave = (old, now) -> {
+        if (keyFocused && !within(now)) left(true);
+    };
+
+    /**
+     * NSH's keyboard focus landed on the box, a Tab stop (its element is {@code focusable}): Tab or Shift+Tab
+     * ({@link NshComponent#FOCUS_FORWARD}, {@link NshComponent#FOCUS_BACKWARD}), or {@code ref.focus()} or a press
+     * ({@link NshComponent#FOCUS_PROGRAMMATIC}). The component takes it into a view of its own, else {@code hold}
+     * focuses the box itself. Whether either has the focus.
+     */
+    boolean takeKeyFocus(int direction, java.util.function.BooleanSupplier hold) {
+        NshComponent c = component;
+        boolean taken = false;
+        if (c != null) {
+            try {
+                taken = c.focus(direction);
+            } catch (RuntimeException e) {
+                android.util.Log.e("nsh", "native component threw in focus()", e);
+            }
+        }
+        boolean byComponent = taken;
+        if (!taken) taken = hold.getAsBoolean();
+        if (!taken) return false;
+        if (!keyFocused) {
+            keyFocused = true;
+            getViewTreeObserver().addOnGlobalFocusChangeListener(focusLeave);
+        }
+        if (byComponent && !componentFocused) {
+            componentFocused = true;
+            mounter.componentFocused(id, true);
+        }
+        return true;
+    }
+
+    private boolean within(android.view.View view) {
+        for (android.view.View v = view; v != null; ) {
+            if (v == this) return true;
+            android.view.ViewParent parent = v.getParent();
+            v = parent instanceof android.view.View ? (android.view.View) parent : null;
+        }
+        return false;
+    }
+
+    /** The focus left the box (`tell`: the component and the app hear it). */
+    private void left(boolean tell) {
+        keyFocused = false;
+        android.view.ViewTreeObserver observer = getViewTreeObserver();
+        if (observer.isAlive()) observer.removeOnGlobalFocusChangeListener(focusLeave);
+        boolean reported = componentFocused;
+        componentFocused = false;
+        if (!tell) return;
+        if (reported) mounter.componentFocused(id, false);
+        NshComponent c = component;
+        if (c != null) c.blur();
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        // Moved to the activity made again ({@code Mounter.moving}) with the focus.
+        if (keyFocused) getViewTreeObserver().addOnGlobalFocusChangeListener(focusLeave);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (keyFocused) {
+            if (mounter.moving) {
+                android.view.ViewTreeObserver observer = getViewTreeObserver();
+                if (observer.isAlive()) observer.removeOnGlobalFocusChangeListener(focusLeave);
+            } else {
+                left(true);
+            }
+        }
+        super.onDetachedFromWindow();
+    }
+
     void attach(NshComponent component) {
         this.component = component;
         handed.clear();
@@ -66,6 +149,7 @@ final class ComponentBox extends Box {
     void destroy() {
         NshComponent c = component;
         if (c == null) return;
+        if (keyFocused) left(false);
         // Cleared first, so it is told once even if destroy() throws.
         component = null;
         try {

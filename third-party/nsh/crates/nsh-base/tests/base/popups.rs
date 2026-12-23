@@ -1638,6 +1638,420 @@ fn a_terminals_tooltips_show_at_once_on_the_status_line_as_before() {
 }
 
 #[test]
+fn disabling_an_open_uncontrolled_tooltip_resets_its_state_and_ignores_hint_events() {
+    #[component]
+    fn DisabledHoverTooltipScreen() -> impl IntoElement {
+        let disabled = signal(false);
+        let changes = signal(Vec::<String>::new());
+        on_key("f8", move |_| disabled.update(|d| *d = !*d));
+        view()
+            .pt(px(100.0))
+            .pl(px(40.0))
+            .child(
+                view()
+                    .test_id("trigger")
+                    .w(px(80.0))
+                    .h(px(30.0))
+                    .tooltip(
+                        tooltip()
+                            .disabled(move || disabled.get())
+                            .on_open_change(move |e: &TooltipEvent| {
+                                if let TooltipEvent::OpenChange(open, reason) = e {
+                                    changes.update(|c| c.push(format!("{open}:{reason:?}")));
+                                }
+                            })
+                            .child(text("Tip")),
+                    )
+                    .child(text("Trigger")),
+            )
+            .child(view().test_id("away").h(px(200.0)).child(text("Away")))
+            .child(text(move || {
+                format!("Changes:[{}]", changes.get().join(" "))
+            }))
+    }
+
+    let mut app = start(
+        nsh_testing::windowed_root::<DisabledHoverTooltipScreen>(),
+        false,
+    )
+    .app;
+
+    // Open via hover, then disable and immediately re-enable without moving
+    // the pointer: resetting the uncontrolled open state prevents a ghost reopen.
+    app.hover("id:trigger").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Tip"), "opened after hover delay");
+    assert!(app.shows("Changes:[true:Hover]"));
+
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"), "hidden immediately when disabled");
+    assert!(
+        app.shows("Changes:[true:Hover]"),
+        "disabling emits no OpenChange; got {:?}",
+        app.screen().texts()
+    );
+
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        !app.shows("Tip"),
+        "re-enabling does not ghost-reopen after uncontrolled state reset"
+    );
+
+    // Move away and hover again to reopen, then disable and exercise both
+    // hint hide and hint show while disabled: neither emits OpenChange.
+    app.hover("id:away").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        app.shows("Changes:[true:Hover]"),
+        "leaving after reset emits no stale false OpenChange; got {:?}",
+        app.screen().texts()
+    );
+
+    app.hover("id:trigger").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Tip"), "reopened on fresh hover");
+    assert!(app.shows("Changes:[true:Hover true:Hover]"));
+
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"), "hidden when disabled again");
+
+    app.hover("id:away").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        app.shows("Changes:[true:Hover true:Hover]"),
+        "hint hide while disabled must not emit OpenChange; got {:?}",
+        app.screen().texts()
+    );
+
+    app.hover("id:trigger").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(!app.shows("Tip"), "hint show while disabled stays hidden");
+    app.hover("id:away").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        app.shows("Changes:[true:Hover true:Hover]"),
+        "hint show/hide while disabled must not emit OpenChange; got {:?}",
+        app.screen().texts()
+    );
+
+    // Re-enabling keeps it closed until a new hover opens it normally.
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"));
+    app.hover("id:trigger").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Tip"), "works normally once re-enabled");
+}
+
+#[test]
+fn disabling_an_open_uncontrolled_terminal_tooltip_resets_its_state_and_ignores_focus_hide() {
+    #[component]
+    fn DisabledTerminalTooltipScreen() -> impl IntoElement {
+        let disabled = signal(false);
+        let changes = signal(Vec::<String>::new());
+        on_key("f8", move |_| disabled.update(|d| *d = !*d));
+        view()
+            .pt(px(100.0))
+            .pl(px(40.0))
+            .child(
+                view()
+                    .test_id("trigger")
+                    .w(px(80.0))
+                    .h(px(30.0))
+                    .focusable(true)
+                    .tooltip(
+                        tooltip()
+                            .disabled(move || disabled.get())
+                            .on_open_change(move |e: &TooltipEvent| {
+                                if let TooltipEvent::OpenChange(open, reason) = e {
+                                    changes.update(|c| c.push(format!("{open}:{reason:?}")));
+                                }
+                            })
+                            .child(text("Tip")),
+                    )
+                    .child(text("Trigger")),
+            )
+            .child(view().test_id("next").focusable(true).child(text("Next")))
+            .child(text(move || {
+                format!("Changes:[{}]", changes.get().join(" "))
+            }))
+    }
+
+    let mut app = start_on(
+        nsh_testing::windowed_root::<DisabledTerminalTooltipScreen>(),
+        false,
+        Os::Linux,
+        Idiom::Terminal,
+    )
+    .app;
+
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.shows("Tip"), "shown for keyboard focus in terminal");
+    assert!(app.shows("Changes:[true:Focus]"));
+
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"), "hidden when disabled in terminal");
+
+    // Moving focus away while disabled must not emit OpenChange(false, Focus).
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        app.shows("Changes:[true:Focus]"),
+        "focus hint hide while disabled must not emit OpenChange; got {:?}",
+        app.screen().texts()
+    );
+
+    // Re-enabling without refocusing must not ghost-reopen.
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"), "does not ghost-reopen in terminal");
+
+    // Refocusing reopens normally.
+    app.press_key("shift+tab").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.shows("Tip"), "reopens on fresh keyboard focus");
+}
+
+#[test]
+fn disabling_a_default_open_tooltip_does_not_reopen_it_when_reenabled() {
+    #[derive(Clone, PartialEq, Props)]
+    struct DefaultOpenDisabledProps {
+        initially_disabled: bool,
+    }
+
+    #[component]
+    fn DefaultOpenDisabledScreen(props: DefaultOpenDisabledProps) -> impl IntoElement {
+        let disabled = signal(props.initially_disabled);
+        on_key("f8", move |_| disabled.update(|d| *d = !*d));
+        view().pt(px(100.0)).pl(px(40.0)).child(
+            view()
+                .test_id("trigger")
+                .w(px(80.0))
+                .h(px(30.0))
+                .tooltip(
+                    tooltip()
+                        .default_open(true)
+                        .disabled(move || disabled.get())
+                        .child(text("Tip")),
+                )
+                .child(text("Trigger")),
+        )
+    }
+
+    // Initially enabled with default_open(true), then disabled and re-enabled.
+    let mut app = start(
+        nsh_testing::windowed_root_with::<DefaultOpenDisabledScreen>(|| DefaultOpenDisabledProps {
+            initially_disabled: false,
+        }),
+        false,
+    )
+    .app;
+    assert!(app.shows("Tip"), "shown initially via default_open(true)");
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"), "hidden when disabled");
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        !app.shows("Tip"),
+        "does not ghost-reopen after default_open tooltip was disabled"
+    );
+
+    // Initially disabled with default_open(true), then enabled later.
+    let mut app = start(
+        nsh_testing::windowed_root_with::<DefaultOpenDisabledScreen>(|| DefaultOpenDisabledProps {
+            initially_disabled: true,
+        }),
+        false,
+    )
+    .app;
+    assert!(!app.shows("Tip"), "hidden while initially disabled");
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        !app.shows("Tip"),
+        "enabling a disabled default_open tooltip does not ghost-reopen it"
+    );
+}
+
+#[test]
+fn disabling_a_tooltip_clears_pending_instant_entrance() {
+    #[component]
+    fn DisabledInstantEntranceScreen() -> impl IntoElement {
+        let pen_open = signal(false);
+        let pen_disabled = signal(false);
+        on_key("f8", move |_| pen_disabled.update(|d| *d = !*d));
+        on_key("f9", move |_| pen_open.set(true));
+        view()
+            .pt(px(100.0))
+            .pl(px(40.0))
+            .child(
+                view()
+                    .flex_row()
+                    .child(
+                        view()
+                            .test_id("move")
+                            .w(px(60.0))
+                            .h(px(30.0))
+                            .tooltip(
+                                tooltip()
+                                    .starting_class("transition-opacity duration-200 opacity-0")
+                                    .child(view().test_id("move-tip").child(text("move-tip"))),
+                            )
+                            .child(text("move")),
+                    )
+                    .child(
+                        view()
+                            .test_id("pen")
+                            .w(px(60.0))
+                            .h(px(30.0))
+                            .tooltip(
+                                tooltip()
+                                    .open(move || Some(pen_open.get()))
+                                    .disabled(move || pen_disabled.get())
+                                    .starting_class("transition-opacity duration-200 opacity-0")
+                                    .child(view().test_id("pen-tip").child(text("pen-tip"))),
+                            )
+                            .child(text("pen")),
+                    ),
+            )
+            .child(view().test_id("away").h(px(200.0)).child(text("Away")))
+    }
+
+    let mut app = start(
+        nsh_testing::windowed_root::<DisabledInstantEntranceScreen>(),
+        false,
+    );
+    app.app.hover("id:move").unwrap();
+    app.app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.app.shows("move-tip"));
+
+    // Hovering pen within the grace period requests HintReason::Instant, which
+    // queues `at_once = true` while controlled `open` stays false.
+    app.app.hover("id:pen").unwrap();
+    app.app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.app.shows("pen-tip"));
+
+    // Disabling must clear `at_once`, so re-enabling and opening later uses its
+    // normal starting look instead of skipping the entrance.
+    app.app.press_key("f8").unwrap();
+    app.app.run_for(Duration::from_millis(20)).unwrap();
+    app.app.press_key("f8").unwrap();
+    app.app.press_key("f9").unwrap();
+    app.app.wait_for("pen-tip").unwrap();
+    assert_eq!(
+        app.popup_styles("pen-tip").first(),
+        Some(&0.0),
+        "disabling must clear pending at_once so later opening uses starting_class; got {:?}",
+        app.popup_styles("pen-tip")
+    );
+}
+
+#[test]
+fn disabled_controlled_tooltip_hides_ignores_hint_events_and_restores_when_reenabled() {
+    #[component]
+    fn DisabledControlledTooltipScreen() -> impl IntoElement {
+        let open = signal(true);
+        let disabled = signal(false);
+        let changes = signal(Vec::<String>::new());
+        on_key("f8", move |_| disabled.update(|d| *d = !*d));
+        on_key("f9", move |_| open.update(|o| *o = !*o));
+        view()
+            .pt(px(100.0))
+            .pl(px(40.0))
+            .child(
+                view()
+                    .test_id("trigger")
+                    .w(px(80.0))
+                    .h(px(30.0))
+                    .focusable(true)
+                    .tooltip(
+                        tooltip()
+                            .open(move || Some(open.get()))
+                            .disabled(move || disabled.get())
+                            .on_open_change(move |e: &TooltipEvent| {
+                                if let TooltipEvent::OpenChange(next, reason) = e {
+                                    changes.update(|c| c.push(format!("{next}:{reason:?}")));
+                                }
+                            })
+                            .child(text("Tip")),
+                    )
+                    .child(text("Trigger")),
+            )
+            .child(
+                view()
+                    .test_id("away")
+                    .focusable(true)
+                    .h(px(200.0))
+                    .child(text("Away")),
+            )
+            .child(text(move || {
+                format!("Changes:[{}]", changes.get().join(" "))
+            }))
+    }
+
+    let mut app = start_on(
+        nsh_testing::windowed_root::<DisabledControlledTooltipScreen>(),
+        false,
+        Os::Windows,
+        Idiom::Desktop,
+    )
+    .app;
+
+    assert!(app.shows("Tip"), "shown while controlled open=true");
+    assert!(app.shows("Changes:[]"));
+
+    // Disabling hides it without emitting OpenChange.
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"), "hidden while disabled");
+    assert!(app.shows("Changes:[]"));
+
+    // Both pointer and focus hint show/hide events are ignored while disabled.
+    app.hover("id:trigger").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    app.hover("id:away").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"), "stays hidden across hint events");
+    assert!(
+        app.shows("Changes:[]"),
+        "controlled tooltip while disabled must not emit spurious OpenChange; got {:?}",
+        app.screen().texts()
+    );
+
+    // Re-enabling respects the controlled `open = Some(true)` prop again.
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        app.shows("Tip"),
+        "restores controlled open=true on re-enable"
+    );
+    assert!(app.shows("Changes:[]"));
+
+    // Updating controlled `open` to false while disabled is respected on re-enable.
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.shows("Tip"));
+    app.press_key("f9").unwrap();
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        !app.shows("Tip"),
+        "respects controlled open=false on re-enable"
+    );
+    assert!(app.shows("Changes:[]"));
+}
+
+#[test]
 fn popover_external_anchor_places_popup_and_keeps_trigger_outside_and_focus_rules() {
     use nsh_core::element::{ElementTarget, Placement};
 

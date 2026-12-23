@@ -76,3 +76,32 @@ test('the raw Markdown keeps every block, without the tabs word', () => {
   expect(plain).toContain('```sh title="x"\nnsh run');
   expect(plain).not.toMatch(/\btabs\b/);
 });
+
+const NAMED = [
+  '```sh tabs tab="macOS / Linux"',
+  'curl -fsSL https://nsh.dev/install.sh | sh',
+  '```',
+  '',
+  '```powershell tabs tab=Scoop',
+  'scoop install nsh',
+  '```',
+  '',
+].join('\n');
+
+test('a fence can name its tab', async () => {
+  const html = await render(NAMED, 'docs/installation.md');
+  expect(html.match(/data-code-tabs/g)?.length).toBe(1);
+  expect(html).toContain('aria-label="Options"');
+  expect(html).toMatch(/data-tab="tab:macos-linux"[^>]*>macOS \/ Linux<\/button>/);
+  expect(html).toMatch(/data-tab="tab:scoop"[^>]*>Scoop<\/button>/);
+  // The name is not left in the code block's meta.
+  expect(html).not.toMatch(/tab=("macOS|Scoop)/);
+  expect(await render(NAMED, 'zh-CN/docs/installation.md')).toContain('aria-label="选项"');
+});
+
+test('the raw Markdown labels named blocks', () => {
+  const plain = stripTabsMeta(NAMED);
+  expect(plain).toContain('**macOS / Linux**:\n\n```sh\ncurl');
+  expect(plain).toContain('**Scoop**:\n\n```powershell\nscoop install nsh');
+  expect(plain).not.toMatch(/\btabs?\b|tab=/);
+});

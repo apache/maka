@@ -145,12 +145,14 @@ impl Metadata {
             ));
         }
         if let Some(id) = &row.session_id {
-            if id != expected {
+            // A forked Claude session starts with its parent's rows, which keep the parent's ID.
+            if id == expected {
+                self.matched = true;
+            } else if self.matched {
                 return Err(Error::Invalid(
                     "Claude session identity does not match the selected session",
                 ));
             }
-            self.matched = true;
         }
         if self.cwd.is_none() {
             self.cwd = source_cwd(row.cwd.clone());

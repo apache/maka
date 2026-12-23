@@ -27,6 +27,7 @@ mod dist;
 mod emoji;
 mod ios;
 mod run;
+mod runtime;
 mod term;
 mod web;
 
@@ -73,6 +74,9 @@ enum Task {
         /// ABIs to build (default: arm64-v8a, armeabi-v7a and x86_64).
         #[arg(long)]
         abi: Vec<String>,
+        /// Only classes.dex: no libnsh.so (an app builds its own).
+        #[arg(long)]
+        dex_only: bool,
     },
     /// Run clippy on the Android crate and `nsh-extra`'s modules for
     /// Android (with the NDK set up).
@@ -152,13 +156,18 @@ fn forget_cargo_run() {
 fn task(task: Task) -> anyhow::Result<()> {
     match task {
         Task::Run(args) => run::run(args),
-        Task::Android { release, dev, abi } => {
+        Task::Android {
+            release,
+            dev,
+            abi,
+            dex_only,
+        } => {
             let abis = if abi.is_empty() {
                 android::ABIS.iter().map(|a| a.to_string()).collect()
             } else {
                 abi
             };
-            android::build(release, dev, &abis).map(|_| ())
+            android::build(release, dev, &abis, dex_only, None).map(|_| ())
         }
         Task::ClippyAndroid => android::clippy(),
         Task::AndroidEmbed(options) => android::embed(options).map(|out| term::note(out.display())),

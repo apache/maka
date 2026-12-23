@@ -65,6 +65,14 @@ fn Fixed() -> impl IntoElement {
     view().flex_1().child(text("A card"))
 }
 
+#[component]
+fn ShortInput() -> impl IntoElement {
+    nsh_base::input()
+        .multiline(true)
+        .default_value("Short")
+        .flex_1()
+}
+
 /// A scroll view switched off, however long its content.
 #[component]
 fn Off() -> impl IntoElement {
@@ -197,5 +205,8 @@ pub(super) fn run() {
         "over an overflowing scroll view the app scrolls (moved {app})"
     );
     assert_eq!(host, 0, "and the host gets nothing");
+    let (host, _) = check(platform::Root::of::<ShortInput>, "short multiline input");
+    // The editor waits for the first move before passing the gesture up.
+    assert_eq!(host, GESTURE - 1);
     println!("embedded scroll: ok");
 }

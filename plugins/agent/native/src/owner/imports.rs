@@ -32,6 +32,8 @@ mod capture;
 mod copy;
 mod history_source;
 mod preview;
+#[cfg(test)]
+mod tests;
 use access::SourceRead;
 
 #[derive(Clone, Copy)]
@@ -75,6 +77,14 @@ impl Failure {
 struct Sources {
     revision: u64,
     sources: Vec<ImportSource>,
+}
+pub(super) fn adapter_name(location: &ImportLocation) -> &'static str {
+    match location {
+        ImportLocation::Codex { .. } => "codex",
+        ImportLocation::ClaudeCode { .. } => "claude-code",
+        ImportLocation::OpenCode { .. } => "opencode",
+        ImportLocation::Antigravity { .. } => "antigravity",
+    }
 }
 fn namespace() -> Namespace {
     Namespace::new(IMPLEMENTATION, maka_plugin_core::scope::Scope::Profile)
@@ -169,7 +179,7 @@ impl Owner {
                         &reader,
                         catalog::Query {
                             text: query.text,
-                            cwd: None,
+                            cwd: query.cwd,
                             include_archived: query.include_archived,
                             limit: 16,
                             cursor: query.cursor,
@@ -177,16 +187,32 @@ impl Owner {
                     )
                     .await?;
                 reader.validate(self).await?;
+                let external_ids: Vec<String> =
+                    page.entries.iter().map(|entry| entry.id.clone()).collect();
+                let imported = self
+                    .durable
+                    .latest_imported_sessions_by_source(
+                        self.run_owner(),
+                        self.prefix.clone(),
+                        adapter_name(&reader.source.location).to_owned(),
+                        external_ids,
+                    )
+                    .await
+                    .map_err(Failure::from)?;
                 let entries = page
                     .entries
                     .into_iter()
-                    .map(|entry| ImportEntry {
-                        id: entry.id,
-                        path: entry.path,
-                        title: entry.title,
-                        cwd: entry.cwd,
-                        updated_at: entry.updated_at,
-                        archived: entry.archived,
+                    .map(|entry| {
+                        let imported_session_id = imported.get(&entry.id).cloned();
+                        ImportEntry {
+                            id: entry.id,
+                            path: entry.path,
+                            title: entry.title,
+                            cwd: entry.cwd,
+                            updated_at: entry.updated_at,
+                            archived: entry.archived,
+                            imported_session_id,
+                        }
                     })
                     .collect();
                 return Ok(ImportsPage::Catalog {

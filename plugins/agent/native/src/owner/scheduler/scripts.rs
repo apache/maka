@@ -59,7 +59,7 @@ impl Owner {
         }
         self.check_automation(
             &target.session_id,
-            &config,
+            config,
             approval.sandbox_ceiling().unwrap_or(&Sandbox::Disabled),
             source,
             prev_state,
@@ -73,13 +73,19 @@ impl Owner {
     async fn check_automation(
         self: &Arc<Self>,
         session_id: &str,
-        config: &ResolvedConfiguration,
+        mut config: ResolvedConfiguration,
         ceiling: &Sandbox,
         source: String,
         prev_state: Option<&str>,
         cancellation: CancellationToken,
     ) -> Result<ScriptExecution, ToolError> {
+        Owner::apply_native_access(&mut config);
+        let scope = self
+            .current_work_scope(session_id, &config)
+            .await
+            .map_err(failed)?;
         let run_cancel = cancellation.child_token();
+        let (lease, effects) = scope.accept(run_cancel.clone());
         let timed_out = Arc::new(AtomicBool::new(false));
         let timer_cancel = run_cancel.clone();
         let timer_flag = timed_out.clone();
@@ -88,7 +94,7 @@ impl Owner {
             timer_flag.store(true, Ordering::Release);
             timer_cancel.cancel();
         });
-        let built = AutomationTools::build(self, session_id, config, ceiling, &run_cancel).await;
+        let built = AutomationTools::build(self, lease.store(), config, ceiling, &run_cancel).await;
         let result = match built {
             Ok((tools, metadata)) => {
                 run_script_with_watchdog(
@@ -96,7 +102,7 @@ impl Owner {
                     metadata,
                     source,
                     prev_state,
-                    run_cancel,
+                    run_cancel.clone(),
                     timed_out.clone(),
                 )
                 .await
@@ -114,13 +120,19 @@ impl Owner {
             Err(error) => Err(error),
         };
         watchdog.abort();
+        run_cancel.cancel();
+        effects
+            .settle()
+            .await
+            .map_err(|error| ToolError::CleanupUnconfirmed(error.to_string()))?;
+        lease.finish();
         result
     }
 
     pub(super) async fn test_script_preview(
         self: &Arc<Self>,
         session_id: &str,
-        config: &ResolvedConfiguration,
+        config: ResolvedConfiguration,
         ceiling: &Sandbox,
         source: String,
         cancellation: CancellationToken,
@@ -163,7 +175,7 @@ impl Owner {
     pub(super) async fn test_script(
         self: &Arc<Self>,
         session_id: &str,
-        config: &ResolvedConfiguration,
+        config: ResolvedConfiguration,
         ceiling: &Sandbox,
         source: String,
         state: Option<Value>,

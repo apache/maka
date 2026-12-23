@@ -19,29 +19,32 @@
 
 export const replyDistance = 80;
 
-export function createReplySwipe(canReply: () => boolean, tick: () => void) {
-  let origin: number | undefined;
-  let ticked = false;
-  function update(dx: number) {
-    if (!ticked && dx <= -replyDistance && canReply()) {
-      ticked = true;
-      tick();
-    }
-  }
+export function createReplySwipe(
+  canReply: () => boolean,
+  tick: () => void,
+  readOffset: () => Promise<number>,
+) {
+  let drag: { reading: boolean; ticked: boolean } | undefined;
   return {
-    start(x: number, dx: number) {
-      origin = x;
-      ticked = false;
-      update(dx);
+    start() {
+      drag = { reading: false, ticked: false };
     },
-    move(pageX: number) {
-      if (origin !== undefined) update(pageX - origin);
+    async move() {
+      const current = drag;
+      if (!current || current.reading || current.ticked || !canReply()) return;
+      current.reading = true;
+      const offset = await readOffset();
+      current.reading = false;
+      if (drag === current && offset <= -replyDistance && canReply()) {
+        current.ticked = true;
+        tick();
+      }
     },
-    end(dx: number, cancelled: boolean) {
-      if (origin === undefined) return false;
-      origin = undefined;
-      if (cancelled || dx > -replyDistance || !canReply()) return false;
-      update(dx);
+    end(offset: number, cancelled: boolean) {
+      const current = drag;
+      drag = undefined;
+      if (!current || cancelled || offset > -replyDistance || !canReply()) return false;
+      if (!current.ticked) tick();
       return true;
     },
   };

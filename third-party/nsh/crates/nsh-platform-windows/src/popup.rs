@@ -803,8 +803,11 @@ fn work_area(host: &Host, scale: f32) -> Option<Bounds<Points>> {
 /// The screen rectangle (whole pixels) of what `view` and its subtree draw
 /// now, at its frame in the root view whose client area is at `origin`:
 /// its bounds, out by its shadows and outline ([`crate::render::drawn_area`]),
-/// through its own transform (a transition's scale or slide). Its bounds
-/// where that is not known (an item it hosts unclipped, a 3D transform).
+/// through its own transform (a transition's scale or slide), joined with
+/// that area untransformed: an entry that scales up to 1 (0.96 → 1) or
+/// slides into its frame then fits from its first frame, so the popup is
+/// not moved and redrawn mid-animation (#6251). Its bounds where that is
+/// not known (an item it hosts unclipped, a 3D transform).
 fn needed_rect(view: &NshView, origin: POINT, scale: f32) -> RECT {
     let (frame, transform) = {
         let state = view.state();
@@ -813,7 +816,11 @@ fn needed_rect(view: &NshView, origin: POINT, scale: f32) -> RECT {
     let (w, h) = (frame.size.width.0, frame.size.height.0);
     let mut area = crate::render::drawn_area(view).unwrap_or(crate::render::rect_f(0.0, 0.0, w, h));
     if let Some(t) = transform.filter(|t| t.is_affine()) {
-        area = crate::compose::map_bounds(&t.to_3x2(), &area);
+        let mapped = crate::compose::map_bounds(&t.to_3x2(), &area);
+        area.left = area.left.min(mapped.left);
+        area.top = area.top.min(mapped.top);
+        area.right = area.right.max(mapped.right);
+        area.bottom = area.bottom.max(mapped.bottom);
     }
     RECT {
         left: origin.x + ((frame.origin.x.0 + area.left) * scale).floor() as i32,
@@ -1127,6 +1134,31 @@ mod tests {
         ));
         // SAFETY: the window made above.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    // A tall overlay entering at scale 0.96 needs its whole frame from the
+    // first frame: the popup must not grow (move and redraw) as it settles
+    // to 1 (#6251).
+    #[test]
+    fn a_scale_in_needs_the_untransformed_frame_from_the_start() {
+        let overlay = NshView::new(44, nsh_core::ViewKind::View);
+        let origin = POINT { x: 0, y: 0 };
+        overlay.state_mut().frame = crate::geom::rect(10.0, 20.0, 240.0, 800.0);
+        let settled = needed_rect(&overlay, origin, 1.0);
+        let mut transform = nsh_core::Transform::IDENTITY;
+        transform.push(nsh_core::TransformKind::Scale, 0.96);
+        overlay.state_mut().style.transform = transform;
+        let entering = needed_rect(&overlay, origin, 1.0);
+        assert_eq!(
+            (entering.left, entering.top, entering.right, entering.bottom),
+            (settled.left, settled.top, settled.right, settled.bottom)
+        );
+        // Growing past the frame still counts.
+        let mut transform = nsh_core::Transform::IDENTITY;
+        transform.push(nsh_core::TransformKind::Scale, 1.1);
+        overlay.state_mut().style.transform = transform;
+        let grown = needed_rect(&overlay, origin, 1.0);
+        assert!(grown.top < settled.top && grown.bottom > settled.bottom);
     }
 
     #[test]

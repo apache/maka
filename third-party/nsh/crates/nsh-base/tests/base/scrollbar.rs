@@ -16,7 +16,7 @@ use nsh_base::{
     scrollbar, set_scrollbar_theme,
 };
 use nsh_core::{
-    MountItem, NodeId, PointerEvents, Size, Transform,
+    Command, MountItem, NodeId, PointerEvents, Size, Transform,
     animation::{AnimationOp, AnimationProp, Driver},
     geometry::point,
     platform::{Idiom, Os},
@@ -224,7 +224,12 @@ fn start_full(
     let record = seen.clone();
     app.observe(move |_, batch| {
         let mut seen = record.0.lock().unwrap();
-        let scrolled = batch.items.iter().any(|item| matches!(item, MountItem::Command { .. }));
+        // A scroll command, not any command: the finger's lift clears the
+        // JS responder (`ClearJsResponder`), in the last move's batch only
+        // when the engine's turn takes both.
+        let scrolled = batch.items.iter().any(|item| {
+            matches!(item, MountItem::Command { command: Command::ScrollTo { .. }, .. })
+        });
         let moved = batch.items.iter().any(|item| {
             matches!(item, MountItem::ViewStyle { style, .. } if style.transform != Transform::default())
         });

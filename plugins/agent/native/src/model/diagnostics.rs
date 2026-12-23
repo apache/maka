@@ -174,7 +174,9 @@ pub(super) fn network(stage: &'static str, error: &maka_network::Error, connecti
         maka_network::Error::InvalidProxy => "proxy_invalid",
         maka_network::Error::ProxyDiscovery(_) => "system_proxy_discovery_failed",
         maka_network::Error::MissingCredentials => "proxy_credentials_missing",
-        maka_network::Error::InvalidUpgrade => "network_invalid_upgrade",
+        maka_network::Error::UpgradeRejected(_) | maka_network::Error::InvalidUpgrade => {
+            "network_invalid_upgrade"
+        }
         maka_network::Error::InvalidHeaders => "network_invalid_headers",
         maka_network::Error::RedirectLimit => "network_redirect_limit",
         maka_network::Error::Transport(_) => "network_transport",

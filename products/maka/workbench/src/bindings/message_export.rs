@@ -358,15 +358,14 @@ where
         }));
     };
 
-    use nsh_core::file_dialog::{FileFilter, SaveDialog};
+    use nsh_core::file_dialog::{FileDialog, FileFilter};
 
     let stem = sanitize_export_stem(suggested_title, "maka-message");
-    let chosen = nsh_core::element::pick_save_path(
-        SaveDialog::new()
-            .file_name(format!("{stem}.png"))
-            .filter(FileFilter::new("PNG Image", ["png"])),
-    )
-    .await?;
+    let chosen = FileDialog::new()
+        .file_name(format!("{stem}.png"))
+        .filter(FileFilter::new("PNG Image", ["png"]))
+        .save_file()
+        .await?;
 
     let Some(target_path) = chosen else {
         return Ok(json!({ "saved": false }));
@@ -397,7 +396,7 @@ pub(super) async fn export_message_text(
     if content.len() > MAX_EXPORT_TEXT_BYTES {
         return Err("Message is too large to export.".to_owned());
     }
-    use nsh_core::file_dialog::{FileFilter, SaveDialog};
+    use nsh_core::file_dialog::{FileDialog, FileFilter};
 
     let stem = sanitize_export_stem(&suggested_title, "maka-message");
     let is_markdown = format.eq_ignore_ascii_case("md") || format.eq_ignore_ascii_case("markdown");
@@ -408,12 +407,11 @@ pub(super) async fn export_message_text(
         "Plain Text"
     };
 
-    let chosen = nsh_core::element::pick_save_path(
-        SaveDialog::new()
-            .file_name(format!("{stem}.{ext}"))
-            .filter(FileFilter::new(filter_name, [ext])),
-    )
-    .await?;
+    let chosen = FileDialog::new()
+        .file_name(format!("{stem}.{ext}"))
+        .filter(FileFilter::new(filter_name, [ext]))
+        .save_file()
+        .await?;
 
     let Some(target_path) = chosen else {
         return Ok(json!({ "saved": false }));

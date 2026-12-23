@@ -116,6 +116,100 @@ pub enum DesktopCapability {
     MenuBarItems,
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum RoomSpaceCapability {
+    Reliable,
+    Datagram,
+    Bulk,
+    Media,
+}
+
+/// UI runtime hosting a Room Space's client surface.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum RoomSpaceUiRuntime {
+    /// Sandboxed NSH QuickJS/TSX `<PluginSurface>` (default; backwards-compatible).
+    #[default]
+    Nsh,
+    /// Multi-file HTML/JS/WASM/WebGL `<WebView>` served over `maka-space://<spaceId>/...`.
+    Webview,
+}
+
+impl RoomSpaceUiRuntime {
+    pub fn is_nsh(&self) -> bool {
+        matches!(self, Self::Nsh)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Nsh => "nsh",
+            Self::Webview => "webview",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomSpaceDeclaration {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    pub host_entry: String,
+    pub ui_entry: String,
+    #[serde(default, skip_serializing_if = "RoomSpaceUiRuntime::is_nsh")]
+    pub ui_runtime: RoomSpaceUiRuntime,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_companion_spaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<RoomSpaceCapability>,
+}
+
+/// Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomSpaceSummary {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "RoomSpaceUiRuntime::is_nsh")]
+    pub ui_runtime: RoomSpaceUiRuntime,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_companion_spaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<RoomSpaceCapability>,
+}
+
+impl From<&RoomSpaceDeclaration> for RoomSpaceSummary {
+    fn from(space: &RoomSpaceDeclaration) -> Self {
+        Self {
+            id: space.id.clone(),
+            display_name: space.display_name.clone(),
+            description: space.description.clone(),
+            ui_runtime: space.ui_runtime,
+            default_companion_spaces: space.default_companion_spaces.clone(),
+            capabilities: space.capabilities.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UiEntry {

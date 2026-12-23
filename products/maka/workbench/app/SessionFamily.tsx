@@ -43,6 +43,7 @@ import {
   C,
   captionTextStyle,
   controlHoverStyle,
+  dropdownMotionProps,
   floatingStyle,
   PILL,
   quietActiveStyle,
@@ -115,6 +116,7 @@ function FamilyPopover(props: {
       align={props.align}
       offset={6}
       margin={8}
+      {...dropdownMotionProps('bottom', props.align ?? 'start')}
       style={props.shrink ? { minWidth: 0, flexShrink: 1 } : undefined}
       popupStyle={{ ...floatingStyle(), width: 336, padding: 6 }}
       trigger={props.trigger}
@@ -231,6 +233,7 @@ function FamilyPopover(props: {
                       disabled={actionsDisabled()}
                       offset={4}
                       margin={8}
+                      {...dropdownMotionProps()}
                       popupStyle={floatingStyle()}
                       onOpenChange={({ open }) => contextMenuOpen.set(open)}
                       trigger={
@@ -406,6 +409,7 @@ function FamilyPopover(props: {
                                 offset={4}
                                 margin={8}
                                 align="end"
+                                {...dropdownMotionProps('bottom', 'end')}
                                 popupStyle={floatingStyle()}
                                 onOpenChange={({ open }) => actionsMenuOpen.set(open)}
                                 trigger={
