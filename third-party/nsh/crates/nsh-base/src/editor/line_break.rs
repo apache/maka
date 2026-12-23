@@ -31,12 +31,16 @@ pub(crate) fn text_break(
 ) -> Option<usize> {
     let bytes = text.as_bytes();
     let ascii_pair = |offset: usize| bytes[offset - 1].is_ascii() && bytes[offset].is_ascii();
+    // Graphemes are segmented from the visible run's start: after the label
+    // before it (`context`, never before `row_start`), as `units` does, so a
+    // break never lands inside a grapheme even when a label splits one.
+    let run_start = row_start.max(context);
     let mut context = row_start.saturating_sub(BREAK_CONTEXT).max(context);
     while !text.is_char_boundary(context) {
         context -= 1;
     }
     // A row starts at a grapheme boundary: graphemes are found from there.
-    let row = &text[row_start..];
+    let row = &text[run_start..];
     // Opportunities after `start`, up to `max`, are looked for; `bound` is
     // a char's offset, and the span ends after that char, so it decides
     // the break before it.
@@ -82,7 +86,7 @@ pub(crate) fn text_break(
             if offset > start
                 && offset > floor
                 && !ascii_pair(offset)
-                && is_grapheme_boundary(row, offset - row_start)
+                && is_grapheme_boundary(row, offset - run_start)
             {
                 found = Some(offset);
             }

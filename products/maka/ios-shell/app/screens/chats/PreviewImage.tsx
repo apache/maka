@@ -19,21 +19,9 @@
 
 import { Image, type ImageProps, type ViewRef } from 'nsh';
 import { iosAttachments } from 'maka/host';
+import { previewImageEvents } from './previewImageEvents';
 
 export function PreviewImage(props: Omit<ImageProps, 'ref'> & { ref?: (view: ViewRef) => void }) {
-  let view: ViewRef;
-  return (
-    <Image
-      {...props}
-      ref={(ref) => {
-        view = ref;
-        props.ref?.(ref);
-      }}
-      onLoad={(event) => {
-        iosAttachments.liveText(view);
-        props.onLoad?.(event);
-      }}
-      onLayout={() => iosAttachments.liveText(view)}
-    />
-  );
+  const events = previewImageEvents(props, (view) => iosAttachments.liveText(view));
+  return <Image {...props} {...events} />;
 }

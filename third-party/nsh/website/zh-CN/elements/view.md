@@ -86,7 +86,7 @@ view 用 flexbox 布局子元素，默认值为：`flexDirection: "column"`、`f
 
 ## 属性
 
-`View` 有一个自己的属性 `selectable`（Rust 中为 `.selectable(true)`）：视图中的文字作为一个选区一起选择（[文字选择](./text-selection.md)）。其余是[通用属性](./index.md#通用属性)：样式（`style`、`class`、`classList`；Rust 中为 `Styled` 方法）、`disabled`，按压属性（`onPress`、`onLongPress`、`onPressDown`、`onPressUp`、`delayLongPress`、`hitSlop`），状态样式（`activeStyle`、`hoverStyle`、`focusStyle`、`disabledStyle`、`checkedStyle`），`onMouseEnter` / `onMouseMove` / `onMouseLeave`、`onWheel`、`onPinch`、`onMouseUp`、`onContextMenu`，`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`，`focusable`、`captureKeys`、`onKeyDown` / `onKeyUp`、`onLayout`、`ref`、`nativeID`、`testID`，Web 上页面的标记（`web={{ element }}`），手势属性（`pan`、`pinch`、`rotation` 及其事件），触摸与响应者属性，无障碍属性，以及 `ios` / `android` / `desktop`。
+`View` 有一个自己的属性 `selectable`（Rust 中为 `.selectable(true)`）：视图中的文字作为一个选区一起选择（[文字选择](./text-selection.md)）。其余是[通用属性](./index.md#通用属性)：样式（`style`、`class`、`classList`；Rust 中为 `Styled` 方法）、`disabled`，按压属性（`onPress`、`onLongPress`、`onPressDown`、`onPressUp`、`delayLongPress`、`hitSlop`），状态样式（`activeStyle`、`hoverStyle`、`focusStyle`、`disabledStyle`、`checkedStyle`），`onMouseEnter` / `onMouseMove` / `onMouseLeave`、`onWheel`、`onPinch`、`onMouseUp`、`onAuxClick`、`onContextMenu`，`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`，应用内拖放属性（`dragValue`、`dragPreview`、`canDrop` 及其事件，见[拖放](./drag-and-drop.md)），`focusable`、`captureKeys`、`onKeyDown` / `onKeyUp`、`onLayout`、`ref`、`nativeID`、`testID`，Web 上页面的标记（`web={{ element }}`），手势属性（`pan`、`pinch`、`rotation` 及其事件），触摸与响应者属性，无障碍属性，以及 `ios` / `android` / `desktop`。
 
 ## 可选择的视图
 
@@ -160,10 +160,13 @@ view()
 | `onWheel` | `.on_wheel` | `WheelEvent` | 鼠标滚轮或触控板在视图（或其内部的视图）上滚动：`position`、`pagePosition`、`delta`、`deltaMode`（`"lines"` 或 `"points"`）和 `modifiers`；比指针下方滚动视图更近的监听者接管滚轮（见[滚轮](./index.md#滚轮)）。 |
 | `onPinch` | `.on_pinch` | `PinchEvent` | 触控板在视图（或其内部的视图）上捏合：`position`、`pagePosition`、`delta`（相对上一次事件的缩放变化）、`phase`（`"start"`、`"move"`、`"end"`）和 `modifiers`；macOS、Linux、GPUI 后端和 Safari 支持，从捏合开始到结束（[触控板捏合](./index.md#滚轮)）。 |
 | `onMouseUp` | `.on_mouse_up` | `MouseEvent` | 鼠标按键在视图（或其内部的视图）上松开：`button`、`position`、`pagePosition` 和 `modifiers`；桌面平台、终端和 Web 支持，iOS 和 Android 不报告。视图外松开不会报告（没有指针捕获）。 |
+| `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | 非主鼠标按键在 10 点阈值内按下并松开、且未被既有动作消费：`button`（为 `"other"` 时附带 `nativeButton`）、`position`、`pagePosition` 和 `modifiers`；在 `onMouseUp` 之后从最近存活共享祖先触发（见[辅助按键点击](./index.md#auxiliary-clicks)）。桌面平台、终端和 Web 支持，iOS 和 Android 不报告。 |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | 在视图上请求了上下文菜单：辅助按钮、浏览器中的键盘，或 macOS 和 Windows 上的读屏软件（见[上下文菜单](./index.md#上下文菜单)）。 |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }`（`FileDragEvent`） | 本地文件或网页链接进入当前拖放目标，附带文件列表、类型和链接。 |
 | `onFileDragLeave` | `.on_file_drag_leave` | 无 | 本地文件或网页链接离开当前拖放目标。 |
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition? }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
+| `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`；`onDragOver`：`{ value, x, y, width, height }`（`DragEvent`） | 放置目标接受的拖动进入其上方 / 在其上移动并给出指针位置 / 离开它。 |
+| `onDrop` | `.on_drop` | `{ value, x, y, width, height }`（`DragEvent`） | 应用内的拖动在该视图上松开；监听它即使视图成为放置目标。 |
 | `onLayout` | `.on_layout` | `{ bounds }`（`Bounds<Points>`） | 相对父视图的 frame 发生变化。 |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | 通过 `pan` 绑定的拖动开始 / 结束；系统取消时 `cancelled` 为 true。 |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | 通过 `pinch` 绑定的捏合开始 / 结束。 |

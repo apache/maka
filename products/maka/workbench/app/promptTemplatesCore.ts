@@ -556,13 +556,13 @@ export function promptTemplateEdit(
   token: { start: number; end: number } | null,
   content: string,
 ): { start: number; end: number; text: string } {
-  const range = token ?? selection;
-  if (!validSelection(text, selection) || !validSelection(text, range)) {
+  if (!token) return insertPromptTemplateEdit(text, selection, content);
+  if (!validSelection(text, selection) || !validSelection(text, token)) {
     throw new RangeError('Invalid UTF-16 completion range.');
   }
   return {
-    start: range.start,
-    end: range.end,
+    start: token.start,
+    end: token.end,
     text: content,
   };
 }
@@ -623,4 +623,18 @@ export function matchPendingTemplateInsert<TOwner, TEditor>(
     sameSelection(context.selection, pending.beforeSelection) ||
     sameSelection(context.selection, pending.afterSelection);
   return textMatches && selectionMatches ? 'transit' : 'none';
+}
+
+export function promptHistorySearch(entries: readonly string[]) {
+  const key = (value: string) => value.normalize('NFC').toLowerCase();
+  const prompts = [...new Set(entries.toReversed())].map((content, index) => ({
+    index,
+    content,
+    title: promptTemplatePreview(content),
+    key: key(content),
+  }));
+  return (query: string) => {
+    const needle = key(query.trim());
+    return needle ? prompts.filter((prompt) => prompt.key.includes(needle)) : prompts;
+  };
 }

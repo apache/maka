@@ -19,7 +19,10 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendDistinctDraftQuotes } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
+import {
+  appendDistinctDraftQuotes,
+  appendDraftQuote,
+} from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import { spreadsheetColumnName } from '../app/viewers/spreadsheet.ts';
 import { parseCsvText } from '../app/viewers/csvParser.ts';
 import {
@@ -176,15 +179,16 @@ test('workbook quotes use only visible sources and deduplicate identical excerpt
   };
   const east = make('east/report.xlsx', { bytesBase64: 'ZWFzdA==' });
   const west = make('west/report.xlsx', { bytesBase64: 'd2VzdA==' });
-  assert.match(east.text, /^east\/report\.xlsx · /);
-  assert.match(west.text, /^west\/report\.xlsx · /);
+  assert.equal(east.label, 'A1 · 明细 · east/report.xlsx');
+  assert.equal(west.label, 'A1 · 明细 · west/report.xlsx');
+  assert.equal(east.text, west.text);
   const external = (id) => {
     const absolute = '/private/' + id + '/report.xlsx';
     return make(absolute, { absolute });
   };
   const a = external('a');
   const b = external('b');
-  assert.doesNotMatch(a.text, /private/);
+  assert.equal(a.text, east.text);
   const first = make('report.xlsx', { attachment: { kind: 'uploaded', id: 'one' } });
   const second = make('report.xlsx', { attachment: { kind: 'uploaded', id: 'two' } });
   const room = make('report.xlsx', {
@@ -194,12 +198,74 @@ test('workbook quotes use only visible sources and deduplicate identical excerpt
     attachment: { kind: 'history', position: { kind: 'imported', snapshot: 'opaque' } },
   });
   assert.equal(a.label, 'A1 · 明细 · report.xlsx');
-  assert.equal(a.text, 'report.xlsx · 明细 · A1 · 预览值\n1 ["same"]');
+  assert.equal(a.text, '明细 · A1 · 预览值\n1 ["same"]');
   assert.deepEqual(b, a);
   assert.equal(first.label, 'A1 · 明细 · report.xlsx · Attachment');
-  assert.equal(first.text, 'report.xlsx · Attachment · 明细 · A1 · 预览值\n1 ["same"]');
+  assert.equal(first.text, a.text);
   const all = [east, west, a, b, first, second, room, history];
   assert.deepEqual(appendDistinctDraftQuotes([east], all, []), [east, west, a, first]);
+});
+
+test('table file names belong to the label and never consume the excerpt budget', () => {
+  const range = select(cell(0, 0), cell(0, 0));
+  const source = '报表'.repeat(30);
+  const make = (file) =>
+    buildTableQuote(range, parseCsvText('sales.csv,2'), file, 'Preview', 'Shortened');
+  const csv = make('sales.csv');
+  assert.deepEqual(csv.quote, { label: 'A1 · sales.csv', text: 'A1 · Preview\n1 ["sales.csv"]' });
+  const long = make(source + '.csv');
+  assert.equal(long.quote.text, csv.quote.text);
+  assert.match(long.quote.label, /^报表.*…\.csv · [0-9a-f]{8}$/);
+  assert.ok(Buffer.byteLength(long.quote.label) <= 64);
+  const revision = make(source + '修订.csv');
+  assert.deepEqual(appendDraftQuote([long.quote], revision.quote, []), [
+    long.quote,
+    revision.quote,
+  ]);
+
+  const sheet = { ...page(0, [['same']]), activeSheet: source };
+  const east = quote(range, sheet, [], 'east.xlsx').quote;
+  const west = quote(range, sheet, [], 'west.xlsx').quote;
+  assert.equal(east.text, west.text);
+  assert.equal(east.label, 'east.xlsx');
+  assert.equal(west.label, 'west.xlsx');
+  assert.deepEqual(appendDistinctDraftQuotes([east], [west], []), [east, west]);
+});
+
+test('long workspace paths keep equal table excerpts distinct in a draft', () => {
+  const range = select(cell(0, 0), cell(0, 0));
+  const folder = '年度销售汇总📈/'.repeat(5);
+  for (const [extension, table] of [
+    ['xlsx', { active: page(0, [['100']]), cached: [] }],
+    ['csv', parseCsvText('100,200')],
+    ['tsv', parseCsvText('100\t200', { fileName: 'sales.tsv' })],
+  ]) {
+    const make = (path) => {
+      const title = `${path}/销售.${extension}`;
+      const source = selectionQuoteSource(
+        { title, path: { bytesBase64: Buffer.from(title).toString('base64') } },
+        'Attachment',
+      );
+      const result = buildTableQuote(range, table, source, 'Preview', 'Shortened');
+      assert.equal(result.kind, 'ready');
+      assert.ok(Buffer.byteLength(result.quote.label) <= 64);
+      assert.ok(!result.quote.text.includes('销售'));
+      return result.quote;
+    };
+    const east = make(folder + 'east');
+    const west = make(folder + 'west');
+    assert.ok(east.label.includes('/east/销售.' + extension));
+    assert.ok(west.label.includes('/west/销售.' + extension));
+    assert.equal(east.text, west.text);
+    const repeated = make(folder + 'east');
+    assert.deepEqual(appendDistinctDraftQuotes([east], [west, repeated], []), [east, west]);
+    assert.deepEqual(appendDraftQuote([east], west, []), [east, west]);
+    assert.deepEqual(appendDraftQuote([east, west], repeated, []), [east, west]);
+
+    const first = make('east/' + folder + 'archive');
+    const second = make('west/' + folder + 'archive');
+    assert.deepEqual(appendDistinctDraftQuotes([first], [second], []), [first, second]);
+  }
 });
 
 test('workbook selections use absolute rows and preserve the displayed order of original columns', () => {
@@ -217,10 +283,7 @@ test('workbook selections use absolute rows and preserve the displayed order of 
   ]);
   const result = quote(moved, active, [cached]);
   assert.equal(result.kind, 'ready');
-  assert.equal(
-    result.quote.text,
-    '销售.xlsx · 明细 · C,A · 98–99 · 预览值\n98 ["C","A"]\n99 ["三","new"]',
-  );
+  assert.equal(result.quote.text, '明细 · C,A · 98–99 · 预览值\n98 ["C","A"]\n99 ["三","new"]');
   active.rows[0][2] = 'changed';
   assert.ok(result.quote.text.includes('三'));
   for (const other of [
@@ -233,9 +296,10 @@ test('workbook selections use absolute rows and preserve the displayed order of 
   }
 });
 
-test('the entire UTF-8 workbook payload fits or is refused, including labels and warnings', () => {
+test('the entire UTF-8 workbook excerpt fits or is refused, including sheet, range and warnings', () => {
   const range = select(cell(0, 0), cell(0, 0));
-  const make = (value) => quote(range, { ...page(0, [[value]]), cellsTruncated: true });
+  const make = (value, file) =>
+    quote(range, { ...page(0, [[value]]), cellsTruncated: true }, [], file);
   const base = Buffer.byteLength(make('').quote.text);
   const mixed = '💡' + '中'.repeat(1200);
   for (const bytes of [3999, 4000, 4001]) {
@@ -247,6 +311,7 @@ test('the entire UTF-8 workbook payload fits or is refused, including labels and
     }
     assert.equal(result.truncated, true);
     assert.equal(Buffer.byteLength(result.quote.text), bytes);
+    assert.equal(make(value, '明细'.repeat(30) + '.xlsx').quote.text, result.quote.text);
     assert.ok(result.quote.text.includes('已截短'));
     assert.ok(result.quote.text.includes(value));
   }
@@ -276,7 +341,7 @@ test('CSV begins at A1 and quotes selected headers exactly once, including blank
   assert.equal(result.kind, 'ready');
   assert.equal(
     result.quote.text,
-    'sales.csv · A1:C2 · Preview values\n1 ["Region","","Profit"]\n2 ["East","001","-700"]',
+    'A1:C2 · Preview values\n1 ["Region","","Profit"]\n2 ["East","001","-700"]',
   );
   const only = parseCsvText('Region,Orders');
   const header = buildTableQuote(
@@ -286,7 +351,8 @@ test('CSV begins at A1 and quotes selected headers exactly once, including blank
     'Preview values',
     'Shortened',
   );
-  assert.equal(header.quote.text, 'one.csv · B1 · Preview values\n1 ["Orders"]');
+  assert.equal(header.quote.label, 'B1 · one.csv');
+  assert.equal(header.quote.text, 'B1 · Preview values\n1 ["Orders"]');
 });
 
 test('table column letters continue after Z and use the original addresses after a move', () => {
@@ -320,8 +386,8 @@ test('CSV and TSV quotes keep empty and whitespace headings when row 1 is implic
         'Preview',
         'Shortened',
       ).quote.text;
-    assert.equal(quote(0), 'sales · B1:D1 · Preview\n1 ["","Column 2","  "]');
-    assert.equal(quote(1), 'sales · B2:D2 · ["","Column 2","  "] · Preview\n2 ["y","z","w"]');
+    assert.equal(quote(0), 'B1:D1 · Preview\n1 ["","Column 2","  "]');
+    assert.equal(quote(1), 'B2:D2 · ["","Column 2","  "] · Preview\n2 ["y","z","w"]');
   }
 });
 
@@ -337,7 +403,7 @@ test('CSV quotes preserve logical rows, displayed headings and original columns 
   assert.equal(result.kind, 'ready');
   assert.equal(
     result.quote.text,
-    'report.csv · D,A,C · 2–3 · ["Name","Name",""] · 未保存预览值\n2 ["001","two\\nlines","  "]\n3 ["","short",""]',
+    'D,A,C · 2–3 · ["Name","Name",""] · 未保存预览值\n2 ["001","two\\nlines","  "]\n3 ["","short",""]',
   );
   assert.ok(Buffer.byteLength(result.quote.label) <= 64);
   assert.equal(
@@ -377,7 +443,7 @@ test('CSV budgets include escaped headings and ignore shortened cells outside th
     assert.ok(!result.quote.label.includes('['));
     const [header, row] = result.quote.text.split('\n');
     assert.ok(header.endsWith(' · 预览值'));
-    assert.deepEqual(JSON.parse(header.split(' · ')[2]), [mention]);
+    assert.deepEqual(JSON.parse(header.split(' · ')[1]), [mention]);
     assert.deepEqual(JSON.parse(row.slice(2)), [value]);
   }
   const data = parseCsvText('中'.repeat(1500) + ',B\nx,y');
@@ -386,19 +452,19 @@ test('CSV budgets include escaped headings and ignore shortened cells outside th
 
 test('CSV warnings follow quoted cells and headings in original columns and logical rows', () => {
   const data = parseCsvText('A,Heading,C\n"x\ny",b,abc…\nlast,b,abcdef\n', { maxFieldChars: 4 });
-  const quote = (row, column, source = 'a.csv') =>
+  const quote = (row, column, warning = 'Shortened') =>
     buildTableQuote(
       csvSelection(cell(row, column), cell(row, column), [2, 0, 1]),
       data,
-      source,
+      'a.csv',
       'Preview',
-      'Shortened',
+      warning,
     );
-  assert.equal(quote(1, 2).quote.text, 'a.csv · C2 · ["C"] · Preview\n2 ["abc…"]');
+  assert.equal(quote(1, 2).quote.text, 'C2 · ["C"] · Preview\n2 ["abc…"]');
   assert.equal(quote(1, 2).truncated, false);
-  assert.equal(quote(2, 2).quote.text, 'a.csv · C3 · ["C"] · Preview · Shortened\n3 ["abc…"]');
+  assert.equal(quote(2, 2).quote.text, 'C3 · ["C"] · Preview · Shortened\n3 ["abc…"]');
   assert.equal(quote(0, 1).truncated, true);
-  assert.equal(quote(1, 1).quote.text, 'a.csv · B2 · ["Hea…"] · Preview · Shortened\n2 ["b"]');
+  assert.equal(quote(1, 1).quote.text, 'B2 · ["Hea…"] · Preview · Shortened\n2 ["b"]');
   const bytes = Buffer.byteLength(quote(1, 1, '').quote.text);
   assert.equal(quote(1, 1, 'x'.repeat(4000 - bytes)).kind, 'ready');
   assert.equal(quote(1, 1, 'x'.repeat(4001 - bytes)).kind, 'tooLarge');

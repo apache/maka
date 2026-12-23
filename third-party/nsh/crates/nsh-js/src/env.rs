@@ -258,14 +258,19 @@ impl Env {
 }
 
 /// Makes the signals and accessors (after the graph and the renderer).
-pub(crate) fn init(cx: *mut JsContext) {
+pub(crate) fn init(cx: *mut JsContext) -> rquickjs::Result<()> {
     let e = env(cx);
     for i in 0..PARTS {
         // The displays and the reserved regions are empty lists until the
         // platform reports any (displays off desktops, for good).
         let initial = if i == Part::Displays as usize || i == Part::ReservedRegions as usize {
             // SAFETY: a new array, borrowed by the signal and freed after.
-            unsafe { qjs::JS_NewArray(cx) }
+            let array = unsafe { qjs::JS_NewArray(cx) };
+            // SAFETY: inline tag check.
+            if unsafe { qjs::JS_IsException(array) } {
+                return Err(rquickjs::Error::Exception);
+            }
+            array
         } else if i == Part::Fps as usize {
             // No performance monitor until the platform installs one.
             boolean(false)
@@ -279,11 +284,24 @@ pub(crate) fn init(cx: *mut JsContext) {
         let signal = reactive::new_signal(cx, initial);
         // SAFETY: the signal holds its own reference.
         unsafe { qjs::JS_FreeValue(cx, initial) };
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(signal) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        e.signals[i].set(signal);
         let mut data = [signal];
         // SAFETY: the function keeps a dup of the signal.
         let func = unsafe { qjs::JS_NewCFunctionData(cx, Some(read), 0, 0, 1, data.as_mut_ptr()) };
-        e.signals[i].set(signal);
-        e.accessors[i].set(reactive::memo(cx, func, false));
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(func) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        let accessor = reactive::memo(cx, func, false);
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(accessor) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        e.accessors[i].set(accessor);
     }
     // The insets of the nearest screen or modal: the surface's safe area
     // outside of them.
@@ -291,8 +309,18 @@ pub(crate) fn init(cx: *mut JsContext) {
     let mut args = [safe_area];
     // SAFETY: a context whose default is the accessor (borrowed).
     let insets = unsafe { crate::dom::context(cx, UNDEFINED, 1, args.as_mut_ptr()) };
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsException(insets) } {
+        return Err(rquickjs::Error::Exception);
+    }
     e.insets.set(insets);
-    e.tokens_signal.set(reactive::new_signal(cx, number(0.0)));
+    let tokens_signal = reactive::new_signal(cx, number(0.0));
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsException(tokens_signal) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    e.tokens_signal.set(tokens_signal);
+    Ok(())
 }
 
 /// Takes in the design tokens the app is drawn with: what read a token
@@ -789,6 +817,10 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
                     (c"languages", languages),
                     (c"timeZone", string(cx, settings.time_zone.as_str())),
                     (c"hourCycle", string(cx, settings.hour_cycle.name())),
+                    (
+                        c"shortDatePattern",
+                        string(cx, settings.short_date_pattern.as_str()),
+                    ),
                     (c"firstDayOfWeek", number(first_day_of_week)),
                     (
                         c"measurementSystem",
@@ -1501,6 +1533,14 @@ export interface LocaleSettings {
    * them. `TimeField`'s and `DatePicker`'s `hourCycle` is `"h12"` for
    * `"h11"` and `"h12"`, `"h23"` for the others. */
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  /** How the user writes a short date, as an ICU / CLDR date pattern
+   * (Unicode TR 35's field letters: `"M/d/yy"`, `"dd.MM.y"`, `"y-MM-dd"`;
+   * text in single quotes is literal). The system's short date format with
+   * the user's change to it, on macOS, iOS, Windows and Android; the
+   * region's elsewhere (CLDR's for common languages, else `"y-MM-dd"`).
+   * Use it to write dates in the order and form the user set, which
+   * `Intl`'s `dateStyle: "short"` (the locale's own) does not follow. */
+  readonly shortDatePattern: string;
   /** The day weeks start on, as ISO 8601 numbers days (and `Intl.Locale`'s
    * `firstDay`): 1 for Monday to 7 for Sunday. A calendar's first column.
    * The system's setting, else the region's (7 in the US, 1 in Germany).
@@ -1568,7 +1608,7 @@ pub(crate) const ACCESSIBILITY_EXPORTS: &[Item] = &[
         "screenReaderEnabled",
         Export::Value(|cx| accessor(cx, Part::ScreenReader)),
         Ts::value(
-            "Whether a screen reader (VoiceOver, TalkBack) runs (reactive).",
+            "Whether a screen reader (VoiceOver, TalkBack, Narrator, NVDA) runs (reactive). On Windows it follows the system's screen reader flag (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set; an assistive tool that only reads UI Automation without setting it is not counted.",
             "Accessor<boolean>",
         ),
     ),

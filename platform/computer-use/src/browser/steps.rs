@@ -32,12 +32,29 @@ use maka_workspace_api::computer::{
 fn is_observation_independent(step: &Step) -> bool {
     matches!(
         step,
-        Step::EvalJs { .. } | Step::Wait { .. } | Step::Observe { .. }
+        Step::Navigate { .. } | Step::EvalJs { .. } | Step::Wait { .. } | Step::Observe { .. }
     )
 }
 
 fn can_continue_after_context_change(request: &Request) -> bool {
     request.observation.is_none() && request.steps.iter().all(is_observation_independent)
+}
+
+fn dialog_origin_proof<'a>(
+    proof: Option<&'a origin::DocumentOrigin>,
+    observed_main_document: Option<&str>,
+) -> Result<&'a origin::DocumentOrigin, ToolError> {
+    proof
+        .filter(|proof| {
+            !proof.is_chrome_error()
+                && observed_main_document
+                    .is_none_or(|token| token == proof.document_identity().frame_token())
+        })
+        .ok_or_else(|| {
+            failed(
+                "JavaScript dialog originated from an unverified document; resolve or dismiss it manually",
+            )
+        })
 }
 #[derive(Default)]
 struct Batch {
@@ -108,10 +125,8 @@ impl Browsers {
             // to the existing dialog and never transfer it to a replacement page.
             tab.prepare_origin_transport(call.invocation, call.cancellation, call.language)
                 .await?;
-            let proof = tab
-                .origin_proof
-                .as_ref()
-                .ok_or_else(|| failed("Dialog lacks its originating document"))?;
+            let observed_doc = tab.observed_main_document();
+            let proof = dialog_origin_proof(tab.origin_proof.as_ref(), observed_doc.as_deref())?;
             let access = proof.access();
             call.invocation
                 .authorize_browser(access.clone(), call.cancellation)
@@ -580,59 +595,68 @@ impl Batch {
         call: BrowserCall<'_>,
     ) -> Result<(), ToolError> {
         let watch = self.watch.as_mut().unwrap();
-        let view = watch.check(tab, rect.is_some()).await?;
         let proof = tab
             .origin_proof
             .clone()
             .ok_or_else(|| failed("Browser observation lacks its admitted document"))?;
         let document = proof.document_identity().frame_token();
-        let elements = if matches!(include, Include::Auto | Include::Both | Include::Dom) {
-            let Value::Array(rows) = tab.cua_dom_snapshot(&proof, call).await? else {
-                unreachable!()
+        let max_attempts = if rect.is_some() { 1 } else { 2 };
+        for attempt in 0..max_attempts {
+            let view = watch.check(tab, rect.is_some()).await?;
+            let elements = if matches!(include, Include::Auto | Include::Both | Include::Dom) {
+                let Value::Array(rows) = tab.cua_dom_snapshot(&proof, call).await? else {
+                    unreachable!()
+                };
+                rows
+            } else {
+                Vec::new()
             };
-            rows
-        } else {
-            Vec::new()
-        };
-        let frame = if matches!(include, Include::Auto | Include::Both | Include::Screenshot) {
-            let [x, y, width, height] = rect.unwrap_or([0., 0., view.width, view.height]);
-            if x < 0. || y < 0. || x + width > view.width || y + height > view.height {
-                return Err(failed("inspect rect is outside the viewport"));
+            let frame = if matches!(include, Include::Auto | Include::Both | Include::Screenshot) {
+                let [x, y, width, height] = rect.unwrap_or([0., 0., view.width, view.height]);
+                if x < 0. || y < 0. || x + width > view.width || y + height > view.height {
+                    return Err(failed("inspect rect is outside the viewport"));
+                }
+                let clip = BrowserScreenshotClip {
+                    x: x + view.x,
+                    y: y + view.y,
+                    width,
+                    height,
+                };
+                let image = tab
+                    .screenshot_data(
+                        BrowserScreenshotOptions {
+                            clip: Some(clip),
+                            full_page: None,
+                        },
+                        call.cancellation,
+                    )
+                    .await?;
+                json!({"width":width.round() as u32,"height":height.round() as u32,"image":image,"x":x,"y":y})
+            } else {
+                Value::Null
+            };
+            proof.check_current(tab).await?;
+            let after = watch.check(tab, false).await?;
+            if after != view {
+                if attempt + 1 < max_attempts {
+                    watch.reset_view(after);
+                    continue;
+                }
+                return Err(failed("Viewport changed during browser capture"));
             }
-            let clip = BrowserScreenshotClip {
-                x: x + view.x,
-                y: y + view.y,
-                width,
-                height,
-            };
-            let image = tab
-                .screenshot_data(
-                    BrowserScreenshotOptions {
-                        clip: Some(clip),
-                        full_page: None,
-                    },
-                    call.cancellation,
-                )
-                .await?;
-            json!({"width":width.round() as u32,"height":height.round() as u32,"image":image,"x":x,"y":y})
-        } else {
-            Value::Null
-        };
-        proof.check_current(tab).await?;
-        if watch.check(tab, false).await? != view {
-            return Err(failed("Viewport changed during browser capture"));
+            watch.reset_view(view.clone());
+            let id = uuid::Uuid::new_v4().to_string();
+            tab.observation = Some(Observation {
+                id: id.clone(),
+                document,
+                view,
+            });
+            self.observation = Some(id);
+            self.elements = elements;
+            self.frame = frame;
+            return Ok(());
         }
-        watch.reset_view(view.clone());
-        let id = uuid::Uuid::new_v4().to_string();
-        tab.observation = Some(Observation {
-            id: id.clone(),
-            document,
-            view,
-        });
-        self.observation = Some(id);
-        self.elements = elements;
-        self.frame = frame;
-        Ok(())
+        unreachable!()
     }
 }
 
@@ -789,7 +813,7 @@ mod tests {
     #[test]
     fn context_change_only_continues_into_observation_independent_steps() {
         let eval_after: Request = serde_json::from_str(
-            r#"{"steps":[{"op":"wait","ms":50},{"op":"eval_js","script":"document.title"},{"op":"observe","include":"dom"}]}"#,
+            r#"{"steps":[{"op":"navigate","url":"https://example.org"},{"op":"wait","ms":50},{"op":"eval_js","script":"document.title"},{"op":"observe","include":"dom"}]}"#,
         )
         .unwrap();
         assert!(can_continue_after_context_change(&eval_after));
@@ -821,5 +845,147 @@ mod tests {
         assert_eq!(reply["observation"], Value::Null);
         assert_eq!(reply["elements"], json!([]));
         assert_eq!(reply["frame"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn dialog_admission_allows_same_document_site_and_rejects_error_or_navigated_proof() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct FrameState {
+            loader: &'static str,
+            url: &'static str,
+            origin: &'static str,
+        }
+        let state = Arc::new(Mutex::new(FrameState {
+            loader: "loader-err",
+            url: "chrome-error://chromewebdata/",
+            origin: "null",
+        }));
+        let server_state = Arc::clone(&state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let (loader, url, origin) = {
+                    let s = server_state.lock().unwrap();
+                    (s.loader, s.url, s.origin)
+                };
+                match method {
+                    "Page.getFrameTree" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "frameTree": {
+                                        "frame": { "id": "main", "loaderId": loader, "url": url }
+                                    }
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "Runtime.enable" => {
+                        ws.send(Message::Text(
+                            json!({"id": id, "result": {}}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "Page.createIsolatedWorld" => {
+                        let world_name = req["params"]["worldName"].as_str().unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "method": "Runtime.executionContextCreated",
+                                "params": {
+                                    "context": {
+                                        "id": 9,
+                                        "uniqueId": "realm-app",
+                                        "name": world_name,
+                                        "auxData": { "frameId": "main", "isDefault": false }
+                                    }
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({"id": id, "result": {"executionContextId": 9}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "Runtime.evaluate" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "id": id,
+                                "result": { "result": { "type": "string", "value": origin } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    other => panic!("unexpected CDP method: {other}"),
+                }
+            }
+        });
+        let conn = cua_driver_core::browser::cdp_ws::CdpConnection::connect_bounded(
+            &format!("ws://{addr}"),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        let cdp = Cdp {
+            connection: std::sync::Arc::new(conn),
+            dialogs: None,
+        };
+        let doc = crate::BrowserDocument {
+            browser_id: "chrome".into(),
+            generation: "gen-1".into(),
+            tab_id: "tab-1".into(),
+            url: "https://restricted.example/app".into(),
+        };
+
+        // 1. Cached chrome-error Opaque proof is never accepted for a JS dialog.
+        let err_proof = origin::resolve_document_origin(&cdp, doc.clone(), None)
+            .await
+            .unwrap();
+        assert!(dialog_origin_proof(Some(&err_proof), None).is_err());
+        assert!(dialog_origin_proof(Some(&err_proof), Some("main:loader-err")).is_err());
+        assert!(dialog_origin_proof(None, None).is_err());
+
+        // 2. Same-document real Site proof (including SPA route changes where no main
+        //    Page.frameNavigated occurred) is accepted, while a new main-frame loaderId is rejected.
+        {
+            let mut s = state.lock().unwrap();
+            s.loader = "loader-app";
+            s.url = "https://restricted.example/app";
+            s.origin = "https://restricted.example";
+        }
+        let site_proof = origin::resolve_document_origin(&cdp, doc, None)
+            .await
+            .unwrap();
+        assert!(dialog_origin_proof(Some(&site_proof), None).is_ok());
+        assert!(dialog_origin_proof(Some(&site_proof), Some("main:loader-app")).is_ok());
+        assert!(dialog_origin_proof(Some(&site_proof), Some("main:loader-next")).is_err());
+
+        drop(cdp);
+        server.abort();
     }
 }

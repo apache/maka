@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { startLiveActivityStore } from './state/liveActivity';
 import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
@@ -51,6 +52,8 @@ import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
 import type { Selection } from './screens/chats/chatListSelection';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
+import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
+import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -136,6 +139,7 @@ import {
   findScopedSession,
   runningChats,
   startSessionsStore,
+  type JoinedRoom,
   type ScopedSession,
 } from './state/sessions';
 import { motion, spacing, type } from './theme/tokens';
@@ -150,6 +154,8 @@ type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
   | { name: 'list' }
   | { name: 'server'; invitation: ServerInvite }
+  | { name: 'roomInvite'; uri: string }
+  | { name: 'joinedRoom'; room: JoinedRoom }
   | { name: 'mirror'; rootId?: string }
   | MirrorDetail
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
@@ -202,7 +208,10 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
   effect(() => {
     const link = currentDeepLink();
-    if (link?.target === 'session' && !props.isModal) {
+    if (link?.target === 'roomInvite' && !props.isModal) {
+      clearDeepLink();
+      showToast(tr('Connect a computer to join a Room.'));
+    } else if (link?.target === 'session' && !props.isModal) {
       clearDeepLink();
       showToast(tr('Could not open the conversation.'));
     } else if (link?.target === 'server' && !props.isModal) {
@@ -439,8 +448,18 @@ function MainTabShell() {
           ? known
           : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
+      const parentRoutes =
+        pending || fromAccessory || (link && !link.inChat)
+          ? routes.slice(0, 1)
+          : replaceMirror
+            ? routes.slice(0, -1)
+            : routes;
       if (generation == null && hasOfflineMirror(hostById(rootId))) {
-        openMirrorSession({ rootId, sessionId, kind: item.session.kind });
+        if (link) closeCodeBlock();
+        chatsNav.setRoutes([
+          ...parentRoutes,
+          { name: 'mirrorDetail', ref: { rootId, sessionId, kind: item.session.kind } },
+        ]);
         selectTab(0);
         return;
       }
@@ -458,11 +477,7 @@ function MainTabShell() {
       if (!current()) return;
       if (link) closeCodeBlock();
       chatsNav.setRoutes([
-        ...(pending || fromAccessory || (link && !link.inChat)
-          ? routes.slice(0, 1)
-          : replaceMirror
-            ? routes.slice(0, -1)
-            : routes),
+        ...parentRoutes,
         ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
         { name: 'chat', item, main },
       ]);
@@ -577,12 +592,24 @@ function MainTabShell() {
     if (link.target === 'session') return untracked(() => followSessionLink(link));
     closeCodeBlock();
     clearDeepLink();
-    if (link.target === 'server') {
+    if (link.target === 'server' || link.target === 'roomInvite') {
       untracked(() => {
         if (isPairingModalOpen()) closeAddComputerFlow();
-        const confirmation = { name: 'server', invitation: link.invitation } as const;
-        if (chatsNav.routes().at(-1)?.name === 'server') chatsNav.replace(confirmation);
+        const confirmation =
+          link.target === 'server'
+            ? ({ name: 'server', invitation: link.invitation } as const)
+            : ({ name: 'roomInvite', uri: link.uri } as const);
+        if (chatsNav.routes().at(-1)?.name === link.target) chatsNav.replace(confirmation);
         else chatsNav.push(confirmation);
+        selectTab(0);
+      });
+    } else if (link.target === 'activity') {
+      openRequest++;
+      untracked(() => {
+        if (isPairingModalOpen()) closeAddComputerFlow();
+        runningOpen.set(false);
+        chatSelection.set(null);
+        chatsNav.popToRoot();
         selectTab(0);
       });
     } else if (link.target === 'chats') selectTab(0);
@@ -619,6 +646,34 @@ function MainTabShell() {
   });
 
   const chatsPage = (route: ChatsRoute) => {
+    if (route.name === 'roomInvite') {
+      return (
+        <RoomInviteScreen
+          uri={route.uri}
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+          back={() => chatsNav.pop()}
+          open={(room) => {
+            const previous = chatsNav.routes().at(-2);
+            if (
+              previous?.name === 'joinedRoom' &&
+              previous.room.rootId === room.rootId &&
+              previous.room.membershipId === room.membershipId
+            )
+              chatsNav.pop();
+            else chatsNav.replace({ name: 'joinedRoom', room });
+          }}
+        />
+      );
+    }
+    if (route.name === 'joinedRoom') {
+      return (
+        <JoinedRoomScreen
+          room={route.room}
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+          back={() => chatsNav.remove(route)}
+        />
+      );
+    }
     if (route.name === 'server') {
       return (
         <ServerEnrollmentScreen
@@ -729,6 +784,7 @@ function MainTabShell() {
         active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
+        onOpenJoinedRoom={(room) => chatsNav.push({ name: 'joinedRoom', room })}
         onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>
           openConversation(item.rootId, item.session.id, item.hostName, item, {
@@ -1283,6 +1339,7 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  startLiveActivityStore();
   startNotifications();
 
   return (

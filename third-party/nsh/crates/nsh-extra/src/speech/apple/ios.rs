@@ -1,22 +1,3 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
-
 //! The audio session and notifications owned by one iOS speech request.
 
 use std::ptr::{self, NonNull};
@@ -42,10 +23,13 @@ unsafe extern "C" {
     static AVAudioEngineConfigurationChangeNotification: &'static NSString;
 }
 
+/// Registrations for one recording. Dropping them does not cancel callbacks
+/// already in flight, so teardown must check the session ID.
+#[must_use = "dropping the guard stops observing the recording"]
 pub struct Observers([Retained<ProtocolObject<dyn NSObjectProtocol>>; 3]);
 
 impl Observers {
-    pub(super) fn new(
+    fn new(
         session: &AnyObject,
         engine: &AnyObject,
         interrupted: impl Fn() + Send + Sync + 'static,
@@ -111,10 +95,11 @@ impl Drop for Observers {
     }
 }
 
-// Record silences playback even after deactivation. Restore the previous
-// category on every exit after setCategory succeeds.
+/// Restores the shared audio session's category, mode and options after
+/// the recording engine shuts down.
+#[must_use = "dropping the session restores the previous audio configuration"]
 pub struct AudioSession {
-    pub(super) session: Retained<AnyObject>,
+    session: Retained<AnyObject>,
     category: Retained<NSString>,
     mode: Retained<NSString>,
     options: usize,
@@ -122,6 +107,7 @@ pub struct AudioSession {
 }
 
 impl AudioSession {
+    /// Reports interruptions and hardware changes on the posting thread.
     pub fn observe(
         &self,
         engine: &AnyObject,
@@ -130,6 +116,7 @@ impl AudioSession {
         Observers::new(&self.session, engine, interrupted)
     }
 
+    /// Activates recording on the main thread after microphone permission.
     pub fn record() -> Result<Self, SpeechError> {
         let class = AnyClass::get(c"AVAudioSession").ok_or(SpeechError::AudioCapture)?;
         // SAFETY: documented AVAudioSession getters on the main thread.
@@ -148,6 +135,8 @@ impl AudioSession {
         ) {
             return Err(SpeechError::AudioCapture);
         }
+        // The record category silences playback even when inactive. From
+        // here on, restore the category even if activation fails.
         let mut recording = Self {
             session,
             category,
@@ -197,9 +186,11 @@ impl Drop for AudioSession {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use objc2_foundation::{NSDictionary, NSObject};
     use std::sync::mpsc;
+
+    use objc2_foundation::{NSDictionary, NSObject};
+
+    use super::*;
 
     #[test]
     fn capture_observes_only_its_own_interruptions_and_hardware_changes() {
@@ -247,8 +238,10 @@ mod tests {
 
             interruption(1);
             received.try_recv().unwrap();
-            route(2);
-            received.try_recv().unwrap();
+            for reason in [1, 2, 7, 8] {
+                route(reason);
+                received.try_recv().unwrap();
+            }
             reconfigure(&engine);
             received.try_recv().unwrap();
 

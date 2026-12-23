@@ -282,7 +282,7 @@ impl ToolPreparer for Goals {
                                         "Goal changed before status update; read it again",
                                     ));
                                 }
-                                saved.goal.report(report);
+                                saved.goal.report(report).map_err(failed)?;
                                 captured
                                     .goals
                                     .repository
@@ -320,6 +320,10 @@ impl Owner {
     ) -> Result<maka_agent_facts::durable::ExecutionIdentity, String> {
         if !self.settings.goals || self.session(&context.execution.session_id).await?.archived {
             return Err("goal_unavailable".into());
+        }
+        if context.execution.is_automation() {
+            self.tool_store(context)?;
+            return Ok(context.execution.clone());
         }
         let view = self
             .durable

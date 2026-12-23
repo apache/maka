@@ -261,7 +261,10 @@ export function createAttachmentDraft(options: {
         id: update.operationId,
         name: update.name,
         kind: update.kind === 'failed' || update.kind === 'complete' ? 'unknown' : update.kind,
-        error: update.error,
+        error:
+          update.error === undefined
+            ? undefined
+            : errorText(update.error, 'Could not attach the file.'),
       },
     ]);
     if (update.kind === 'failed' || update.kind === 'complete')

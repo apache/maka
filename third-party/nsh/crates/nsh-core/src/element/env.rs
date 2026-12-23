@@ -107,6 +107,9 @@ pub struct Environment {
     /// The platform plays sound
     /// ([`crate::platform::Environment::audio`]).
     pub audio: bool,
+    /// The platform exposes system media controls
+    /// ([`crate::platform::Environment::media_session`]).
+    pub media_session: bool,
     /// The platform shows the system's tab bar on iOS and Android
     /// ([`crate::platform::Environment::tab_bar`]).
     pub tab_bar: bool,
@@ -181,6 +184,7 @@ impl Default for Environment {
             file_requests: false,
             notifications: false,
             audio: false,
+            media_session: false,
             tab_bar: true,
             liquid_glass: false,
             cell: None,

@@ -27,7 +27,12 @@ pub fn main() {
         .support_dir
         .clone()
         .or_else(|| nsh_platform_ios::SurfaceOptions::default().support_dir);
-    let launch = nsh_engine::updates::launch(bundle, &dir, support_dir.as_deref());
+    let launch = nsh_engine::updates::launch(
+        bundle,
+        &dir,
+        support_dir.as_deref(),
+        &nsh_platform_ios::host_profile(),
+    );
     options.asset_base = Some(AssetBase::Directory(launch.assets));
     run_app(AppSource::Bundle(launch.bundle), options);
 }

@@ -39,6 +39,8 @@ pub(crate) struct State {
     pub(crate) keymap: crate::keymap::Keymap,
     /// `nsh/host`: listeners, kept events and calls waiting for answers.
     pub(crate) host_channel: crate::host_channel::HostChannel,
+    /// `SpaceBridge`: controlled parent<->plugin JSON and binary channel.
+    pub(crate) space_bridge: crate::space_bridge::SpaceBridgeState,
     pub(crate) chunks: crate::chunks::Chunks,
     /// `nsh/extensions`: the run's extensions and their activation.
     pub(crate) extensions: crate::extensions::Extensions,
@@ -46,7 +48,7 @@ pub(crate) struct State {
     pub(crate) modules: ModuleTable,
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The state of each runtime (one context per runtime), for finalizers.
     static STATES: RefCell<FxHashMap<usize, usize>> = RefCell::default();
 }
@@ -73,14 +75,24 @@ pub(crate) fn install(
     shared: Rc<Shared>,
     ui_sets: &[Registry],
     posts: nsh_core::element::Posts,
-) {
+    sandboxed: bool,
+) -> rquickjs::Result<()> {
     let raw = cx.as_raw().as_ptr();
     // SAFETY: registering classes on the context's runtime; the state is
     // freed by `uninstall`.
     unsafe {
         let rt = qjs::JS_GetRuntime(raw);
-        let graph = crate::reactive::new_graph(raw);
-        let dom = Dom::new(raw, shared);
+        let dom = Dom::new(raw, shared)?;
+        let classes = crate::classes::Classes::new(posts);
+        let modules = if sandboxed {
+            ModuleTable::new_sandbox(ui_sets)
+        } else {
+            ModuleTable::new(ui_sets)
+        };
+        // Built last before publication: `new_graph` owns raw JSValues
+        // (`boundary_key`, `loading_key`) with no `Drop`, so nothing fallible
+        // or unwinding may run between it and `JS_SetContextOpaque`.
+        let graph = crate::reactive::new_graph(raw)?;
         let state = Box::into_raw(Box::new(State {
             graph,
             dom,
@@ -95,20 +107,22 @@ pub(crate) fn install(
             animations: Default::default(),
             canvases: Default::default(),
             web: Default::default(),
-            classes: crate::classes::Classes::new(posts),
+            classes,
             hot: Default::default(),
             actions: crate::input_action::Actions::new(raw),
             keymap: Default::default(),
             host_channel: Default::default(),
+            space_bridge: Default::default(),
             chunks: Default::default(),
             extensions: Default::default(),
-            modules: ModuleTable::new(ui_sets),
+            modules,
         }));
         qjs::JS_SetContextOpaque(raw, state as *mut c_void);
         STATES.with(|m| m.borrow_mut().insert(rt as usize, state as usize));
-        crate::dom::init(raw);
-        crate::env::init(raw);
+        crate::dom::init(raw)?;
+        crate::env::init(raw)?;
         crate::modules::install(cx, &(*state).modules);
+        Ok(())
     }
 }
 
@@ -139,6 +153,7 @@ pub(crate) fn uninstall(cx: &Ctx<'_>) {
         state.extensions.free_all();
         state.keymap.free_all();
         state.host_channel.free_all();
+        state.space_bridge.free_all();
         state.web.free_all();
         state.i18n.free_all(raw);
         state.canvases.free_all(raw);

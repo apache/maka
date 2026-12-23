@@ -206,6 +206,42 @@ fn a_release_reports_its_button_but_not_one_it_cannot_name() {
 }
 
 #[test]
+fn aux_click_reports_named_and_extra_buttons_and_rejects_left_or_invalid() {
+    use nsh_core::AuxClickButton;
+
+    let aux = |value: serde_json::Value| match payload(EventKind::AuxClick, value) {
+        Some(EventPayload::AuxClick(event)) => Some(event),
+        None => None,
+        other => panic!("{other:?}"),
+    };
+    let middle = aux(json!({
+        "position": { "x": 4, "y": 5 },
+        "pagePosition": { "x": 14, "y": 15 },
+        "modifiers": { "control": false, "alt": true, "shift": false, "platform": false },
+        "button": "middle",
+    }))
+    .expect("middle aux click");
+    assert_eq!(middle.button, AuxClickButton::Middle);
+    assert_eq!(middle.position, point(px(4.0), px(5.0)));
+    assert_eq!(middle.page_position, point(px(14.0), px(15.0)));
+    assert!(middle.modifiers.alt);
+
+    let extra = aux(json!({
+        "position": { "x": 1, "y": 2 },
+        "pagePosition": { "x": 3, "y": 4 },
+        "button": "other",
+        "nativeButton": 5,
+    }))
+    .expect("extra aux click");
+    assert_eq!(extra.button, AuxClickButton::Other(5));
+
+    assert!(aux(json!({ "button": "left" })).is_none());
+    assert!(aux(json!({ "button": "other" })).is_none());
+    assert!(aux(json!({ "button": "other", "nativeButton": -1 })).is_none());
+    assert!(aux(json!({})).is_none());
+}
+
+#[test]
 fn file_drop_classifies_web_links_and_drops_unacceptable_schemes() {
     let Some((EventKind::FileDrop, EventPayload::FileContents(contents))) = crate::event::file_drop(
         false,

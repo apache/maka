@@ -21,6 +21,7 @@ use crate::Result;
 use maka_remote_pairing::{DeviceIdentity, RelayEndpoint, parse_peer_id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub use maka_remote_pairing::directory::{
     RegisteredRootId, RevokedHost, RevokedPeer, ServerDeviceEntry, ServerDeviceRole,
@@ -60,6 +61,8 @@ pub struct InviteRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Invite {
+    #[serde(flatten)]
+    pub profile: Option<crate::ServerProfile>,
     pub server_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_urls: Vec<String>,
@@ -179,6 +182,8 @@ pub struct Heartbeat {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_urls: Vec<String>,
     pub relay_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub relay_grants: std::collections::BTreeMap<String, String>,
     pub revoked_peers: Vec<RevokedPeer>,
     pub revoked_hosts: Vec<RevokedHost>,
     pub authorized_hosts: Vec<ServerPeerId>,
@@ -219,6 +224,23 @@ pub struct Revoked {
 pub struct Notification {
     pub title: String,
     pub message: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostRelayGrantRequest {
+    pub scope: maka_remote_pairing::RelayGrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<ServerPeerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRelayGrantResponse {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relay_grants: BTreeMap<String, String>,
 }
 
 mod mirror;

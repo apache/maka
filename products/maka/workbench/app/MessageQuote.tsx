@@ -19,7 +19,7 @@
 
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import { cleanup, computed, signal } from 'nsh';
-import { hasTextPrefix, messageBytes, sameHistoryRow, type Row } from './history';
+import { hasCompleteBody, sameHistoryRow, type Row } from './history';
 import { useHost } from './host';
 import { tr } from './locale';
 import { readOriginal, type OriginalMessage } from './MessageCopy';
@@ -44,13 +44,6 @@ const sameTarget = (left: QuoteTarget | null, right: QuoteTarget | null) =>
     left.messageId === right.messageId &&
     left.turnId === right.turnId &&
     sameHistoryRow(left.position, right.position));
-
-function hasCompleteBody(row: Row): boolean {
-  return (
-    hasTextPrefix(row) &&
-    (row.totalBytes === undefined || messageBytes(row.text) === row.totalBytes)
-  );
-}
 
 /** Quote a selected passage or a whole message into the current conversation's draft. */
 export function MessageQuote(props: {

@@ -1,7 +1,7 @@
 ---
 title: Coding Guides
 description: "Architecture and coding conventions for maintainable Native Shell apps and component libraries, in TSX and Rust."
-order: 29.5
+order: 100
 group: ui
 ---
 
@@ -726,6 +726,10 @@ the useful part of Tailwind's model: named type, spacing and size steps instead 
 Let text containers grow with their text: give them minimum heights and padding rather than fixed heights. A custom
 component that combines scaled text with fixed geometry around it must document why that part should not grow.
 
+An embedding app's interface zoom (`set_ui_scale`) grows the whole interface, lengths and text together, and needs no
+code in the app: lengths stay the app's points and `windowSize()` is the window it lays out in, a smaller one when
+zoomed in. Layouts that follow `windowSize()` and the size classes adapt to it as they adapt to a smaller window.
+
 Treat every arbitrary point value and raw color constructor in app UI as a review finding. Accept it only for a
 documented physical or platform boundary, measured runtime geometry, raster or data color, or the theme definition
 itself. Convenience and matching a screenshot are not valid exceptions.
@@ -1067,6 +1071,7 @@ word (`readonly`, `multiline`).
 | A phase | `<act>Start`, `<act>End` | `onPanStart`, `onLoadStart` |
 | The mouse over a view | `Enter` / `Move` / `Leave`, the DOM's | `onMouseEnter`, `onMouseMove`, `onMouseLeave` |
 | A mouse button's release | `Up`, the DOM's | `onMouseUp` |
+| A non-primary mouse click | `AuxClick`, the DOM's | `onAuxClick` |
 | Starting to listen | `on(event, listener)`, returns `() => void` | `host.on(name, l)`, `BackHandler.on("press", l)` |
 | A value of the environment | An accessor, `set<Value>` beside it | `colorScheme()`, `setColorScheme` |
 | A read-only boolean | `is<Adjective>`, `has<Noun>` | `isAvailable` |

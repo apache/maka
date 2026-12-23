@@ -23,7 +23,7 @@ function App() {
       <Text>{`scroll:${Math.round(scrollY())}`}</Text>
       <Text>{`taps:${taps()}`}</Text>
       <Text>{`editing:${editing()}`}</Text>
-      <Each of={["Short", "Scroll", "Short scroll", "Default", "Decline", "Editing"]}>
+      <Each of={["Short", "Scroll", "Short scroll", "Default", "Decline", "Editing", "Index"]}>
         {(name) => <View onPress={() => show(name())} style={{ height: 44 }}><Text>{name()}</Text></View>}
       </Each>
       <View onPress={() => taps.update((n) => n + 1)} style={{ height: 44 }}><Text>Underlying button</Text></View>
@@ -64,7 +64,20 @@ function App() {
         <If when={mode() === "Editing"}>
           <Input testID="field" style={{ height: 44 }} onFocus={() => editing.set(true)} onBlur={() => editing.set(false)} />
         </If>
-        <If when={mode() === "Scroll" || mode() === "Short scroll" || mode() === "Editing"} else={<View style={{ height: 180 }}><Text>Sheet body</Text></View>}>
+        <If when={mode() === "Index"}>
+          {/* A list index: a view that keeps its touches (a blocking JS responder), not a scroll view. */}
+          <View style={{ height: 180, flexDirection: "row" }}>
+            <Text style={{ flex: 1 }}>Sheet body</Text>
+            <View
+              testID="index"
+              style={{ width: 32, height: 180 }}
+              onStartShouldSetResponder={() => true}
+              onResponderTerminationRequest={() => false}
+              onResponderGrant={() => true}
+            />
+          </View>
+        </If>
+        <If when={mode() === "Scroll" || mode() === "Short scroll" || mode() === "Editing"} else={<If when={mode() !== "Index"}><View style={{ height: 180 }}><Text>Sheet body</Text></View></If>}>
           <Scroll testID="scroll" style={{ height: mode() === "Editing" ? 240 : 400 }} onScroll={(e) => scrollY.set(e.offset.y)}>
             <View testID="scroll-start" style={{ height: 60 }}><Text>Sheet body</Text></View>
             <If when={mode() !== "Short scroll"}>

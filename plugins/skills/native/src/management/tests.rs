@@ -17,8 +17,8 @@
  * under the License.
  */
 
-use super::{Stage, open_source, rename};
-use crate::{remote, sources};
+use super::{Stage, open_source, rename, strip_tilde_prefix};
+use crate::{display_path, remote, sources};
 use cap_std::fs::Dir;
 use maka_sandbox::filesystem::{Access, Policy};
 use maka_skills::LocationId;
@@ -110,6 +110,28 @@ fn source_selection_stays_inside_repository_and_outside_private_data() {
     assert!(private_error.contains("overlaps private Host data"));
     let own_source_error = open_source(&root, &repo, "home", &private, &target).unwrap_err();
     assert!(own_source_error.contains("cannot be installed inside its source"));
+    for root_selection in ["", "."] {
+        let root_private_error =
+            open_source(&root, &repo, root_selection, &private, &target).unwrap_err();
+        assert!(
+            root_private_error.contains("overlaps private Host data"),
+            "root selection {root_selection:?}: {root_private_error}"
+        );
+        let home_root = directory(&repo.join("home"));
+        let home_canonical = fs::canonicalize(repo.join("home")).unwrap();
+        let root_own_error = open_source(
+            &home_root,
+            &home_canonical,
+            root_selection,
+            &private,
+            &target,
+        )
+        .unwrap_err();
+        assert!(
+            root_own_error.contains("cannot be installed inside its source"),
+            "root selection {root_selection:?}: {root_own_error}"
+        );
+    }
     assert!(
         selected.join("SKILL.md").is_file(),
         "rejected selection cannot move source files"
@@ -189,4 +211,131 @@ fn staged_publication_closes_handles_and_restores_previous_skill_on_failure() {
     assert!(!installed.join("resources/nested/old.bin").exists());
     assert!(!installed.join(".git").exists());
     no_stages(&home_path);
+}
+
+#[test]
+fn strip_tilde_prefix_handles_tilde_and_separators() {
+    assert_eq!(strip_tilde_prefix("~"), Some(""));
+    assert_eq!(strip_tilde_prefix("~/"), Some(""));
+    assert_eq!(strip_tilde_prefix("~/skills/local"), Some("skills/local"));
+    assert_eq!(strip_tilde_prefix("~//skills/local"), Some("skills/local"));
+    assert_eq!(strip_tilde_prefix("~alice/skills"), None);
+    assert_eq!(strip_tilde_prefix("skills/local"), None);
+    #[cfg(windows)]
+    {
+        assert_eq!(strip_tilde_prefix(r"~\"), Some(""));
+        assert_eq!(strip_tilde_prefix(r"~\skills\local"), Some(r"skills\local"));
+        assert_eq!(
+            strip_tilde_prefix(r"~\\skills\local"),
+            Some(r"skills\local")
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(strip_tilde_prefix(r"~\skills"), None);
+    }
+}
+
+#[test]
+fn standard_target_paths_avoid_windows_verbatim_prefix_and_mixed_separators() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home_path = temporary.path().join("home");
+    let target = home(&home_path);
+    let expected = display_path(&fs::canonicalize(&home_path).unwrap())
+        .join(".maka")
+        .join("skills");
+    assert_eq!(Path::new(&target.metadata.path), expected.as_path());
+    #[cfg(windows)]
+    {
+        assert!(!target.metadata.path.starts_with(r"\\?\"));
+        assert!(!target.metadata.path.contains('/'));
+    }
+    let scope = maka_capabilities::call::Issuer::default()
+        .issue(
+            maka_capabilities::call::Identity::Native,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let discovered_path = target
+        .bind(&scope)
+        .root
+        .join(&target.directory)
+        .join("demo");
+    assert_eq!(
+        display_path(&discovered_path),
+        Path::new(&target.metadata.path).join("demo")
+    );
+}
+
+#[tokio::test]
+async fn local_source_discovery_accepts_relative_paths_and_returns_clean_directory_path() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    let local_source = workspace.join("local-skills");
+    let sibling_source = temporary.path().join("sibling-skills");
+    let private = temporary.path().join("private");
+    fs::create_dir_all(&private).unwrap();
+    skill(
+        &local_source.join("alpha"),
+        "alpha",
+        "Local skill",
+        "data.bin",
+        b"ok",
+    );
+    skill(
+        &sibling_source.join("beta"),
+        "beta",
+        "Sibling skill",
+        "data.bin",
+        b"ok",
+    );
+    let base = display_path(&fs::canonicalize(&workspace).unwrap());
+    let private = fs::canonicalize(&private).unwrap();
+    let route = maka_network::Policy::default();
+    let scope = maka_capabilities::call::Issuer::default()
+        .issue(
+            maka_capabilities::call::Identity::Native,
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+    for (input, expected_dir, expected_name) in [
+        ("./local-skills", &local_source, "alpha"),
+        ("../sibling-skills", &sibling_source, "beta"),
+    ] {
+        let discovered = remote::Checkout::discover(input, &base, &private, &route, &scope)
+            .await
+            .unwrap();
+        assert_eq!(discovered.skills.len(), 1);
+        assert_eq!(discovered.skills[0].name, expected_name);
+        match discovered.source {
+            maka_skills_api::contract::SourceSnapshot::Directory { path } => {
+                let expected = display_path(&fs::canonicalize(expected_dir).unwrap());
+                assert_eq!(Path::new(&path), expected.as_path());
+                #[cfg(windows)]
+                assert!(!path.starts_with(r"\\?\"));
+            }
+            other => panic!("expected directory snapshot, got {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    for (input, expected_dir, expected_name) in [
+        (r".\local-skills", &local_source, "alpha"),
+        (r"..\sibling-skills", &sibling_source, "beta"),
+    ] {
+        let discovered = remote::Checkout::discover(input, &base, &private, &route, &scope)
+            .await
+            .unwrap();
+        assert_eq!(discovered.skills.len(), 1);
+        assert_eq!(discovered.skills[0].name, expected_name);
+        match discovered.source {
+            maka_skills_api::contract::SourceSnapshot::Directory { path } => {
+                let expected = display_path(&fs::canonicalize(expected_dir).unwrap());
+                assert_eq!(Path::new(&path), expected.as_path());
+                assert!(!path.starts_with(r"\\?\"));
+            }
+            other => panic!("expected directory snapshot, got {other:?}"),
+        }
+    }
 }

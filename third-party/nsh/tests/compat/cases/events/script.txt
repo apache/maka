@@ -293,8 +293,12 @@ expect C:
 touch start id:pad 5 6
 expect A: capstart | start 5,6 page 15,80 1/1 #1 at 16 number | askcap 1 | ask 15,80 | grant | rstart 5
 touch move 25 6
+style id:pad backgroundColor #a8c7faff
+style id:grip backgroundColor #a8c7faff
 expect A: capstart | start 5,6 page 15,80 1/1 #1 at 16 number | askcap 1 | ask 15,80 | grant | rstart 5 | capmove | move 25,6 page 35,80 | askmovecap 20,0 | rmove 25
 touch end 30 8
+style id:pad backgroundColor #292d35ff
+style id:grip backgroundColor #292d35ff
 expect A: capstart | start 5,6 page 15,80 1/1 #1 at 16 number | askcap 1 | ask 15,80 | grant | rstart 5 | capmove | move 25,6 page 35,80 | askmovecap 20,0 | rmove 25 | capend | end 0/1 | rend 30 | release
 # A responder that refuses to let go: the parent wanting the touches is
 # rejected.
@@ -308,9 +312,15 @@ expect B: keeper grant | want 30,0 | request | reject | keeper release
 # the touch.
 touch start id:yielder 4 4
 expect C: yielder grant
+style id:yielder backgroundColor #a8c7faff
 touch move 34 9
+style id:yielder backgroundColor #292d35ff
+style id:c-parent backgroundColor #a8c7faff
+touch move 500 90
+style id:c-parent backgroundColor #a8c7faff
 expect C: yielder grant | want 30,5 at 34,294 of 1 | request | yielder terminate | parent grant
 touch cancel
+style id:c-parent backgroundColor #292d35ff
 expect C: yielder grant | want 30,5 at 34,294 of 1 | request | yielder terminate | parent grant | capcancel | cancel | parent terminate
 covers [nsh] signal
 covers [events] onTouchStart
@@ -358,6 +368,12 @@ expect Pinch: none
 # takes steps once nsh-compat's `event` builds it.)
 listens id:canvas onPinch
 covers [events] onPinch
+
+# events-aux-click
+tap id:case-events-aux-click
+expect Aux: none
+listens id:aux onAuxClick
+covers [events] onAuxClick
 
 # events-held-drag: the platform reports a long press and one held touch.
 # nsh/test's optional timing is exercised by HeldDrag.test.tsx alongside it;

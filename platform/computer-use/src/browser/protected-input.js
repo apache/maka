@@ -17,7 +17,7 @@
  * under the License.
  */
 
-(element) => {
+function isProtectedInput(element) {
   const tag = element.nodeName;
   if (typeof tag !== 'string' || tag.toLowerCase() !== 'input') return false;
   if ((element.getAttribute('type') ?? '').toLowerCase() === 'hidden') return true;
@@ -36,4 +36,4 @@
     terms.some((term) => text.includes(term)) ||
     text.split(/\W+/).some((word) => ['otp', '2fa', 'mfa', 'tel'].includes(word))
   );
-};
+}

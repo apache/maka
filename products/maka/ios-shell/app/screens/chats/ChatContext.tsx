@@ -55,28 +55,18 @@ export function ChatContext(props: {
   active: boolean;
   folded: boolean;
   status: string | null;
-  selected?: ContextPin['id'];
+  page: number;
   onSelect: (id: ContextPin['id']) => void;
   onOpen: (id: string) => void;
 }) {
   const height = () => contextPageHeight(props.folded);
   const multiple = () => props.pins.length > 1;
-  const page = () => {
-    const index = props.pins.findIndex((pin) => pin.id === props.selected);
-    if (index >= 0) return index;
-    return props.selected?.startsWith('child:')
-      ? Math.max(
-          0,
-          props.pins.findIndex((pin) => pin.id === 'family'),
-        )
-      : 0;
-  };
   const needsCount = (id: ContextPin['id']) => id === 'goal' || id === 'sides';
   const thumbHeight = () => Math.max(3, (height() - 16) / props.pins.length);
   let pages: ScrollRef | undefined;
   const select = (index: number) => {
     const pin = props.pins[index];
-    if (!pin || index === page()) return false;
+    if (!pin || index === props.page) return false;
     props.onSelect(pin.id);
     hapticSelection();
     return true;
@@ -91,7 +81,7 @@ export function ChatContext(props: {
   const layout = () => [height(), ...props.pins.map((pin) => pin.id)].join(':');
   return (
     <View
-      sharedElement={props.pins[page()]?.zoomSource}
+      sharedElement={props.pins[props.page]?.zoomSource}
       style={{
         ...glassSurfaceStyle(spacing.panelRadius),
         width: '100%',
@@ -115,7 +105,7 @@ export function ChatContext(props: {
           style={{
             height: thumbHeight(),
             marginTop: multiple()
-              ? ((height() - 16 - thumbHeight()) * page()) / (props.pins.length - 1)
+              ? ((height() - 16 - thumbHeight()) * props.page) / (props.pins.length - 1)
               : 0,
             borderRadius: 2,
             backgroundColor: token('glass-accent'),
@@ -124,7 +114,7 @@ export function ChatContext(props: {
       </View>
       <Each of={[layout()]} key={(key) => key}>
         {() => {
-          const initialOffset = { y: page() * height() };
+          const initialOffset = { y: props.page * height() };
           let userScroll = false;
           return (
             <Scroll
@@ -219,7 +209,7 @@ export function ChatContext(props: {
           );
         }}
       </Each>
-      <If when={props.working > 0 && needsCount(props.pins[page()]?.id)}>
+      <If when={props.working > 0 && needsCount(props.pins[props.page]?.id)}>
         <RunningChildren count={props.working} active={props.active} />
       </If>
       <If when={multiple()}>

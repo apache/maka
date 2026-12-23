@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { splitPathSegments } from './pathUtils.ts';
+
 export type FamilyMember = {
   id: string;
   createdAt?: number;
@@ -93,7 +95,7 @@ export function workspaceDifferenceLabel(
   parentPath: string | null | undefined,
 ): string {
   if (!childPath || !parentPath || childPath === parentPath) return '';
-  const parts = childPath.split(/[\/]/).filter(Boolean);
+  const parts = splitPathSegments(childPath);
   const leaf = parts.at(-1) || childPath;
   const wtIndex = parts.lastIndexOf('.worktrees');
   if (wtIndex !== -1 && wtIndex === parts.length - 2) return `wt/${leaf}`;

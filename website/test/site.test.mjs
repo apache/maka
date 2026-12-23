@@ -94,7 +94,7 @@ test('machine-readable entry points describe the published site', () => {
   assert.match(llms, /^# Apache Maka \(Incubating\)$/mu);
   assert.ok(
     llms.includes(
-      'Apache Maka (Incubating) is a local-first, native AI agent workspace powered by one Rust + NSH engine across desktop (zero Electron), iOS, terminal, and Web.',
+      'Apache Maka (Incubating) is a local-first, native AI agent workspace powered by one Rust + NSH engine across desktop (zero Electron), iOS, pixel terminal, and Web',
     ),
   );
   for (const url of canonicalUrls) assert.ok(llms.includes(url), url);
@@ -232,15 +232,17 @@ test('both languages link the same documents', () => {
   }
 });
 
-// Every absolute URL a page fetches while loading: scripts, images and the
+// Every absolute URL a page fetches while loading: scripts, images, media and the
 // links that pull in a resource, but not the links a visitor clicks.
 const thirdPartyLoads = (html) =>
-  [...html.matchAll(/<(script|img|link)\b[^>]*>/gu)]
+  [...html.matchAll(/<(script|img|link|video|source)\b[^>]*>/gu)]
     .filter(
       ([tag, name]) =>
         name !== 'link' || /rel="(?:stylesheet|preload|modulepreload|icon)"/u.test(tag),
     )
-    .flatMap(([tag]) => [...tag.matchAll(/(?:src|href)="(https?:[^"]+)"/gu)].map(([, url]) => url));
+    .flatMap(([tag]) =>
+      [...tag.matchAll(/(?:src|href|poster)="(https?:[^"]+)"/gu)].map(([, url]) => url),
+    );
 
 test('browser connector privacy policy covers the extension, permissions and limited use', () => {
   for (const locale of locales) {
@@ -255,6 +257,74 @@ test('browser connector privacy policy covers the extension, permissions and lim
       hrefs(html).has('https://developer.chrome.com/docs/webstore/program-policies/limited-use/'),
       locale,
     );
+  }
+});
+
+test('public product pages feature Baka and avoid internal tool or schema jargon', () => {
+  const forbidden = [
+    'dedupeKey',
+    'SessionManage',
+    'SettingsUpdate',
+    'QuickToolsSettingsUpdate',
+    'ScheduledTask',
+    'kind: "script"',
+    'ContinueRun',
+    'continue_run',
+    'NotePatch',
+    'QuoteRef',
+    'PrepareProactiveSummary',
+    'BotChoiceCard',
+    'load("state")',
+    'tools.Shell',
+    'CompactContext',
+    'resumeModel',
+    'AgentRole',
+    'maka-theme',
+    'agent_run',
+    'Maka Bot',
+  ];
+  for (const locale of locales) {
+    const homeHtml = page(`${locale}/index.html`);
+    assert.ok(homeHtml.includes('Baka'), `${locale} homepage must feature Baka`);
+    for (const path of ['index.html', 'downloads/index.html']) {
+      const html = page(`${locale}/${path}`);
+      for (const token of forbidden) {
+        assert.ok(!html.includes(token), `${locale}/${path} leaked internal jargon: ${token}`);
+      }
+    }
+  }
+});
+
+test('both homepages embed all nine self-hosted showcase videos with posters', () => {
+  const videos = [
+    '01-baka-agent',
+    '02-graphic-terminal',
+    '03-live-theme',
+    '04-stage-office-ask',
+    '05-generative-ui',
+    '06-notes-diff',
+    '07-code-mode-automation',
+    '08-compaction-handoff',
+    '09-settings-diff-detach',
+  ];
+  for (const name of videos) {
+    assert.ok(statSync(new URL(`videos/${name}.mp4`, dist)).size > 0, `${name}.mp4`);
+    assert.ok(statSync(new URL(`videos/${name}.webp`, dist)).size > 0, `${name}.webp`);
+  }
+  for (const locale of locales) {
+    const html = page(`${locale}/index.html`);
+    for (const name of videos) {
+      assert.ok(html.includes(`src="/videos/${name}.mp4"`), `${locale} missing ${name}.mp4`);
+      assert.ok(html.includes(`poster="/videos/${name}.webp"`), `${locale} missing ${name}.webp`);
+    }
+    const tags = [...html.matchAll(/<video\b[^>]*>/gu)];
+    assert.equal(tags.length, videos.length, `${locale} video element count`);
+    for (const [tag] of tags) {
+      assert.match(tag, /\bpreload="metadata"/u, `${locale} video preload`);
+      assert.match(tag, /\bplaysinline\b/u, `${locale} video playsinline`);
+      assert.match(tag, /\bmuted\b/u, `${locale} video muted`);
+      assert.match(tag, /\bcontrols\b/u, `${locale} video controls`);
+    }
   }
 });
 

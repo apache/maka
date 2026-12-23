@@ -36,6 +36,20 @@ pub enum FallbackAvailability {
     Unavailable,
     /// A captured Primary route with no active lease; a reusable socket is not required.
     WarmIdlePrimary,
+    /// A captured Primary route that can still fall back once Primary retries are
+    /// exhausted (including `budget.retries == 0`), while deferring immediate
+    /// transport-failure fallback so an isolated post-connect drop can reconnect on WS.
+    DeferredImmediatePrimary,
+}
+
+impl FallbackAvailability {
+    pub fn can_fallback(self) -> bool {
+        matches!(self, Self::WarmIdlePrimary | Self::DeferredImmediatePrimary)
+    }
+
+    pub fn allows_immediate_fallback(self) -> bool {
+        matches!(self, Self::WarmIdlePrimary)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

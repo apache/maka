@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
   canSubmitInteraction,
@@ -24,8 +25,9 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
-import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
+import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
 import {
   hostMutate,
   hostQuery,
@@ -270,15 +272,6 @@ export function historyQuote(row: HistoryRow, text: string): QuoteRef {
 export function isCompleteHistoryRow(row: HistoryRow): boolean {
   const { last } = row;
   return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
-}
-
-export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
-  const position = chunk.position;
-  const id = position.kind === 'imported' ? chunk.importedTurn : chunk.turnId;
-  if (id == null) return null;
-  return JSON.stringify(
-    position.kind === 'live' ? ['live', id] : [position.kind, position.path, position.snapshot, id],
-  );
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;
@@ -873,7 +866,7 @@ function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, i
     case 'workspace_unavailable':
       return tr(
         isBot
-          ? 'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.'
+          ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
     case 'model_unavailable':
@@ -1027,7 +1020,6 @@ export function sendPreview(draft: DraftContent) {
     trimHostWhitespace(draft.input.text) ||
     draft.quotes[0]?.reference.text ||
     draft.links[0]?.title ||
-    draft.attachments[0]?.name ||
     ''
   );
 }
@@ -1076,6 +1068,7 @@ export function createConversationController(
       ? snapshot.value
       : undefined;
   };
+  const order = computed(() => queueOrder(queue()));
   const queuedMessages = computed(
     () =>
       queue()?.entries.filter(
@@ -2233,8 +2226,13 @@ export function createConversationController(
     const connection = activeHostInfo(rootId);
     const foreground = () =>
       !disposed && active() && activeHostInfo(rootId)?.generation === connection?.generation;
+    const notifyFailure = (message: string, tone: 'error' | 'warning' = 'error') => {
+      if (!foreground()) return;
+      hapticNotification(tone);
+      if (lifecycle() === 'active') announce(message);
+    };
     const failPreflight = (message: string) => {
-      if (foreground()) hapticNotification('error');
+      notifyFailure(message);
       if (!disposed && retryId === undefined) error.set(message);
       showToast(message);
       return false;
@@ -2279,7 +2277,7 @@ export function createConversationController(
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
           : stoppedSend();
-        if (keep({ ...send, state: 'failed', detail }) && foreground()) hapticNotification('error');
+        if (keep({ ...send, state: 'failed', detail })) notifyFailure(detail);
         return false;
       };
 
@@ -2348,11 +2346,8 @@ export function createConversationController(
           cause instanceof MutationRejected ||
           (!pending && cause instanceof MutationNotSubmitted)
         ) {
-          if (
-            settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }) &&
-            foreground()
-          )
-            hapticNotification('error');
+          const detail = tr('Could not send the message.');
+          if (settle({ ...send, state: 'failed', detail })) notifyFailure(detail);
         } else {
           if (
             settle({
@@ -2363,7 +2358,7 @@ export function createConversationController(
               attempt,
             })
           ) {
-            if (foreground()) hapticNotification('warning');
+            notifyFailure(unconfirmedSend(), 'warning');
             if (isCurrent(generation)) {
               void loadHistory();
               void refreshQueue(generation);
@@ -2379,7 +2374,7 @@ export function createConversationController(
         isBot() || isHostBotSession(rootId, sessionId),
       );
       if (terminal.state === 'failed') {
-        if (settle(terminal) && foreground()) hapticNotification('error');
+        if (settle(terminal)) notifyFailure(terminal.detail);
         return false;
       }
       // The watch may have settled the optimistic row before the send receipt.
@@ -2469,6 +2464,22 @@ export function createConversationController(
       return true;
     });
   };
+  const checkingSend = signal<number | null>(null);
+  const checkPendingSend = async (id: number) => {
+    const send = failedSend(id);
+    const generation = activeHostInfo(rootId)?.generation;
+    if (send?.state !== 'unknown' || generation === undefined || checkingSend() !== null) return;
+    checkingSend.set(id);
+    const messageId = sentMessageId(send);
+    if (messageId !== undefined && deliveryChecks.get(messageId)?.kind !== 'pending')
+      deliveryChecks.delete(messageId);
+    try {
+      await Promise.all([refreshQueue(generation), loadHistory()]);
+    } finally {
+      if (!disposed && checkingSend() === id) checkingSend.set(null);
+    }
+  };
+
   const retryPendingSend = (id: number) => {
     const send = failedSend(id);
     if (send && canRetryPendingSend(send)) return submit(send.draft, send.delivery, id);
@@ -2808,10 +2819,7 @@ export function createConversationController(
   const reportQueueError = (generation: number, detail: string) => {
     if (isCurrent(generation)) queueNotice.set({ generation, detail });
   };
-  const changeQueue = async (
-    edit: Exclude<AgentQueueAction, { kind: 'reorder' }>,
-    expectedRevision = queue()?.revision,
-  ) => {
+  const changeQueue = async (edit: AgentQueueAction, expectedRevision = queue()?.revision) => {
     const generation = activeHostInfo(rootId)?.generation;
     if (disposed || generation === undefined || expectedRevision === undefined || queueBusy())
       return false;
@@ -3233,6 +3241,8 @@ export function createConversationController(
     pendingSends,
     editPendingSend,
     retryPendingSend,
+    checkPendingSend,
+    checkingSend,
     dismissPendingSend,
     queueBusy,
     queueError,
@@ -3263,6 +3273,16 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
+    moveQueuedMessage: (request: QueueMove) => {
+      if (disposed || queueBusy()) return;
+      const edit = order().move(request);
+      if (edit) void changeQueue(edit, request.revision);
+      else {
+        const generation = activeHostInfo(rootId)?.generation;
+        if (generation !== undefined) reportQueueError(generation, queueChanged());
+      }
+    },
     promoteQueuedMessage: (messageId: string) => changeQueue({ kind: 'promote', messageId }),
     updateQueuedMessage: (messageId: string, revision: number, message: string) =>
       changeQueue({ kind: 'update', messageId, message }, revision),

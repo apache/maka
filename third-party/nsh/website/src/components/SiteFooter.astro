@@ -1,6 +1,6 @@
 ---
 import Logo from './Logo.astro';
-import { REPO_URL, X_URL, url, type Lang } from '../lib/site';
+import { DISCORD_URL, REPO_URL, X_URL, url, type Lang } from '../lib/site';
 import { label } from '../lib/locales';
 import { isLatestVersion } from '../lib/versions';
 import { SECTIONS, sectionHrefs } from '../lib/sections';
@@ -35,6 +35,7 @@ const copy = isZh
     <a href={REPO_URL} target="_blank" rel="noopener noreferrer">{copy.source}</a>
     <a href={`${REPO_URL}/issues`} target="_blank" rel="noopener noreferrer">{copy.issues}</a>
     <a href={X_URL} target="_blank" rel="noopener noreferrer me">X (Twitter)</a>
+    <a href={DISCORD_URL} target="_blank" rel="noopener noreferrer">Discord</a>
     <a href={url(isZh ? 'zh-CN/brand' : 'brand')}>{isZh ? '品牌' : 'Brand'}</a>
     <a href={url('llms.txt')}>llms.txt</a>
   </nav>

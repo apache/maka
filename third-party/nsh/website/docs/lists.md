@@ -1,8 +1,8 @@
 ---
 title: Lists
 description: Long and endless lists in TSX and Rust - recycling, row identity, columns, sticky headers, inverted chat lists, horizontal lists, lists in a page, loading more, viewability and scrolling to an item.
-order: 40
-group: ui
+order: 30
+group: interaction
 demo: guide-lists
 ---
 
@@ -183,7 +183,7 @@ A list hidden with `display: none`, such as a page kept alive under another tab,
 
 ## Props
 
-A list takes every scrolling prop of the scroll view that makes sense for a list (`pagingEnabled`, `snapToInterval`, `snapToOffsets`, `snapToAlignment`, `decelerationRate`, `disableIntervalMomentum`, `bounces`, `scrollable`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`, `keyboardDismissMode`, `scrollEventThrottle`, `onScroll`, `onScrollDragStart`, `onScrollDragEnd`, `onMomentumStart`, `onMomentumEnd`, `onScrollEnd`, `scrollValue`, `pullValue`; in Rust the same methods as a scroll view's), described in [Scrolling](./scrolling.md). Lists keep a scale of 1. Its own props:
+A list takes every scrolling prop of the scroll view that makes sense for a list (`pagingEnabled`, `snapToInterval`, `snapToOffsets`, `snapToAlignment`, `decelerationRate`, `disableIntervalMomentum`, `bounces`, `scrollable`, `contentInset`, `scrollbarInset`, `fadingEdgeLength`, `contentOffset`, `keyboardShouldPersistTaps`, `keyboardDismissMode`, `scrollEventThrottle`, `onScroll`, `onScrollDragStart`, `onScrollDragEnd`, `onMomentumStart`, `onMomentumEnd`, `onScrollEnd`, `scrollValue`, `pullValue`; in Rust the same methods as a scroll view's), described in [Scrolling](./scrolling.md). Lists keep a scale of 1. Its own props:
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
@@ -530,6 +530,8 @@ list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 A list in reading order (oldest first) can follow its end too: with `.follow_end(px(40.0))` in Rust or `maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}` in TSX, while the user is at the end (or within 40 points of it), the list stays at the end as the content grows: a reply streaming into the last item, a new message appended, the keyboard shrinking the list. Scrolled further up, the visible content stays where it is and the new content grows below it. Items inserted above the visible ones never move them, with or without the option.
 
 With `animated: true` (`.follow_end_animated(true)` in Rust), when the end moves away by a large step at once (a quarter of the list's height or more, such as a chart or card appearing in a reply), the list scrolls there with an animation instead of jumping, and the animation keeps up as the content goes on growing. Smaller steps, such as text streaming in, and the step a width or height change of the list itself makes (its rows reflow, as when a sidebar next to it opens), still follow at once. Dragging the list away stops the following as without it.
+
+While the user's gesture owns the scroll — a finger or scrollbar thumb held on the list, or the glide after a fling — following pauses instead of pulling the list back under it. Content that grows during the hold still counts toward the threshold (and `alignment="bottom"` without an explicit threshold uses its 2-point slack), so if the stream ran far past it, the list stays where the user left it; released still near the end, the next growth follows again. `scrollToEnd()` always takes the scroll back, even mid-drag.
 
 ```tsx tabs
 <List each={messages()} keyExtractor={(m) => m.id} maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }} style={{ flex: 1 }}>

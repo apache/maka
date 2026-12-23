@@ -707,7 +707,7 @@ impl DataTableApi {
     /// Page Down, Tab, Escape and the copy shortcut act on it until another
     /// press or `blur`.
     pub fn focus(&self) {
-        self.dt.set_focus(true);
+        self.dt.take_focus();
     }
 
     /// What the last context menu was asked for at (`onContextMenu`), marked
@@ -724,7 +724,7 @@ impl DataTableApi {
 
     /// Takes the keyboard from the table.
     pub fn blur(&self) {
-        self.dt.set_focus(false);
+        self.dt.give_up_focus();
     }
 }
 

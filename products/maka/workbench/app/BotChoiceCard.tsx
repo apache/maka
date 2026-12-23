@@ -22,6 +22,7 @@ import {
   effect,
   keymap,
   platform,
+  reduceMotion,
   signal,
   Text,
   untracked,
@@ -48,10 +49,12 @@ import {
   type BotChoiceDismissResultLike,
   type BotChoiceDraft,
   type BotChoiceKeyboardKey,
+  type BotChoiceNavPosition,
   type BotChoicePointerClickState,
   type BotChoicePromptLike,
   type BotChoiceRespondInput,
   type BotChoiceRespondResultLike,
+  type BotOpenChoiceLike,
 } from './botChoicesCore';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
@@ -65,13 +68,17 @@ import {
   captionTextStyle,
   cardFocusStyle,
   controlStyle,
+  motion,
   focusRingColor,
   fontWeights,
   inputBorderRadius,
   inputTextStyle,
+  isTouchIdiom,
   layered,
   lineWidth,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
   stateLayer,
   textTooltip,
@@ -92,6 +99,10 @@ export function BotChoiceCard(props: {
   choices: () => BotChoicePromptLike;
   onSubmit?: BotChoiceSubmitHandler;
   onDismiss?: BotChoiceDismissHandler;
+  navigation?: () => BotChoiceNavPosition | null;
+  onNavigateChoice?: (target: BotOpenChoiceLike) => void;
+  highlighted?: () => boolean;
+  cardRef?: (node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
   const draft = signal<BotChoiceDraft>(createChoiceDraft());
   const submitting = signal(false);
@@ -274,19 +285,41 @@ export function BotChoiceCard(props: {
     }
   });
 
+  const nav = () => (resolution() ? null : (props.navigation?.() ?? null));
+  const highlighted = () => Boolean(props.highlighted?.());
+
   return (
     <If
       when={resolution()}
       else={
         <View
+          ref={(node) => {
+            props.cardRef?.(node);
+            cleanup(() => {
+              props.cardRef?.(null, node);
+            });
+          }}
+          class={
+            !reduceMotion()
+              ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+              : undefined
+          }
           style={{
             alignSelf: 'stretch',
             backgroundColor: C.card,
             borderWidth: lineWidth(),
-            borderColor: C.line,
+            borderColor: highlighted() ? C.accent : C.line,
             borderRadius: radius(8),
             padding: props.compact ? (isTerminal() ? 6 : 10) : isTerminal() ? 8 : 12,
             gap: props.compact ? (isTerminal() ? 4 : 8) : isTerminal() ? 6 : 10,
+            ...(highlighted() && !isTerminal()
+              ? {
+                  outlineStyle: 'solid' as const,
+                  outlineWidth: 2,
+                  outlineColor: focusRingColor(),
+                  outlineOffset: -1,
+                }
+              : {}),
           }}
         >
           <View
@@ -319,6 +352,94 @@ export function BotChoiceCard(props: {
                   ? `#${props.choices().id}`
                   : `#${props.choices().id} · ${modeLabel()}`}
               </Text>
+              <If when={nav() !== null && Boolean(props.onNavigateChoice)}>
+                {() => {
+                  const navLabel = () => {
+                    const p = nav();
+                    return p ? `${p.index}/${p.total}` : '';
+                  };
+                  const btnSize = () => (isTerminal() ? 18 : isTouchIdiom() ? 36 : 22);
+                  return (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 2,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <If when={!isTerminal()}>
+                        <View
+                          style={{
+                            width: lineWidth(),
+                            height: 12,
+                            backgroundColor: C.lineSoft,
+                            marginHorizontal: 3,
+                            flexShrink: 0,
+                          }}
+                        />
+                      </If>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: C.secondary,
+                          fontWeight: fontWeights.medium,
+                          paddingHorizontal: 2,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {navLabel()}
+                      </Text>
+                      <Button
+                        accessibilityLabel={tr('Previous pending choice')}
+                        tooltip={
+                          isTerminal()
+                            ? undefined
+                            : textTooltip(() => tr('Previous pending choice'))
+                        }
+                        onPress={() => {
+                          const p = nav();
+                          if (p) props.onNavigateChoice?.(p.prev);
+                        }}
+                        style={{
+                          width: btnSize(),
+                          height: btnSize(),
+                          borderRadius: radius(5),
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                        hoverStyle={quietHoverStyle()}
+                        activeStyle={quietActiveStyle()}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon name="send" size={12} color={C.secondary} />
+                      </Button>
+                      <Button
+                        accessibilityLabel={tr('Next pending choice')}
+                        tooltip={
+                          isTerminal() ? undefined : textTooltip(() => tr('Next pending choice'))
+                        }
+                        onPress={() => {
+                          const p = nav();
+                          if (p) props.onNavigateChoice?.(p.next);
+                        }}
+                        style={{
+                          width: btnSize(),
+                          height: btnSize(),
+                          borderRadius: radius(5),
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                        hoverStyle={quietHoverStyle()}
+                        activeStyle={quietActiveStyle()}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon name="latest" size={12} color={C.secondary} />
+                      </Button>
+                    </View>
+                  );
+                }}
+              </If>
               <If when={Boolean(props.onDismiss) && !readOnly()}>
                 <Button
                   accessibilityLabel={tr('Dismiss item')}
@@ -565,7 +686,7 @@ export function BotChoiceCard(props: {
         const note = settled.note?.trim() ?? '';
         const settledLabel = dismissed
           ? settled.dismissedBy === 'bot'
-            ? tr('Dismissed by Maka')
+            ? tr('Dismissed by Baka')
             : tr('Dismissed')
           : tr('Decided');
         return (

@@ -150,10 +150,14 @@ pub(super) async fn usage_limits(
     cwd: &str,
     cancellation: CancellationToken,
 ) -> Result<Value, Error> {
+    // Use the dedicated `agy usage` subcommand rather than `-p /usage`:
+    // print mode falls back to launching an interactive browser OAuth flow
+    // when silent token refresh hits a transient network error during
+    // background quota probes.
     let stdout = read_command(
         config,
         cwd,
-        &["-p", "/usage", "--output-format", "stream-json"],
+        &["usage", "--output-format", "stream-json"],
         cancellation,
     )
     .await?;
@@ -455,4 +459,128 @@ fn model_variant<'a>(id: &'a str, name: &'a str) -> Option<(&'a str, &'a str, &'
         && EFFORTS.contains(&effort)
         && suffix.eq_ignore_ascii_case(effort))
     .then_some((base, label, effort))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn usage_limits_invokes_usage_subcommand_and_parses_stream_json() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = dir.path().join("mock_agy.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const args = process.argv.slice(2);
+if (JSON.stringify(args) !== JSON.stringify(['usage', '--output-format', 'stream-json'])) {
+  process.stderr.write('unexpected args: ' + JSON.stringify(args) + '\n');
+  process.exit(2);
+}
+if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true') {
+  process.stderr.write('expected AGY_CLI_DISABLE_AUTO_UPDATE=true\n');
+  process.exit(3);
+}
+const payload = {
+  description: 'Quota summary',
+  groups: [
+    {
+      name: 'Gemini Models',
+      description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+      buckets: [
+        {
+          id: 'gemini-weekly',
+          name: 'Weekly Limit Remaining',
+          window: 'weekly',
+          remaining_fraction: 0.9,
+          reset_time: '2026-12-24T18:00:58Z'
+        },
+        {
+          id: 'gemini-5h',
+          name: 'Five Hour Limit Remaining',
+          window: '5h',
+          remaining_fraction: 0.75,
+          reset_time: '2026-12-18T12:28:40Z'
+        }
+      ]
+    },
+    {
+      name: 'Claude and GPT models',
+      description: 'Models within this group: Claude Opus 5.5',
+      buckets: [
+        {
+          id: '3p-weekly',
+          name: 'Weekly Limit Remaining',
+          window: 'weekly',
+          remaining_fraction: 1
+        },
+        {
+          id: '3p-5h',
+          name: 'Five Hour Limit Remaining',
+          window: '5h',
+          remaining_fraction: 0,
+          disabled: true
+        }
+      ]
+    }
+  ]
+};
+process.stdout.write(JSON.stringify({ event: 'command_result', command: { name: 'usage', data: payload } }) + '\n');
+process.stdout.write(JSON.stringify({
+  event: 'result',
+  result: {
+    conversation_id: '',
+    status: 'SUCCESS',
+    response: '',
+    duration_seconds: 0,
+    num_turns: 0,
+    command: { name: 'usage', data: payload }
+  }
+}) + '\n');
+"#,
+        )
+        .expect("write mock agy script");
+
+        let config = NativeCommand {
+            executable: "node".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+        };
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let resolved = runtime::resolve(&config, &cwd)
+            .await
+            .require()
+            .expect("resolve node command");
+
+        let limits = usage_limits(&resolved, &cwd, CancellationToken::new())
+            .await
+            .expect("agy usage query succeeds");
+
+        assert_eq!(limits["kind"], "ready");
+        let list = limits["limits"].as_array().expect("limits array");
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0]["kind"], "window");
+        assert_eq!(list[0]["label"], "Gemini Models");
+        assert_eq!(list[0]["period"]["seconds"], 7 * 24 * 3600);
+        assert_eq!(list[0]["resetsAt"], 1_798_135_258u64);
+        assert!((list[0]["usedPercent"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert_eq!(
+            list[0]["models"],
+            serde_json::json!(["Gemini 4 Neon", "Gemini 4 Carbon"])
+        );
+        assert_eq!(list[1]["period"]["seconds"], 5 * 3600);
+        assert!((list[1]["usedPercent"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+        assert_eq!(list[2]["kind"], "window");
+        assert_eq!(list[2]["usedPercent"], 0.0);
+        assert!(list[2].get("resetsAt").is_none());
+        assert_eq!(list[3]["kind"], "disabled");
+        assert_eq!(list[3]["label"], "Claude and GPT models");
+    }
+
+    #[test]
+    fn parse_usage_rejects_missing_result_event() {
+        let output =
+            br#"{"event":"command_result","command":{"name":"usage","data":{"groups":[]}}}"#;
+        assert!(matches!(parse_usage(output), Err(Error::Invalid(_))));
+    }
 }

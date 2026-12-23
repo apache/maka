@@ -27,18 +27,29 @@ const LOCAL_ROOT = 'root-mac-local';
 const REMOTE_ROOT = 'root-win-remote';
 
 const cleanupHandlers = [];
+let activeObserver = null;
 globalThis.__makaTestNsh = {
   signal(initial) {
     let value = initial;
-    const read = () => value;
+    const subs = new Set();
+    const notify = () => {
+      for (const run of [...subs]) run();
+    };
+    const read = () => {
+      if (activeObserver) activeObserver.track(subs);
+      return value;
+    };
     read.set = (next) => {
+      if (Object.is(value, next)) return;
       value = next;
+      notify();
     };
     read.update = (fn) => {
-      value = fn(value);
+      read.set(fn(value));
     };
     return read;
   },
+  computed: (read) => read,
   batch(fn) {
     return fn();
   },
@@ -46,10 +57,53 @@ globalThis.__makaTestNsh = {
     cleanupHandlers.push(fn);
   },
   effect(fn) {
-    fn();
+    let disposed = false;
+    let teardown;
+    const tracked = new Set();
+    const clearTracked = () => {
+      for (const subs of tracked) subs.delete(run);
+      tracked.clear();
+    };
+    const run = () => {
+      if (disposed) return;
+      if (typeof teardown === 'function') {
+        const prev = teardown;
+        teardown = undefined;
+        prev();
+      }
+      clearTracked();
+      const prevObserver = activeObserver;
+      activeObserver = {
+        track(subs) {
+          subs.add(run);
+          tracked.add(subs);
+        },
+      };
+      try {
+        teardown = fn();
+      } finally {
+        activeObserver = prevObserver;
+      }
+    };
+    run();
+    cleanupHandlers.push(() => {
+      disposed = true;
+      clearTracked();
+      if (typeof teardown === 'function') {
+        const prev = teardown;
+        teardown = undefined;
+        prev();
+      }
+    });
   },
   untracked(fn) {
-    return fn();
+    const prev = activeObserver;
+    activeObserver = null;
+    try {
+      return fn();
+    } finally {
+      activeObserver = prev;
+    }
   },
   platform: { os: 'macos', desktop: true, idiom: 'desktop' },
   openUrl() {
@@ -85,7 +139,7 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source:
-          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl, platform } = api;',
+          'const api = globalThis.__makaTestNsh; export const { signal, computed, batch, cleanup, effect, untracked, openUrl, platform } = api;',
       };
     }
     if (url === 'maka-test:///maka-host') {
@@ -104,9 +158,14 @@ const { currentLocale, setLocaleAuthorityRoot } = await import('../app/locale.ts
 const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
 const { createMessagePrediction, invalidatePredictionPreferences, observePredictionPreferences } =
   await import('../app/messagePrediction.ts');
-const { recentRoleSlugs, rememberUsedRole, stageRoleNavigation, takeRoleNavigation } = await import(
-  '../app/roleSettingsState.ts'
-);
+const {
+  backendPreferenceToRoleBackend,
+  effectiveHostRootId,
+  recentRoleSlugs,
+  rememberUsedRole,
+  stageRoleNavigation,
+  takeRoleNavigation,
+} = await import('../app/roleSettingsState.ts');
 const { resolveScopedCreateBackend } = await import('../app/modelSelection.ts');
 
 function flush() {
@@ -355,6 +414,84 @@ test('remote GeneralSettings never mutates Desktop window locale or blocks local
   while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
 });
 
+test('Bot navigation follows live heads per root and never reopens an archived registration', async (t) => {
+  const { createRootCatalog } = await import('../app/rootCatalog.ts');
+  const { selectBotOnRoot } = await import('../app/sidebarMultiComputer.ts');
+  const heads = new Map();
+  const roots = [LOCAL_ROOT, REMOTE_ROOT].map((rootId) => ({
+    rootId,
+    connected: true,
+    endpoints: ['agent'],
+  }));
+  const cleanupStart = cleanupHandlers.length;
+  t.after(() => {
+    while (cleanupHandlers.length > cleanupStart) cleanupHandlers.pop()();
+    delete globalThis.__makaTestHost.rootSubscribe;
+    delete globalThis.__makaTestHost.rootQuery;
+  });
+  globalThis.__makaTestHost.rootQuery = async () => ({ kind: 'projects', projects: [] });
+  globalThis.__makaTestHost.rootSubscribe = async (rootId, _, method) => ({
+    next: () =>
+      new Promise((resolve) => {
+        if (method === 'watchBotOutbox') heads.set(rootId, resolve);
+      }),
+    close: async () => {},
+  });
+  const catalog = createRootCatalog(
+    () => true,
+    () => roots,
+    () => {},
+    {
+      excludeCatalogRootId: () => LOCAL_ROOT,
+    },
+  );
+  await flush();
+  const events = [];
+  const open = (rootId, leave) =>
+    selectBotOnRoot({
+      rootId,
+      activeSessionId: () => catalog.botStates().get(rootId).activeSessionId,
+      current: () => true,
+      ensureBotSession: async (root) => {
+        events.push(['openBot', root]);
+        return 'replacement';
+      },
+      switchSelection: async (ref, current) => {
+        if (leave) await leave;
+        if (!current()) return false;
+        events.push(['select', ref]);
+        return true;
+      },
+    });
+  const frame = { isBot: true, through: 0, readThrough: 0 };
+  heads.get(LOCAL_ROOT)({ ...frame, sessionId: 'local', activeSessionId: 'local' });
+  heads.get(REMOTE_ROOT)({ ...frame, sessionId: 'remote', activeSessionId: 'remote' });
+  await flush();
+  const switched = open(REMOTE_ROOT);
+  assert.deepEqual(events, [
+    ['select', { rootId: REMOTE_ROOT, sessionId: 'remote', kind: 'agent' }],
+  ]);
+  assert.equal(await switched, true);
+
+  const leave = Promise.withResolvers();
+  const pending = open(REMOTE_ROOT, leave.promise);
+  heads.get(REMOTE_ROOT)({ ...frame, sessionId: 'remote' });
+  await flush();
+  leave.resolve();
+  assert.equal(await pending, false);
+  assert.equal(catalog.botStates().get(REMOTE_ROOT).sessionId, 'remote');
+  await open(REMOTE_ROOT);
+  await open(LOCAL_ROOT);
+  assert.deepEqual(events.slice(1), [
+    ['openBot', REMOTE_ROOT],
+    ['select', { rootId: REMOTE_ROOT, sessionId: 'replacement', kind: 'agent' }],
+    ['select', { rootId: LOCAL_ROOT, sessionId: 'local', kind: 'agent' }],
+  ]);
+  heads.get(LOCAL_ROOT)(null);
+  await flush();
+  assert.equal(catalog.botStates().get(LOCAL_ROOT).activeSessionId, null);
+});
+
 test('messagePrediction isolates preferences and revisions per root', async () => {
   const predLocalRoot = 'root-pred-local';
   const predRemoteRoot = 'root-pred-remote';
@@ -460,6 +597,47 @@ test('roleSettingsState isolates recent roles and staged role navigation per roo
   assert.equal(takeRoleNavigation(LOCAL_ROOT), null);
   assert.deepEqual(takeRoleNavigation(REMOTE_ROOT), { kind: 'edit', slug: 'ops' });
   assert.equal(takeRoleNavigation(REMOTE_ROOT), null);
+
+  assert.equal(effectiveHostRootId(REMOTE_ROOT, LOCAL_ROOT), REMOTE_ROOT);
+  assert.equal(effectiveHostRootId(LOCAL_ROOT, LOCAL_ROOT), null);
+  assert.equal(effectiveHostRootId(null, LOCAL_ROOT), null);
+
+  assert.deepEqual(
+    backendPreferenceToRoleBackend({
+      kind: 'model',
+      hostRootId: REMOTE_ROOT,
+      connectionId: 'conn-remote',
+      modelId: 'gpt-5',
+      serviceTier: 'fast',
+      thinkingLevel: 'high',
+    }),
+    {
+      kind: 'model',
+      hostRootId: REMOTE_ROOT,
+      connection: 'conn-remote',
+      modelId: 'gpt-5',
+      serviceTier: 'fast',
+      thinkingLevel: 'high',
+    },
+  );
+  assert.deepEqual(
+    backendPreferenceToRoleBackend({
+      kind: 'executor',
+      selection: {
+        hostRootId: REMOTE_ROOT,
+        executor: 'external',
+        settings: { runtime: 'codex', model: 'gpt-5.4', thinkingLevel: 'high' },
+      },
+    }),
+    {
+      kind: 'executor',
+      selection: {
+        hostRootId: REMOTE_ROOT,
+        executor: 'external',
+        settings: { runtime: 'codex', model: 'gpt-5.4', thinkingLevel: 'high' },
+      },
+    },
+  );
 });
 
 test('resolveScopedCreateBackend prefers validated recentModel, normalizes stale tiers, and falls back to defaultTarget', async () => {
@@ -599,4 +777,445 @@ test('resolveScopedCreateBackend prefers validated recentModel, normalizes stale
     modelId: 'gpt-5.4',
     thinkingLevel: null,
   });
+});
+
+test('createRootCatalog watches remote sessionGroups and only opens groupedOnly catalog stream when group mode is active with groups', async () => {
+  const streams = [];
+  function makeStream() {
+    const queue = [];
+    let waiter = null;
+    let closed = false;
+    return {
+      push(value) {
+        if (closed) return;
+        if (waiter) {
+          const resolve = waiter;
+          waiter = null;
+          resolve(value);
+        } else {
+          queue.push(value);
+        }
+      },
+      next() {
+        if (closed) return Promise.resolve(null);
+        if (queue.length > 0) return Promise.resolve(queue.shift());
+        return new Promise((resolve) => {
+          waiter = resolve;
+        });
+      },
+      close() {
+        closed = true;
+        if (waiter) {
+          const resolve = waiter;
+          waiter = null;
+          resolve(null);
+        }
+        return Promise.resolve();
+      },
+      get isClosed() {
+        return closed;
+      },
+    };
+  }
+
+  globalThis.__makaTestHost.rootQuery = async (_rootId, _endpoint, method) => {
+    if (method === 'projects') return { kind: 'projects', projects: [], next: null };
+    return {};
+  };
+  globalThis.__makaTestHost.rootSubscribe = async (rootId, endpoint, method, input) => {
+    const stream = makeStream();
+    streams.push({ rootId, endpoint, method, input, stream });
+    return stream;
+  };
+
+  const { createRootCatalog } = await import('../app/rootCatalog.ts');
+  const roots = [
+    { rootId: LOCAL_ROOT, name: 'Mac', kind: 'local', connected: true, endpoints: ['agent'] },
+    { rootId: REMOTE_ROOT, name: 'Windows', kind: 'remote', connected: true, endpoints: ['agent'] },
+  ];
+
+  const catalog = createRootCatalog(
+    () => true,
+    () => roots,
+    () => {},
+    { excludeCatalogRootId: () => LOCAL_ROOT },
+  );
+  await flush();
+
+  const groupWatch = streams.find(
+    (s) => s.rootId === REMOTE_ROOT && s.method === 'watchSessionGroups',
+  );
+  assert.ok(groupWatch, 'should subscribe to watchSessionGroups on connected remote root');
+
+  // Push remote custom groups while group mode is still inactive: no groupedOnly stream should open.
+  groupWatch.stream.push({
+    revision: 'rev-1',
+    groups: [{ id: 'win-g1', name: 'Work', createdAt: 1, updatedAt: 1 }],
+  });
+  await flush();
+
+  assert.equal(catalog.sessionGroups().get(REMOTE_ROOT)?.loaded, true);
+  assert.equal(catalog.sessionGroups().get(REMOTE_ROOT)?.groups.length, 1);
+  assert.equal(
+    streams.some((s) => s.method === 'catalog' && s.input?.scope?.kind === 'grouped'),
+    false,
+    'groupedOnly stream must stay closed outside group sort mode',
+  );
+
+  // Activate group sort mode: groupedOnly stream opens on demand and exposes old grouped rows.
+  const releaseGrouped = catalog.acquireGroupedSessions();
+  await flush();
+  const groupedSub = streams.find(
+    (s) => s.rootId === REMOTE_ROOT && s.method === 'catalog' && s.input?.scope?.kind === 'grouped',
+  );
+  assert.ok(groupedSub, 'groupedOnly stream should open once group mode is active');
+
+  groupedSub.stream.push({
+    revision: 'g-rev-1',
+    after: null,
+    sessions: [
+      {
+        id: 'old-win-session',
+        kind: 'agent',
+        title: 'Old grouped Windows chat',
+        updatedAt: 100,
+        pinned: false,
+        activity: 'idle',
+        groupId: 'win-g1',
+        workspace: { path: 'C:\\work\\repo', projectId: null, worktree: null },
+      },
+    ],
+  });
+  await flush();
+  assert.deepEqual(
+    catalog.groupedRows().map((r) => [r.ref.rootId, r.ref.sessionId, r.session.groupId]),
+    [[REMOTE_ROOT, 'old-win-session', 'win-g1']],
+  );
+
+  // Deactivate group mode: groupedOnly stream closes immediately and groupedRows clears.
+  releaseGrouped();
+  await flush();
+  assert.equal(groupedSub.stream.isClosed, true);
+  assert.deepEqual(catalog.groupedRows(), []);
+
+  // Cleanup all streams so the test exits cleanly.
+  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
+});
+
+test('createRootCatalog groupedOnly stream prevents pending double-subscribe, closes stale stream on quick cancel, reconnects on drop, and stops on filter switch or empty groups', async () => {
+  function makeStream() {
+    const queue = [];
+    let waiter = null;
+    let closed = false;
+    return {
+      push(value) {
+        if (closed) return;
+        if (waiter) {
+          const resolve = waiter;
+          waiter = null;
+          resolve(value);
+        } else {
+          queue.push(value);
+        }
+      },
+      next() {
+        if (closed) return Promise.resolve(null);
+        if (queue.length > 0) return Promise.resolve(queue.shift());
+        return new Promise((resolve) => {
+          waiter = resolve;
+        });
+      },
+      close() {
+        closed = true;
+        if (waiter) {
+          const resolve = waiter;
+          waiter = null;
+          resolve(null);
+        }
+        return Promise.resolve();
+      },
+      get isClosed() {
+        return closed;
+      },
+    };
+  }
+
+  const groupedSubCalls = [];
+  let nextGroupedDeferred = null;
+  const groupWatches = [];
+
+  globalThis.__makaTestHost.rootQuery = async (_rootId, _endpoint, method) => {
+    if (method === 'projects') return { kind: 'projects', projects: [], next: null };
+    return {};
+  };
+  globalThis.__makaTestHost.rootSubscribe = async (rootId, endpoint, method, input) => {
+    if (method === 'watchSessionGroups') {
+      const stream = makeStream();
+      groupWatches.push({ rootId, stream });
+      return stream;
+    }
+    if (method === 'catalog' && input?.scope?.kind === 'grouped') {
+      const stream = makeStream();
+      const entry = { rootId, stream };
+      groupedSubCalls.push(entry);
+      if (nextGroupedDeferred) {
+        const deferred = nextGroupedDeferred;
+        nextGroupedDeferred = null;
+        await deferred.promise;
+      }
+      return stream;
+    }
+    return makeStream();
+  };
+
+  const { createRootCatalog } = await import('../app/rootCatalog.ts');
+  const roots = [
+    { rootId: LOCAL_ROOT, name: 'Mac', kind: 'local', connected: true, endpoints: ['agent'] },
+    { rootId: REMOTE_ROOT, name: 'Windows', kind: 'remote', connected: true, endpoints: ['agent'] },
+  ];
+  const catalog = createRootCatalog(
+    () => true,
+    () => roots,
+    () => {},
+    { excludeCatalogRootId: () => LOCAL_ROOT },
+  );
+  await flush();
+  const watch1 = groupWatches.at(-1);
+  assert.ok(watch1);
+  watch1.stream.push({
+    revision: 'r1',
+    groups: [{ id: 'g1', name: 'Work', createdAt: 1, updatedAt: 1 }],
+  });
+  await flush();
+
+  // 1. Pending subscribe + re-entrant group update must NOT open a second stream.
+  let resolvePending1;
+  nextGroupedDeferred = { promise: new Promise((r) => (resolvePending1 = r)) };
+  const lease1 = catalog.acquireGroupedSessions();
+  await flush();
+  assert.equal(groupedSubCalls.length, 1);
+  watch1.stream.push({
+    revision: 'r2',
+    groups: [{ id: 'g1', name: 'Work', createdAt: 1, updatedAt: 2 }],
+  });
+  await flush();
+  assert.equal(
+    groupedSubCalls.length,
+    1,
+    're-entrant update during pending subscribe must not double-subscribe',
+  );
+
+  // 2. Quick toggle off while subscribe is still pending must close the stale stream on resolve.
+  lease1();
+  resolvePending1();
+  await flush();
+  assert.equal(
+    groupedSubCalls[0].stream.isClosed,
+    true,
+    'stale pending stream must close immediately',
+  );
+
+  // 3. Re-acquire, drop stream (null), verify automatic reconnect, then empty groups closes it.
+  const lease2 = catalog.acquireGroupedSessions();
+  await flush();
+  assert.equal(groupedSubCalls.length, 2);
+  const liveStream = groupedSubCalls[1].stream;
+  liveStream.push({
+    revision: 'gr1',
+    after: null,
+    sessions: [
+      {
+        id: 'win-s1',
+        kind: 'agent',
+        title: 'Grouped remote',
+        updatedAt: 500,
+        pinned: false,
+        activity: 'idle',
+        groupId: 'g1',
+        workspace: { path: 'C:\\repo', projectId: null, worktree: null },
+      },
+    ],
+  });
+  await flush();
+  assert.equal(catalog.groupedRows().length, 1);
+
+  // Simulate disconnect (null) -> reconnects after 250ms backoff.
+  liveStream.push(null);
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(groupedSubCalls.length, 3, 'should reconnect groupedOnly stream after disconnect');
+  const reconnectedStream = groupedSubCalls[2].stream;
+
+  // 4. Clearing remote groups closes groupedOnly stream and clears groupedRows.
+  watch1.stream.push({ revision: 'r3', groups: [] });
+  await flush();
+  assert.equal(reconnectedStream.isClosed, true);
+  assert.deepEqual(catalog.groupedRows(), []);
+
+  // 5. Re-add group then switch filter all -> archived -> all.
+  watch1.stream.push({
+    revision: 'r4',
+    groups: [{ id: 'g1', name: 'Work', createdAt: 1, updatedAt: 4 }],
+  });
+  await flush();
+  assert.equal(groupedSubCalls.length, 4);
+  const beforeArchiveStream = groupedSubCalls[3].stream;
+  catalog.setFilter('archived');
+  await flush();
+  assert.equal(
+    beforeArchiveStream.isClosed,
+    true,
+    'switching to archived must stop groupedOnly stream',
+  );
+  assert.deepEqual(catalog.groupedRows(), []);
+
+  catalog.setFilter('all');
+  await flush();
+  const watchAfterAll = groupWatches.at(-1);
+  watchAfterAll.stream.push({
+    revision: 'r5',
+    groups: [{ id: 'g1', name: 'Work', createdAt: 1, updatedAt: 5 }],
+  });
+  await flush();
+  assert.equal(
+    groupedSubCalls.length,
+    5,
+    'returning to all filter should restore groupedOnly stream',
+  );
+
+  lease2();
+  await flush();
+  assert.equal(groupedSubCalls[4].stream.isClosed, true);
+  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
+});
+
+test('acquireGroupedSessions lease keeps grouped stream alive across multiple consumers in both createRootCatalog and createBrowsing', async () => {
+  function makeStream() {
+    const queue = [];
+    let waiter = null;
+    let closed = false;
+    return {
+      push(value) {
+        if (closed) return;
+        if (waiter) {
+          const resolve = waiter;
+          waiter = null;
+          resolve(value);
+        } else queue.push(value);
+      },
+      next() {
+        if (closed) return Promise.resolve(null);
+        if (queue.length > 0) return Promise.resolve(queue.shift());
+        return new Promise((resolve) => {
+          waiter = resolve;
+        });
+      },
+      close() {
+        closed = true;
+        if (waiter) {
+          const resolve = waiter;
+          waiter = null;
+          resolve(null);
+        }
+        return Promise.resolve();
+      },
+      get isClosed() {
+        return closed;
+      },
+    };
+  }
+
+  // Part A: createRootCatalog multi-consumer lease
+  const remoteGroupedStreams = [];
+  let remoteGroupWatch = null;
+  globalThis.__makaTestHost.rootQuery = async (_rootId, _endpoint, method) =>
+    method === 'projects' ? { kind: 'projects', projects: [], next: null } : {};
+  globalThis.__makaTestHost.rootSubscribe = async (_rootId, _endpoint, method, input) => {
+    const stream = makeStream();
+    if (method === 'watchSessionGroups') remoteGroupWatch = stream;
+    if (method === 'catalog' && input?.scope?.kind === 'grouped') remoteGroupedStreams.push(stream);
+    return stream;
+  };
+  const { createRootCatalog } = await import('../app/rootCatalog.ts');
+  const catalog = createRootCatalog(
+    () => true,
+    () => [
+      { rootId: LOCAL_ROOT, name: 'Mac', kind: 'local', connected: true, endpoints: ['agent'] },
+      { rootId: REMOTE_ROOT, name: 'Win', kind: 'remote', connected: true, endpoints: ['agent'] },
+    ],
+    () => {},
+    { excludeCatalogRootId: () => LOCAL_ROOT },
+  );
+  await flush();
+  remoteGroupWatch.push({
+    revision: 'v1',
+    groups: [{ id: 'g1', name: 'Work', createdAt: 1, updatedAt: 1 }],
+  });
+  await flush();
+
+  const rMain = catalog.acquireGroupedSessions();
+  const rPeek = catalog.acquireGroupedSessions();
+  await flush();
+  assert.equal(remoteGroupedStreams.length, 1);
+  assert.equal(remoteGroupedStreams[0].isClosed, false);
+
+  // Unmounting peek overlay (and calling release twice) must NOT stop main sidebar stream.
+  rPeek();
+  rPeek();
+  await flush();
+  assert.equal(remoteGroupedStreams[0].isClosed, false);
+
+  // Releasing last consumer stops the stream.
+  rMain();
+  await flush();
+  assert.equal(remoteGroupedStreams[0].isClosed, true);
+
+  // Part B: createBrowsing (browsing.ts) multi-consumer lease
+  const localGroupedStreams = [];
+  let localGroupWatch = null;
+  const fakeLocalHost = {
+    query: async (_ep, method) =>
+      method === 'projects'
+        ? { kind: 'projects', projects: [], next: null }
+        : { sessions: [], after: null, revision: '0' },
+    subscribe: async (_ep, method, input) => {
+      const stream = makeStream();
+      if (method === 'watchSessionGroups') localGroupWatch = stream;
+      if (method === 'catalog' && input?.scope?.kind === 'grouped')
+        localGroupedStreams.push(stream);
+      return stream;
+    },
+  };
+  const { createBrowsing } = await import('../app/browsing.ts');
+  const browser = createBrowsing(fakeLocalHost, 'agent', { sessionGroups: true });
+  await flush();
+  localGroupWatch.push({
+    revision: 'lv1',
+    groups: [{ id: 'lg1', name: 'LocalWork', createdAt: 1, updatedAt: 1 }],
+  });
+  await flush();
+
+  const bMain = browser.acquireGroupedSessions();
+  const bOverlay = browser.acquireGroupedSessions();
+  await flush();
+  assert.equal(localGroupedStreams.length, 1);
+  assert.equal(localGroupedStreams[0].isClosed, false);
+
+  bOverlay();
+  bOverlay();
+  await flush();
+  assert.equal(
+    localGroupedStreams[0].isClosed,
+    false,
+    'overlay unmount must not close main browser grouped stream',
+  );
+
+  bMain();
+  await flush();
+  assert.equal(
+    localGroupedStreams[0].isClosed,
+    true,
+    'releasing final browser consumer closes grouped stream',
+  );
+
+  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
 });

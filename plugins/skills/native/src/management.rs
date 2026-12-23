@@ -229,17 +229,36 @@ fn open_source(
     } else {
         &relative
     };
-    let resolved = base.join(
-        root.canonicalize(relative)
+    let resolved = join_canonical_relative(
+        base,
+        &root
+            .canonicalize(relative)
             .map_err(|error| error.to_string())?,
     );
-    if resolved.starts_with(private) || private.starts_with(&resolved) {
+    if path_within(&resolved, private) || path_within(private, &resolved) {
         return Err("Skill source overlaps private Host data".into());
     }
-    if Path::new(&target.metadata.path).starts_with(&resolved) {
+    if path_within(Path::new(&target.metadata.path), &resolved) {
         return Err("A skill cannot be installed inside its source directory".into());
     }
     root.open_dir(relative).map_err(|error| error.to_string())
+}
+
+fn strip_tilde_prefix(source: &str) -> Option<&str> {
+    if source == "~" {
+        return Some("");
+    }
+    let rest = source.strip_prefix("~/").or_else(|| {
+        #[cfg(windows)]
+        {
+            source.strip_prefix("~\\")
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })?;
+    Some(rest.trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\')))
 }
 fn nested(root: &Dir, path: &Path) -> Result<Dir, String> {
     let mut directory = root.try_clone().map_err(|error| error.to_string())?;
@@ -365,23 +384,26 @@ impl Library {
                         })
                 })
                 .ok_or("No Host source directory is configured")?;
+            let base = display_path(&base);
             let mut source = input.source.trim().to_owned();
-            if source == "~" || source.starts_with("~/") {
+            if let Some(rest) = strip_tilde_prefix(&source) {
                 let home = library
                     .sources
                     .iter()
                     .find(|source| source.location == Some(LocationId::UserMaka))
                     .and_then(|source| Path::new(&source.metadata.path).parent()?.parent())
                     .ok_or("No Host home directory is configured")?;
-                source = home
-                    .join(source.strip_prefix("~/").unwrap_or(""))
-                    .to_string_lossy()
-                    .into_owned();
+                let home = display_path(home);
+                source = if rest.is_empty() {
+                    home.to_string_lossy().into_owned()
+                } else {
+                    home.join(rest).to_string_lossy().into_owned()
+                };
             }
             let local = base.join(&source);
             if local
                 .canonicalize()
-                .is_ok_and(|path| path.starts_with(&library.private))
+                .is_ok_and(|path| path_within(&path, &library.private))
             {
                 return Err("The private Host directory cannot be a skill source".into());
             }
@@ -412,7 +434,7 @@ impl Library {
             let route = runtime.block_on(managed.route())?;
             let checkout =
                 runtime.block_on(remote::Checkout::open(input.source, false, &route, &scope))?;
-            if checkout.root.starts_with(&library.private) {
+            if path_within(&checkout.root, &library.private) {
                 return Err("The private Host directory cannot be a skill source".into());
             }
             let root = Dir::open_ambient_dir(&checkout.root, cap_std::ambient_authority())
@@ -513,7 +535,7 @@ impl Library {
                         &route,
                         &scope,
                     ))?;
-                    if checkout.root.starts_with(&library.private) {
+                    if path_within(&checkout.root, &library.private) {
                         return Err("The private Host directory cannot be a skill source".into());
                     }
                     let root = Dir::open_ambient_dir(&checkout.root, cap_std::ambient_authority())

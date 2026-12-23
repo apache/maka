@@ -439,19 +439,97 @@ fn consume_reopen(marker: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Parses direct-launch arguments when they only select `--root` (or pass no
-/// options); returns `None` for options like `--wsl` that still forward to
-/// `maka desktop`.
+/// options, registered `maka:` deep-link URLs, or Windows COM toast activation
+/// `-ToastActivated`, `-Embedding`, `/Embedding`); returns `None` for options
+/// like `--wsl` that still forward to `maka desktop`.
 #[cfg(windows)]
 fn direct_root_arg(args: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
-    match args {
-        [] => Some(None),
-        [flag, value] if flag == "--root" && !value.is_empty() => Some(Some(PathBuf::from(value))),
-        [single] => {
-            let value = single.to_str()?.strip_prefix("--root=")?;
-            (!value.is_empty()).then(|| Some(PathBuf::from(value)))
+    let mut root = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--root" {
+            let value = iter.next().filter(|value| !value.is_empty())?;
+            if root.replace(PathBuf::from(value)).is_some() {
+                return None;
+            }
+        } else if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("--root=")) {
+            if value.is_empty() || root.replace(PathBuf::from(value)).is_some() {
+                return None;
+            }
+        } else if arg.to_str().is_some_and(|s| {
+            s.split_once(':').is_some_and(|(scheme, rest)| {
+                scheme.eq_ignore_ascii_case("maka") && !rest.is_empty()
+            }) || s.eq_ignore_ascii_case("-ToastActivated")
+                || s.eq_ignore_ascii_case("-Embedding")
+                || s.eq_ignore_ascii_case("/Embedding")
+        }) {
+            // Windows URL protocol launches pass the registered `maka:` URI
+            // (with any ASCII scheme casing, matching NSH's `linking::matches`),
+            // and COM LocalServer32 starts the shell with `-ToastActivated` and
+            // `-Embedding` (or `/Embedding`) when clicking a toast while closed.
+            continue;
+        } else {
+            return None;
         }
-        _ => None,
     }
+    Some(root)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn direct_root_arg_handles_toast_activation_and_root_options() {
+    let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+        items.iter().map(std::ffi::OsString::from).collect()
+    };
+    assert_eq!(direct_root_arg(&os(&[])), Some(None));
+    assert_eq!(direct_root_arg(&os(&["-ToastActivated"])), Some(None));
+    assert_eq!(direct_root_arg(&os(&["-toastactivated"])), Some(None));
+    assert_eq!(
+        direct_root_arg(&os(&["-ToastActivated", "-Embedding"])),
+        Some(None)
+    );
+    assert_eq!(
+        direct_root_arg(&os(&["-toastactivated", "/embedding"])),
+        Some(None)
+    );
+    assert_eq!(direct_root_arg(&os(&["-Embedding"])), Some(None));
+    assert_eq!(direct_root_arg(&os(&["/Embedding"])), Some(None));
+    assert_eq!(
+        direct_root_arg(&os(&["--root", r"C:\Maka Root"])),
+        Some(Some(PathBuf::from(r"C:\Maka Root")))
+    );
+    assert_eq!(
+        direct_root_arg(&os(&[r"--root=C:\Maka Root"])),
+        Some(Some(PathBuf::from(r"C:\Maka Root")))
+    );
+    assert_eq!(
+        direct_root_arg(&os(&[
+            "-ToastActivated",
+            "-Embedding",
+            "--root",
+            r"C:\Maka Root"
+        ])),
+        Some(Some(PathBuf::from(r"C:\Maka Root")))
+    );
+    assert_eq!(
+        direct_root_arg(&os(&["maka://room-invite/v1?token=abc"])),
+        Some(None)
+    );
+    assert_eq!(
+        direct_root_arg(&os(&["MAKA://room-invite/v1?token=abc"])),
+        Some(None)
+    );
+    assert_eq!(
+        direct_root_arg(&os(&["Maka://open/session/123"])),
+        Some(None)
+    );
+    assert_eq!(direct_root_arg(&os(&["maka:open/session/123"])), Some(None));
+    assert_eq!(direct_root_arg(&os(&["maka:"])), None);
+    assert_eq!(direct_root_arg(&os(&["https://example.com"])), None);
+    assert_eq!(direct_root_arg(&os(&["--root", ""])), None);
+    assert_eq!(direct_root_arg(&os(&["--root="])), None);
+    assert_eq!(direct_root_arg(&os(&["--root", "a", "--root", "b"])), None);
+    assert_eq!(direct_root_arg(&os(&["--wsl", "Ubuntu"])), None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
