@@ -2019,7 +2019,9 @@ export function RoomTimeline(props: {
     const layout = roomLayout();
     const chat = layout.spaces.find((s: { package: string }) => s.package === CHAT_PACKAGE);
     if (!guest && chat) {
-      void updateRoomLayout(switchPrimarySpace(layout, chat.id));
+      void updateRoomLayout(switchPrimarySpace(layout, chat.id)).catch(() => {
+        if (alive && roomLayout().primary === layout.primary) localEscapedToChat.set(true);
+      });
     } else {
       localEscapedToChat.set(true);
     }
