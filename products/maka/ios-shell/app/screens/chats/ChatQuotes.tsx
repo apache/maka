@@ -23,6 +23,7 @@ import {
   createAnimatedValue,
   effect,
   fontScale,
+  platform,
   reduceMotion,
   Image,
   Scroll,
@@ -214,6 +215,9 @@ export type ReplyOutline = {
 
 export type MessageDetailsAction = { label: string; onSelect: () => void };
 
+// Only UIEditMenuInteraction (iOS 16+) can show our custom selection actions.
+const nativeSelectionMenu = platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 16;
+
 export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
   onLink: (url: string) => void;
@@ -223,7 +227,7 @@ export function MessageBody(props: {
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
   selecting?: boolean;
-  details: MessageDetailsAction;
+  details?: MessageDetailsAction;
   onSelectMessages?: () => void;
   canQuote: boolean;
   onQuote: (row: HistoryRow, text: string) => void;
@@ -280,7 +284,7 @@ export function MessageBody(props: {
                   disabled: !props.canQuote,
                   onSelect: quoteSelection,
                 },
-                { ...props.details, symbol: 'info.circle' },
+                ...(props.details ? [{ ...props.details, symbol: 'info.circle' }] : []),
                 ...(props.onSelectMessages
                   ? [
                       {
@@ -353,7 +357,7 @@ export function MessageBody(props: {
           </Text>
         </If>
       </View>
-      <If when={!props.selecting && selectedExcerpt()}>
+      <If when={!nativeSelectionMenu && !props.selecting && selectedExcerpt()}>
         <Button
           accessibilityLabel={tr('Quote selection')}
           disabled={!props.canQuote}
@@ -507,15 +511,6 @@ export function ReplyActions(props: {
           onSelect={select}
         />
       </View>
-      <If when={props.onAskSide}>
-        <Button
-          accessibilityLabel={tr('Ask Side Question')}
-          style={replyActionStyle}
-          onPress={() => props.onAskSide?.()}
-        >
-          <Icon name="sideQuestion" color={token('muted-foreground')} size={16} />
-        </Button>
-      </If>
       <If when={props.share}>
         {(share) => (
           <Button
