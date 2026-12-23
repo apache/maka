@@ -106,6 +106,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   The iOS multiline Input accepts an `appendParagraph` native command to insert
   at UIKit’s live document end without relying on a selection from a JS snapshot.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
+- **iOS pan activation:** Non-edge horizontal pans and their responder gates
+  yield touches on selection handles and horizontally scrollable descendants.
 - **iOS keyboard:** The iOS test agent also finds native controls in the
   active input accessory.
   Programmatic Input selection leaves marked text and its caret alone, just
