@@ -126,7 +126,6 @@ class _FakeEnvironment:
 
         self.exec_handler = None
         self.upload_error: BaseException | None = None
-        self.prepare_error: BaseException | None = None
         self.download_handler = None
 
     async def exec(
@@ -174,8 +173,6 @@ class _FakeEnvironment:
 
     async def prepare_logs_for_host(self) -> None:
         self.prepared_logs = True
-        if self.prepare_error is not None:
-            raise self.prepare_error
 
 
 def _make_agent(logs_dir: Path, **overrides: object) -> MakaHostAgent:
@@ -310,10 +307,7 @@ class MakaHostAgentTests(unittest.TestCase):
             self._run_async(agent.run("task", env, _StubAgentContext()))
         self.assertFalse(env.prepared_logs)
         self.assertEqual(env.downloaded_files, [])
-        rm_calls = [c for c in env.exec_calls if "rm -f " in str(c["command"])]
-        self.assertEqual(len(rm_calls), 1)
-        self.assertEqual(rm_calls[0]["user"], "root")
-        self.assertEqual(rm_calls[0]["timeout_sec"], 5)
+        self._assert_request_cleaned(env)
 
     def test_run_clears_request_uploaded_after_zero_exit_and_validates_artifacts(self) -> None:
         agent = _make_agent(self.logs_dir)
@@ -452,113 +446,44 @@ class MakaHostAgentTests(unittest.TestCase):
         self.assertEqual(rm_calls[0]["user"], "root")
         self.assertEqual(rm_calls[0]["timeout_sec"], 5)
 
-    @staticmethod
-    def _failing_guest_exec(
-        stderr_marker: str,
-        env: _FakeEnvironment,
-        events: list[str] | None = None,
-    ):
+    def test_run_persists_guest_failure_without_syncing_logs(self) -> None:
         def _exec(command: str, **_kw):
             if command == "id -u && id -g":
                 return _ExecResult(0, "1000\n1000\n", "")
             if "guest-run" in command:
-                return _ExecResult(1, "", stderr_marker)
-            if events is not None and env.uploaded_files:
-                remote_req = env.uploaded_files[-1][1]
-                if command == f"rm -f {remote_req}":
-                    events.append("cleanup")
+                return _ExecResult(42, "", "cold-start-sentinel")
             return _ExecResult(0, "", "")
 
-        return _exec
-
-    def test_run_syncs_diagnostics_before_raising_on_guest_failure(self) -> None:
-        env = _FakeEnvironment(mounted=False)
-        env.exec_handler = self._failing_guest_exec("cold-start-sentinel", env)
-        remote_root = "/logs/agent/maka"
-        remote = {
-            f"{remote_root}/guest-result.json": json.dumps(
-                {"infraFailed": {"infraError": "startup fault"}}
-            ),
-            f"{remote_root}/host.stderr.log": "FATAL: sqlite lock busy\n",
-            f"{remote_root}/host-serve.stderr.log": "bootstrap stderr before dup2\n",
-        }
-
-        def _dl(src: str, dst: Path) -> None:
-            if src in remote:
-                dst.write_text(remote[src], encoding="utf-8")
-                return
-            dst.write_bytes(b"partial")
-            raise FileNotFoundError(src)
-
-        env.download_handler = _dl
-        with self.assertRaisesRegex(MakaInfraError, "cold-start-sentinel"):
-            self._run_async(_make_agent(self.logs_dir).run("task", env, _StubAgentContext()))
-        self.assertCountEqual(
-            [src for src, _ in env.downloaded_files],
-            [
-                f"{remote_root}/guest-result.json",
-                f"{remote_root}/transcript.json",
-                f"{remote_root}/host.stderr.log",
-                f"{remote_root}/host-serve.stderr.log",
-            ],
-        )
-        maka_dir = self.logs_dir / "maka"
-        self.assertEqual(
-            (maka_dir / "host.stderr.log").read_text(encoding="utf-8"),
-            "FATAL: sqlite lock busy\n",
-        )
-        self.assertEqual(
-            (maka_dir / "host-serve.stderr.log").read_text(encoding="utf-8"),
-            "bootstrap stderr before dup2\n",
-        )
-        self.assertTrue((maka_dir / "guest-result.json").is_file())
-        self.assertFalse((maka_dir / "transcript.json").exists())
-
-        mounted_logs = Path(self._tmp.name) / "mounted-logs"
-        mounted_logs.mkdir()
-        env_mounted = _FakeEnvironment(mounted=True)
-        env_mounted.exec_handler = self._failing_guest_exec("mounted-sentinel", env_mounted)
-        env_mounted.prepare_error = RuntimeError("chown failed")
-        with self.assertRaisesRegex(MakaInfraError, "mounted-sentinel"):
-            self._run_async(_make_agent(mounted_logs).run("task", env_mounted, _StubAgentContext()))
-        self.assertTrue(env_mounted.prepared_logs)
-
-    def test_run_cleans_secret_before_bounded_diagnostic_sync(self) -> None:
-        case_logs = Path(self._tmp.name) / "logs-stalled-sync"
-        case_logs.mkdir()
-        env = _FakeEnvironment(mounted=False)
-        events: list[str] = []
-        env.exec_handler = self._failing_guest_exec("primary-guest-failure", env, events)
-        remote_root = "/logs/agent/maka"
-
-        async def _stalled_download(src: str, dst: Path) -> None:
-            events.append(f"download:{src}")
-            if src == f"{remote_root}/host.stderr.log":
-                dst.write_text("recovered while guest-result stalled\n", encoding="utf-8")
-                return
-            if src == f"{remote_root}/guest-result.json":
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    events.append("download_cancelled")
-                    raise
-            raise FileNotFoundError(src)
-
-        env.download_handler = _stalled_download
-        with mock.patch.object(_MOD, "_DIAGNOSTIC_SYNC_TIMEOUT_SEC", 0.25):
-            with self.assertRaisesRegex(MakaInfraError, "primary-guest-failure"):
-                self._run_async(
-                    asyncio.wait_for(
-                        _make_agent(case_logs).run("task", env, _StubAgentContext()),
-                        timeout=2.0,
+        for mounted in (False, True):
+            with self.subTest(mounted=mounted):
+                logs_dir = self.logs_dir / str(mounted)
+                env = _FakeEnvironment(mounted=mounted)
+                env.exec_handler = _exec
+                with self.assertRaises(MakaInfraError) as raised:
+                    self._run_async(
+                        _make_agent(logs_dir).run("task", env, _StubAgentContext())
                     )
+                self.assertEqual(
+                    str(raised.exception),
+                    "maka-eval guest-run exited with 42: cold-start-sentinel",
                 )
-        self.assertEqual(events[0], "cleanup")
-        self.assertIn("download_cancelled", events)
-        self.assertEqual(
-            (case_logs / "maka" / "host.stderr.log").read_text(encoding="utf-8"),
-            "recovered while guest-result stalled\n",
-        )
+                self.assertIsNone(raised.exception.__cause__)
+                self.assertEqual(
+                    (logs_dir / "maka" / "guest-run.stderr.log").read_text(encoding="utf-8"),
+                    "cold-start-sentinel",
+                )
+                self._assert_request_cleaned(env)
+                self.assertFalse(env.prepared_logs)
+                self.assertEqual(env.downloaded_files, [])
+
+    def _assert_request_cleaned(self, env: _FakeEnvironment) -> None:
+        [(local_req, remote_req, _payload)] = env.uploaded_files
+        self.assertFalse(local_req.exists())
+        rm_calls = [c for c in env.exec_calls if str(c["command"]).startswith("rm -f ")]
+        self.assertEqual(len(rm_calls), 1)
+        self.assertEqual(rm_calls[0]["command"], f"rm -f {remote_req}")
+        self.assertEqual(rm_calls[0]["user"], "root")
+        self.assertEqual(rm_calls[0]["timeout_sec"], 5)
 
 
 if __name__ == "__main__":

@@ -1001,6 +1001,18 @@ fn run_cli_config_contract_and_corrupt_guest_result() {
     );
     assert_eq!(task_budget_cfg["agents"][0]["override_timeout_sec"], 40.5);
     assert_eq!(task_budget_cfg["agents"][0]["kwargs"]["timeout_ms"], 10_500);
+    let init_compose = task_budget_summary
+        .parent()
+        .unwrap()
+        .join("harbor-init-compose.yaml");
+    assert_eq!(
+        task_budget_cfg["environment"]["extra_docker_compose"],
+        json!([init_compose])
+    );
+    assert_eq!(
+        std::fs::read_to_string(init_compose).unwrap(),
+        "services:\n  main:\n    init: true\n"
+    );
 
     let (explicit_out, explicit_summary_path) = env.run_harbor_with_args(
         Some(&task_frac),
@@ -1430,6 +1442,10 @@ esac
         let guest = read_json(&res_path);
         let err = guest["infraFailed"]["infraError"].as_str().unwrap();
         assert!(err.contains(expected_status), "mode={mode}: {err}");
+        assert!(
+            !err.contains("process group exit is unconfirmed"),
+            "mode={mode}: {err}"
+        );
         assert_eq!(
             err.contains("sent SIGKILL to process group"),
             expect_runner_kill,

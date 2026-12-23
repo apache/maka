@@ -311,3 +311,64 @@ impl Drop for Group {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Group;
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn wait_reaps_root_and_closes_group_with_orphaned_descendant() {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; exit 42",
+            ])
+            .stdout(Stdio::piped());
+        let (mut group, streams) = Group::spawn(command).unwrap();
+        let mut stdout = BufReader::new(streams.stdout.unwrap());
+        let mut line = String::new();
+        timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let descendant = Pid::from_raw(line.trim().parse().unwrap()).unwrap();
+        timeout(Duration::from_secs(5), group.root_exited())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(test_kill_process(descendant), Ok(()));
+
+        assert_eq!(group.wait().await.unwrap().code(), Some(42));
+        assert_eq!(test_kill_process(descendant), Err(Errno::SRCH));
+    }
+
+    #[tokio::test]
+    async fn detach_on_drop_leaves_child_running() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "read -r line && printf '%s\\n' \"$line\""])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let (mut group, streams) = Group::spawn(command).unwrap();
+        group.detach_on_drop();
+        drop(group);
+
+        let mut stdin = streams.stdin.unwrap();
+        stdin.write_all(b"detached\n").await.unwrap();
+        drop(stdin);
+        let mut stdout = streams.stdout.unwrap();
+        let mut output = String::new();
+        timeout(Duration::from_secs(5), stdout.read_to_string(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, "detached\n");
+    }
+}

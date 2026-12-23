@@ -31,12 +31,6 @@ from harbor.models.agent.context import AgentContext
 
 
 _REQUIRED_ARTIFACTS = ("guest-result.json", "transcript.json")
-_FAILURE_ARTIFACTS = (
-    *_REQUIRED_ARTIFACTS,
-    "host.stderr.log",
-    "host-serve.stderr.log",
-)
-_DIAGNOSTIC_SYNC_TIMEOUT_SEC = 15.0
 
 
 class MakaInfraError(RuntimeError):
@@ -173,62 +167,6 @@ class MakaHostAgent(BaseAgent):
                 exc,
             )
 
-    async def _download_artifact(
-        self, environment: BaseEnvironment, remote_maka_logs: str, dst: Path
-    ) -> None:
-        staging_dir = await asyncio.to_thread(tempfile.TemporaryDirectory, dir=dst.parent)
-        try:
-            staged = Path(staging_dir.name) / dst.name
-            await environment.download_file(f"{remote_maka_logs}/{dst.name}", staged)
-            await asyncio.to_thread(staged.replace, dst)
-        finally:
-            try:
-                await asyncio.to_thread(staging_dir.cleanup)
-            except OSError as exc:
-                self.logger.warning("failed removing artifact staging directory: %s", exc)
-
-    async def _sync_diagnostics_best_effort(
-        self,
-        environment: BaseEnvironment,
-        remote_maka_logs: str,
-        maka_logs: Path,
-        mounted: bool,
-        attempted: set[str],
-    ) -> None:
-        async def _sync() -> None:
-            if mounted:
-                try:
-                    await environment.prepare_logs_for_host()
-                except Exception as exc:
-                    self.logger.warning(
-                        "failed preparing mounted guest logs for host: %s", exc
-                    )
-                return
-
-            async def _download_one(artifact_name: str) -> None:
-                try:
-                    await self._download_artifact(
-                        environment, remote_maka_logs, maka_logs / artifact_name
-                    )
-                except Exception as exc:
-                    self.logger.debug(
-                        "diagnostic artifact %s unavailable during failure recovery: %s",
-                        artifact_name,
-                        exc,
-                    )
-
-            pending = [name for name in _FAILURE_ARTIFACTS if name not in attempted]
-            if pending:
-                await asyncio.gather(*(_download_one(name) for name in pending))
-
-        try:
-            await asyncio.wait_for(_sync(), timeout=_DIAGNOSTIC_SYNC_TIMEOUT_SEC)
-        except (asyncio.TimeoutError, TimeoutError):
-            self.logger.warning(
-                "timed out after %.1fs syncing guest failure diagnostics",
-                _DIAGNOSTIC_SYNC_TIMEOUT_SEC,
-            )
-
     async def run(
         self,
         instruction: str,
@@ -245,9 +183,6 @@ class MakaHostAgent(BaseAgent):
         request_remote = f"/tmp/maka-eval-request-{os.getpid()}.json"
         q_req = shlex.quote(request_remote)
         request_uploaded = False
-        guest_run_started = False
-        prepare_attempted = False
-        attempted_downloads: set[str] = set()
         maka_logs = self.logs_dir / "maka"
         remote_maka_logs = f"{self.environment_logs_dir.as_posix()}/maka"
         try:
@@ -310,8 +245,6 @@ class MakaHostAgent(BaseAgent):
                     )
                 cmd += f" --timeout-ms {remaining_ms}"
 
-            mounted = environment.is_path_mounted(self.environment_logs_dir, self.logs_dir)
-            guest_run_started = True
             exec_res = await environment.exec(
                 cmd,
                 env={
@@ -344,14 +277,12 @@ class MakaHostAgent(BaseAgent):
             # Sync, validate, and populate AgentContext inside run() so artifact errors raise
             # MakaInfraError before verifier grading (SingleStepTrial._recover_outputs re-enters
             # populate_context_post_run even on failed runs).
-            if mounted:
-                prepare_attempted = True
+            if environment.is_path_mounted(self.environment_logs_dir, self.logs_dir):
                 await environment.prepare_logs_for_host()
             else:
                 for artifact_name in _REQUIRED_ARTIFACTS:
-                    attempted_downloads.add(artifact_name)
-                    await self._download_artifact(
-                        environment, remote_maka_logs, maka_logs / artifact_name
+                    await environment.download_file(
+                        f"{remote_maka_logs}/{artifact_name}", maka_logs / artifact_name
                     )
 
             guest_result_path = maka_logs / "guest-result.json"
@@ -375,16 +306,9 @@ class MakaHostAgent(BaseAgent):
                 ) from exc
 
             _populate_agent_context(context, payload)
+        except MakaInfraError:
+            raise
         except Exception as exc:
-            if request_uploaded:
-                request_uploaded = False
-                await self._cleanup_request(environment, request_remote, q_req)
-            if guest_run_started and not prepare_attempted:
-                await self._sync_diagnostics_best_effort(
-                    environment, remote_maka_logs, maka_logs, mounted, attempted_downloads
-                )
-            if isinstance(exc, MakaInfraError):
-                raise
             raise MakaInfraError(f"maka agent execution failed: {exc}") from exc
         finally:
             if request_uploaded:
