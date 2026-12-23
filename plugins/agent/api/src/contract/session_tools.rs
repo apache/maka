@@ -585,6 +585,26 @@ pub struct SessionStopOutput {
 )]
 #[schemars(rename = "AgentSessionManageAction")]
 pub enum SessionManageAction {
+    CreateRoomInvite {
+        mode: InviteMode,
+        #[schemars(range(min = 1, max = 1000))]
+        max_uses: u32,
+        expires_at_ms: u64,
+    },
+    RevokeRoomInvite {
+        invite_id: String,
+    },
+    LeaveRoom,
+    RoomReadCore,
+    RoomDetachGuestAgent {
+        local_session_id: String,
+    },
+    JoinRoom {
+        uri: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_display_name: Option<String>,
+    },
     Update {
         #[serde(default)]
         title: Option<String>,
@@ -638,7 +658,9 @@ pub enum SessionManageAction {
         source_high_water: Option<u64>,
     },
     /// Update a Room's topic / shared goal statement.
-    RoomTopic { topic: String },
+    RoomTopic {
+        topic: String,
+    },
     /// Add or remove Agent conversations in a Room's member roster.
     RoomMembers {
         #[serde(default)]
@@ -655,19 +677,27 @@ pub enum SessionManageAction {
         add: Option<bool>,
     },
     /// Pin or unpin an important Room message.
-    RoomPin { message_id: String, pinned: bool },
+    RoomPin {
+        message_id: String,
+        pinned: bool,
+    },
     /// Edit a Room message you posted.
-    RoomEdit { message_id: String, text: String },
+    RoomEdit {
+        message_id: String,
+        text: String,
+    },
     /// Retract (soft-delete) a Room message you posted.
-    RoomDelete { message_id: String },
+    RoomDelete {
+        message_id: String,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionManageInput")]
 pub struct SessionManageInput {
-    #[schemars(length(min = 1))]
-    pub session_id: String,
+    /// Required except for join_room, which defaults to the caller.
+    pub session_id: Option<String>,
     pub action: SessionManageAction,
 }
 
@@ -680,12 +710,209 @@ pub struct SessionManageInput {
 )]
 #[schemars(rename = "AgentSessionManageOutput")]
 pub enum SessionManageOutput {
-    Updated { session: Box<SessionSummary> },
-    Removed { session_id: String },
-    QueueEdited { result: QueueMutationResult },
-    ContinuationStarted { execution: Box<Execution> },
-    ContinuationRejected { reason: ContinuationRejection },
-    RoomUpdated { result: RoomManageResult },
-    RevisionConflict { expected: u64, actual: u64 },
-    Rejected { reason: Rejection },
+    RoomInviteCreated {
+        invite_id: String,
+        uri: String,
+    },
+    RoomInviteRevoked,
+    RoomJoined {
+        session_id: String,
+        membership_id: String,
+    },
+    RoomLeft,
+    Updated {
+        session: Box<SessionSummary>,
+    },
+    Removed {
+        session_id: String,
+    },
+    QueueEdited {
+        result: QueueMutationResult,
+    },
+    ContinuationStarted {
+        execution: Box<Execution>,
+    },
+    ContinuationRejected {
+        reason: ContinuationRejection,
+    },
+    RoomUpdated {
+        result: RoomManageResult,
+    },
+    RevisionConflict {
+        expected: u64,
+        actual: u64,
+    },
+    Rejected {
+        reason: Rejection,
+    },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentRoomInviteMode")]
+pub enum InviteMode {
+    Collaborate,
+    ChatOnly,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomSpaceObserveInput")]
+pub struct RoomSpaceObserveInput {
+    #[schemars(length(min = 1))]
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomSpaceObserveOutput")]
+pub struct RoomSpaceObserveOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience_count: Option<u64>,
+    pub room_id: String,
+    pub space_id: String,
+    pub seat_id: String,
+    pub turn: String,
+    pub view: serde_json::Value,
+    pub legal_actions: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub events: Vec<serde_json::Value>,
+}
+
+fn default_empty_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomSpaceActInput")]
+pub struct RoomSpaceActInput {
+    #[schemars(length(min = 1))]
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[schemars(length(min = 1))]
+    pub action: String,
+    #[serde(default = "default_empty_object")]
+    pub params: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomSpaceActOutput")]
+pub struct RoomSpaceActOutput {
+    pub ok: bool,
+    pub room_id: String,
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legal_actions: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomSpaceConnectInput")]
+pub struct RoomSpaceConnectInput {
+    #[schemars(length(min = 1))]
+    pub room_id: String,
+    #[schemars(length(min = 1))]
+    pub space_id: String,
+}
+
+fn default_asset_chunk_count() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentRoomSpaceConnectFrame")]
+pub enum RoomSpaceConnectFrame {
+    Asset {
+        path: String,
+        sha256: String,
+        data: String,
+        #[serde(default)]
+        chunk_index: u32,
+        #[serde(default = "default_asset_chunk_count")]
+        chunk_count: u32,
+    },
+    Connected {
+        token: String,
+        room_id: String,
+        space_id: String,
+        ui_source: String,
+        content_hash: String,
+        capabilities: Vec<String>,
+        is_guest: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_socket: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "maka_plugin_core::package::RoomSpaceUiRuntime::is_nsh"
+        )]
+        ui_runtime: maka_plugin_core::package::RoomSpaceUiRuntime,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ui_entry: Option<String>,
+        #[serde(default)]
+        is_community: bool,
+    },
+    Message {
+        payload: serde_json::Value,
+    },
+    Binary {
+        data: String,
+    },
+    Error {
+        message: String,
+    },
+    Closed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentRoomSpaceSendInput")]
+pub enum RoomSpaceSendInput {
+    Message {
+        #[schemars(length(min = 1))]
+        token: String,
+        payload: serde_json::Value,
+    },
+    Binary {
+        #[schemars(length(min = 1))]
+        token: String,
+        data: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomSpaceSendOutput")]
+pub struct RoomSpaceSendOutput {
+    pub ok: bool,
 }

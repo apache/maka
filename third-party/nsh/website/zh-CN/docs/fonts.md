@@ -1,7 +1,7 @@
 ---
 title: 字体
 description: 系统字体与通用字体族、回退列表、从 Rust crate 的资源或 TSX 导入发布 .ttf、.otf、.woff 和 .woff2 文件、在应用运行时注册字体、含多个字重和斜体的字体族，以及在类型化样式和 Tailwind 类中使用字体。
-order: 37
+order: 80
 group: ui
 ---
 
@@ -187,7 +187,7 @@ text("Bold Inter").font_family(INTER.family).font_weight(FontWeight::BOLD)
 }
 ```
 
-列表中第一个非通用的字体族就是所用的字体；第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。字体也可以设置在容器上，内部的文字会继承它。
+完整的回退列表都会保留，与 `fontFamily` 一致（[回退列表](#回退列表)）；列表只包含通用无衬线/衬线字体族（`system-ui`、`sans-serif`、`serif`）时使用系统字体。字体也可以设置在容器上，内部的文字会继承它。
 
 ```tsx tabs
 import { mount, View } from "nsh";

@@ -76,11 +76,26 @@ impl Connection {
         bindings.attach_ssh_onboarding(std::sync::Arc::new(
             crate::ssh_onboarding::DesktopSshOnboarding::new(root.canonical_path()),
         ));
-        let mut config = maka_workbench::configuration_with_media_roots(
-            bindings.registry(None),
-            runtime,
-            media_roots,
-        );
+        let registry = bindings.registry(None);
+        #[cfg(target_os = "macos")]
+        let registry = {
+            use nsh_gpu::GpuRegistry;
+            let mut registry = registry;
+            let frames = bindings.video_frames();
+            registry.gpu_renderer(nsh_core::gpu::MEDIA_SURFACE, move || video(frames.clone()));
+            registry
+        };
+        let mut config =
+            maka_workbench::configuration_with_media_roots(registry, runtime, media_roots);
+        #[cfg(target_os = "macos")]
+        {
+            let frames = bindings.video_frames();
+            let resolve: nsh_core::gpu::PluginMediaResolver = Box::new(move |scope| {
+                let scoped = frames.scoped(scope);
+                nsh_gpu::renderer_source(move || video(scoped.clone()))
+            });
+            config.context = config.context.with(resolve);
+        }
         config.context = config.context.with(bindings.reload());
         config.data_dir = Some(directory);
         config.assets = Some(bindings.assets());
@@ -92,6 +107,18 @@ impl Connection {
             epoch,
         })
     }
+}
+
+#[cfg(target_os = "macos")]
+fn video(frames: maka_room_media::VideoFrameStore) -> impl nsh_gpu::GpuRenderer {
+    nsh_gpu::media_renderer(move |track, wake| {
+        let subscription = frames.listen(track, move || wake.wake());
+        move || {
+            subscription.latest().map(|frame| {
+                nsh_gpu::MediaFrame::new(frame.width, frame.height, frame.generation, frame.rgba)
+            })
+        }
+    })
 }
 
 /// Whether the Host at `endpoint` with `epoch` runs and is not closing. A

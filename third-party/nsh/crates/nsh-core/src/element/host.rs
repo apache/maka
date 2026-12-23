@@ -58,6 +58,7 @@ pub(crate) fn set(node: &mut ElNode, prop: Prop) {
 }
 
 crate::static_reactive!(Color: Color);
+crate::static_reactive!(crate::drag::DragValue: crate::drag::DragValue);
 crate::static_reactive!(Hsla: Hsla, Rgba, Color);
 crate::static_reactive!(crate::AccessibilityRole: crate::AccessibilityRole);
 crate::static_reactive!(AutoCapitalize: AutoCapitalize);
@@ -84,6 +85,7 @@ crate::static_reactive!(StatusBarSetting: StatusBarSetting, crate::StatusBarStyl
 crate::static_reactive!(Placement: Placement);
 crate::static_reactive!(Align: Align);
 crate::static_reactive!(OverlayAnchor: OverlayAnchor);
+crate::static_reactive!(crate::SharedResize: crate::SharedResize);
 
 /// Sets `prop` among `props`, replacing one of its kind.
 pub(crate) fn set_in(props: &mut Vec<Prop>, prop: Prop) {
@@ -688,6 +690,13 @@ impl ShaderView {
         self.bind_prop(scale, Prop::ShaderRenderScale)
     }
 
+    /// Caps how often a time-driven shader redraws, in frames per second.
+    /// A nonpositive or nonfinite rate restores the display rate.
+    /// Changes to the size, uniforms and pictures still draw immediately.
+    pub fn frame_rate(self, hz: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(hz, Prop::ShaderFrameRate)
+    }
+
     /// A transition's value: when it changes, the transition runs (not for
     /// the first one).
     pub fn value(self, value: impl IntoReactive<crate::shader::TransitionKey>) -> Self {
@@ -1041,6 +1050,15 @@ impl NavPage {
         self.bind_prop(title, |t| {
             Prop::Screen(ScreenProp::Title(Some(Arc::from(t.as_str()))))
         })
+    }
+
+    /// The scope of the shared element keys on the page (TS:
+    /// `sharedScope`), as [`super::View::shared_scope`] sets it: with
+    /// `animation="shared"` its heroes grow out of the views of their keys
+    /// in that scope on the page below, and a zoom transition zooms from
+    /// the view of its key in it.
+    pub fn shared_scope(self, scope: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(scope, Prop::SharedScope)
     }
 
     /// Whether the header shows (default true).
@@ -1510,11 +1528,10 @@ impl Overlay {
         self.bind_prop(pass, |p| Prop::Overlay(OverlayProp::PassSecondaryPress(p)))
     }
 
-    /// Internal (components): while `closing` (a popup on its way out),
+    /// While `closing` (kept mounted while its exit animation runs),
     /// [`Self::on_cancel`] hears no Escape or back and
     /// [`Self::on_press_outside`] hears no presses outside: they go to
-    /// what is under it, as if it were gone.
-    #[doc(hidden)]
+    /// what is under it, as if it were gone. Default `false`.
     pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
         self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
     }
@@ -3021,6 +3038,80 @@ impl IntoReactive<Option<crate::MacOsBackdrop>> for crate::MacOsBackdrop {
 impl IntoReactive<Option<crate::WindowsBackdrop>> for crate::WindowsBackdrop {
     fn into_reactive(self) -> super::Reactive<Option<crate::WindowsBackdrop>> {
         super::Reactive::Static(Some(self))
+    }
+}
+
+/// A platform's view props as a JS object: each key it knows decoded as a
+/// view's own prop of that name is (`HostValue`, whose warnings are
+/// logged), other keys left out; `undefined` and `null` none.
+fn platform_view_props<T>(
+    value: super::JsIn<'_>,
+    what: &str,
+    read: impl FnOnce(&crate::element::animated::JsonInput<'_>, &mut crate::js::host::HostCx) -> T,
+) -> Result<T, super::PropError>
+where
+    T: Default,
+{
+    if value.is_nullish() {
+        return Ok(T::default());
+    }
+    if value.kind() != super::JsKind::Object {
+        return Err(value.expected(what));
+    }
+    let json = value.to_json()?;
+    let mut cx = crate::js::host::HostCx::default();
+    let props = read(&crate::element::animated::JsonInput(Some(&json)), &mut cx);
+    for warning in cx.warnings {
+        log::warn!(target: "js", "{warning}");
+    }
+    Ok(props)
+}
+
+/// `popupMacos={{ backdrop }}`: a view's `macos={{…}}` (`MacOSProps`), for
+/// a component to pass on to a view it builds.
+impl super::JsValue for crate::MacOsViewProps {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "MacOSProps".into()
+    }
+
+    fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
+        platform_view_props(value, "macOS view props", |input, cx| Self {
+            backdrop: crate::js::host::field(input, "backdrop", cx),
+        })
+    }
+
+    /// Props are JS's to give, not to get back.
+    fn to_js<'a>(
+        &self,
+        _host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Err(super::PropError(
+            "macOS view props do not convert back to JS".to_owned(),
+        ))
+    }
+}
+
+/// `popupWindows={{ backdrop }}`: a view's `windows={{…}}`
+/// (`WindowsProps`), for a component to pass on to a view it builds.
+impl super::JsValue for crate::WindowsViewProps {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "WindowsProps".into()
+    }
+
+    fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
+        platform_view_props(value, "Windows view props", |input, cx| Self {
+            backdrop: crate::js::host::field(input, "backdrop", cx),
+        })
+    }
+
+    /// Props are JS's to give, not to get back.
+    fn to_js<'a>(
+        &self,
+        _host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Err(super::PropError(
+            "Windows view props do not convert back to JS".to_owned(),
+        ))
     }
 }
 

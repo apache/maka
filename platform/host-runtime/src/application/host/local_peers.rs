@@ -97,6 +97,7 @@ impl LocalPeerRouter {
                 root_id: root_id.clone(),
                 name: entry.name.clone(),
                 online: true,
+                underlying_root_id: None,
             })
             .collect()
     }

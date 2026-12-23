@@ -17,6 +17,9 @@ pub mod protocol;
 mod attach;
 #[cfg(feature = "client")]
 mod client;
+#[cfg(feature = "client")]
+#[doc(hidden)]
+pub mod logging;
 #[cfg(feature = "server")]
 mod range;
 #[cfg(feature = "server")]

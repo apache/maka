@@ -190,7 +190,16 @@ impl CommitHub {
         }
     }
 }
+pub(crate) fn inactive_session_route(session: &str) -> String {
+    format!("\0session/inactive/{session}")
+}
+
 impl CommitNotice {
+    pub(crate) fn sessions_deactivated(&self) {
+        self.with_sessions(self.sessions.iter().map(|id| inactive_session_route(id)))
+            .metadata();
+    }
+
     pub(crate) fn topic(&self, topic: CommitTopic) {
         self.hub.topic(topic).send_replace(());
     }

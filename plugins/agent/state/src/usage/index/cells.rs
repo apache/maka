@@ -19,7 +19,7 @@
 use super::*;
 use maka_agent_facts::cells::{CellEvent, CellOwner};
 fn key(cell: maka_agent_facts::cells::CellId, operation: Uuid) -> String {
-    format!("cell:{cell}:{operation}")
+    format!("{CELL_TOOL_PREFIX}:{cell}:{operation}")
 }
 fn call(
     c: &Connection,

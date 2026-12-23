@@ -106,13 +106,13 @@ impl Rows {
     }
 }
 
-/// Equal rows hold the same numbers (including gaps), texts and retained JS rows.
-/// A different retained array replaces the prop even when its columns are unchanged.
+/// Accessors can read fields outside the columns. Distinct retained
+/// arrays must reach them even when all numbers and texts match.
 impl PartialEq for Rows {
     fn eq(&self, other: &Self) -> bool {
         let same_rows = match (&self.js, &other.js) {
-            (None, None) => true,
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
             _ => false,
         };
         same_rows

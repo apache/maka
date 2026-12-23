@@ -649,7 +649,12 @@ pub(crate) fn poll(timeout: Duration) -> io::Result<RunEvent> {
     // the remainder. Bound decoding and let run_app sleep the rest of its wait.
     #[cfg(all(unix, not(target_os = "macos")))]
     let timeout = timeout.min(DECODE_POLL);
-    let available = event::poll(timeout)?;
+    let available = match event::poll(timeout) {
+        Ok(available) => available,
+        // A terminal resize delivers SIGWINCH, which may interrupt the wait.
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(RunEvent::Idle),
+        Err(error) => return Err(error),
+    };
     if crate::shutdown::requested() {
         return Ok(RunEvent::Exit);
     }
@@ -659,7 +664,11 @@ pub(crate) fn poll(timeout: Duration) -> io::Result<RunEvent> {
     }
     if available {
         // A successful poll queues the event, so this read does not wait on the terminal.
-        Ok(convert(event::read()?))
+        match event::read() {
+            Ok(event) => Ok(convert(event)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(RunEvent::Idle),
+            Err(error) => Err(error),
+        }
     } else {
         Ok(RunEvent::Idle)
     }

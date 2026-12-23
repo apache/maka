@@ -227,6 +227,24 @@ mount(()=>{
   return view;
 });
 ''')
+        (root / "context-menu.js").write_text('''import {mount} from 'nsh';
+import {element,prop,append} from 'nsh:rt';
+parent.menuEvents={};
+mount(()=>{
+  const root=element('view'), wrapper=element('view'), view=element('view');
+  prop(root,'style',{padding:160});
+  prop(wrapper,'style',{width:200,height:200,transform:parent.wrapperTransform});
+  prop(view,'testID','context-menu-area');
+  prop(view,'focusable',true);
+  prop(view,'style',{width:200,height:200,transform:parent.menuTransform});
+  for(const name of ['onMouseMove','onMouseUp','onContextMenu','onAuxClick']){
+    prop(view,name,e=>{
+      parent.menuEvents[name]={position:e.position,pagePosition:e.pagePosition,pointerType:e.pointerType,button:e.button,hasNative:'nativeButton' in e};
+    });
+  }
+  append(wrapper,view);append(root,wrapper);return root;
+});
+''')
         (root / "file-drop.js").write_text('''import {mount} from 'nsh';
 import {element,prop} from 'nsh:rt';
 parent.fileDrops=[];
@@ -583,6 +601,63 @@ async def check_touch_pointer_fields(page):
                              (touch, ["touch", 0.75, 0, 0])]:
         assert actual == [expected, [expected], [expected]], (expected, actual)
     await page.evaluate("player.stop()")
+
+
+async def check_context_menu_coordinates(page):
+    """A right click and a mouse move at the same point use the same local coordinates."""
+    await page.evaluate("document.querySelector('#app').style.margin = '20px 0 0 40px'")
+    seen, expected = {}, {}
+    names = ("onMouseMove", "onMouseUp", "onContextMenu")
+    for name, scale, rotate, parent_scale, zoom, local in [
+        ("half scale", 0.5, "0deg", 1, 1, (50, 50)),
+        ("identity", 1, "0deg", 1, 1, (50, 50)),
+        ("double scale", 2, "0deg", 1, 1, (50, 50)),
+        ("rotated with nested scale and CSS zoom", 1, "90deg", 2, 1.25, (50, 150)),
+    ]:
+        await page.evaluate('''async ([scale,rotate,parentScale,zoom]) => {
+          window.menuTransform=[{scale},{rotate}];
+          window.wrapperTransform=[{scale:parentScale}];
+          document.querySelector('#app').style.zoom=zoom;
+          await player.runModule('./context-menu.js');
+        }''', [scale, rotate, parent_scale, zoom])
+        target = page.locator("[data-testid=context-menu-area]")
+        await target.wait_for()
+        box = await target.bounding_box()
+        x, y = box["x"] + box["width"] / 4, box["y"] + box["height"] / 4
+        root = await page.locator("#app").bounding_box()
+        page_position = {"x": (x - root["x"]) / zoom, "y": (y - root["y"]) / zoom}
+        await page.mouse.move(0, 0)
+        await page.mouse.move(x, y)
+        await page.mouse.click(x, y, button="right")
+        await page.wait_for_function("names => names.every(name => menuEvents[name])", arg=names)
+        events = await page.evaluate("menuEvents")
+        assert "onAuxClick" not in events, (name, events)
+        for event in events.values():
+            assert event["pagePosition"] == page_position, (name, event)
+        assert events["onContextMenu"]["pointerType"] == "mouse", events
+        await page.mouse.click(x, y, button="middle")
+        await page.wait_for_function("menuEvents.onAuxClick")
+        aux = await page.evaluate("menuEvents.onAuxClick")
+        assert aux["pagePosition"] == page_position and aux["button"] == "middle" and not aux["hasNative"], (name, aux)
+        assert (aux["position"]["x"], aux["position"]["y"]) == local, (name, aux, local)
+        seen[name] = {key: (events[key]["position"]["x"], events[key]["position"]["y"]) for key in names}
+        expected[name] = dict.fromkeys(names, local)
+
+    await target.focus()
+    for direction, key, anchor_x in [("ltr", "Shift+F10", box["x"]),
+                                     ("rtl", "ContextMenu", box["x"] + box["width"])]:
+        await target.evaluate("(view, dir) => { view.dir = dir; delete menuEvents.onContextMenu; }", direction)
+        await page.keyboard.press(key)
+        await page.wait_for_function("menuEvents.onContextMenu")
+        event = await page.evaluate("menuEvents.onContextMenu")
+        assert event == {
+            "position": {"x": (anchor_x - box["x"]) / zoom, "y": box["height"] / zoom},
+            "pagePosition": {"x": (anchor_x - root["x"]) / zoom, "y": (box["y"] + box["height"] - root["y"]) / zoom},
+            "pointerType": None,
+            "button": None,
+            "hasNative": False,
+        }, (direction, event)
+    assert seen == expected, seen
 
 
 async def check_file_drop(page):
@@ -1103,6 +1178,7 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                             ("pointer-styles", check_state_styles),
                             ("slop-hover", check_slop_hover),
                             ("touch-pointer-fields", check_touch_pointer_fields),
+                            ("context-menu-coordinates", check_context_menu_coordinates),
                             ("file-drop", check_file_drop),
                             ("state-styles", check_other_states),
                             ("tooltip", check_tooltip_function),

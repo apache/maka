@@ -13,11 +13,11 @@ use std::{
 use jni::{
     JNIEnv,
     objects::{GlobalRef, JClass, JObject, JObjectArray, JString},
-    sys::{jint, jlong},
+    sys::{jboolean, jint, jlong},
 };
 use nsh_core::{
-    Command, EventKind, EventPayload, JsonValue, MountBatch, MountItem, NodeId, Points, Size,
-    animation::AnimationValue, platform::is_reserved_component,
+    Command, EventKind, EventPayload, FocusDirection, JsonValue, MountBatch, MountItem, NodeId,
+    Points, Size, animation::AnimationValue, platform::is_reserved_component,
 };
 use nsh_engine::EngineControl;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -53,6 +53,24 @@ pub trait NativeComponent {
         self.set_prop(env, name, Some(&JsonValue::from(argb)));
     }
 
+    /// NSH's keyboard focus landed on the component's view, which is a Tab
+    /// stop only when its element is `focusable`: Tab
+    /// ([`FocusDirection::Forward`]: its first control), Shift+Tab
+    /// ([`FocusDirection::Backward`]: its last control), or `ref.focus()` or
+    /// a press ([`FocusDirection::Programmatic`]). Returns true when it moved
+    /// the focus into a view of its own (`requestFocus`); by default it
+    /// declines and the element's box holds the focus.
+    fn focus(&mut self, env: &mut JNIEnv<'_>, direction: FocusDirection) -> bool {
+        let _ = (env, direction);
+        false
+    }
+
+    /// NSH's keyboard focus left the component's view, after a
+    /// [`Self::focus`].
+    fn blur(&mut self, env: &mut JNIEnv<'_>) {
+        let _ = env;
+    }
+
     /// Releases resources held by the component when its element is removed
     /// or its view stops.
     fn destroy(&mut self, env: &mut JNIEnv<'_>) {
@@ -67,6 +85,8 @@ pub struct ComponentContext {
     id: NodeId,
     control: EngineControl,
     context: GlobalRef,
+    /// The `NshView` hosting the component.
+    surface: GlobalRef,
 }
 
 impl std::fmt::Debug for ComponentContext {
@@ -115,6 +135,38 @@ impl ComponentContext {
     pub fn set_size(&self, width: f32, height: f32) {
         self.control
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
+    }
+
+    /// Moves NSH's keyboard focus to the Tab stop after the component's
+    /// view, as Tab from it would: a component whose own controls end hands
+    /// the focus back. It moves on the UI thread.
+    pub fn focus_next(&self) {
+        self.focus_move(true);
+    }
+
+    /// Moves NSH's keyboard focus to the Tab stop before the component's
+    /// view, as Shift+Tab from it would. It moves on the UI thread.
+    pub fn focus_previous(&self) {
+        self.focus_move(false);
+    }
+
+    fn focus_move(&self, forward: bool) {
+        // `NshView.componentFocusMove` posts the move to the UI thread.
+        let res = self.with_env(|env| {
+            env.call_method(
+                self.surface.as_obj(),
+                "componentFocusMove",
+                "(IZ)V",
+                &[
+                    jni::objects::JValue::Int(self.id as jint),
+                    jni::objects::JValue::Bool(forward.into()),
+                ],
+            )
+            .map(drop)
+        });
+        if let Err(err) = res {
+            log::error!("native component focus move failed: {err}");
+        }
     }
 }
 
@@ -531,6 +583,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_componentCreate<'local>(
             id: id as NodeId,
             control,
             context,
+            surface: host.view.clone(),
         })
     }) else {
         clear_exception(&mut env);
@@ -625,6 +678,67 @@ extern "system" fn Java_com_longbridge_nsh_Native_componentStep(
         }
     }
     reinsert_entry(&mut env, host, node, entry);
+}
+
+/// Takes the live instance `id` out on the UI thread to call it, then puts
+/// it back (as `componentStep` does: the component may call into NSH).
+fn with_instance<R>(
+    env: &mut JNIEnv<'_>,
+    handle: jlong,
+    id: jint,
+    f: impl FnOnce(&mut JNIEnv<'_>, &mut InstanceEntry) -> R,
+) -> Option<R> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: Java passes its live handle from `NshView` on the UI thread.
+    let host = unsafe { crate::host::host(handle) };
+    let node = id as NodeId;
+    let here = std::thread::current().id();
+    let mut entry = {
+        let mut comps = host.components.lock().unwrap_or_else(|e| e.into_inner());
+        comps
+            .ui
+            .as_mut()
+            .filter(|ui| ui.thread == here)
+            .and_then(|ui| ui.instances.remove(&node))?
+    };
+    let res = f(env, &mut entry);
+    clear_exception(env);
+    reinsert_entry(env, host, node, entry);
+    Some(res)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_componentFocus(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    direction: jint,
+) -> jboolean {
+    // `NshComponent.FOCUS_*`: `View.FOCUS_FORWARD`, `View.FOCUS_BACKWARD`, else programmatic.
+    let direction = match direction {
+        2 => FocusDirection::Forward,
+        1 => FocusDirection::Backward,
+        _ => FocusDirection::Programmatic,
+    };
+    let taken = with_instance(&mut env, handle, id, |env, entry| {
+        call_user("focus", || entry.component.focus(env, direction)).unwrap_or(false)
+    });
+    taken.unwrap_or(false).into()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_componentBlur(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+) {
+    with_instance(&mut env, handle, id, |env, entry| {
+        let _ = call_user("blur", || entry.component.blur(env));
+    });
 }
 
 #[unsafe(no_mangle)]

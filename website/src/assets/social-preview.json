@@ -1,8 +1,8 @@
 {
-  "en": "confirmed up to here Model says \"I'll rerun the failing test.\" Runs a command Shell · just test Asks permission leaves the sandbox You approve written to the log Gets the result exit 1 · pruned, kept Edits a file resume.rs Turn ends run completed one turn · seven RuntimeEvents · append-only State(t) = Project(Log[0…t])",
-  "zh-CN": "到这里已确认 模型说 「我重新跑一下失败的测试。」 执行命令 Shell · just test 请求权限 超出沙箱 你批准了 已写进日志 拿到结果 exit 1 · 裁剪展示，全量保留 编辑文件 resume.rs 本轮结束 运行完成 一轮交互 · 7 条运行时事件 · 只追加写入 State(t) = Project(Log[0…t])",
+  "en": "1080p Live Capture  1 / 9   Baka fan  out two parallel audit  peciali t , wait  until both pa , and  urface  a  ingle one-click canary approval card.   ‹  ›       01  Baka Agent  0:21   Parallel worker  & one-click approval     02  Pixel Terminal  0:21   WezTerm GPU workbench & live chart      03  Live Re-Theme  0:22   Repaint the native app in one  entence     04  Stage Office  0:20   Highlight PDF & Excel cell  to a k     05  Generative UI  0:22   Zero-WebView native interactive calculator     06  Local Note  Diff  0:21   Live Mermaid note  & hunk-by-hunk review     07  Zero-Token Automation  0:21   Single-turn parallel audit &  cript trigger      08  Compaction & Handoff  0:20   Auto model  witch & lo le  hi tory recall     09  Diff Setting  & Handoff  0:25   Vi ual  etting  diff & de ktop-to-CLI reattach      1080p real-time native recording  — zero Electron, zero mockup",
+  "zh-CN": "1080p 真机实录  1 / 9   Baka 同时拉起两位后台专家并行完成延迟与变更审计，全部通过后弹出结构化一键审批卡，确认即可放行灰度发布。   ‹  ›       01  Baka 助手  0:21   并行派兵与一键审批     02  像素级终端  0:21   WezTerm GPU 工作台与实时图表     03  一句话换肤  0:22   原生整窗实时重绘     04  Stage 文档表格  0:20   PDF 与 Excel 框选带坐标追问     05  原生动态界面  0:22   零 WebView 计算器与滑块重算     06  本地 Note  审批  0:21   活文档与红绿 Diff 逐条把关     07  零 Token 自动化  0:21   单回合并发编排与脚本触发     08  无感压缩与接力  0:20   自动换模型接力与全历史捞原话     09  改设置与无缝接回  0:25   红绿 Diff 审批 + 关窗后终端续接      1080p 真机实录 · 零 Electron、零合成动画",
   "headline": {
-    "en": "A high-performance agent workspace that keeps a complete record of everything it did.",
-    "zh-CN": "一个高性能的 Agent 工作台， 并完整记录 它做过的每一件事。"
+    "en": "The native AI agent work pace  built to run everywhere.",
+    "zh-CN": "原生 AI Agent 工作台， 全端就绪，随时接管。"
   }
 }

@@ -1,7 +1,7 @@
 ---
 title: 发布
 description: "把 NSH 应用发布到应用商店：iOS 的 App Store Connect 和 TestFlight、Android 的 Google Play、Linux 的 Flathub 和 Windows 的 Microsoft Store，应用标识与商店文案来自 nsh.json，以及商店凭据与发布 CI。"
-order: 18.5
+order: 20
 group: publishing
 ---
 

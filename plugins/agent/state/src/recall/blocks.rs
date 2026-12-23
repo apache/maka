@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{fold, invalid, terms};
+use super::{backfill, invalid};
 use maka_event_log::{StoreError, content};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -26,6 +26,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) const BLOCK_MAX_MESSAGES: usize = 128;
 pub(crate) const BLOCK_TARGET_RAW_BYTES: usize = 512 * 1024;
+macro_rules! dialog_roles_sql {
+    () => {
+        r#"'"user"','"assistant"','"failure"'"#
+    };
+}
+
+pub(crate) const DIALOG_ROLES_SQL: &str = dialog_roles_sql!();
+pub(crate) const DIALOG_PREDICATE_SQL: &str =
+    concat!("internal=0 AND role IN (", dialog_roles_sql!(), ")");
+pub(crate) const DIALOG_PREDICATE_D_SQL: &str =
+    concat!("d.internal=0 AND d.role IN (", dialog_roles_sql!(), ")");
+
+pub(crate) fn is_dialog_message(role: super::Role, internal: bool) -> bool {
+    !internal
+        && matches!(
+            role,
+            super::Role::User | super::Role::Assistant | super::Role::Failure
+        )
+}
 const BLOCK_ZSTD_LEVEL: i32 = 9;
 const CACHE_MAX_BLOCKS: usize = 4;
 const CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -35,6 +54,12 @@ pub(crate) struct BlockSlot {
     pub(crate) body: String,
     pub(crate) fields_json: String,
     pub(crate) references_json: String,
+}
+
+impl BlockSlot {
+    pub(super) fn raw_bytes(&self) -> usize {
+        self.body.len() + self.fields_json.len() + self.references_json.len()
+    }
 }
 
 struct DecodedBlock {
@@ -145,7 +170,7 @@ fn decode_slots(raw: &[u8]) -> Result<DecodedBlock, StoreError> {
         if end > raw.len() {
             return Err(invalid("truncated recall block payload"));
         }
-        let s = std::str::from_utf8(&raw[*cursor..end])
+        let s = simdutf8::basic::from_utf8(&raw[*cursor..end])
             .map_err(|_| invalid("invalid UTF-8 in recall block"))?
             .to_owned();
         *cursor = end;
@@ -177,45 +202,81 @@ fn decode_slots(raw: &[u8]) -> Result<DecodedBlock, StoreError> {
     })
 }
 
+fn load_block(c: &Connection, block_id: i64) -> Result<Arc<DecodedBlock>, StoreError> {
+    let mut statement = c.prepare_cached(
+        "SELECT tag,encoding,logical_bytes,payload FROM agent_recall_blocks WHERE id=?",
+    )?;
+    let mut rows = statement.query([block_id])?;
+    let row = rows
+        .next()?
+        .ok_or_else(|| invalid("recall block missing"))?;
+    let tag: i64 = row.get(0)?;
+    let key = (block_id, tag as u32);
+    if let Ok(mut guard) = cache().lock()
+        && let Some(hit) = guard.get(key)
+    {
+        return Ok(hit);
+    }
+    let raw = content::decode(row.get(3)?, row.get(1)?, row.get(2)?)?;
+    let decoded = Arc::new(decode_slots(&raw)?);
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(key, Arc::clone(&decoded));
+    }
+    Ok(decoded)
+}
+
+#[derive(Default)]
+pub(crate) struct BlockReader {
+    current: Option<(i64, Arc<DecodedBlock>)>,
+}
+
+impl BlockReader {
+    pub(crate) fn slot(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        slot: i64,
+    ) -> Result<BlockSlot, StoreError> {
+        self.get(c, id, slot).cloned()
+    }
+
+    pub(super) fn block_slot_count(
+        &mut self,
+        c: &Connection,
+        id: i64,
+    ) -> Result<usize, StoreError> {
+        if self.current.as_ref().is_none_or(|(key, _)| *key != id) {
+            self.current = Some((id, load_block(c, id)?));
+        }
+        Ok(self.current.as_ref().expect("loaded block").1.slots.len())
+    }
+
+    pub(super) fn get(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        slot: i64,
+    ) -> Result<&BlockSlot, StoreError> {
+        let slot = usize::try_from(slot).map_err(|_| invalid("negative recall block slot"))?;
+        if self.current.as_ref().is_none_or(|(key, _)| *key != id) {
+            self.current = Some((id, load_block(c, id)?));
+        }
+        self.current
+            .as_ref()
+            .expect("loaded block")
+            .1
+            .slots
+            .get(slot)
+            .ok_or_else(|| invalid("recall block slot out of bounds"))
+    }
+}
+
 pub(crate) fn load_slot(
     c: &Connection,
     block_id: i64,
     slot_idx: i64,
 ) -> Result<BlockSlot, StoreError> {
-    let slot = usize::try_from(slot_idx).map_err(|_| invalid("negative recall block slot"))?;
-    let tag: i64 = c
-        .prepare_cached("SELECT tag FROM agent_recall_blocks WHERE id = ?1")?
-        .query_row([block_id], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| invalid("recall block missing"))?;
-    let key = (block_id, tag as u32);
-    if let Ok(mut guard) = cache().lock()
-        && let Some(hit) = guard.get(key)
-    {
-        return hit
-            .slots
-            .get(slot)
-            .cloned()
-            .ok_or_else(|| invalid("recall block slot out of bounds"));
-    }
-    let (encoding, logical_bytes, payload): (i64, Option<i64>, Vec<u8>) = c
-        .prepare_cached(
-            "SELECT encoding, logical_bytes, payload FROM agent_recall_blocks WHERE id = ?1",
-        )?
-        .query_row([block_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?
-        .ok_or_else(|| invalid("recall block missing"))?;
-    let raw = content::decode(payload, encoding, logical_bytes)?;
-    let decoded = Arc::new(decode_slots(&raw)?);
-    let out = decoded
-        .slots
-        .get(slot)
-        .cloned()
-        .ok_or_else(|| invalid("recall block slot out of bounds"))?;
-    if let Ok(mut guard) = cache().lock() {
-        guard.insert(key, decoded);
-    }
-    Ok(out)
+    BlockReader::default().slot(c, block_id, slot_idx)
 }
 
 pub(crate) fn insert_block(
@@ -223,9 +284,16 @@ pub(crate) fn insert_block(
     namespace_id: i64,
     run: &str,
     slots: &[BlockSlot],
-    insert_fts: bool,
 ) -> Result<i64, StoreError> {
-    let (encoding, logical_bytes, payload) = encode_slots(slots)?;
+    insert_encoded(c, namespace_id, run, &encode_slots(slots)?)
+}
+pub(super) fn insert_encoded(
+    c: &Connection,
+    namespace_id: i64,
+    run: &str,
+    encoded: &(i64, Option<i64>, Vec<u8>),
+) -> Result<i64, StoreError> {
+    let (encoding, logical_bytes, payload) = encoded;
     let tag = i64::from(tag_for(&payload));
     c.prepare_cached(
         "INSERT INTO agent_recall_blocks(namespace_id, run, tag, encoding, logical_bytes, payload)
@@ -239,23 +307,7 @@ pub(crate) fn insert_block(
         logical_bytes,
         payload.as_slice(),
     ])?;
-    let block_id = c.last_insert_rowid();
-    if insert_fts {
-        let folded_bodies: Vec<String> = slots
-            .iter()
-            .filter(|s| !s.body.is_empty())
-            .map(|s| fold(&s.body))
-            .filter(|f| !f.is_empty())
-            .collect();
-        if !folded_bodies.is_empty() {
-            let grams = terms::grams_multi(folded_bodies.iter().map(String::as_str));
-            if !grams.is_empty() {
-                c.prepare_cached("INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)")?
-                    .execute(params![block_id, grams])?;
-            }
-        }
-    }
-    Ok(block_id)
+    Ok(c.last_insert_rowid())
 }
 
 pub(crate) fn write_block(
@@ -264,9 +316,8 @@ pub(crate) fn write_block(
     run: &str,
     row_ids: &[i64],
     slots: &[BlockSlot],
-    insert_fts: bool,
 ) -> Result<i64, StoreError> {
-    let block_id = insert_block(c, namespace_id, run, slots, insert_fts)?;
+    let block_id = insert_block(c, namespace_id, run, slots)?;
     {
         let mut update = c.prepare_cached(
             "UPDATE agent_recall_messages
@@ -283,87 +334,180 @@ pub(crate) fn write_block(
     Ok(block_id)
 }
 
-/// Pack all unsealed recall messages for a terminated (namespace_id, run) into solid zstd-9
-/// blocks and consolidate their negative per-row FTS5 entries into positive per-block entries.
+pub(super) fn write_block_pointers(
+    c: &Connection,
+    namespace_id: i64,
+    run: &str,
+    row_ids: &[i64],
+    slots: &[BlockSlot],
+) -> Result<i64, StoreError> {
+    let block_id = insert_block(c, namespace_id, run, slots)?;
+    {
+        let mut update = c.prepare_cached(
+            "UPDATE agent_recall_messages
+             SET block_id = ?1, block_slot = ?2
+             WHERE id = ?3",
+        )?;
+        for (slot_idx, &row_id) in row_ids.iter().enumerate() {
+            update.execute(params![block_id, slot_idx as i64, row_id])?;
+        }
+    }
+    Ok(block_id)
+}
+
 pub(crate) fn pack_terminated_run(
     c: &Connection,
     namespace_id: i64,
     run: &str,
 ) -> Result<usize, StoreError> {
-    let flush_pack = |c: &Connection,
-                      row_ids: &mut Vec<i64>,
-                      slots: &mut Vec<BlockSlot>,
-                      raw_bytes: &mut usize|
-     -> Result<usize, StoreError> {
-        if row_ids.is_empty() {
-            return Ok(0);
-        }
-        {
-            let mut del_fts =
-                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?;
-            for &row_id in row_ids.iter() {
-                del_fts.execute([-row_id])?;
-            }
-        }
-        write_block(c, namespace_id, run, row_ids, slots, true)?;
-        row_ids.clear();
-        slots.clear();
-        *raw_bytes = 0;
-        Ok(1)
-    };
-
-    let mut cursor_id = 0i64;
-    let mut row_ids = Vec::new();
-    let mut slots = Vec::new();
-    let mut raw_bytes = 0usize;
-    let mut blocks_written = 0usize;
-
-    // Stream loose rows in bounded cursor pages so peak RAM stays O(BLOCK_TARGET_RAW_BYTES).
+    let mut packs = [Pack::default(), Pack::default()];
+    let mut cursor = 0;
+    let mut count = 0;
+    let sql = format!(
+        "SELECT id, {DIALOG_PREDICATE_SQL},
+                maka_content_text(body,body_encoding),
+                maka_content_text(fields_json,fields_encoding),
+                maka_content_text(references_json,references_encoding)
+         FROM agent_recall_messages
+         WHERE namespace_id=?1 AND run=?2 AND block_id IS NULL AND id>?3
+         ORDER BY id LIMIT 64"
+    );
     loop {
-        let page: Vec<(i64, String, String, String)> = {
-            let mut stmt = c.prepare_cached(
-                "SELECT id,
-                        maka_content_text(body, body_encoding),
-                        maka_content_text(fields_json, fields_encoding),
-                        maka_content_text(references_json, references_encoding)
-                 FROM agent_recall_messages
-                 WHERE namespace_id = ?1 AND run = ?2 AND block_id IS NULL AND id > ?3
-                 ORDER BY id ASC
-                 LIMIT 64",
-            )?;
-            stmt.query_map(params![namespace_id, run, cursor_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-        };
-        if page.is_empty() {
+        let mut stmt = c.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![namespace_id, run, cursor])?;
+        let before = cursor;
+        while let Some(row) = rows.next()? {
+            cursor = row.get(0)?;
+            let pack = &mut packs[usize::from(row.get::<_, bool>(1)?)];
+            let slot = BlockSlot {
+                body: row.get(2)?,
+                fields_json: row.get(3)?,
+                references_json: row.get(4)?,
+            };
+            if pack.full(&slot) {
+                count += pack.flush(c, namespace_id)?;
+            }
+            pack.push(cursor, run, slot);
+        }
+        if cursor == before {
             break;
         }
-        for (row_id, body, fields_json, references_json) in page {
-            cursor_id = row_id;
-            let entry_len = body.len() + fields_json.len() + references_json.len();
-            if !row_ids.is_empty()
-                && (row_ids.len() >= BLOCK_MAX_MESSAGES
-                    || raw_bytes.saturating_add(entry_len) > BLOCK_TARGET_RAW_BYTES)
-            {
-                blocks_written += flush_pack(c, &mut row_ids, &mut slots, &mut raw_bytes)?;
-            }
-            row_ids.push(row_id);
-            slots.push(BlockSlot {
-                body,
-                fields_json,
-                references_json,
-            });
-            raw_bytes = raw_bytes.saturating_add(entry_len);
-        }
     }
-    blocks_written += flush_pack(c, &mut row_ids, &mut slots, &mut raw_bytes)?;
-    Ok(blocks_written)
+    for pack in &mut packs {
+        count += pack.flush(c, namespace_id)?;
+    }
+    Ok(count)
 }
 
-/// Prunes intermediate tool/internal recall messages (`tool_result`, `tool_call`, `internal = 1`)
-/// for a stale archived namespace and rebuilds compact solid blocks and FTS5 postings exclusively
-/// from surviving user/assistant/compaction/failure conversation messages in bounded memory.
+pub(super) fn pack_replayed_session(
+    c: &Connection,
+    namespace: i64,
+    preserve_dialog_through: i64,
+) -> Result<(), StoreError> {
+    let sql = format!(
+        "WITH ordered AS MATERIALIZED (
+             SELECT d.id, d.run, ({DIALOG_PREDICATE_D_SQL}) AS dialog
+             FROM agent_recall_messages d JOIN agent_runs r ON r.run=d.run
+             WHERE d.namespace_id=?1 AND d.block_id IS NULL AND r.terminal IS NOT NULL
+               AND (d.id>?2 OR NOT ({DIALOG_PREDICATE_D_SQL}))
+             ORDER BY dialog DESC, d.run, d.id
+         )
+         SELECT o.id, o.run, o.dialog, maka_content_text(d.body,d.body_encoding),
+                maka_content_text(d.fields_json,d.fields_encoding),
+                maka_content_text(d.references_json,d.references_encoding)
+         FROM ordered o CROSS JOIN agent_recall_messages d ON d.id=o.id"
+    );
+    let mut read = c.prepare_cached(&sql)?;
+    let mut rows = read.query(params![namespace, preserve_dialog_through])?;
+    let mut pack = Pack::default();
+    let mut previous_dialog = true;
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let run: String = row.get(1)?;
+        let dialog: bool = row.get(2)?;
+        let slot = BlockSlot {
+            body: row.get(3)?,
+            fields_json: row.get(4)?,
+            references_json: row.get(5)?,
+        };
+        if dialog != previous_dialog || (!dialog && run != pack.run) || pack.full(&slot) {
+            pack.flush(c, namespace)?;
+        }
+        pack.push(id, &run, slot);
+        previous_dialog = dialog;
+    }
+    pack.flush(c, namespace)?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Pack<T> {
+    pub(super) run: String,
+    pub(super) ids: Vec<T>,
+    pub(super) slots: Vec<BlockSlot>,
+    bytes: usize,
+}
+
+impl<T> Pack<T> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub(super) fn full(&self, slot: &BlockSlot) -> bool {
+        !self.ids.is_empty()
+            && (self.ids.len() == BLOCK_MAX_MESSAGES
+                || self.bytes + slot.raw_bytes() > BLOCK_TARGET_RAW_BYTES)
+    }
+
+    pub(super) fn push(&mut self, id: T, run: &str, slot: BlockSlot) {
+        // Retirement releases runs in ascending order. A shared block's FK must outlive all its rows.
+        if run > self.run.as_str() {
+            self.run.clear();
+            self.run.push_str(run);
+        }
+        self.bytes += slot.raw_bytes();
+        self.ids.push(id);
+        self.slots.push(slot);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<(T, BlockSlot)> {
+        let id = self.ids.pop()?;
+        let slot = self.slots.pop()?;
+        self.bytes = self.bytes.saturating_sub(slot.raw_bytes());
+        if self.ids.is_empty() {
+            self.run.clear();
+        }
+        Some((id, slot))
+    }
+}
+
+impl Pack<i64> {
+    fn flush(&mut self, c: &Connection, namespace_id: i64) -> Result<usize, StoreError> {
+        if self.ids.is_empty() {
+            return Ok(0);
+        }
+        if backfill::pending(c)? {
+            backfill::index_missing(c, &self.ids, &self.slots)?;
+        }
+        write_block(c, namespace_id, &self.run, &self.ids, &self.slots)?;
+        *self = Self::default();
+        Ok(1)
+    }
+
+    pub(super) fn flush_pointers(
+        &mut self,
+        c: &Connection,
+        namespace_id: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        if self.ids.is_empty() {
+            return Ok(None);
+        }
+        let block_id = write_block_pointers(c, namespace_id, &self.run, &self.ids, &self.slots)?;
+        *self = Self::default();
+        Ok(Some(block_id))
+    }
+}
+
 pub(crate) fn slim_namespace_for_stale_archive(
     c: &Connection,
     namespace_id: i64,
@@ -409,14 +553,7 @@ pub(crate) fn slim_namespace_for_stale_archive(
         if row_ids.is_empty() {
             return Ok(());
         }
-        {
-            let mut del_loose =
-                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?;
-            for &id in row_ids.iter() {
-                del_loose.execute([-id])?;
-            }
-        }
-        write_block(c, namespace_id, run, row_ids, slots, true)?;
+        write_block(c, namespace_id, run, row_ids, slots)?;
         if !repointed_refs.is_empty() {
             let mut clr = c.prepare_cached(
                 "UPDATE agent_recall_messages
@@ -431,6 +568,7 @@ pub(crate) fn slim_namespace_for_stale_archive(
             }
             repointed_refs.clear();
         }
+        backfill::index_missing(c, row_ids, slots)?;
         row_ids.clear();
         slots.clear();
         *raw_bytes = 0;
@@ -572,19 +710,6 @@ pub(crate) fn slim_namespace_for_stale_archive(
         )?;
     }
 
-    // Delete loose FTS5 postings for prunable rows, delete prunable rows, then delete old blocks
-    // and their FTS5 postings (all surviving rows now point strictly to fresh blocks).
-    c.prepare_cached(
-        r#"DELETE FROM agent_recall_terms
-           WHERE rowid IN (
-               SELECT -id FROM agent_recall_messages
-               WHERE namespace_id = ?1
-                 AND block_id IS NULL
-                 AND (role IN ('"tool_result"', '"tool_call"') OR internal = 1)
-           )"#,
-    )?
-    .execute([namespace_id])?;
-
     let deleted = c
         .prepare_cached(
             r#"DELETE FROM agent_recall_messages
@@ -594,10 +719,8 @@ pub(crate) fn slim_namespace_for_stale_archive(
         .execute([namespace_id])?;
 
     {
-        let mut del_fts = c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?;
         let mut del_blk = c.prepare_cached("DELETE FROM agent_recall_blocks WHERE id = ?1")?;
         for old_bid in old_block_ids {
-            del_fts.execute([old_bid])?;
             del_blk.execute([old_bid])?;
         }
     }
