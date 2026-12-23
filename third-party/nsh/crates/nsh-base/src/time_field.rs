@@ -419,7 +419,7 @@ pub struct TimeFieldProps {
     /// its segments, and screen readers say it is dimmed.
     #[prop(default)]
     pub disabled: Prop<bool>,
-    /// What screen readers call the field.
+    /// What screen readers call the field, followed by its formatted time.
     pub accessibility_label: Prop<Option<SharedString>>,
     /// The element whose text describes the field for screen readers (its
     /// error or help line), read after its name each time it is focused, as
@@ -506,6 +506,7 @@ pub(crate) fn field(
     // Keep the keyboard buffer independent of the selected segment and time.
     const SINK_LIMIT: usize = 256;
     let sink = signal(String::new());
+    let reset = signal(false);
     let echoes = stored(Vec::<String>::new());
     let focused = signal(false);
     let field_ref = element_ref();
@@ -667,7 +668,14 @@ pub(crate) fn field(
         // fields stay editable under a disabled view).
         .readonly(config.disabled)
         .disabled(config.disabled)
-        .optional_label(config.accessibility_label)
+        // Native editors expose the keyboard buffer as their value, so
+        // include the formatted time in the name they actually announce.
+        .label(move || -> SharedString {
+            match config.accessibility_label.get() {
+                Some(label) => format!("{label}, {}", shown()).into(),
+                None => shown().into(),
+            }
+        })
         .accessibility_described_by_target(config.accessibility_described_by)
         .accessibility_value(move || {
             Some(nsh_core::AccessibilityValue {
@@ -678,18 +686,16 @@ pub(crate) fn field(
         .paste_behavior(PasteBehavior::Report)
         .on_paste(move |event: &PasteEvent| paste(&event.text))
         .value(move || {
-            sink.with(|text| {
-                if text.len() > SINK_LIMIT {
-                    String::new()
-                } else {
-                    text.clone()
-                }
-            })
+            if reset.get() {
+                String::new()
+            } else {
+                sink.get()
+            }
         })
         .on_key_press(move |key: &str| {
             if key == "Backspace"
                 && !config.disabled.get_untracked()
-                && sink.with_untracked(|s| s.is_empty() || s.len() > SINK_LIMIT)
+                && (reset.get_untracked() || sink.with_untracked(String::is_empty))
             {
                 backspace(&SegmentEditor::clear_segment);
             }
@@ -697,8 +703,9 @@ pub(crate) fn field(
         .on_change(move |text: &str| {
             // After emptying a long buffer, queued edits can still arrive with
             // the old contents. A new short edit starts in the empty field.
+            let was_reset = reset.get_untracked();
             let (deleted, inserted) = sink.with_untracked(|before| {
-                if before.len() > SINK_LIMIT && text.len() < SINK_LIMIT {
+                if was_reset && text.len() < SINK_LIMIT {
                     (0, text)
                 } else {
                     diff(before, text)
@@ -708,20 +715,32 @@ pub(crate) fn field(
                 clear(&SegmentEditor::clear_segment);
             }
             insert(inserted);
+            // Echo even an oversized report before clearing it next frame.
+            // Otherwise a stale clear and the next clear deduplicate to "".
+            if text.len() > SINK_LIMIT
+                && (was_reset || sink.with_untracked(|s| s.len() <= SINK_LIMIT))
+            {
+                request_animation_frame(move |_| {
+                    if sink.with_untracked(|s| s.len() > SINK_LIMIT) {
+                        reset.set(true);
+                    }
+                });
+            }
+            reset.set(false);
             sink.set(text.to_owned());
         })
         .on_selection_change(move |selection: &Selection| {
             if config.disabled.get_untracked() {
                 return;
             }
-            let end = sink.with_untracked(|s| {
-                if s.len() > SINK_LIMIT {
-                    0
-                } else {
-                    utf16_len(s)
-                }
-            });
-            if (selection.start, selection.end) != (end, end) {
+            let end = if reset.get_untracked() {
+                0
+            } else {
+                sink.with_untracked(|s| utf16_len(s))
+            };
+            // AppKit can report the new caret before the corresponding edit.
+            let ahead = selection.start == selection.end && selection.start > end;
+            if !ahead && (selection.start, selection.end) != (end, end) {
                 field_ref.set_selection(end, end);
             }
         })
@@ -734,6 +753,7 @@ pub(crate) fn field(
         })
         .on_blur(move || {
             sink.set(String::new());
+            reset.set(false);
             focused.set(false);
             commit(&SegmentEditor::hold);
         })

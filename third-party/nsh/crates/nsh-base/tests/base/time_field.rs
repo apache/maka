@@ -13,7 +13,7 @@ use std::{
 
 use chrono::NaiveTime;
 use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, time_field};
-use nsh_core::{MountItem, NodeId, Size, platform::Os, prelude::*};
+use nsh_core::{Command, MountItem, NodeId, Size, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
@@ -207,13 +207,48 @@ fn a_key_burst_enters_each_digit_once_across_segments() {
 }
 
 #[test]
+fn typing_keeps_the_native_caret_and_announces_the_time_even_after_blur() {
+    let mut app = start(props());
+    let initial = "label:Start time, 09:30";
+    let field = app.screen().id(initial).unwrap();
+    app.type_text(initial, "14").unwrap();
+    assert!(app.settle());
+    let edited = "label:Start time, 14:30";
+    assert_eq!(app.screen().id(edited).unwrap(), field);
+    assert_eq!(app.screen().input_field_text(edited).unwrap(), Some("14"));
+    for (id, command) in app.screen().commands() {
+        assert!(
+            *id != field || !matches!(command, Command::SetSelection { .. }),
+            "{command:?}"
+        );
+    }
+    app.press_key("tab").unwrap();
+    assert!(app.settle());
+    assert_eq!(app.screen().id(edited).unwrap(), field);
+    assert_eq!(app.screen().input_field_text(edited).unwrap(), Some(""));
+}
+
+#[test]
+fn a_burst_across_the_buffer_limit_clears_the_native_field() {
+    let mut app = start(props());
+    app.type_text("label:Start time, 09:30", &"0".repeat(258))
+        .unwrap();
+    app.wait_until("keyboard buffer cleared", Duration::from_secs(5), |s| {
+        s.input_field_text("label:Start time, 00:00").unwrap() == Some("")
+    })
+    .unwrap();
+    app.press_key("5").unwrap();
+    see(&mut app, "05");
+}
+
+#[test]
 fn a_digit_after_completing_minutes_starts_a_new_edit() {
     for paste in [true, false] {
         let mut app = start(props());
         app.press("text:30").unwrap();
         see(&mut app, "30^");
         if paste {
-            app.paste("label:Start time", &nsh_core::PasteEvent::new("30"))
+            app.paste("label:Start time, 09:30", &nsh_core::PasteEvent::new("30"))
                 .unwrap();
         } else {
             app.press_keys(&["3", "0"]).unwrap();
@@ -569,11 +604,11 @@ fn its_help_line_is_read_on_the_field() {
     app.first_render().unwrap();
     let screen = app.screen();
     assert_eq!(
-        screen.accessibility_described_by("label:Start"),
+        screen.accessibility_described_by("label:Start, 00:00"),
         Ok(Some(screen.id("text:In your time zone.").unwrap()))
     );
     assert_eq!(
-        screen.accessibility_description("label:Start"),
+        screen.accessibility_description("label:Start, 00:00"),
         Ok(Some("In your time zone.".to_owned()))
     );
     // The field under the segments takes the focus, not their row.
@@ -623,7 +658,7 @@ fn disabled_time_field_blocks_edits_and_drops_focus() {
     // Disable while focused: further text and key events must not edit or emit.
     app.press("id:toggle").unwrap();
     app.idle(Duration::from_millis(50)).unwrap();
-    let _ = app.type_text("label:Alarm", "12:45");
+    let _ = app.type_text("label:Alarm, 10:30", "12:45");
     app.press_key("up").unwrap();
     app.press_key("5").unwrap();
     app.idle(Duration::from_millis(50)).unwrap();
@@ -657,16 +692,19 @@ fn paste_after_segment_navigation_includes_the_whole_time() {
     let mut app = start(props());
     app.press("text:09").unwrap();
     see(&mut app, "09^");
-    app.paste("label:Start time", &nsh_core::PasteEvent::new("09"))
+    app.paste("label:Start time, 09:30", &nsh_core::PasteEvent::new("09"))
         .unwrap();
     see(&mut app, "30^");
     app.press_key("left").unwrap();
     see(&mut app, "09^");
-    app.paste("label:Start time", &nsh_core::PasteEvent::new("0945"))
-        .unwrap();
+    app.paste(
+        "label:Start time, 09:30",
+        &nsh_core::PasteEvent::new("0945"),
+    )
+    .unwrap();
     assert!(app.settle());
     assert_eq!(
-        app.screen().input_text("label:Start time").unwrap(),
+        app.screen().input_text("label:Start time, 09:45").unwrap(),
         Some("09:45")
     );
     assert_eq!(

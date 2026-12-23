@@ -1025,7 +1025,7 @@ fn on_a_phone_with_a_time_one_tap_on_a_day_picks_it_at_its_time_and_closes_the_s
         app.open();
         app.see("10-14*");
         // The keyboard's digits: the hour, then the minute.
-        app.type_text("label:Due time", "0900").unwrap();
+        app.type_text("label:Due time, 00:00", "0900").unwrap();
         app.see("seg09");
         assert!(app.log().ends_with(" 2026-10-14T09:00"), "{}", app.log());
         // Another day keeps the time.
@@ -1058,7 +1058,7 @@ fn on_a_phone_kept_open_the_sheet_holds_the_header_and_footer_until_apply() {
     // time is set in it.
     app.press("label:2026-10-14").unwrap();
     app.see("10-14*");
-    app.type_text("label:Due time", "0900").unwrap();
+    app.type_text("label:Due time, 00:00", "0900").unwrap();
     app.see("seg09");
     app.press("label:Apply").unwrap();
     app.closed();
