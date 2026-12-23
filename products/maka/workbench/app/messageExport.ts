@@ -21,6 +21,7 @@ import { closesFence, openingFence } from '../../../../plugins/shared/markdownFe
 import {
   ASTERISK_EMPHASIS_RE,
   escHtml,
+  readMarkdownDestination,
   renderMarkdownToHtml,
 } from '../../../../plugins/shared/markdownHtml.ts';
 import { type BotChoicePromptLike, formatBotMessagePlainText } from './botChoicesCore.ts';
@@ -327,20 +328,26 @@ function stripInlineMarkdown(raw: string): string {
     i += 1;
   }
 
-  text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
-    const cleanAlt = alt.trim();
-    if (cleanAlt) return cleanAlt;
-    const cleanUrl = url.trim();
-    return /^https?:\/\//i.test(cleanUrl) ? cleanUrl : '';
-  });
-  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, url: string) => {
-    const cleanLabel = label.trim();
-    const cleanUrl = url.trim();
-    if (/^https?:\/\//i.test(cleanUrl) && cleanUrl !== cleanLabel) {
-      return `${cleanLabel} (${cleanUrl})`;
-    }
-    return cleanLabel;
-  });
+  text = text.replace(
+    /!\[([^\]]*)\]\((<(?:\\.|[^\\<>\r\n])*>|[^)]+)\)/g,
+    (_m, alt: string, url: string) => {
+      const cleanAlt = alt.trim();
+      if (cleanAlt) return cleanAlt;
+      const cleanUrl = readMarkdownDestination(url);
+      return /^https?:\/\//i.test(cleanUrl) ? cleanUrl : '';
+    },
+  );
+  text = text.replace(
+    /\[([^\]]+)\]\((<(?:\\.|[^\\<>\r\n])*>|[^)]+)\)/g,
+    (_m, label: string, url: string) => {
+      const cleanLabel = label.trim();
+      const cleanUrl = readMarkdownDestination(url);
+      if (/^https?:\/\//i.test(cleanUrl) && cleanUrl !== cleanLabel) {
+        return `${cleanLabel} (${cleanUrl})`;
+      }
+      return cleanLabel;
+    },
+  );
   text = text.replace(/\*\*\*(.+?)\*\*\*/g, '$1');
   text = text.replace(/\*\*(.+?)\*\*/g, '$1');
   text = text.replace(/__(.+?)__/g, '$1');

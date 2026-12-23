@@ -491,6 +491,14 @@ export function dehydrateLiveBlocks(doc: RichDocNode): RichDocNode {
   return { ...doc, content };
 }
 
+function markdownDestination(url: string): string {
+  const escaped = url.replace(
+    /[\\<>\r\n]|&(?=(?:#[0-9]{1,7}|#[xX][\da-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,30});)/g,
+    (ch) => (ch === '\r' ? '&#13;' : ch === '\n' ? '&#10;' : `\\${ch}`),
+  );
+  return /[\s\u0000-\u001f\u007f()\\]/.test(escaped) ? `<${escaped}>` : escaped;
+}
+
 type SpanMark = { key: string; open: string; close: string };
 
 function normalizeSpanMarks(
@@ -514,7 +522,11 @@ function normalizeSpanMarks(
   // Outermost -> innermost order so nested spans (e.g. link wrapping bold/code) stay valid Markdown.
   const spans: SpanMark[] = [];
   if (linkHref !== null)
-    spans.push({ key: `link:${linkHref}`, open: '[', close: `](${linkHref})` });
+    spans.push({
+      key: `link:${linkHref}`,
+      open: '[',
+      close: `](${markdownDestination(linkHref)})`,
+    });
   if (bold) spans.push({ key: 'bold', open: '**', close: '**' });
   if (italic) spans.push({ key: 'italic', open: '*', close: '*' });
   if (strike) spans.push({ key: 'strike', open: '~~', close: '~~' });
@@ -635,7 +647,7 @@ function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
       syncSpans([]);
       const src = String(node.attrs?.src ?? '');
       const alt = String(node.attrs?.alt ?? '');
-      out += `![${alt}](${src})`;
+      out += `![${alt}](${markdownDestination(src)})`;
       continue;
     }
     if (node.type !== 'text') {
@@ -758,7 +770,7 @@ function serializeBlock(node: RichDocNode, indent = '', inContainer = false): st
     case 'image': {
       const src = String(node.attrs?.src ?? '');
       const alt = String(node.attrs?.alt ?? '');
-      return `${indent}![${alt}](${src})`;
+      return `${indent}![${alt}](${markdownDestination(src)})`;
     }
     case 'table':
       return serializeTable(node);
