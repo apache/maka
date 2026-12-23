@@ -146,6 +146,7 @@ import {
   ScreenHeader,
   StatusDot,
 } from '../../ui';
+import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 
 import { conversationImage, createAttachmentPreview } from '../../state/attachmentPreview';
 import {
@@ -573,11 +574,7 @@ function CollapsibleActivity(props: {
             </If>
           </If>
           <If when={canExpand()}>
-            <Icon
-              name={expanded() ? 'chevronDown' : 'chevronRight'}
-              color={token('tertiary-foreground')}
-              size={13}
-            />
+            <DisclosureSymbol expanded={expanded()} />
           </If>
         </View>
 
