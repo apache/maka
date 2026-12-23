@@ -23,9 +23,41 @@ export const CENTER_MIN = 48 * WORKBENCH_CELL;
 export const BROWSER_MIN = 24 * WORKBENCH_CELL;
 export const BROWSER_MAX = 40 * WORKBENCH_CELL;
 export const PREVIEW_MIN = 40 * WORKBENCH_CELL;
-export const DEFAULT_SIDEBAR_WIDTH = 32 * WORKBENCH_CELL;
+export const DEFAULT_SIDEBAR_WIDTH = 30 * WORKBENCH_CELL;
 export const MOBILE_BREAKPOINT = 768;
 export const SIDE_CARD_WIDTH = 47 * WORKBENCH_CELL;
+
+export const CARD_GAP = 8;
+export const PAGE_MIN = 560;
+export const SECOND_MIN = 288;
+export const SECOND_WIDTH = 320;
+export const innerRadius = (outer: number, gap: number) => Math.max(4, outer - gap);
+export const PAGE_RADIUS = innerRadius(28, CARD_GAP);
+export const CONTROL_RADIUS = innerRadius(PAGE_RADIUS, CARD_GAP);
+
+export function insetLayout(width: number, sidebarWidth: number, sides: number, preview: boolean) {
+  const compact = width < MOBILE_BREAKPOINT;
+  const page = width - 2 * CARD_GAP;
+  const slot = SECOND_MIN + CARD_GAP;
+  const capacity = Math.max(0, Math.floor((page - PAGE_MIN) / slot));
+  const previewDocked = preview && capacity > 0;
+  const slots = capacity - Number(previewDocked);
+  const dockedSides = Math.min(slots, sides);
+  const room = width - CARD_GAP - PAGE_MIN;
+  const maxSidebar = Math.min(BROWSER_MAX, room - (dockedSides + Number(previewDocked)) * slot);
+  const navigationWidth = Math.min(sidebarWidth, Math.max(BROWSER_MIN, room));
+  const sideOverlay = sides > 0 && slots === 0;
+  return {
+    canDock:
+      !compact && maxSidebar >= navigationWidth && !sideOverlay && (!preview || previewDocked),
+    maxSidebar,
+    navigationWidth,
+    previewDocked,
+    sideOverlay,
+    slots,
+    sideLimit: compact ? 0 : Math.max(1, slots),
+  };
+}
 
 export const SIDE_CARD_EDGE_INSET = 12;
 export const SIDE_CARD_MIN_HEIGHT = 280;
@@ -50,6 +82,21 @@ export const sidePaneRoomWidth = (availableWidth: number, browser: boolean, prev
       (availableWidth - (browser ? BROWSER_MIN : 0) - (preview ? PREVIEW_MIN : 0)) / CENTER_MIN,
     ) - 1,
   );
+
+export function terminalWorkbenchLayout(width: number, sidebar: number, preview: boolean) {
+  const canDock = canDockBrowserWidth(width, preview, WORKBENCH_CELL);
+  const previewDocked = preview && canDockPreviewWidth(width, WORKBENCH_CELL);
+  const slots = sidePaneRoomWidth(width, canDock, previewDocked);
+  return {
+    canDock,
+    previewDocked,
+    sideLimit: slots,
+    slots,
+    sideOverlay: false,
+    maxSidebar: BROWSER_MAX,
+    navigationWidth: sidebar,
+  };
+}
 
 /**
  * Clamps the floating side-chat card width to the measured conversation pane so

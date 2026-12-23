@@ -19,13 +19,13 @@
 
 export function retainAvailable<T extends { id: string }>(
   picked: ReadonlyMap<string, T>,
-  available: readonly T[],
+  resolve: (key: string) => T | undefined,
   unchanged: (previous: T, current: T) => boolean,
 ): ReadonlyMap<string, T> {
   const retained = new Map<string, T>();
-  for (const message of available) {
-    const previous = picked.get(message.id);
-    if (previous && unchanged(previous, message)) retained.set(message.id, previous);
+  for (const [id, previous] of picked) {
+    const message = resolve(id);
+    if (message && unchanged(previous, message)) retained.set(id, previous);
   }
   return retained;
 }

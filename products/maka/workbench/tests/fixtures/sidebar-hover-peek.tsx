@@ -116,17 +116,17 @@ function SidebarHoverPeek() {
           closePreview={() => {}}
           navigation={(peek) => (
             <View
-              testID={peek ? 'floating-navigation' : 'docked-navigation'}
+              testID={peek() ? 'floating-navigation' : 'docked-navigation'}
               style={{ flex: 1, paddingHorizontal: 12, paddingBottom: 12, gap: 8 }}
             >
               <If when={inlineTitleBar}>
                 <SidebarTitleRow
                   toggle={toggleConv}
-                  pin={peek ? pinConv : undefined}
+                  pin={peek() ? pinConv : undefined}
                   hover={convHover?.hover}
                 />
               </If>
-              <Text>{peek ? 'Floating navigation' : 'Docked navigation'}</Text>
+              <Text>{peek() ? 'Floating navigation' : 'Docked navigation'}</Text>
               <Input
                 accessibilityLabel="Search rooms…"
                 placeholder="Search rooms…"
@@ -207,7 +207,7 @@ function SidebarHoverPeek() {
           closePreview={() => {}}
           navigation={(peek) => (
             <View style={{ flex: 1, padding: 12 }}>
-              <Text>{peek ? 'Floating rooms' : 'Docked rooms'}</Text>
+              <Text>{peek() ? 'Floating rooms' : 'Docked rooms'}</Text>
             </View>
           )}
           preview={() => null}

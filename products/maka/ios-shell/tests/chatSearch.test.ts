@@ -19,7 +19,13 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createChatSearch, transcriptInsets, type SearchRow } from '../app/state/chatSearch.ts';
+import {
+  canMoveSearch,
+  chatSearchKeyScope,
+  createChatSearch,
+  transcriptInsets,
+  type SearchRow,
+} from '../app/state/chatSearch.ts';
 
 import { refreshRoomWindow } from '../app/state/roomDraft.ts';
 
@@ -32,6 +38,32 @@ const room = (key: string, text: string, deletedAt?: number): SearchRow => ({
   kind: 'room',
   key,
   message: { content: { text }, deletedAt },
+});
+
+test('chat search only captures editing shortcuts in its own visible field', () => {
+  const chat = { unobstructed: true, focused: true };
+  assert.equal(chatSearchKeyScope(chat), 'always');
+  assert.equal(chatSearchKeyScope({ ...chat, focused: false }), 'notEditing');
+  assert.equal(chatSearchKeyScope({ ...chat, unobstructed: false }), undefined);
+  assert.equal(chatSearchKeyScope({ ...chat, covered: true }), undefined);
+});
+
+test('Room plugin space and space picker block search even with retained chat focus', () => {
+  const chat = { unobstructed: true, focused: true };
+  const room = { pluginSpaceActive: false, spacesOpen: false };
+  assert.equal(chatSearchKeyScope({ ...chat, room }), 'always');
+  assert.equal(
+    chatSearchKeyScope({ ...chat, room: { ...room, pluginSpaceActive: true } }),
+    undefined,
+  );
+  assert.equal(chatSearchKeyScope({ ...chat, room: { ...room, spacesOpen: true } }), undefined);
+});
+
+test('match navigation becomes available only with a second matching row', () => {
+  const search = createChatSearch('needle');
+  const rows = [turn('one', 'needle needle')];
+  assert.equal(canMoveSearch(search.update(rows)!.total), false);
+  assert.equal(canMoveSearch(search.update([...rows, turn('two', 'needle')])!.total), true);
 });
 
 test('search reserves the safe area and measured bar once, even in a Room history window', () => {

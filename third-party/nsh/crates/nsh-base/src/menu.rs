@@ -2420,6 +2420,10 @@ pub enum ContextMenuEvents {
     /// iOS only: the user pressed the system's preview (`preview`); the
     /// menu has closed. Not sent on the other platforms.
     PreviewPress,
+    /// iOS: the system requested the custom preview for this opening.
+    PreviewShow,
+    /// iOS: the custom preview is no longer shown.
+    PreviewHide,
 }
 
 impl From<MenuEvent> for ContextMenuEvents {
@@ -2727,11 +2731,16 @@ pub struct ContextMenuProps {
     /// conversation's last lines). Made when a finger goes down on the
     /// trigger and laid out at its own size out of sight, then shown as a
     /// picture of how it looked when the menu opened; gone once the menu
-    /// closed. A press on it closes the menu and reports `onPreviewPress`.
+    /// closed. Change `previewRevision` after changing its content to refresh
+    /// the picture while it is shown. A press reports `onPreviewPress`.
     /// Without it, or when it is not laid out yet, the trigger lifts. Not
     /// used on the other platforms, nor for the secondary click's compact
     /// menu, which has no preview.
     pub preview: Prop<Option<Slot>>,
+    /// iOS: change after the preview's content changes to refresh its picture.
+    /// `onPreviewShow` is sent when the system requests the preview;
+    /// `onPreviewHide` is sent when that opening ends.
+    pub preview_revision: Prop<Option<u32>>,
     /// The items, made on each opening.
     #[prop(lazy)]
     pub children: Prop<Children>,
@@ -3040,6 +3049,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                             title,
                             disabled,
                             preview,
+                            props.preview_revision,
                             open,
                             point,
                             change.clone(),
@@ -3176,6 +3186,7 @@ fn system_menu(
     title: Prop<Option<SharedString>>,
     disabled: Prop<bool>,
     preview: Previewing,
+    props_preview_revision: Prop<Option<u32>>,
     open: OpenState,
     point: Signal<Option<Point<Points>>>,
     change: Rc<dyn Fn(bool, OpenChangeReason)>,
@@ -3196,6 +3207,11 @@ fn system_menu(
         })
         .prop("preview", move || {
             JsonValue::Bool(preview.slot.with(Option::is_some))
+        })
+        .prop("previewRevision", move || {
+            props_preview_revision
+                .get()
+                .map_or(JsonValue::Null, JsonValue::from)
         })
         .prop("items", move || items.with(|items| menu_json(items)))
         .prop("title", move || {
@@ -3226,6 +3242,8 @@ fn system_menu(
                     change(true, reason);
                     cx.emit(ContextMenuEvents::Open);
                 }
+                "previewShow" => cx.emit(ContextMenuEvents::PreviewShow),
+                "previewHide" => cx.emit(ContextMenuEvents::PreviewHide),
                 "select" => {
                     if let Some(id) = event.data.as_str() {
                         // As a drawn menu's item: closing with the choice,
