@@ -20,7 +20,7 @@ import successSound from "./sounds/success.wav";
 import tapSound from "./sounds/tap.wav";
 import toggleSound from "./sounds/toggle.wav";
 import warningSound from "./sounds/warning.wav";
-import { type DemoEntry, nav, shownDemo } from "./nav";
+import { type DemoEntry, nav, selected, shownDemo } from "./nav";
 import { field, fieldLook, fieldSize, fieldText } from "../nsh-gallery-ui/demo";
 import { Kbd } from "../nsh-gallery-ui/command";
 import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
@@ -49,6 +49,7 @@ const primitives: DemoEntry[] = [
   { name: "Shader", detail: "WGSL shaders on the GPU: noise, gradients, animated uniforms", icon: "spark", screen: lazy(() => import("./demos/Shaders").then((m) => m.Shaders)) },
   { name: "WebView", detail: "Inline HTML with messages both ways, a web site and its navigation", icon: "media", screen: lazy(() => import("./demos/Media").then((m) => m.WebViewDemo)) },
   { name: "Video", detail: "A player: play, seek, volume and what it reports", icon: "media", screen: lazy(() => import("./demos/Media").then((m) => m.VideoDemo)) },
+  { name: "Drag and drop", detail: "Bots dragged into categories, categories reordered with an insertion line", icon: "controls", screen: lazy(() => import("./demos/DragAndDropDemo").then((m) => m.DragAndDropDemo)) },
 ];
 
 /** `nsh/base`'s components, by name, as the website lists them
@@ -157,10 +158,12 @@ const allGroups: { title: string; demos: DemoEntry[] }[] = [
     title: "Platform",
     demos: [
       { name: "System", detail: "Status bar, alerts, action sheets, environment, timers, fetch", icon: "system", screen: lazy(() => import("./demos/System").then((m) => m.System)) },
+      { name: "Reactivity", detail: "computed(async fn), <Loading> and linkedSignal: data that loads, a placeholder, a pick that resets", icon: "system", screen: lazy(() => import("./demos/ReactivityDemo").then((m) => m.ReactivityDemo)) },
       { name: "Storage", detail: "nsh/storage: a launch count, a note saved as you type, the stored keys", icon: "storage", screen: lazy(() => import("./demos/Storage").then((m) => m.StorageDemo)) },
       { name: "Updater", detail: "nsh/updater: ask for a newer version, download it, replace the app", icon: "system", screen: lazy(() => import("./demos/Updater").then((m) => m.UpdaterDemo)) },
       { name: "Notifications", detail: "Asking for the permission, a notification shown, replaced and pressed, the badge on the app's icon", icon: "spark", screen: lazy(() => import("./demos/NotificationsDemo").then((m) => m.NotificationsDemo)) },
       { name: "Sound", detail: "A sound for each kind of moment, played with the UI as it changes", icon: "media", screen: lazy(() => import("./demos/SoundDemo").then((m) => m.SoundDemo)) },
+      { name: "Media session", detail: "Lock screen, Control Center, shade and headset transport controls", icon: "media", screen: lazy(() => import("./demos/MediaSessionDemo").then((m) => m.MediaSessionDemo)) },
       { name: "URL scheme", detail: "UrlScheme: nsh-gallery:// links that open the app", icon: "system", screen: lazy(() => import("./demos/UrlSchemeDemo").then((m) => m.UrlSchemeDemo)) },
       { name: "Windows", detail: "A writing app's windows: a floating inspector, preferences, a command palette, the document on its own", icon: "layers", screen: lazy(() => import("./demos/WindowsDemo").then((m) => m.WindowsDemo)) },
       { name: "Tray", detail: "nsh/desktop: an icon in the system tray with its tooltip, click and menu", icon: "system", screen: lazy(() => import("./demos/TrayDemo").then((m) => m.TrayDemo)) },
@@ -173,9 +176,9 @@ const allGroups: { title: string; demos: DemoEntry[] }[] = [
 
 /**
  * The demos left out of a terminal's index: those it has nothing to show for, a rich editor (formatting a terminal
- * cannot show) and notifications (a terminal posts none).
+ * cannot show), notifications (a terminal posts none) and media controls (a terminal has no Now Playing surface).
  */
-const TERMINAL_HIDDEN: Record<string, true> = { Shader: true, WebView: true, Video: true, RichEditor: true, Notifications: true };
+const TERMINAL_HIDDEN: Record<string, true> = { Shader: true, WebView: true, Video: true, RichEditor: true, Notifications: true, "Media session": true };
 const keyboardAvailable = !terminal && (platform.desktop || platform.os === "web");
 const groups = allGroups.map((g) => ({
   ...g,
@@ -264,7 +267,6 @@ function Home() {
 function Phone() {
   // Back from the desktop layout: the demo it showed stays open.
   if (untracked(wasDesktop)) nav.setRoutes([untracked(nav.routes)[0], { name: "demo", demo: untracked(selected) }]);
-  effect(() => shownDemo.set(nav.routes().find((r) => r.name === "demo")?.demo ?? null));
   return (
     <NavStack state={nav} style={{ flex: 1, direction: demoDirection() }}>
       {(route) => {
@@ -303,7 +305,7 @@ function Phone() {
 }
 
 /** The demo the desktop layout shows. */
-const selected = signal<DemoEntry>(groups[0].demos[0]);
+selected.set(groups[0].demos[0]);
 /** Whether the desktop layout has been shown (for the switch back). */
 const wasDesktop = signal(false);
 
@@ -824,7 +826,6 @@ function Desktop() {
   if (open) selected.set(open.demo);
   if (routes.length > 1) nav.setRoutes([routes[0]]);
   wasDesktop.set(true);
-  effect(() => shownDemo.set(selected()));
   keymap.bind("mod+b", toggleSidebar);
   const panes = (
     <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.background, direction: demoDirection() }}>
@@ -934,7 +935,7 @@ function rememberDemo() {
       .finally(() => restored.set(true));
   });
   effect(() => {
-    const open = desktop() ? selected() : nav.routes().find((r) => r.name === "demo")?.demo;
+    const open = shownDemo(desktop());
     if (!restored()) return;
     if (open) Storage.setItem(LAST_DEMO, open.name);
     else Storage.removeItem(LAST_DEMO);

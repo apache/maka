@@ -125,9 +125,72 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
 版本号的格式是 `MAJOR.MINOR.PATCH`；带预发布后缀的版本（`0.2.0-beta.1`）按去掉后缀的版本计算。它不能比 CLI 更新。
 上传之前，先在带有该运行时的宿主应用上试一下这个包：旧运行时缺少的导入或函数，会在模块加载时报错。
 
+### 包需要的原生代码
+
+除了运行时，包还可以写明它要调用的原生代码，让宿主在运行任何代码之前就知道自己有没有：
+
+- **nshm**（头中的 `requires`）：包用到的 Rust nshm，按 crate 名列出，每项写明具备包所用功能的最低版本。宿主链接了该
+  crate 的兼容且不更低的版本，就满足这一项：`0.3.0` 可由 `0.3.0` 起的 `0.3.x` 满足，`0.4.0` 不行；`1.2.0` 可由 `1.2.0`
+  起的任意 `1.x` 满足。预发布后缀与最低运行时版本一样被忽略。标为可选的项，在宿主没有链接该 crate 时也算
+  满足，但链接了不兼容版本时不算。用 TypeScript 写的 nshm 编译进了 bundle，不列出；应用自己的 crate 也不列出。
+- **运行时部件**（`parts`）：缺了就无法加载包的可选运行时部件，例如 `plot`、`rich-editor`。缺了只会让包功能变弱的部件
+  不列出。
+
+包不需要时，这两项都不写。不认识它们的运行时照旧运行该包（最低运行时版本依然有效）。
+
+`nsh publish` 根据 bundle（包括所有 chunk）的导入填写这两项：
+
+- `requires` 列出应用链接的、被 bundle 导入了模块的每个 Rust nshm，版本取 bundle 编译时用的版本：`nsh.lock` 锁定的版本；
+  应用的 crate 只在自己的 `Cargo.toml` 里依赖的 nshm，则取 Cargo 解析出的版本。
+  预构建运行时自带的 nshm（例如 `nsh-icon`）最多取该运行时链接的版本，这样用它构建的应用也能运行这个包。bundle 只用
+  `import()` 加载的 nshm 标为可选：在没有它的宿主上，`import()` 会 reject，由包自己[处理](./nshm.md#使用-nshm)。静态导入
+  （`import … from`）的 nshm 是必需的。NSH 自己的 nshm（例如 `nsh-extra`）不列出：它们随
+  运行时以运行时的版本发布，最低运行时版本已经覆盖了它们。
+  nshm 附带了 [API 记录](./nshm.md#recording-its-api)时，`nsh publish` 还会把版本和包对它的使用相比对：用到的组件及其
+  props、模块的成员、类，以及它传入和拿到的值的类型。包要求的版本早于首次提供这些内容的版本时，它拒绝签名，并指出用到了什么；更早的版本也够用时
+  会给出提示。默认仍取 bundle 编译时用的版本。没有记录的 nshm 照旧列出，并附一条提示。
+- `parts` 列出 bundle 导入了其模块的部件：`Editor` 对应 `editor`，`DiffView` 对应 `diff`，以及 `rich-editor`、`plot`、
+  `term`、`emoji-picker`，`zlib` 和 `crypto` 模块，还有 `nsh-extra` 的每个模块对应的 `extra-<module>`（`Camera` 对应
+  `extra-camera`，`Speech` 对应 `extra-speech`）。
+
+两项都只根据 bundle 写明的导入得出：用计算出的名字加载的模块（`import(name)`），或整体导入的 `nsh/base`、`nsh-extra`
+（`import * as`），不会加进任何一项，`nsh publish` 会警告包的需求没有覆盖它们。宿主缺少这类模块需要的东西时，会在加载
+包时报错拒绝。
+
+它在包之后打印这些需求：
+
+```text
+.nsh/out/com.example.notes-12.nshpkg: com.example.notes 1.4.0 (build 12), 3 assets, 412 KB, signed by …, for runtime 0.9.0 or newer
+  needs runtime >= 0.9.0, nshm acme-maps ^1.2.0 (optional), acme-ui ^0.3.4, parts editor, extra-camera
+```
+
+宿主用宿主描述（host profile）说明自己提供什么：运行时版本、链接的 nshm、具备的运行时部件。Rust 宿主和分发服务用
+`nsh_package::HostProfile::check` 把宿主描述
+与包的需求相比较，它会列出宿主没有满足的每一项。
+自己下载包的宿主应用可以把宿主描述以 JSON 发给提供包的服务，服务就只给出这个构建能运行的包：Rust 宿主序列化
+`host_profile()`，iOS 应用读取 `NshTrust.hostProfile`，Android 应用调用 `NshTrust.getHostProfile()`。
+
+宿主应用缺少包需要的原生代码时，会在运行包的任何代码之前拒绝它，并说明缺了什么：
+
+```text
+this host cannot run the package: it needs `acme-ui` 0.4.0 or a compatible newer version; the host links 0.3.1, which is not compatible
+```
+
+| 消息（`this host cannot run the package:` 之后） | 怎么办 |
+| --- | --- |
+| ``it needs `…` 0.3.0 or a compatible newer version, which the host does not link`` | 宿主应用的构建里没有这个 nshm：发布带有它的宿主构建；如果包没有它也能运行，就用 `import()` 加载它 |
+| ``it needs `…` 0.3.4 or a compatible newer version; the host links 0.3.1`` | 宿主的 nshm 版本较旧：发布带有新版本的宿主构建，或在 `nsh.lock` 锁定宿主的版本后构建包 |
+| ``it needs `…` 0.4.0 or a compatible newer version; the host links 0.3.1, which is not compatible`` | 宿主链接的是该 nshm 的另一个兼容范围：按宿主的版本构建包 |
+| ``it needs the runtime part `…`, which the host was built without`` | 宿主应用构建时没有带上这个运行时部件（`plot`、`rich-editor`…）：发布带有它的宿主构建 |
+
+包在哪一步被拒绝，取决于它怎样到达：用宿主描述验证（GPUI 上的 `load_package` / `verify_package`，iOS 和 Android
+上的 `openPackage`）会在接受任何东西之前拒绝它；UI 集合不满足它的引擎不运行它的任何代码，并报告加载错误；
+[OTA 更新](./ota-updates.md#每次启动时)不会启动它，应用继续运行之前运行的代码。包导入了宿主任何 UI 集合都没有注册的模块时，
+无论它是否写明了需要的原生代码，都会加载失败，错误中写明该模块。
+
 ### 包里有什么
 
-包是单个文件：先是一个 JSON 头（app id、名称、版本、构建号、声明的能力、字节码版本、最低运行时版本、签名时间、发布密钥的证书，以及
+包是单个文件：先是一个 JSON 头（app id、名称、版本、构建号、声明的能力、字节码版本、最低运行时版本、[需要的原生代码](#包需要的原生代码)、签名时间、发布密钥的证书，以及
 一张列出各文件及其 SHA-256 的文件表），然后是各个文件，最后是发布密钥对前面所有内容的 Ed25519 签名。其中的文件包括：
 
 - 应用的 JS 源码（始终包含）；
@@ -168,7 +231,7 @@ com.example.counter-2.nshpkg: com.example.counter 1.0.0 (build 2), signed again 
 | `--cert <file>` | 它的证书。 |
 | `-o, --out <file>` | 要写入的包。可以就是读入的那个包。默认：`.nsh/out/<id>-<build>.nshpkg`。 |
 
-包里 CI 放入的内容全部保留：文件，app id、版本和构建号，声明的能力，[最低运行时版本](#哪些运行时能运行包)，以及
+包里 CI 放入的内容全部保留：文件，app id、版本和构建号，声明的能力，[最低运行时版本](#哪些运行时能运行包)，[需要的原生代码](#包需要的原生代码)，以及
 [更新版本的 NSH](#由更新版本的-nsh-签名的包) 写入的内容。证书、签名时间和签名换成新密钥的，因此包有了自己的 SHA-256，
 [吊销](#吊销密钥和包)时用的就是这个值。
 
@@ -245,13 +308,14 @@ UI 线程上进行。
 **GPUI（Rust）**，宿主应用还可以等包被证明健康之后再接受它：
 
 ```rust
-use nsh_platform_gpui::{accept_package, package::{PublicKey, TrustStore}, verify_package};
+use nsh_platform_gpui::{accept_package, host_profile, package::{PublicKey, TrustStore}, verify_package};
 
 let mut trust = TrustStore::open(state_dir)?;
 trust.add_root(PublicKey::from_base64(ROOT_PUB)?);
 
 // Off the main thread: verified as strictly as ever, but the build is not recorded yet.
-let package = verify_package(&trust, &bytes, &packages_dir)?;
+// `host_profile()`: the nshm and runtime parts this app's build offers packages.
+let package = verify_package(&trust, &bytes, &packages_dir, &host_profile())?;
 view.read(cx).run_package(&package);
 // Later, once its first frame showed and no fatal error came for a while:
 accept_package(&mut trust, &package)?;
@@ -280,7 +344,8 @@ runOnUiThread(() -> nsh.runPackage(pkg));
 
 包被接受之前，此前接受过的构建依然能通过验证，所以新包出问题时宿主应用可以退回它之前运行的包（信号可以是
 `AppView::on_error` 收到的致命错误，或者在接受之前崩溃）。比已接受构建更旧的包仍会被拒绝，期间被吊销的包也不会被接受。
-`load_package` 会一次完成验证和接受，与 iOS、Android 上的 `openPackage` 相同。
+`load_package` 会一次完成验证和接受，与 iOS、Android 上的 `openPackage` 相同。两者都接收宿主描述，所以宿主缺少其
+[需要的原生代码](#包需要的原生代码)的包，会在接受任何东西之前被拒绝。
 
 包声明的[能力](./sandbox-and-capabilities.md)随包一起传递：包只能做它声明的事，并且还要在宿主应用授予的范围之内。
 
@@ -305,7 +370,7 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --source-
 ```
 
 ```text
-✓ wrote the source map to .nsh/out/com.example.counter-2.nshpkg.map (6.1 KB)
+✓ Wrote the source map to .nsh/out/com.example.counter-2.nshpkg.map (6.1 KB)
 ```
 
 这时设备上报的是 bundle 中的位置（`at n (bundle.js:1:80)`）。把 source map 和对应的包一起保存好，再用 `nsh symbolicate`

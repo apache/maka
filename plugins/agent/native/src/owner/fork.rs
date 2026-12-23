@@ -251,28 +251,52 @@ impl Owner {
         bytes.copy_from_slice(&digest[..16]);
         let id = SnapshotId::try_from(uuid::Uuid::from_bytes(bytes))
             .map_err(|error| error.to_string())?;
-        let guard = selected
-            .revision_guard(&writer, input.expected_revision)
-            .map_err(fork_failure)?;
-        let cancellation = scope.cancellation.child_token();
-        let capture =
-            history.capture_fork_snapshot(id, input.position.clone(), guard, cancellation.clone());
-        tokio::pin!(capture);
-        let capture = tokio::select! {
-            biased;
-            _=self.stop.cancelled()=> {cancellation.cancel();capture.await},
-            capture=&mut capture=>capture,
-        };
-        let captured = match capture {
-            Ok(captured) => captured,
-            Err(_) if scope.cancellation.is_cancelled() || self.stop.is_cancelled() => {
-                return Err("agent_fork_cancelled".into());
+        let mut repaired = false;
+        let captured = loop {
+            let guard = selected
+                .revision_guard(&writer, input.expected_revision)
+                .map_err(fork_failure)?;
+            let cancellation = scope.cancellation.child_token();
+            let capture = history.capture_fork_snapshot(
+                id,
+                input.position.clone(),
+                guard,
+                cancellation.clone(),
+            );
+            tokio::pin!(capture);
+            let capture = tokio::select! {
+                biased;
+                _=self.stop.cancelled()=> {cancellation.cancel();capture.await},
+                capture=&mut capture=>capture,
+            };
+            match capture {
+                Ok(captured) => break captured,
+                Err(_) if scope.cancellation.is_cancelled() || self.stop.is_cancelled() => {
+                    return Err("agent_fork_cancelled".into());
+                }
+                Err(error)
+                    if !repaired
+                        && matches!(error.underlying(), StoreError::InvalidTransition(_)) =>
+                {
+                    repaired = true;
+                    let idle = !self.runs.state().await.busy(&input.session_id)
+                        && !self.mcp_projects.has_any_client(&input.session_id);
+                    if idle
+                        && self
+                            .repair_historical_lost_bridge(&input.session_id)
+                            .await?
+                    {
+                        continue;
+                    }
+                    fork_failure(error);
+                    return Ok(rejected(Rejection::HistoryUnavailable));
+                }
+                Err(error) if matches!(error.underlying(), StoreError::InvalidTransition(_)) => {
+                    fork_failure(error);
+                    return Ok(rejected(Rejection::HistoryUnavailable));
+                }
+                Err(error) => return publication_error(error),
             }
-            Err(error) if matches!(error.underlying(), StoreError::InvalidTransition(_)) => {
-                fork_failure(error);
-                return Ok(rejected(Rejection::HistoryUnavailable));
-            }
-            Err(error) => return publication_error(error),
         };
         let snapshot = captured.snapshot();
         let parent = source.configuration;

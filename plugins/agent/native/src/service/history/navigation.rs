@@ -108,6 +108,20 @@ pub(crate) async fn landmarks(
         .landmarks(64, &extra_turns, scope.cancellation.clone())
         .await
         .map_err(|error| error.to_string())?;
+    let turns = landmarks
+        .iter()
+        .filter_map(|m| m.turn_id.as_deref())
+        .collect::<Vec<_>>();
+    let mut replies = owner
+        .store
+        .data_writer()
+        .map_err(|e| e.to_string())?
+        .query(RoomReplies(
+            input.session_id,
+            serde_json::to_string(&turns).map_err(|e| e.to_string())?,
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
     check_cancelled(scope)?;
     Ok(ui::HistoryLandmarks {
         through: cut.through_sequence,
@@ -124,7 +138,13 @@ pub(crate) async fn landmarks(
                 } else {
                     landmark.label
                 };
+                let (label, room_reply) =
+                    match landmark.turn_id.as_ref().and_then(|id| replies.remove(id)) {
+                        Some((summary, target)) => (summary, Some(target)),
+                        None => (label, None),
+                    };
                 ui::HistoryLandmark {
+                    room_reply,
                     turn_id: landmark.turn_id,
                     imported_turn: landmark.imported_turn,
                     position: landmark.position,
@@ -137,4 +157,31 @@ pub(crate) async fn landmarks(
             })
             .collect(),
     })
+}
+
+struct RoomReplies(String, String);
+impl maka_event_log::connection::Query for RoomReplies {
+    type Output = std::collections::HashMap<String, (String, ui::RoomReply)>;
+    fn execute(
+        self,
+        db: &rusqlite::Connection,
+    ) -> Result<Self::Output, maka_event_log::StoreError> {
+        let mut stmt = db.prepare_cached(
+            "SELECT turn,label,room,message FROM agent_room_reply_landmarks WHERE session=? AND turn IN (SELECT value FROM json_each(?))",
+        )?;
+        Ok(stmt
+            .query_map([self.0, self.1], |r| {
+                Ok((
+                    r.get(0)?,
+                    (
+                        r.get(1)?,
+                        ui::RoomReply {
+                            session_id: r.get(2)?,
+                            message_id: r.get(3)?,
+                        },
+                    ),
+                ))
+            })?
+            .collect::<Result<_, _>>()?)
+    }
 }

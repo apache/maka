@@ -22,6 +22,8 @@ import test from 'node:test';
 import {
   contextualWeight,
   createFrontmostTracker,
+  entryRecommendedAt,
+  entryTrailing,
   homeRecommendations,
   MAX_APPS_PER_ENTRY,
   MAX_RECOMMENDED,
@@ -314,6 +316,103 @@ test('homeRecommendations preserves starter experience for first-time users with
   // Small tool lists do not duplicate tools into starters.
   const fewTools = tools.slice(0, MAX_RECOMMENDED);
   assert.deepEqual(homeRecommendations([calc], fewTools, commandId, true), [calc]);
+});
+
+test('unread Baka entry is promoted ahead of frequent tools and restores frecency once read', () => {
+  const now = localTimestamp(15);
+  let usage = {};
+  for (const key of ['apps', 'clipboard', 'screenshot', 'files']) {
+    for (let i = 0; i < 8; i++) {
+      usage = recordUse(usage, key, now - (i + 1) * 60_000);
+    }
+  }
+  const frequentEntries = ['apps', 'clipboard', 'screenshot', 'files'].map((key) => ({
+    key,
+    remembered: true,
+    recommendedAt: entryRecommendedAt({ unread: false }),
+  }));
+
+  // Without unread messages, an unused Baka entry is not forced into Recommended.
+  const readBaka = {
+    key: 'quick-chat-ui/tool/bot',
+    remembered: true,
+    recommendedAt: entryRecommendedAt({ unread: false, recommendedAt: undefined }),
+  };
+  assert.deepEqual(
+    recommended([...frequentEntries, readBaka], usage, { now }).map((row) => row.key),
+    ['apps', 'clipboard', 'screenshot', 'files'],
+  );
+
+  // With an unread timestamp, Baka jumps into Recommended and sorts newest-first with unread sessions.
+  const olderSessionUnread = {
+    key: 'quick-chat-ui/tool/session-1',
+    remembered: false,
+    recommendedAt: now - 30_000,
+  };
+  const newerBakaUnread = {
+    key: 'quick-chat-ui/tool/bot',
+    remembered: true,
+    recommendedAt: entryRecommendedAt({ unread: true, recommendedAt: now - 5_000 }),
+  };
+  assert.deepEqual(
+    recommended([olderSessionUnread, ...frequentEntries, newerBakaUnread], usage, { now }).map(
+      (row) => row.key,
+    ),
+    ['quick-chat-ui/tool/bot', 'quick-chat-ui/tool/session-1', 'apps', 'clipboard'],
+  );
+
+  // Backward-compatible fallback: unread: true without recommendedAt still promotes above frecency.
+  const legacyUnreadEntry = {
+    key: 'plugin/unread-entry',
+    remembered: true,
+    recommendedAt: entryRecommendedAt({ unread: true }),
+  };
+  assert.equal(legacyUnreadEntry.recommendedAt, 0);
+  assert.deepEqual(
+    recommended([olderSessionUnread, ...frequentEntries, legacyUnreadEntry], usage, { now }).map(
+      (row) => row.key,
+    ),
+    ['quick-chat-ui/tool/session-1', 'plugin/unread-entry', 'apps', 'clipboard'],
+  );
+});
+
+test('entryTrailing preserves unread timestamp even when a shortcut is bound', () => {
+  assert.equal(
+    entryTrailing({
+      unread: true,
+      trailing: '14:30',
+      shortcutLabel: '⌘⇧B',
+      commandLabel: 'Command',
+    }),
+    '14:30',
+  );
+  assert.equal(
+    entryTrailing({
+      unread: false,
+      trailing: '14:30',
+      shortcutLabel: '⌘⇧B',
+      commandLabel: 'Command',
+    }),
+    '⌘⇧B   Command',
+  );
+  assert.equal(
+    entryTrailing({
+      unread: true,
+      trailing: undefined,
+      shortcutLabel: '⌘⇧B',
+      commandLabel: 'Command',
+    }),
+    '⌘⇧B   Command',
+  );
+  assert.equal(
+    entryTrailing({
+      unread: false,
+      trailing: undefined,
+      shortcutLabel: undefined,
+      commandLabel: 'Command',
+    }),
+    'Command',
+  );
 });
 
 test('createFrontmostTracker updates reactively without blocking open and drops stale results on close or blur', async () => {

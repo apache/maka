@@ -205,6 +205,7 @@ export function formatMessageTime(
   options: MessageTimeFormatOptions = {},
 ): string {
   if (!isValidMessageTimestamp(at)) return '';
+  if (at === now) return formattersFor(options).timeOnly.format(at);
   const targetKey = calendarDayKey(at, options.timeZone);
   const refKey = referenceDayKey(now, options.timeZone);
   const formatters = formattersFor(options);

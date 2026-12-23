@@ -17,10 +17,12 @@
 //! drawn offscreen (filtered or 3D-transformed) the blend is normal and the
 //! backdrop unfiltered.
 //!
-//! `borderCurve: "continuous"` draws circular corners, matching the clip of
-//! the children. Android's `elevation` is Android only.
+//! Continuous fills, clips, rings and shadow masks share the core's
+//! outline. Circular corners keep Direct2D's native rectangles and arcs.
 
 mod cache;
+#[cfg(test)]
+pub(crate) use cache::stats as cache_stats;
 mod gradient;
 pub(crate) mod layer;
 
@@ -44,18 +46,25 @@ pub(crate) fn clear_thread_cache() {
     let _ = STROKES.try_with(|s| s.borrow_mut().take());
 }
 
-use std::{cell::RefCell, hash::Hasher};
+use std::{
+    cell::{OnceCell, RefCell},
+    hash::Hasher,
+};
 
-use nsh_core::{BorderStyle, Borders, Bounds, Color, Outline, Points};
+use nsh_core::{
+    BorderStyle, Borders, Bounds, Color, CornerRadii, Outline, Points,
+    shape::{self, Segment},
+};
 use rustc_hash::FxHasher;
 use windows::{
     Win32::Graphics::{
         Direct2D::{
             Common::{
-                D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE,
-                D2D1_COMPOSITE_MODE_DESTINATION_IN, D2D1_COMPOSITE_MODE_DESTINATION_OUT,
-                D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-                D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
+                D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
+                D2D1_COMPOSITE_MODE, D2D1_COMPOSITE_MODE_DESTINATION_IN,
+                D2D1_COMPOSITE_MODE_DESTINATION_OUT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE,
+                D2D1_PIXEL_FORMAT,
             },
             D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_TARGET,
             D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
@@ -75,7 +84,7 @@ use self::{cache::Baked, gradient::Paint};
 use crate::{
     geom::{Mat4, rect},
     gfx::Gfx,
-    render::{DrawCx, color_f, rect_f},
+    render::{DrawCx, GeometryKind, cached_geometry, color_f, rect_f},
     view::{NshView, ViewState},
 };
 
@@ -135,7 +144,19 @@ pub(crate) fn outset(state: &ViewState) -> f32 {
     let mut o: f32 = 0.0;
     let outline = state.style.outline;
     if outline.is_visible() {
-        o = o.max((outline.offset + outline.width).0);
+        // Positive widths and offsets snap up to at least 1 device pixel (at
+        // most 1 pt at 1x scale); a negative offset smaller in magnitude than
+        // the width can round down by up to 1 pixel relative to it.
+        let w = outline.width.0;
+        let off = outline.offset.0;
+        let reach = if off > 0.0 {
+            off.max(1.0) + w.max(1.0)
+        } else if off < 0.0 {
+            if off + w > 0.0 { off + w + 1.0 } else { 0.0 }
+        } else {
+            w.max(1.0)
+        };
+        o = o.max(reach);
     }
     if let Some(e) = &state.style.effects {
         for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
@@ -184,6 +205,23 @@ pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brus
             brush.cast().ok()
         }
     }
+}
+
+/// The brush whose alpha fades a scroll view's content at the ends of its
+/// axis ([`crate::scroll::ContentFade`]), in the view's coordinates.
+pub(crate) fn fade_brush(cx: &DrawCx<'_>, fade: &crate::scroll::ContentFade) -> Option<ID2D1Brush> {
+    let to = if fade.horizontal {
+        (fade.length, 0.0)
+    } else {
+        (0.0, fade.length)
+    };
+    let stops = fade.stops.map(|(opacity, at)| {
+        (
+            Color::rgba(0, 0, 0, (opacity.clamp(0.0, 1.0) * 255.0).round() as u8),
+            at,
+        )
+    });
+    gradient::linear_brush(cx, (0.0, 0.0), to, &stops)
 }
 
 /// True if the view is drawn offscreen and composited as one image
@@ -389,44 +427,37 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     let gradients = effects.map_or(&[][..], |e| &e.background_images[..]);
     let fills = usize::from(!bg.is_transparent()) + gradients.len();
     if fills > 0 {
-        let mut shape = BoxShape::new(w, h, radii, under_border(state));
+        let mut shape = BoxShape::new(w, h, radii, under_border(state, radii, cx.scale));
         // Several fills of one rounded shape each cover its edge pixels
         // partly, and stacked they cover them more than once: clipped
         // once, the edge is covered once.
-        let clip_geometry = (fills > 1).then(|| shape.geometry(cx)).flatten();
-        if let Some(g) = &clip_geometry {
-            cx.push_clip_shapes(g, rect_f(0.0, 0.0, w, h));
-            // What the fills draw is inside this clip: the corners are
-            // covered by it, so they draw square and the outline is let go.
-            shape.radii = [0.0; 4];
-            shape.forget_geometry();
+        let clipped = fills > 1 && shape.clip(cx, w, h);
+        if clipped {
+            shape.square();
         }
         if !bg.is_transparent() {
-            shape.fill(cx, cx.solid(bg));
+            shape.fill_color(cx, bg);
         }
         for g in gradients.iter().rev() {
             match gradient::paint(cx, g, w, h) {
                 Some(Paint::Brush(brush)) => shape.fill(cx, &brush),
                 Some(Paint::Bitmap(baked)) => {
-                    let clip = shape.geometry(cx);
-                    if let Some(g) = &clip {
-                        cx.push_clip_shapes(g, rect_f(0.0, 0.0, w, h));
-                    }
+                    let clipped = shape.clip(cx, w, h);
                     draw_baked(cx, &baked);
-                    if clip.is_some() {
+                    if clipped {
                         cx.pop();
                     }
                 }
                 None => {}
             }
         }
-        if clip_geometry.is_some() {
+        if clipped {
             cx.pop();
         }
     }
 
     if let Some(e) = effects {
-        let widths = state.style.borders.widths.to_array().map(|w| w.0);
+        let widths = snap_widths(state.style.borders.widths, cx.scale);
         for b in e.box_shadows.iter().rev() {
             if b.inset && b.is_visible() {
                 let spec = ShadowSpec {
@@ -450,15 +481,15 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
 /// edge, and the two partial coverages stacked let the background show
 /// outside the border at the corners. Anything else is filled to the
 /// border box, as CSS's `background-clip: border-box`.
-pub(crate) fn under_border(state: &ViewState) -> f32 {
-    if !state.radii().iter().any(|&r| r > 0.0) {
+pub(crate) fn under_border(state: &ViewState, radii: CornerRadii, scale: f32) -> f32 {
+    if radii.is_zero() {
         return 0.0;
     }
     let b = state.borders();
     if b.style != BorderStyle::Solid || !b.colors.iter().all(|c| c.0 & 0xff == 0xff) {
         return 0.0;
     }
-    let widths = b.widths.to_array().map(|w| w.0);
+    let widths = snap_widths(b.widths, scale);
     widths
         .iter()
         .copied()
@@ -472,19 +503,23 @@ pub(crate) fn under_border(state: &ViewState) -> f32 {
 enum FillKind {
     /// Square corners: a plain rectangle.
     Rectangle,
-    /// Equal corners: a rounded rectangle, no geometry.
+    /// Equal circular corners: a rounded rectangle, no geometry.
     Rounded,
-    /// Corners that differ: the outline, made when the fill asks.
+    /// Continuous or unequal corners: the outline, made when the fill asks.
     Geometry,
 }
 
-fn fill_kind(radii: [f32; 4]) -> FillKind {
-    if radii.iter().all(|&r| r == radii[0]) {
-        if radii[0] <= 0.0 {
-            FillKind::Rectangle
-        } else {
-            FillKind::Rounded
-        }
+/// Direct2D's rounded rectangle represents only equal circular corners.
+pub(crate) fn uniform_radius(radii: CornerRadii) -> Option<f32> {
+    let r = radii.top_left;
+    (radii.to_array() == [r; 4] && (!radii.continuous || r == Points::ZERO)).then_some(r.0)
+}
+
+fn fill_kind(radii: CornerRadii) -> FillKind {
+    if radii.is_zero() {
+        FillKind::Rectangle
+    } else if uniform_radius(radii).is_some() {
+        FillKind::Rounded
     } else {
         FillKind::Geometry
     }
@@ -496,30 +531,28 @@ struct BoxShape {
     inset: f32,
     w: f32,
     h: f32,
-    radii: [f32; 4],
-    /// The rounded outline, made when a fill or a clip first needs it (a
-    /// uniform fill draws a rounded rectangle without geometry): the outer
-    /// `None` is "not made", the inner one a factory that refused.
-    geometry: RefCell<Option<Option<ID2D1Geometry>>>,
+    radii: CornerRadii,
+    /// Remember failed geometry creation too, for the rest of this draw.
+    geometry: OnceCell<Option<ID2D1Geometry>>,
 }
 
 impl BoxShape {
     /// The `w` x `h` box with `radii`, `inset` points inside its edges.
-    fn new(w: f32, h: f32, radii: [f32; 4], inset: f32) -> BoxShape {
+    fn new(w: f32, h: f32, radii: CornerRadii, inset: f32) -> BoxShape {
         let (w, h) = ((w - 2.0 * inset).max(0.0), (h - 2.0 * inset).max(0.0));
-        let radii = radii.map(|r| (r - inset).max(0.0));
+        let radii = radii.inset(Points(inset));
         BoxShape {
             inset,
             w,
             h,
             radii,
-            geometry: RefCell::new(None),
+            geometry: OnceCell::new(),
         }
     }
 
     /// The rounded outline, made at most once for this short-lived shape:
     /// `None` when no corner is round.
-    fn geometry(&self, cx: &DrawCx<'_>) -> Option<ID2D1Geometry> {
+    fn geometry(&self, cx: &DrawCx<'_>) -> Option<&ID2D1Geometry> {
         self.geometry_with(|| {
             #[cfg(test)]
             probe::geometry_made();
@@ -529,18 +562,39 @@ impl BoxShape {
 
     /// [`BoxShape::geometry`], its construction supplied by the caller
     /// (tests count the calls).
-    fn geometry_with(&self, make: impl FnOnce() -> Option<ID2D1Geometry>) -> Option<ID2D1Geometry> {
-        if !self.radii.iter().any(|&r| r > 0.0) {
+    fn geometry_with(
+        &self,
+        make: impl FnOnce() -> Option<ID2D1Geometry>,
+    ) -> Option<&ID2D1Geometry> {
+        if self.radii.is_zero() {
             return None;
         }
-        let mut geometry = self.geometry.borrow_mut();
-        geometry.get_or_insert_with(make).clone()
+        self.geometry.get_or_init(make).as_ref()
     }
 
-    /// Drops the made outline once a clip used it, so the fills it covers
-    /// make no second one.
-    fn forget_geometry(&mut self) {
-        *self.geometry.get_mut() = None;
+    fn clip(&self, cx: &mut DrawCx<'_>, w: f32, h: f32) -> bool {
+        let Some(path) = self.geometry(cx) else {
+            return false;
+        };
+        cx.push_clip_shapes(path, rect_f(0.0, 0.0, w, h));
+        true
+    }
+
+    /// The shared clip already covers the corners of every fill.
+    fn square(&mut self) {
+        self.radii = CornerRadii::default();
+        self.geometry.take();
+    }
+
+    fn fill_color(&self, cx: &DrawCx<'_>, color: Color) {
+        if self.radii.continuous && !self.radii.is_zero() {
+            if let Some(path) = self.geometry(cx) {
+                let bounds = rect(self.inset, self.inset, self.w, self.h);
+                fill_solid(cx, path, color, bounds, self.radii, [0.0; 4]);
+            }
+        } else {
+            self.fill(cx, cx.solid(color));
+        }
     }
 
     fn fill<B: windows::core::Param<ID2D1Brush>>(&self, cx: &DrawCx<'_>, brush: B) {
@@ -552,19 +606,80 @@ impl BoxShape {
                 FillKind::Rounded => {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: bounds,
-                        radiusX: self.radii[0],
-                        radiusY: self.radii[0],
+                        radiusX: self.radii.top_left.0,
+                        radiusY: self.radii.top_left.0,
                     };
                     cx.dc.FillRoundedRectangle(&rr, brush);
                 }
                 FillKind::Geometry => {
-                    if let Some(g) = &self.geometry(cx) {
+                    if let Some(g) = self.geometry(cx) {
                         cx.dc.FillGeometry(g, brush, None);
                     }
                 }
             }
         }
     }
+}
+
+/// Reuse Direct2D coverage for small, repeated solid fills and
+/// rings. Only translations with the same subpixel phase share pixels.
+/// Avoid allocating a full-window texture or resampling a moving edge.
+fn fill_solid(
+    cx: &DrawCx<'_>,
+    path: &ID2D1Geometry,
+    color: Color,
+    bounds: Bounds<Points>,
+    radii: CornerRadii,
+    widths: [f32; 4],
+) {
+    // At most 1 MiB per BGRA tile, within the shared decoration budget.
+    const MAX_SIDE: f32 = 512.0;
+    let scale = cx.scale;
+    if radii.continuous
+        && bounds.size.width.0 * scale <= MAX_SIDE
+        && bounds.size.height.0 * scale <= MAX_SIDE
+        && let Some((dx, dy)) = cx.fill_phase()
+    {
+        let mut hash = FxHasher::default();
+        hash.write_u8(b'f');
+        hash.write_u32(color.0);
+        for v in [
+            dx,
+            dy,
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            bounds.size.width.0,
+            bounds.size.height.0,
+            scale,
+        ]
+        .into_iter()
+        .chain(radii.to_array().map(|r| r.0))
+        .chain(widths)
+        {
+            hash.write_u32(v.to_bits());
+        }
+        if let Some(bitmap) = cache::repeated(hash.finish(), || {
+            // Snap in target pixels, then map back to local coordinates.
+            let mut region = bounds;
+            region.origin.x += Points(dx / scale);
+            region.origin.y += Points(dy / scale);
+            region = snapped(region, scale);
+            // A fractional origin can add a pixel to either dimension.
+            if (region.size.width.0 * scale).round() > MAX_SIDE
+                || (region.size.height.0 * scale).round() > MAX_SIDE
+            {
+                return None;
+            }
+            region.origin.x -= Points(dx / scale);
+            region.origin.y -= Points(dy / scale);
+            bake(cx.gfx, region, scale, path, color, 0.0, None)
+        }) {
+            draw_baked(cx, &bitmap);
+            return;
+        }
+    }
+    // SAFETY: COM call between BeginDraw and EndDraw.
+    unsafe { cx.dc.FillGeometry(path, cx.solid(color), None) };
 }
 
 /// Draws a decoration bitmap where it goes (view coordinates).
@@ -607,16 +722,17 @@ fn shadow_key(
     kind: u8,
     w: f32,
     h: f32,
-    radii: [f32; 4],
+    radii: CornerRadii,
     widths: [f32; 4],
     spec: &ShadowSpec,
     scale: f32,
 ) -> u64 {
     let mut hasher = FxHasher::default();
     hasher.write_u8(kind);
+    hasher.write_u8(radii.continuous as u8);
     for v in [w, h, spec.dx, spec.dy, spec.spread, spec.blur, scale]
         .into_iter()
-        .chain(radii)
+        .chain(radii.to_array().map(|r| r.0))
         .chain(widths)
     {
         hasher.write_u32(v.to_bits());
@@ -647,7 +763,7 @@ fn bake_scale(r: Bounds<Points>, scale: f32) -> f32 {
 /// `reach` points from both of its edges (corner radii, blur, offset and
 /// spread) a shadow of a rounded box is the same along that axis, so a box
 /// a little wider than `2 * reach` holds every distinct column (row) and
-/// the bitmap is stretched in between when drawn ([`draw_sliced`]). The
+/// the bitmap is stretched in between when drawn ([`draw_shadow`]). The
 /// difference to `side` is whole pixels at `scale`, so both boxes snap the
 /// same way.
 fn compact_side(side: f32, reach: f32, scale: f32) -> f32 {
@@ -658,29 +774,38 @@ fn compact_side(side: f32, reach: f32, scale: f32) -> f32 {
     side - ((side - want) * scale).floor() / scale
 }
 
-/// Draws `b`, baked for a box `cw` x `ch` points, as the shadow of a box
-/// `w` x `h`: its corners as they are, its middle column and row
-/// stretched over the difference.
-fn draw_sliced(cx: &DrawCx<'_>, b: &Baked, cw: f32, ch: f32, w: f32, h: f32, scale: f32) {
-    // Source and destination spans along one axis, in points from the
-    // bitmap's origin; the split points are whole pixels.
-    fn spans(len: f32, compact: f32, full: f32, scale: f32) -> Vec<(f32, f32, f32, f32)> {
-        let grow = full - compact;
-        if grow <= 0.0 {
-            return vec![(0.0, len, 0.0, len)];
-        }
-        let mid = ((len / 2.0) * scale).floor() / scale;
+/// Stretch only the straight middle of each axis. The outer tiles keep
+/// their original pixel mapping. A zero extension needs just one span.
+fn draw_shadow(cx: &DrawCx<'_>, b: &Baked, scale: f32, grow_x: f32, grow_y: f32) {
+    if grow_x == 0.0 && grow_y == 0.0 {
+        return draw_baked(cx, b);
+    }
+
+    let spans = |len: f32, grow: f32, origin: f32| {
+        // A fractional join would blend both neighboring tiles into
+        // the same pixel. Preserve the outer tiles' 1:1 mapping.
+        let mid = if grow > 0.0 {
+            ((origin + len / 2.0) * scale).floor() / scale - origin
+        } else {
+            len
+        };
         let one = 1.0 / scale;
-        vec![
+        [
             (0.0, mid, 0.0, mid),
             (mid, mid + one, mid, mid + one + grow),
             (mid + one, len, mid + one + grow, len + grow),
         ]
-    }
-    let xs = spans(b.width, cw, w, scale);
-    let ys = spans(b.height, ch, h, scale);
-    for &(sy0, sy1, dy0, dy1) in &ys {
-        for &(sx0, sx1, dx0, dx1) in &xs {
+        .into_iter()
+        .take(if grow > 0.0 { 3 } else { 1 })
+    };
+    let (x, y) = if cx.transform.is_pure_translation() && scale == cx.scale {
+        (cx.transform.m[3][0] + b.x, cx.transform.m[3][1] + b.y)
+    } else {
+        (0.0, 0.0)
+    };
+    let xs = spans(b.width, grow_x, x);
+    for (sy0, sy1, dy0, dy1) in spans(b.height, grow_y, y) {
+        for (sx0, sx1, dx0, dx1) in xs.clone() {
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc.DrawBitmap(
@@ -697,12 +822,20 @@ fn draw_sliced(cx: &DrawCx<'_>, b: &Baked, cw: f32, ch: f32, w: f32, h: f32, sca
 }
 
 /// Draws an outer shadow of the `w` x `h` box with `radii`.
-fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &ShadowSpec) {
+fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: CornerRadii, spec: &ShadowSpec) {
     let (fw, fh) = (w, h);
-    let corner = radii
+    // Keep the entire transition in the unstretched part of each slice.
+    let reach = if radii.continuous {
+        1.0 + shape::SMOOTHING as f32
+    } else {
+        1.0
+    };
+    let radius = radii
+        .to_array()
         .into_iter()
-        .map(|r| r.max(grown(r, spec.spread)))
+        .map(|r| r.0)
         .fold(0.0_f32, f32::max);
+    let corner = reach * radius.max(grown(radius, spec.spread));
     let extra = (3.0 * spec.blur / 2.0).ceil() + spec.spread.abs() + 2.0 + corner;
     let full_scale = cx.scale;
     let w = compact_side(fw, extra + spec.dx.abs(), full_scale);
@@ -725,7 +858,7 @@ fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &ShadowS
     let key = shadow_key(b'o', w, h, radii, [0.0; 4], spec, scale);
     let gfx = cx.gfx;
     let baked = cache::get_or_make(key, || {
-        let shape_radii = radii.map(|r| grown(r, s));
+        let shape_radii = grow_radii(radii, s);
         let shape_geometry = crate::render::rounded_geometry(gfx, shape, shape_radii)?;
         let cut = if spec.cut {
             Some(crate::render::rounded_geometry(
@@ -743,16 +876,12 @@ fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &ShadowS
             &shape_geometry,
             spec.color,
             sigma,
-            cut.as_ref(),
-            D2D1_COMPOSITE_MODE_DESTINATION_OUT,
+            cut.as_ref()
+                .map(|g| (g, D2D1_COMPOSITE_MODE_DESTINATION_OUT)),
         )
     });
     if let Some(b) = baked {
-        if (w, h) == (fw, fh) {
-            draw_baked(cx, &b);
-        } else {
-            draw_sliced(cx, &b, w, h, fw, fh, scale);
-        }
+        draw_shadow(cx, &b, scale, fw - w, fh - h);
     }
 }
 
@@ -762,18 +891,33 @@ fn inset_shadow(
     cx: &DrawCx<'_>,
     w: f32,
     h: f32,
-    radii: [f32; 4],
+    radii: CornerRadii,
     widths: [f32; 4],
     spec: &ShadowSpec,
 ) {
-    let (padding, corners) = padding_box(w, h, radii, widths);
+    let (mut padding, corners) = padding_box(w, h, radii.to_array().map(|r| r.0), widths);
     if padding.size.width.0 <= 0.0 || padding.size.height.0 <= 0.0 {
         return;
     }
     let sigma = spec.blur / 2.0;
+    // A resizing panel only changes the straight middle of a long edge.
+    // Retain the full transition on both the padding clip and the hole.
+    let (fw, fh) = (padding.size.width.0, padding.size.height.0);
+    let slice = radii.continuous && cx.transform.is_pure_translation();
+    #[cfg(test)]
+    let slice = slice && !probe::WHOLE.get();
+    if slice {
+        let reach = |r: f32| (1.0 + shape::SMOOTHING as f32) * r.max(r - spec.spread);
+        let x = corners.iter().map(|c| reach(c.0)).fold(0.0, f32::max);
+        let y = corners.iter().map(|c| reach(c.1)).fold(0.0, f32::max);
+        let extra = (3.0 * sigma).ceil() + spec.spread.abs() + 2.0;
+        padding.size.width = Points(compact_side(fw, x + extra + spec.dx.abs(), cx.scale));
+        padding.size.height = Points(compact_side(fh, y + extra + spec.dy.abs(), cx.scale));
+    }
+    let (cw, ch) = (padding.size.width.0, padding.size.height.0);
     let scale = bake_scale(padding, cx.scale);
     let region = snapped(padding, scale);
-    let key = shadow_key(b'i', w, h, radii, widths, spec, scale);
+    let key = shadow_key(b'i', cw, ch, radii, widths, spec, scale);
     let gfx = cx.gfx;
     let baked = cache::get_or_make(key, || {
         let s = spec.spread;
@@ -793,12 +937,9 @@ fn inset_shadow(
             region.size.width.0 + 2.0 * reach,
             region.size.height.0 + 2.0 * reach,
         );
-        let mut figures = vec![(outside, [(0.0, 0.0); 4])];
-        if hole.size.width.0 > 0.0 && hole.size.height.0 > 0.0 {
-            figures.push((hole, hole_corners));
-        }
-        let paint = path(gfx, &figures)?;
-        let clip = path(gfx, &[(padding, corners)])?;
+        let figures = [(outside, [(0.0, 0.0); 4]), (hole, hole_corners)];
+        let paint = path(&gfx.factory, &figures, radii.continuous).ok()?;
+        let clip = path(&gfx.factory, &[(padding, corners)], radii.continuous).ok()?;
         bake(
             gfx,
             region,
@@ -806,20 +947,17 @@ fn inset_shadow(
             &paint,
             spec.color,
             sigma,
-            Some(&clip),
-            D2D1_COMPOSITE_MODE_DESTINATION_IN,
+            Some((&clip, D2D1_COMPOSITE_MODE_DESTINATION_IN)),
         )
     });
     if let Some(b) = baked {
-        draw_baked(cx, &b);
+        draw_shadow(cx, &b, scale, fw - cw, fh - ch);
     }
 }
 
 /// A bitmap of `region` (points, at `scale` pixels per point) holding
 /// `shape` filled with `color` and blurred by `sigma`, then composited with
-/// `mask` (filled opaque) by `mode`: cut out of it (`DESTINATION_OUT`) or
-/// kept inside it (`DESTINATION_IN`).
-#[allow(clippy::too_many_arguments)]
+/// an optional opaque mask that cuts out or retains the covered pixels.
 fn bake(
     gfx: &Gfx,
     region: Bounds<Points>,
@@ -827,17 +965,21 @@ fn bake(
     shape: &ID2D1Geometry,
     color: Color,
     sigma: f32,
-    mask: Option<&ID2D1Geometry>,
-    mode: D2D1_COMPOSITE_MODE,
+    mask: Option<(&ID2D1Geometry, D2D1_COMPOSITE_MODE)>,
 ) -> Option<Baked> {
     let px = (
         (region.size.width.0 * scale).round().max(1.0) as u32,
         (region.size.height.0 * scale).round().max(1.0) as u32,
     );
     layer::with_context(gfx, |dc| {
-        let paint = record_fill(dc, scale, shape, color)?;
+        // Prepare all fallible inputs before BeginDraw. A failed effect
+        // or brush must never leave a blank bitmap in the cache.
+        let mut image: ID2D1Image = record_fill(dc, scale, shape, color)?.cast().ok()?;
+        if sigma > 0.0 {
+            image = layer::blur(dc, &image, sigma, false).ok()?;
+        }
         let mask = match mask {
-            Some(m) => Some(record_fill(dc, scale, m, Color(0xffff_ffff))?),
+            Some((m, mode)) => Some((record_fill(dc, scale, m, Color(0xffff_ffff))?, mode)),
             None => None,
         };
         // SAFETY: COM calls on the offscreen context and its own target;
@@ -862,7 +1004,7 @@ fn bake(
                         colorContext: std::mem::ManuallyDrop::new(None),
                     },
                 )
-                .map_err(|err| log::debug!("decor: shadow bitmap not made: {err}"))
+                .map_err(|err| log::debug!("decor: bitmap not made: {err}"))
                 .ok()?;
             dc.SetTarget(&bitmap);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
@@ -872,25 +1014,18 @@ fn bake(
                 -region.origin.x.0,
                 -region.origin.y.0,
             ));
-            let image: Option<ID2D1Image> = if sigma > 0.0 {
-                layer::blur(dc, &paint.cast().ok()?, sigma, false).ok()
-            } else {
-                paint.cast().ok()
-            };
-            if let Some(image) = image {
-                dc.DrawImage(
-                    &image,
-                    None,
-                    None,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                );
-            }
-            if let Some(mask) = mask {
+            dc.DrawImage(
+                &image,
+                None,
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            if let Some((mask, mode)) = mask {
                 dc.DrawImage(&mask, None, None, D2D1_INTERPOLATION_MODE_LINEAR, mode);
             }
             dc.EndDraw(None, None)
-                .map_err(|err| log::debug!("decor: shadow not drawn: {err}"))
+                .map_err(|err| log::debug!("decor: bitmap not drawn: {err}"))
                 .ok()?;
             dc.SetTarget(None);
             Some(Baked {
@@ -916,14 +1051,13 @@ fn record_fill(
     // SAFETY: COM calls on the offscreen context; `EndDraw` follows
     // `BeginDraw` and the list is closed before use.
     unsafe {
+        let brush = dc.CreateSolidColorBrush(&color_f(color), None).ok()?;
         let list = dc.CreateCommandList().ok()?;
         dc.SetTarget(&list);
         dc.SetDpi(96.0 * scale, 96.0 * scale);
         dc.BeginDraw();
         dc.SetTransform(&Matrix3x2::identity());
-        if let Ok(brush) = dc.CreateSolidColorBrush(&color_f(color), None) {
-            dc.FillGeometry(geometry, &brush, None);
-        }
+        dc.FillGeometry(geometry, &brush, None);
         let ended = dc.EndDraw(None, None);
         dc.SetTarget(None);
         ended.ok()?;
@@ -956,27 +1090,66 @@ pub(crate) fn draw_border(cx: &mut DrawCx<'_>, state: &ViewState) {
     }
 }
 
+/// A border or outline width (points) snapped to whole device pixels at
+/// `scale`, as browsers paint them (CSS Values 4, "snap as a border width"):
+/// at least one device pixel when positive, otherwise rounded down.
+///
+/// A 1 pt border at 125% or 150% scale becomes one clean row of pixels
+/// instead of one full row and a partly covered second row.
+fn snap_width(width: f32, scale: f32) -> f32 {
+    if !width.is_finite() || width <= 0.0 {
+        return 0.0;
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return width;
+    }
+    // The epsilon keeps a width given as `n / scale` (e.g. `2.0 / 1.5`) at
+    // `n` device pixels despite float rounding.
+    (width * scale + 1e-3).floor().max(1.0) / scale
+}
+
+fn snap_widths(widths: nsh_core::Edges<Points>, scale: f32) -> [f32; 4] {
+    widths.to_array().map(|w| snap_width(w.0, scale))
+}
+
+/// An outline offset (points) snapped to whole device pixels at `scale` with
+/// the same rule as [`snap_width`], preserving sign so an inset outline
+/// (`offset == -width`) stays flush with the box's outer edge.
+fn snap_offset(offset: f32, scale: f32) -> f32 {
+    if offset > 0.0 {
+        snap_width(offset, scale)
+    } else if offset < 0.0 {
+        -snap_width(-offset, scale)
+    } else {
+        0.0
+    }
+}
+
 /// The borders of a `w` x `h` box with `radii`.
-fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: [f32; 4]) {
-    let widths = b.widths.to_array().map(|w| w.0);
-    let uniform = b.uniform().map(|(bw, c)| (bw.0, c));
-    let uniform_radii = radii.iter().all(|&r| r == radii[0]);
+fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerRadii) {
+    let widths = snap_widths(b.widths, cx.scale);
+    let uniform = (widths.iter().all(|&x| x == widths[0])
+        && b.colors.iter().all(|&c| c == b.colors[0]))
+    .then_some((widths[0], b.colors[0]));
+
     if b.style == BorderStyle::Solid {
         if let Some((bw, c)) = uniform {
             let half = bw / 2.0;
             let line = rect_f(half, half, (w - bw).max(0.0), (h - bw).max(0.0));
             // Stroking the middle line is exact while the inner corners
             // stay round (or square).
-            if uniform_radii && (radii[0] <= 0.0 || radii[0] >= bw) {
+            if let Some(radius) = uniform_radius(radii)
+                && (radius <= 0.0 || radius >= bw)
+            {
                 // SAFETY: COM calls between BeginDraw and EndDraw.
                 unsafe {
-                    if radii[0] <= 0.0 {
+                    if radius <= 0.0 {
                         cx.dc.DrawRectangle(&line, cx.solid(c), bw, None);
                     } else {
                         let rr = D2D1_ROUNDED_RECT {
                             rect: line,
-                            radiusX: radii[0] - half,
-                            radiusY: radii[0] - half,
+                            radiusX: radius - half,
+                            radiusY: radius - half,
                         };
                         cx.dc.DrawRoundedRectangle(&rr, cx.solid(c), bw, None);
                     }
@@ -985,19 +1158,21 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: [f32; 4
             }
         }
         // The ring between the border box and the padding box.
-        let (inner, corners) = padding_box(w, h, radii, widths);
-        let mut figures = vec![(rect(0.0, 0.0, w, h), circular(radii))];
-        if inner.size.width.0 > 0.0 && inner.size.height.0 > 0.0 {
-            figures.push((inner, corners));
-        }
-        let Some(ring) = path(cx.gfx, &figures) else {
+        let outer = rect(0.0, 0.0, w, h);
+        let kind = GeometryKind::Border {
+            widths: widths.map(f32::to_bits),
+        };
+        let Some(ring) = cached_geometry(outer.size, radii, kind, || {
+            let inner = padding_box(w, h, radii.to_array().map(|r| r.0), widths);
+            let figures = [(outer, round_corners(radii)), inner];
+            path(&cx.gfx.factory, &figures, radii.continuous).ok()
+        }) else {
             return;
         };
         let mut drawn = (0..4).filter(|&i| widths[i] > 0.0);
         let first = drawn.next().map_or(Color::TRANSPARENT, |i| b.colors[i]);
         if drawn.all(|i| b.colors[i] == first) {
-            // SAFETY: a COM call between BeginDraw and EndDraw.
-            unsafe { cx.dc.FillGeometry(&ring, cx.solid(first), None) };
+            fill_solid(cx, &ring, first, outer, radii, widths);
             return;
         }
         for (side, quad) in side_quads(w, h, widths).iter().enumerate() {
@@ -1023,7 +1198,7 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: [f32; 4
         crate::render::rounded_geometry(
             cx.gfx,
             rect(half, half, (w - bw).max(0.0), (h - bw).max(0.0)),
-            radii.map(|r| (r - half).max(0.0)),
+            radii.inset(Points(half)),
         )
     };
     if let Some((bw, c)) = uniform {
@@ -1052,21 +1227,26 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: [f32; 4
 
 /// The outline: outside the border box by its offset; rounded corners
 /// follow the border radius outwards, square ones stay square.
-fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: [f32; 4]) {
-    let (width, off) = (o.width.0, o.offset.0);
+fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerRadii) {
+    let width = snap_width(o.width.0, cx.scale);
+    let off = snap_offset(o.offset.0, cx.scale);
     let d = off + width;
     let (ow, oh) = (w + 2.0 * d, h + 2.0 * d);
     if ow <= 0.0 || oh <= 0.0 {
         return;
     }
     if o.style == BorderStyle::Solid {
-        let outer = (rect(-d, -d, ow, oh), circular(radii.map(|r| grown(r, d))));
-        let inner = rect(-off, -off, w + 2.0 * off, h + 2.0 * off);
-        let mut figures = vec![outer];
-        if inner.size.width.0 > 0.0 && inner.size.height.0 > 0.0 {
-            figures.push((inner, circular(radii.map(|r| grown(r, off)))));
-        }
-        if let Some(ring) = path(cx.gfx, &figures) {
+        let kind = GeometryKind::Outline {
+            width: width.to_bits(),
+            offset: off.to_bits(),
+        };
+        let size = nsh_core::Size::new(Points(w), Points(h));
+        if let Some(ring) = cached_geometry(size, radii, kind, || {
+            let outer = (rect(-d, -d, ow, oh), round_corners(grow_radii(radii, d)));
+            let inner = rect(-off, -off, w + 2.0 * off, h + 2.0 * off);
+            let figures = [outer, (inner, round_corners(grow_radii(radii, off)))];
+            path(&cx.gfx.factory, &figures, radii.continuous).ok()
+        }) {
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe { cx.dc.FillGeometry(&ring, cx.solid(o.color), None) };
         }
@@ -1076,7 +1256,7 @@ fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: [f32; 4
     let line = crate::render::rounded_geometry(
         cx.gfx,
         rect(-d + half, -d + half, ow - width, oh - width),
-        radii.map(|r| grown(r, d - half)),
+        grow_radii(radii, d - half),
     );
     if let (Some(line), Some(style)) = (line, stroke_style(cx.gfx, o.style)) {
         // SAFETY: as above.
@@ -1094,9 +1274,16 @@ fn grown(r: f32, d: f32) -> f32 {
 /// left.
 type Corners = [(f32, f32); 4];
 
-/// Circular corners.
-fn circular(radii: [f32; 4]) -> Corners {
-    radii.map(|r| (r, r))
+/// Equal horizontal and vertical radii, before fitting the curve.
+fn round_corners(radii: CornerRadii) -> Corners {
+    radii.to_array().map(|r| (r.0, r.0))
+}
+
+fn grow_radii(radii: CornerRadii, d: f32) -> CornerRadii {
+    CornerRadii {
+        continuous: radii.continuous,
+        ..CornerRadii::circular(radii.corners().map(|r| Points(grown(r.0, d))))
+    }
 }
 
 /// The padding box (inside the borders `widths`: top, right, bottom, left)
@@ -1216,8 +1403,28 @@ fn corner_quads(w: f32, h: f32, corners: [(f32, f32); 4]) -> [[(f32, f32); 4]; 4
 /// # Safety
 ///
 /// `sink` must be open.
-unsafe fn add_rounded(sink: &ID2D1GeometrySink, r: Bounds<Points>, c: Corners) {
+unsafe fn add_rounded(sink: &ID2D1GeometrySink, r: Bounds<Points>, c: Corners, continuous: bool) {
     let c = fit_corners(r.size.width.0, r.size.height.0, c);
+    if continuous {
+        let corners = c
+            .map(|(x, y)| shape::Corner::new(Points(x), Points(y)))
+            .into();
+        let v = |p: nsh_core::Point<Points>| Vector2 { X: p.x.0, Y: p.y.0 };
+        // SAFETY: the caller keeps the sink open for the whole figure.
+        shape::rounded_rect(r, corners, true, false, &mut |segment| unsafe {
+            match segment {
+                Segment::Move(p) => sink.BeginFigure(v(p), D2D1_FIGURE_BEGIN_FILLED),
+                Segment::Line(p) => sink.AddLine(v(p)),
+                Segment::Cubic([a, b, p]) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: v(a),
+                    point2: v(b),
+                    point3: v(p),
+                }),
+                Segment::Close => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
+            }
+        });
+        return;
+    }
     let (x, y, w, h) = (r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0);
     let p = |px: f32, py: f32| Vector2 { X: px, Y: py };
     let arc = |to: Vector2, (rx, ry): (f32, f32)| D2D1_ARC_SEGMENT {
@@ -1256,19 +1463,35 @@ unsafe fn add_rounded(sink: &ID2D1GeometrySink, r: Bounds<Points>, c: Corners) {
     }
 }
 
+/// A single outline for the geometry cache.
+pub(crate) fn rounded_path(
+    factory: &ID2D1Factory,
+    rect: Bounds<Points>,
+    radii: CornerRadii,
+) -> windows::core::Result<ID2D1Geometry> {
+    path(factory, &[(rect, round_corners(radii))], radii.continuous)
+}
+
 /// A path of rounded rectangles, filled alternately (a rectangle inside
 /// another makes a ring).
-fn path(gfx: &Gfx, figures: &[(Bounds<Points>, Corners)]) -> Option<ID2D1Geometry> {
+fn path(
+    factory: &ID2D1Factory,
+    figures: &[(Bounds<Points>, Corners)],
+    continuous: bool,
+) -> windows::core::Result<ID2D1Geometry> {
     // SAFETY: COM calls on live objects; the sink is closed before use.
     unsafe {
-        let path = gfx.factory.CreatePathGeometry().ok()?;
-        let sink = path.Open().ok()?;
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
         sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
         for &(r, c) in figures {
-            add_rounded(&sink, r, c);
+            // Wide borders and large spreads can consume the entire hole.
+            if r.size.width.0 > 0.0 && r.size.height.0 > 0.0 {
+                add_rounded(&sink, r, c, continuous);
+            }
         }
-        sink.Close().ok()?;
-        path.cast().ok()
+        sink.Close()?;
+        path.cast()
     }
 }
 
@@ -1378,6 +1601,9 @@ pub(crate) mod probe {
     }
 
     thread_local! {
+        /// Compare segmented drawing with a single full-size layer.
+        pub(crate) static WHOLE: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static SPLITS: Cell<u32> = const { Cell::new(0) };
         static COUNTS: RefCell<FxHashMap<NodeId, Counts>> = RefCell::new(FxHashMap::default());
         static GEOMETRIES: Cell<usize> = const { Cell::new(0) };
     }
@@ -1386,6 +1612,7 @@ pub(crate) mod probe {
     pub(crate) fn reset() {
         COUNTS.with(|counts| counts.borrow_mut().clear());
         GEOMETRIES.with(|count| count.set(0));
+        SPLITS.set(0);
     }
 
     /// What `view` reached since the last [`reset`].
@@ -1504,14 +1731,30 @@ mod tests {
 
     #[test]
     fn fills_choose_the_cheapest_shape() {
-        assert_eq!(fill_kind([0.0; 4]), FillKind::Rectangle);
-        assert_eq!(fill_kind([8.0; 4]), FillKind::Rounded);
-        assert_eq!(fill_kind([8.0, 2.0, 8.0, 8.0]), FillKind::Geometry);
+        assert_eq!(fill_kind(CornerRadii::default()), FillKind::Rectangle);
+        let smooth = CornerRadii {
+            continuous: true,
+            ..CornerRadii::all(Points(8.0))
+        };
+        assert_eq!(fill_kind(smooth), FillKind::Geometry);
+        assert_eq!(fill_kind(smooth.inset(Points(8.0))), FillKind::Rectangle);
+        assert_eq!(fill_kind(CornerRadii::all(Points(8.0))), FillKind::Rounded);
+        assert_eq!(
+            fill_kind(CornerRadii::circular(
+                [8.0, 2.0, 8.0, 8.0].map(Points).into()
+            )),
+            FillKind::Geometry
+        );
     }
 
     #[test]
     fn a_shape_makes_its_geometry_once() {
-        let shape = BoxShape::new(100.0, 50.0, [8.0, 2.0, 8.0, 8.0], 0.0);
+        let shape = BoxShape::new(
+            100.0,
+            50.0,
+            CornerRadii::circular([8.0, 2.0, 8.0, 8.0].map(Points).into()),
+            0.0,
+        );
         let calls = std::cell::Cell::new(0);
         let make = || {
             calls.set(calls.get() + 1);
@@ -1524,7 +1767,7 @@ mod tests {
 
     #[test]
     fn a_uniform_shape_never_asks_for_its_geometry() {
-        let shape = BoxShape::new(100.0, 50.0, [8.0; 4], 0.0);
+        let shape = BoxShape::new(100.0, 50.0, CornerRadii::all(Points(8.0)), 0.0);
         let calls = std::cell::Cell::new(0);
         // `fill` asks only for `FillKind::Geometry`; this is that branch's
         // predicate (drawing needs a device).
@@ -1539,7 +1782,7 @@ mod tests {
 
     #[test]
     fn a_multi_fill_clip_forgets_its_geometry() {
-        let mut shape = BoxShape::new(100.0, 50.0, [8.0; 4], 0.0);
+        let mut shape = BoxShape::new(100.0, 50.0, CornerRadii::all(Points(8.0)), 0.0);
         let calls = std::cell::Cell::new(0);
         let make = || {
             calls.set(calls.get() + 1);
@@ -1548,8 +1791,7 @@ mod tests {
         // The clip asks for the outline, then the fills draw square inside
         // it.
         shape.geometry_with(make);
-        shape.radii = [0.0; 4];
-        shape.forget_geometry();
+        shape.square();
         // A bitmap gradient's clip asks again: no corner is round, so none
         // is made.
         shape.geometry_with(make);
@@ -1574,9 +1816,25 @@ mod tests {
             cut: true,
         };
         let key = |spec: &ShadowSpec, w: f32, scale: f32| {
-            shadow_key(b'o', w, 50.0, [8.0; 4], [0.0; 4], spec, scale)
+            shadow_key(
+                b'o',
+                w,
+                50.0,
+                CornerRadii::all(Points(8.0)),
+                [0.0; 4],
+                spec,
+                scale,
+            )
         };
         let base = key(&spec, 100.0, 1.5);
+        let smooth = CornerRadii {
+            continuous: true,
+            ..CornerRadii::all(Points(8.0))
+        };
+        assert_ne!(
+            base,
+            shadow_key(b'o', 100.0, 50.0, smooth, [0.0; 4], &spec, 1.5)
+        );
         assert_eq!(base, key(&spec, 100.0, 1.5));
         assert_ne!(base, key(&spec, 101.0, 1.5));
         assert_ne!(base, key(&spec, 100.0, 2.0));
@@ -1595,7 +1853,15 @@ mod tests {
         assert_ne!(base, key(&ShadowSpec { cut: false, ..spec }, 100.0, 1.5));
         assert_ne!(
             base,
-            shadow_key(b'i', 100.0, 50.0, [8.0; 4], [0.0; 4], &spec, 1.5)
+            shadow_key(
+                b'i',
+                100.0,
+                50.0,
+                CornerRadii::all(Points(8.0)),
+                [0.0; 4],
+                &spec,
+                1.5
+            )
         );
     }
 
@@ -1605,5 +1871,140 @@ mod tests {
         assert_eq!((r.origin.x.0, r.origin.y.0), (0.0, -0.5));
         assert!(r.origin.x.0 + r.size.width.0 >= 10.3 && r.origin.y.0 + r.size.height.0 >= 4.8);
         assert!(close(bake_scale(rect(0.0, 0.0, 8192.0, 10.0), 2.0), 0.5));
+    }
+
+    #[test]
+    fn snap_width_snaps_to_whole_device_pixels() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            assert_eq!(snap_width(0.0, scale), 0.0);
+            assert_eq!(snap_width(-1.0, scale), 0.0);
+            assert_eq!(snap_width(f32::NAN, scale), 0.0);
+        }
+        assert_eq!(snap_width(1.5, 0.0), 1.5);
+        assert_eq!(snap_width(1.5, -1.0), 1.5);
+
+        // (width_pt, scale, expected_device_px)
+        let cases: &[(f32, f32, f32)] = &[
+            // Sub-1pt widths always produce at least 1 device pixel.
+            (0.5, 1.0, 1.0),
+            (0.5, 1.25, 1.0),
+            (0.5, 1.5, 1.0),
+            (0.5, 1.75, 1.0),
+            (0.5, 2.0, 1.0),
+            (0.25, 1.5, 1.0),
+            // 1pt borders snap down to 1 device pixel at 125%/150%/175%.
+            (1.0, 1.0, 1.0),
+            (1.0, 1.25, 1.0),
+            (1.0, 1.5, 1.0),
+            (1.0, 1.75, 1.0),
+            (1.0, 2.0, 2.0),
+            // 1.5pt borders.
+            (1.5, 1.0, 1.0),
+            (1.5, 1.25, 1.0),
+            (1.5, 1.5, 2.0),
+            (1.5, 1.75, 2.0),
+            (1.5, 2.0, 3.0),
+            // 2pt borders.
+            (2.0, 1.0, 2.0),
+            (2.0, 1.25, 2.0),
+            (2.0, 1.5, 3.0),
+            (2.0, 1.75, 3.0),
+            (2.0, 2.0, 4.0),
+            // 3pt borders.
+            (3.0, 1.0, 3.0),
+            (3.0, 1.25, 3.0),
+            (3.0, 1.5, 4.0),
+            (3.0, 1.75, 5.0),
+            (3.0, 2.0, 6.0),
+            // Exact device-pixel multiples given as `n / scale` survive float
+            // rounding without dropping a pixel.
+            (1.0 / 1.25, 1.25, 1.0),
+            (2.0 / 1.5, 1.5, 2.0),
+            (3.0 / 1.75, 1.75, 3.0),
+            (2.0 / 2.625, 2.625, 2.0),
+        ];
+        for &(width, scale, expected_px) in cases {
+            let got = snap_width(width, scale);
+            let got_px = got * scale;
+            assert!(
+                (got_px - expected_px).abs() < 1e-4,
+                "snap_width({width}, {scale}) = {got} pt ({got_px} px), expected {expected_px} px"
+            );
+        }
+    }
+
+    #[test]
+    fn snap_offset_preserves_sign_and_flush_insets() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            assert_eq!(snap_offset(0.0, scale), 0.0);
+            assert_eq!(snap_offset(-0.0, scale), 0.0);
+            assert_eq!(snap_offset(f32::NAN, scale), 0.0);
+            for w in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
+                let sw = snap_width(w, scale);
+                assert_eq!(snap_offset(w, scale), sw);
+                assert_eq!(snap_offset(-w, scale), -sw);
+                // `outline-2 -outline-offset-2` stays flush with the box edge.
+                assert_eq!(snap_offset(-w, scale) + sw, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn outset_covers_snapped_outline_reach() {
+        for (width, offset) in [
+            (0.5, 0.0),
+            (0.5, 0.5),
+            (1.0, 0.0),
+            (1.0, 2.0),
+            (2.0, -2.0),
+            (2.5, -1.5),
+            (3.0, 1.5),
+        ] {
+            let v = NshView::new(1, nsh_core::ViewKind::View);
+            {
+                let mut state = v.state_mut();
+                state.style.outline.width = Points(width);
+                state.style.outline.offset = Points(offset);
+                state.style.outline.color = Color::BLACK;
+            }
+            let o = outset(&v.state());
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let d = (snap_offset(offset, scale) + snap_width(width, scale)).max(0.0);
+                assert!(
+                    o + 1e-4 >= d,
+                    "outset({width}, {offset}) = {o} < snapped reach {d} at scale {scale}"
+                );
+            }
+        }
+        // Flush inset outline needs no outset.
+        let flush = NshView::new(1, nsh_core::ViewKind::View);
+        {
+            let mut state = flush.state_mut();
+            state.style.outline.width = Points(2.0);
+            state.style.outline.offset = Points(-2.0);
+            state.style.outline.color = Color::BLACK;
+        }
+        assert_eq!(outset(&flush.state()), 0.0);
+    }
+
+    #[test]
+    fn under_border_uses_snapped_widths() {
+        let v = NshView::new(1, nsh_core::ViewKind::View);
+        {
+            let mut state = v.state_mut();
+            state.style.borders.widths = nsh_core::Edges::all(Points(1.0));
+            state.style.borders.colors = [Color::BLACK; 4];
+        }
+        let round = CornerRadii::all(Points(8.0));
+        assert_eq!(under_border(&v.state(), CornerRadii::default(), 1.5), 0.0);
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            assert!(close(
+                under_border(&v.state(), round, scale),
+                snap_width(1.0, scale) / 2.0
+            ));
+        }
+        // Translucent border fills to the border box.
+        v.state_mut().style.borders.colors = [Color::rgba(0, 0, 0, 128); 4];
+        assert_eq!(under_border(&v.state(), round, 1.5), 0.0);
     }
 }

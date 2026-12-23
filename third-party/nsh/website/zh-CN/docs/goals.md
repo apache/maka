@@ -1,7 +1,7 @@
 ---
 title: 目标与设计原则
 description: Native Shell 的目标：原生视图与交互、应用自主设计、共享组件，以及共用同一引擎的 TSX 与 Rust。
-order: 1.5
+order: 50
 group: start
 ---
 

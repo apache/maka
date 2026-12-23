@@ -644,13 +644,18 @@ pub(super) fn grants(
 ) -> Result<Vec<PermissionGrant>, StoreError> {
     id(&execution.session_id)?;
     expected.validate().map_err(invalid)?;
-    let view = crate::sql::load(c, execution.run_id, &[], false)?;
-    if !identity(&view, execution)
-        || !live(&view)
-        || current_basis(c, &execution.session_id)? != Some(expected)
-    {
+    if current_basis(c, &execution.session_id)? != Some(expected) {
         return Ok(vec![]);
     }
+    let view = if execution.is_automation() {
+        None
+    } else {
+        let view = crate::sql::load(c, execution.run_id, &[], false)?;
+        if !identity(&view, execution) || !live(&view) {
+            return Ok(vec![]);
+        }
+        Some(view)
+    };
     type GrantRow = (
         String,
         String,
@@ -660,7 +665,7 @@ pub(super) fn grants(
         Option<String>,
         String,
     );
-    let rows: Vec<GrantRow> = c.prepare_cached("SELECT request,permissions,approval,scope,run,target,source FROM agent_interaction_grants WHERE session=?1 AND basis=?2 AND (scope='session' OR (run=?3 AND (scope='run' OR (scope='once' AND target=?4)))) ORDER BY request")?.query_map(params![execution.session_id,encode(&expected)?,execution.run_id.to_string(),target.map(encode).transpose()?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?.collect::<Result<_,_>>()?;
+    let rows: Vec<GrantRow> = c.prepare_cached("SELECT request,permissions,approval,scope,run,target,source FROM agent_interaction_grants WHERE session=?1 AND basis=?2 AND (scope='session' OR (run=?3 AND (scope='run' OR (scope='once' AND target=?4)))) ORDER BY request")?.query_map(params![execution.session_id,encode(&expected)?,view.as_ref().map(|view|view.run.to_string()),target.map(encode).transpose()?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?.collect::<Result<_,_>>()?;
     let mut grants = Vec::with_capacity(rows.len());
     for (request, permissions, approval, scope, original_run, original_target, source) in rows {
         let scope = match scope.as_str() {
@@ -677,35 +682,37 @@ pub(super) fn grants(
             .transpose()?;
         let matches =
             original_run == execution.run_id.to_string() && original_target.as_ref() == target;
-        let (approval_id, once_available) = match (approval, original_target.as_ref()) {
-            (Some(approval), Some(original_target)) if matches => {
-                let binding = binding(c, &execution.session_id, &request)?
-                    .ok_or_else(|| invalid("permission grant has no original binding"))?;
-                if binding.approval != approval || binding.target != *original_target {
-                    return Err(invalid("permission grant differs from original binding"));
-                }
-                match &binding.phase {
-                    ApprovalPhase::Preparation => {
-                        if unconsumed(c, execution.run_id, approval, original_target)?
-                            && target_pending(c, &view, &binding, false)?
-                        {
-                            (Some(approval), true)
-                        } else {
-                            (
-                                None,
-                                scope == PermissionScope::Once
-                                    && target_pending(c, &view, &binding, true)?,
-                            )
-                        }
+        let (approval_id, once_available) =
+            match (view.as_ref(), approval, original_target.as_ref()) {
+                (Some(view), Some(approval), Some(original_target)) if matches => {
+                    let binding = binding(c, &execution.session_id, &request)?
+                        .ok_or_else(|| invalid("permission grant has no original binding"))?;
+                    if binding.approval != approval || binding.target != *original_target {
+                        return Err(invalid("permission grant differs from original binding"));
                     }
-                    ApprovalPhase::Host { .. } => (
-                        None,
-                        scope == PermissionScope::Once && target_pending(c, &view, &binding, true)?,
-                    ),
+                    match &binding.phase {
+                        ApprovalPhase::Preparation => {
+                            if unconsumed(c, execution.run_id, approval, original_target)?
+                                && target_pending(c, view, &binding, false)?
+                            {
+                                (Some(approval), true)
+                            } else {
+                                (
+                                    None,
+                                    scope == PermissionScope::Once
+                                        && target_pending(c, view, &binding, true)?,
+                                )
+                            }
+                        }
+                        ApprovalPhase::Host { .. } => (
+                            None,
+                            scope == PermissionScope::Once
+                                && target_pending(c, view, &binding, true)?,
+                        ),
+                    }
                 }
-            }
-            _ => (None, false),
-        };
+                _ => (None, false),
+            };
         if scope == PermissionScope::Once && !once_available {
             continue;
         }

@@ -37,7 +37,6 @@ use maka_packages::Package;
 use maka_plugin_core::{
     composition::Input,
     deployment::RemoteObservation,
-    package::Packages,
     plan::{Plan, RemoteExports},
 };
 use serde::Serialize;
@@ -207,15 +206,8 @@ impl Check {
     }
     fn check(self) -> Result<String, HostError> {
         let (input, observations, bytes) = self.read()?;
-        let mut packages = Packages::default();
-        for package in bytes {
-            let declaration = package
-                .manifest()
-                .application
-                .as_ref()
-                .ok_or("package has no application declaration")?;
-            packages.insert_checked(package.application_ref(), declaration.clone())?;
-        }
+        let packages = maka_packages::application_packages(&bytes)
+            .map_err(|e| HostError::from(e.to_string()))?;
         let mut remote = RemoteExports::new();
         for observation in observations {
             if remote

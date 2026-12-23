@@ -382,7 +382,7 @@ One step per PR, each green on its own. The old API is gone at the end; there is
 2. **The Rust runtime and view layer.** `Graph<RustHost>`, signals, owners, `Reactive<T>` setters, `If` / `Each` /
    `dynamic`, the op-emitting view layer, context, environment and theme signals, tasks and services as free
    functions. The new `Component::render(props, cx)` lives beside the old trait for the length of the migration. The
-   core component tests (`core/tests.rs`, 28 components in `mod components`, `touch`, `painter`) are rewritten on it.
+   core component tests (`core/tests/`, 28 components in `mod components`, `touch`, `painter`) are rewritten on it.
 3. **`nsh-ui-mobile`.** 11 components (5 `notify`, 12 listeners). Their JS face and generated TypeScript are checked to
    be identical; the engine's `components.rs` tests (19, through the JS glue) and `rust_*.rs` tests (18) pass.
 4. **The Rust gallery.** 91 components (185 `notify`, 246 listeners), file by file. Its 56 black-box tests hold

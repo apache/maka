@@ -27,9 +27,9 @@ use nsh_core::{
     platform::{Network, NetworkKind},
 };
 use nsh_engine::{
-    App, Assets, Bundle, ColorScheme, Edges, Engine, EngineConfig, EngineControl, Environment,
-    HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy, Root,
-    TimeZone,
+    App, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine, EngineConfig, EngineControl,
+    Environment, HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy,
+    Root, TimeZone,
 };
 
 use crate::{
@@ -91,10 +91,12 @@ pub(crate) struct Host {
     access: Mutex<Arc<nsh_engine::Access>>,
     /// The embedding app's theme overrides (`NshView.setThemeOverrides`).
     host_tokens: Mutex<Option<nsh_engine::Tokens>>,
-    /// Links the system opened the app with (`NshView.openUrl`) before an
-    /// engine started: the next one applies them before the app's code
-    /// first runs (`UrlScheme.url()`).
-    url_schemes: Mutex<Vec<EventPayload>>,
+    /// What the system handed the app before an engine started: the links
+    /// it opened it with (`NshView.openUrl`, the app's address when its
+    /// code first runs) and the text another app shared to it
+    /// (`Application.on("openText")`). The next engine applies them before
+    /// the app's code first runs.
+    early_events: Mutex<Vec<(EventKind, EventPayload)>>,
     /// Font files the embedding app registers (`NshView.registerFont`),
     /// applied to the running app and to every app loaded later.
     fonts: Mutex<Vec<Vec<u8>>>,
@@ -121,6 +123,12 @@ pub(crate) struct Host {
     /// The app's keyboard shortcuts, and the keys consumed by them or by
     /// a capture rule, matched on the UI thread.
     pub(crate) keymap: Mutex<crate::keymap::KeymapState>,
+    /// The performance monitor while it runs (`Native.perfMonitor`), used
+    /// on the UI thread; each engine started meanwhile records its commits
+    /// in it.
+    fps: Mutex<Option<crate::fps::Fps>>,
+    plugin_children: Mutex<rustc_hash::FxHashMap<NodeId, Arc<Host>>>,
+    plugin_error_target: Mutex<Option<(EngineControl, NodeId)>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: Mutex<Option<crate::dev::DevSession>>,
     /// A test session's model of the app (`nsh test --target android`):
@@ -145,6 +153,12 @@ impl Host {
 
     pub(crate) fn control(&self) -> Option<EngineControl> {
         self.engine.lock().ok()?.as_ref().map(Engine::control)
+    }
+
+    /// The running performance monitor's readings, for an engine starting.
+    fn perf_monitor(&self) -> Option<Arc<nsh_engine::perf::PerfMonitor>> {
+        let fps = self.fps.lock().unwrap_or_else(|e| e.into_inner());
+        fps.as_ref().map(|fps| fps.monitor.clone())
     }
 
     /// The user gave the surface input with `modality` (a finger, a mouse
@@ -183,7 +197,136 @@ impl Host {
     fn set_host_tokens(&self, tokens: Option<nsh_engine::Tokens>) {
         *self.host_tokens.lock().expect("tokens") = tokens.clone();
         if let Some(control) = self.control() {
-            control.set_tokens(tokens);
+            control.set_tokens(tokens.clone());
+        }
+        let children: Vec<Arc<Host>> = self
+            .plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for child in children {
+            child.set_host_tokens(tokens.clone());
+        }
+    }
+
+    pub(crate) fn set_host_tokens_from_parent(&self, tokens: Option<nsh_engine::Tokens>) {
+        *self.host_tokens.lock().expect("tokens") = tokens;
+    }
+
+    pub(crate) fn current_host_tokens(&self) -> Option<nsh_engine::Tokens> {
+        self.host_tokens.lock().expect("tokens").clone()
+    }
+
+    pub(crate) fn current_environment(&self) -> Environment {
+        *self.environment.lock().expect("environment")
+    }
+
+    pub(crate) fn set_viewport_and_environment(&self, size: Size<Points>, env: Environment) {
+        *self.viewport.lock().expect("viewport") = size;
+        *self.environment.lock().expect("environment") = env;
+    }
+
+    pub(crate) fn resize_plugin(&self, size: Size<Points>, env: Environment) {
+        *self.viewport.lock().expect("viewport") = size;
+        *self.environment.lock().expect("environment") = env;
+        if let Some(control) = self.control() {
+            control.resize(size);
+            control.set_environment(env);
+        }
+    }
+
+    pub(crate) fn set_plugin_error_target(&self, target: Option<(EngineControl, NodeId)>) {
+        *self
+            .plugin_error_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = target;
+    }
+
+    pub(crate) fn register_plugin_child(&self, id: NodeId, child: Arc<Host>) {
+        self.plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, child);
+    }
+
+    pub(crate) fn unregister_plugin_child(&self, id: NodeId) {
+        self.plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
+    pub(crate) fn stop(self: &Arc<Self>) {
+        *self.answers.lock().expect("answers") = None;
+        let old = self.engine.lock().expect("engine").take();
+        if let Some(old) = old {
+            drop(old);
+            self.app_stopped();
+        }
+        *self.animation_queue.lock().expect("queue") = VecDeque::new();
+        self.keymap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.ui.lock().expect("ui").reset();
+        self.gpu_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.components
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_app_state();
+    }
+
+    pub(crate) fn load_with_config(self: &Arc<Self>, config: EngineConfig) {
+        *self.access.lock().expect("access") = Arc::new(
+            Policy {
+                granted: Some(nsh_engine::Capabilities::default()),
+                ..Policy::default()
+            }
+            .access(),
+        );
+        self.stop();
+        *self.flattener.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        let web_generation = self.web_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let density = self.density.clone();
+        let tokens = self.host_tokens.lock().expect("tokens").clone();
+        let fonts = self.fonts.lock().expect("fonts").clone();
+        let sink = Sink(self.clone(), web_generation);
+        let setup = move |control: &EngineControl| {
+            if tokens.is_some() {
+                control.set_tokens(tokens);
+            }
+            for font in fonts {
+                control.register_font(font);
+            }
+        };
+        match Engine::start_with(
+            config,
+            move || AndroidTextEngine::new(density.clone()),
+            sink,
+            setup,
+        ) {
+            Ok(engine) => {
+                *self.image_cache.lock().expect("image cache") = engine.image_cache();
+                *self.answers.lock().expect("answers") = Some(engine.control());
+                *self.engine.lock().expect("engine") = Some(engine);
+            }
+            Err(err) => {
+                let message = format!("failed to start the plugin engine: {err}");
+                log::error!("{message}");
+                if let Some((control, id)) = self
+                    .plugin_error_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    control.dispatch_event(id, EventKind::Error, EventPayload::Error { message });
+                }
+            }
         }
     }
 
@@ -302,8 +445,9 @@ impl Host {
         // the links that came before are the app's address when its code
         // first runs.
         let tokens = self.host_tokens.lock().expect("tokens").clone();
-        let links = std::mem::take(&mut *self.url_schemes.lock().expect("links"));
+        let early = std::mem::take(&mut *self.early_events.lock().expect("early events"));
         let fonts = self.fonts.lock().expect("fonts").clone();
+        let monitor = self.perf_monitor();
         let components_host = Arc::clone(self);
         let setup = move |control: &EngineControl| {
             components_host
@@ -317,8 +461,11 @@ impl Host {
             for font in fonts {
                 control.register_font(font);
             }
-            for payload in links {
-                control.dispatch_event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload);
+            if monitor.is_some() {
+                control.set_perf_monitor(monitor);
+            }
+            for (kind, payload) in early {
+                control.dispatch_event(nsh_core::ROOT_ID, kind, payload);
             }
         };
         match Engine::start_with(
@@ -538,6 +685,10 @@ impl MountSink for Sink {
                         let array = env.byte_array_from_slice(bytes.bytes())?;
                         env.set_object_array_element(&objects, i as i32, array)?;
                     }
+                    Obj::RawBytes(bytes) => {
+                        let array = env.byte_array_from_slice(bytes)?;
+                        env.set_object_array_element(&objects, i as i32, array)?;
+                    }
                     Obj::Layout(layout) => {
                         env.set_object_array_element(&objects, i as i32, layout.as_obj())?;
                     }
@@ -605,6 +756,22 @@ impl MountSink for Sink {
     }
 
     fn report_error(&self, message: &str) {
+        if let Some((control, id)) = self
+            .0
+            .plugin_error_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            control.dispatch_event(
+                id,
+                EventKind::Error,
+                EventPayload::Error {
+                    message: message.to_owned(),
+                },
+            );
+            return;
+        }
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.0.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.error(message);
@@ -721,6 +888,13 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
     let mut ui = UiAnimation::default();
     ui.gpu.set_view(view.clone());
+    #[cfg(feature = "shader")]
+    {
+        let vulkan_guard =
+            crate::vulkan_guard::init(&mut env, view.as_obj(), support_dir.as_deref());
+        ui.shaders.set_vulkan_guard(vulkan_guard.clone());
+        ui.gpu.set_vulkan_guard(vulkan_guard);
+    }
     let host = Arc::new(Host {
         view,
         density: Density::new(density),
@@ -759,7 +933,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         storage: Mutex::new(None),
         access: Mutex::new(Arc::default()),
         host_tokens: Mutex::new(None),
-        url_schemes: Mutex::default(),
+        early_events: Mutex::default(),
         fonts: Mutex::new(Vec::new()),
         inline_images: Mutex::default(),
         flattener: Arc::default(),
@@ -769,6 +943,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         host: nsh_engine::HostChannel::new(),
         components: Mutex::new(crate::component::HostComponents::new()),
         keymap: Mutex::default(),
+        fps: Mutex::new(None),
+        plugin_children: Mutex::default(),
+        plugin_error_target: Mutex::new(None),
         #[cfg(feature = "dev")]
         dev: Mutex::new(None),
         #[cfg(feature = "dev")]
@@ -860,6 +1037,31 @@ extern "system" fn Java_com_longbridge_nsh_Native_setContentCulling(
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     host.set_content_culling(enabled != 0);
+}
+
+/// Whether loaded apps may claim an OS `MediaSession` and its playback
+/// notification (`NshView.setMediaSessionEnabled`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_setMediaSession(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let enabled = enabled != 0;
+    let environment = {
+        let mut env = host.environment.lock().expect("environment");
+        if env.media_session == enabled {
+            return;
+        }
+        env.media_session = enabled;
+        *env
+    };
+    if let Some(control) = host.control() {
+        control.set_environment(environment);
+    }
 }
 
 /// The directory the storage of the apps loaded next is kept in (null: each
@@ -1314,6 +1516,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     let host = unsafe { Box::from_raw(handle as *mut Arc<Host>) };
     #[cfg(feature = "dev")]
     drop(host.dev.lock().expect("dev").take());
+    let children: Vec<Arc<Host>> = host
+        .plugin_children
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, child)| child)
+        .collect();
+    for child in children {
+        child.stop();
+    }
     *host.answers.lock().expect("answers") = None;
     drop(host.engine.lock().expect("engine").take());
     // The surface's pixel buffers go with it.
@@ -1508,7 +1720,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
-/// `accent`: the dynamic colors' primary in light and in dark (ARGB), null
+/// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
 /// before Android 12.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_environment(
@@ -1521,11 +1733,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     time_zone: JString<'_>,
     languages: JString<'_>,
     regional: JString<'_>,
+    short_date: JString<'_>,
     accent: jni::objects::JIntArray<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 18];
+    let mut v = [0f32; 19];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1571,6 +1784,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     })
     .expensive(v[16] != 0.0)
     .constrained(v[17] != 0.0);
+    // `NshView.setUiScale` (the engine holds it to its range).
+    environment.ui_scale = v[18];
     if let Ok(tag) = env.get_string(&locale) {
         environment.locale = Locale::parse(&String::from(tag)).unwrap_or_default();
     }
@@ -1597,6 +1812,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
         settings.first_day_of_week = preferences.first_day_of_week;
         settings.measurement_system = preferences.measurement_system;
         settings.temperature_unit = preferences.temperature_unit;
+        settings.short_date_pattern = preferences.short_date_pattern;
+    }
+    // The user's short date format over the region's.
+    if let Some(pattern) = env
+        .get_string(&short_date)
+        .ok()
+        .and_then(|p| DatePattern::parse(&String::from(p)))
+    {
+        settings.short_date_pattern = pattern;
     }
     environment.color_scheme = if dark != 0 {
         ColorScheme::Dark
@@ -1624,6 +1848,21 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
         control.set_environment(environment);
         if remount {
             control.remount();
+        }
+    }
+    let children: Vec<Arc<Host>> = host
+        .plugin_children
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for child in children {
+        let size = *child.viewport.lock().expect("viewport");
+        let child_env = crate::plugin_surface::child_environment(environment, size);
+        *child.environment.lock().expect("environment") = child_env;
+        if let Some(control) = child.control() {
+            control.set_environment(child_env);
         }
     }
 }
@@ -2231,6 +2470,9 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "error" => "error",
         "text" => "text",
         "dragging" => "dragging",
+        // `ApplicationOpenText`'s subject (`nsh-core`'s
+        // `share_text::SUBJECT`).
+        "subject" => "subject",
         "has" => "has",
         // `Mounter.backProgress`'s steps (`BackProgressEvent::from_payload`).
         "phase" => "phase",
@@ -2402,15 +2644,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
     }
     match host.control() {
         Some(control) => control.dispatch_event(id as NodeId, kind, payload),
-        // A link before the app runs (the launch intent's): the engine
-        // that starts next applies it.
-        None if kind == EventKind::UrlScheme => {
-            let mut links = host.url_schemes.lock().expect("links");
-            // As many as the core keeps for a listener, the oldest dropped.
-            if links.len() == nsh_core::url_scheme::MAX_PENDING {
-                links.remove(0);
+        // A link or a share before the app runs (the launch intent's): the
+        // engine that starts next applies it.
+        None if matches!(kind, EventKind::UrlScheme | EventKind::ShareText) => {
+            let mut early = host.early_events.lock().expect("early events");
+            // As many of each kind as the core keeps for a listener, the
+            // oldest of that kind dropped: links never push out a share.
+            let max = match kind {
+                EventKind::ShareText => nsh_core::share_text::MAX_PENDING,
+                _ => nsh_core::url_scheme::MAX_PENDING,
+            };
+            if early.iter().filter(|(k, _)| *k == kind).count() == max
+                && let Some(oldest) = early.iter().position(|(k, _)| *k == kind)
+            {
+                early.remove(oldest);
             }
-            links.push(payload);
+            early.push((kind, payload));
         }
         None => {}
     }
@@ -2450,6 +2699,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_afterBatch(
     handle: jlong,
     seq: jlong,
 ) -> jfloatArray {
+    // The view can be destroyed during its own batch (a command closes the
+    // page synchronously); there is nothing left to bind.
+    if handle == 0 {
+        return floats(&env, &[]);
+    }
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut items = Vec::new();
@@ -2524,6 +2778,92 @@ extern "system" fn Java_com_longbridge_nsh_Native_runMainThreadTasks(
         // A module's UI-thread function: this surface is current while it
         // runs (`crate::native_view`, `crate::presenting_activity`).
         crate::presenting::run_for(host.view.clone(), host.flattener.clone(), || task.run());
+    }
+}
+
+/// Whether `NSH_FPS` asks for the performance monitor at launch
+/// (`nsh_engine::perf::enabled_by_env`): `nsh run --fps` and `nsh test
+/// --fps` set it with an `nsh.env.NSH_FPS` extra.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfMonitorAtLaunch(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) -> jboolean {
+    nsh_engine::perf::enabled_by_env().into()
+}
+
+/// Starts or stops the performance monitor (`NshView.setMeasuring`, UI
+/// thread): the running engine records its commits in it, and Java times
+/// the UI thread's work and closes its frames while it runs.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfMonitor(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    on: jboolean,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let monitor = {
+        let mut fps = host.fps.lock().unwrap_or_else(|e| e.into_inner());
+        match (on != 0, fps.is_some()) {
+            (true, false) => {
+                let started = crate::fps::Fps::new();
+                let monitor = started.monitor.clone();
+                *fps = Some(started);
+                Some(monitor)
+            }
+            (false, true) => {
+                *fps = None;
+                None
+            }
+            _ => return,
+        }
+    };
+    if let Some(control) = host.control() {
+        control.set_perf_monitor(monitor);
+    }
+}
+
+/// The UI thread spent `nanos` on `kind` of work (`NshView.PERF_*`) while
+/// the performance monitor runs; `changed`: what the screen shows changed.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfWork(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    kind: jint,
+    nanos: jlong,
+    changed: jboolean,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(work) = crate::fps::Work::from_java(kind) else {
+        return;
+    };
+    if let Some(fps) = &mut *host.fps.lock().unwrap_or_else(|e| e.into_inner()) {
+        fps.worked(
+            work,
+            std::time::Duration::from_nanos(nanos.max(0) as u64),
+            changed != 0,
+        );
+    }
+}
+
+/// The display refreshed while the performance monitor runs (its own
+/// `Choreographer` frame callback); `period_nanos`: the display's refresh
+/// period.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfVsync(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    period_nanos: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    if let Some(fps) = &mut *host.fps.lock().unwrap_or_else(|e| e.into_inner()) {
+        fps.refreshed(std::time::Duration::from_nanos(period_nanos.max(0) as u64));
     }
 }
 
@@ -2780,11 +3120,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderTransition(
     handle: jlong,
     id: jint,
     ms: jfloat,
+    reverse: jboolean,
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut ui = host.ui.lock().expect("ui");
     let duration = std::time::Duration::from_secs_f32(ms.max(0.0) / 1000.0);
+    if reverse != 0 {
+        return ui.shaders.reverse_transition(id as u32).into();
+    }
     ui.shaders.start_transition(id as u32, duration).into()
 }
 
@@ -2949,6 +3293,23 @@ extern "system" fn Java_com_longbridge_nsh_Native_zoom(
     let host = unsafe { host(handle) };
     if let Some(control) = host.control() {
         control.zoom(id as NodeId, scale);
+    }
+}
+
+/// The stack popped page `id` itself and moved its heroes back into their
+/// sources (`HeroFlight`): sent before the page's `Dismiss`, on the same
+/// queue, so taking the page out moves none of them again.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_heroesReturned(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    if let Some(control) = host.control() {
+        control.heroes_returned(id as NodeId);
     }
 }
 

@@ -220,3 +220,43 @@ pub(crate) extern "C" fn nsh_browser_test_video_load_event() -> u32 {
     .unwrap()
     .into_raw()
 }
+
+/// Drains queued DOM ops for browser-host tests, returning `remove`, `release`,
+/// and `listened` ops in emission order so tests can assert deterministic cleanup.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_take_ops() -> u32 {
+    use nsh_core::Op;
+
+    use super::values::Value;
+    let ops = super::REACTIVE.with(|slot| {
+        let runtime = slot.borrow();
+        let Some(runtime) = runtime.as_ref() else {
+            return Vec::new();
+        };
+        runtime.dom.flush_releases();
+        std::mem::take(&mut *runtime.bindings.ops.borrow_mut())
+    });
+    let mut entries = Vec::new();
+    for op in ops {
+        let entry = match op {
+            Op::Remove { parent, child } => Value::array([
+                Value::string("remove").unwrap(),
+                Value::number(parent.into()),
+                Value::number(child.into()),
+            ])
+            .unwrap(),
+            Op::Release { id } => {
+                Value::array([Value::string("release").unwrap(), Value::number(id.into())]).unwrap()
+            }
+            Op::SetListened { host, listened } => Value::array([
+                Value::string("listened").unwrap(),
+                Value::number(host.into()),
+                Value(if listened { 3 } else { 2 }),
+            ])
+            .unwrap(),
+            _ => continue,
+        };
+        entries.push(entry);
+    }
+    Value::array(entries).unwrap().into_raw()
+}

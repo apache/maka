@@ -82,6 +82,42 @@ fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
         .unwrap();
 }
 
+/// The hit slop the platforms last got for the code block action
+/// Export, with the app on `os`.
+fn code_action_slop(os: nsh_core::platform::Os) -> nsh_core::EdgeInsets {
+    let seen: Arc<Mutex<Vec<nsh_core::MountItem>>> = Arc::default();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<AnnotatedCode>());
+    config.environment.os = os;
+    let mut app = Headless::start(config).unwrap();
+    let log = seen.clone();
+    app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+        log.lock().unwrap().extend(batch.items.iter().cloned());
+    });
+    app.wait_for("prefix 日本語 suffix").unwrap();
+    let id = app
+        .screen()
+        .press_target("label:Export >> nth=0")
+        .unwrap()
+        .expect("the action is pressable");
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|item| match item {
+            nsh_core::MountItem::ViewProps { id: of, props } if *of == id => Some(props.hit_slop),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_code_block_action_presses_past_its_24_point_frame() {
+    use nsh_core::{EdgeInsets, platform::Os};
+    // 24 x 24 drawn: 28 x 28 for a pointer, 44 x 44 on touch.
+    assert_eq!(code_action_slop(Os::MacOs), EdgeInsets::all(px(2.0)));
+    assert_eq!(code_action_slop(Os::Ios), EdgeInsets::all(px(10.0)));
+}
+
 #[test]
 fn code_content_that_does_not_spell_the_code_is_ignored() {
     let mut app = Headless::start(EngineConfig::new(
@@ -848,30 +884,110 @@ fn an_apps_image_on_its_own_is_at_most_as_wide_as_the_text() {
     assert_eq!(inline.size.height, px(10.0), "{inline:?}");
 }
 
+/// A named control as mounted for the platform, including its press handler.
+fn image_control(
+    batch: &nsh_core::MountBatch,
+    label: &str,
+    role: AccessibilityRole,
+) -> nsh_core::NodeId {
+    let (id, props) = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.label.as_deref() == Some(label) =>
+            {
+                Some((*id, props))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing label: {label}"));
+    assert_eq!(props.accessibility.role, role, "{label}");
+    assert_ne!(props.accessibility.accessible, Some(false), "{label}");
+    assert!(!props.accessibility.hidden);
+    assert!(props.focus_stop(true));
+    assert!(batch.items.iter().any(|item| matches!(item,
+        MountItem::Events { id: target, events } if *target == id && events.contains(EventKind::Press)
+    )));
+    id
+}
+
 #[test]
-fn custom_image_labels_do_not_group_the_renderers_controls() {
+fn plain_custom_images_keep_their_image_buttons_and_links() {
     let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(800.0)));
     core.mount_root(&nsh_core::element::Root::of::<WideCustomImages>());
     let batch = core.commit().expect("initial batch");
-    let wrapper = |label: &str| {
-        batch
-            .items
-            .iter()
-            .find_map(|item| match item {
-                MountItem::ViewProps { props, .. }
-                    if props.accessibility.label.as_deref() == Some(label) =>
-                {
-                    Some(&props.accessibility)
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing image label: {label}"))
-    };
-    for label in ["Alone", "Inline"] {
-        assert_eq!(wrapper(label).accessible, Some(false), "{label}");
-    }
-    assert_eq!(wrapper("Linked").role, AccessibilityRole::Link);
-    assert_ne!(wrapper("Linked").accessible, Some(false));
+    image_control(&batch, "Alone", AccessibilityRole::ImageButton);
+    image_control(&batch, "Inline", AccessibilityRole::ImageButton);
+    image_control(&batch, "Linked", AccessibilityRole::Link);
+}
+
+/// A press on a plain picture reveals the renderer's own control.
+#[component]
+fn ImageWithControls() -> impl IntoElement {
+    use nsh_base::{TextViewImageContext, text_view::Image};
+
+    let controls = signal(false);
+    text_view()
+        .markdown("![Photo](https://example.com/photo.png)")
+        .on_image_press(move |image: &Image| {
+            assert_eq!(image.alt, "Photo");
+            controls.set(true);
+        })
+        .render_image(
+            move |InContext(image, _): &InContext<Image, TextViewImageContext>| {
+                view()
+                    .child(
+                        nsh_core::element::image(image.src.clone())
+                            .w(px(80.))
+                            .h(px(60.)),
+                    )
+                    .child(when(controls, move || {
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label("Close")
+                            .on_press(move |_: &PressEvent| controls.set(false))
+                            .child(text("Close"))
+                    }))
+            },
+        )
+}
+
+#[test]
+fn custom_image_labels_do_not_group_the_renderers_controls() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<ImageWithControls>());
+    let batch = core.commit().expect("plain image");
+    let wrapper = image_control(&batch, "Photo", AccessibilityRole::ImageButton);
+    assert!(core.component_event(wrapper, EventKind::Press, &EventPayload::None));
+
+    let batch = core.commit().expect("ImagePress revealed the control");
+    let close = image_control(&batch, "Close", AccessibilityRole::Button);
+    assert_ne!(wrapper, close);
+    let props = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == wrapper => Some(props),
+            _ => None,
+        })
+        .expect("the wrapper yielded to its control");
+    assert_eq!(props.accessibility.role, AccessibilityRole::None);
+    assert_eq!(props.accessibility.label, None);
+    assert_eq!(props.accessibility.accessible, Some(false));
+    assert!(!props.accessibility.hidden);
+    assert!(!props.focus_stop(true));
+
+    assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
+    let batch = core.commit().expect("the plain image is a button again");
+    assert!(batch.items.iter().any(|item| matches!(item,
+        MountItem::ViewProps { id, props } if *id == wrapper
+            && props.accessibility.role == AccessibilityRole::ImageButton
+            && props.accessibility.label.as_deref() == Some("Photo")
+            && props.accessibility.accessible != Some(false)
+            && props.focus_stop(true)
+    )));
 }
 
 #[test]
@@ -2004,6 +2120,81 @@ fn a_pressed_task_box_reports_its_place_in_the_document_and_the_state_asked_for(
     app.press("label:first").unwrap();
     app.wait_for("Pressed: 1:false 2:true 4:true 3:false 3:false 0:true")
         .unwrap();
+}
+
+#[component]
+fn ToggleableTasksAndDetails() -> impl IntoElement {
+    let markdown = signal(SharedString::from(
+        "- [ ] Ship fix\n  - [ ] Nested step\n\n<details><summary>More</summary>\n\nhidden\n</details>",
+    ));
+    let status = signal(String::from("idle"));
+    view()
+        .flex_col()
+        .child(
+            text_view()
+                .markdown(move || Some(markdown.get()))
+                .on_task_press(move |event: &TextViewTaskPressEvent| {
+                    let mut lines: Vec<String> = markdown
+                        .get_untracked()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                    if let Some(line) = lines.get_mut(event.index as usize) {
+                        *line = line.replacen(
+                            if event.checked { "[ ]" } else { "[x]" },
+                            if event.checked { "[x]" } else { "[ ]" },
+                            1,
+                        );
+                    }
+                    markdown.set(lines.join("\n").into());
+                    status.set(format!("task:{}:{}", event.index, event.checked));
+                }),
+        )
+        .child(
+            view()
+                .test_id("open-details")
+                .h(px(24.0))
+                .on_press(move || {
+                    let next = markdown
+                        .get_untracked()
+                        .replace("<details>", "<details open>");
+                    markdown.set(next.into());
+                    status.set("details-opened".into());
+                }),
+        )
+        .child(text(move || status.get()))
+}
+
+#[test]
+fn toggling_plain_markdown_task_updates_body_style_and_details_open() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        ToggleableTasksAndDetails,
+    >()))
+    .unwrap();
+    app.wait_for("Ship fix").unwrap();
+    let ship_before = app.screen().span_style("text:Ship fix").unwrap();
+    let nested_before = app.screen().span_style("text:Nested step").unwrap();
+    assert!(!ship_before.decoration.line_through);
+    assert!(!nested_before.decoration.line_through);
+    assert!(!app.screen().shows("hidden"));
+
+    app.press("label:Ship fix").unwrap();
+    app.wait_for("text:task:0:true").unwrap();
+    let ship_checked = app.screen().span_style("text:Ship fix").unwrap();
+    let nested_while_checked = app.screen().span_style("text:Nested step").unwrap();
+    assert!(ship_checked.decoration.line_through);
+    assert_ne!(ship_checked.color, ship_before.color);
+    assert!(!nested_while_checked.decoration.line_through);
+    assert_eq!(nested_while_checked.color, nested_before.color);
+
+    app.press("label:Ship fix").unwrap();
+    app.wait_for("text:task:0:false").unwrap();
+    let ship_unchecked = app.screen().span_style("text:Ship fix").unwrap();
+    assert!(!ship_unchecked.decoration.line_through);
+    assert_eq!(ship_unchecked.color, ship_before.color);
+
+    app.press("id:open-details").unwrap();
+    app.wait_for("hidden").unwrap();
 }
 
 /// A numbered list with a bulleted one nested in its second item.
@@ -4932,4 +5123,250 @@ fn a_list_marker_sits_in_the_indent_on_the_leading_side_of_a_local_rtl_layout() 
             }
         }
     }
+}
+
+#[test]
+fn a_table_at_its_column_floor_sum_does_not_overflow_its_inner_scroll_view() {
+    use std::collections::HashMap;
+
+    use nsh_base::text_view::MarkdownOptions;
+    use nsh_core::NodeId;
+
+    // 9 columns whose estimated floors are [6.2, 7.2, 5.0 * 6, 4.0] = 47.4 rem.
+    const FLOOR_REMS: f32 = 47.4;
+    const TABLE_MD: &str = "\
+| 代码 | 名称 | 最新价 | 涨跌幅 | 买一价 | 买一量 | 卖一价 | 卖一量 | 点差 |
+|---|---|---|---|---|---|---|---|---|
+| 700.HK | 腾讯控股 | 512.4 | +1.2% | 512.2 | 1,200 | 512.4 | 900 | 0.2 |
+| 9988.HK | 阿里巴巴-W | 88.6 | -0.4% | 88.5 | 8,000 | 88.6 | 6,500 | 0.1 |";
+
+    #[derive(Clone, PartialEq, Props)]
+    struct TableHostProps {
+        width: f32,
+        streaming: bool,
+    }
+
+    #[component]
+    fn TableHost(props: TableHostProps) -> impl IntoElement {
+        view()
+            .w(px(props.width))
+            .child(text_view().markdown(TABLE_MD).options(MarkdownOptions {
+                streaming: props.streaming,
+                ..Default::default()
+            }))
+    }
+
+    // Check both settled and streaming tables at exact floor-sum width (with
+    // both integer and fractional DPRs, where 1 pt left borders snap to device
+    // pixels) and narrower than the floor sum (where the inner scroll view must
+    // still overflow to scroll horizontally).
+    for (streaming, dpr) in [(false, 1.0_f32), (false, 2.625), (true, 2.625)] {
+        let mut config =
+            EngineConfig::new(nsh_testing::windowed_root_with::<TableHost>(move || {
+                TableHostProps {
+                    width: FLOOR_REMS * 16.0,
+                    streaming,
+                }
+            }));
+        config.environment.pixel_ratio = dpr;
+        let frames = Arc::new(Mutex::new(HashMap::<NodeId, Bounds<Points>>::new()));
+        let contents = Arc::new(Mutex::new(HashMap::<NodeId, Size<Points>>::new()));
+        let mut app = Headless::start(config).unwrap();
+        let (frames_in, contents_in) = (frames.clone(), contents.clone());
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                match item {
+                    MountItem::Frame { id, frame } => {
+                        frames_in.lock().unwrap().insert(*id, *frame);
+                    }
+                    MountItem::ScrollContent { id, size } => {
+                        contents_in.lock().unwrap().insert(*id, *size);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("text:700.HK").unwrap();
+        let frames = frames.lock().unwrap();
+        let contents = contents.lock().unwrap();
+        let (&scroll_id, &content) = contents
+            .iter()
+            .find(|(_, size)| size.width.0 > 500.0)
+            .expect("table scroll view mounts a content size");
+        let frame = frames[&scroll_id];
+        assert!(
+            content.width.0 <= frame.size.width.0 + 0.01,
+            "streaming={streaming} dpr={dpr}: inner table scroll overflowed its floor-sum viewport: content={} frame={}",
+            content.width.0,
+            frame.size.width.0
+        );
+    }
+
+    // Narrower than the floor sum: the table still overflows to scroll horizontally.
+    let config = EngineConfig::new(nsh_testing::windowed_root_with::<TableHost>(|| {
+        TableHostProps {
+            width: 380.0,
+            streaming: false,
+        }
+    }));
+    let frames = Arc::new(Mutex::new(HashMap::<NodeId, Bounds<Points>>::new()));
+    let contents = Arc::new(Mutex::new(HashMap::<NodeId, Size<Points>>::new()));
+    let mut app = Headless::start(config).unwrap();
+    let (frames_in, contents_in) = (frames.clone(), contents.clone());
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::Frame { id, frame } => {
+                    frames_in.lock().unwrap().insert(*id, *frame);
+                }
+                MountItem::ScrollContent { id, size } => {
+                    contents_in.lock().unwrap().insert(*id, *size);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("text:700.HK").unwrap();
+    let frames = frames.lock().unwrap();
+    let contents = contents.lock().unwrap();
+    let (&scroll_id, &content) = contents
+        .iter()
+        .find(|(_, size)| size.width.0 > 500.0)
+        .expect("narrow table scroll view mounts a content size");
+    let frame = frames[&scroll_id];
+    assert!(
+        content.width.0 >= FLOOR_REMS * 16.0 - 1.0 && content.width.0 > frame.size.width.0 + 100.0,
+        "narrow table must still overflow to scroll: content={} frame={}",
+        content.width.0,
+        frame.size.width.0
+    );
+}
+
+#[test]
+fn ordered_list_indent_expands_for_multi_digit_markers() {
+    use nsh_core::ListContentStyle;
+
+    const MD: &str = "Heading anchor\n\n- Bullet item\n\n### One\n1. Single digit\n\n### Two\n12. Twelve item\n13. Thirteen item\n\n### Three\n100. Hundred item\n\n### Four\n1000. Thousand item";
+
+    #[component]
+    fn MultiDigitLists() -> impl IntoElement {
+        scroll()
+            .flex_1()
+            .h(px(600.0))
+            .w(px(360.0))
+            .child(text_view().markdown(MD).content_style(ListContentStyle {
+                row_gap: px(12.0),
+                ..ListContentStyle::default()
+            }))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<MultiDigitLists>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Thousand item").unwrap();
+
+    let bounds =
+        |app: &mut Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let origin_x = bounds(&mut app, "text:Heading anchor").left().0;
+    let bullet_x = bounds(&mut app, "text:Bullet item").left().0 - origin_x;
+    let one_x = bounds(&mut app, "text:Single digit").left().0 - origin_x;
+    let twelve_x = bounds(&mut app, "text:Twelve item").left().0 - origin_x;
+    let thirteen_x = bounds(&mut app, "text:Thirteen item").left().0 - origin_x;
+    let hundred_x = bounds(&mut app, "text:Hundred item").left().0 - origin_x;
+    let thousand_x = bounds(&mut app, "text:Thousand item").left().0 - origin_x;
+
+    assert!((bullet_x - 21.0).abs() <= 1.0, "bullet indent: {bullet_x}");
+    assert!((one_x - 21.0).abs() <= 1.0, "1-digit indent: {one_x}");
+    assert!((twelve_x - 31.5).abs() <= 1.0, "2-digit indent: {twelve_x}");
+    assert!(
+        (thirteen_x - twelve_x).abs() <= 0.5,
+        "items in same list stay aligned: {twelve_x} vs {thirteen_x}"
+    );
+    assert!(
+        (hundred_x - 42.0).abs() <= 1.0,
+        "3-digit indent: {hundred_x}"
+    );
+    assert!(
+        (thousand_x - 52.5).abs() <= 1.0,
+        "4-digit indent: {thousand_x}"
+    );
+
+    let marker_1000 = bounds(&mut app, "text:1000.");
+    assert!(
+        marker_1000.size.width.0 >= 52.0,
+        "4-digit marker box widens to avoid wrapping: {marker_1000:?}"
+    );
+}
+
+#[test]
+fn streaming_ordered_list_widens_indent_when_crossing_ten_items() {
+    use nsh_base::text_view::MarkdownOptions;
+    use nsh_core::ListContentStyle;
+
+    #[component]
+    fn StreamingOrderedList() -> impl IntoElement {
+        let md = signal(SharedString::from(
+            "Anchor\n\n1. Alpha\n2. Bravo\n3. Charlie\n4. Delta\n5. Echo\n6. Foxtrot\n7. Golf\n8. Hotel\n9. India",
+        ));
+        view().flex_col().w(px(360.0)).h(px(600.0)).children([
+            view()
+                .test_id("grow-list")
+                .on_press(move || {
+                    md.set(SharedString::from(
+                        "Anchor\n\n1. Alpha\n2. Bravo\n3. Charlie\n4. Delta\n5. Echo\n6. Foxtrot\n7. Golf\n8. Hotel\n9. India\n10. Juliet\n11. Kilo",
+                    ));
+                })
+                .child(text("grow"))
+                .into_element(),
+            scroll()
+                .flex_1()
+                .child(
+                    text_view()
+                        .markdown(move || Some(md.get()))
+                        .options(MarkdownOptions {
+                            streaming: true,
+                            ..Default::default()
+                        })
+                        .content_style(ListContentStyle {
+                            row_gap: px(12.0),
+                            ..ListContentStyle::default()
+                        }),
+                )
+                .into_element(),
+        ])
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<StreamingOrderedList>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:India").unwrap();
+
+    let bounds =
+        |app: &mut Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let origin_x = bounds(&mut app, "text:Anchor").left().0;
+    let alpha_before = bounds(&mut app, "text:Alpha").left().0 - origin_x;
+    assert!(
+        (alpha_before - 21.0).abs() <= 1.0,
+        "9-item streaming list keeps 1-digit indent: {alpha_before}"
+    );
+
+    app.press("id:grow-list").unwrap();
+    app.wait_for("text:Kilo").unwrap();
+
+    let alpha_after = bounds(&mut app, "text:Alpha").left().0 - origin_x;
+    let juliet = bounds(&mut app, "text:Juliet").left().0 - origin_x;
+    assert!(
+        (alpha_after - 31.5).abs() <= 1.0,
+        "earlier cached item widens reactively to 2-digit indent: {alpha_after}"
+    );
+    assert!(
+        (juliet - 31.5).abs() <= 1.0,
+        "10th item uses 2-digit indent: {juliet}"
+    );
+    assert!(
+        (alpha_after - juliet).abs() <= 0.5,
+        "all items stay aligned after streaming past 9: {alpha_after} vs {juliet}"
+    );
 }

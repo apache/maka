@@ -25,6 +25,7 @@ import 'nsh';
 
 declare module 'nsh' {
   interface InputRef {
+    command(name: 'captureTextFromCamera'): void;
     command(name: 'appendParagraph', text: string): void;
   }
 }
@@ -40,18 +41,16 @@ declare module 'maka/host' {
   }
   export const iosAttachments: {
     pickMedia(camera: boolean, limit: number): Promise<MediaPick[]>;
-    playback(
-      blobUrl: string,
-      mimeType: string,
-    ): Promise<{ readonly path: string; dispose(): void }>;
     documentPreview(
       mimeType: string,
       name: string,
     ): {
-      present(blobUrl: string): Promise<void>;
+      present(blobUrl: string): Promise<File | null>;
       dispose(): void;
     } | null;
     share(blobUrl: string, name: string): Promise<void>;
+    scanTextAvailable(): Promise<boolean>;
+    liveText(image: import('nsh').ViewRef): void;
     scanAvailable(): Promise<boolean>;
     scanDocument(): Promise<File | null>;
     cancelScan(): void;

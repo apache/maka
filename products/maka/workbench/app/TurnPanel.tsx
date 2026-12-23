@@ -44,9 +44,11 @@ import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
 import {
   canonicalCallForTool,
+  groupHasAgentMessages,
   groupLatestToolPresentation,
   groupThought,
   resolveActiveGroupTitle,
+  shouldSuppressRedundantWorkingGroup,
   turnOutcome,
   turnThought,
 } from './processGroups';
@@ -55,6 +57,7 @@ import {
   captionTextStyle,
   controlStyle,
   animateDisclosure,
+  DISCLOSURE_LEADING_SLOT,
   Disclosure,
   DisclosureChevron,
   disclosureContentInset,
@@ -80,8 +83,8 @@ import { cardFamily, type ToolFamily } from './toolCards';
 // On the desktop a group sits close under the turn's summary, so the two read
 // as one block, and the reply below starts about a paragraph's gap away.
 const panelStyle = {
-  marginTop: platform.idiom === 'terminal' ? 8 : 4,
-  marginBottom: platform.idiom === 'terminal' ? 8 : 12,
+  marginTop: platform.idiom === 'terminal' ? 8 : 0,
+  marginBottom: 8,
   gap: 8,
   padding: 0,
   borderWidth: 0,
@@ -228,6 +231,8 @@ export function TurnSummary(props: {
   doing?: () => string | null;
   /** The turn at work waits for the user: its header says so even with its work open. */
   waiting?: () => boolean;
+  /** Live interruption or transport fallback notice, shown whether work is open or folded. */
+  recovery?: () => string | null;
   loaderState?: () => AgentLoaderState;
   toggle(open: boolean): void;
   /** Folded work keeps its images in reach; open work shows them on each tool. */
@@ -302,7 +307,14 @@ export function TurnSummary(props: {
     }
     prevRunning = nowRunning;
   });
-  const renderTurnMark = () => <AgentLoader state={loaderState} onSettled={onMarkSettled} />;
+  const renderTurnMark = () => (
+    <AgentLoader
+      size={DISCLOSURE_LEADING_SLOT}
+      nudgeY={0}
+      state={loaderState}
+      onSettled={onMarkSettled}
+    />
+  );
   const activeTitle = computed(() =>
     props.waiting?.()
       ? tr('Waiting for your response')
@@ -311,6 +323,8 @@ export function TurnSummary(props: {
         : tr('Working…'),
   );
   const stableDoing = stableActivityTitle(activeTitle, () => marked() && !props.expanded(), 600);
+  const displayTitle = () =>
+    props.waiting?.() ? tr('Waiting for your response') : (props.recovery?.() ?? stableDoing());
   const elapsedLabel = () => {
     const time = elapsed(props.turn(), clock());
     return time !== null && time >= 1000 ? formatDuration(time) : null;
@@ -323,6 +337,9 @@ export function TurnSummary(props: {
         return time !== null && time >= 1000
           ? `${tr('Waiting for your response')} · ${formatDuration(time)}`
           : tr('Waiting for your response');
+      const recovery = props.recovery?.();
+      if (recovery)
+        return time !== null && time >= 1000 ? `${recovery} · ${formatDuration(time)}` : recovery;
       return time !== null && time >= 1000
         ? tr('Working for {duration}', { duration: formatDuration(time) })
         : tr('Working…');
@@ -383,7 +400,7 @@ export function TurnSummary(props: {
         label={tr('Turn work details')}
         open={props.expanded()}
         foldable={props.canFold()}
-        reserveChevron={false}
+        reserveChevron={platform.idiom !== 'terminal'}
         mark={marked() ? renderTurnMark : undefined}
         terminalInset={controlStyle().paddingHorizontal}
         onPress={inputAction(choose, {
@@ -429,7 +446,7 @@ export function TurnSummary(props: {
             style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}
           >
             <FadingText
-              text={stableDoing()}
+              text={displayTitle()}
               style={captionTextStyle}
               color={C.secondary}
               shimmer={loaderState() === 'thinking' || loaderState() === 'working'}
@@ -918,7 +935,7 @@ function RecommendationCard(props: {
         onPress={toggle}
       >
         <View
-          style={{ flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0, flexShrink: 1 }}
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 4, minWidth: 0, flexShrink: 1 }}
         >
           <Text
             style={[
@@ -945,13 +962,12 @@ function RecommendationCard(props: {
   );
 }
 
-export function TurnPanel(props: TurnPanelProps) {
-  const desktop = platform.idiom !== 'terminal';
-  // The group's latest thought, for as long as the group is at work and its
-  // steps are folded. It stays while a tool runs after it, and after its row is
-  // folded into the group's summary: a window that came and went with every
-  // thought would move the conversation each time.
-  const atWork = computed(() => {
+type GroupHeaderModel = ReturnType<typeof createGroupHeaderModel>;
+
+function createGroupHeaderModel(props: TurnPanelProps, desktop: boolean) {
+  const plugins = viewRuntimeContext();
+  const workingLabel = () => tr('Working…');
+  const active = computed(() => {
     const turn = props.turn();
     // A group is closed while its tool runs and at work all the same.
     return (
@@ -960,8 +976,53 @@ export function TurnPanel(props: TurnPanelProps) {
       (!props.group().closed || props.toolActivity() !== undefined)
     );
   });
+  const descriptiveCounts = computed(
+    () =>
+      (desktop ? activityVerbs(props.group(), props.row, plugins) : '') ||
+      activityCounts([props.group()], props.row) ||
+      (props.group().recommendations ? recommendationSummary(props.group().recommendations!) : ''),
+  );
+  const foldable = computed(
+    () =>
+      props.group().rowIds.length > 0 ||
+      props.group().workRowId !== undefined ||
+      props.group().recommendations !== undefined ||
+      (desktop && props.liveTools().length > 0),
+  );
+  const desiredTitle = computed(() => {
+    const counts = descriptiveCounts();
+    if (!active()) return counts || tr('Process');
+    return resolveActiveGroupTitle({
+      group: props.group(),
+      activity: props.activity(),
+      tool: props.toolActivity(),
+      row: props.row,
+      desktop,
+      fallbackTitle: desktop ? counts : undefined,
+      labels: {
+        waitingForUser: tr('Waiting for your response'),
+        waitingToRetry: tr('Waiting to retry'),
+        analyzing: tr('Analyzing the request'),
+        working: workingLabel(),
+        preparing: tr('Preparing tool'),
+        running: tr('Running tool'),
+        displayText,
+        activityTitle: (value) => activityTitle(value, plugins),
+      },
+    });
+  });
+  return { plugins, workingLabel, active, foldable, desiredTitle };
+}
+
+export function TurnPanel(props: TurnPanelProps) {
+  const desktop = platform.idiom !== 'terminal';
+  const header = createGroupHeaderModel(props, desktop);
+  // The group's latest thought, for as long as the group is at work and its
+  // steps are folded. It stays while a tool runs after it, and after its row is
+  // folded into the group's summary: a window that came and went with every
+  // thought would move the conversation each time.
   const thought = computed(() =>
-    props.state.open() || !atWork() ? null : groupThought(props.group(), props.row),
+    props.state.open() || !header.active() ? null : groupThought(props.group(), props.row),
   );
   // The rows under the window glide to their places when it comes and goes.
   const hasSteps = computed(
@@ -985,44 +1046,59 @@ export function TurnPanel(props: TurnPanelProps) {
     if (windowed() !== wasWindowed) animateDisclosure();
     wasWindowed = windowed();
   });
+  const suppressRedundantRow = computed(() =>
+    shouldSuppressRedundantWorkingGroup({
+      desktop,
+      active: header.active(),
+      open: props.state.open(),
+      hasThoughtPeek: windowed(),
+      hasLiveTools: props.liveTools().length > 0,
+      hasRecommendations: props.group().recommendations !== undefined,
+      foldable: header.foldable(),
+      title: header.desiredTitle(),
+      genericWorkingLabel: header.workingLabel(),
+    }),
+  );
   return (
-    <View style={desktop ? { ...panelStyle, gap: 0 } : panelStyle}>
-      <GroupHeader {...props} />
-      <If when={windowed()}>
-        <ThinkingPeek text={() => thought() ?? ''} />
-      </If>
-      <If when={props.state.open()}>
-        <View
-          style={
-            desktop
-              ? { marginLeft: 7, paddingLeft: 16, borderLeftWidth: 1, borderColor: C.line }
-              : {}
-          }
-        >
-          <If when={props.group().recommendations}>
-            <If
-              when={hasSteps()}
-              else={
-                <RecommendationDetails recommendations={() => props.group().recommendations!} />
-              }
-            >
-              <RecommendationCard
-                recommendations={() => props.group().recommendations!}
-                open={recommendationOpen}
-              />
+    <If when={!suppressRedundantRow()}>
+      <View style={desktop ? { ...panelStyle, gap: 0 } : panelStyle}>
+        <GroupHeader {...props} header={header} />
+        <If when={windowed()}>
+          <ThinkingPeek text={() => thought() ?? ''} />
+        </If>
+        <If when={props.state.open()}>
+          <View
+            style={
+              desktop
+                ? { marginLeft: 7, paddingLeft: 16, borderLeftWidth: 1, borderColor: C.line }
+                : {}
+            }
+          >
+            <If when={props.group().recommendations}>
+              <If
+                when={hasSteps()}
+                else={
+                  <RecommendationDetails recommendations={() => props.group().recommendations!} />
+                }
+              >
+                <RecommendationCard
+                  recommendations={() => props.group().recommendations!}
+                  open={recommendationOpen}
+                />
+              </If>
             </If>
-          </If>
-          <If when={props.group().rowIds.length > 0}>
-            <ActivityLog {...props} />
-          </If>
-          <If when={desktop}>
-            <Each of={props.liveTools()} key={(tool: ToolActivity) => tool.toolUseId}>
-              {(tool) => <LiveToolRow activity={tool} />}
-            </Each>
-          </If>
-        </View>
-      </If>
-    </View>
+            <If when={props.group().rowIds.length > 0}>
+              <ActivityLog {...props} />
+            </If>
+            <If when={desktop}>
+              <Each of={props.liveTools()} key={(tool: ToolActivity) => tool.toolUseId}>
+                {(tool) => <LiveToolRow activity={tool} />}
+              </Each>
+            </If>
+          </View>
+        </If>
+      </View>
+    </If>
   );
 }
 
@@ -1072,11 +1148,8 @@ function activityVerbs(
   return [...new Set(kinds.map((kind) => stepVerb(kind, plugins)))].join(tr(', '));
 }
 
-function GroupHeader(props: TurnPanelProps) {
-  const active = () =>
-    props.turn().active &&
-    turnOutcome(props.turn()) === null &&
-    (!props.group().closed || props.toolActivity() !== undefined);
+function GroupHeader(props: TurnPanelProps & { header: GroupHeaderModel }) {
+  const { active, desiredTitle, foldable, plugins } = props.header;
   const desktop = platform.idiom !== 'terminal';
   const clock = signal(Date.now());
   const hasDuration = computed(
@@ -1087,41 +1160,9 @@ function GroupHeader(props: TurnPanelProps) {
     const timer = setInterval(() => clock.set(Date.now()), 1000);
     cleanup(() => clearInterval(timer));
   });
-  const plugins = viewRuntimeContext();
-  const counts = () =>
-    (desktop ? activityVerbs(props.group(), props.row, plugins) : '') ||
-    activityCounts([props.group()], props.row) ||
-    (props.group().recommendations
-      ? recommendationSummary(props.group().recommendations!)
-      : tr('Process'));
-  const desiredTitle = computed(() => {
-    if (!active()) return counts();
-    return resolveActiveGroupTitle({
-      group: props.group(),
-      activity: props.activity(),
-      tool: props.toolActivity(),
-      row: props.row,
-      desktop,
-      labels: {
-        waitingForUser: tr('Waiting for your response'),
-        waitingToRetry: tr('Waiting to retry'),
-        analyzing: tr('Analyzing the request'),
-        working: tr('Working…'),
-        preparing: tr('Preparing tool'),
-        running: tr('Running tool'),
-        displayText,
-        activityTitle: (value) => activityTitle(value, plugins),
-      },
-    });
-  });
   // On the desktop a title stays long enough to be read: one that is replaced
   // sooner is never shown, so the row does not flicker through every state.
   const stableTitle = stableActivityTitle(desiredTitle, active, desktop ? 600 : 150);
-  const foldable = () =>
-    props.group().rowIds.length > 0 ||
-    props.group().workRowId !== undefined ||
-    props.group().recommendations !== undefined ||
-    (desktop && props.liveTools().length > 0);
   const choose = (action: { sessionId: string; key: string; open: boolean }) => {
     if (action.sessionId !== props.sessionId || action.key !== props.group().key || !foldable())
       return;
@@ -1150,6 +1191,9 @@ function GroupHeader(props: TurnPanelProps) {
     ) {
       return 'cpu';
     }
+    if (groupHasAgentMessages(props.group(), props.row)) {
+      return 'conversation';
+    }
     return undefined;
   };
   if (desktop)
@@ -1159,6 +1203,7 @@ function GroupHeader(props: TurnPanelProps) {
         open={props.state.open()}
         foldable={foldable()}
         icon={icon()}
+        iconOffsetY={icon() === 'conversation' ? 2 : undefined}
         leading="blank"
         onPress={inputAction(choose, {
           sessionId: props.sessionId,

@@ -187,6 +187,10 @@ enum ExistingDeployment {
 }
 
 impl Install {
+    pub(super) fn explicit_root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
     pub async fn run(self) -> Result<(), HostError> {
         let (deployment, _lease) = self.install(ExistingDeployment::RequireMatching).await?;
         println!("{}", serde_json::to_string(&deployment)?);
@@ -204,15 +208,12 @@ impl Install {
         if websocket.ip() != std::net::Ipv4Addr::LOCALHOST {
             return Err("managed Host listener must use 127.0.0.1".into());
         }
-        let root_path = match self.root {
-            Some(root) => root,
-            None => RootNamespaces::for_current_account()?
-                .ownership
-                .parent()
-                .ok_or("missing account data directory")?
-                .join("runtime-host-rust"),
-        };
+        let root_override = self.root;
         let (root, directory, lease) = tokio::task::spawn_blocking(move || {
+            let root_path = match root_override {
+                Some(root) => root,
+                None => crate::args::default_root_dir()?,
+            };
             let namespaces = RootNamespaces::for_current_account()?;
             let _launch = acquire_launch_lock(&root_path, &namespaces)?;
             root::initialize(&root_path, &namespaces)?;

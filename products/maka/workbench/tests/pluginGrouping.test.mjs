@@ -24,6 +24,7 @@ import {
   entryLabel,
   groupEnabledState,
   groupManagedInstances,
+  visibleDetailFieldSections,
 } from '../app/pluginGrouping.ts';
 
 function makeInstance(overrides) {
@@ -243,4 +244,27 @@ test('groups companion -host entry with existing UI instance without splitting l
   const standaloneHost = groupManagedInstances([literalHost]);
   assert.equal(standaloneHost.length, 1);
   assert.equal(standaloneHost[0].baseName, 'community-acme--my-host');
+});
+
+test('visibleDetailFieldSections omits empty root pages but preserves nested group pages', () => {
+  const emptyHost = { instance: makeInstance({ path: ['empty'] }), page: { fields: [] } };
+  const configuredHost = {
+    instance: makeInstance({ path: ['configured'] }),
+    page: { fields: [{ key: 'token' }] },
+  };
+
+  assert.deepEqual(visibleDetailFieldSections(null), []);
+  assert.deepEqual(visibleDetailFieldSections({ kind: 'group', pages: [emptyHost] }), []);
+  assert.deepEqual(
+    visibleDetailFieldSections({ kind: 'group', pages: [emptyHost, configuredHost] }),
+    [configuredHost],
+  );
+  assert.deepEqual(
+    visibleDetailFieldSections({
+      kind: 'nested',
+      instance: emptyHost.instance,
+      page: emptyHost.page,
+    }),
+    [emptyHost],
+  );
 });

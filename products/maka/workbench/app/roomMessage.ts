@@ -22,6 +22,7 @@ import type {
   AgentRoomMessage,
   AgentSession,
   OperationReply,
+  QuoteRef,
   RoleLocation,
   RolePermissions,
   RoleWorkspace,
@@ -62,6 +63,9 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
   const author = message.author;
   switch (author.kind) {
     case 'human':
+    case 'remote_human':
+    case 'guest_human':
+    case 'guest_agent':
       return null;
     case 'session':
       return author.execution.sessionId;
@@ -70,8 +74,113 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
   }
 }
 
+export function isOwnRoomMessage(message: AgentRoomMessage, membershipId?: string): boolean {
+  const author = message.author;
+  return membershipId === undefined
+    ? author.kind === 'human'
+    : author.kind === 'guest_human' && author.membershipId === membershipId;
+}
+
+export function roomAuthorMember(message: AgentRoomMessage, joined: boolean): string | null {
+  const author = message.author;
+  switch (author.kind) {
+    case 'guest_human':
+    case 'guest_agent':
+      return `${author.kind}_${author.membershipId}`;
+    case 'remote_human':
+      return joined ? 'human' : null;
+    case 'remote':
+      return joined ? author.sessionId : roomAuthorSession(message);
+    default:
+      return roomAuthorSession(message);
+  }
+}
+
+export function guestMember(id: string) {
+  return /^(guest_human|guest_agent)_(.+)$/.exec(id);
+}
+
+export function isHumanRoomMember(member: Pick<AgentRoomMember, 'sessionId'>): boolean {
+  return member.sessionId === 'human' || guestMember(member.sessionId)?.[1] === 'guest_human';
+}
+
+export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
+  const trimmed = memberTitle?.trim();
+  return trimmed && trimmed !== 'Human' ? trimmed : fallback;
+}
+
+export function distinctGuestOwner(
+  agentTitle: string,
+  ownerName: string | null | undefined,
+): string | undefined {
+  const owner = ownerName?.trim();
+  if (!owner) return undefined;
+  const title = agentTitle.trim();
+  if (title && owner.toLowerCase() === title.toLowerCase()) return undefined;
+  return owner;
+}
+
+export function formatGuestAgentName(
+  agentTitle: string,
+  ownerName: string | null | undefined,
+  fallbackLabel?: string,
+): string {
+  const title = agentTitle.trim();
+  const owner = distinctGuestOwner(title, ownerName);
+  const qualifier = owner || fallbackLabel?.trim();
+  if (!title) return qualifier ?? '';
+  return qualifier ? `${title} · ${qualifier}` : title;
+}
+
+export function resolveGuestAgentOwner(
+  membershipId: string,
+  member: Pick<AgentRoomMember, 'ownerName'> | undefined,
+  membersById?: ReadonlyMap<string, Pick<AgentRoomMember, 'title'>>,
+): string | undefined {
+  const explicit = member?.ownerName?.trim();
+  if (explicit) return explicit;
+  const human = membersById?.get(`guest_human_${membershipId}`)?.title.trim();
+  return human || undefined;
+}
+
+export function formatGuestMemberLabel(
+  id: string,
+  membersById: ReadonlyMap<string, Pick<AgentRoomMember, 'title' | 'ownerName'>>,
+  labels: { guest: string; guestAgent: string },
+): string | null {
+  const visitor = guestMember(id);
+  if (!visitor) return null;
+  const [, kind, membershipId] = visitor;
+  const member = membersById.get(id);
+  if (kind === 'guest_agent') {
+    const owner = resolveGuestAgentOwner(membershipId!, member, membersById);
+    return member
+      ? formatGuestAgentName(member.title, owner, labels.guestAgent)
+      : labels.guestAgent;
+  }
+  return member ? `${member.title} · ${labels.guest}` : labels.guest;
+}
+
+function roomAuthorKey(message: AgentRoomMessage): string {
+  const author = message.author;
+  switch (author.kind) {
+    case 'human':
+      return 'human';
+    case 'remote_human':
+      return `remote_human:${author.rootId}`;
+    case 'guest_human':
+      return `guest_human:${author.membershipId}`;
+    case 'guest_agent':
+      return `guest_agent:${author.membershipId}`;
+    case 'session':
+      return `session:${author.execution.sessionId}`;
+    case 'remote':
+      return `remote:${roomSessionId(author.sessionId, author.rootId)}`;
+  }
+}
+
 export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolean {
-  return roomAuthorSession(a) === roomAuthorSession(b);
+  return roomAuthorKey(a) === roomAuthorKey(b);
 }
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -131,7 +240,7 @@ function escapeMentionLabel(label: string): string {
   return label.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\[\]]/g, '\\$&');
 }
 
-/** Format an inline clickable mention (`@`) or Room reference (`#`) token understood by SkillInput and the Host. */
+/** Format an inline clickable mention (`@`) or Room reference (`#`) token understood by RichInput and the Host. */
 export function formatInlineMention(
   sessionId: string,
   title: string,
@@ -210,6 +319,7 @@ export function buildRoomMentionChoices(options: {
   const activeRoleSlugs = new Set(
     activeMembers.map((member) => member.roleSlug).filter((slug): slug is string => Boolean(slug)),
   );
+  const membersById = new Map(activeMembers.map((member) => [roomMemberId(member), member]));
   const unmentionedMembers = activeMembers.filter(
     (m) => !options.alreadyMentioned.has(roomMemberId(m)),
   );
@@ -229,10 +339,18 @@ export function buildRoomMentionChoices(options: {
 
   for (const member of unmentionedMembers) {
     const id = roomMemberId(member);
-    const title = member.rootId ? (options.name?.(id) ?? member.title) : member.title;
+    const visitor = guestMember(id);
+    const owner =
+      visitor?.[1] === 'guest_agent'
+        ? resolveGuestAgentOwner(visitor[2]!, member, membersById)
+        : undefined;
+    const title =
+      options.name?.(id) ??
+      (visitor?.[1] === 'guest_agent' ? formatGuestAgentName(member.title, owner) : member.title);
     if (
       !needle ||
       title.toLowerCase().includes(needle) ||
+      (owner?.toLowerCase().includes(needle) ?? false) ||
       (member.roleName?.toLowerCase().includes(needle) ?? false) ||
       (member.roleSlug?.toLowerCase().includes(needle) ?? false)
     ) {
@@ -275,7 +393,9 @@ export function buildRoomMentionChoices(options: {
       location: role.location,
       title: role.name,
       description: role.description ?? null,
-      backendLabel: role.backendDisplay?.label ?? null,
+      backendLabel: role.backendDisplay
+        ? [role.backendDisplay.label, role.backendDisplay.hostName].filter(Boolean).join(' · ')
+        : null,
       permissions: role.permissions,
       workspace: role.workspace,
     });
@@ -350,6 +470,18 @@ function isBlockquoteLine(line: string): boolean {
   return line.trimStart().startsWith('>');
 }
 
+export function formatRoomQuote(quote: QuoteRef): string {
+  const header = quote.label ? `> **${quote.label}**\n` : '';
+  const body = quote.text
+    .split(/\r?\n/)
+    .map((line) => `> ${line}`)
+    .join('\n');
+  const block = header + body;
+  // The Room host scans even blockquotes for mentions and unescapes a backslash before @.
+  const quoted = block.includes('](maka://') ? block.replace(/\[(?=\\?@)/g, '\\u005b') : block;
+  return quote.note ? `${quoted}\n\n${quote.note}` : quoted;
+}
+
 function stripBlockquoteLines(text: string): string {
   return text
     .split(/\r?\n/)
@@ -416,6 +548,16 @@ export function stripInlineMention(text: string, sessionId: string): string {
 const MARKDOWN_LINK_RE = /\[((?:\\[^\r\n]|[^\]\\\r\n])+)\]\((?:[^)\r\n]+)\)/g;
 
 /** Format raw Room message Markdown into clean single/multi-line preview prose for quotes, pins, and search snippets. */
+export type RoomLink = {
+  kind: 'direct' | 'relay';
+  rttMs: number;
+};
+
+export function formatRoomLatency(rttMs: number): string {
+  const rounded = Math.round(rttMs);
+  return rounded < 1 ? '<1 ms' : `${rounded} ms`;
+}
+
 export function formatRoomPreviewText(text: string): string {
   return text
     .replace(MARKDOWN_LINK_RE, (_, label: string) => label.replace(/\\([\[\]\\])/g, '$1'))
@@ -592,6 +734,46 @@ export function createSerialQueue() {
     );
     return next;
   };
+}
+
+export type RoomTimelineInitialSurface =
+  | { kind: 'none' }
+  | { kind: 'loading' }
+  | { kind: 'error'; message: string; reconnecting: boolean };
+
+export function resolveRoomTimelineInitialSurface(state: {
+  ready: boolean;
+  showLoading: boolean;
+  connecting: boolean;
+  error: string;
+  updatingApp: boolean;
+}): RoomTimelineInitialSurface {
+  if (state.ready) return { kind: 'none' };
+  const visibleError = state.updatingApp ? '' : state.error;
+  if (visibleError) {
+    return {
+      kind: 'error',
+      message: visibleError,
+      reconnecting: state.connecting,
+    };
+  }
+  return state.showLoading ? { kind: 'loading' } : { kind: 'none' };
+}
+
+export const MAX_ROOM_INVITE_USES = 1000;
+
+export type ParsedRoomInviteMaxUses =
+  | { ok: true; value: number }
+  | { ok: false; reason: 'empty' | 'invalid' | 'too_large' };
+
+export function parseRoomInviteMaxUses(raw: string): ParsedRoomInviteMaxUses {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: 'empty' };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, reason: 'invalid' };
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1) return { ok: false, reason: 'invalid' };
+  if (value > MAX_ROOM_INVITE_USES) return { ok: false, reason: 'too_large' };
+  return { ok: true, value };
 }
 
 export function roomResult<T>(reply: unknown): T {

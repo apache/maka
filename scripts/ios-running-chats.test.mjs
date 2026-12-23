@@ -23,6 +23,8 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as catalogCore from '../products/maka/ios-shell/app/state/sessionCatalogCore.ts';
+import * as botChoices from '../products/maka/ios-shell/app/state/botChoices.ts';
 
 function load(name, modules) {
   const file = new URL('../products/maka/ios-shell/app/state/' + name + '.ts', import.meta.url);
@@ -138,7 +140,11 @@ function sessions(...rootIds) {
   };
   const store = load('sessions', {
     '../bridge': bridge,
-    './sessionCatalog': load('sessionCatalog', { '../bridge': bridge }),
+    './botChoices': botChoices,
+    './sessionCatalog': load('sessionCatalog', {
+      '../bridge': bridge,
+      './sessionCatalogCore': catalogCore,
+    }),
     './hostPool': {
       isBootstrapped: () => true,
       connectedHosts,
@@ -153,6 +159,7 @@ function sessions(...rootIds) {
   store.startSessionsStore();
   return {
     store,
+    bridge,
     resume(sample) {
       nsh.lifecycle.set('background');
       bridge.takeSessionHead = async () => (Array.isArray(sample) ? sample : [sample]);
@@ -166,20 +173,40 @@ function sessions(...rootIds) {
   };
 }
 
-test('chat previews require explicit non-incognito status and a current catalog', () => {
-  const { connect, catalog, store } = sessions('B');
-  const generation = (incognito) =>
-    store.previewGeneration({ rootId: 'B', session: { ...shared, incognito } });
-  assert.equal(generation(false), undefined, 'offline');
+test('reading a chat acknowledges only the visible tail, including in a frozen catalog', async () => {
+  const { connect, catalog, store, bridge } = sessions('B');
   connect(1);
-  catalog.get('B')(head);
-  assert.equal(generation(true), undefined);
-  assert.equal(generation(undefined), undefined);
-  assert.equal(generation(false), 1);
-  connect(2);
-  assert.equal(generation(false), undefined, 'old catalog after reconnect');
-  catalog.get('B')(head);
-  assert.equal(generation(false), 2);
+  const unread = { ...shared, hasUnread: true, tailMessageId: 'm1' };
+  catalog.get('B')({ revision: '1', sessions: [unread] });
+  store.setCatalogBrowsing(true);
+  const receipt = Promise.withResolvers();
+  bridge.hostMutate = async (endpoint, method, input, target) => {
+    assert.deepEqual(
+      [endpoint, method, input, target],
+      [
+        'agent',
+        'markRead',
+        { sessionId: shared.id, messageId: 'm1' },
+        { rootId: 'B', generation: 1 },
+      ],
+    );
+    return receipt.promise;
+  };
+  const read = store.markSessionRead('B', 1, shared.id, 'm1');
+  const current = () => store.findScopedSession('B', shared.id).session;
+  assert.equal(current().hasUnread, true);
+  catalog.get('B')({ revision: '2', sessions: [{ ...unread, tailMessageId: 'm2' }] });
+  receipt.resolve({
+    kind: 'observed',
+    session: { ...unread, hasUnread: false, lastReadMessageId: 'm1' },
+  });
+  await read;
+  assert.equal(current().hasUnread, false);
+  store.setCatalogBrowsing(false);
+  assert.equal(current().tailMessageId, 'm2');
+  assert.equal(current().hasUnread, true);
+  await store.markSessionRead('B', 1, shared.id, 'm1');
+  assert.equal(current().hasUnread, true);
 });
 
 test('running chats react to the first catalog head on connect and reconnect', async () => {
@@ -380,7 +407,7 @@ test('a background head cannot truncate a paginated window during reconnect', as
   assert.equal(store.catalogSessions().length, 33);
 });
 
-function alerts(host) {
+function alerts(host, executionState = () => 'failed') {
   const nsh = reactive();
   const server = nsh.signal({ sync: 'ready' });
   const hosts = nsh.signal([host]);
@@ -405,6 +432,15 @@ function alerts(host) {
       },
       call: async (method, input) => {
         if (method === 'ios.unsubscribe') return stopped.push(input.subscriptionId);
+        if (method === 'ios.hostQuery') {
+          assert.equal(input.method, 'execution');
+          return {
+            value: {
+              kind: 'found',
+              execution: { ...input.input, state: { kind: executionState(input.input.runId) } },
+            },
+          };
+        }
         assert.equal(method, 'ios.subscribe');
         subscriptionId = input.subscriptionId;
         return { ...input, generation: 9 };
@@ -474,7 +510,9 @@ function alerts(host) {
 
 test('iOS alerts require opt-in, diff complete inboxes and route only the original pairing', async () => {
   const host = { rootId: 'root', hostName: 'MacBook Air', pairingId: 'aa-bb' };
-  const { hosts, inbox, shown, closed, opened, badges, store, asked, press } = alerts(host);
+  const { hosts, inbox, shown, closed, opened, badges, store, asked, press } = alerts(host, (id) =>
+    id === 'cancel' ? 'cancelled' : 'failed',
+  );
   await setImmediate();
   assert.equal(asked(), 0);
   await store.setNotification('approvals', true);
@@ -509,15 +547,13 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
   await store.notifyEnd(
     'root',
     { sessionId: 'chat', generation: 2, sessionTitle: 'Release' },
-    true,
-    async () => false,
+    [{ sequence: 3, runId: 'cancel', fact: { kind: 'ended', failed: true } }],
     () => true,
   );
   await store.notifyEnd(
     'root',
     { sessionId: 'chat', generation: 2, sessionTitle: 'Release' },
-    true,
-    async () => true,
+    [{ sequence: 4, runId: 'failure', fact: { kind: 'ended', failed: true } }],
     () => true,
   );
   await setImmediate();
@@ -568,14 +604,167 @@ test('iOS inbox alerts show names only from the current connection and never req
   assert.doesNotMatch(JSON.stringify(shown), /secret/);
 });
 
+test('disconnect preserves pending alerts until a complete inbox resolves them', async () => {
+  const { inbox, shown, closed, store } = alerts({
+    rootId: 'root',
+    pairingId: 'aa-bb',
+    hostName: 'Mac',
+  });
+  await setImmediate();
+  await store.setNotification('approvals', true);
+  const pending = {
+    sessionId: 'chat',
+    generation: 2,
+    sessionTitle: 'Chat',
+    summary: { kind: 'permissions', requestId: 'a' },
+  };
+  inbox.set({ root: [] });
+  inbox.set({ root: [pending] });
+  await setImmediate();
+  assert.equal(shown.length, 1);
+  inbox.set({});
+  await setImmediate();
+  assert.deepEqual(closed, []);
+  inbox.set({ root: [{ ...pending, generation: 3 }] });
+  await setImmediate();
+  assert.equal(shown.length, 1);
+  assert.deepEqual(closed, []);
+  inbox.set({});
+  inbox.set({ root: [] });
+  await setImmediate();
+  assert.deepEqual(closed, [shown[0].id]);
+});
+
+test('a later success in the same page does not suppress an opted-in failure', async () => {
+  const { events, subscription, shown, store } = alerts({
+    rootId: 'root',
+    pairingId: 'aa-bb',
+    hostName: 'Mac',
+  });
+  await setImmediate();
+  await store.setNotification('failed', true);
+  const watch = store.watchConversation(
+    'root',
+    2,
+    { sessionId: 'chat', after: 2 },
+    2,
+    undefined,
+    () => {},
+  );
+  await setImmediate();
+  events['ios.subscriptionItem']({
+    rootId: 'root',
+    subscriptionId: subscription(),
+    generation: 9,
+    item: {
+      kind: 'events',
+      nextAfter: 4,
+      events: [
+        { sequence: 3, runId: 'first', fact: { kind: 'ended', failed: true } },
+        { sequence: 4, runId: 'second', fact: { kind: 'ended', failed: false } },
+      ],
+    },
+  });
+  await setImmediate();
+  assert.deepEqual(
+    shown.map((n) => n.title),
+    ['Turn failed'],
+  );
+  watch();
+});
+
+test('a replayed end behind the alert fence releases the watch even after leave', async () => {
+  for (const leaveFirst of [false, true]) {
+    const { events, subscription, shown, stopped, store } = alerts({
+      rootId: 'root',
+      pairingId: 'aa-bb',
+      hostName: 'Mac',
+    });
+    await setImmediate();
+    await store.setNotification('completed', true);
+    const watch = store.watchConversation(
+      'root',
+      2,
+      { sessionId: 'chat', after: 2 },
+      3,
+      'A',
+      () => {},
+      undefined,
+      2,
+    );
+    await setImmediate();
+    if (leaveFirst) watch.leave();
+    events['ios.subscriptionItem']({
+      rootId: 'root',
+      subscriptionId: subscription(),
+      generation: 9,
+      item: {
+        kind: 'events',
+        nextAfter: 3,
+        events: [{ sequence: 3, runId: 'A', fact: { kind: 'ended', failed: false } }],
+      },
+    });
+    if (!leaveFirst) watch.leave();
+    await setImmediate();
+    assert.deepEqual(stopped, [subscription()]);
+    assert.deepEqual(shown, []);
+  }
+});
+
+test('a cancellation does not mask a failure or duplicate its alert on overlapping watches', async () => {
+  const checked = [];
+  const { events, subscription, shown, store } = alerts(
+    { rootId: 'root', pairingId: 'aa-bb', hostName: 'Mac' },
+    (id) => {
+      checked.push(id);
+      return id === 'cancel' ? 'cancelled' : 'failed';
+    },
+  );
+  await setImmediate();
+  await store.setNotification('failed', true);
+  const start = () =>
+    store.watchConversation('root', 2, { sessionId: 'chat', after: 2 }, 2, 'failure', () => {});
+  const first = start();
+  await setImmediate();
+  const id = subscription();
+  const second = start();
+  await setImmediate();
+  const emit = (subscriptionId) =>
+    events['ios.subscriptionItem']({
+      rootId: 'root',
+      subscriptionId,
+      generation: 9,
+      item: {
+        kind: 'events',
+        nextAfter: 4,
+        events: [
+          { sequence: 3, runId: 'failure', fact: { kind: 'ended', failed: true } },
+          { sequence: 4, runId: 'cancel', fact: { kind: 'ended', failed: true } },
+        ],
+      },
+    });
+  emit(id);
+  await setImmediate();
+  assert.deepEqual(checked, ['cancel', 'failure']);
+  assert.equal(shown.length, 1);
+  second.leave();
+  emit(subscription());
+  await setImmediate();
+  assert.deepEqual(
+    shown.map((n) => n.title),
+    ['Turn failed'],
+  );
+  first();
+});
+
 test('iOS turn alerts skip history, replay and unfenced watches', () => {
   const { trackTurns } = load('notificationPolicy', {});
   const { end } = trackTurns(5);
   const ended = (sequence) => ({ sequence, fact: { kind: 'ended', failed: false } });
-  assert.equal(trackTurns(undefined).end([ended(6)]), undefined);
-  assert.equal(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), undefined);
-  assert.deepEqual(end([ended(7), ended(8)]), ended(8));
-  assert.equal(end([ended(8)]), undefined);
+  assert.deepEqual(trackTurns(undefined).end([ended(6)]), []);
+  assert.deepEqual(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), []);
+  assert.deepEqual(end([ended(7), ended(8)]), [ended(8)]);
+  assert.deepEqual(end([ended(8)]), []);
 });
 
 test('Server watch survives switching tabs and background; clicks cannot cross a grant change', async () => {

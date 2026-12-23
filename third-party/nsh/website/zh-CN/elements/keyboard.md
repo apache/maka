@@ -233,11 +233,16 @@ fn message_bar() -> impl IntoElement {
 根据该键构造的按键序列，而不是报告出来的 `key` 字符串或物理 `code`。没有对应快捷键序列的键（修饰键、无法识别的键、其他布局
 的字母）只能被 `captureKeys="all"` 捕获。
 
-TSX 的 `captureKeys`（`{"none"}`、`{"all"}`，或 `{["mod+k", "escape"]}` 这样的数组），以及 Rust 的
+TSX 的 `captureKeys`（`{"none"}`、`{"all"}`、`{"text"}`，或 `{["mod+k", "escape"]}` 这样的数组），以及 Rust 的
 `capture_keys(KeyCapture::All)` / `capture_keys(KeyCapture::keys(...))`，会在输入到达前挂载消费规则。规则只解析一次，成为规范的快捷键
 按键序列（即 `nsh/keymap` 的语法；`mod` 在 Apple 平台上是 Command，其他平台是 Control），`defaultPrevented` 报告本次转换的决定。
 规则支持响应式值；保留视图再次渲染时省略规则，会恢复 `"none"`。可用的应用快捷键保持优先级，获得焦点的原生输入框保留用于编辑的按键，
 捕获也无法越过操作系统根本不投递的快捷键。被捕获的 Tab 留在当前视图；仅被观察的 Tab 按正常规则切换焦点。
+`captureKeys="text"`（Rust `KeyCapture::Text`）会把输入转移到该视图内第一个启用的 `Input`：当非输入框视图在该规则视图内拥有键盘焦点，
+按下会产生文本的按键（字符、死键或输入法组合键）且未按住 Control、Alt 或平台修饰键时，会先聚焦该输入框并在任何原生默认行为之前把按键交给它，
+使死键或输入法如同输入框原本就有焦点那样完成组合。macOS 上 Option 会输入字符（如 `å` 以及美式布局的 Option+E 死键），Windows / Linux 上 AltGr
+同理，因此同样会转移；空格键（用于激活获得焦点的按钮）和其他按键不会被捕获，转移的按键上 `defaultPrevented` 为 `true`。聊天界面把它挂在同时包含
+`selectable` 消息记录与消息 `Input` 的视图上，而不是在 `onKeyDown` 里手动聚焦输入框（那时平台已经处理完该按键）。Linux、macOS 和 Windows 目前已支持该模式。
 在最上层、按 Escape 关闭的浮层（`Popover`、`Sheet`）里，如果获得焦点的视图，或它在该浮层内某个启用的祖先，规则捕获了 `escape`，
 Escape 先交给它，而不是关闭浮层：例如弹层里的编辑器先清除选区，规则不再包含该键后，Escape 再次关闭浮层。返回键和读屏的退出手势仍会关闭浮层。
 

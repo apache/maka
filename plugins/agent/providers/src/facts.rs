@@ -41,6 +41,21 @@ pub enum AuthKind {
     OptionalApiKey,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTranscriptionProtocol {
+    DeepseekToolsAsr,
+    OpenaiAudioTranscriptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AudioTranscriptionFacts {
+    pub protocol: AudioTranscriptionProtocol,
+    #[serde(default)]
+    pub default_model: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderFacts {
@@ -55,6 +70,8 @@ pub struct ProviderFacts {
     pub model_discovery: ModelDiscovery,
     pub fallback_models: Vec<String>,
     pub models: BTreeMap<String, ModelFacts>,
+    #[serde(default)]
+    pub audio_transcription: Option<AudioTranscriptionFacts>,
 }
 
 pub(crate) struct SelectedAdapter<'a> {
@@ -135,6 +152,29 @@ pub(crate) fn parse(raw: &str) -> std::result::Result<BTreeMap<String, ProviderF
             {
                 return Err(format!(
                     "{provider_id}/{model_id}: unsupported apiProtocol {wire:?}"
+                ));
+            }
+        }
+        if let Some(audio) = &provider.audio_transcription {
+            if provider.retired || provider.auth_kind == AuthKind::OauthToken {
+                return Err(format!(
+                    "{provider_id}: retired or OAuth provider cannot declare audioTranscription"
+                ));
+            }
+            if let Some(model) = &audio.default_model
+                && (model.trim().is_empty()
+                    || model.trim() != model
+                    || model.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "{provider_id}: invalid audioTranscription.defaultModel"
+                ));
+            }
+            if audio.protocol == AudioTranscriptionProtocol::DeepseekToolsAsr
+                && (provider_id != "deepseek" || audio.default_model.is_some())
+            {
+                return Err(format!(
+                    "{provider_id}: invalid deepseek_tools_asr audioTranscription declaration"
                 ));
             }
         }

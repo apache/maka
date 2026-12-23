@@ -35,7 +35,7 @@ import {
   type TextViewCodeActionEvent,
   type TextViewProps,
 } from 'nsh/base';
-import { codeBlockReader, writeCode } from './codeBlockReader';
+import { codeBlockReader, copyFeedback } from './codeBlockReader';
 import { tr } from './locale';
 import { showToast } from './state/hostPool';
 import { hapticImpact, hapticSelection } from './state/preferences';
@@ -54,7 +54,16 @@ async function copyCode(code: string): Promise<CopyResult | undefined> {
   if (!code || copying()) return;
   copying.set(true);
   try {
-    return await writeCode(code, Clipboard.writeText, hapticImpact);
+    let result;
+    try {
+      result = await Clipboard.writeText(code);
+    } catch (cause) {
+      console.warn('Could not copy code block', cause);
+      result = 'failed' as const;
+    }
+    const feedback = copyFeedback(result);
+    if (feedback.impact) hapticImpact(feedback.impact);
+    return feedback.message;
   } finally {
     copying.set(false);
   }

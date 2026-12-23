@@ -18,154 +18,318 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { setImmediate } from 'node:timers/promises';
-import { compileFunction } from 'node:vm';
-import { transformSync } from 'esbuild';
+import type { AgentSession, AgentSessionPage, HostStateSnapshot } from '../app/bridge';
+import { liveActivityModel } from '../app/state/liveActivityModel.ts';
+import {
+  catalogHead,
+  catalogInput,
+  catalogPages,
+  catalogRetry,
+} from '../app/state/sessionCatalogCore.ts';
 
-function load(name: string, modules: Record<string, unknown>) {
-  const file = new URL('../app/state/' + name + '.ts', import.meta.url);
-  const { code } = transformSync(readFileSync(file, 'utf8'), { loader: 'ts', format: 'cjs' });
-  const mod = { exports: {} };
-  compileFunction(code, ['module', 'require'])(mod, (id: string) => modules[id]);
-  return mod.exports as Record<string, (...args: any[]) => any>;
-}
+const page = (revision: string, sessions: AgentSession[], after: string | null = null) =>
+  ({ revision, sessions, after }) as AgentSessionPage;
+const row = (id: string, activity: string, extra = {}) =>
+  ({ id, activity, ...extra }) as AgentSession;
+const host = (rootId: string, generation = 1) => ({ rootId, generation });
+const environment = (
+  saved: { rootId: string; mirrored?: boolean }[],
+  connected: ReturnType<typeof host>[],
+  directory?: NonNullable<HostStateSnapshot['server']>['sync'],
+  revoked = false,
+) => ({ saved, connected, directory, revoked });
+const a = host('a');
+const b = host('b');
 
-function fixture(enabled = true) {
-  const effects: (() => void)[] = [];
-  const calls: any[] = [];
-  const watches = new Map<
-    string,
-    { receive: (page: any) => void; fail: (cause: unknown) => void }
-  >();
-  const pages = new Map<string, any>();
-  let saved = ['a', 'b'];
-  let connected = ['a', 'b'];
-  let denied = false;
-  const pool = {
-    savedHosts: () => saved.map((rootId) => ({ rootId })),
-    connectedHosts: () =>
-      connected.map((rootId) => ({ host: { rootId }, connection: { generation: 1 } })),
-    hostConnectionState: () =>
-      denied ? { status: 'error', serverConnectFailure: 'accessDenied' } : { status: 'connected' },
-    isBootstrapped: () => true,
-  };
-  const bridge = {
-    liveActivityAvailable: () => enabled,
-    hostSnapshot: () => ({ server: null }),
-    hasAgentEndpoint: () => true,
-    liveActivity: async (input: unknown) => {
-      calls.push(input);
-    },
-    onWatchAvailability: () => {},
-    watchHost(
-      rootId: string,
-      _generation: number,
-      _id: string,
-      _method: string,
-      input: any,
-      receive: any,
-      fail: any,
-    ) {
-      assert.equal(input.filter, 'active');
-      assert.equal(input.rootsOnly, false);
-      watches.set(rootId, { receive, fail });
-      return Object.assign(() => watches.delete(rootId), { setAvailable() {}, retry() {} });
-    },
-    async hostQuery(_endpoint: string, _method: string, input: any, rootId: string) {
-      return await pages.get(rootId + ':' + input.position.cursor);
-    },
-  };
-  const catalog = load('sessionCatalog', { '../bridge': bridge });
-  const store = load('liveActivity', {
-    nsh: {
-      effect: (run: () => void) => {
-        effects.push(run);
-        run();
-      },
-      untracked: (fn: () => unknown) => fn(),
-    },
-    '../bridge': bridge,
-    './hostPool': pool,
-    './sessionCatalog': catalog,
-  });
-  store.startLiveActivityStore();
-  return {
-    calls,
-    watches,
-    pages,
-    change(next: { saved?: string[]; connected?: string[]; denied?: boolean }) {
-      saved = next.saved ?? saved;
-      connected = next.connected ?? connected;
-      denied = next.denied ?? denied;
-      effects.forEach((effect) => effect());
-    },
-  };
-}
-
-const page = (revision: string, sessions: any[], after: string | null = null) => ({
-  revision,
-  sessions,
-  after,
-});
-const row = (id: string, activity: string, extra = {}) => ({ id, activity, ...extra });
-const flush = () => setImmediate();
-
-test('ordinary app without an extension opens no active catalog watches', () => {
-  const f = fixture(false);
-  assert.equal(f.watches.size, 0);
-  assert.deepEqual(f.calls, []);
-});
-
-test('complete pages count working and waiting by Host without leaking incognito', async () => {
-  const f = fixture();
-  f.pages.set(
-    'a:next',
-    page('1', [row('child', 'waiting'), row('secret', 'working', { incognito: true })]),
-  );
-  f.watches.get('a')!.receive(page('1', [row('same', 'working')], 'next'));
-  f.watches.get('b')!.receive(page('1', [row('same', 'waiting')]));
-  await flush();
-  assert.equal(f.calls.length, 1);
+test('without the extension or bootstrap no subscriptions or native updates are planned', () => {
+  const model = liveActivityModel();
+  assert.equal(model.reconcile(undefined), undefined);
+  assert.equal(model.publish([], undefined, 100), undefined);
+  const plan = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [a, b]))!;
+  assert.equal(plan.clear, false);
+  const unchanged = model.reconcile(environment([a, b], [a, b]))!;
+  assert.deepEqual(unchanged.start, []);
+  assert.deepEqual(unchanged.stop, []);
   assert.deepEqual(
-    { ...f.calls[0], observedAt: 0 },
-    { kind: 'update', running: 1, waiting: 2, partial: false, observedAt: 0 },
-  );
-  f.change({ connected: ['a'] });
-  f.watches.get('a')!.receive(page('2', []));
-  await flush();
-  assert.ok(
-    f.calls.slice(1).every((call) => call.kind !== 'update' || call.running + call.waiting > 0),
-    'disconnect must not manufacture an all-clear',
-  );
-  assert.equal(f.calls.at(-1).partial, true);
-  f.change({ saved: ['a'] });
-  await flush();
-  assert.ok(
-    f.calls.some((call) => call.kind === 'clear'),
-    'unpair clears the prior private snapshot',
+    plan.start.map(({ host, input }) => [host.rootId, input.filter, input.rootsOnly]),
+    [
+      ['a', 'active', false],
+      ['b', 'active', false],
+    ],
   );
 });
 
-test('an obsolete in-flight page cannot overwrite a newer complete revision', async () => {
-  const f = fixture();
-  const pending = Promise.withResolvers<any>();
-  f.pages.set('a:next', pending.promise);
-  const old = f.watches.get('a')!;
-  old.receive(page('1', [row('old', 'waiting')], 'next'));
-  old.receive(page('2', [row('new', 'working')]));
-  f.watches.get('b')!.receive(page('1', []));
-  await flush();
-  pending.resolve(page('1', [row('late', 'waiting')]));
-  await flush();
-  assert.equal(f.calls.length, 1);
-  assert.equal(f.calls[0].running, 1);
-  assert.equal(f.calls[0].waiting, 0);
-  f.change({ denied: true });
-  await flush();
-  assert.ok(
-    f.calls.some((call) => call.kind === 'clear'),
-    'revocation clears the activity',
+test('complete multi-page snapshots count distinct hosts and exclude private or archived sessions', () => {
+  const model = liveActivityModel();
+  const plan = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [a, b]))!;
+  const ah = plan.start[0].host;
+  const bh = plan.start[1].host;
+  const ar = model.receive(ah)!;
+  const br = model.receive(bh)!;
+  const pages = catalogPages(page('1', [row('same', 'working')], 'next'), 'head');
+  assert.equal(pages.cursor, 'next');
+  assert.equal(model.complete(ar, pages.result(), 100), false);
+  assert.equal(model.complete(br, catalogHead(page('1', [row('same', 'waiting')])), 101), true);
+  assert.deepEqual(model.publish([a, b], undefined, 101), {
+    kind: 'update',
+    running: 0,
+    waiting: 1,
+    observedAt: 101,
+    partial: true,
+    offlineWaiting: false,
+  });
+  pages.next(
+    page('1', [
+      row('child', 'waiting'),
+      row('secret', 'working', { incognito: true }),
+      row('archived', 'waiting', { archived: true }),
+    ]),
+  );
+  assert.equal(pages.cursor, null);
+  assert.equal(model.complete(ar, pages.result(), 100), true);
+  assert.deepEqual(model.publish([a, b], undefined, 102), {
+    kind: 'update',
+    running: 1,
+    waiting: 2,
+    observedAt: 100,
+    partial: false,
+    offlineWaiting: false,
+  });
+  assert.equal(model.publish([a, b], undefined, 103), undefined);
+
+  const disconnected = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [a]))!;
+  assert.equal(disconnected.clear, false);
+  assert.deepEqual(disconnected.stop, [bh]);
+  assert.deepEqual(model.publish([a], undefined, 103), {
+    kind: 'update',
+    running: 1,
+    waiting: 1,
+    observedAt: 100,
+    partial: true,
+    offlineWaiting: true,
+  });
+  const empty = model.receive(ah)!;
+  assert.equal(model.complete(empty, catalogHead(page('2', [])), 104), true);
+  assert.deepEqual(model.publish([a], undefined, 104), {
+    kind: 'update',
+    running: 0,
+    waiting: 0,
+    observedAt: 104,
+    partial: true,
+    offlineWaiting: true,
+  });
+  const unpaired = model.reconcile(environment([{ rootId: 'a' }], [a]))!;
+  assert.equal(unpaired.clear, true);
+  assert.deepEqual(unpaired.stop, [ah]);
+  assert.equal(model.current(empty), false);
+});
+
+test('late pages and old generations cannot overwrite a newer complete revision; revocation clears', () => {
+  const model = liveActivityModel();
+  const plan = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [a, b]))!;
+  const ah = plan.start[0].host;
+  const bh = plan.start[1].host;
+  const old = model.receive(ah)!;
+  const oldPages = catalogPages(page('1', [row('old', 'waiting')], 'next'), 'head');
+  const fresh = model.receive(ah)!;
+  assert.equal(model.complete(fresh, catalogHead(page('2', [row('new', 'working')])), 100), true);
+  const br = model.receive(bh)!;
+  assert.equal(model.complete(br, catalogHead(page('1', [])), 101), true);
+  assert.deepEqual(model.publish([a, b], undefined, 102), {
+    kind: 'update',
+    running: 1,
+    waiting: 0,
+    observedAt: 100,
+    partial: false,
+    offlineWaiting: false,
+  });
+  oldPages.next(page('1', [row('late', 'waiting')]));
+  assert.equal(model.complete(old, oldPages.result(), 103), false);
+  assert.equal(model.publish([a, b], undefined, 103), undefined);
+  const newer = host('a', 2);
+  const replaced = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [newer, b]))!;
+  assert.deepEqual(replaced.stop, [ah]);
+  assert.equal(model.current(fresh), false);
+  assert.deepEqual(model.publish([newer, b], undefined, 104), {
+    kind: 'update',
+    running: 0,
+    waiting: 0,
+    observedAt: 101,
+    partial: true,
+    offlineWaiting: false,
+  });
+  const denied = model.reconcile(
+    environment([{ rootId: 'a' }, { rootId: 'b' }], [newer, b], undefined, true),
+  )!;
+  assert.equal(denied.clear, true);
+  assert.equal(denied.start.length, 0);
+  assert.equal(model.current(br), false);
+  assert.equal(model.receive(bh), undefined);
+});
+
+test('partial directory preserves mirrored hosts, stale data expires, and watch errors fence pending pages', () => {
+  const model = liveActivityModel();
+  const plan = model.reconcile(environment([{ rootId: 'a', mirrored: true }], [a], 'ready'))!;
+  const ah = plan.start[0].host;
+  const pending = model.receive(ah)!;
+  assert.deepEqual(model.fail(ah, 'watch'), { action: 'retry', delay: 1000 });
+  assert.equal(model.complete(pending, catalogHead(page('1', [row('x', 'waiting')])), 100), false);
+  assert.equal(
+    model.complete(model.receive(ah)!, catalogHead(page('2', [row('x', 'waiting')])), 100),
+    true,
+  );
+  assert.equal(model.publish([a], 'loading', 400), undefined);
+  const degraded = model.reconcile(environment([], [a], 'loading'))!;
+  assert.equal(degraded.clear, false);
+  assert.deepEqual(model.publish([a], 'loading', 101), {
+    kind: 'update',
+    running: 0,
+    waiting: 1,
+    observedAt: 100,
+    partial: true,
+    offlineWaiting: false,
+  });
+  const authoritative = model.reconcile(environment([], [], 'ready'))!;
+  assert.equal(authoritative.clear, true);
+  assert.deepEqual(authoritative.stop, [ah]);
+});
+
+test('a quiet watch needs a real complete read to renew the same revision; idle peers age independently', () => {
+  const model = liveActivityModel();
+  const [{ host: active }, { host: idle }] = model.reconcile(environment([a, b], [a, b]))!.start;
+  const working = catalogHead(page('1', [row('x', 'working')]));
+  model.complete(model.receive(idle)!, catalogHead(page('1', [])), 10);
+  for (const time of [100, 280, 460]) {
+    const request = model.receive(active)!;
+    if (time === 280) assert.equal(model.publish([a, b], undefined, time), undefined);
+    model.complete(request, working, time);
+    assert.deepEqual(model.publish([a, b], undefined, time), {
+      kind: 'update',
+      running: 1,
+      waiting: 0,
+      observedAt: time,
+      partial: time >= 310,
+      offlineWaiting: false,
+    });
+  }
+  assert.equal(model.publish([a, b], undefined, 760), undefined);
+});
+
+test('same-generation watch recovery isolates waiting ownership and fences failed reads', () => {
+  const model = liveActivityModel();
+  const [{ host: online }, { host: other }] = model.reconcile(environment([a, b], [a, b]))!.start;
+  const waiting = catalogHead(page('w', [row('x', 'waiting')]));
+  const empty = catalogHead(page('e', []));
+  model.complete(model.receive(other)!, waiting, 90);
+  const pending = model.receive(other)!;
+  assert.deepEqual(model.fail(other, 'watch'), { action: 'retry', delay: 1000 });
+  assert.deepEqual(model.fail(other, 'watch'), { action: 'retry', delay: 2000 });
+  assert.equal(model.complete(pending, empty, 99), false);
+  assert.deepEqual(model.fail(other, 'catalog'), { action: 'read', delay: 4000 });
+  model.complete(model.receive(online)!, waiting, 100);
+  assert.deepEqual(model.publish([a, b], undefined, 100), {
+    kind: 'update',
+    running: 0,
+    waiting: 1,
+    observedAt: 100,
+    partial: true,
+    offlineWaiting: true,
+  });
+  model.complete(model.receive(other)!, empty, 101);
+  assert.deepEqual(model.publish([a, b], undefined, 101), {
+    kind: 'update',
+    running: 0,
+    waiting: 1,
+    observedAt: 100,
+    partial: false,
+    offlineWaiting: false,
+  });
+  assert.deepEqual(model.fail(other, 'watch'), { action: 'retry', delay: 1000 });
+  model.reconcile(environment([a, { ...b, mirrored: true }], [a]));
+  assert.equal(model.fail(other, 'watch'), undefined);
+  model.complete(model.receive(online)!, empty, 102);
+  assert.deepEqual(model.publish([a], undefined, 102), {
+    kind: 'update',
+    running: 0,
+    waiting: 0,
+    observedAt: 102,
+    partial: true,
+    offlineWaiting: false,
+  });
+});
+
+test('paging uses active non-root scope, detects invalid cursors, and extend advances only once', () => {
+  assert.equal(catalogInput('active').rootsOnly, false);
+  assert.equal(catalogInput('all').rootsOnly, true);
+  assert.equal(catalogInput('needs_you').rootsOnly, false);
+  assert.throws(() => catalogHead(page('1', [], 'next')), /paging did not advance/);
+  const pages = catalogPages(page('1', [row('one', 'working')], 'two'), 'head');
+  pages.next(page('1', [row('two', 'waiting')], 'three'));
+  assert.equal(pages.cursor, 'three');
+  const window = pages.result();
+  const extend = catalogPages(window, 'extend', window.seen);
+  extend.next(page('1', [row('three', 'working')], 'four'));
+  assert.equal(extend.cursor, null);
+  assert.equal(extend.result().after, 'four');
+  assert.deepEqual(
+    extend.result().sessions.map(({ id }) => id),
+    ['one', 'two', 'three'],
+  );
+  assert.throws(
+    () =>
+      catalogPages(page('1', [row('x', 'working')], 'x'), 'head').next(
+        page('1', [row('y', 'working')], 'x'),
+      ),
+    /paging did not advance/,
+  );
+});
+
+test('a changed revision retries only once and a window refresh never stitches revisions', () => {
+  const first = catalogPages(page('old', [row('old', 'waiting')], 'next'), 'head');
+  assert.throws(() => first.next(page('new', [row('new', 'working')])), /agent_catalog_changed/);
+  assert.deepEqual(
+    first.result().sessions.map(({ id }) => id),
+    ['old'],
+  );
+  assert.equal(catalogRetry(new Error('agent_catalog_changed'), 0, 'head'), 'head');
+  assert.equal(
+    catalogRetry(
+      new Error('Host rejected call or control request: agent_catalog_changed'),
+      0,
+      'extend',
+    ),
+    'refresh',
+  );
+  assert.equal(catalogRetry(new Error('agent_catalog_changed'), 1, 'head'), 'throw');
+  assert.equal(catalogRetry(new Error('offline'), 0, 'head'), 'throw');
+  const refreshed = catalogHead(page('new', [row('new', 'working')], 'later'));
+  assert.deepEqual(
+    refreshed.sessions.map(({ id }) => id),
+    ['new'],
+  );
+  assert.equal(refreshed.after, 'later');
+});
+
+test('inbox needs-you pagination consumes the complete revision and keeps later duplicate rows', () => {
+  const start = catalogInput('needs_you');
+  assert.equal(start.filter, 'needs_you');
+  assert.equal(start.rootsOnly, false);
+  const inbox = catalogPages(page('7', [row('one', 'waiting')], 'cursor'), 'head');
+  assert.deepEqual(
+    catalogInput('needs_you', { kind: 'after', revision: '7', cursor: inbox.cursor! }).position,
+    { kind: 'after', revision: '7', cursor: 'cursor' },
+  );
+  inbox.next(page('7', [row('one', 'working'), row('two', 'waiting')], 'last'));
+  assert.equal(inbox.cursor, 'last');
+  inbox.next(page('7', [row('three', 'waiting')]));
+  assert.equal(inbox.cursor, null);
+  assert.deepEqual(
+    inbox.result().sessions.map(({ id, activity }) => [id, activity]),
+    [
+      ['one', 'working'],
+      ['two', 'waiting'],
+      ['three', 'waiting'],
+    ],
   );
 });

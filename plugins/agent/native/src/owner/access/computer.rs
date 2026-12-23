@@ -247,6 +247,22 @@ impl Access for BoundCall {
     }
 }
 impl NativeCallAccess for BoundCall {
+    fn read_joined_room<'a>(
+        &'a self,
+        address: &'a maka_agent_facts::read::QualifiedResourceAddress,
+        context: &'a Context,
+    ) -> BoxFuture<'a, Result<Option<maka_agent_authority::computer::RoomResource>, ToolError>>
+    {
+        Box::pin(async move {
+            self.current().await?;
+            self.access
+                .owner()
+                .map_err(ToolError::Failed)?
+                .read_joined_resource(address, context.scope())
+                .await
+                .map_err(ToolError::Failed)
+        })
+    }
     fn call(&self) -> &ToolCallContext {
         &self.call
     }

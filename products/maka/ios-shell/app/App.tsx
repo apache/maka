@@ -52,6 +52,8 @@ import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
 import type { Selection } from './screens/chats/chatListSelection';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
+import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
+import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -116,6 +118,7 @@ import {
   currentToastMessage,
   dismissToast,
   hasPairedHosts,
+  hasOfflineMirror,
   joinedServer,
   hostBootstrapError,
   isBootstrapped,
@@ -136,6 +139,7 @@ import {
   findScopedSession,
   runningChats,
   startSessionsStore,
+  type JoinedRoom,
   type ScopedSession,
 } from './state/sessions';
 import { motion, spacing, type } from './theme/tokens';
@@ -150,9 +154,11 @@ type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
   | { name: 'list' }
   | { name: 'server'; invitation: ServerInvite }
+  | { name: 'roomInvite'; uri: string }
+  | { name: 'joinedRoom'; room: JoinedRoom }
   | { name: 'mirror'; rootId?: string }
   | MirrorDetail
-  | { name: 'chat'; item: ScopedSession; main?: ScopedSession }
+  | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
@@ -202,7 +208,10 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
   effect(() => {
     const link = currentDeepLink();
-    if (link?.target === 'session' && !props.isModal) {
+    if (link?.target === 'roomInvite' && !props.isModal) {
+      clearDeepLink();
+      showToast(tr('Connect a computer to join a Room.'));
+    } else if (link?.target === 'session' && !props.isModal) {
       clearDeepLink();
       showToast(tr('Could not open the conversation.'));
     } else if (link?.target === 'server' && !props.isModal) {
@@ -440,6 +449,21 @@ function MainTabShell() {
           ? known
           : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
+      const parentRoutes =
+        pending || fromAccessory || (link && !link.inChat)
+          ? routes.slice(0, 1)
+          : replaceMirror
+            ? routes.slice(0, -1)
+            : routes;
+      if (generation == null && hasOfflineMirror(hostById(rootId))) {
+        if (link) closeCodeBlock();
+        chatsNav.setRoutes([
+          ...parentRoutes,
+          { name: 'mirrorDetail', ref: { rootId, sessionId, kind: item.session.kind } },
+        ]);
+        selectTab(0);
+        return;
+      }
       let main: ScopedSession | undefined;
       const branch = item.session.branch;
       if (branch?.side) {
@@ -454,11 +478,7 @@ function MainTabShell() {
       if (!current()) return;
       if (link) closeCodeBlock();
       chatsNav.setRoutes([
-        ...(pending || fromAccessory || (link && !link.inChat)
-          ? routes.slice(0, 1)
-          : replaceMirror
-            ? routes.slice(0, -1)
-            : routes),
+        ...parentRoutes,
         ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
         { name: 'chat', item, main },
       ]);
@@ -562,7 +582,7 @@ function MainTabShell() {
       }
       if (
         state.status === 'connecting' ||
-        (state.status === 'offline' && state.autoReconnect !== false)
+        ((state.status === 'offline' || state.status === 'error') && state.autoReconnect !== false)
       )
         return;
       if (state.status !== 'connected' || !hasAgentEndpoint(state.connection)) return fail();
@@ -582,12 +602,24 @@ function MainTabShell() {
     if (link.target === 'session') return untracked(() => followSessionLink(link));
     closeCodeBlock();
     clearDeepLink();
-    if (link.target === 'server') {
+    if (link.target === 'server' || link.target === 'roomInvite') {
       untracked(() => {
         if (isPairingModalOpen()) closeAddComputerFlow();
-        const confirmation = { name: 'server', invitation: link.invitation } as const;
-        if (chatsNav.routes().at(-1)?.name === 'server') chatsNav.replace(confirmation);
+        const confirmation =
+          link.target === 'server'
+            ? ({ name: 'server', invitation: link.invitation } as const)
+            : ({ name: 'roomInvite', uri: link.uri } as const);
+        if (chatsNav.routes().at(-1)?.name === link.target) chatsNav.replace(confirmation);
         else chatsNav.push(confirmation);
+        selectTab(0);
+      });
+    } else if (link.target === 'activity') {
+      openRequest++;
+      untracked(() => {
+        if (isPairingModalOpen()) closeAddComputerFlow();
+        runningOpen.set(false);
+        chatSelection.set(null);
+        chatsNav.popToRoot();
         selectTab(0);
       });
     } else if (link.target === 'chats') selectTab(0);
@@ -612,13 +644,46 @@ function MainTabShell() {
     }
   };
 
-  const wireSide = (main: ScopedSession, session: AgentSession): ChatsRoute => ({
+  const wireSide = (
+    main: ScopedSession,
+    session: AgentSession,
+    zoomSource?: string,
+  ): ChatsRoute => ({
+    zoomSource,
     name: 'chat',
     item: scoped(main.rootId, main.hostName, session),
     main,
   });
 
   const chatsPage = (route: ChatsRoute) => {
+    if (route.name === 'roomInvite') {
+      return (
+        <RoomInviteScreen
+          uri={route.uri}
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+          back={() => chatsNav.pop()}
+          open={(room) => {
+            const previous = chatsNav.routes().at(-2);
+            if (
+              previous?.name === 'joinedRoom' &&
+              previous.room.rootId === room.rootId &&
+              previous.room.membershipId === room.membershipId
+            )
+              chatsNav.pop();
+            else chatsNav.replace({ name: 'joinedRoom', room });
+          }}
+        />
+      );
+    }
+    if (route.name === 'joinedRoom') {
+      return (
+        <JoinedRoomScreen
+          room={route.room}
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+          back={() => chatsNav.remove(route)}
+        />
+      );
+    }
     if (route.name === 'server') {
       return (
         <ServerEnrollmentScreen
@@ -674,58 +739,32 @@ function MainTabShell() {
       );
     }
     if (route.name === 'chat') {
-      const ref = {
-        rootId: route.item.rootId,
-        sessionId: route.item.session.id,
-        kind: route.item.session.kind,
-      };
       return (
-        <If
-          when={!activeHostInfo(ref.rootId) && hostById(ref.rootId)?.mirrored}
-          else={
-            <ChatScreen
-              item={route.item}
-              backToChat={chatsNav.routes().indexOf(route) > 1}
-              mainChat={route.main}
-              onBack={() => chatsNav.pop()}
-              active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
-              onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
-              onFamily={(target) => {
-                const { rootId, hostName } = route.item;
-                if (target.kind === 'parent')
-                  openConversation(
-                    rootId,
-                    target.id,
-                    hostName,
-                    findScopedSession(rootId, target.id),
-                  );
-                else
-                  chatsNav.push({
-                    name: 'chat',
-                    item: scoped(rootId, hostName, target.session),
-                  });
-              }}
-              onOpenSideQuestion={(main, session) => chatsNav.push(wireSide(main, session))}
-              onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
-            />
+        <ChatScreen
+          covered={runningOpen()}
+          item={route.item}
+          backToChat={chatsNav.routes().indexOf(route) > 1}
+          mainChat={route.main}
+          zoomSource={route.zoomSource}
+          onBack={() => chatsNav.pop()}
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+          onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+          onFamily={(target, zoomSource) => {
+            const { rootId, hostName } = route.item;
+            if (target.kind === 'parent')
+              openConversation(rootId, target.id, hostName, findScopedSession(rootId, target.id));
+            else
+              chatsNav.push({
+                name: 'chat',
+                item: scoped(rootId, hostName, target.session),
+                zoomSource,
+              });
+          }}
+          onOpenSideQuestion={(main, session, zoomSource) =>
+            chatsNav.push(wireSide(main, session, zoomSource))
           }
-        >
-          <NavPage
-            style={{ flex: 1 }}
-            title={route.item.session.title}
-            hidesBottomBarWhenPushed
-            headerShadowVisible={false}
-            header={
-              <ScreenHeader
-                title={route.item.session.title}
-                backLabel={chatsNav.routes().indexOf(route) > 1 ? tr('Back') : tr('Chats')}
-                onBack={() => chatsNav.pop()}
-              />
-            }
-          >
-            <ServerMirror rootId={ref.rootId} session={() => ref} open={openMirrorSession} />
-          </NavPage>
-        </If>
+          onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
+        />
       );
     }
     if (route.name === 'files') {
@@ -758,6 +797,7 @@ function MainTabShell() {
         }
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
+        onOpenJoinedRoom={(room) => chatsNav.push({ name: 'joinedRoom', room })}
         onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>
           openConversation(item.rootId, item.session.id, item.hostName, item, {

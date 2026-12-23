@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, inputAction, platform, signal, Text, View } from 'nsh';
+import { cleanup, inputAction, signal, Text, View } from 'nsh';
 import { LoadingState } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsEditor } from './SettingsField';
@@ -34,6 +34,7 @@ import {
   Button,
   C,
   bodyTextStyle,
+  isTouchIdiom,
   captionTextStyle,
   controlDisabledStyle,
   controlHoverStyle,
@@ -169,7 +170,8 @@ export function SessionSystemPrompt(props: {
             change={edit}
             composing={composing.set}
             disabled={pending()}
-            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
+            autoFocus={!isTouchIdiom()}
+            selectedRange={{ start: 0 }}
           />
         )}
       </Each>

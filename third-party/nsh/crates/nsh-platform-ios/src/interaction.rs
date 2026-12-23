@@ -7,8 +7,6 @@
 //! again in the in-between color on every frame of a display link that
 //! runs only while one moves, as an animated `color` does.
 
-use std::cell::Cell;
-
 use nsh_core::{
     AttributedText, BlendMode, Cursor, KeyframeAnimation, Keyframes, Transition, TransitionProps,
     ViewStyle, element::Spring, transition,
@@ -20,7 +18,7 @@ use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CADisplayLink, CAKeyframeAnimation, CALayer, CAMediaTiming,
-    CAMediaTimingFunction, CASpringAnimation, CATransaction, kCAFillModeBackwards,
+    CAMediaTimingFunction, CASpringAnimation, kCAFillModeBackwards,
 };
 use objc2_ui_kit::{
     UIAxis, UIPointerEffect, UIPointerShape, UIPointerStyle, UITargetedPreview, UIView,
@@ -44,52 +42,6 @@ const KEYFRAMES: &str = "nshKeyframes";
 /// overshoots, as CSS's does.
 fn timing(c: [f32; 4]) -> Retained<CAMediaTimingFunction> {
     CAMediaTimingFunction::functionWithControlPoints(c[0], c[1], c[2], c[3])
-}
-
-thread_local! {
-    /// The spring of the transition [`transition`] runs, while it restyles:
-    /// what [`animate_geometry`] moves its paths with.
-    static SPRING: Cell<Option<Spring>> = const { Cell::new(None) };
-    /// The property groups of the transition [`transition`] runs, while it
-    /// restyles ([`transitions`]).
-    static PROPS: Cell<TransitionProps> = const { Cell::new(TransitionProps(0)) };
-}
-
-/// Whether the transition restyling the view now animates `group`
-/// (`TransitionProps`' bits): for geometry only some groups move (a clip
-/// path transitions only when named).
-pub(crate) fn transitions(group: u8) -> bool {
-    PROPS.get().has(group)
-}
-
-/// A transaction's implicit animations (the view's sublayers) take a curve,
-/// not a spring: a fast start easing out over the spring's settling time,
-/// without its overshoot.
-const SPRING_CURVE: [f32; 4] = [0.2, 0.9, 0.3, 1.0];
-
-/// Layer properties a transition animates, by group.
-fn keys(props: TransitionProps) -> Vec<&'static NSString> {
-    let mut keys = Vec::new();
-    if props.has(TransitionProps::COLORS) {
-        keys.extend([ns_string!("backgroundColor"), ns_string!("borderColor")]);
-    }
-    if props.has(TransitionProps::OPACITY) {
-        keys.push(ns_string!("opacity"));
-    }
-    if props.has(TransitionProps::TRANSFORM) {
-        keys.push(ns_string!("transform"));
-    }
-    if props.has(TransitionProps::SHADOW) {
-        keys.extend([
-            ns_string!("shadowOpacity"),
-            ns_string!("shadowRadius"),
-            ns_string!("shadowOffset"),
-        ]);
-    }
-    if props.has(TransitionProps::SHAPE) {
-        keys.extend([ns_string!("cornerRadius"), ns_string!("borderWidth")]);
-    }
-    keys
 }
 
 /// `layer`'s value for `key` (key-value coding).
@@ -139,92 +91,124 @@ fn spring_change(
     Retained::into_super(a)
 }
 
-/// Runs `apply`, which sets geometry `layer` draws itself with, so that it
-/// animates along the current transaction: paths (a box shadow's
-/// `shadowPath`, a mask's `path`) and the corners of UIKit's own layers have
-/// no implicit action, so they would otherwise jump while the radius next to
-/// them transitions.
-pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOnce()) {
-    if CATransaction::disableActions() {
-        apply();
-        return;
-    }
-    // From what is on screen now, mid-animation included.
-    // SAFETY: the presentation layer is only read.
-    let presented = unsafe { layer.presentationLayer() };
-    let from = value(presented.as_deref().unwrap_or(layer), key);
-    apply();
-    let (Some(from), Some(to)) = (from, value(layer, key)) else {
-        return;
-    };
-    // SAFETY: `isEqual:` of NSObject.
-    let same: bool = unsafe { msg_send![&*from, isEqual: &*to] };
-    if same {
-        return;
-    }
-    let animation = match SPRING.get() {
-        Some(spring) => spring_change(key, &from, &to, spring),
-        None => change(
-            key,
-            &from,
-            &to,
-            CATransaction::animationDuration(),
-            CATransaction::animationTimingFunction().as_deref(),
-        ),
-    };
-    layer.addAnimation_forKey(&animation, Some(key));
+pub(crate) struct LayerChange {
+    layer: Retained<CALayer>,
+    key: &'static NSString,
+    target: Retained<AnyObject>,
+    from: Retained<AnyObject>,
+    track: Transition,
 }
 
-/// Runs `apply` (which restyles the view) so that the changes animate
-/// along `t`: the view's own layer through explicit animations from its
-/// current (presented) values, its sublayers through implicit ones.
-pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
-    let layer = view.layer();
-    let keys = keys(t.properties);
-    // From what is on screen now, mid-animation included.
-    // SAFETY: a plain getter; the presentation copy is only read.
-    let from_layer = unsafe { layer.presentationLayer() }.unwrap_or_else(|| layer.clone());
-    let before: Vec<Option<Retained<AnyObject>>> =
-        keys.iter().map(|k| value(&from_layer, k)).collect();
-    let duration = t.run_ms() as f64 / 1000.0;
-    let spring = t.spring;
-    let curve = if spring.is_some() {
-        SPRING_CURVE
-    } else {
-        t.easing
-    };
-    let curve = timing(curve);
-    CATransaction::begin();
-    CATransaction::setAnimationDuration(duration);
-    CATransaction::setAnimationTimingFunction(Some(&curve));
-    SPRING.set(spring);
-    PROPS.set(t.properties);
-    apply();
-    PROPS.set(TransitionProps(0));
-    SPRING.set(None);
-    CATransaction::commit();
-    // SAFETY: a plain clock read.
-    let now = objc2_quartz_core::CACurrentMediaTime();
-    for (key, from) in keys.iter().zip(before) {
-        let (Some(from), Some(to)) = (from, value(&layer, key)) else {
-            continue;
+impl LayerChange {
+    pub(crate) fn start(self) {
+        let Self {
+            layer,
+            key,
+            target,
+            from,
+            track,
+        } = self;
+        let Some(to) = value(&layer, key) else {
+            layer.removeAnimationForKey(key);
+            return;
         };
-        // SAFETY: `isEqual:` of NSObject.
-        let same: bool = unsafe { msg_send![&*from, isEqual: &*to] };
-        if same {
-            continue;
+        // SAFETY: Core Animation's KVC values implement NSObject.isEqual:.
+        let unchanged: bool = unsafe { msg_send![&*target, isEqual: &*to] };
+        if unchanged {
+            return;
         }
-        let a = match spring {
+        // SAFETY: the presentation value has the same type as the model value.
+        let arrived: bool = unsafe { msg_send![&*from, isEqual: &*to] };
+        if arrived {
+            layer.removeAnimationForKey(key);
+            return;
+        }
+        let a = match track.spring {
             Some(spring) => spring_change(key, &from, &to, spring),
-            None => change(key, &from, &to, duration, Some(&curve)),
+            None if track.run_ms() == 0.0 => {
+                // A zero duration uses the transaction default. Hold the shown
+                // value until removal reveals the new model value.
+                let hold = change(key, &from, &from, f64::from(track.delay) / 1000.0, None);
+                layer.addAnimation_forKey(&hold, Some(key));
+                return;
+            }
+            None => change(
+                key,
+                &from,
+                &to,
+                track.run_ms() as f64 / 1000.0,
+                Some(&timing(track.easing)),
+            ),
         };
-        if t.delay > 0.0 {
-            a.setBeginTime(now + t.delay as f64 / 1000.0);
+        if track.delay > 0.0 {
+            a.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + track.delay as f64 / 1000.0);
             // SAFETY: an immutable Core Animation constant.
             a.setFillMode(unsafe { kCAFillModeBackwards });
         }
         layer.addAnimation_forKey(&a, Some(key));
     }
+}
+
+pub(crate) fn style_changes(
+    layer: &CALayer,
+    decor: &crate::decor::Decor,
+    old: &ViewStyle,
+    new: &ViewStyle,
+) -> Vec<LayerChange> {
+    use TransitionProps as P;
+    let mut changes = Vec::new();
+    let mut visit = |group, layer: &CALayer, keys: &[&'static NSString]| {
+        let active = |t: &&Transition| t.properties.has(group) && t.run_ms() + t.delay > 0.0;
+        let Some(&track) = new.transitions().find(active) else {
+            if old.transitions().find(active).is_some() {
+                for &key in keys {
+                    layer.removeAnimationForKey(key);
+                }
+            }
+            return;
+        };
+        // SAFETY: the presentation copy is only read.
+        let shown = unsafe { layer.presentationLayer() };
+        for &key in keys {
+            if let Some(target) = value(layer, key) {
+                let from = shown
+                    .as_deref()
+                    .and_then(|l| value(l, key))
+                    .unwrap_or_else(|| target.clone());
+                changes.push(LayerChange {
+                    layer: layer.retain(),
+                    key,
+                    target,
+                    from,
+                    track,
+                });
+            }
+        }
+    };
+    visit(P::OPACITY, layer, &[ns_string!("opacity")]);
+    visit(P::TRANSFORM, layer, &[ns_string!("transform")]);
+    visit(
+        P::COLORS,
+        layer,
+        &[ns_string!("backgroundColor"), ns_string!("borderColor")],
+    );
+    visit(
+        P::SHAPE,
+        layer,
+        &[ns_string!("cornerRadius"), ns_string!("borderWidth")],
+    );
+    visit(
+        P::SHADOW,
+        layer,
+        &[
+            ns_string!("shadowColor"),
+            ns_string!("shadowOpacity"),
+            ns_string!("shadowOffset"),
+            ns_string!("shadowRadius"),
+        ],
+    );
+    decor.transition_keys(&mut visit);
+    changes
 }
 
 #[derive(PartialEq, Eq)]

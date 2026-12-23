@@ -4,6 +4,9 @@ use crate::NativeComponent;
 
 pub(crate) struct NshView {
     pub(crate) tree_order: usize,
+    /// Slot in the last frame that drew this view. Check the node ID
+    /// before using it, since a later frame may have skipped the view.
+    pub(crate) geometry_index: usize,
     pub(crate) kind: ViewKind,
     pub(crate) concealed: bool,
     pub(crate) stack: Option<Box<nsh_core::navigation::Stack>>,
@@ -41,6 +44,7 @@ impl NshView {
     pub(crate) fn new(kind: ViewKind) -> Self {
         Self {
             tree_order: usize::MAX,
+            geometry_index: usize::MAX,
             kind,
             concealed: matches!(kind, ViewKind::Screen | ViewKind::HeaderItem),
             stack: (kind == ViewKind::Stack).then(Default::default),

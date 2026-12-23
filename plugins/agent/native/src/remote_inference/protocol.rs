@@ -76,9 +76,7 @@ pub(crate) struct RemotePreparedModel {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub(crate) enum ModelClientFrame {
-    ListCatalog {
-        refresh: bool,
-    },
+    WatchCatalog,
     PrepareModel {
         connection_id: String,
         model_id: String,
@@ -115,13 +113,24 @@ pub(crate) enum ModelClientFrame {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Discovery {
+    Refreshing,
+    Ready,
+    Failed,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub(crate) enum ModelServerFrame {
     Catalog {
         native: Vec<ModelChoice>,
         external: Vec<ModelChoice>,
+        discovery: Discovery,
     },
+    CatalogRetired,
+    CatalogReplaced,
     PreparedModel(Result<Box<RemotePreparedModel>, String>),
     Event(Box<ModelEvent>),
     Done,

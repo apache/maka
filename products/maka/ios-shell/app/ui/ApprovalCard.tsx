@@ -17,8 +17,21 @@
  * under the License.
  */
 
-import { cleanup, fontScale, reduceMotion, signal, Text, View, token, windowSize } from 'nsh';
-import { spacing, type } from '../theme/tokens';
+import {
+  cleanup,
+  effect,
+  fontScale,
+  lifecycle,
+  screenReaderEnabled,
+  setAccessibilityFocus,
+  signal,
+  Text,
+  View,
+  type ViewRef,
+  token,
+  windowSize,
+} from 'nsh';
+import { motion, spacing, type } from '../theme/tokens';
 import { tr } from '../locale';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
@@ -62,12 +75,11 @@ export function ApprovalButton(props: {
         if (props.busy) return;
         props.onPress();
       }}
+      pressScale={props.floating ? 'none' : 'default'}
       class={
         props.floating
-          ? 'disabled:opacity-45'
-          : reduceMotion()
-            ? 'active:opacity-85 disabled:opacity-45'
-            : 'active:scale-[0.96] active:opacity-85 disabled:opacity-45 transition duration-150'
+          ? `transition-colors duration-${motion.release} motion-reduce:transition-none disabled:opacity-45`
+          : `active:opacity-85 transition-[opacity,transform] duration-${motion.release} motion-reduce:transition-none disabled:opacity-45`
       }
       activeStyle={
         props.floating
@@ -140,10 +152,14 @@ export function approvalFeedback<T>() {
   };
 }
 
-export function ApprovalFeedback(props: { accepted: boolean | null }) {
+export function ApprovalFeedback(props: {
+  accepted: boolean | null;
+  focusOutcome?: () => boolean;
+}) {
   return (
     <If when={props.accepted !== null}>
       <ApprovalOutcome
+        focusOutcome={props.focusOutcome}
         title={props.accepted ? tr('Allowed') : tr('Denied')}
         accepted={props.accepted === true}
       />
@@ -151,7 +167,19 @@ export function ApprovalFeedback(props: { accepted: boolean | null }) {
   );
 }
 
-export function ApprovalOutcome(props: { title: string; accepted: boolean }) {
+export function ApprovalOutcome(props: {
+  title: string;
+  accepted: boolean;
+  focusOutcome?: () => boolean;
+}) {
+  let label: ViewRef;
+  const laidOut = signal(false);
+  let focused = false;
+  effect(() => {
+    if (focused || !laidOut() || !props.focusOutcome?.() || lifecycle() !== 'active') return;
+    focused = true;
+    if (screenReaderEnabled()) setAccessibilityFocus(label);
+  });
   const color = () => token(props.accepted ? 'approval-accepted' : 'muted-foreground');
   return (
     <View
@@ -168,7 +196,13 @@ export function ApprovalOutcome(props: { title: string; accepted: boolean }) {
       }}
     >
       <Icon name={props.accepted ? 'checkCircle' : 'xCircle'} size={14} color={color()} />
-      <Text style={{ ...type.footnote, flexShrink: 1, color: color() }}>{props.title}</Text>
+      <Text
+        ref={(node) => (label = node)}
+        onLayout={() => laidOut.set(true)}
+        style={{ ...type.footnote, flexShrink: 1, color: color() }}
+      >
+        {props.title}
+      </Text>
     </View>
   );
 }
@@ -225,6 +259,8 @@ export function ApprovalActions(props: {
 }
 
 export function ApprovalCard(props: {
+  headingRef?: (node: ViewRef) => void;
+  focusOutcome?: () => boolean;
   badge: string;
   timestamp?: string;
   sourceLine: string;
@@ -317,6 +353,8 @@ export function ApprovalCard(props: {
             </Text>
           </If>
           <Text
+            ref={props.headingRef}
+            role={props.inline ? 'header' : undefined}
             style={{
               ...type.headline,
               color: token('foreground'),
@@ -364,7 +402,7 @@ export function ApprovalCard(props: {
             </If>
           }
         >
-          <ApprovalFeedback accepted={props.accepted ?? null} />
+          <ApprovalFeedback accepted={props.accepted ?? null} focusOutcome={props.focusOutcome} />
         </If>
       </View>
       <If when={props.divider}>

@@ -54,6 +54,19 @@ impl CallerFence {
         if !crate::interactions::sql::active_session(connection, &self.execution.session_id)? {
             return Ok(CallerStatus::Unavailable);
         }
+        if self.execution.is_automation() {
+            return Ok(match self.expected_basis {
+                Some(basis)
+                    if crate::interactions::sql::current_basis(
+                        connection,
+                        &self.execution.session_id,
+                    )? == Some(basis) =>
+                {
+                    CallerStatus::Current
+                }
+                _ => CallerStatus::AuthorizationChanged,
+            });
+        }
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE run=?1 AND session=?2)",
             rusqlite::params![self.execution.run_id.to_string(), self.execution.session_id],
@@ -607,6 +620,24 @@ impl Store {
             ))
             .await
     }
+    pub async fn latest_imported_sessions_by_source(
+        &self,
+        owner: RunOwner,
+        prefix: String,
+        adapter: String,
+        external_session_ids: Vec<String>,
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        self.data
+            .query(
+                crate::session_history::snapshot::LatestImportedSessionsBySource {
+                    owner,
+                    prefix,
+                    adapter,
+                    external_session_ids,
+                },
+            )
+            .await
+    }
     pub async fn publication_item(
         &self,
         run: RunId,
@@ -843,12 +874,14 @@ impl Store {
     pub async fn missing_external_returns(
         &self,
         spec: &RunSpec,
+        scope: crate::external_effects::MissingReturnScope,
     ) -> Result<Vec<crate::external_effects::MissingReturn>, StoreError> {
         self.data
             .query(crate::external_effects::MissingReturns {
                 owner: spec.owner.clone(),
                 session: spec.session_id.clone(),
                 binding: spec.permission_basis.binding.id,
+                scope,
             })
             .await
     }
