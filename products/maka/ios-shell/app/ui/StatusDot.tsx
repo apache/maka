@@ -18,39 +18,38 @@
  */
 
 import { View, token } from 'nsh';
+import { differentiateWithoutColor, increaseContrast } from '../theme/tokens';
+import { Icon } from './Icon';
 
-export type StatusKind = 'online' | 'working' | 'waiting' | 'offline' | 'error';
+import { status, type StatusKind } from './status';
+
+export type { StatusKind } from './status';
 
 export function StatusDot(props: { kind: StatusKind; size?: number }) {
   const size = () => props.size ?? 8;
-  const color = () => {
-    switch (props.kind) {
-      case 'online':
-        return token('success');
-      case 'working':
-        return token('primary');
-      case 'waiting':
-        return token('warning');
-      case 'error':
-        return token('destructive');
-      case 'offline':
-        return token('offline');
-    }
-  };
+  const symbols = () => increaseContrast() || differentiateWithoutColor();
+  const color = () => token(status[props.kind].color);
   const hollow = () => props.kind === 'offline';
   const radius = () =>
     props.kind === 'error' ? Math.max(1.5, Math.round(size() * 0.25)) : size() / 2;
   return (
-    <View
-      accessibilityElementsHidden
-      style={{
-        width: size(),
-        height: size(),
-        borderRadius: radius(),
-        backgroundColor: hollow() ? 'transparent' : color(),
-        borderWidth: hollow() ? 1.5 : 0,
-        borderColor: hollow() ? color() : undefined,
-      }}
-    />
+    <If
+      when={symbols() ? status[props.kind].glyph : undefined}
+      else={
+        <View
+          accessibilityElementsHidden
+          style={{
+            width: size(),
+            height: size(),
+            borderRadius: radius(),
+            backgroundColor: hollow() ? 'transparent' : color(),
+            borderWidth: hollow() ? 1.5 : 0,
+            borderColor: hollow() ? color() : undefined,
+          }}
+        />
+      }
+    >
+      {(name) => <Icon name={name()} size={size()} color={color()} strokeWidth={2.5} />}
+    </If>
   );
 }
