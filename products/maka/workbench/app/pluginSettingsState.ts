@@ -114,7 +114,14 @@ const initialValue = (field: SettingField): SettingValue =>
         : { kind: 'text', text: '' });
 
 export type PluginSettingsTab = 'installed' | 'marketplace';
-export type CommunityPluginCategory = 'all' | 'quick' | 'other';
+export type CommunityPluginCategory = 'all' | 'room' | 'quick' | 'other';
+export type CommunityRoomSpaceInfo = {
+  id: string;
+  displayName: string;
+  description: string;
+  defaultCompanionSpaces: string[];
+  capabilities: string[];
+};
 export type CommunityPluginRepo = {
   name: string;
   id?: string | null;
@@ -123,6 +130,7 @@ export type CommunityPluginRepo = {
   category: string;
   title: string;
   version?: string | null;
+  roomSpaces?: CommunityRoomSpaceInfo[];
 };
 export type PluginUpdateFeedback = {
   groupId: string;
@@ -135,7 +143,11 @@ type CommunityPluginCacheEntry = {
   more: boolean;
 };
 const communityCacheLimit = 30;
-const communityCacheKey = (term: string, locale: string) => JSON.stringify([term, locale]);
+type CommunitySearchScope = 'default' | 'room';
+const communityScopeForCategory = (cat: CommunityPluginCategory): CommunitySearchScope =>
+  cat === 'room' ? 'room' : 'default';
+const communityCacheKey = (term: string, locale: string, scope: CommunitySearchScope) =>
+  JSON.stringify([scope, term, locale]);
 
 // This is a read projection and an unsaved field, never another deployment
 // manager. The original Host source and Settings journal own every change.
@@ -213,6 +225,20 @@ export function createPluginSettings(
   const inspectedRepos = signal<Record<string, CommunityPluginRepo>>({});
   const updateFeedback = signal<PluginUpdateFeedback | null>(null);
   const installedCommunityIds = signal<Record<string, string>>({});
+  const installedRoomPackages = signal<Map<string, { version: string | null }>>(new Map());
+  const refreshRoomPackages = async () => {
+    try {
+      const res = await host.query('management', 'roomSpaces', {});
+      if (!alive) return;
+      const next = new Map<string, { version: string | null }>();
+      for (const pkg of res.packages ?? []) {
+        next.set(pkg.package.id, { version: pkg.version ?? null });
+      }
+      installedRoomPackages.set(next);
+    } catch {
+      // Keep prior snapshot while host reconnects or in minimal unit test stubs.
+    }
+  };
   const communityQuery = signal(restored?.communityQuery ?? '');
   const communityCategory = signal<CommunityPluginCategory>(restored?.communityCategory ?? 'all');
   const communityRows = signal<CommunityPluginRepo[]>([]);
@@ -240,8 +266,13 @@ export function createPluginSettings(
       if (oldest !== undefined) communityCache.delete(oldest);
     }
   };
-  async function loadCommunity(term: string, next: number, locale: string) {
-    const key = communityCacheKey(term, locale);
+  async function loadCommunity(
+    term: string,
+    next: number,
+    locale: string,
+    scope: CommunitySearchScope,
+  ) {
+    const key = communityCacheKey(term, locale, scope);
     clearCommunityTimer();
     const ticket = ++communityGeneration;
     communityKey = key;
@@ -251,7 +282,10 @@ export function createPluginSettings(
       communityError.set('');
     });
     try {
-      const found = await nativeHost.communityPlugins(term, next, locale);
+      const found =
+        scope === 'room'
+          ? await nativeHost.communityRoomPlugins(term, next, locale)
+          : await nativeHost.communityPlugins(term, next, locale);
       if (!alive || ticket !== communityGeneration) return;
       const combined = new Map((next === 1 ? [] : communityRows()).map((r) => [r.name, r]));
       for (const repo of found.repositories) combined.set(repo.name, repo);
@@ -277,9 +311,14 @@ export function createPluginSettings(
       }
     }
   }
-  const syncCommunity = (rawTerm: string, locale: string) => {
+  const syncCommunity = (
+    rawTerm: string,
+    locale: string,
+    cat: CommunityPluginCategory = communityCategory(),
+  ) => {
     const term = rawTerm.trim();
-    const key = communityCacheKey(term, locale);
+    const scope = communityScopeForCategory(cat);
+    const key = communityCacheKey(term, locale, scope);
     if (communityKey === key) {
       if (communityInFlightKey === key || communityTimer !== null) return;
       if (communityCache.has(key) || communityError() !== '') return;
@@ -313,7 +352,7 @@ export function createPluginSettings(
     const run = () => {
       communityTimer = null;
       if (!alive || ticket !== communityGeneration) return;
-      void loadCommunity(term, 1, locale);
+      void loadCommunity(term, 1, locale, scope);
     };
     if (term) communityTimer = setTimeout(run, 450);
     else run();
@@ -452,11 +491,7 @@ export function createPluginSettings(
   const load = async (keep: InstanceId | null = selected()?.instance ?? null) => {
     if (!visible()) return;
     const reading = ++generation;
-    batch(() => {
-      inventory.set(null);
-      detailFields.set(null);
-      loading.set(true);
-    });
+    loading.set(true);
     try {
       const result = await readManagedInstances(host, () => visible() && reading === generation);
       if (!result || !visible() || reading !== generation) return;
@@ -471,7 +506,9 @@ export function createPluginSettings(
         selected.set(retainedGroup?.primary ?? retained);
         loading.set(false);
       });
+      void refreshRoomPackages();
       if (retainedGroup) await readGroupFields(retainedGroup, source);
+      else detailFields.set(null);
     } catch (reason) {
       if (visible() && reading === generation) operations.report(reason);
     } finally {
@@ -681,13 +718,15 @@ export function createPluginSettings(
     communityError,
     syncCommunity,
     reloadCommunity(locale: string) {
-      void loadCommunity(communityQuery().trim(), 1, locale);
+      const scope = communityScopeForCategory(communityCategory());
+      void loadCommunity(communityQuery().trim(), 1, locale, scope);
     },
     loadMoreCommunity(locale: string) {
       const term = communityQuery().trim();
-      const key = communityCacheKey(term, locale);
+      const scope = communityScopeForCategory(communityCategory());
+      const key = communityCacheKey(term, locale, scope);
       if (communityBusy() || !communityMore() || communityKey !== key || communityPage < 1) return;
-      void loadCommunity(term, communityPage + 1, locale);
+      void loadCommunity(term, communityPage + 1, locale, scope);
     },
     snapshot(): PluginSettingsSnapshot {
       return {
@@ -736,6 +775,15 @@ export function createPluginSettings(
         packageId,
         installedCommunityIds(),
       );
+    },
+    installedRoomPackage(repo: string, packageId?: string | null) {
+      const rooms = installedRoomPackages();
+      const ids = installedCommunityIds();
+      const candidate = packageId || ids[repo] || null;
+      if (candidate && rooms.has(candidate)) {
+        return { packageId: candidate, version: rooms.get(candidate)!.version };
+      }
+      return null;
     },
     communityInstance(repo: string, packageId?: string | null) {
       return this.communityGroup(repo, packageId)?.primary;
@@ -1220,6 +1268,7 @@ export function createPluginSettings(
               const hasHost = Boolean(entries?.host);
               const namedHosts = entries?.hosts ?? [];
               const hasUi = entries ? Boolean(entries.ui) : true;
+              const hasRoomSpaces = (entries?.roomSpaces?.length ?? 0) > 0;
               const edits: CompositionChange[] = [];
               const localHosts = new Map<string | null, string>();
 
@@ -1299,6 +1348,15 @@ export function createPluginSettings(
                 }
               }
               if (edits.length === 0) {
+                if (hasRoomSpaces) {
+                  installedCommunityIds.set({
+                    ...installedCommunityIds(),
+                    [repo]: downloaded.value.package.id,
+                  });
+                  await refreshRoomPackages();
+                  await host.refresh();
+                  return;
+                }
                 throw new Error('Plugin package declares no host, UI, or composition entry.');
               }
 
@@ -1430,11 +1488,9 @@ export function createPluginSettings(
       checkingUpdate.set(null);
       updateFeedback.set(null);
       editor.set(null);
+      inventory.set(null);
+      detailFields.set(null);
       if (visible()) void load();
-      else {
-        inventory.set(null);
-        detailFields.set(null);
-      }
     },
     back,
     returnToRoot() {

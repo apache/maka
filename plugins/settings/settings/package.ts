@@ -91,6 +91,10 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Storage'),
         },
+        imports: {
+          kind: 'settings',
+          title: localizedTitle('Import'),
+        },
         'system-permissions': {
           kind: 'settings',
           title: localizedTitle('System permissions'),

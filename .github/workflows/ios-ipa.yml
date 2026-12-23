@@ -72,6 +72,7 @@ on:
       - "scripts/rust/package-ios.mjs"
       - "scripts/rust/package-ios-live-activity.mjs"
       - "scripts/rust/package-ios.test.mjs"
+      - ".github/actions/setup-forge/action.yml"
       - ".github/workflows/ios-ipa.yml"
   pull_request:
     paths: *ios_paths
@@ -101,10 +102,9 @@ jobs:
       - name: Install JavaScript build dependencies
         run: npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
 
-      - name: Install Rust and iOS targets
-        run: |
-          rustup update stable --no-self-update
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - uses: ./.github/actions/setup-forge
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - uses: actions/cache@v6
         with:

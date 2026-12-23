@@ -38,7 +38,7 @@ mod output;
 pub mod system;
 pub use output::{Captured as PipeResult, Outcome as ProcessOutcome, Termination};
 #[cfg(unix)]
-mod group;
+pub mod group;
 mod process;
 pub mod pty;
 mod shell;

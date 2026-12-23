@@ -229,8 +229,14 @@ impl Script {
         system: SystemConfig,
     ) -> Option<(Self, u128)> {
         let result: Result<(Self, u128), String> = (|| {
-            if matches!(bundle.code, BundleCode::Bytecode(_)) {
-                return Err("the browser JavaScript host cannot execute QuickJS bytecode".into());
+            if matches!(
+                bundle.code,
+                BundleCode::Bytecode(_) | BundleCode::PluginSource { .. }
+            ) {
+                return Err(
+                    "the browser JavaScript host cannot execute QuickJS bytecode or plugin source"
+                        .into(),
+                );
             }
             let host = NEXT
                 .with(|slot| slot.borrow_mut().take())
@@ -313,6 +319,12 @@ impl Script {
     pub(crate) fn host_event(&self, name: &str, data: nsh_core::JsonValue) {
         self.0.host_event(name, data);
     }
+
+    pub(crate) fn deliver_space_message(&self, _: &nsh_core::JsonValue) {}
+
+    pub(crate) fn deliver_space_binary(&self, _: &[u8]) {}
+
+    pub(crate) fn notify_ready(&self) {}
     pub(crate) fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
         self.0.host_reply(id, result);
     }

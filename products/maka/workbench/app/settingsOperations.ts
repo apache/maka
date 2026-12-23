@@ -37,6 +37,8 @@ export function settingsValue(reply: unknown): unknown {
   if (receipt?.kind === 'unavailable' && typeof receipt.diagnostic === 'string')
     throw new Error(receipt.diagnostic);
   const outcome = receipt?.kind === 'recorded' && record(receipt.outcome) ? receipt.outcome : null;
+  if (outcome?.kind === 'unknown' && typeof outcome.diagnostic === 'string')
+    throw new Error(outcome.diagnostic);
   if (outcome?.kind !== 'returned')
     throw new Error(
       `No returned result for settings operation (${outcome?.kind ?? receipt?.kind ?? 'missing receipt'})`,
@@ -324,7 +326,18 @@ export function createSettingsOperations(host: Host) {
                 await notifyRecovered(original, value, afterKnown);
                 continue;
               }
-              if (original.endpoint === 'settings' && original.method === 'storageCleanup') {
+              if (
+                original.endpoint === 'settings' &&
+                [
+                  'storageCleanup',
+                  'createModelShareInvite',
+                  'reissueModelShareInvite',
+                  'updateModelShare',
+                  'revokeModelShare',
+                  'connectModelShare',
+                  'removeModelShareSource',
+                ].includes(original.method)
+              ) {
                 await notifyRecovered(original, value, afterKnown);
                 continue;
               }

@@ -157,10 +157,14 @@ impl BuiltinRunning {
             BuiltinServerInviteRole::Host | BuiltinServerInviteRole::Any
                 if invite.profile.is_some() =>
             {
-                Some(format!(
-                    "maka host join --invite-link {} --root ~/.maka/root",
+                let mut cmd = format!(
+                    "maka host join --invite-link {}",
                     shell_quote(link.as_str())
-                ))
+                );
+                if self.allow_insecure_http && invite.server_url.starts_with("http://") {
+                    cmd.push_str(" --allow-insecure-http");
+                }
+                Some(cmd)
             }
             BuiltinServerInviteRole::Host | BuiltinServerInviteRole::Any => {
                 let mut parts = vec![
@@ -168,8 +172,6 @@ impl BuiltinRunning {
                     shell_quote(&invite.server_url),
                     "--token".to_owned(),
                     shell_quote(&invite.token),
-                    "--root".to_owned(),
-                    "~/.maka/root".to_owned(),
                 ];
                 if let Some(pin) = invite.cert_sha256.as_deref() {
                     parts.push("--cert-sha256".to_owned());

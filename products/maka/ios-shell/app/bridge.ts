@@ -514,20 +514,6 @@ export function onHostState(listener: (state: HostStateSnapshot) => void): () =>
   });
 }
 
-export interface OperationRecovery {
-  rootId: string;
-  session: string;
-  settled: number;
-  pending: number;
-  error?: string;
-}
-
-export function onOperationRecovery(listener: (status: OperationRecovery) => void): () => void {
-  return host.on('ios.operationRecovery', (data) => {
-    if (data && typeof data === 'object') listener(data as unknown as OperationRecovery);
-  });
-}
-
 type RecoveredSend = { rootId: string; sessionId: string; operationId: string } & (
   | { value: AgentSendResult }
   | { rejected: string }
@@ -715,3 +701,19 @@ export const readMirror = (
   host.call('ios.readMirror', { generation, request }, { timeout: 0 }) as Promise<
     import('../../../../plugins/shared/makaServer').MirrorReply
   >;
+
+export const registerSpaceWebAssets = (
+  spaceId: string,
+  entryPath: string,
+  files: Record<string, string>,
+) =>
+  host.call(
+    'ios.registerSpaceWebAssets',
+    { spaceId, entryPath, files },
+    { timeout: 0 },
+  ) as Promise<{ ok: boolean; mountId: string }>;
+
+export const unregisterSpaceWebAssets = (mountId: string) =>
+  host.call('ios.unregisterSpaceWebAssets', { mountId }, { timeout: 0 }) as Promise<{
+    ok: boolean;
+  }>;

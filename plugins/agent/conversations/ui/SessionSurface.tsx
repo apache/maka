@@ -62,6 +62,8 @@ import {
   SideReactions,
 } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  decodeFilePath,
+  fileInvocation,
   interleavePeerGroups,
   matchesBotMentionQuery,
   sessionInvocation,
@@ -113,6 +115,7 @@ import {
   workspaceViewContract,
   settingsViewContract,
   type WorkspaceViewHandle,
+  type WorkspaceFileDropTarget,
   type ConversationShell,
   type ConversationNavigationInput,
   type ConversationSessionInput,
@@ -167,7 +170,7 @@ import {
   draftPermissionChange,
 } from './draftPermissions';
 import { createSessionSwitchCoordinator } from './sessionSwitchCoordinator';
-import { ImportConversationDialog } from '../../../../products/maka/workbench/app/ImportConversationDialog';
+import { encodeImportSettingsPage } from '../../../../products/maka/workbench/app/importConversationCore';
 import {
   RecallSearch,
   type RecallAnchor,
@@ -253,7 +256,6 @@ import {
   type ActiveWorker,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
-import { BotChoiceViewportStrip } from '../../../../products/maka/workbench/app/ComposerDetails';
 import {
   botChoiceItemKey,
   createBotChoiceDispatcher,
@@ -322,12 +324,6 @@ type OverlayTarget = {
     }
   // `within`: the search starts in the open conversation only.
   | { kind: 'search'; within?: boolean }
-  | {
-      kind: 'import';
-      initialCwd?: string;
-      initialWorkspacePath?: string;
-      initialRootId?: string;
-    }
   | { kind: 'models'; focusOnClose?: 'composer' }
   | { kind: 'settings'; model?: ModelSelection; page?: string }
   | {
@@ -414,6 +410,7 @@ type Submission =
   | { kind: 'finishing'; attempt: SubmissionAttempt };
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
+  fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -793,7 +790,7 @@ export function createConversationUi(
   };
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
-  let editor: ComposerFocusHandle | undefined;
+  const composerEditor = signal<ComposerFocusHandle | null>(null);
   let focusStageDraft: (() => void) | null = null;
   const composerSession = computed(() => {
     const owner = handle();
@@ -809,7 +806,7 @@ export function createConversationUi(
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
     if (isTouchIdiom()) return;
-    (compactInput ?? editor)?.focus();
+    (compactInput ?? composerEditor())?.focus();
   };
   const browserFocused = signal(false);
   let alive = true;
@@ -2124,6 +2121,7 @@ export function createConversationUi(
     const botId = botSession();
     const owner = handle();
     if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    const editor = composerEditor();
     if (editor?.insertText) {
       void editor
         .insertText(content)
@@ -2164,12 +2162,41 @@ export function createConversationUi(
       },
     });
   };
-  let measureComposerCard: (() => Promise<ComposerDropBounds | null>) | null = null;
-  const draggedWorkerLabel = signal<string | null>(null);
+  const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
+  const draggedReferenceLabel = signal<string | null>(null);
   effect(() => {
     selected();
-    draggedWorkerLabel.set(null);
+    draggedReferenceLabel.set(null);
   });
+  const referenceTarget: WorkspaceFileDropTarget = {
+    async measure() {
+      try {
+        return (await measureComposerCard()?.()) ?? null;
+      } catch (reason) {
+        report(reason);
+        return null;
+      }
+    },
+    highlight: (label) => draggedReferenceLabel.set(label),
+    insert(path) {
+      const name = decodeFilePath(path);
+      if (name === null) {
+        error.set(tr('This file name cannot be inserted as text.'));
+        return;
+      }
+      void composerEditor()?.insertReference?.(fileInvocation(name)).catch(report);
+    },
+  };
+  const fileDropTarget = () =>
+    paneVisible() &&
+    !hasOpenModalSurface() &&
+    !reloading() &&
+    !automationsOpen() &&
+    composerSession()?.editable() &&
+    composerEditor()?.insertReference &&
+    measureComposerCard()
+      ? referenceTarget
+      : null;
   const openBotWorker = (workerId: string) => {
     const beside = shell()?.openBeside;
     if (beside) {
@@ -2187,6 +2214,7 @@ export function createConversationUi(
       return;
     }
     const token = workerReferenceToken(worker);
+    const editor = composerEditor();
     if (editor?.insertReference) {
       void editor
         .insertReference(token)
@@ -3141,6 +3169,14 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  if (!side)
+    effect(() => {
+      const owner = handle();
+      if (!owner) return;
+      const anchor = effectiveFleet()?.recall?.takeAnchor(host.rootId, owner.sessionId);
+      if (anchor)
+        untracked(() => void owner.reveal(anchor, () => alive && handle() === owner).catch(report));
+    });
   const rawBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
     const fromHead = notificationBotHead()?.openChoices;
     return fromHead ?? effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
@@ -3267,12 +3303,12 @@ export function createConversationUi(
     if (!alive || selected() !== origin) return false;
     if (instance !== null && overlay()?.instance !== instance) return false;
     const opened = await switchSession(
-      target.sessionId,
+      target.ref.sessionId,
       { sessionId: origin, instance },
       target.anchor,
       { preempt: true },
     );
-    if (!opened || !alive || selected() !== target.sessionId) return false;
+    if (!opened || !alive || selected() !== target.ref.sessionId) return false;
     closeAutomations();
     if (!target.anchor) handle()?.jumpLatest(null);
     browserFocus.set(false);
@@ -3487,13 +3523,22 @@ export function createConversationUi(
       invokeCommand({ id: 'new', sessionId });
     },
     importConversation: (options) => {
-      openLocalOverlay(() => ({
-        kind: 'import',
-        sessionId: selected(),
-        initialCwd: options?.cwd,
-        initialWorkspacePath: options?.workspacePath,
-        initialRootId: options?.rootId,
-      }));
+      if (!shell() || reloading()) return;
+      const page = encodeImportSettingsPage({
+        cwd: options?.cwd,
+        workspacePath: options?.workspacePath,
+      });
+      const targetRootId = options?.rootId;
+      if (targetRootId && targetRootId !== host.rootId) {
+        const fleet = effectiveFleet();
+        const remoteRoot = fleet?.roots().find((root) => root.rootId === targetRootId);
+        if (remoteRoot && fleet?.openSettingsOn) {
+          overlay.set(null);
+          fleet.openSettingsOn(remoteRoot, page);
+          return;
+        }
+      }
+      open({ kind: 'settings', sessionId: selected(), page });
     },
     addProject: projectRegistration.addProject,
     addingProject: projectRegistration.adding,
@@ -3515,9 +3560,9 @@ export function createConversationUi(
       if (shell() && !reloading()) open({ kind: 'settings', sessionId });
     },
     search: () => {
-      void ensureLocalSurface().then((ready) => {
-        if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
-      });
+      const recall = effectiveFleet()?.recall;
+      if (recall) recall.search();
+      else invokeOwn('sessions');
     },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
@@ -3732,6 +3777,7 @@ export function createConversationUi(
   };
   let leaveGeneration = 0;
   const sessionHandle: ConversationSessionHandle = {
+    searchConversations: () => invokeOwn('sessions'),
     title: () =>
       automationsOpen()
         ? tr('Automations')
@@ -4029,6 +4075,7 @@ export function createConversationUi(
   return {
     sessionId: selected,
     viewing,
+    fileDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -4060,6 +4107,7 @@ export function createConversationUi(
         workspaceViewContract,
         {
           sessions: window.sessions,
+          fileDropTarget: window.fileDropTarget,
           directory: (id) => {
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
@@ -4791,11 +4839,9 @@ export function createConversationUi(
                     dropFiles = drop;
                   }}
                   fileDragging={fileDragging}
-                  measureComposerCard={(measure) => {
-                    measureComposerCard = measure;
-                  }}
+                  measureComposerCard={measureComposerCard.set}
                   dropHighlight={() => {
-                    const label = draggedWorkerLabel();
+                    const label = draggedReferenceLabel();
                     if (!label) return null;
                     return {
                       active: true,
@@ -4803,35 +4849,29 @@ export function createConversationUi(
                     };
                   }}
                   aboveTray={
-                    <View style={{ alignSelf: 'stretch' }}>
-                      <BotWorkerPills
-                        workers={activeBotWorkers}
-                        pinnedTemplates={pinnedBotTemplates}
-                        onActivatePinnedTemplate={activatePinnedPrompt}
-                        canSendPinnedTemplate={canSendPinnedPrompt}
-                        canInsertPinnedTemplate={canInsertPinnedPrompt}
-                        pinnedSendBlockMessage={pinnedSendBlockMessage}
-                        open={openBotWorker}
-                        reference={referenceBotWorker}
-                        canReference={() => Boolean(handle()?.editable())}
-                        measureDropTarget={() =>
-                          measureComposerCard ? measureComposerCard() : Promise.resolve(null)
-                        }
-                        onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
-                      />
-                      <BotChoiceViewportStrip
-                        openChoices={activeBotOpenChoices}
-                        visibility={() =>
-                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null
-                        }
-                        lastFocusedKey={() =>
-                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null
-                        }
-                        onJumpChoice={(choice) => {
+                    <BotWorkerPills
+                      workers={activeBotWorkers}
+                      pinnedTemplates={pinnedBotTemplates}
+                      onActivatePinnedTemplate={activatePinnedPrompt}
+                      canSendPinnedTemplate={canSendPinnedPrompt}
+                      canInsertPinnedTemplate={canInsertPinnedPrompt}
+                      pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      open={openBotWorker}
+                      reference={referenceBotWorker}
+                      canReference={() => Boolean(handle()?.editable())}
+                      measureDropTarget={referenceTarget.measure}
+                      onDragOverTarget={referenceTarget.highlight}
+                      choiceStrip={{
+                        openChoices: activeBotOpenChoices,
+                        visibility: () =>
+                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null,
+                        lastFocusedKey: () =>
+                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null,
+                        onJumpChoice: (choice) => {
                           void handle()?.jumpToBotChoice?.(choice);
-                        }}
-                      />
-                    </View>
+                        },
+                      }}
+                    />
                   }
                   blocked={reloading}
                   active={() =>
@@ -4850,8 +4890,13 @@ export function createConversationUi(
                   shelfStatus={shelfStatus}
                   attach={(node) => {
                     for (const unbind of unbindEditorKeys.splice(0)) unbind();
-                    editor = node;
+                    composerEditor.set(node);
                     bindKeys(node);
+                    cleanup(() => {
+                      if (composerEditor() !== node) return;
+                      composerEditor.set(null);
+                      for (const unbind of unbindEditorKeys.splice(0)) unbind();
+                    });
                   }}
                   commands={composerCommands}
                   role={
@@ -5156,52 +5201,23 @@ export function createConversationUi(
                 if (current.kind === 'search')
                   return (
                     <RecallSearch
+                      fleet={effectiveFleet()}
                       origin={current.sessionId}
                       within={current.within}
-                      open={(origin, target) => openRecalled(current.instance, origin, target)}
+                      open={(origin, target) =>
+                        target.ref.rootId === host.rootId
+                          ? openRecalled(current.instance, origin, target)
+                          : effectiveFleet()!.recall!.open(target.ref, target.anchor)
+                      }
                       onImport={() => {
                         closeOverlay(current.instance);
-                        openLocalOverlay(() => ({
-                          kind: 'import',
+                        open({
+                          kind: 'settings',
                           sessionId: selected(),
-                        }));
-                      }}
-                      close={() => closeOverlay(current.instance)}
-                    />
-                  );
-                if (current.kind === 'import')
-                  return (
-                    <ImportConversationDialog
-                      initialCwd={current.initialCwd}
-                      initialWorkspacePath={current.initialWorkspacePath}
-                      initialRootId={current.initialRootId}
-                      projects={browsing
-                        .projects()
-                        .filter((project) => !project.archived && Boolean(project.path))
-                        .map((project) => ({
-                          id: project.reference.id,
-                          name: project.name,
-                          path: project.path!,
-                        }))}
-                      fleet={effectiveFleet()}
-                      close={() => closeOverlay(current.instance)}
-                      onOpenSession={(sessionId, targetRootId, shouldFocus) => {
-                        const fleet = effectiveFleet();
-                        if (targetRootId && targetRootId !== host.rootId) {
-                          if (fleet) {
-                            void fleet.catalog.refresh();
-                            fleet.openSession({ rootId: targetRootId, sessionId, kind: 'agent' });
-                          }
-                          return;
-                        }
-                        closeAutomations();
-                        void browsing.refresh();
-                        void selectBrowsed(sessionId, selected()).then((opened) => {
-                          if (opened === true && alive && shouldFocus) {
-                            focusComposer();
-                          }
+                          page: encodeImportSettingsPage(),
                         });
                       }}
+                      close={() => closeOverlay(current.instance)}
                     />
                   );
                 if (current.kind === 'sessions')

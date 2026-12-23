@@ -67,11 +67,17 @@ function Fixture() {
   installWorkbenchLocaleCatalog();
   currentLocale.set('en');
 
-  if (host.dictationStoragePrefix().startsWith('quick-')) {
+  const storagePrefix = host.dictationStoragePrefix();
+  if (storagePrefix.startsWith('quick-')) {
     return <QuickToolsFixture />;
   }
+  const remoteTarget = storagePrefix.startsWith('remote-');
+  const localDictationReady = remoteTarget
+    ? dictationPreferences.refresh({ force: true }).catch(() => null)
+    : null;
 
   const application = {
+    ...(remoteTarget ? { rootId: 'wsl-ubuntu' } : {}),
     pendingSettings: async () => [],
     refresh: async () => {},
     async query(endpoint: string, method: string, input?: unknown) {
@@ -86,8 +92,9 @@ function Fixture() {
         return host.query(endpoint, method, input ?? {});
       }
       if (endpoint === 'settings' && method === 'assistantPreferences') {
+        if (localDictationReady) await localDictationReady;
         return {
-          revision: 1,
+          revision: remoteTarget ? 99 : 1,
           language: 'auto',
           displayName: 'Ada',
           workspaceInstructions: true,
@@ -212,6 +219,7 @@ function Fixture() {
   const opened = signal(true);
   const viewInput: SettingsViewInput = {
     opened,
+    ...(remoteTarget ? { isLocalTarget: () => false } : {}),
     close() {
       opened.set(false);
     },

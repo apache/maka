@@ -83,6 +83,8 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.ackMutationProgress",
     "ios.subscribe",
     "ios.unsubscribe",
+    "ios.registerSpaceWebAssets",
+    "ios.unregisterSpaceWebAssets",
 ];
 
 #[derive(Deserialize)]
@@ -599,6 +601,7 @@ struct Bridge {
     chat_mutation_timeout: Duration,
     tasks: TaskTracker,
     runtime: Handle,
+    web_mounts: maka_plugin_core::space_web::SpaceWebMountScope<'static>,
 }
 
 impl HostBridge {
@@ -683,6 +686,7 @@ impl HostBridge {
             shutdown: CancellationToken::new(),
             chat_mutation_timeout,
             tasks: TaskTracker::new(),
+            web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
         });
         for &name in ALLOWED_HOST_CALLS {
             let bridge = bridge.clone();
@@ -706,6 +710,7 @@ impl HostBridge {
     }
 
     fn stop(&self) {
+        self.bridge.web_mounts.clear();
         if !self.bridge.shutdown.is_cancelled() {
             for name in ALLOWED_HOST_CALLS {
                 self.bridge.channel.remove_handler(name);
@@ -755,7 +760,8 @@ impl From<String> for MutationFailure {
 impl From<RemoteClientError> for MutationFailure {
     fn from(cause: RemoteClientError) -> Self {
         match cause {
-            RemoteClientError::MutationNotExecuted => Self::NotSubmitted(error(cause)),
+            // Unlike a preflight failure, this receipt retires the operation ID.
+            RemoteClientError::MutationNotExecuted => Self::Rejected(error(cause)),
             _ => Self::Unconfirmed(error(cause)),
         }
     }
@@ -1154,6 +1160,40 @@ impl Bridge {
                     sub.abort();
                 }
                 Ok(json!({"cancelled": subscription.is_some()}))
+            }
+            "ios.registerSpaceWebAssets" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct RegisterSpaceWebAssetsInput {
+                    space_id: String,
+                    entry_path: String,
+                    files: std::collections::BTreeMap<String, String>,
+                }
+                let input: RegisterSpaceWebAssetsInput = decode(data)?;
+                crate::register_space_web_scheme();
+                let mut decoded = std::collections::BTreeMap::new();
+                for (path, b64) in input.files {
+                    let bytes =
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                            .map_err(|e| {
+                                format!("invalid base64 for space web asset {path}: {e}")
+                            })?;
+                    decoded.insert(path, bytes);
+                }
+                let mount_id =
+                    self.web_mounts
+                        .register(&input.space_id, &input.entry_path, decoded)?;
+                Ok(json!({"ok": true, "mountId": mount_id}))
+            }
+            "ios.unregisterSpaceWebAssets" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct UnregisterSpaceWebAssetsInput {
+                    mount_id: String,
+                }
+                let input: UnregisterSpaceWebAssetsInput = decode(data)?;
+                self.web_mounts.unregister(&input.mount_id);
+                Ok(json!({"ok": true}))
             }
             _ => unreachable!("registered iOS Host call"),
         }
@@ -1988,7 +2028,7 @@ impl Bridge {
             &self.runtime,
         );
         if can_recover {
-            self.start_reconciliation(root_id, id, retired, calls.clone());
+            self.start_reconciliation(root_id, retired, calls.clone());
         }
         if let Some((scope, references)) = uploads {
             for reference in references {

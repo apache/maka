@@ -120,22 +120,7 @@ fn validate(
     validate_plan(input, observations, &packages)
 }
 fn validate_packages(bytes: &[Package]) -> Result<Packages, StoreError> {
-    let mut packages = Packages::default();
-    let mut references = BTreeSet::new();
-    for package in bytes {
-        if !references.insert(package.application_ref()) {
-            return Err(invalid("duplicate application package revision"));
-        }
-        let declaration = package
-            .manifest()
-            .application
-            .as_ref()
-            .ok_or_else(|| invalid("application declaration required"))?;
-        packages
-            .insert_checked(package.application_ref(), declaration.clone())
-            .map_err(|e| invalid(e.to_string()))?;
-    }
-    Ok(packages)
+    maka_packages::application_packages(bytes).map_err(|e| invalid(e.to_string()))
 }
 fn validate_plan(
     input: &Input,
@@ -353,6 +338,54 @@ impl EventLog {
             return Err(invalid("foreign application state domain"));
         }
         self.read_metadata(reference.deployment, Some(reference.revision))
+            .await
+    }
+
+    /// Installed revisions for one package ID in a committed source revision,
+    /// ordered by durable `application_packages.rowid` insertion order.
+    pub async fn application_package_install_order_at(
+        &self,
+        source: &DeploymentRef,
+        package_id: &str,
+    ) -> Result<Vec<PackageRef>, StoreError> {
+        source.validate().map_err(invalid)?;
+        if source.state_domain != self.application_domain()? {
+            return Err(invalid("foreign application state domain"));
+        }
+        let deployment = source.deployment.to_string();
+        let revision = source.revision as i64;
+        let id = package_id.to_owned();
+        self.connection
+            .read(move |connection| {
+                let mut stmt = connection.prepare_cached(
+                    "SELECT sp.id,
+                            CASE WHEN length(CAST(sp.revision AS BLOB)) = 71 THEN sp.revision END AS revision
+                     FROM application_source_packages sp
+                     JOIN application_packages p ON p.id = sp.id AND p.revision = sp.revision
+                     WHERE sp.deployment = ?1 AND sp.source_revision = ?2 AND sp.id = ?3
+                     ORDER BY p.rowid ASC, sp.revision ASC",
+                )?;
+                let rows = stmt.query_map(params![&deployment, revision, &id], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                })?;
+                let mut refs = Vec::new();
+                for row in rows {
+                    let (pkg_id, pkg_rev) = row?;
+                    let reference = PackageRef {
+                        id: pkg_id.ok_or_else(|| invalid("invalid stored package id"))?,
+                        revision: pkg_rev
+                            .ok_or_else(|| invalid("invalid stored package revision"))?,
+                    };
+                    reference
+                        .validate()
+                        .map_err(|error| invalid(error.to_string()))?;
+                    refs.push(reference);
+                }
+                Ok(refs)
+            })
             .await
     }
 

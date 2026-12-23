@@ -1647,122 +1647,72 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       </If>
       <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
-        {(() => {
-          const importHovered = signal(false);
-          return (
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <Button
-                accessibilityLabel={tr('New conversation')}
-                ref={(node) => {
-                  if (platform.idiom === 'terminal') return;
-                  navigationTarget = node;
-                  focusBrowser();
-                }}
-                disabled={props.switching()}
-                onPress={() => {
-                  const fleet = props.fleet;
-                  if (fleet) {
-                    const filter = fleet.computerFilter();
-                    if (
-                      filter &&
-                      (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
-                    ) {
-                      fleet.newConversationOn(filter);
-                      return;
-                    }
-                    const connectedRoots = fleet
-                      .roots()
-                      .filter((r) => r.connected && r.endpoints.includes('agent'));
-                    if (
-                      filter === null &&
-                      (connectedRoots.length > 1 || fleet.localRootId === null)
-                    ) {
-                      fleet.newConversationMulti();
-                      return;
-                    }
-                  }
-                  inputAction(props.newConversation, props.selected())();
-                }}
-                style={{
-                  // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
-                  // its icon stays on the rows' lane.
-                  ...raisedControlStyle(),
-                  flex: 1,
-                  minWidth: 0,
-                  borderRadius: radius(8),
-                  paddingHorizontal: 8,
-                  height: navigationRowHeight(),
-                  flexDirection: 'row',
-                  gap: 8,
-                  paddingVertical: 8,
-                  alignItems: 'center',
-                }}
-                hoverStyle={
-                  platform.idiom === 'terminal'
-                    ? { backgroundColor: C.pressed }
-                    : { backgroundColor: layered(C.sheet, 'quiet') }
-                }
-                activeStyle={
-                  platform.idiom === 'terminal'
-                    ? { backgroundColor: C.pressed }
-                    : { backgroundColor: layered(C.sheet, 'press') }
-                }
-                focusStyle={
-                  platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
-                }
-                disabledStyle={controlDisabledStyle}
-              >
-                <Icon name="squarePen" color={C.secondary} />
-                <Text
-                  style={[
-                    { color: navText(), fontSize: fontSizes.body, flex: 1, minWidth: 0 },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
-                >
-                  {tr('New conversation')}
-                </Text>
-              </Button>
-              <If when={Boolean(props.importConversation)}>
-                <Button
-                  testID="sidebar-import-conversation"
-                  surface="subtle"
-                  accessibilityLabel={tr('Import conversation…')}
-                  tooltip={textTooltip(() => tr('Import conversation…'))}
-                  disabled={props.switching()}
-                  onMouseEnter={() => importHovered.set(true)}
-                  onMouseLeave={() => importHovered.set(false)}
-                  onPress={() => props.importConversation?.()}
-                  style={{
-                    width: 32,
-                    height: 32,
-                    flexShrink: 0,
-                    borderRadius: radius(8),
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                  hoverStyle={
-                    platform.idiom === 'terminal'
-                      ? { backgroundColor: C.pressed }
-                      : { backgroundColor: stateLayer('quiet') }
-                  }
-                  activeStyle={
-                    platform.idiom === 'terminal'
-                      ? { backgroundColor: C.pressed }
-                      : { backgroundColor: stateLayer('press') }
-                  }
-                  focusStyle={
-                    platform.idiom === 'terminal'
-                      ? { backgroundColor: C.pressed }
-                      : quietFocusStyle()
-                  }
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Icon name="download" color={importHovered() ? C.secondary : C.muted} />
-                </Button>
-              </If>
-            </View>
-          );
-        })()}
+        <Button
+          accessibilityLabel={tr('New conversation')}
+          ref={(node) => {
+            if (platform.idiom === 'terminal') return;
+            navigationTarget = node;
+            focusBrowser();
+          }}
+          disabled={props.switching()}
+          onPress={() => {
+            const fleet = props.fleet;
+            if (fleet) {
+              const filter = fleet.computerFilter();
+              if (
+                filter &&
+                (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
+              ) {
+                fleet.newConversationOn(filter);
+                return;
+              }
+              const connectedRoots = fleet
+                .roots()
+                .filter((r) => r.connected && r.endpoints.includes('agent'));
+              if (filter === null && (connectedRoots.length > 1 || fleet.localRootId === null)) {
+                fleet.newConversationMulti();
+                return;
+              }
+            }
+            inputAction(props.newConversation, props.selected())();
+          }}
+          style={{
+            // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
+            // its icon stays on the rows' lane.
+            ...raisedControlStyle(),
+            borderRadius: radius(8),
+            paddingHorizontal: 8,
+            height: navigationRowHeight(),
+            flexDirection: 'row',
+            gap: 8,
+            paddingVertical: 8,
+            alignItems: 'center',
+          }}
+          hoverStyle={
+            platform.idiom === 'terminal'
+              ? { backgroundColor: C.pressed }
+              : { backgroundColor: layered(C.sheet, 'quiet') }
+          }
+          activeStyle={
+            platform.idiom === 'terminal'
+              ? { backgroundColor: C.pressed }
+              : { backgroundColor: layered(C.sheet, 'press') }
+          }
+          focusStyle={
+            platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
+          }
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="squarePen" color={C.secondary} />
+          <Text
+            style={[
+              { color: navText(), fontSize: fontSizes.body, flex: 1, minWidth: 0 },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {tr('New conversation')}
+          </Text>
+        </Button>
         <If when={platform.idiom === 'terminal'}>
           <Button
             accessibilityLabel={tr('Choose workspace scope')}
@@ -2460,7 +2410,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           surface="subtle"
                           accessibilityLabel={tr('Import conversation…')}
                           disabled={props.switching()}
-                          onPress={() => props.importConversation?.()}
+                          onPress={() => {
+                            const filter = props.fleet?.computerFilter();
+                            props.importConversation?.(filter ? { rootId: filter } : undefined);
+                          }}
                           style={{
                             ...controlStyle(),
                             height: 32,
@@ -4440,7 +4393,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   hostForRoot: () => targetHost,
                 });
               }}
-              groupsLoaded={() => allSessionGroupsLoaded()}
               groupsError={() => activeSessionGroupsError()}
               blocked={() => !isGroupTargetRootOnline(dialog.targetRootId) || groupBusy()}
               close={closeDialog}

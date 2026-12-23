@@ -48,20 +48,28 @@ pub(super) fn native(
     helper: PathBuf,
     router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     rooms: Arc<maka_cli::room_protocol::GuestRooms>,
+    model_shares: Option<Arc<maka_cli::model_share::ModelShareService>>,
 ) -> Result<NativeRegistry, HostError> {
     let mut native = NativeRegistry::default();
     if let Some(router) = router {
         native.set_root_router(router);
     }
-    maka_product_native::provide_with_resources(
+    let share_router = model_shares
+        .as_ref()
+        .map(|s| s.clone() as Arc<dyn maka_host_runtime::application::RootRouter>);
+    let share_network =
+        model_shares.map(|s| s as Arc<dyn maka_settings_native::model_shares::ModelShareNetwork>);
+    maka_product_native::provide_with_model_shares(
         &mut native,
         catalog,
         state,
         helper,
         maka_agent_native::Resources {
             rooms: Some(rooms),
+            model_share_router: share_router,
             ..Default::default()
         },
+        share_network,
     )?;
     Ok(native)
 }
@@ -95,10 +103,21 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
             return Err(error);
         }
     };
+    let direct_listener = maka_cli::direct_listener::DirectAlpnListener::new();
     let rooms = Arc::new(maka_cli::room_protocol::GuestRooms::new(
         store.data_writer()?,
         store.owned_root()?.canonical_path().into(),
     ));
+    rooms.set_direct_listener(&direct_listener);
+    let share_config =
+        Arc::new(maka_config::ConfigurationStore::for_root(store.owned_root()?).await?);
+    let model_shares = maka_cli::model_share::ModelShareService::new(
+        share_config,
+        store.owned_root()?.canonical_path().into(),
+        rooms.grants(),
+    );
+    model_shares.set_direct_listener(&direct_listener);
+    model_shares.set_directory_router(router.clone());
     let opened = async {
         let data = store.data_writer()?;
         let state =
@@ -113,6 +132,7 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
                     std::env::current_exe()?,
                     Some(router.clone()),
                     rooms.clone(),
+                    Some(model_shares.clone()),
                 )?,
                 Some(maka_host_js::factory(Default::default())),
                 Configuration::PublicHost {
@@ -132,11 +152,19 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
     let host = match opened {
         Ok(host) => {
             rooms.set_host(&host);
+            model_shares.set_host(&host);
             let mut product = super::ProductHost::admitted(host, store, catalog);
             product.rooms = Some(rooms);
+            product.model_shares = Some(model_shares);
+            product.direct_listener = Some(direct_listener);
             product
         }
         Err(error) => {
+            model_shares.shutdown().await;
+            direct_listener.shutdown().await;
+            drop(model_shares);
+            drop(direct_listener);
+            drop(rooms);
             let cleanup = catalog.shutdown().await;
             store.drain().await;
             cleanup.map_err(HostError::from)?;

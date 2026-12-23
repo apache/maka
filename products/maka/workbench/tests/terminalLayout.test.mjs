@@ -33,6 +33,7 @@ import {
   shortDirName,
   splitPane,
   terminalShortcut,
+  usePowerShellQuoting,
 } from '../app/terminalLayout.ts';
 
 test('binary split tree splits, resizes, navigates neighbors, and collapses cleanly', () => {
@@ -151,6 +152,26 @@ test('resolveTerminalFileTarget resolves relative paths via live CWD into worksp
     "'C:\\My Files\\$env:PATH''s.txt'",
   );
   assert.equal(sanitizeTerminalPaste('a\x03b\x1b[201~\t界\r\nz\x7f'), 'ab\t界\rz');
+});
+
+test('Windows terminal file arguments follow the launched shell', () => {
+  const bash = usePowerShellQuoting(true, '"C:\\Program Files\\Git\\bin\\BASH.EXE" -l');
+  assert.equal(bash, false);
+  assert.equal(escapeShellPath('C:\\tmp\\report.txt', bash), "'C:\\tmp\\report.txt'");
+  assert.equal(escapeShellPath("C:\\tmp\\O'Brien.txt", bash), "'C:\\tmp\\O'\\''Brien.txt'");
+  const powershell = usePowerShellQuoting(
+    true,
+    "& 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -NoLogo",
+  );
+  assert.equal(powershell, true);
+  for (const quote of ["'", '‘', '’', '‚', '‛']) {
+    assert.equal(
+      escapeShellPath(`C:\\tmp\\O${quote}Brien.txt`, powershell),
+      `'C:\\tmp\\O${quote}${quote}Brien.txt'`,
+    );
+  }
+  assert.equal(usePowerShellQuoting(true, undefined), true);
+  assert.equal(usePowerShellQuoting(false, 'pwsh'), false);
 });
 
 test('reconcileShellTabs atomic replace does not spawn a stray tab while old exited ref is still in liveRefs', () => {

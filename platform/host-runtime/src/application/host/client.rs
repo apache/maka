@@ -784,6 +784,23 @@ impl Client {
         }
     }
 
+    pub async fn update_remote_access_with_receipt(
+        address: &Path,
+        epoch: Uuid,
+        update: super::remote_access::RemoteAccessUpdate,
+    ) -> Result<super::remote_access::RemoteAccessUpdateReceipt> {
+        match control(
+            address,
+            Some(epoch),
+            Request::UpdateRemoteAccessWithReceipt(update),
+        )
+        .await?
+        {
+            Response::RemoteAccessUpdatedReceipt(result) => result,
+            _ => Err("Host remote access update response mismatch".into()),
+        }
+    }
+
     pub async fn join_server(
         address: &Path,
         epoch: Uuid,
@@ -808,6 +825,16 @@ impl Client {
     pub async fn leave_server(address: &Path, epoch: Uuid) -> Result<()> {
         match control(address, Some(epoch), Request::LeaveServer).await? {
             Response::ServerLeft(result) => result,
+            _ => Err("unexpected Host response to server leave".into()),
+        }
+    }
+
+    pub async fn leave_server_with_receipt(
+        address: &Path,
+        epoch: Uuid,
+    ) -> Result<super::remote_access::LeftServer> {
+        match control(address, Some(epoch), Request::LeaveServerWithReceipt).await? {
+            Response::ServerLeftReceipt(result) => result,
             _ => Err("unexpected Host response to server leave".into()),
         }
     }

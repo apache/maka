@@ -999,6 +999,10 @@ mod tests {
         let _ = fixture.enqueue_ephemeral_releases(0, 8).await;
 
         let busy_permit = fixture.log.connection.acquire_write_permit_for_test().await;
+        // SQLite actors run outside Tokio. Inhibit clock auto-advance while their writes drain.
+        let (resume, hold) = oneshot::channel();
+        let clock = tokio::task::spawn_blocking(move || hold.blocking_recv());
+        tokio::time::pause();
         fixture.start(MaintenancePolicy {
             coalesce_window: Duration::from_millis(40),
             busy_retry_delay: Duration::from_millis(40),
@@ -1006,50 +1010,41 @@ mod tests {
             pack_backlog_high_water_bytes: 16 * 1024 * 1024,
         });
 
-        assert!(
-            wait_until(Duration::from_secs(2), || async {
-                let (packs, _, pending, free) = fixture.counts().await;
-                packs == 0 && pending == 0 && free > 0
-            })
-            .await,
-            "pending_content_releases must drain and create real freelist pages before Pack runs"
-        );
-
-        // Continuously delete real incompressible ephemeral rows (sustaining freelist pages) and
-        // fire MATERIAL_RELEASED faster than coalesce_window to verify neither freelist churn
-        // nor continuous release draining can starve Pack past max_defer_window.
-        let spam_log = Arc::clone(&fixture.log);
-        let spam_stop = CancellationToken::new();
-        let spam_cancel = spam_stop.clone();
-        let released_batches = Arc::new(AtomicUsize::new(0));
-        let released_counter = Arc::clone(&released_batches);
-        let spammer = tokio::spawn(async move {
-            let mut tag = 1usize;
-            while !spam_cancel.is_cancelled() {
-                spam_log
-                    .connection
-                    .write(
-                        ReleaseEphemeralBatch { tag, count: 4 },
-                        spam_log.commits.notice(),
-                    )
-                    .await
-                    .expect("release burst write must succeed");
-                released_counter.fetch_add(1, Ordering::Relaxed);
-                tag += 1;
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let (packs, _, pending, free) = fixture.counts().await;
+            assert_eq!(packs, 0);
+            if pending == 0 && free > 0 {
+                break;
             }
-        });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "releases must drain and create freelist pages"
+            );
+        }
 
-        let packed = wait_until(Duration::from_secs(3), || async {
-            fixture.counts().await.0 >= 1
-        })
-        .await;
-        spam_stop.cancel();
-        spammer.await.unwrap();
+        let mut released_batches = 0;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let packed = loop {
+            if fixture.counts().await.0 >= 1 {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            released_batches += 1;
+            fixture
+                .enqueue_ephemeral_releases(released_batches, 4)
+                .await;
+            tokio::time::advance(Duration::from_millis(20)).await;
+        };
+        tokio::time::resume();
+        resume.send(()).unwrap();
+        clock.await.unwrap().unwrap();
         drop(busy_permit);
 
         assert!(
-            released_batches.load(Ordering::Relaxed) >= 4,
+            released_batches >= 4,
             "test must exercise continuous release bursts"
         );
         assert!(

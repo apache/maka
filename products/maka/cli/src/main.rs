@@ -31,6 +31,7 @@ mod desktop;
 mod distribution;
 mod endpoint;
 mod host_client;
+mod host_relay;
 mod initialize;
 mod logging;
 mod operation;

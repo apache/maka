@@ -31,6 +31,7 @@ pub mod logging;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod perf;
+pub mod plugin_surface;
 mod script;
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
@@ -384,6 +385,32 @@ pub struct Bundle {
     pub(crate) requirements: Option<Arc<nsh_package::Requirements>>,
     #[cfg(feature = "js-core")]
     coverage: Option<CoverageSink>,
+    #[cfg(feature = "js-core")]
+    space_bridge: Option<SpaceBridgeHandle>,
+    #[cfg(feature = "js-core")]
+    on_ready: Option<ReadyCallback>,
+}
+
+#[cfg(feature = "js-core")]
+#[derive(Clone)]
+struct SpaceBridgeHandle(Arc<dyn nsh_core::space_bridge::SpaceBridgeSink>);
+
+#[cfg(feature = "js-core")]
+impl std::fmt::Debug for SpaceBridgeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpaceBridgeHandle")
+    }
+}
+
+#[cfg(feature = "js-core")]
+#[derive(Clone)]
+struct ReadyCallback(Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(feature = "js-core")]
+impl std::fmt::Debug for ReadyCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadyCallback")
+    }
 }
 
 /// The code of an extension: as a bundle's.
@@ -592,6 +619,14 @@ pub enum BundleCode {
     Bytecode(Vec<u8>),
     /// JS source; slower to start than bytecode.
     Source(String),
+    /// Untrusted `<PluginSurface>` JS source verified, compiled under sandbox
+    /// limits, and cached locally on the child engine thread.
+    PluginSource {
+        /// JavaScript module source text (never precompiled bytecode).
+        source: String,
+        /// Optional expected 64-hex SHA-256 digest (optional `sha256:` prefix).
+        content_hash: Option<String>,
+    },
 }
 
 impl Default for Bundle {
@@ -617,6 +652,10 @@ impl Bundle {
             source_map_path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
+            #[cfg(feature = "js-core")]
+            space_bridge: None,
+            #[cfg(feature = "js-core")]
+            on_ready: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -637,6 +676,17 @@ impl Bundle {
         }
     }
 
+    /// An untrusted `<PluginSurface>` JS source bundle compiled locally on
+    /// the child engine thread under sandbox limits and process-local caching.
+    pub fn plugin_source(source: String, content_hash: Option<String>) -> Self {
+        let mut bundle = Self::source(String::new());
+        bundle.code = BundleCode::PluginSource {
+            source,
+            content_hash,
+        };
+        bundle
+    }
+
     /// A JS source bundle.
     pub fn source(code: String) -> Self {
         Self {
@@ -645,6 +695,10 @@ impl Bundle {
             source_map_path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
+            #[cfg(feature = "js-core")]
+            space_bridge: None,
+            #[cfg(feature = "js-core")]
+            on_ready: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -663,6 +717,25 @@ impl Bundle {
             #[cfg(feature = "js-core")]
             requirements: None,
         }
+    }
+
+    /// Runs this bundle inside an isolated `<PluginSurface>` sandbox with the
+    /// given controlled `SpaceBridge` sink.
+    #[cfg(feature = "js-core")]
+    pub fn with_space_bridge(
+        mut self,
+        bridge: Arc<dyn nsh_core::space_bridge::SpaceBridgeSink>,
+    ) -> Self {
+        self.space_bridge = Some(SpaceBridgeHandle(bridge));
+        self
+    }
+
+    /// Invokes `callback` once after this bundle finishes loading and commits
+    /// its first frame without fatal errors.
+    #[cfg(feature = "js-core")]
+    pub fn with_on_ready(mut self, callback: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_ready = Some(ReadyCallback(callback));
+        self
     }
 
     /// Selects trusted source/package and home directory anchors. Supplying a
@@ -2162,6 +2235,10 @@ enum Message {
     /// The embedding app's event (`nsh/host`'s `host.on`): its name and
     /// data.
     HostEvent(String, nsh_core::JsonValue),
+    /// A parent `<PluginSurface>` JSON message delivered to `SpaceBridge.onMessage`.
+    SpaceMessage(nsh_core::JsonValue),
+    /// A parent `<PluginSurface>` raw binary frame delivered to `SpaceBridge.onBinary`.
+    SpaceBinary(Vec<u8>),
     /// An event of one of this app's calls ([`HostSender`]): delivered as
     /// [`Message::HostEvent`], but never kept for the next app.
     CallerEvent(String, nsh_core::JsonValue),
@@ -2729,6 +2806,18 @@ impl EngineControl {
     /// [`Engine::start_with`]'s `setup`, they are in the first frame.
     pub fn set_tokens(&self, tokens: Option<Tokens>) {
         let _ = self.tx.send(Message::Tokens(tokens.map(Box::new)));
+    }
+
+    /// Delivers a JSON control message from a parent `<PluginSurface>` into
+    /// this child engine's `SpaceBridge.onMessage` listeners.
+    pub fn send_space_message(&self, data: nsh_core::JsonValue) {
+        let _ = self.tx.send(Message::SpaceMessage(data));
+    }
+
+    /// Delivers raw bytes from a parent `<PluginSurface>` into this child
+    /// engine's `SpaceBridge.onBinary` listeners without JSON encoding.
+    pub fn send_space_binary(&self, bytes: Vec<u8>) {
+        let _ = self.tx.send(Message::SpaceBinary(bytes));
     }
 
     /// Registers a font file the embedding app ships (TrueType, OpenType,
@@ -3485,6 +3574,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         let access = resources.access;
         // The app is laid out in its own points: the platform's divided by
         // the UI scale (`Core::set_ui_scale`).
+        #[cfg(feature = "shader")]
+        nsh_gpu::register_builtin_gpu_canvas();
         let app_env = config.environment.at_ui_scale();
         let mut core = Core::new(text_engine.clone(), config.viewport / app_env.ui_scale);
         core.set_ui_scale(app_env.ui_scale);
@@ -3915,6 +4006,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             );
         }
         state.run_on_main_thread(&**sink);
+        if let Some(script) = script {
+            script.notify_ready();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if driver.trial.is_some() {
             driver.trial_ends = Some(nsh_core::time::now() + TRIAL_PERIOD);
@@ -6557,6 +6651,13 @@ fn handle<M: TextEngine>(
                 }
                 return true;
             }
+            if matches!(
+                event,
+                EventKind::Message | EventKind::Binary | EventKind::Ready | EventKind::Error
+            ) && state.core.is_detached_plugin_surface(id)
+            {
+                return true;
+            }
             let Some(script) = script else { return true };
             let start = state.trace.then(Instant::now);
             script.dispatch_event(id, event, &payload);
@@ -6770,6 +6871,16 @@ fn handle<M: TextEngine>(
             state.core.host_event(&name, &data);
             if let Some(script) = script {
                 script.host_event(&name, data);
+            }
+        }
+        Message::SpaceMessage(data) => {
+            if let Some(script) = script {
+                script.deliver_space_message(&data);
+            }
+        }
+        Message::SpaceBinary(bytes) => {
+            if let Some(script) = script {
+                script.deliver_space_binary(&bytes);
             }
         }
         Message::HostReply(id, result) => {

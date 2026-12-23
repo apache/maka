@@ -532,6 +532,26 @@ impl Dom {
     /// Once flushed, a detached node whose creating owner/computation disposed
     /// cannot be re-inserted in a later batch (same-batch re-insertion and
     /// externally owned nodes remain valid).
+    pub(super) fn is_detached_plugin_surface(&self, id: NodeId) -> bool {
+        let nodes = self.nodes.borrow();
+        let Some(node) = Self::slot(id).and_then(|slot| nodes.get(slot)) else {
+            return false;
+        };
+        if node.tag != Some(Tag::PluginSurface) {
+            return false;
+        }
+        let mut at = Some(id);
+        while let Some(cur) = at {
+            if cur == nsh_core::ROOT_ID {
+                return false;
+            }
+            at = Self::slot(cur)
+                .and_then(|slot| nodes.get(slot))
+                .and_then(|n| n.parent);
+        }
+        true
+    }
+
     pub(super) fn flush_releases(&self) {
         let candidates = std::mem::take(&mut *self.pending_releases.borrow_mut());
         if candidates.is_empty() {
@@ -643,9 +663,32 @@ impl Dom {
                     .index(1)?
                     .as_string()
                     .ok_or_else(|| PropError("invalid command".into()))?;
-                if let Some(command) =
-                    protocol::decode_command(&name, compat::Value::new(args.index(2)?))?
-                {
+                let arg = args.index(2)?;
+                let tag = Self::slot(id)
+                    .and_then(|slot| self.nodes.borrow().get(slot).and_then(|n| n.tag));
+                let command = if name == "postMessage" && tag == Some(Tag::PluginSurface) {
+                    let data = protocol::to_json(&compat::Value::new(arg))?;
+                    Some(nsh_core::Command::PluginMessage(data))
+                } else if name == "postBinary" {
+                    if tag != Some(Tag::PluginSurface) {
+                        None
+                    } else {
+                        let bytes = arg.read_bytes().ok_or_else(|| {
+                            PropError("nsh: postBinary: expected a Uint8Array".into())
+                        })?;
+                        if bytes.len() > nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES {
+                            return Err(PropError(format!(
+                                "nsh: postBinary: frame of {} bytes exceeds limit of {} bytes",
+                                bytes.len(),
+                                nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES
+                            )));
+                        }
+                        Some(nsh_core::Command::PluginBinary(bytes))
+                    }
+                } else {
+                    protocol::decode_command(&name, compat::Value::new(arg))?
+                };
+                if let Some(command) = command {
                     self.bindings
                         .ops
                         .borrow_mut()

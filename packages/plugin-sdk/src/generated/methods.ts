@@ -660,6 +660,75 @@ export type AgentCompactOutput_AgentCompactRejection =
   | 'archived'
   | 'backend_unavailable'
   | 'workspace_changed';
+export type AgentCreateInput_AgentSessionKind = 'agent' | 'room';
+export type AgentCreateInput_SpaceId = string;
+export type AgentCreateInput_PackageRef = string;
+export type AgentCreateInput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentCreateInput_ProviderRef;
+    };
+export type AgentCreateInput_ProviderRef = string;
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentCreateInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentCreateInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentCreateInput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentCreateInput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentCreateInput_AgentExecutorSelection;
+    };
+export type AgentCreateInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentCreateInput_ExecutorEffort = string;
+export type AgentCreateInput_AgentWorkspaceSelection =
+  | {
+      kind: 'isolated_git';
+      path: string;
+    }
+  | {
+      kind: 'project';
+      projectId: string;
+      path: string;
+    }
+  | {
+      kind: 'directory';
+      path: string;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    };
 export type AgentCreateRoomInviteInput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentDeleteGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
@@ -881,6 +950,7 @@ export type AgentDeliverRootOperationInput_AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentDeliverRootOperationInput_CompletionDestination =
   | {
@@ -1615,6 +1685,10 @@ export type AgentPreviewSpreadsheetInput_AgentAttachmentImageSource =
       attachmentIndex: number;
     }
   | {
+      kind: 'room_avatar';
+      avatarId: string;
+    }
+  | {
       kind: 'uploaded';
       id: string;
     }
@@ -1802,6 +1876,10 @@ export type AgentReadDocxPreviewInput_AgentAttachmentImageSource =
       attachmentIndex: number;
     }
   | {
+      kind: 'room_avatar';
+      avatarId: string;
+    }
+  | {
       kind: 'uploaded';
       id: string;
     }
@@ -1868,6 +1946,10 @@ export type AgentReadFileInput_AgentAttachmentImageSource =
       kind: 'room';
       messageId: string;
       attachmentIndex: number;
+    }
+  | {
+      kind: 'room_avatar';
+      avatarId: string;
     }
   | {
       kind: 'uploaded';
@@ -1973,6 +2055,10 @@ export type AgentReadFileRangeInput_AgentAttachmentImageSource =
       kind: 'room';
       messageId: string;
       attachmentIndex: number;
+    }
+  | {
+      kind: 'room_avatar';
+      avatarId: string;
     }
   | {
       kind: 'uploaded';
@@ -2516,6 +2602,22 @@ export type AgentRolesOutput_RoleAvailability =
 export type AgentRoomInvitesOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentRoomManageInput_AgentRoomManageAction =
   | {
+      kind: 'read_core';
+    }
+  | {
+      kind: 'set_layout';
+      layout: AgentRoomManageInput_RoomLayout;
+    }
+  | {
+      kind: 'attach_guest_agent';
+      localSessionId: string;
+      agentTitle?: string | null;
+    }
+  | {
+      kind: 'detach_guest_agent';
+      localSessionId: string;
+    }
+  | {
       kind: 'set_topic';
       topic: string;
     }
@@ -2564,6 +2666,215 @@ export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'delete_message';
       messageId: string;
+    }
+  | {
+      kind: 'rename_guest_member';
+      membershipId: string;
+      humanDisplayName?: string | null;
+      agentTitle?: string | null;
+    }
+  | {
+      kind: 'rename_member';
+      rootId?: string | null;
+      sessionId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'set_member_avatar';
+      target: AgentRoomManageInput_AgentRoomAvatarTarget;
+      dataBase64: string;
+    }
+  | {
+      kind: 'clear_member_avatar';
+      target: AgentRoomManageInput_AgentRoomAvatarTarget;
+    }
+  | {
+      kind: 'set_guest_agent';
+      localSessionId?: string | null;
+      agentTitle?: string | null;
+    };
+export type AgentRoomManageInput_SpaceId = string;
+export type AgentRoomManageInput_PackageRef = string;
+export type AgentRoomManageInput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentRoomManageInput_ProviderRef;
+    };
+export type AgentRoomManageInput_ProviderRef = string;
+export type AgentRoomManageInput_AgentRoomAvatarTarget =
+  | {
+      kind: 'owner';
+    }
+  | {
+      kind: 'member';
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_member';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+    };
+export type AgentRoomManageOutput_SpaceId = string;
+export type AgentRoomManageOutput_PackageRef = string;
+export type AgentRoomManageOutput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentRoomManageOutput_ProviderRef;
+    };
+export type AgentRoomManageOutput_ProviderRef = string;
+export type AgentRoomManageOutput_MemberId = string;
+export type AgentRoomManageOutput_ActorId = string;
+export type AgentRoomManageOutput_AgentRoomAuthor =
+  | {
+      kind: 'human';
+    }
+  | {
+      kind: 'session';
+      execution: AgentRoomManageOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
+      ownerName?: string | null;
+    };
+export type AgentRoomManageOutput_RunId = string;
+export type AgentRoomManageOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
+export type AgentRoomManageOutput_RoomDelivery =
+  | {
+      kind: 'accepted';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'rejected';
+      sessionId: string;
+      reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
+    };
+export type AgentRoomManageOutput_AgentRoomActor =
+  | {
+      kind: 'human';
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+    };
+/**
+ * Derived execution outcome for a Room mention delivery.
+ */
+export type AgentRoomManageOutput_AgentRoomDeliveryState =
+  | {
+      kind: 'queued';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'working';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'waiting';
+      sessionId: string;
+      messageId: string;
+      pendingCount: number;
+    }
+  | {
+      kind: 'replied';
+      sessionId: string;
+      messageId: string;
+      replyMessageId: string;
+    }
+  | {
+      kind: 'reacted';
+      sessionId: string;
+      messageId: string;
+      emoji: string;
+    }
+  | {
+      kind: 'silent';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'failed';
+      sessionId: string;
+      messageId: string;
+      reason?: string | null;
+    }
+  | {
+      kind: 'stopped';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'rejected';
+      sessionId: string;
+      reason: string;
+    };
+export type AgentRoomManageOutput_AgentRoomAvatarTarget =
+  | {
+      kind: 'owner';
+    }
+  | {
+      kind: 'member';
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_member';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 export type AgentRoomSearchOutput_AgentRoomAuthor =
   | {
@@ -2591,6 +2902,7 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentRoomSearchOutput_RunId = string;
 export type AgentRoomSearchOutput_AttachmentKind =
@@ -3078,9 +3390,17 @@ export type AgentSessionManageInput_AgentSessionManageAction =
       kind: 'leave_room';
     }
   | {
+      kind: 'room_read_core';
+    }
+  | {
+      kind: 'room_detach_guest_agent';
+      localSessionId: string;
+    }
+  | {
       kind: 'join_room';
       uri: string;
       name: string;
+      agentDisplayName?: string | null;
     }
   | {
       kind: 'update';
@@ -3407,6 +3727,14 @@ export type AgentSessionManageOutput_AgentContinuationRejection =
   | 'safety_check_failed';
 export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
+      kind: 'core';
+      core: AgentSessionManageOutput_RoomCore;
+    }
+  | {
+      kind: 'layout_updated';
+      layout: AgentSessionManageOutput_RoomLayout;
+    }
+  | {
       kind: 'topic_updated';
       topic: string;
     }
@@ -3432,7 +3760,41 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
       kind: 'message_updated';
       message: AgentSessionManageOutput_AgentRoomMessage;
+    }
+  | {
+      kind: 'guest_member_renamed';
+      membershipId: string;
+      humanDisplayName: string;
+      agentTitle?: string | null;
+    }
+  | {
+      kind: 'member_renamed';
+      rootId?: string | null;
+      sessionId: string;
+      displayName?: string | null;
+      title: string;
+    }
+  | {
+      kind: 'member_avatar_updated';
+      target: AgentSessionManageOutput_AgentRoomAvatarTarget;
+      avatarId?: string | null;
+    }
+  | {
+      kind: 'guest_agent_updated';
+      membershipId: string;
+      localSessionId?: string | null;
+      agentTitle?: string | null;
     };
+export type AgentSessionManageOutput_SpaceId = string;
+export type AgentSessionManageOutput_PackageRef = string;
+export type AgentSessionManageOutput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentSessionManageOutput_ProviderRef;
+    };
+export type AgentSessionManageOutput_ProviderRef = string;
+export type AgentSessionManageOutput_MemberId = string;
+export type AgentSessionManageOutput_ActorId = string;
 export type AgentSessionManageOutput_AgentRoomAuthor =
   | {
       kind: 'human';
@@ -3459,6 +3821,7 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentSessionManageOutput_AttachmentKind =
   | 'image'
@@ -3553,6 +3916,27 @@ export type AgentSessionManageOutput_AgentRoomDeliveryState =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    };
+export type AgentSessionManageOutput_AgentRoomAvatarTarget =
+  | {
+      kind: 'owner';
+    }
+  | {
+      kind: 'member';
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_member';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 export type AgentSessionManageOutput_AgentRejection =
   | 'role_not_found'
@@ -3980,6 +4364,7 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentSessionReadOutput_RoomDelivery =
   | {
@@ -4366,6 +4751,20 @@ export type SettingsChannelSaveInput_SettingsChannelCredentialAction =
   | 'keep'
   | 'replace'
   | 'delete';
+export type SettingsConnectModelShareOutput_ModelShareSourceStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired'
+  | 'exhausted';
+export type SettingsConnectModelShareOutput_ModelShareConnectionStatus =
+  | 'connecting'
+  | 'online'
+  | 'offline'
+  | 'routeExpired'
+  | 'revoked'
+  | 'expired';
+export type SettingsConnectModelShareOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type SettingsConnectionUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -4405,6 +4804,59 @@ export type SettingsConnectionUsageLimitsOutput_UsagePeriod =
   | {
       kind: 'monthly';
     };
+export type SettingsCreateModelShareInviteInput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds?: string[];
+      models?: SettingsCreateModelShareInviteInput_ScopedModelRef[];
+    };
+export type SettingsCreateModelShareInviteInput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes?: string[];
+    };
+export type SettingsCreateModelShareInviteOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired'
+  | 'exhausted';
+export type SettingsCreateModelShareInviteOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsCreateModelShareInviteOutput_ScopedModelRef[];
+    };
+export type SettingsCreateModelShareInviteOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsCreateModelShareInviteOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type SettingsDictationStatusOutput_DictationTarget = {
   kind: 'connection';
   connectionId: string;
@@ -4417,6 +4869,80 @@ export type SettingsDictationStatusOutput_DictationProtocol =
 export type SettingsDictationStatusOutput_DictationAudioDestination =
   | 'host_loopback'
   | 'remote_endpoint';
+export type SettingsListModelSharesOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired'
+  | 'exhausted';
+export type SettingsListModelSharesOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsListModelSharesOutput_ScopedModelRef[];
+    };
+export type SettingsListModelSharesOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsListModelSharesOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
+export type SettingsListModelSharesOutput_ModelShareSourceStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired'
+  | 'exhausted';
+export type SettingsListModelSharesOutput_ModelShareConnectionStatus =
+  | 'connecting'
+  | 'online'
+  | 'offline'
+  | 'routeExpired'
+  | 'revoked'
+  | 'expired';
+export type SettingsPreviewModelShareOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
+export type SettingsReissueModelShareInviteOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired'
+  | 'exhausted';
+export type SettingsReissueModelShareInviteOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsReissueModelShareInviteOutput_ScopedModelRef[];
+    };
+export type SettingsReissueModelShareInviteOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsReissueModelShareInviteOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type SettingsResolveModelInput_ModelOverride = Runtime.ModelOverride;
 export type SettingsStorageCleanupInput_SettingsStorageCleanupAction =
   | {
@@ -4495,6 +5021,59 @@ export type SettingsUpdateInput_ApiProtocol =
   | 'anthropic-messages';
 export type SettingsUpdateInput_ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type SettingsUpdateInput_RelayServiceTier = 'fast';
+export type SettingsUpdateModelShareInput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds?: string[];
+      models?: SettingsUpdateModelShareInput_ScopedModelRef[];
+    };
+export type SettingsUpdateModelShareInput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes?: string[];
+    };
+export type SettingsUpdateModelShareOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired'
+  | 'exhausted';
+export type SettingsUpdateModelShareOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsUpdateModelShareOutput_ScopedModelRef[];
+    };
+export type SettingsUpdateModelShareOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsUpdateModelShareOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type SettingsUsageOutput_UsageActivity =
   | {
       kind: 'model';
@@ -4677,6 +5256,7 @@ export type SettingsUsageOutput_OperationCleanup =
  * Breakdown selected for a bounded summary page.
  */
 export type SettingsUsageSummaryOutput_UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+export type SettingsUsageSummaryOutput_UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
  */
@@ -4721,6 +5301,49 @@ export type SettingsWatchAssistantPreferencesOutput_DictationTarget = {
 export type SettingsWatchAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions';
+export type SettingsWatchModelSharesOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired'
+  | 'exhausted';
+export type SettingsWatchModelSharesOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsWatchModelSharesOutput_ScopedModelRef[];
+    };
+export type SettingsWatchModelSharesOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsWatchModelSharesOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
+export type SettingsWatchModelSharesOutput_ModelShareSourceStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired'
+  | 'exhausted';
+export type SettingsWatchModelSharesOutput_ModelShareConnectionStatus =
+  | 'connecting'
+  | 'online'
+  | 'offline'
+  | 'routeExpired'
+  | 'revoked'
+  | 'expired';
 export type ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind =
   | 'image'
   | 'audio'
@@ -4763,6 +5386,15 @@ export type SettingsAuthenticationProviderOutput_UsageAuthentication =
   | 'provider'
   | 'access_key'
   | 'team_access_key';
+/**
+ * UI runtime hosting a Room Space's client surface.
+ */
+export type DeploymentManagerRoomSpacesOutput_RoomSpaceUiRuntime = 'nsh' | 'webview';
+export type DeploymentManagerRoomSpacesOutput_RoomSpaceCapability =
+  | 'reliable'
+  | 'datagram'
+  | 'bulk'
+  | 'media';
 /**
  * A finite transfer of one captured durable display. End installs it; these
  * parts never claim an original-output cursor or a parser continuation point.
@@ -5258,7 +5890,46 @@ export interface ServiceMethods {
     };
     create: {
       mode: 'mutation';
-      input: Runtime.AgentCreate;
+      input: {
+        hostCapabilities?: AgentCreateInput_HostCapabilities;
+        /**
+         * Immutable memory privacy boundary; descendants inherit it.
+         */
+        incognito?: boolean;
+        kind?: AgentCreateInput_AgentSessionKind;
+        layout?: AgentCreateInput_RoomLayout | null;
+        /**
+         * Apply a file-driven Agent Role by slug at creation.
+         */
+        role?: AgentCreateInput_RoleSlug | null;
+        /**
+         * Optional explicit location disambiguating project vs user role with the same slug.
+         */
+        roleLocation?: AgentCreateInput_RoleLocation | null;
+        /**
+         * Initial next-turn preference; admission resolves it again.
+         */
+        backend?: AgentCreateInput_AgentBackendPreference | null;
+        /**
+         * Treat title as a placeholder for one title derived from the first user message.
+         */
+        automaticTitle?: boolean;
+        /**
+         * Immutable narrowing of this Agent's installed tools. None uses the installation;
+         * an empty list permits no model tools. External executors cannot enforce this.
+         */
+        tools?: string[] | null;
+        /**
+         * Optional conversation-specific instructions appended after workspace and role rules.
+         */
+        systemPrompt?: string | null;
+        /**
+         * A concise, specific task name people can recognize in navigation; avoid generic worker numbers.
+         */
+        title: string;
+        labels: string[];
+        workspace: AgentCreateInput_AgentWorkspaceSelection;
+      };
       output: Runtime.AgentCreated;
     };
     createRoomInvite: {
@@ -5823,6 +6494,7 @@ export interface ServiceMethods {
         uri: string;
         name: string;
         sessionId?: string | null;
+        agentDisplayName?: string | null;
       };
       output: {
         sessionId: string;
@@ -6826,6 +7498,14 @@ export interface ServiceMethods {
       };
       output:
         | {
+            kind: 'core';
+            core: AgentRoomManageOutput_RoomCore;
+          }
+        | {
+            kind: 'layout_updated';
+            layout: AgentRoomManageOutput_RoomLayout;
+          }
+        | {
             kind: 'topic_updated';
             topic: string;
           }
@@ -6850,7 +7530,31 @@ export interface ServiceMethods {
           }
         | {
             kind: 'message_updated';
-            message: Runtime.AgentRoomMessage;
+            message: AgentRoomManageOutput_AgentRoomMessage;
+          }
+        | {
+            kind: 'guest_member_renamed';
+            membershipId: string;
+            humanDisplayName: string;
+            agentTitle?: string | null;
+          }
+        | {
+            kind: 'member_renamed';
+            rootId?: string | null;
+            sessionId: string;
+            displayName?: string | null;
+            title: string;
+          }
+        | {
+            kind: 'member_avatar_updated';
+            target: AgentRoomManageOutput_AgentRoomAvatarTarget;
+            avatarId?: string | null;
+          }
+        | {
+            kind: 'guest_agent_updated';
+            membershipId: string;
+            localSessionId?: string | null;
+            agentTitle?: string | null;
           };
     };
     roomPost: {
@@ -6874,6 +7578,109 @@ export interface ServiceMethods {
         items: AgentRoomSearchOutput_AgentRoomSearchMatch[];
       };
     };
+    roomSpaceAct: {
+      mode: 'mutation';
+      input: {
+        roomId: string;
+        spaceId?: string | null;
+        action: string;
+        params?: {
+          [k: string]: unknown | undefined;
+        };
+        turn?: string | null;
+      };
+      output: {
+        ok: boolean;
+        roomId: string;
+        spaceId: string;
+        result?: unknown;
+        error?: string | null;
+        code?: string | null;
+        turn?: string | null;
+        view?: unknown;
+        legalActions?: unknown[] | null;
+      };
+    };
+    roomSpaceConnect: {
+      mode: 'subscription';
+      input: {
+        roomId: string;
+        spaceId: string;
+      };
+      output:
+        | {
+            kind: 'asset';
+            path: string;
+            sha256: string;
+            data: string;
+            chunkIndex?: number;
+            chunkCount?: number;
+          }
+        | {
+            kind: 'connected';
+            token: string;
+            roomId: string;
+            spaceId: string;
+            uiSource: string;
+            contentHash: string;
+            capabilities: string[];
+            isGuest: boolean;
+            mediaSocket?: string | null;
+            uiRuntime?: Runtime.RoomSpaceUiRuntime;
+            uiEntry?: string | null;
+            isCommunity?: boolean;
+          }
+        | {
+            kind: 'message';
+            payload: unknown;
+          }
+        | {
+            kind: 'binary';
+            data: string;
+          }
+        | {
+            kind: 'error';
+            message: string;
+          }
+        | {
+            kind: 'closed';
+            reason?: string | null;
+          };
+    };
+    roomSpaceObserve: {
+      mode: 'query';
+      input: {
+        roomId: string;
+        spaceId?: string | null;
+      };
+      output: {
+        audienceCount?: number | null;
+        roomId: string;
+        spaceId: string;
+        seatId: string;
+        turn: string;
+        view: unknown;
+        legalActions: unknown[];
+        events?: unknown[];
+      };
+    };
+    roomSpaceSend: {
+      mode: 'query';
+      input:
+        | {
+            kind: 'message';
+            token: string;
+            payload: unknown;
+          }
+        | {
+            kind: 'binary';
+            token: string;
+            data: string;
+          };
+      output: {
+        ok: boolean;
+      };
+    };
     roomState: {
       mode: 'query';
       input: {
@@ -6882,6 +7689,8 @@ export interface ServiceMethods {
       output: {
         sessionId: string;
         topic: string;
+        ownerDisplayName?: string | null;
+        ownerAvatarId?: string | null;
         members: Runtime.AgentRoomMember[];
         pinned: Runtime.AgentRoomMessage[];
       };
@@ -8037,6 +8846,34 @@ export interface ServiceMethods {
             [k: string]: unknown | undefined;
           };
     };
+    connectModelShare: {
+      mode: 'mutation';
+      /**
+       * Ticket URI is delivered via the transient "ticket" resource attachment, never in durable JSON input.
+       */
+      input: {
+        expectedShareId?: string | null;
+      };
+      output: {
+        sourceId: string;
+        shareId: string;
+        providerRootId: string;
+        providerPeerId: string;
+        providerName: string;
+        note: string;
+        state: SettingsConnectModelShareOutput_ModelShareSourceStatus;
+        connectionStatus: SettingsConnectModelShareOutput_ModelShareConnectionStatus;
+        needsReconnectTicket: boolean;
+        alsoInSameServer: boolean;
+        scopeSummary: SettingsConnectModelShareOutput_ModelShareScopeSummary;
+        expiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
+        createdAtMs: number;
+        updatedAtMs: number;
+        lastConnectedAtMs?: number | null;
+      };
+    };
     connection: {
       mode: 'query';
       input: {
@@ -8083,6 +8920,35 @@ export interface ServiceMethods {
       input: Runtime.CreateCatalogConnectionInput;
       output: Runtime.CatalogMutationResult;
     };
+    createModelShareInvite: {
+      mode: 'mutation';
+      input: {
+        scope: SettingsCreateModelShareInviteInput_ShareScope;
+        note?: string | null;
+        inviteTtlSecs?: number | null;
+        grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+      };
+      output: {
+        shareId: string;
+        status: SettingsCreateModelShareInviteOutput_ModelShareStatus;
+        scope: SettingsCreateModelShareInviteOutput_ShareScope;
+        scopeSummary: SettingsCreateModelShareInviteOutput_ModelShareScopeSummary;
+        note: string;
+        inviteExpiresAtMs: number;
+        grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
+        createdAtMs: number;
+        updatedAtMs: number;
+        redeemedAtMs?: number | null;
+        consumerPeerId?: string | null;
+        consumerName: string;
+        lastSeenAtMs?: number | null;
+        revokedAtMs?: number | null;
+        connected: boolean;
+      };
+    };
     credentialStatus: {
       mode: 'query';
       input: Runtime.CredentialVaultQueryInput;
@@ -8108,6 +8974,14 @@ export interface ServiceMethods {
         resolved: SettingsDictationStatusOutput_SettingsDictationResolved | null;
       };
     };
+    listModelShares: {
+      mode: 'query';
+      input: {};
+      output: {
+        shares: SettingsListModelSharesOutput_ModelShareSummary[];
+        sources: SettingsListModelSharesOutput_ModelShareSourceSummary[];
+      };
+    };
     models: {
       mode: 'query';
       input: Runtime.SettingsModelsRead;
@@ -8117,6 +8991,28 @@ export interface ServiceMethods {
       mode: 'query';
       input: {};
       output: Runtime.SettingsNetworkSnapshot;
+    };
+    previewModelShare: {
+      mode: 'query';
+      input: {
+        uri: string;
+      };
+      output: {
+        shareId: string;
+        providerName: string;
+        providerRootId: string;
+        providerPeerId: string;
+        note?: string | null;
+        scopeSummary: SettingsPreviewModelShareOutput_ModelShareScopeSummary;
+        inviteExpiresAtMs: number;
+        grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
+        expired: boolean;
+        isSelf: boolean;
+        existingSourceId?: string | null;
+        alsoInSameServer: boolean;
+      };
     };
     prices: {
       mode: 'query';
@@ -8140,10 +9036,45 @@ export interface ServiceMethods {
       input: Runtime.SettingsProvidersRead;
       output: Runtime.SettingsProvidersPage;
     };
+    reissueModelShareInvite: {
+      mode: 'mutation';
+      input: {
+        shareId: string;
+        inviteTtlSecs?: number | null;
+      };
+      output: {
+        shareId: string;
+        status: SettingsReissueModelShareInviteOutput_ModelShareStatus;
+        scope: SettingsReissueModelShareInviteOutput_ShareScope;
+        scopeSummary: SettingsReissueModelShareInviteOutput_ModelShareScopeSummary;
+        note: string;
+        inviteExpiresAtMs: number;
+        grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
+        createdAtMs: number;
+        updatedAtMs: number;
+        redeemedAtMs?: number | null;
+        consumerPeerId?: string | null;
+        consumerName: string;
+        lastSeenAtMs?: number | null;
+        revokedAtMs?: number | null;
+        connected: boolean;
+      };
+    };
     remove: {
       mode: 'mutation';
       input: Runtime.RemoveCatalogConnectionInput;
       output: Runtime.CatalogMutationResult;
+    };
+    removeModelShareSource: {
+      mode: 'mutation';
+      input: {
+        sourceId: string;
+      };
+      output: {
+        removed: boolean;
+      };
     };
     resolveModel: {
       mode: 'query';
@@ -8153,6 +9084,15 @@ export interface ServiceMethods {
         overrides?: SettingsResolveModelInput_ModelOverride;
       };
       output: Runtime.SettingsDefaultModel;
+    };
+    revokeModelShare: {
+      mode: 'mutation';
+      input: {
+        shareId: string;
+      };
+      output: {
+        revoked: boolean;
+      };
     };
     saveCredential: {
       mode: 'mutation';
@@ -8269,6 +9209,38 @@ export interface ServiceMethods {
       input: Runtime.SettingsUpdateModelSettings;
       output: Runtime.CatalogMutationResult;
     };
+    updateModelShare: {
+      mode: 'mutation';
+      input: {
+        shareId: string;
+        scope?: SettingsUpdateModelShareInput_ShareScope | null;
+        note?: string | null;
+        /**
+         * Present with null clears expiry; omitted leaves expiry unchanged.
+         */
+        grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+      };
+      output: {
+        shareId: string;
+        status: SettingsUpdateModelShareOutput_ModelShareStatus;
+        scope: SettingsUpdateModelShareOutput_ShareScope;
+        scopeSummary: SettingsUpdateModelShareOutput_ModelShareScopeSummary;
+        note: string;
+        inviteExpiresAtMs: number;
+        grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
+        createdAtMs: number;
+        updatedAtMs: number;
+        redeemedAtMs?: number | null;
+        consumerPeerId?: string | null;
+        consumerName: string;
+        lastSeenAtMs?: number | null;
+        revokedAtMs?: number | null;
+        connected: boolean;
+      };
+    };
     updateNetwork: {
       mode: 'mutation';
       input: Runtime.SettingsNetworkUpdate;
@@ -8326,6 +9298,14 @@ export interface ServiceMethods {
         storageLifecycle: SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy;
         remoteModelSharing: SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy;
         dictation: SettingsWatchAssistantPreferencesOutput_DictationPolicy;
+      };
+    };
+    watchModelShares: {
+      mode: 'subscription';
+      input: {};
+      output: {
+        shares: SettingsWatchModelSharesOutput_ModelShareSummary[];
+        sources: SettingsWatchModelSharesOutput_ModelShareSourceSummary[];
       };
     };
   };
@@ -8739,6 +9719,14 @@ export interface ServiceMethods {
         document: Runtime.DeploymentDocument;
       };
       output: Runtime.ManagementResultForDeploymentRef;
+    };
+    roomSpaces: {
+      mode: 'query';
+      input: {};
+      output: {
+        source: DeploymentManagerRoomSpacesOutput_DeploymentRef;
+        packages: DeploymentManagerRoomSpacesOutput_InstalledRoomSpacePackage[];
+      };
     };
     setEnabled: {
       mode: 'mutation';
@@ -9853,6 +10841,43 @@ export interface AgentCompactOutput_RecoveryContract {
 export interface AgentCompactOutput_ContentRef {
   digest: string;
   bytes: number;
+}
+export interface AgentCreateInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentCreateInput_RoomLayout {
+  primary: AgentCreateInput_SpaceId;
+  spaces: AgentCreateInput_SpaceBinding[];
+  bindings: AgentCreateInput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentCreateInput_SpaceBinding {
+  id: AgentCreateInput_SpaceId;
+  package: AgentCreateInput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentCreateInput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentCreateInput_ServiceBinding {
+  consumer: AgentCreateInput_SpaceId;
+  service: string;
+  provider: AgentCreateInput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentCreateInput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentCreateInput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentCreateInput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentCreateInput_ExecutorEffort | null;
+  runtime?: string | null;
 }
 export interface AgentDeleteGitHubTokenOutput_AgentGitHubAuthStatus {
   host: string;
@@ -11168,6 +12193,103 @@ export interface AgentRoomInvitesOutput_AgentActiveRoomInvite {
   uses: number;
   expiresAtMs: number;
 }
+export interface AgentRoomManageInput_RoomLayout {
+  primary: AgentRoomManageInput_SpaceId;
+  spaces: AgentRoomManageInput_SpaceBinding[];
+  bindings: AgentRoomManageInput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageInput_SpaceBinding {
+  id: AgentRoomManageInput_SpaceId;
+  package: AgentRoomManageInput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentRoomManageInput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageInput_ServiceBinding {
+  consumer: AgentRoomManageInput_SpaceId;
+  service: string;
+  provider: AgentRoomManageInput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_RoomCore {
+  layout: AgentRoomManageOutput_RoomLayout;
+  actors: AgentRoomManageOutput_ActorProfile[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_RoomLayout {
+  primary: AgentRoomManageOutput_SpaceId;
+  spaces: AgentRoomManageOutput_SpaceBinding[];
+  bindings: AgentRoomManageOutput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_SpaceBinding {
+  id: AgentRoomManageOutput_SpaceId;
+  package: AgentRoomManageOutput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentRoomManageOutput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_ServiceBinding {
+  consumer: AgentRoomManageOutput_SpaceId;
+  service: string;
+  provider: AgentRoomManageOutput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_ActorProfile {
+  principal: AgentRoomManageOutput_Principal;
+  name: string;
+  avatarId?: string | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_Principal {
+  member: AgentRoomManageOutput_MemberId;
+  actor: AgentRoomManageOutput_ActorId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_AgentRoomMessage {
+  id: string;
+  sequence: number;
+  at: number;
+  author: AgentRoomManageOutput_AgentRoomAuthor;
+  content: AgentRoomManageOutput_AgentRoomContent;
+  replyTo?: string | null;
+  mentions: string[];
+  deliveries: AgentRoomManageOutput_RoomDelivery[];
+  publishedEvidence?: AgentRoomManageOutput_AgentPublishedRoomEvidence[];
+  editedAt?: number | null;
+  deletedAt?: number | null;
+  reactions?: AgentRoomManageOutput_AgentRoomReaction[];
+  pinned?: boolean;
+  deliveryStates?: AgentRoomManageOutput_AgentRoomDeliveryState[];
+}
+export interface AgentRoomManageOutput_ExecutionIdentity {
+  sessionId: string;
+  turnId: string;
+  runId: AgentRoomManageOutput_RunId;
+}
+export interface AgentRoomManageOutput_AgentRoomContent {
+  text: string;
+  attachments: AgentRoomManageOutput_AgentHistoryAttachment[];
+}
+export interface AgentRoomManageOutput_AgentHistoryAttachment {
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentRoomManageOutput_AttachmentKind;
+}
+export interface AgentRoomManageOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
+export interface AgentRoomManageOutput_AgentRoomReaction {
+  emoji: string;
+  actors: AgentRoomManageOutput_AgentRoomActor[];
+}
 export interface AgentRoomSearchOutput_AgentRoomSearchMatch {
   message: AgentRoomSearchOutput_AgentRoomMessage;
   snippet: string;
@@ -11599,6 +12721,42 @@ export interface AgentSessionManageOutput_ContentRef {
   digest: string;
   bytes: number;
 }
+export interface AgentSessionManageOutput_RoomCore {
+  layout: AgentSessionManageOutput_RoomLayout;
+  actors: AgentSessionManageOutput_ActorProfile[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_RoomLayout {
+  primary: AgentSessionManageOutput_SpaceId;
+  spaces: AgentSessionManageOutput_SpaceBinding[];
+  bindings: AgentSessionManageOutput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_SpaceBinding {
+  id: AgentSessionManageOutput_SpaceId;
+  package: AgentSessionManageOutput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentSessionManageOutput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_ServiceBinding {
+  consumer: AgentSessionManageOutput_SpaceId;
+  service: string;
+  provider: AgentSessionManageOutput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_ActorProfile {
+  principal: AgentSessionManageOutput_Principal;
+  name: string;
+  avatarId?: string | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_Principal {
+  member: AgentSessionManageOutput_MemberId;
+  actor: AgentSessionManageOutput_ActorId;
+  [k: string]: unknown | undefined;
+}
 export interface AgentSessionManageOutput_AgentRoomMessage {
   id: string;
   sequence: number;
@@ -11839,6 +12997,7 @@ export interface AgentSessionReadOutput_AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
+  ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
   workspacePath: string;
@@ -11847,6 +13006,7 @@ export interface AgentSessionReadOutput_AgentRoomMember {
   archived?: boolean;
   unavailable?: boolean;
   addedAt?: number | null;
+  avatarId?: string | null;
 }
 export interface AgentSessionReadOutput_AgentTranscriptEntry {
   role: string;
@@ -12269,10 +13429,40 @@ export interface SettingsChannelQueryOutput_SettingsChannelInstallation {
   id: SettingsChannelQueryOutput_InstanceId;
   name: string;
 }
+export interface SettingsConnectModelShareOutput_ModelShareScopeSummary {
+  modelsMode: SettingsConnectModelShareOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsConnectModelShareOutput_ModelShareScopeMode;
+  externalCount: number;
+}
 export interface SettingsConnectionUsageLimitsOutput_UsageQuantity {
   used: number;
   limit: number;
   unit?: string | null;
+}
+export interface SettingsCreateModelShareInviteInput_ShareScope {
+  models: SettingsCreateModelShareInviteInput_ModelShareScope;
+  externalAgents?: SettingsCreateModelShareInviteInput_ExternalAgentShareScope;
+}
+export interface SettingsCreateModelShareInviteInput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsCreateModelShareInviteOutput_ShareScope {
+  models: SettingsCreateModelShareInviteOutput_ModelShareScope;
+  externalAgents: SettingsCreateModelShareInviteOutput_ExternalAgentShareScope;
+}
+export interface SettingsCreateModelShareInviteOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsCreateModelShareInviteOutput_ModelShareScopeSummary {
+  modelsMode: SettingsCreateModelShareInviteOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsCreateModelShareInviteOutput_ModelShareScopeMode;
+  externalCount: number;
 }
 export interface SettingsDictationConnectionsOutput_DictationConnection {
   basis: SettingsDictationConnectionsOutput_ConnectionVersionBasis;
@@ -12318,6 +13508,81 @@ export interface SettingsDictationStatusOutput_SettingsDictationResolved {
   endpointHost: string | null;
   ready: boolean;
   blockedReason: string | null;
+}
+export interface SettingsListModelSharesOutput_ModelShareSummary {
+  shareId: string;
+  status: SettingsListModelSharesOutput_ModelShareStatus;
+  scope: SettingsListModelSharesOutput_ShareScope;
+  scopeSummary: SettingsListModelSharesOutput_ModelShareScopeSummary;
+  note: string;
+  inviteExpiresAtMs: number;
+  grantExpiresAtMs?: number | null;
+  tokenLimit?: number | null;
+  tokensUsed: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  redeemedAtMs?: number | null;
+  consumerPeerId?: string | null;
+  consumerName: string;
+  lastSeenAtMs?: number | null;
+  revokedAtMs?: number | null;
+  connected: boolean;
+}
+export interface SettingsListModelSharesOutput_ShareScope {
+  models: SettingsListModelSharesOutput_ModelShareScope;
+  externalAgents: SettingsListModelSharesOutput_ExternalAgentShareScope;
+}
+export interface SettingsListModelSharesOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsListModelSharesOutput_ModelShareScopeSummary {
+  modelsMode: SettingsListModelSharesOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsListModelSharesOutput_ModelShareScopeMode;
+  externalCount: number;
+}
+export interface SettingsListModelSharesOutput_ModelShareSourceSummary {
+  sourceId: string;
+  shareId: string;
+  providerRootId: string;
+  providerPeerId: string;
+  providerName: string;
+  note: string;
+  state: SettingsListModelSharesOutput_ModelShareSourceStatus;
+  connectionStatus: SettingsListModelSharesOutput_ModelShareConnectionStatus;
+  needsReconnectTicket: boolean;
+  alsoInSameServer: boolean;
+  scopeSummary: SettingsListModelSharesOutput_ModelShareScopeSummary;
+  expiresAtMs?: number | null;
+  tokenLimit?: number | null;
+  tokensUsed: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastConnectedAtMs?: number | null;
+}
+export interface SettingsPreviewModelShareOutput_ModelShareScopeSummary {
+  modelsMode: SettingsPreviewModelShareOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsPreviewModelShareOutput_ModelShareScopeMode;
+  externalCount: number;
+}
+export interface SettingsReissueModelShareInviteOutput_ShareScope {
+  models: SettingsReissueModelShareInviteOutput_ModelShareScope;
+  externalAgents: SettingsReissueModelShareInviteOutput_ExternalAgentShareScope;
+}
+export interface SettingsReissueModelShareInviteOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsReissueModelShareInviteOutput_ModelShareScopeSummary {
+  modelsMode: SettingsReissueModelShareInviteOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsReissueModelShareInviteOutput_ModelShareScopeMode;
+  externalCount: number;
 }
 export interface SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef {
   sessionId: string;
@@ -12518,6 +13783,29 @@ export interface SettingsUpdateInput_ModelModalities {
   input: SettingsUpdateInput_ModelModality[];
   output: SettingsUpdateInput_ModelModality[];
 }
+export interface SettingsUpdateModelShareInput_ShareScope {
+  models: SettingsUpdateModelShareInput_ModelShareScope;
+  externalAgents?: SettingsUpdateModelShareInput_ExternalAgentShareScope;
+}
+export interface SettingsUpdateModelShareInput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsUpdateModelShareOutput_ShareScope {
+  models: SettingsUpdateModelShareOutput_ModelShareScope;
+  externalAgents: SettingsUpdateModelShareOutput_ExternalAgentShareScope;
+}
+export interface SettingsUpdateModelShareOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsUpdateModelShareOutput_ModelShareScopeSummary {
+  modelsMode: SettingsUpdateModelShareOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsUpdateModelShareOutput_ModelShareScopeMode;
+  externalCount: number;
+}
 export interface SettingsUsageOutput_UsageFence {
   schemaVersion: number;
   stateDomain: string;
@@ -12528,6 +13816,7 @@ export interface SettingsUsageOutput_UsageFence {
 }
 export interface SettingsUsageOutput_UsageModelAttempt {
   requestId: string;
+  admissionSequence: number;
   origin: SettingsUsageOutput_UsageOrigin;
   sessionId: string | null;
   binding: SettingsUsageOutput_ModelBinding | null;
@@ -12710,6 +13999,7 @@ export interface SettingsUsageSummaryOutput_UsageToolSummary {
 }
 export interface SettingsUsageSummaryOutput_UsageGroupCursor {
   group: SettingsUsageSummaryOutput_UsageGroup;
+  toolScope: SettingsUsageSummaryOutput_UsageToolScope;
   key: string | null;
 }
 export interface SettingsWatchAssistantPreferencesOutput_MessagePredictionSettings {
@@ -12779,6 +14069,59 @@ export interface SettingsWatchAssistantPreferencesOutput_DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+}
+export interface SettingsWatchModelSharesOutput_ModelShareSummary {
+  shareId: string;
+  status: SettingsWatchModelSharesOutput_ModelShareStatus;
+  scope: SettingsWatchModelSharesOutput_ShareScope;
+  scopeSummary: SettingsWatchModelSharesOutput_ModelShareScopeSummary;
+  note: string;
+  inviteExpiresAtMs: number;
+  grantExpiresAtMs?: number | null;
+  tokenLimit?: number | null;
+  tokensUsed: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  redeemedAtMs?: number | null;
+  consumerPeerId?: string | null;
+  consumerName: string;
+  lastSeenAtMs?: number | null;
+  revokedAtMs?: number | null;
+  connected: boolean;
+}
+export interface SettingsWatchModelSharesOutput_ShareScope {
+  models: SettingsWatchModelSharesOutput_ModelShareScope;
+  externalAgents: SettingsWatchModelSharesOutput_ExternalAgentShareScope;
+}
+export interface SettingsWatchModelSharesOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsWatchModelSharesOutput_ModelShareScopeSummary {
+  modelsMode: SettingsWatchModelSharesOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsWatchModelSharesOutput_ModelShareScopeMode;
+  externalCount: number;
+}
+export interface SettingsWatchModelSharesOutput_ModelShareSourceSummary {
+  sourceId: string;
+  shareId: string;
+  providerRootId: string;
+  providerPeerId: string;
+  providerName: string;
+  note: string;
+  state: SettingsWatchModelSharesOutput_ModelShareSourceStatus;
+  connectionStatus: SettingsWatchModelSharesOutput_ModelShareConnectionStatus;
+  needsReconnectTicket: boolean;
+  alsoInSameServer: boolean;
+  scopeSummary: SettingsWatchModelSharesOutput_ModelShareScopeSummary;
+  expiresAtMs?: number | null;
+  tokenLimit?: number | null;
+  tokensUsed: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastConnectedAtMs?: number | null;
 }
 export interface ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef {
   mediaId: string;
@@ -12882,6 +14225,47 @@ export interface SettingsAuthenticationProviderOutput_Method {
     [k: string]: unknown | undefined;
   };
   interactive: boolean;
+}
+export interface DeploymentManagerRoomSpacesOutput_DeploymentRef {
+  stateDomain: string;
+  deployment: string;
+  revision: number;
+}
+export interface DeploymentManagerRoomSpacesOutput_InstalledRoomSpacePackage {
+  package: DeploymentManagerRoomSpacesOutput_PackageRef;
+  version?: string | null;
+  presentation?: DeploymentManagerRoomSpacesOutput_PackagePresentation;
+  spaces: DeploymentManagerRoomSpacesOutput_RoomSpaceSummary[];
+}
+export interface DeploymentManagerRoomSpacesOutput_PackageRef {
+  id: string;
+  revision: string;
+}
+export interface DeploymentManagerRoomSpacesOutput_PackagePresentation {
+  displayName: string;
+  description: string;
+  icon?: string | null;
+  localizations?: {
+    [k: string]: DeploymentManagerRoomSpacesOutput_PackageDescription | undefined;
+  };
+}
+/**
+ * Author-provided copy for plugin discovery; never an authority declaration.
+ */
+export interface DeploymentManagerRoomSpacesOutput_PackageDescription {
+  displayName: string;
+  description: string;
+}
+/**
+ * Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+ */
+export interface DeploymentManagerRoomSpacesOutput_RoomSpaceSummary {
+  id: string;
+  displayName: string;
+  description?: string;
+  uiRuntime?: DeploymentManagerRoomSpacesOutput_RoomSpaceUiRuntime;
+  defaultCompanionSpaces?: string[];
+  capabilities?: DeploymentManagerRoomSpacesOutput_RoomSpaceCapability[];
 }
 export interface TerminalReadDisplayOutput_Metadata {
   size: TerminalReadDisplayOutput_TerminalSize;

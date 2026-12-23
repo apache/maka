@@ -779,6 +779,28 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
             "`Video`: captures a PNG frame (at `time` seconds on macOS/iOS/Web, or the currently decoded frame on Windows/Linux/Android) and reports it to `onFrameCapture`."
         ),
     ),
+    (
+        "postBinary",
+        1,
+        decl!("(bytes: Uint8Array): void"),
+        decl!(
+            "`PluginSurface`: sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding."
+        ),
+    ),
+    (
+        "requestPointerLock",
+        0,
+        decl!("(): void"),
+        decl!(
+            "Requests pointer lock on this view so relative mouse deltas are delivered to `onPointerDelta`. Escape always releases lock immediately."
+        ),
+    ),
+    (
+        "exitPointerLock",
+        0,
+        decl!("(): void"),
+        decl!("Releases pointer lock on this view."),
+    ),
 ];
 
 /// A node method: `this` is the node, data the method's name.
@@ -806,6 +828,76 @@ unsafe extern "C" fn node_method(
     let Some(id) = node_id(cx, this) else {
         return throw_type(cx, "nsh: not a node");
     };
+    if name == "requestPointerLock" || name == "exitPointerLock" {
+        let locked = name == "requestPointerLock";
+        return dom(cx)
+            .push(
+                cx,
+                Op::Command {
+                    id,
+                    command: nsh_core::Command::SetPointerLock(locked),
+                },
+            )
+            .err()
+            .unwrap_or(UNDEFINED);
+    }
+    if name == "postMessage" && node_tag(cx, this) == Some(Tag::PluginSurface) {
+        let a0 = arg(argc, argv, 0);
+        let json = unsafe {
+            let js_cx = Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx));
+            let val = Value::from_raw(js_cx, qjs::JS_DupValue(cx, a0));
+            crate::protocol::to_json(&val)
+        };
+        return match json {
+            Ok(data) => dom(cx)
+                .push(
+                    cx,
+                    Op::Command {
+                        id,
+                        command: nsh_core::Command::PluginMessage(data),
+                    },
+                )
+                .err()
+                .unwrap_or(UNDEFINED),
+            Err(rquickjs::Error::Exception) => qjs::JS_EXCEPTION,
+            Err(e) => throw_type(cx, &format!("nsh: postMessage: {e}")),
+        };
+    }
+    if name == "postBinary" {
+        let a0 = arg(argc, argv, 0);
+        let bytes = match crate::web::js::buffer_source_bounded(
+            cx,
+            a0,
+            nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES,
+        ) {
+            None => {
+                return throw_type(
+                    cx,
+                    "nsh: postBinary: expected a Uint8Array, ArrayBufferView, or ArrayBuffer",
+                );
+            }
+            Some(Err(len)) => {
+                return throw_type(
+                    cx,
+                    &format!(
+                        "nsh: postBinary: frame of {len} bytes exceeds limit of {} bytes",
+                        nsh_core::space_bridge::MAX_SPACE_BINARY_BYTES
+                    ),
+                );
+            }
+            Some(Ok(bytes)) => bytes,
+        };
+        return dom(cx)
+            .push(
+                cx,
+                Op::Command {
+                    id,
+                    command: nsh_core::Command::PluginBinary(bytes),
+                },
+            )
+            .err()
+            .unwrap_or(UNDEFINED);
+    }
     if name == "measure" {
         return crate::components::measure(cx, id);
     }
@@ -2583,6 +2675,12 @@ fn set_prop(
     if let Ok(Some(Op::SetProp { prop, .. })) = &mut decoded {
         // A `blob:` URL's bytes are in this VM: they go with the source.
         crate::web::blob::resolve_image_source(cx, prop);
+        if tag == Some(Tag::Video)
+            && dom(cx).os() == Os::Ios
+            && let nsh_core::Prop::Native(src @ nsh_core::NativeProp::Src(_)) = prop
+        {
+            crate::web::blob::resolve_video_source(cx, src);
+        }
     }
     // A native component's prop that was an animated value and is not any
     // more is unbound first (its new value is sent, not kept for later).
@@ -6255,11 +6353,42 @@ pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Optio
             unsafe { qjs::JS_FreeValue(cx, v) };
         }
     }
+    // A JS ref can keep a detached view alive before Core commits its queued removal.
+    if matches!(
+        event,
+        EventKind::Message
+            | EventKind::Binary
+            | EventKind::Ready
+            | EventKind::Error
+            | EventKind::LoadStart
+            | EventKind::Load
+            | EventKind::NavigationStateChange
+            | EventKind::Download
+    ) && unsafe {
+        matches!((*p).tag, Some(Tag::PluginSurface | Tag::WebView)) && !is_connected_to_root(p)
+    } {
+        return None;
+    }
     // SAFETY: live node data; a dup of the handler.
     unsafe { &(*p).handlers }
         .iter()
         .find(|&&(e, _)| e == event)
         .map(|&(_, h)| unsafe { qjs::JS_DupValue(cx, h) })
+}
+
+/// Whether `node` is currently connected to `ROOT_ID` in the live JS DOM.
+///
+/// # Safety
+/// `node` must be a live node pointer owned by the active JS context.
+unsafe fn is_connected_to_root(mut node: *mut NodeData) -> bool {
+    while !node.is_null() {
+        // SAFETY: live node pointers owned by this JS context.
+        if unsafe { (*node).id } == nsh_core::ROOT_ID {
+            return true;
+        }
+        node = unsafe { (*node).parent_ptr };
+    }
+    false
 }
 
 // --- The primitives as components -----------------------------------------------------
@@ -8276,6 +8405,55 @@ mod tests {
             Some(r#"["dark"]"#),
             "{texts:?}"
         );
+    }
+
+    #[test]
+    fn detached_webview_with_a_held_ref_ignores_late_events() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { element, insert, prop, text } from "nsh:rt";
+            const visible = signal(true);
+            const web = element("webview");
+            for (const name of ["Error", "Message", "Load", "LoadStart", "NavigationStateChange", "Download"]) {
+                prop(web, "on" + name, () => text(name));
+            }
+            globalThis.show = visible.set;
+            mount(() => {
+                const parent = element("view");
+                insert(parent, () => visible() ? web : null);
+                return parent;
+            });
+            "#,
+        )
+        .unwrap();
+        let dispatch = || {
+            for event in [
+                EventKind::Error,
+                EventKind::Message,
+                EventKind::Load,
+                EventKind::LoadStart,
+                EventKind::NavigationStateChange,
+                EventKind::Download,
+            ] {
+                host.dispatch_event(2, event, &EventPayload::None);
+            }
+            texts(&host)
+        };
+        let events = [
+            "Error",
+            "Message",
+            "Load",
+            "LoadStart",
+            "NavigationStateChange",
+            "Download",
+        ];
+        assert_eq!(dispatch(), events);
+        host.eval_script("detach.js", "show(false)").unwrap();
+        assert!(dispatch().is_empty());
+        host.eval_script("reattach.js", "show(true)").unwrap();
+        assert_eq!(dispatch(), events);
     }
 
     #[test]

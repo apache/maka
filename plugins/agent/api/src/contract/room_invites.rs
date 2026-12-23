@@ -21,6 +21,8 @@ use super::InviteMode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub const MAX_ROOM_INVITE_USES: u32 = 1000;
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentCreateRoomInvite")]
@@ -28,7 +30,7 @@ pub struct CreateRoomInvite {
     #[schemars(length(min = 1))]
     pub session_id: String,
     pub mode: InviteMode,
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1, max = 1000))]
     pub max_uses: u32,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub expires_at_ms: u64,
@@ -112,6 +114,8 @@ pub struct JoinRoom {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_display_name: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]

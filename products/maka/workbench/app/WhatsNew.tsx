@@ -46,7 +46,6 @@ import {
   fontSizes,
   fontWeights,
   IconButton,
-  interactiveTransition,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
@@ -220,7 +219,6 @@ function WhatsNewReminderCard(props: {
             accessibilityLabel={tr('Got it')}
             onPress={controller.dismiss}
             style={{
-              ...interactiveTransition(),
               height: 26,
               paddingHorizontal: 10,
               borderRadius: radius(PILL),
@@ -246,7 +244,6 @@ function WhatsNewReminderCard(props: {
           accessibilityLabel={tr("What's New")}
           onPress={controller.openFromBanner}
           style={{
-            ...interactiveTransition(),
             height: 26,
             paddingHorizontal: 10,
             borderRadius: radius(PILL),
@@ -351,137 +348,134 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
         <WhatsNewReminderCard controller={controller} variant="top-right" />
       </If>
 
-      <If when={showPanel()}>
-        <ModalDialog
-          size="editor"
-          dismissOnBackdrop
-          accessibilityLabel={tr("What's New in {version}", { version: version() })}
-          onCancel={controller.closePanel}
+      <ModalDialog
+        open={showPanel()}
+        size="editor"
+        dismissOnBackdrop
+        accessibilityLabel={tr("What's New in {version}", { version: version() })}
+        onCancel={controller.closePanel}
+      >
+        <DialogHeader
+          title={tr("What's New in {version}", { version: version() })}
+          detail={
+            previousVersion()
+              ? tr('Updated from {version}', { version: previousVersion()! })
+              : undefined
+          }
+        />
+
+        <Scroll
+          style={{
+            maxHeight: WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT,
+            flexShrink: 1,
+            minHeight: 0,
+          }}
         >
-          <DialogHeader
-            title={tr("What's New in {version}", { version: version() })}
-            detail={
-              previousVersion()
-                ? tr('Updated from {version}', { version: previousVersion()! })
-                : undefined
-            }
-          />
-
-          <Scroll
-            style={{
-              maxHeight: WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT,
-              flexShrink: 1,
-              minHeight: 0,
-            }}
-          >
-            <View style={{ gap: 12 }}>
-              <If when={controller.loadingNotes() && !notes()}>
-                <View style={{ paddingVertical: 12 }}>
-                  <LoadingIndicator label={tr('Loading release notes…')} />
-                </View>
-              </If>
-              <If
-                when={Boolean(notes())}
-                else={
-                  <If when={!controller.loadingNotes()}>
-                    <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                      {tr(
-                        'Updated to {version}. Open the full release notes on GitHub to view every change.',
-                        { version: version() },
-                      )}
-                    </Text>
-                  </If>
-                }
-              >
-                <TextView
-                  selectable
-                  markdown={notes()}
-                  options={{
-                    html: false,
-                    images: false,
-                    math: false,
-                    alerts: false,
-                    links: true,
-                    preserveLineBreaks: true,
-                  }}
-                  onLinkPress={({ url }) => openExternal(url)}
-                  styles={{
-                    root: { ...bodyTextStyle, color: C.text },
-                    paragraph: bodyTextStyle,
-                    heading: {
-                      ...bodyTextStyle,
-                      fontWeight: fontWeights.semibold,
-                      color: C.text,
-                    },
-                    heading1: { fontSize: fontSizes.title },
-                    heading2: { fontSize: fontSizes.subtitle },
-                    heading3: { fontSize: fontSizes.body },
-                    blockquote: { borderLeftColor: C.line, color: C.secondary },
-                    link: { color: C.accentText },
-                    code: {
-                      color: C.text,
-                      backgroundColor: C.card,
-                      borderRadius: radius(4),
-                    },
-                    rule: { backgroundColor: C.line },
-                  }}
-                />
-              </If>
-            </View>
-          </Scroll>
-
-          <DialogFooter>
-            <If when={Boolean(safeReleaseUrl())}>
-              <Button
-                accessibilityLabel={tr('Full release notes')}
-                onPress={() => {
-                  const url = safeReleaseUrl();
-                  if (url) openExternal(url);
-                }}
-                style={{
-                  ...interactiveTransition(),
-                  height: 30,
-                  paddingHorizontal: 12,
-                  borderRadius: radius(PILL),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {tr('Full release notes')}
-                </Text>
-                <Icon name="arrow" size={12} color={C.muted} />
-              </Button>
+          <View style={{ gap: 12 }}>
+            <If when={controller.loadingNotes() && !notes()}>
+              <View style={{ paddingVertical: 12 }}>
+                <LoadingIndicator label={tr('Loading release notes…')} />
+              </View>
             </If>
-            <Button
-              accessibilityLabel={tr('Done')}
-              onPress={controller.closePanel}
-              style={{
-                ...interactiveTransition(),
-                height: 30,
-                paddingHorizontal: 14,
-                borderRadius: radius(PILL),
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: C.action,
-              }}
-              hoverStyle={{ backgroundColor: C.actionHover }}
-              focusStyle={actionFocusStyle()}
-              activeStyle={{ opacity: 0.85 }}
+            <If
+              when={Boolean(notes())}
+              else={
+                <If when={!controller.loadingNotes()}>
+                  <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+                    {tr(
+                      'Updated to {version}. Open the full release notes on GitHub to view every change.',
+                      { version: version() },
+                    )}
+                  </Text>
+                </If>
+              }
             >
-              <Text
-                style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
-              >
-                {tr('Done')}
+              <TextView
+                selectable
+                markdown={notes()}
+                options={{
+                  html: false,
+                  images: false,
+                  math: false,
+                  alerts: false,
+                  links: true,
+                  preserveLineBreaks: true,
+                }}
+                onLinkPress={({ url }) => openExternal(url)}
+                styles={{
+                  root: { ...bodyTextStyle, color: C.text },
+                  paragraph: bodyTextStyle,
+                  heading: {
+                    ...bodyTextStyle,
+                    fontWeight: fontWeights.semibold,
+                    color: C.text,
+                  },
+                  heading1: { fontSize: fontSizes.title },
+                  heading2: { fontSize: fontSizes.subtitle },
+                  heading3: { fontSize: fontSizes.body },
+                  blockquote: { borderLeftColor: C.line, color: C.secondary },
+                  link: { color: C.accentText },
+                  code: {
+                    color: C.text,
+                    backgroundColor: C.card,
+                    borderRadius: radius(4),
+                  },
+                  rule: { backgroundColor: C.line },
+                }}
+              />
+            </If>
+          </View>
+        </Scroll>
+
+        <DialogFooter>
+          <If when={Boolean(safeReleaseUrl())}>
+            <Button
+              accessibilityLabel={tr('Full release notes')}
+              onPress={() => {
+                const url = safeReleaseUrl();
+                if (url) openExternal(url);
+              }}
+              style={{
+                height: 30,
+                paddingHorizontal: 12,
+                borderRadius: radius(PILL),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                {tr('Full release notes')}
               </Text>
+              <Icon name="arrow" size={12} color={C.muted} />
             </Button>
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+          </If>
+          <Button
+            accessibilityLabel={tr('Done')}
+            onPress={controller.closePanel}
+            style={{
+              height: 30,
+              paddingHorizontal: 14,
+              borderRadius: radius(PILL),
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: C.action,
+            }}
+            hoverStyle={{ backgroundColor: C.actionHover }}
+            focusStyle={actionFocusStyle()}
+            activeStyle={{ opacity: 0.85 }}
+          >
+            <Text
+              style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+            >
+              {tr('Done')}
+            </Text>
+          </Button>
+        </DialogFooter>
+      </ModalDialog>
     </>
   );
 }

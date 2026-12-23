@@ -4078,21 +4078,19 @@ body";
             .cli_command
             .as_deref()
             .expect("host invite must include a headless CLI command");
-        // Execute the exact generated CLI arguments against the real maka binary (substituting
-        // only the placeholder ~/.maka/root directory) to prove clap parsing + TLS pin + join work!
+        assert!(
+            !cli_cmd.contains("--root"),
+            "generated host join command should omit --root so the default root is used: {cli_cmd}"
+        );
+        // Execute the generated CLI arguments with an isolated test --root to prove clap + TLS pin + join work.
         let second_root = tempfile::tempdir().unwrap();
-        let cli_args: Vec<String> = cli_cmd
+        let mut cli_args: Vec<String> = cli_cmd
             .split_whitespace()
-            .skip(1) // drop leading "maka"
-            .map(|arg| {
-                let unquoted = arg.trim_matches('\'');
-                if unquoted == "~/.maka/root" {
-                    second_root.path().display().to_string()
-                } else {
-                    unquoted.to_owned()
-                }
-            })
+            .skip(1)
+            .map(|arg| arg.trim_matches('\'').to_owned())
             .collect();
+        cli_args.push("--root".to_owned());
+        cli_args.push(second_root.path().display().to_string());
         let join_output = Command::new(env!("CARGO_BIN_EXE_maka"))
             .args(&cli_args)
             .output()

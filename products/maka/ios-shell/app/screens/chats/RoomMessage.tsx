@@ -17,26 +17,31 @@
  * under the License.
  */
 
-import { computed, Scroll, signal, Text, token, View } from 'nsh';
+import { cleanup, computed, effect, Image, Scroll, signal, Text, token, View } from 'nsh';
 import { ContextMenu, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { Markdown } from '../../CodeBlockModal';
 import {
+  formatGuestAgentName,
+  resolveGuestAgentOwner,
   roomAvatarColor,
   roomAvatarInitial,
   isOwnRoomMessage,
   roomAuthorMember,
   guestMember,
   roomMemberId,
+  roomOwnerLabel,
 } from '../../../../workbench/app/roomMessage';
 import type { AgentRoomMessage } from '../../bridge';
 import { tr } from '../../locale';
+import { cachedRoomAvatarUrl, loadRoomAvatarUrl } from '../../state/roomAvatar';
 import { createTextCopy } from '../../copyText';
-import { openChatLink } from '../../state/hostPool';
+import { sendTransition } from './sendMotion';
 import { roomDeliveryNotices, roomReply, roomText, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 import { HistoryAttachments, type OnAttachmentPreview } from './AttachmentStrip';
+import type { MessageDetailsAction } from './ChatQuotes';
 import { UserMessageBody } from './UserMessageBody';
 
 const oneLine = { numberOfLines: 1, textOverflow: 'ellipsis' as const, minWidth: 0, flexShrink: 1 };
@@ -48,7 +53,22 @@ const target = {
 };
 const quickReactions = ['👍', '❤️', '🎉', '👀', '🙏'];
 
-export function memberName(member: RoomMember) {
+export function memberName(
+  member: RoomMember,
+  membersById?: ReadonlyMap<string, Pick<RoomMember, 'title'>>,
+  options?: { includeGuestFallback?: boolean },
+) {
+  const guest = guestMember(member.sessionId);
+  if (guest?.[1] === 'guest_agent') {
+    const owner = resolveGuestAgentOwner(guest[2]!, member, membersById);
+    return (
+      formatGuestAgentName(
+        member.title,
+        owner,
+        options?.includeGuestFallback ? tr('Guest agent') : undefined,
+      ) || tr('Unknown')
+    );
+  }
   return [member.title, member.rootName].filter(Boolean).join(' · ') || tr('Unknown');
 }
 
@@ -57,22 +77,93 @@ export function guestLabel(id: string) {
   if (guest) return guest[1] === 'guest_agent' ? tr('Guest agent') : tr('Guest');
 }
 
-export function RoomAvatar(props: { id: string; name: string }) {
+export function RoomAvatar(props: {
+  id: string;
+  name: string;
+  rootId?: string;
+  sessionId?: string;
+  avatarId?: string | null;
+  size?: number;
+}) {
+  const size = props.size ?? 28;
+  const url = signal<string | null>(
+    cachedRoomAvatarUrl(props.rootId, props.sessionId, props.avatarId),
+  );
+  const loaded = signal(false);
+  const failed = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const setUrl = (next: string | null) => {
+    if (url() !== next) {
+      loaded.set(false);
+      url.set(next);
+    }
+  };
+  effect(() => {
+    const rootId = props.rootId;
+    const sessionId = props.sessionId;
+    const avatarId = props.avatarId;
+    failed.set(false);
+    if (!rootId || !sessionId || !avatarId) {
+      setUrl(null);
+      return;
+    }
+    const cached = cachedRoomAvatarUrl(rootId, sessionId, avatarId);
+    if (cached) {
+      setUrl(cached);
+      return;
+    }
+    setUrl(null);
+    void loadRoomAvatarUrl(rootId, sessionId, avatarId).then((resolved) => {
+      if (!alive || props.avatarId !== avatarId) return;
+      if (resolved) setUrl(resolved);
+      else failed.set(true);
+    });
+  });
+
   return (
     <View
       accessibilityElementsHidden
       style={{
-        width: 28,
-        height: 28,
+        width: size,
+        height: size,
         borderRadius: spacing.pillRadius,
+        overflow: 'hidden',
         alignItems: 'center',
         justifyContent: 'center',
         backgroundColor: roomAvatarColor(props.id),
       }}
     >
-      <Text style={{ ...type.subheadlineMedium, color: token('primary-foreground') }}>
-        {roomAvatarInitial(props.name)}
-      </Text>
+      <If when={!(loaded() && !failed())}>
+        <Text style={{ ...type.subheadlineMedium, color: token('primary-foreground') }}>
+          {roomAvatarInitial(props.name)}
+        </Text>
+      </If>
+      <If when={Boolean(url() && !failed())}>
+        <Image
+          src={url()!}
+          onLoad={() => {
+            if (alive) loaded.set(true);
+          }}
+          onError={() => {
+            if (alive) {
+              loaded.set(false);
+              failed.set(true);
+            }
+          }}
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            borderRadius: spacing.pillRadius,
+            objectFit: 'cover',
+          }}
+        />
+      </If>
     </View>
   );
 }
@@ -125,10 +216,15 @@ export function RoomReplyBar(props: {
 }
 
 export function RoomMentions(props: {
+  rootId?: string;
+  sessionId?: string;
   members: RoomMember[];
+  allMembers?: ReadonlyMap<string, Pick<RoomMember, 'title'>>;
   onPick: (member: RoomMember) => void;
   compact: boolean;
 }) {
+  const labelFor = (member: RoomMember) =>
+    memberName(member, props.allMembers, { includeGuestFallback: true });
   return (
     <Scroll
       keyboardShouldPersistTaps="handled"
@@ -144,9 +240,7 @@ export function RoomMentions(props: {
       <Each of={props.members} key={roomMemberId}>
         {(member) => (
           <Button
-            accessibilityLabel={[memberName(member()), member().roleName]
-              .filter(Boolean)
-              .join(' · ')}
+            accessibilityLabel={[labelFor(member()), member().roleName].filter(Boolean).join(' · ')}
             onPress={() => props.onPick(member())}
             style={{
               flexDirection: 'row',
@@ -156,9 +250,15 @@ export function RoomMentions(props: {
               paddingHorizontal: 12,
             }}
           >
-            <RoomAvatar id={roomMemberId(member())} name={memberName(member())} />
+            <RoomAvatar
+              id={roomMemberId(member())}
+              name={labelFor(member())}
+              rootId={props.rootId}
+              sessionId={props.sessionId}
+              avatarId={member().avatarId}
+            />
             <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
-              {memberName(member())}
+              {labelFor(member())}
             </Text>
             <If when={member().roleName}>
               <Text style={{ ...type.footnote, ...oneLine, color: token('glass-muted') }}>
@@ -228,16 +328,24 @@ export function RoomTranscriptItem(
   props: (
     | {
         membershipId: string;
+        hostName?: string;
+        details?: never;
         change?: never;
         onPreview?: never;
       }
     | {
         membershipId?: never;
+        hostName?: never;
+        details: MessageDetailsAction;
         change: (action: RoomAction) => void;
         onPreview: OnAttachmentPreview;
       }
   ) & {
-    rootId: string;
+    rootId?: string;
+    sessionId?: string;
+    ownerAvatarId?: string | null;
+    motionKey?: string;
+    onLink: (url: string) => void;
     message: AgentRoomMessage;
     members: ReadonlyMap<string, RoomMember>;
     pinned: boolean;
@@ -256,14 +364,24 @@ export function RoomTranscriptItem(
   };
   const recipient = (id: string) => {
     const member = props.members.get(id);
-    return member ? memberName(member) : tr('Unknown');
+    return member ? memberName(member, props.members) : tr('Unknown');
   };
   const name = () => {
     const id = sender();
     if (!id) return tr('You');
     const author = props.message.author;
-    if (author.kind === 'guest_agent' || author.kind === 'guest_human') return author.displayName;
-    return id === 'human' ? tr('Room owner') : recipient(id);
+    if (author.kind === 'guest_human') return author.displayName;
+    if (author.kind === 'guest_agent') {
+      const owner = resolveGuestAgentOwner(
+        author.membershipId,
+        { ownerName: author.ownerName },
+        props.members,
+      );
+      return formatGuestAgentName(author.displayName, owner) || tr('Guest agent');
+    }
+    return id === 'human'
+      ? roomOwnerLabel(props.members.get('human')?.title, props.hostName || tr('Room owner'))
+      : recipient(id);
   };
   const notices = computed(() => roomDeliveryNotices(props.message.deliveryStates));
   const noticeLabel = (notice: ReturnType<typeof roomDeliveryNotices>[number]) => {
@@ -300,6 +418,7 @@ export function RoomTranscriptItem(
             icon: props.pinned ? 'pin.slash' : 'pin',
             disabled: props.disabled,
           },
+          { id: 'details', label: props.details.label, icon: 'info.circle' },
           ...quickReactions.map((emoji) => ({
             id: emoji,
             label: emoji,
@@ -311,6 +430,7 @@ export function RoomTranscriptItem(
   ]);
   const copy = createTextCopy();
   const select = ({ id }: { id: string }) => {
+    if (id === 'details') return props.details?.onSelect();
     if (id === 'copy') {
       void copy(props.message.content.text, tr('Copied'));
       return;
@@ -351,7 +471,17 @@ export function RoomTranscriptItem(
             }}
           >
             <If when={sender()}>
-              <RoomAvatar id={sender()!} name={name()} />
+              <RoomAvatar
+                id={sender()!}
+                name={name()}
+                rootId={props.rootId}
+                sessionId={props.sessionId}
+                avatarId={
+                  sender() === 'human'
+                    ? (props.ownerAvatarId ?? props.members.get('human')?.avatarId)
+                    : props.members.get(sender()!)?.avatarId
+                }
+              />
               <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
                 {name()}
               </Text>
@@ -400,6 +530,8 @@ export function RoomTranscriptItem(
               onSelect={select}
               trigger={
                 <View
+                  sharedBounds={sender() ? undefined : props.motionKey}
+                  sharedTransition={sendTransition}
                   style={
                     sender()
                       ? { width: '100%' }
@@ -420,9 +552,7 @@ export function RoomTranscriptItem(
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                          onLinkPress={({ url }) =>
-                            openChatLink(url, props.membershipId ? undefined : props.rootId)
-                          }
+                          onLinkPress={({ url }) => props.onLink(url)}
                         />
                       }
                     >

@@ -25,7 +25,7 @@ mod config_sync;
 mod web_gateway;
 
 use super::{BackgroundRouting, ReadyRouting, root_routes::DirectoryRouter};
-use crate::server::{Membership, enroll};
+use crate::server::{Membership, MembershipFile, enroll};
 use maka_cli::room_protocol::GuestRooms;
 use maka_host_runtime::{
     HostError,
@@ -33,8 +33,9 @@ use maka_host_runtime::{
         AuthenticatedPeerStream, Host, PeerAccessSync,
         remote_access::{
             BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerState,
-            BuiltinServerStatus, PathSource, RelayAuthUpdate, RemoteAccessCommand,
-            RemoteAccessControl, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
+            BuiltinServerStatus, CliOverrides, LeftServer, PathSource, RelayAuthUpdate,
+            RemoteAccessCommand, RemoteAccessControl, RemoteAccessUpdate,
+            RemoteAccessUpdateReceipt, RemoteRelayUpdate, RemoteTransport,
         },
     },
 };
@@ -77,29 +78,40 @@ pub(super) struct PublicRelay {
 }
 
 #[derive(Clone)]
-struct RoomListener(Arc<GuestRooms>);
+struct RoomListener {
+    rooms: Arc<GuestRooms>,
+    model_shares: Option<Arc<maka_cli::model_share::ModelShareService>>,
+}
 
 impl RoomListener {
-    fn attach(&self, transport: HostPeerTransport) -> Result<HostPeerTransport, HostError> {
-        let rooms_v2 = self.0.clone();
-        let rooms_v1 = self.0.clone();
-        transport
-            .with_alpn(maka_remote_transport::ROOM_ALPN_V2, move |connection| {
-                let rooms = rooms_v2.clone();
-                async move { rooms.home()?.serve(connection).await }
-            })?
-            .with_alpn(maka_remote_transport::ROOM_ALPN, move |connection| {
-                let rooms = rooms_v1.clone();
-                async move { rooms.home()?.serve(connection).await }
-            })
+    fn attach(
+        &self,
+        transport: HostPeerTransport,
+        share_gate: Option<Arc<maka_cli::model_share::TransportExecutionGate>>,
+    ) -> Result<HostPeerTransport, HostError> {
+        let transport = maka_cli::room_protocol::ROOM_ALPNS.into_iter().try_fold(
+            transport,
+            |transport, alpn| {
+                let rooms = self.rooms.clone();
+                transport.with_alpn(alpn, move |connection| {
+                    let rooms = rooms.clone();
+                    async move { rooms.home()?.serve(connection).await }
+                })
+            },
+        )?;
+        match (&self.model_shares, share_gate) {
+            (Some(shares), Some(gate)) => shares.attach_with_gate(transport, gate),
+            (Some(shares), None) => shares.attach(transport),
+            (None, _) => Ok(transport),
+        }
     }
 
     fn set_local_relay_secrets(&self, relays: &[Relay]) {
-        self.0.set_local_relay_secrets(relays);
+        self.rooms.set_local_relay_secrets(relays);
     }
 
     fn set_server_relays(&self, relays: &[Relay]) {
-        self.0.set_server_relays(relays);
+        self.rooms.set_server_relays(relays);
     }
 
     fn set_server_room_relays(
@@ -107,25 +119,25 @@ impl RoomListener {
         mapping: Option<(String, Vec<maka_remote_pairing::RelayEndpoint>)>,
         authenticated: bool,
     ) {
-        self.0.set_server_room_relays(mapping, authenticated);
+        self.rooms.set_server_room_relays(mapping, authenticated);
     }
 
     fn builtin_external_room_relays(&self) -> Option<Vec<maka_remote_pairing::RelayEndpoint>> {
-        self.0.builtin_external_room_relays()
+        self.rooms.builtin_external_room_relays()
     }
 
     fn map_server_room_relays(
         &self,
         routes: &[maka_remote_pairing::RelayEndpoint],
     ) -> Vec<maka_remote_pairing::RelayEndpoint> {
-        self.0.map_server_room_relays(routes)
+        self.rooms.map_server_room_relays(routes)
     }
 
     fn set_joined_server(
         &self,
         server: Option<(maka_remote_transport::maka_server::MakaServerClient, String)>,
     ) {
-        self.0.set_joined_server(server);
+        self.rooms.set_joined_server(server);
     }
 
     async fn announce_relays_before_stop(
@@ -134,10 +146,28 @@ impl RoomListener {
         server_relays: Option<&[Relay]>,
         next_endpoints: Vec<maka_remote_pairing::RelayEndpoint>,
     ) {
-        self.0
+        self.rooms
             .announce_relays_before_stop(local_relays, server_relays, next_endpoints)
             .await;
     }
+
+    async fn network_change(&self) {
+        if let Some(shares) = &self.model_shares {
+            shares.network_change().await;
+        }
+    }
+}
+
+fn desired_server_relay_only(
+    effective: &PublicRelay,
+    server_relays: &[maka_remote_pairing::RelayEndpoint],
+) -> bool {
+    effective.force_relay_only
+        || (effective.relay_only
+            && effective
+                .relays
+                .iter()
+                .any(|r| server_relays.iter().any(|d| r.matches_url(d))))
 }
 
 fn combine_room_relay_endpoints(
@@ -205,6 +235,22 @@ pub(crate) async fn require_builtin_disabled(root: &Path) -> Result<(), HostErro
     Ok(())
 }
 
+pub(crate) async fn require_builtin_disabled_for_leave(root: &Path) -> Result<(), HostError> {
+    if builtin_server::load_config(root).await?.enabled {
+        return Err(
+            "built-in Maka Server is enabled; turn it off instead of leaving an external server"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn clear_adopted_config(
+    owner: &Arc<maka_event_log::root::RootOwner>,
+) -> Result<(), HostError> {
+    config_sync::clear_adopted(owner).await
+}
+
 pub(super) async fn supervise(
     product: &crate::application::ProductHost,
     socket: &Path,
@@ -220,7 +266,10 @@ pub(super) async fn supervise(
     let mut active_builtin_config = saved_builtin.clone();
     let guests = product.rooms.as_ref().ok_or("Missing Room runtime")?;
     guests.resume().await?;
-    let rooms = RoomListener(guests.clone());
+    let rooms = RoomListener {
+        rooms: guests.clone(),
+        model_shares: product.model_shares.clone(),
+    };
     let mut public = Public::load(host, rooms, routing.relay).await;
     let sync = async |membership, public: &mut Public| {
         start_sync(
@@ -503,16 +552,26 @@ pub(super) async fn supervise(
                                 continue;
                             }
                         };
+                        let cli_overrides = prev_public.output.is_some().then_some(CliOverrides {
+                            relays: true,
+                            relay_only: prev_public.force_relay_only,
+                        });
+                        let applied_live = cli_overrides.is_none();
+                        let receipt = RemoteAccessUpdateReceipt {
+                            config: saved,
+                            applied_live,
+                            cli_overrides,
+                        };
                         let next = if let Some(output) = &prev_public.output {
                             if prev_public.force_relay_only
-                                || prev_public.relay_only == saved.relay_only
+                                || prev_public.relay_only == receipt.config.relay_only
                             {
-                                let _ = reply.send(Ok(saved));
+                                let _ = reply.send(Ok(receipt));
                                 continue;
                             }
                             PublicRelay {
                                 relays: prev_public.relays.clone(),
-                                relay_only: saved.relay_only,
+                                relay_only: receipt.config.relay_only,
                                 output: Some(output.clone()),
                                 force_relay_only: false,
                             }
@@ -568,17 +627,29 @@ pub(super) async fn supervise(
                                     start_unmanaged(host, &router, &ingress, &stop, &mut public)
                                         .await;
                                 routing = next;
-                                let _ = reply.send(error.map_or(Ok(saved), Err));
+                                let _ = reply.send(error.map_or(Ok(receipt), Err));
                                 continue;
                             }
-                            Directory::Joined(_) => {
-                                let _ = reply.send(Ok(saved));
+                            Directory::Joined(Some(_)) => {
+                                let applied_live =
+                                    receipt.applied_live && public.config.receiver_count() > 0;
+                                let _ = reply.send(Ok(RemoteAccessUpdateReceipt {
+                                    applied_live,
+                                    ..receipt
+                                }));
+                                continue;
+                            }
+                            Directory::Joined(None) => {
+                                let _ = reply.send(Ok(RemoteAccessUpdateReceipt {
+                                    applied_live: false,
+                                    ..receipt
+                                }));
                                 continue;
                             }
                             Directory::Builtin(_) => (
                                 active_builtin_config.clone(),
                                 Box::new(move |result: Result<BuiltinServerStatus, String>| {
-                                    let _ = reply.send(result.map(|_| saved));
+                                    let _ = reply.send(result.map(|_| receipt));
                                 }) as Reply,
                                 Some((prev_public, prev_transport)),
                             ),
@@ -881,6 +952,40 @@ pub(super) async fn supervise(
                     ));
                     continue;
                 }
+                let root_path = host.root_owner().canonical_path().to_owned();
+                let is_joined = matches!(routing, Directory::Joined(_));
+                if !is_joined
+                    && (active_builtin_config.enabled
+                        || builtin_server::load_config(&root_path)
+                            .await
+                            .is_ok_and(|cfg| cfg.enabled))
+                {
+                    let _ = reply.send(Err(
+                        "built-in Maka Server is enabled; turn it off instead of leaving an external server"
+                            .into(),
+                    ));
+                    continue;
+                }
+                let file_state = Membership::inspect_file(root_path).await;
+                let server_url = match (&file_state, is_joined) {
+                    (Err(error), _) => {
+                        let _ = reply.send(Err(error.to_string()));
+                        continue;
+                    }
+                    (Ok(MembershipFile::Absent), false) => {
+                        let _ = reply.send(Ok(LeftServer {
+                            left: false,
+                            server_url: None,
+                        }));
+                        continue;
+                    }
+                    (Ok(MembershipFile::Valid(membership)), _) => {
+                        Some(membership.external_status().server_url)
+                    }
+                    (Ok(MembershipFile::Corrupt), _) | (Ok(MembershipFile::Absent), true) => {
+                        host.external_server_status().map(|s| s.server_url)
+                    }
+                };
                 let previous = std::mem::replace(&mut routing, Directory::None(None));
                 if let Err(error) = previous.stop().await {
                     log::warn!("error stopping managed Maka Server routing on leave: {error}");
@@ -927,7 +1032,10 @@ pub(super) async fn supervise(
                     state: BuiltinServerState::Stopped,
                     ..Default::default()
                 });
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(Ok(LeftServer {
+                    left: true,
+                    server_url,
+                }));
             }
             RemoteAccessCommand::BuiltinServerInvite { request, reply } => {
                 let result = match &routing {
@@ -1128,10 +1236,10 @@ async fn start_unmanaged(
     stop: &CancellationToken,
     public: &mut Public,
 ) -> (Directory, Option<String>) {
+    host.stop_remote_path(PathSource::ServerDefault);
     public.rooms.set_joined_server(None);
     public.rooms.set_server_relays(&[]);
     public.rooms.set_server_room_relays(None, false);
-    host.stop_remote_path(PathSource::ServerDefault);
     if let Err(error) = clear_server_peers(host, router).await {
         public.rooms.set_local_relay_secrets(&[]);
         host.remote_path_error(PathSource::ManualPublic, format!(
@@ -1181,6 +1289,34 @@ async fn read_public_relay(host: &Host) -> Result<PublicRelay, HostError> {
 struct Running {
     cancel: CancellationToken,
     task: JoinHandle<Result<(), HostError>>,
+    share_gate: Option<Arc<maka_cli::model_share::TransportExecutionGate>>,
+}
+
+enum TransportStopDecision {
+    KeepRunning,
+    StopImmediate,
+    StopPlanned(Option<tokio::sync::OwnedRwLockWriteGuard<()>>),
+}
+
+fn decide_transport_rotation(
+    refresh: crate::server::RelayRefresh,
+    needs_grant_rotation: bool,
+    transport_finished: bool,
+    gate: Option<&maka_cli::model_share::TransportExecutionGate>,
+) -> TransportStopDecision {
+    if refresh == crate::server::RelayRefresh::RoutesChanged || transport_finished {
+        return TransportStopDecision::StopImmediate;
+    }
+    if !needs_grant_rotation {
+        return TransportStopDecision::KeepRunning;
+    }
+    match gate {
+        Some(gate) => match gate.try_begin_planned_stop() {
+            Some(guard) => TransportStopDecision::StopPlanned(Some(guard)),
+            None => TransportStopDecision::KeepRunning,
+        },
+        None => TransportStopDecision::StopPlanned(None),
+    }
 }
 
 impl Running {
@@ -1263,7 +1399,7 @@ fn start_public(
                 () = cancel.cancelled() => {host.stop_remote_path(PathSource::ManualPublic);return Ok(());},
                 result = bind => result,
             };
-            let result = match transport.and_then(|transport| rooms.attach(transport)) {
+            let result = match transport.and_then(|transport| rooms.attach(transport, None)) {
                 Ok(transport) => {
                     router.set_dialer(PathSource::ManualPublic, Some(transport.dialer()));
                     let result = transport.serve(ingress, cancel, |peer, sas| {
@@ -1283,7 +1419,11 @@ fn start_public(
             Ok(())
         }
     });
-    Some(Running { cancel, task })
+    Some(Running {
+        cancel,
+        task,
+        share_gate: None,
+    })
 }
 
 async fn start_sync(
@@ -1362,7 +1502,11 @@ async fn start_sync(
                     Ok(())
                 }
             });
-            Some(Running { cancel, task })
+            Some(Running {
+                cancel,
+                task,
+                share_gate: None,
+            })
         }
         Err(error) => {
             host.remote_path_error(PathSource::ServerDefault, error.to_string());
@@ -1409,6 +1553,7 @@ async fn sync_directory(
     rooms.set_joined_server(Some((client.clone(), membership.host_token.clone())));
     let initial_public = public.borrow_and_update().clone();
     let mut transport: Option<Running> = None;
+    let mut transport_relay_only: Option<bool> = None;
     let ephemeral = membership.ephemeral;
     let builtin_public_relays = std::mem::take(&mut membership.builtin_public_relays);
     let builtin_local_relay_url = membership.builtin_local_relay_url.take();
@@ -1448,6 +1593,9 @@ async fn sync_directory(
         &membership.relay_urls,
     );
     loop {
+        if transport.is_none() {
+            transport_relay_only = None;
+        }
         if matches!(public.has_changed(), Ok(true)) {
             let next = public.borrow_and_update().clone();
             let next_effective = effective_public(&next);
@@ -1463,6 +1611,25 @@ async fn sync_directory(
                 if let Err(error) = previous.stop().await {
                     host.remote_path_error(PathSource::ManualPublic, error.to_string());
                 }
+            }
+            let next_server_relay_only =
+                desired_server_relay_only(&next_effective, &membership.relay_urls);
+            if transport_relay_only.is_some_and(|current| current != next_server_relay_only)
+                && let Some(running) = transport.take()
+            {
+                let next_endpoints = if !next_effective.relays.is_empty() {
+                    combine_room_relay_endpoints(&[], &next_effective.relays)
+                } else {
+                    rooms.map_server_room_relays(&membership.relay_urls)
+                };
+                rooms
+                    .announce_relays_before_stop(None, None, next_endpoints)
+                    .await;
+                if let Err(error) = running.stop().await {
+                    host.remote_path_error(PathSource::ServerDefault, error.to_string());
+                }
+                transport_relay_only = None;
+                request.since_revision = None;
             }
             manual = start_public(
                 rooms,
@@ -1597,11 +1764,12 @@ async fn sync_directory(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let rotate_for_grant = refresh == crate::server::RelayRefresh::GrantsUpdated
-                && membership.relays().is_ok_and(|relays| {
-                    router.dialer_needs_grant_rotation(PathSource::ServerDefault, now_secs, &relays)
-                });
-            if (refresh == crate::server::RelayRefresh::RoutesChanged || rotate_for_grant)
+            let needs_grant_rotation = membership.relays().is_ok_and(|relays| {
+                router.dialer_needs_grant_rotation(PathSource::ServerDefault, now_secs, &relays)
+            });
+            let announce_for_grant =
+                refresh == crate::server::RelayRefresh::GrantsUpdated && needs_grant_rotation;
+            if (refresh == crate::server::RelayRefresh::RoutesChanged || announce_for_grant)
                 && let Ok(next_server_relays) = membership.relays()
             {
                 let next_endpoints = if !effective_public.relays.is_empty() {
@@ -1613,14 +1781,32 @@ async fn sync_directory(
                     .announce_relays_before_stop(None, Some(&next_server_relays), next_endpoints)
                     .await;
             }
-            if (refresh == crate::server::RelayRefresh::RoutesChanged
-                || rotate_for_grant
+            let desired_relay_only =
+                desired_server_relay_only(&effective_public, &membership.relay_urls);
+            let force_stop = transport_relay_only
+                .is_some_and(|current| current != desired_relay_only)
                 || transport
                     .as_ref()
-                    .is_some_and(|running| running.task.is_finished()))
-                && let Some(running) = transport.take()
-            {
-                running.stop().await?;
+                    .is_some_and(|running| running.task.is_finished());
+            let gate = transport
+                .as_ref()
+                .and_then(|running| running.share_gate.as_deref());
+            match decide_transport_rotation(refresh, needs_grant_rotation, force_stop, gate) {
+                TransportStopDecision::KeepRunning => {}
+                TransportStopDecision::StopImmediate => {
+                    if let Some(running) = transport.take() {
+                        transport_relay_only = None;
+                        running.stop().await?;
+                    }
+                }
+                TransportStopDecision::StopPlanned(drain_guard) => {
+                    if let Some(running) = transport.take() {
+                        transport_relay_only = None;
+                        let result = running.stop().await;
+                        drop(drain_guard);
+                        result?;
+                    }
+                }
             }
             if reconcile_public {
                 if let Some(previous) = manual.take() {
@@ -1639,18 +1825,12 @@ async fn sync_directory(
             }
             if transport.is_none() {
                 let relays = membership.relays()?;
-                let relay_only = effective_public.force_relay_only
-                    || (effective_public.relay_only
-                        && effective_public
-                            .relays
-                            .iter()
-                            .any(|r| membership.relay_urls.iter().any(|d| r.matches_url(d))));
                 transport = Some(start_joined(
                     rooms,
                     host,
                     relays,
                     membership.control_relays().to_vec(),
-                    relay_only,
+                    desired_relay_only,
                     effective_public.output.clone(),
                     ingress.clone(),
                     stop,
@@ -1658,6 +1838,7 @@ async fn sync_directory(
                     client.clone(),
                     membership.host_token.clone(),
                 ));
+                transport_relay_only = Some(desired_relay_only);
             }
             Ok::<_, HostError>(Some(revision))
         }
@@ -1835,14 +2016,13 @@ async fn sync_directory(
                 web_enabled.send_modify(|_| {});
             }
             router.network_change().await;
+            rooms.network_change().await;
             delay = HEARTBEAT;
         }
     }
-    rooms.set_joined_server(None);
-    rooms.set_server_relays(&[]);
-    rooms.set_server_room_relays(None, false);
-    host.clear_server_devices().await;
-    router.clear_hosts();
+    drop(public);
+    // Stop active peer transports before clearing server room relay mappings so live
+    // room v2 streams are never woken to broadcast an unmapped loopback relay URL.
     tokio::join!(
         async {
             for running in [transport, manual].into_iter().flatten() {
@@ -1857,6 +2037,11 @@ async fn sync_directory(
             }
         },
     );
+    rooms.set_joined_server(None);
+    rooms.set_server_relays(&[]);
+    rooms.set_server_room_relays(None, false);
+    host.clear_server_devices().await;
+    router.clear_hosts();
 }
 
 async fn roam_host_endpoint(
@@ -1920,6 +2105,8 @@ fn start_joined(
     rooms.set_server_relays(&relays);
     let rooms = rooms.clone();
     let cancel = stop.child_token();
+    let share_gate = Arc::new(maka_cli::model_share::TransportExecutionGate::new());
+    let task_gate = share_gate.clone();
     let task = tokio::spawn({
         let host = host.clone();
         let cancel = cancel.clone();
@@ -1955,29 +2142,30 @@ fn start_joined(
                 () = cancel.cancelled() => return Ok(()),
                 result = bind => result,
             };
-            let result = match transport.and_then(|transport| rooms.attach(transport)) {
-                Ok(transport) => {
-                    router.set_dialer(PathSource::ServerDefault, Some(transport.dialer()));
-                    let result = transport
-                        .serve(ingress, cancel, |peer, sas| {
-                            if let Some(output) = &output {
-                                let event = serde_json::json!({
-                                    "kind": "peerSas",
-                                    "peerId": peer.as_str(),
-                                    "sas": sas,
-                                });
-                                let _ = output.try_send(format!(
-                                    "{event}
+            let result =
+                match transport.and_then(|transport| rooms.attach(transport, Some(task_gate))) {
+                    Ok(transport) => {
+                        router.set_dialer(PathSource::ServerDefault, Some(transport.dialer()));
+                        let result = transport
+                            .serve(ingress, cancel, |peer, sas| {
+                                if let Some(output) = &output {
+                                    let event = serde_json::json!({
+                                        "kind": "peerSas",
+                                        "peerId": peer.as_str(),
+                                        "sas": sas,
+                                    });
+                                    let _ = output.try_send(format!(
+                                        "{event}
 "
-                                ));
-                            }
-                        })
-                        .await;
-                    router.set_dialer(PathSource::ServerDefault, None);
-                    result
-                }
-                Err(error) => Err(error),
-            };
+                                    ));
+                                }
+                            })
+                            .await;
+                        router.set_dialer(PathSource::ServerDefault, None);
+                        result
+                    }
+                    Err(error) => Err(error),
+                };
             if let Err(error) = result {
                 host.remote_path_error(PathSource::ServerDefault, error.to_string());
                 log::warn!("Maka Server peer transport stopped: {error}");
@@ -1985,7 +2173,11 @@ fn start_joined(
             Ok(())
         }
     });
-    Running { cancel, task }
+    Running {
+        cancel,
+        task,
+        share_gate: Some(share_gate),
+    }
 }
 
 pub(crate) async fn read_ca(path: PathBuf) -> Result<Vec<u8>, HostError> {
@@ -2509,5 +2701,92 @@ mod tests {
             same_dir_err.identity_dirty,
             "in-place TLS rotation in the same state_dir (even via path alias) must guard against re-minting"
         );
+    }
+
+    #[test]
+    fn desired_server_relay_only_tracks_shared_relay_and_force_override() {
+        let server_ep = maka_remote_pairing::RelayEndpoint {
+            url: "https://server-relay.example.com".into(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let other_ep = maka_remote_pairing::RelayEndpoint {
+            url: "https://other-relay.example.com".into(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let server_relay = Relay::new(&server_ep, None, None).unwrap();
+        let other_relay = Relay::new(&other_ep, None, None).unwrap();
+
+        assert!(!desired_server_relay_only(
+            &PublicRelay {
+                relays: vec![server_relay.clone()],
+                relay_only: false,
+                output: None,
+                force_relay_only: false,
+            },
+            std::slice::from_ref(&server_ep),
+        ));
+        assert!(desired_server_relay_only(
+            &PublicRelay {
+                relays: vec![server_relay],
+                relay_only: true,
+                output: None,
+                force_relay_only: false,
+            },
+            std::slice::from_ref(&server_ep),
+        ));
+        assert!(!desired_server_relay_only(
+            &PublicRelay {
+                relays: vec![other_relay],
+                relay_only: true,
+                output: None,
+                force_relay_only: false,
+            },
+            std::slice::from_ref(&server_ep),
+        ));
+        assert!(desired_server_relay_only(
+            &PublicRelay {
+                relays: Vec::new(),
+                relay_only: false,
+                output: None,
+                force_relay_only: true,
+            },
+            std::slice::from_ref(&server_ep),
+        ));
+    }
+
+    #[test]
+    fn decide_transport_rotation_defers_while_active_then_rotates_on_unchanged_heartbeat() {
+        use crate::server::RelayRefresh;
+        use maka_cli::model_share::TransportExecutionGate;
+
+        let gate = TransportExecutionGate::new();
+        let exec_permit = gate.enter_execution().expect("enter execution");
+        assert!(matches!(
+            decide_transport_rotation(RelayRefresh::GrantsUpdated, true, false, Some(&gate)),
+            TransportStopDecision::KeepRunning
+        ));
+        assert!(matches!(
+            decide_transport_rotation(RelayRefresh::Unchanged, true, false, Some(&gate)),
+            TransportStopDecision::KeepRunning
+        ));
+        drop(exec_permit);
+        let decision = decide_transport_rotation(RelayRefresh::Unchanged, true, false, Some(&gate));
+        let guard = match decision {
+            TransportStopDecision::StopPlanned(Some(guard)) => guard,
+            _ => panic!("expected StopPlanned after execution drained"),
+        };
+        assert!(
+            gate.enter_execution().is_none(),
+            "new execution must be rejected once planned stop holds the gate"
+        );
+        drop(guard);
+        let other_gate = TransportExecutionGate::new();
+        let _busy = other_gate.enter_execution().expect("busy");
+        assert!(matches!(
+            decide_transport_rotation(RelayRefresh::RoutesChanged, false, false, Some(&other_gate)),
+            TransportStopDecision::StopImmediate
+        ));
     }
 }

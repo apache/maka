@@ -118,6 +118,7 @@ import {
   currentToastMessage,
   dismissToast,
   hasPairedHosts,
+  hasOfflineMirror,
   joinedServer,
   hostBootstrapError,
   isBootstrapped,
@@ -447,6 +448,21 @@ function MainTabShell() {
           ? known
           : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
+      const parentRoutes =
+        pending || fromAccessory || (link && !link.inChat)
+          ? routes.slice(0, 1)
+          : replaceMirror
+            ? routes.slice(0, -1)
+            : routes;
+      if (generation == null && hasOfflineMirror(hostById(rootId))) {
+        if (link) closeCodeBlock();
+        chatsNav.setRoutes([
+          ...parentRoutes,
+          { name: 'mirrorDetail', ref: { rootId, sessionId, kind: item.session.kind } },
+        ]);
+        selectTab(0);
+        return;
+      }
       let main: ScopedSession | undefined;
       const branch = item.session.branch;
       if (branch?.side) {
@@ -461,11 +477,7 @@ function MainTabShell() {
       if (!current()) return;
       if (link) closeCodeBlock();
       chatsNav.setRoutes([
-        ...(pending || fromAccessory || (link && !link.inChat)
-          ? routes.slice(0, 1)
-          : replaceMirror
-            ? routes.slice(0, -1)
-            : routes),
+        ...parentRoutes,
         ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
         { name: 'chat', item, main },
       ]);
@@ -703,59 +715,28 @@ function MainTabShell() {
       );
     }
     if (route.name === 'chat') {
-      const ref = {
-        rootId: route.item.rootId,
-        sessionId: route.item.session.id,
-        kind: route.item.session.kind,
-      };
       return (
-        <If
-          when={!activeHostInfo(ref.rootId) && hostById(ref.rootId)?.mirrored}
-          else={
-            <ChatScreen
-              covered={runningOpen()}
-              item={route.item}
-              backToChat={chatsNav.routes().indexOf(route) > 1}
-              mainChat={route.main}
-              onBack={() => chatsNav.pop()}
-              active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
-              onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
-              onFamily={(target) => {
-                const { rootId, hostName } = route.item;
-                if (target.kind === 'parent')
-                  openConversation(
-                    rootId,
-                    target.id,
-                    hostName,
-                    findScopedSession(rootId, target.id),
-                  );
-                else
-                  chatsNav.push({
-                    name: 'chat',
-                    item: scoped(rootId, hostName, target.session),
-                  });
-              }}
-              onOpenSideQuestion={(main, session) => chatsNav.push(wireSide(main, session))}
-              onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
-            />
-          }
-        >
-          <NavPage
-            style={{ flex: 1 }}
-            title={route.item.session.title}
-            hidesBottomBarWhenPushed
-            headerShadowVisible={false}
-            header={
-              <ScreenHeader
-                title={route.item.session.title}
-                backLabel={chatsNav.routes().indexOf(route) > 1 ? tr('Back') : tr('Chats')}
-                onBack={() => chatsNav.pop()}
-              />
-            }
-          >
-            <ServerMirror rootId={ref.rootId} session={() => ref} open={openMirrorSession} />
-          </NavPage>
-        </If>
+        <ChatScreen
+          covered={runningOpen()}
+          item={route.item}
+          backToChat={chatsNav.routes().indexOf(route) > 1}
+          mainChat={route.main}
+          onBack={() => chatsNav.pop()}
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+          onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+          onFamily={(target) => {
+            const { rootId, hostName } = route.item;
+            if (target.kind === 'parent')
+              openConversation(rootId, target.id, hostName, findScopedSession(rootId, target.id));
+            else
+              chatsNav.push({
+                name: 'chat',
+                item: scoped(rootId, hostName, target.session),
+              });
+          }}
+          onOpenSideQuestion={(main, session) => chatsNav.push(wireSide(main, session))}
+          onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
+        />
       );
     }
     if (route.name === 'files') {

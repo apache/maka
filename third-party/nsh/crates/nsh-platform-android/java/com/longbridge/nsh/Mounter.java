@@ -25,6 +25,7 @@ import android.view.ViewParent;
 import android.view.inputmethod.InputMethodManager;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 
 /**
  * Applies encoded mount batches (crates/nsh-platform-android/src/encode.rs)
@@ -152,7 +153,7 @@ final class Mounter {
     static final int[] NO_HERO_LINKS = new int[0];
 
     /** Properties that animations can override, as last set by a style. */
-    private static final class Dynamic {
+    static final class Dynamic {
         float opacity = 1, tx, ty, sx = 1, sy = 1, rotate, rotateX, rotateY, perspective;
         int background;
         /** Border colors. */
@@ -532,6 +533,8 @@ final class Mounter {
                 case INSERT: insert(b.getInt(), b.getInt(), b.getInt()); break;
                 case REMOVE: {
                     int id = b.getInt();
+                    detachPluginsInSubtree(id);
+                    logicalParents.delete(id);
                     noteKeyboardLeaving(views.get(id));
                     if (!removeHosted(id)) remove(id);
                     break;
@@ -951,6 +954,7 @@ final class Mounter {
         if (pendingFocus.id() != 0) retryFocus();
         settleKeyboardLeaving();
         reportMoves();
+        if (!pluginSurfaces.isEmpty()) reconcilePluginSurfaces();
         outputs(Native.afterBatch(handle(), seq));
     }
 
@@ -1056,6 +1060,12 @@ final class Mounter {
             case 13: v = new VideoBox(context, this, host, id); break;
             case 14: v = new CanvasBox(context, this, id); break;
             case 15: v = new ComponentBox(context, this, id); break;
+            case 16: {
+                PluginSurfaceBox p = new PluginSurfaceBox(context, this, id);
+                pluginSurfaces.add(p);
+                v = p;
+                break;
+            }
             default: v = new Box(context, this, id);
         }
         views.put(id, v);
@@ -1067,6 +1077,9 @@ final class Mounter {
      * The components the app registered ({@link NshView#registerComponent}),
      * and NSH's own (named under {@code nsh/}), which the app cannot replace.
      */
+    final java.util.ArrayList<PluginSurfaceBox> pluginSurfaces = new java.util.ArrayList<>();
+    /** Logical parent id for each mounted node (covers modals, screens, and animating removals). */
+    private final android.util.SparseIntArray logicalParents = new android.util.SparseIntArray();
     final java.util.Map<String, NshComponent.Factory> components = new java.util.HashMap<>();
     private final java.util.Set<String> missingComponents = new java.util.HashSet<>();
 
@@ -1094,6 +1107,7 @@ final class Mounter {
             releaseImages(v);
             if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
             if (v instanceof WebBox) ((WebBox) v).destroy();
+            if (v instanceof PluginSurfaceBox) ((PluginSurfaceBox) v).destroy();
             if (v instanceof ScrollBox) {
                 ((ScrollBox) v).unmounted = true;
                 unkeyScroll((ScrollBox) v);
@@ -1205,6 +1219,7 @@ final class Mounter {
     }
 
     private void insert(int parentId, int childId, int beforeId) {
+        logicalParents.put(childId, parentId);
         // Moved, not removed: the keyboard is not its to hide.
         if (keyboardLeaving != null && views.get(childId) == keyboardLeaving) forgetKeyboardLeaving();
         if (insertHosted(parentId, childId, beforeId)) return;
@@ -1395,6 +1410,52 @@ final class Mounter {
         if (v instanceof WebBox) ((WebBox) v).destroy();
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+        if (v instanceof PluginSurfaceBox) {
+            pluginSurfaces.remove(v);
+            ((PluginSurfaceBox) v).destroy();
+        }
+    }
+
+    private boolean isPluginAttached(PluginSurfaceBox plugin) {
+        if (views.get(plugin.id) != plugin) return false;
+        int cur = plugin.id;
+        int maxHops = views.size() + 1;
+        for (int hops = 0; hops < maxHops; hops++) {
+            if (cur == 1) return true;
+            int parentId = logicalParents.get(cur, -1);
+            if (parentId < 0) return false;
+            cur = parentId;
+        }
+        return false;
+    }
+
+    private void detachPluginsInSubtree(int ancestorId) {
+        if (pluginSurfaces.isEmpty() || ancestorId < 0) return;
+        int maxHops = views.size() + 1;
+        for (int i = 0; i < pluginSurfaces.size(); i++) {
+            PluginSurfaceBox plugin = pluginSurfaces.get(i);
+            int cur = plugin.id;
+            for (int hops = 0; hops < maxHops; hops++) {
+                if (cur == ancestorId) {
+                    plugin.detach();
+                    break;
+                }
+                int parentId = logicalParents.get(cur, -1);
+                if (parentId < 0) break;
+                cur = parentId;
+            }
+        }
+    }
+
+    private void reconcilePluginSurfaces() {
+        for (int i = 0; i < pluginSurfaces.size(); i++) {
+            PluginSurfaceBox plugin = pluginSurfaces.get(i);
+            boolean attached = isPluginAttached(plugin);
+            Box.Frame f = Box.frame(plugin);
+            float wDp = Math.max(0, f.right - f.left) / density;
+            float hDp = Math.max(0, f.bottom - f.top) / density;
+            plugin.reconcile(attached, wDp, hDp);
+        }
     }
 
     /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
@@ -1477,6 +1538,8 @@ final class Mounter {
         stickyHosts.remove(id);
         forgetStickyOffset(id);
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
+        detachPluginsInSubtree(id);
+        logicalParents.delete(id);
         if (v != null && v.getParent() != null && inKeptPage(v)) {
             keptDeleted.add(v);
             if (v instanceof VideoBox) ((VideoBox) v).silence();
@@ -1587,6 +1650,7 @@ final class Mounter {
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
         if (v instanceof ImageBox) loadImage((ImageBox) v);
+        if (v instanceof PluginSurfaceBox) ((PluginSurfaceBox) v).resized(w, h);
     }
 
     private Decor decor(View v) {
@@ -1644,7 +1708,9 @@ final class Mounter {
         statics.put(id, d);
         Decor decor = decor(v);
         // A transition animates from what is on screen now.
-        Snapshot from = fx.transitionProps != 0 && old != null && v.isAttachedToWindow() ? new Snapshot(v, decor, old) : null;
+        StyleAnimator running = transitions.get(id);
+        Snapshot from = fx.tracks.length != 0 && old != null && v.isAttachedToWindow()
+                ? new Snapshot(decor, running != null ? running.now : old) : null;
         if (decor != null) {
             for (int i = 0; i < 4; i++) {
                 decor.radii[i] = radii[i] * density;
@@ -1695,43 +1761,61 @@ final class Mounter {
             decor.clip(v, overflow);
         }
         if (v instanceof ImageBox) ((ImageBox) v).setTint(hasTint ? tint : 0);
-        applyDynamic(v, d);
-        if (from != null) transition(v, id, decor, from, d, fx);
+        if (from != null) {
+            transition(v, id, decor, from, d, fx, running);
+        } else {
+            if (running != null) running.cancel();
+            applyDynamic(v, d);
+        }
         if (keyframesChanged) keyframes(v, id, fx);
         Decor.owner(v).invalidate();
     }
 
     /** The effects last applied to each view. */
     final SparseArray<Effects> effects = new SparseArray<>();
-    private final SparseArray<ValueAnimator> transitions = new SparseArray<>();
+    private static final class StyleAnimator extends ValueAnimator {
+        final Dynamic now = new Dynamic();
+        final StyleMotion motion;
+        float[] clipNow;
+
+        StyleAnimator(StyleMotion motion) {
+            this.motion = motion;
+            setFloatValues(0, 1);
+            setInterpolator(null);
+        }
+    }
+
+    private final SparseArray<StyleAnimator> transitions = new SparseArray<>();
     private final SparseArray<ValueAnimator> keyframeAnimators = new SparseArray<>();
     private final SparseArray<Effects.Motion> motions = new SparseArray<>();
 
     /** What a transition starts from. */
-    private static final class Snapshot {
+    static final class Snapshot {
         final int fill;
         final int[] borderColors = new int[4];
         final float[] radii = new float[4];
         final float[] borderWidths = new float[4];
         /** The clip path on screen (mid-transition included), or null. */
         final float[] clipPath;
-        final float opacity, tx, ty, sx, sy, rotate;
+        final float opacity, tx, ty, sx, sy, rotate, rotateX, rotateY, perspective;
 
-        Snapshot(View v, Decor decor, Dynamic d) {
-            fill = decor != null ? decor.fill : 0;
+        Snapshot(Decor decor, Dynamic d) {
+            fill = d.background;
             clipPath = decor != null && decor.clipPath != null ? decor.clipPath.clone() : null;
             if (decor != null) {
                 System.arraycopy(decor.borderColors, 0, borderColors, 0, 4);
                 System.arraycopy(decor.radii, 0, radii, 0, 4);
                 System.arraycopy(decor.borderWidths, 0, borderWidths, 0, 4);
             }
-            // Mid-transition values are on the view already.
-            opacity = v.getAlpha();
+            opacity = d.opacity;
             tx = d.tx;
             ty = d.ty;
             sx = d.sx;
             sy = d.sy;
             rotate = d.rotate;
+            rotateX = d.rotateX;
+            rotateY = d.rotateY;
+            perspective = d.perspective;
         }
     }
 
@@ -1756,69 +1840,96 @@ final class Mounter {
         return out;
     }
 
-    /** Animates the style change of `v` from `from` to the values just set. */
-    private void transition(View v, int id, Decor decor, Snapshot from, Dynamic to, Effects fx) {
-        ValueAnimator running = transitions.get(id);
-        if (running != null) running.cancel();
-        final int fill = decor != null ? decor.fill : 0;
-        final int[] borders = decor != null ? decor.borderColors.clone() : new int[4];
-        final float[] radii = decor != null ? decor.radii.clone() : new float[4];
-        final float[] widths = decor != null ? decor.borderWidths.clone() : new float[4];
-        final int props = fx.transitionProps;
-        boolean colors = (props & 1) != 0, opacity = (props & 2) != 0, transform = (props & 4) != 0, shape = (props & 16) != 0;
-        // The clip path moves edge by edge (`TransitionProps::CLIP_PATH`);
-        // to or from none it changes at once, as in CSS.
-        final float[] clipTo = decor != null ? decor.clipPath : null;
-        final boolean clip = (props & 32) != 0 && clipTo != null && from.clipPath != null
-                && !java.util.Arrays.equals(clipTo, from.clipPath);
-        final float[] clipNow = clip ? from.clipPath.clone() : null;
-        ValueAnimator a = ValueAnimator.ofFloat(0, 1);
-        a.setDuration((long) fx.transitionDuration);
-        a.setStartDelay((long) fx.transitionDelay);
-        a.setInterpolator(fx.transitionInterpolator());
-        Dynamic now = new Dynamic();
-        a.addUpdateListener(animation -> {
-            float t = (float) animation.getAnimatedValue();
-            if (decor != null) {
-                if (colors) {
-                    decor.fill = lerpColor(from.fill, fill, t);
-                    for (int i = 0; i < 4; i++) decor.borderColors[i] = lerpColor(from.borderColors[i], borders[i], t);
-                    filled(v);
-                }
-                if (shape) {
-                    for (int i = 0; i < 4; i++) {
-                        decor.radii[i] = from.radii[i] + (radii[i] - from.radii[i]) * t;
-                        decor.borderWidths[i] = Decor.snapWidth(from.borderWidths[i] + (widths[i] - from.borderWidths[i]) * t);
-                    }
-                    // Same as above: the ripple's cached mask must follow the
-                    // animated shape (e.g. the press corner morph).
-                    rippleMaskDirty(id);
-                }
-                if (clip) {
-                    for (int i = 0; i < 12; i++) clipNow[i] = from.clipPath[i] + (clipTo[i] - from.clipPath[i]) * t;
-                    for (int i = 8; i < 12; i++) clipNow[i] = Math.max(0, clipNow[i]);
-                    decor.clipPath = clipNow;
-                }
-            }
-            now.opacity = opacity ? from.opacity + (to.opacity - from.opacity) * t : to.opacity;
-            now.tx = transform ? from.tx + (to.tx - from.tx) * t : to.tx;
-            now.ty = transform ? from.ty + (to.ty - from.ty) * t : to.ty;
-            now.sx = transform ? from.sx + (to.sx - from.sx) * t : to.sx;
-            now.sy = transform ? from.sy + (to.sy - from.sy) * t : to.sy;
-            now.rotate = transform ? from.rotate + (to.rotate - from.rotate) * t : to.rotate;
+    private static final class Run {
+        final Snapshot from;
+        final Effects.Track track;
+        final float start;
+
+        Run(Snapshot from, Effects.Track track, float start) {
+            this.from = from;
+            this.track = track;
+            this.start = start;
+        }
+
+        float progress(float time) {
+            return track.progress(time - start);
+        }
+
+        float end() {
+            return start + track.delay + track.duration;
+        }
+    }
+
+    static final class StyleMotion {
+        private Snapshot to;
+        private Run colors, opacity, transform, shape, clip;
+
+        private static Run update(Run run, Effects.Track track, boolean changed, Snapshot from, float time) {
+            if (track == null) return null;
+            if (changed) return new Run(from, track, time);
+            return run != null && run.end() > time ? run : null;
+        }
+
+        private static float end(Run run) {
+            return run == null ? 0 : run.end();
+        }
+
+        float retarget(Snapshot from, Snapshot next, Effects fx, float time) {
+            Snapshot old = to == null ? from : to;
+            to = next;
+            colors = update(colors, fx.track(1), old.fill != to.fill
+                    || !Arrays.equals(old.borderColors, to.borderColors), from, time);
+            opacity = update(opacity, fx.track(2), old.opacity != to.opacity, from, time);
+            transform = update(transform, fx.track(4), old.tx != to.tx || old.ty != to.ty
+                    || old.sx != to.sx || old.sy != to.sy || old.rotate != to.rotate, from, time);
+            shape = update(shape, fx.track(16), !Arrays.equals(old.radii, to.radii)
+                    || !Arrays.equals(old.borderWidths, to.borderWidths), from, time);
+            clip = from.clipPath == null || to.clipPath == null ? null
+                    : update(clip, fx.track(32), !Arrays.equals(old.clipPath, to.clipPath), from, time);
+            return Math.max(Math.max(end(colors), end(opacity)), Math.max(end(transform), Math.max(end(shape), end(clip))));
+        }
+
+        void sample(Dynamic now, float time) {
+            now.opacity = opacity == null ? to.opacity
+                    : opacity.from.opacity + (to.opacity - opacity.from.opacity) * opacity.progress(time);
+            float t = transform == null ? 1 : transform.progress(time);
+            Snapshot from = transform == null ? to : transform.from;
+            now.tx = from.tx + (to.tx - from.tx) * t;
+            now.ty = from.ty + (to.ty - from.ty) * t;
+            now.sx = from.sx + (to.sx - from.sx) * t;
+            now.sy = from.sy + (to.sy - from.sy) * t;
+            now.rotate = from.rotate + (to.rotate - from.rotate) * t;
             now.rotateX = to.rotateX;
             now.rotateY = to.rotateY;
             now.perspective = to.perspective;
-            now.background = decor != null ? decor.fill : to.background;
-            // The frame's border colors are what the decor now carries; a
-            // fresh Dynamic's all-transparent array would have applyDynamic
-            // "restore" them to transparent every frame (an outlined view's
-            // border vanished after its first transition and never came
-            // back).
-            if (decor != null) System.arraycopy(decor.borderColors, 0, now.borderColors, 0, 4);
-            applyDynamic(v, now);
-            Decor.owner(v).invalidate();
-        });
+            now.background = to.fill;
+            System.arraycopy(to.borderColors, 0, now.borderColors, 0, 4);
+            if (colors != null) {
+                t = colors.progress(time);
+                now.background = lerpColor(colors.from.fill, to.fill, t);
+                for (int i = 0; i < 4; i++) now.borderColors[i] = lerpColor(colors.from.borderColors[i], to.borderColors[i], t);
+            }
+        }
+    }
+
+    private void transition(View v, int id, Decor decor, Snapshot from, Dynamic to, Effects fx, StyleAnimator running) {
+        StyleMotion motion = running == null ? new StyleMotion() : running.motion;
+        float time = running == null ? 0 : running.getCurrentPlayTime();
+        float end = motion.retarget(from, new Snapshot(decor, to), fx, time);
+        if (end <= time) {
+            if (running != null) running.cancel();
+            applyDynamic(v, to);
+            return;
+        }
+        StyleAnimator a = running == null ? new StyleAnimator(motion) : running;
+        a.setDuration((long) Math.ceil(end));
+        a.clipNow = motion.clip == null ? null : from.clipPath.clone();
+        if (running != null) {
+            drawTransition(v, id, decor, a, time);
+            return;
+        }
+        a.addUpdateListener(animation -> drawTransition(v, id, decor, a,
+                animation.getAnimatedFraction() * animation.getDuration()));
         a.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator animation) {
@@ -1826,14 +1937,32 @@ final class Mounter {
             }
         });
         transitions.put(id, a);
-        // Start from the old look in this frame.
-        if (decor != null && colors) {
-            decor.fill = from.fill;
-            System.arraycopy(from.borderColors, 0, decor.borderColors, 0, 4);
-            filled(v);
-        }
-        if (clip) decor.clipPath = clipNow;
         a.start();
+    }
+
+    private void drawTransition(View v, int id, Decor decor, StyleAnimator animator, float time) {
+        StyleMotion motion = animator.motion;
+        motion.sample(animator.now, time);
+        if (decor != null) {
+            if (motion.shape != null) {
+                float t = motion.shape.progress(time);
+                Snapshot from = motion.shape.from;
+                for (int i = 0; i < 4; i++) {
+                    decor.radii[i] = from.radii[i] + (motion.to.radii[i] - from.radii[i]) * t;
+                    decor.borderWidths[i] = Decor.snapWidth(from.borderWidths[i] + (motion.to.borderWidths[i] - from.borderWidths[i]) * t);
+                }
+                rippleMaskDirty(id);
+            }
+            if (motion.clip != null) {
+                float t = motion.clip.progress(time);
+                float[] start = motion.clip.from.clipPath;
+                for (int i = 0; i < 12; i++) animator.clipNow[i] = start[i] + (motion.to.clipPath[i] - start[i]) * t;
+                for (int i = 8; i < 12; i++) animator.clipNow[i] = Math.max(0, animator.clipNow[i]);
+                decor.clipPath = animator.clipNow;
+            }
+        }
+        applyDynamic(v, animator.now);
+        Decor.owner(v).invalidate();
     }
 
     /**
@@ -2078,6 +2207,8 @@ final class Mounter {
         // y and z axes turn around.
         float back = mirror == 2 ? -1 : 1;
         int id = v instanceof Node ? ((Node) v).nodeId() : -1;
+        StyleAnimator transition = transitions.get(id);
+        if (transition != null) d = transition.now;
         Effects.Motion m = motions.get(id);
         float ma = m != null ? m.alpha : 1, ms = m != null ? m.scale : 1;
         float mr = m != null ? m.rotate : 0, mty = m != null ? m.ty : 0;
@@ -3980,6 +4111,33 @@ final class Mounter {
                 // ref.commitComposition(): the keyboard's composition ends, committed.
                 if (v instanceof InputBox) ((InputBox) v).commitComposition();
                 break;
+            case 75: {
+                String json = (String) objects[b.getInt()];
+                if (v instanceof PluginSurfaceBox) {
+                    PluginSurfaceBox plugin = (PluginSurfaceBox) v;
+                    if (isPluginAttached(plugin)) {
+                        Box.Frame f = Box.frame(plugin);
+                        plugin.reconcile(true, Math.max(0, f.right - f.left) / density, Math.max(0, f.bottom - f.top) / density);
+                    }
+                    plugin.sendMessage(json);
+                }
+                break;
+            }
+            case 76: {
+                int idx = b.getInt();
+                byte[] payload = idx >= 0 && idx < objects.length && objects[idx] instanceof byte[]
+                        ? (byte[]) objects[idx]
+                        : null;
+                if (v instanceof PluginSurfaceBox && payload != null) {
+                    PluginSurfaceBox plugin = (PluginSurfaceBox) v;
+                    if (isPluginAttached(plugin)) {
+                        Box.Frame f = Box.frame(plugin);
+                        plugin.reconcile(true, Math.max(0, f.right - f.left) / density, Math.max(0, f.bottom - f.top) / density);
+                    }
+                    plugin.sendBinary(payload);
+                }
+                break;
+            }
             case 65: {
                 // ref.insertText(text): in place of the input's selection.
                 String text = (String) objects[b.getInt()];
@@ -4066,6 +4224,17 @@ final class Mounter {
                 if (v instanceof VideoBox) {
                     ((VideoBox) v).configure(source, poster, paused, muted, volume, rate, repeat, mode, controls,
                             interval, audioSession);
+                }
+                break;
+            }
+            case 5: {
+                String source = optString(b, objects);
+                String contentHash = optString(b, objects);
+                int heapMb = b.getInt();
+                int stackKb = b.getInt();
+                int cpuBudgetMs = b.getInt();
+                if (v instanceof PluginSurfaceBox) {
+                    ((PluginSurfaceBox) v).setProps(source, contentHash, heapMb, stackKb, cpuBudgetMs);
                 }
                 break;
             }
