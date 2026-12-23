@@ -207,3 +207,128 @@ test('messageSelection.holdForMenu preserves pageBounds for context-menu askBesi
   selection.holdForMenu(false);
   drainCleanups();
 });
+
+const { createSidebarPreference } = await import('../app/sidebarPreferences.ts');
+
+test('a rejected preference read finishes startup without leaking the previous account', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const failure = new Error('storage unavailable');
+  const store = {
+    async getItem() {
+      throw failure;
+    },
+    async setItem() {},
+  };
+  const preferences = createSidebarPreference(store);
+  await preferences.set(false);
+  await preferences.load('another account');
+  assert.equal(preferences.expanded(), true);
+  assert.ok(log.mock.calls.some(({ arguments: args }) => args.includes(failure)));
+});
+
+test('cold reload reads the last manual choice and a late read cannot undo it', async () => {
+  const values = new Map();
+  const store = {
+    async getItem(key) {
+      return values.get(key) ?? null;
+    },
+    async setItem(key, value) {
+      values.set(key, value);
+    },
+  };
+  const preferences = createSidebarPreference(store);
+  await preferences.set(false);
+  const fresh = createSidebarPreference(store);
+  await fresh.load('desktop');
+  assert.equal(fresh.expanded(), false);
+  await fresh.load('alice');
+  assert.equal(fresh.expanded(), true);
+  const read = Promise.withResolvers();
+  const pending = createSidebarPreference({ ...store, getItem: () => read.promise });
+  const load = pending.load('alice');
+  await pending.set(true);
+  read.resolve('folded');
+  await load;
+  assert.equal(pending.expanded(), true);
+  await pending.set(false);
+  await fresh.load('alice');
+  assert.equal(fresh.expanded(), false);
+  await fresh.load('bob');
+  assert.equal(fresh.expanded(), true);
+});
+
+test('an older account read cannot replace a newer one, even when switching back', async () => {
+  const slow = Promise.withResolvers();
+  const reads = [slow.promise, Promise.resolve(null), Promise.resolve('folded')];
+  const menu = createSidebarPreference({ getItem: () => reads.shift(), async setItem() {} });
+  const original = menu.load('alice');
+  await menu.load('bob');
+  await menu.load('alice');
+  slow.resolve(null);
+  await original;
+  assert.equal(menu.expanded(), false);
+});
+
+test('at 1024 either panel can open first and Stage stays docked when both are open', () => {
+  const show = (sides, stage) => layout.insetLayout(1024, 240, sides, stage);
+  assert.equal(show(0, false).canDock, true);
+  const stageOnly = show(0, true);
+  assert.equal(stageOnly.previewDocked, true);
+  assert.equal(stageOnly.slots, 0);
+  assert.equal(stageOnly.sideLimit, 1);
+  const sideOnly = show(1, false);
+  assert.equal(sideOnly.slots, 1);
+  assert.equal(sideOnly.sideOverlay, false);
+  for (const state of [stageOnly, sideOnly]) assert.equal(state.canDock, false);
+  const both = show(1, true);
+  assert.equal(both.previewDocked, true);
+  assert.equal(both.slots, 0);
+  assert.equal(both.sideOverlay, true);
+  assert.equal(both.sideLimit, 1);
+});
+
+test('compact windows keep existing panes without offering new splits', () => {
+  for (const preview of [true, false]) {
+    for (const sides of [0, 1]) {
+      const view = layout.insetLayout(390, 240, sides, preview);
+      assert.equal(view.slots, 0);
+      assert.equal(view.sideLimit, 0);
+      assert.equal(view.sideOverlay, sides === 1);
+      assert.equal(view.previewDocked, false);
+      assert.equal(view.canDock, false);
+    }
+  }
+  assert.equal(layout.insetLayout(767, 240, 0, false).sideLimit, 0);
+  assert.equal(layout.insetLayout(768, 240, 0, false).sideLimit, 1);
+});
+
+test('panes overlay only below the width that leaves 560 points after insets and gaps', () => {
+  for (const stage of [false, true]) {
+    const at = (width) => layout.insetLayout(width, 240, stage ? 0 : 1, stage);
+    assert.equal(at(1104).canDock, true);
+    assert.equal(at(1103).canDock, false);
+    assert.equal(at(872).previewDocked, stage);
+    assert.equal(at(872).sideOverlay, false);
+    assert.equal(at(871).previewDocked, false);
+    assert.equal(at(871).sideOverlay, !stage);
+  }
+  assert.equal(layout.insetLayout(1167, 240, 1, true).sideOverlay, true);
+  assert.equal(layout.insetLayout(1168, 240, 1, true).sideOverlay, false);
+  assert.equal(layout.insetLayout(1440, 240, 1, true).canDock, true);
+  assert.equal(layout.insetLayout(1440, 320, 1, true).canDock, false);
+});
+
+test('terminal split actions follow the space left by navigation and Stage', () => {
+  for (const [columns, stage, capacity] of [
+    [100, false, 0],
+    [128, false, 1],
+    [128, true, 0],
+    [168, true, 1],
+    [216, true, 2],
+  ]) {
+    const view = layout.terminalWorkbenchLayout(columns * layout.WORKBENCH_CELL, 256, stage);
+    assert.equal(view.sideLimit, capacity);
+    assert.equal(view.slots, capacity);
+    assert.equal(view.sideOverlay, false);
+  }
+});

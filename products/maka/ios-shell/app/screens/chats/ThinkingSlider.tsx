@@ -19,10 +19,9 @@
 
 import { keymap, Scroll, Text, View, token } from 'nsh';
 import { Slider } from 'nsh/base';
-import { hasLiquidGlass } from 'nsh/mobile';
 import { thinkingLevelLabel, tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
-import { glassSurfaceStyle } from '../../ui';
+import { glassSurfaceStyle, useLiquidGlass } from '../../ui';
 
 export function ThinkingSlider(props: {
   stops: readonly (string | null)[];
@@ -71,7 +70,7 @@ export function ThinkingSlider(props: {
           rangeStyle={{ borderRadius: 3, backgroundColor: token('glass-accent') }}
           thumbClass="focus-visible:ring-2"
           thumbStyle={
-            hasLiquidGlass
+            useLiquidGlass()
               ? {
                   ...glassSurfaceStyle(14, { interactive: !props.disabled }),
                   width: 40,
