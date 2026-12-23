@@ -20,6 +20,7 @@
 import {
   type AnimatedValue,
   type GestureResponderEvent,
+  type PressEvent,
   cleanup,
   createAnimatedValue,
   fontScale,
@@ -421,6 +422,7 @@ function ChatPreview(props: {
 }
 
 const rowMinHeight = 70;
+const swipeThreshold = 12;
 
 function rowGestures(
   selection: ChatSelection,
@@ -434,7 +436,7 @@ function rowGestures(
   const editingLayout = computed(() => selection.editing() && mode() !== 'starting');
   // A pointer press can trail the last touch; assistive activation has clickCount zero.
   let suppressPress = false;
-  let firstDown: number | undefined;
+  let firstDown: { timestamp: number; x: number } | undefined;
   let stroke: ReturnType<typeof selectionStroke>;
   const cancelStroke = () => {
     if (mode() === 'starting' && selection.editing()) animateEditing();
@@ -463,10 +465,13 @@ function rowGestures(
     multi: () => mode() !== null,
     resetGestures: reset,
     cancelStroke,
-    suppressPress: (clicks: number) => clicks > 0 && suppressPress,
+    suppressPress: ({ clickCount, pagePosition }: PressEvent) =>
+      clickCount > 0 &&
+      (suppressPress ||
+        (firstDown !== undefined && Math.abs(pagePosition.x - firstDown.x) > swipeThreshold)),
     capture(key: string, { touches, timestamp, changedTouches }: GestureResponderEvent) {
       if (touches.length === 1) {
-        firstDown = timestamp;
+        firstDown = { timestamp, x: touches[0].pageX };
         suppressPress = false;
         cancelStroke();
         return false;
@@ -474,7 +479,10 @@ function rowGestures(
       suppressPress = true;
       rows.dismiss();
       // A second finger resting on an existing scroll or held preview is not a stroke.
-      if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
+      if (
+        changedTouches.length !== 2 &&
+        (firstDown === undefined || timestamp - firstDown.timestamp > 180)
+      )
         return false;
       firstDown = undefined;
       const size = windowSize();
@@ -678,8 +686,8 @@ function SessionRow(props: {
         selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
       }
       onAccessibilityAction={({ actionName }) => selectAction(actionName)}
-      onPress={({ clickCount }) => {
-        if (disabled() || selection.suppressPress(clickCount) || selection.dismiss()) return;
+      onPress={(event) => {
+        if (disabled() || selection.suppressPress(event) || selection.dismiss()) return;
         if (selection.editing()) selection.toggle(props.item.key);
         else props.onOpen(props.item);
       }}
@@ -911,7 +919,7 @@ function SessionRow(props: {
           style={{ pointerEvents: 'box-none' }}
           pan={panDisabled() ? undefined : { x: offset }}
           panActivation={{
-            activeOffsetX: 12,
+            activeOffsetX: swipeThreshold,
             failOffsetY: 8,
             swipeX: { min: -2 * actionWidth, max: s().archived ? 0 : actionWidth, inset: 8 },
           }}
