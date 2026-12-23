@@ -30,7 +30,7 @@ export function fileQuote(
     sourceKey: 'file:' + (snippet?.side ?? '') + ':' + label,
     reference: {
       label,
-      text: trimHostWhitespace(snippet?.text ?? '') || label,
+      text: snippet && trimHostWhitespace(snippet.text) ? snippet.text : label,
     },
   };
 }

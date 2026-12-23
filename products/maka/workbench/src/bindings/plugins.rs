@@ -70,6 +70,9 @@ impl CachedAssets {
                 }
             }
         }
+        for space in &package.manifest().room_spaces {
+            skipped.insert(space.host_entry.as_str());
+        }
         let files = package
             .files()
             .iter()

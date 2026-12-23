@@ -44,6 +44,48 @@ fn right(buffer: &Buffer, word: &str) -> u16 {
 }
 
 #[component]
+fn Chat() -> impl IntoElement {
+    let bubble = || view().max_w(relative(0.6)).overflow_hidden();
+    view()
+        .flex_1()
+        .child(
+            view()
+                .mx(auto())
+                .max_w(px(128.0))
+                .overflow_hidden()
+                .child(text("Welcome back to the chat")),
+        )
+        .child(bubble().child(text("Have you booked the tickets?")))
+        .child(
+            bubble()
+                .self_end()
+                .child(text("Yes, see you there at noon.")),
+        )
+        .child(text("Sent"))
+}
+
+#[test]
+fn chat_messages_wrap_within_their_maximum_width() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(30, 7)).unwrap();
+    view.load(App::Rust(Root::new::<Chat>(|| ()))).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Sent");
+    let chat = dump(terminal.backend().buffer());
+    assert_eq!(
+        chat.lines().map(str::trim_end).collect::<Vec<_>>(),
+        [
+            "       Welcome back to",
+            "       the chat",
+            "Have you booked",
+            "the tickets?",
+            "            Yes, see you there",
+            "            at noon.",
+            "Sent",
+        ]
+    );
+}
+
+#[component]
 fn Ledger() -> impl IntoElement {
     let rows = [
         ("Open", "47.92"),

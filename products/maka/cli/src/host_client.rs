@@ -46,10 +46,46 @@ pub(super) struct LiveHost {
     pub port: NonZeroU16,
 }
 
+pub(super) enum HostTarget {
+    Live(HostClient),
+    Offline(maka_event_log::root::RootOwner),
+}
+
 pub(super) struct HostClient {
     discovery: Discovery,
 }
 impl HostClient {
+    pub async fn resolve_target(
+        root: &Path,
+        create_if_missing: bool,
+    ) -> Result<HostTarget, HostError> {
+        use std::io::ErrorKind;
+
+        let is_io = |error: &HostError, kinds: &[ErrorKind]| {
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| kinds.contains(&io.kind()))
+        };
+        match Self::connect(root, None).await {
+            Ok(host) => Ok(HostTarget::Live(host)),
+            Err(error) if is_io(&error, &[ErrorKind::NotFound, ErrorKind::ConnectionRefused]) => {
+                let opened = if create_if_missing {
+                    crate::serve::open_owner(root, None).await
+                } else {
+                    crate::serve::open_existing_owner(root).await
+                };
+                match opened {
+                    Ok(owner) => Ok(HostTarget::Offline(owner)),
+                    // A Host may publish its registration between discovery and leasing.
+                    Err(error) if is_io(&error, &[ErrorKind::WouldBlock]) => {
+                        Ok(HostTarget::Live(Self::connect(root, None).await?))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
     pub async fn connect(root: &Path, generation: Option<&str>) -> Result<Self, HostError> {
         let root = root.to_owned();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -72,6 +108,46 @@ impl HostClient {
             Client::join_server(&self.discovery.endpoint, self.discovery.host_epoch, request)
                 .await?,
         )
+    }
+
+    pub async fn leave_server(
+        &self,
+    ) -> Result<maka_host_runtime::application::host::remote_access::LeftServer, HostError> {
+        Ok(
+            Client::leave_server_with_receipt(&self.discovery.endpoint, self.discovery.host_epoch)
+                .await?,
+        )
+    }
+
+    pub async fn remote_access_status(
+        &self,
+        invite_id: Option<&str>,
+    ) -> Result<maka_host_runtime::application::host::remote_access::RemoteAccessStatus, HostError>
+    {
+        Ok(tokio::time::timeout(
+            Duration::from_secs(15),
+            Client::remote_access_status(
+                &self.discovery.endpoint,
+                self.discovery.host_epoch,
+                invite_id,
+            ),
+        )
+        .await??)
+    }
+
+    pub async fn update_remote_access(
+        &self,
+        update: maka_host_runtime::application::host::remote_access::RemoteAccessUpdate,
+    ) -> Result<
+        maka_host_runtime::application::host::remote_access::RemoteAccessUpdateReceipt,
+        HostError,
+    > {
+        Ok(Client::update_remote_access_with_receipt(
+            &self.discovery.endpoint,
+            self.discovery.host_epoch,
+            update,
+        )
+        .await?)
     }
 
     pub async fn anchor(&self) -> Result<Client, HostError> {

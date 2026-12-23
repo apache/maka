@@ -336,6 +336,8 @@ async fn connection(
                 Err(tokio_tungstenite::tungstenite::Error::Protocol(
                     tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
                 )) => break,
+                Err(tokio_tungstenite::tungstenite::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::ConnectionReset => break,
                 Err(error) => return Err(error.to_string()),
             };
             if message.is_close() {

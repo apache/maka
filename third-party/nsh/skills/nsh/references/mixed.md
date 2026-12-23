@@ -307,6 +307,7 @@ into background work if needed.
 | `bool`, `String`, `SharedString` | `boolean`, `string` |
 | `Option<T>` | `T \| null`; a trailing one is also optional (`opening?: number \| null`) |
 | `Vec<T>` | `T[]` |
+| `BTreeMap<String, V>`, `HashMap<String, V>` | `Record<string, V>`, a plain object. A returned `HashMap`'s key order is unspecified; `BTreeMap` gives sorted keys, except that JS always lists integer-like keys (`"2"`, `"10"`) first in numeric order |
 | `Vec<u8>` | `Uint8Array`, copied. A `Buffer` is accepted |
 | `SystemTime` | `Date` |
 | `JsonValue` | Any JSON value |
@@ -443,7 +444,7 @@ A package holds **TSX only**: JS source, bytecode, a source map and assets. It h
 - `nsh publish` does not deliver or update Rust. A change to a Rust signature needs a new host release.
 - A package importing a specifier its host does not register fails to load: `could not load module '...' (only registered native modules and bundle chunks can be imported at run time)`.
 - Treat exports as a public API between host and packages. Add; do not rename or change types. Old packages keep running against new hosts, so a renamed member breaks them when called.
-- Gate a package on the host with `--min-runtime` (or `nsh.json` `minRuntime`). That covers NSH's runtime version, not your crate's. Version your crate's API yourself, for example with an exported `Version` function.
+- Gate a package on NSH's runtime with `--min-runtime` (or `nsh.json` `minRuntime`). `nsh publish` also lists the Rust nshm of `nsh.lock` the package imports, at the locked versions (`requires`; one it loads only with `import()` is optional), and the runtime parts it imports (`parts`), and hosts that lack them refuse it. The app's own crate (`nsh.json` `"rust"`) is not listed: it ships with the app build. If packages outlive builds, version its API yourself, for example with an exported `Version` function.
 - A package also runs under the host's capability grants, and in hardened mode (no `eval`, frozen prototypes).
 
 Details are in [tooling.md](tooling.md#signed-packages).

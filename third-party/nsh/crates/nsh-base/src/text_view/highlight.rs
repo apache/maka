@@ -198,8 +198,10 @@ fn part_ends(code: &str) -> [usize; 2] {
 #[cfg(feature = "highlight")]
 mod syntect_highlighter {
     use std::{
+        cell::RefCell,
         ops::Range,
         sync::{Mutex, MutexGuard},
+        time::Duration,
     };
 
     use nsh_core::{prelude::*, time::Instant};
@@ -219,11 +221,64 @@ mod syntect_highlighter {
         rates: Vec::new(),
     });
 
-    /// How many blocks are remembered: more than a long reply holds.
-    const CACHE_SIZE: usize = 64;
+    /// How many blocks are remembered: covers long multi-turn agentic sessions.
+    const CACHE_SIZE: usize = 256;
 
-    /// The parsing a block may cost on the engine thread, in nanoseconds.
+    /// The parsing a single block may cost synchronously on the engine thread, in nanoseconds.
     const BUDGET: f64 = 2_000_000.0;
+
+    /// Total synchronous highlighting budget per 16 ms frame window on the engine thread,
+    /// so mounting many code blocks in one commit (e.g. history prepend) defers excess
+    /// blocks to background threads instead of stacking multi-block stalls.
+    const FRAME_BUDGET_NS: f64 = 4_000_000.0;
+    const FRAME_WINDOW: Duration = Duration::from_millis(16);
+
+    struct SyncWindow {
+        start: Option<Instant>,
+        spent_ns: f64,
+    }
+
+    impl SyncWindow {
+        const fn new() -> Self {
+            Self {
+                start: None,
+                spent_ns: 0.0,
+            }
+        }
+
+        fn spent_mut(&mut self, now: Instant) -> &mut f64 {
+            if self
+                .start
+                .is_none_or(|start| now.saturating_duration_since(start) >= FRAME_WINDOW)
+            {
+                self.start = Some(now);
+                self.spent_ns = 0.0;
+            }
+            &mut self.spent_ns
+        }
+
+        fn remaining(&mut self, now: Instant) -> f64 {
+            (FRAME_BUDGET_NS - *self.spent_mut(now)).max(0.0)
+        }
+
+        fn record(&mut self, now: Instant, elapsed_ns: f64) {
+            *self.spent_mut(now) += elapsed_ns;
+        }
+    }
+
+    nsh_core::pooled_thread_local! {
+        static SYNC_WINDOW: RefCell<SyncWindow> = const { RefCell::new(SyncWindow::new()) };
+    }
+
+    fn sync_budget_remaining() -> f64 {
+        let now = Instant::now();
+        SYNC_WINDOW.with(|window| window.borrow_mut().remaining(now))
+    }
+
+    fn record_sync_spend(elapsed_ns: f64) {
+        let now = Instant::now();
+        SYNC_WINDOW.with(|window| window.borrow_mut().record(now, elapsed_ns));
+    }
 
     /// The spans of a code block highlighted by the built-in highlighter,
     /// or `None` for a block it leaves plain (no language, or one syntect
@@ -250,20 +305,30 @@ mod syntect_highlighter {
     }
 
     /// The tokens of `code` when the built-in highlighter has them at once,
-    /// on `built_in`'s terms (a streamed block's parts,
+    /// on `built_in`'s per-block budget (a streamed block's parts,
     /// `Cx::streaming_code`); `None` for a block it leaves plain or would
-    /// color later.
+    /// color later. Exempt from the shared per-frame budget so a live
+    /// streaming block does not drop off `StreamedCode` when static blocks
+    /// mount in the same frame.
     pub(in crate::text_view) fn highlighted_now(code: &CodeBlock) -> Option<SharedTokens> {
         let language = code.language.as_deref()?.trim();
         if plain(language) || !loaded() {
             return None;
         }
-        now(find_syntax(language)?, &code.code).ok()
+        now_with_budget(find_syntax(language)?, &code.code, false).ok()
     }
 
     /// The tokens of `code` when they cost little to get here, else the
     /// tokens known so far (those of a part it starts with).
     fn now(syntax: &'static SyntaxReference, code: &str) -> Result<SharedTokens, Tokens> {
+        now_with_budget(syntax, code, true)
+    }
+
+    fn now_with_budget(
+        syntax: &'static SyntaxReference,
+        code: &str,
+        respect_frame_budget: bool,
+    ) -> Result<SharedTokens, Tokens> {
         let mut cache = lock();
         if let Some(tokens) = cache.get(syntax, code) {
             return Ok(tokens);
@@ -272,11 +337,18 @@ mod syntect_highlighter {
         let cost = cache
             .rate(syntax)
             .map(|rate| rate * (code.len() - job.from) as f64);
-        if cost.is_none_or(|cost| cost > BUDGET) {
+        let allowed = if respect_frame_budget {
+            BUDGET.min(sync_budget_remaining())
+        } else {
+            BUDGET
+        };
+        if cost.is_none_or(|cost| cost > allowed) {
             return Err(job.tokens);
         }
         drop(cache);
+        let started = Instant::now();
         job.run();
+        record_sync_spend(started.elapsed().as_nanos() as f64);
         Ok(lock().finish(job))
     }
 
@@ -720,9 +792,337 @@ mod syntect_highlighter {
             assert_eq!(token_of(&tokens, rs, "let"), Some(Token::Keyword));
             assert_eq!(token_of(&tokens, rs, "const"), Some(Token::Keyword));
             assert_eq!(token_of(&tokens, rs, "f32"), Some(Token::Built));
-            assert_eq!(token_of(&tokens, rs, "as"), Some(Token::Keyword));
+            assert_eq!(token_of(&tokens, rs, "as"), Some(Token::Operator));
             assert_eq!(token_of(&tokens, rs, "="), None);
             assert!(spans(rs, &tokens).len() >= tokens.len());
+        }
+
+        #[test]
+        fn sync_window_resets_after_frame_window() {
+            let mut window = SyncWindow::new();
+            let t0 = Instant::now();
+            assert_eq!(window.remaining(t0), FRAME_BUDGET_NS);
+            window.record(t0, 1_500_000.0);
+            assert_eq!(
+                window.remaining(t0 + Duration::from_millis(5)),
+                FRAME_BUDGET_NS - 1_500_000.0
+            );
+            window.record(t0 + Duration::from_millis(6), FRAME_BUDGET_NS);
+            assert_eq!(window.remaining(t0 + Duration::from_millis(7)), 0.0);
+            assert_eq!(
+                window.remaining(t0 + FRAME_WINDOW),
+                FRAME_BUDGET_NS,
+                "budget resets once FRAME_WINDOW elapses"
+            );
+        }
+
+        #[test]
+        fn frame_budget_defers_excess_static_blocks_without_blocking_streamed_now() {
+            syntaxes();
+            // Use a syntax no other parallel test calibrates and warm it twice
+            // so regex compilation does not skew the measured ns/byte rate.
+            let syntax = find_syntax("json").unwrap();
+            let warmup = format!(
+                "{{\n{}\n  \"end\": true\n}}\n",
+                (0..32)
+                    .map(|i| format!("  \"key_{i:02}\": {i},\n"))
+                    .collect::<String>()
+            );
+            assert!(warmup.len() >= 256);
+            let _ = tokens("json", &warmup);
+            let _ = tokens("json", &format!(" {warmup}"));
+            assert!(lock().rate(syntax).is_some());
+
+            let cached_code = "{\"c\": 1}";
+            let _ = tokens("json", cached_code);
+
+            let static_code = "{\"s\": 2}";
+            let streamed_code = "{\"t\": 3}";
+
+            SYNC_WINDOW.with(|window| {
+                let mut w = window.borrow_mut();
+                *w = SyncWindow::new();
+                w.record(Instant::now(), FRAME_BUDGET_NS);
+            });
+
+            assert!(
+                now(syntax, static_code).is_err(),
+                "uncached static block defers when frame budget is exhausted"
+            );
+            assert!(
+                now(syntax, cached_code).is_ok(),
+                "cached static block still returns immediately when frame budget is exhausted"
+            );
+            let streamed_block = CodeBlock {
+                language: Some("json".to_owned()),
+                code: streamed_code.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                highlighted_now(&streamed_block).is_some(),
+                "live streamed block stays on StreamedCode even when static frame budget is exhausted"
+            );
+
+            SYNC_WINDOW.with(|window| *window.borrow_mut() = SyncWindow::new());
+            assert!(
+                now(syntax, static_code).is_ok(),
+                "uncached static block runs synchronously again in a fresh frame window"
+            );
+        }
+
+        /// `cargo test --release -p nsh-base --lib bench_prepend_and_cache -- --ignored --nocapture`
+        #[test]
+        #[ignore]
+        fn bench_prepend_and_cache() {
+            use std::time::{Duration, Instant as StdInstant};
+
+            let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
+            let sources: Vec<(&str, &'static SyntaxReference, Vec<String>)> = [
+                ("rust", "crates/nsh-base/src/text_view/view.rs"),
+                ("tsx", "examples/gallery/demos/Chat.tsx"),
+                ("python", ".github/ci/paths.py"),
+            ]
+            .into_iter()
+            .map(|(lang, path)| {
+                let text = std::fs::read_to_string(format!("{root}{path}")).unwrap();
+                let lines: Vec<&str> = text.split_inclusive('\n').collect();
+                let chunks: Vec<String> = lines
+                    .chunks(30)
+                    .filter(|chunk| chunk.len() >= 15)
+                    .map(|chunk| chunk.concat())
+                    .collect();
+                // Warm syntax loading and rate calibration just like an active session.
+                let _ = tokens(lang, &chunks[0]);
+                (lang, find_syntax(lang).unwrap(), chunks)
+            })
+            .collect();
+
+            // 1. Prepending 50 uncached code blocks in one commit (20 commits):
+            //    compare per-block budget only (baseline) vs. 4 ms / 16 ms frame budget.
+            let commits = 20usize;
+            let per_commit = 50usize;
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().min(4))
+                .unwrap_or(2);
+
+            for (label, respect_frame_budget) in [("baseline", false), ("frame_budget", true)] {
+                let mut commit_ms = Vec::with_capacity(commits);
+                let mut total_sync = 0usize;
+                let mut total_deferred = 0usize;
+                let mut streamed_kept = 0usize;
+                let mut bg_ms = Vec::with_capacity(commits);
+
+                let mut streamed_buf = String::from("fn live_stream() {\n");
+                let _ = tokens("rust", &streamed_buf);
+
+                for commit in 0..commits {
+                    lock().entries.clear();
+                    SYNC_WINDOW.with(|w| *w.borrow_mut() = SyncWindow::new());
+
+                    let blocks: Vec<(&str, &'static SyntaxReference, String)> = (0..per_commit)
+                        .map(|i| {
+                            let (lang, syntax, chunks) =
+                                &sources[(commit * per_commit + i) % sources.len()];
+                            let body = &chunks[(commit + i) % chunks.len()];
+                            let prefix = if *lang == "python" { "#" } else { "//" };
+                            (
+                                *lang,
+                                *syntax,
+                                format!("{prefix} {label} commit {commit} block {i}\n{body}"),
+                            )
+                        })
+                        .collect();
+
+                    let mut deferred_jobs: Vec<(&str, String)> = Vec::new();
+                    let start = StdInstant::now();
+                    for (lang, syntax, code) in &blocks {
+                        match now_with_budget(syntax, code, respect_frame_budget) {
+                            Ok(_) => total_sync += 1,
+                            Err(_) => {
+                                total_deferred += 1;
+                                deferred_jobs.push((*lang, code.clone()));
+                            }
+                        }
+                    }
+                    commit_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+
+                    // A simultaneously streaming reply adds one line in the same frame.
+                    streamed_buf.push_str(&format!("    let step_{commit} = {commit};\n"));
+                    let streamed = CodeBlock {
+                        language: Some("rust".to_owned()),
+                        code: streamed_buf.clone(),
+                        ..Default::default()
+                    };
+                    if highlighted_now(&streamed).is_some() {
+                        streamed_kept += 1;
+                    }
+
+                    // Measure off-thread background completion for the deferred blocks.
+                    let bg_start = StdInstant::now();
+                    if !deferred_jobs.is_empty() {
+                        let chunk_size = deferred_jobs.len().div_ceil(workers);
+                        std::thread::scope(|s| {
+                            for slice in deferred_jobs.chunks(chunk_size) {
+                                s.spawn(move || {
+                                    for (lang, code) in slice {
+                                        let _ = tokens(lang, code);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    bg_ms.push(bg_start.elapsed().as_secs_f64() * 1000.0);
+                }
+
+                commit_ms.sort_by(f64::total_cmp);
+                bg_ms.sort_by(f64::total_cmp);
+                let p50 = commit_ms[commit_ms.len() / 2];
+                let p95 = commit_ms[(commit_ms.len() * 95 / 100).min(commit_ms.len() - 1)];
+                let max = *commit_ms.last().unwrap();
+                let bg_p50 = bg_ms[bg_ms.len() / 2];
+                println!(
+                    "prepend_50_blocks [{label:>12}] ({commits} commits): engine_ms p50={p50:.2} p95={p95:.2} max={max:.2} | sync={:.1}/50 deferred={:.1}/50 | bg_p50={bg_p50:.2}ms ({workers} threads) | streamed_kept={streamed_kept}/{commits}",
+                    total_sync as f64 / commits as f64,
+                    total_deferred as f64 / commits as f64,
+                );
+            }
+
+            // 2. Cache hit rate, re-highlight time, and retained memory at 64 vs 256 entries
+            //    while scrolling back and forth across a long code-heavy chat (120 and 200 blocks),
+            //    plus full-cache memory at 256 entries.
+            let make_blocks = |count: usize| -> Vec<(&'static SyntaxReference, String)> {
+                (0..count)
+                    .map(|i| {
+                        let (lang, syntax, chunks) = &sources[i % sources.len()];
+                        let body = &chunks[i % chunks.len()];
+                        let prefix = if *lang == "python" { "#" } else { "//" };
+                        (*syntax, format!("{prefix} chat message {i}\n{body}"))
+                    })
+                    .collect()
+            };
+
+            let cache_bytes = |cache: &Cache| -> (usize, usize, usize) {
+                let entries_vec = cache.entries.capacity() * std::mem::size_of::<Entry>();
+                let mut code_bytes = 0usize;
+                let mut token_bytes = 0usize;
+                let mut resume_bytes = 0usize;
+                for e in &cache.entries {
+                    code_bytes += e.code.capacity();
+                    // Arc<[T]> header (2 usizes for strong/weak counts) + slice storage.
+                    token_bytes += 2 * std::mem::size_of::<usize>()
+                        + std::mem::size_of_val::<[(Range<usize>, Token)]>(&e.tokens);
+                    if let Some((_, parse)) = &e.resume {
+                        resume_bytes += parse.scopes.scopes.capacity()
+                            * std::mem::size_of::<syntect::parsing::Scope>();
+                    }
+                }
+                (
+                    entries_vec + code_bytes + token_bytes + resume_bytes,
+                    code_bytes,
+                    token_bytes,
+                )
+            };
+
+            for count in [120usize, 200] {
+                let chat_blocks = make_blocks(count);
+                for cap in [64usize, 256] {
+                    let mut cache = Cache {
+                        entries: Vec::new(),
+                        rates: Vec::new(),
+                    };
+                    // Initial population as the chat loads top-to-bottom.
+                    for (syntax, code) in &chat_blocks {
+                        let mut job = cache.job(syntax, code);
+                        job.run();
+                        if cache.entries.len() >= cap {
+                            cache.entries.remove(0);
+                        }
+                        let tokens: SharedTokens = job.tokens.into();
+                        cache.entries.push(Entry {
+                            syntax: syntax.name.as_str(),
+                            code: job.code,
+                            tokens,
+                            resume: job.resume,
+                        });
+                    }
+
+                    // Two full back-and-forth scroll sweeps (newest -> oldest -> newest x2).
+                    let mut hits = 0usize;
+                    let mut misses = 0usize;
+                    let mut rehighlight = Duration::ZERO;
+                    let sweep: Vec<usize> = (0..chat_blocks.len())
+                        .rev()
+                        .chain(0..chat_blocks.len())
+                        .collect();
+                    for _ in 0..2 {
+                        for &idx in &sweep {
+                            let (syntax, code) = &chat_blocks[idx];
+                            if cache.get(syntax, code).is_some() {
+                                hits += 1;
+                            } else {
+                                misses += 1;
+                                let t = StdInstant::now();
+                                let mut job = cache.job(syntax, code);
+                                job.run();
+                                rehighlight += t.elapsed();
+                                if cache.entries.len() >= cap {
+                                    cache.entries.remove(0);
+                                }
+                                let tokens: SharedTokens = job.tokens.into();
+                                cache.entries.push(Entry {
+                                    syntax: syntax.name.as_str(),
+                                    code: job.code,
+                                    tokens,
+                                    resume: job.resume,
+                                });
+                            }
+                        }
+                    }
+                    let (total_b, code_b, tok_b) = cache_bytes(&cache);
+                    let total_lookups = hits + misses;
+                    println!(
+                        "cache_scroll_{count} (cap={cap:>3}): hits={hits:>3}/{total_lookups} ({:>5.1}%), misses={misses:>3}, rehighlight={:>6.2} ms | retained={:.1} KiB (code={:.1} KiB, tokens={:.1} KiB, entries={})",
+                        hits as f64 * 100.0 / total_lookups as f64,
+                        rehighlight.as_secs_f64() * 1000.0,
+                        total_b as f64 / 1024.0,
+                        code_b as f64 / 1024.0,
+                        tok_b as f64 / 1024.0,
+                        cache.entries.len(),
+                    );
+                }
+            }
+
+            // Full-cache footprint comparison when saturated at 64 vs 256 entries.
+            let full_blocks = make_blocks(256);
+            for cap in [64usize, 256] {
+                let mut cache = Cache {
+                    entries: Vec::new(),
+                    rates: Vec::new(),
+                };
+                for (syntax, code) in &full_blocks {
+                    let mut job = cache.job(syntax, code);
+                    job.run();
+                    if cache.entries.len() >= cap {
+                        cache.entries.remove(0);
+                    }
+                    let tokens: SharedTokens = job.tokens.into();
+                    cache.entries.push(Entry {
+                        syntax: syntax.name.as_str(),
+                        code: job.code,
+                        tokens,
+                        resume: job.resume,
+                    });
+                }
+                let (total_b, code_b, tok_b) = cache_bytes(&cache);
+                println!(
+                    "cache_full (cap={cap:>3}): entries={}, retained={:.1} KiB (code={:.1} KiB, tokens={:.1} KiB, entry_struct={} B)",
+                    cache.entries.len(),
+                    total_b as f64 / 1024.0,
+                    code_b as f64 / 1024.0,
+                    tok_b as f64 / 1024.0,
+                    std::mem::size_of::<Entry>(),
+                );
+            }
         }
 
         /// `cargo test --release -p nsh-base bench_highlight -- --ignored --nocapture`

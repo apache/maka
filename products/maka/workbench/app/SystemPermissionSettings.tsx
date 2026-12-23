@@ -147,7 +147,8 @@ export function SystemPermissionSettings({
     const pending = () => pendingHost() || pendingDesktop();
     const blocked = () => value() === 'denied' || value() === 'restricted';
     const showRestart = () => pendingDesktop() && !!desktop()?.canRestart;
-    const requestable = () => value() === false || value() === 'notDetermined';
+    const settingsOnly = () => value() === false && owner.attempted(subject, grant);
+    const requestable = () => (value() === false && !settingsOnly()) || value() === 'notDetermined';
     return (
       <SettingsRow
         strongLabel
@@ -232,7 +233,7 @@ export function SystemPermissionSettings({
               <If when={local() && !pending()}>
                 <SettingsButton
                   label={(file ? tr('permissionSettings.go') : tr('Settings')) + ' ↗'}
-                  tone={blocked() ? 'primary' : file ? undefined : 'quiet'}
+                  tone={blocked() || settingsOnly() ? 'primary' : file ? undefined : 'quiet'}
                   accessibilityLabel={tr('permissionSetup.openSettings', {
                     permission: tr(names[grant]),
                   })}

@@ -87,6 +87,15 @@ impl Package {
                 }
             }
         }
+        for space in &manifest.room_spaces {
+            for entry in [&space.host_entry, &space.ui_entry] {
+                if !files.contains_key(entry) {
+                    return Err(Error::Invalid(format!(
+                        "package room space entry is missing: {entry}"
+                    )));
+                }
+            }
+        }
         for dir in &manifest.skills {
             let entry = format!("{dir}/SKILL.md");
             if !files.contains_key(&entry) {
@@ -125,6 +134,32 @@ impl Package {
     pub fn file(&self, path: &str) -> Option<&[u8]> {
         self.0.files.get(path).map(Vec::as_slice)
     }
+}
+
+/// Collect checked application declarations while skipping room-space-only packages.
+pub fn application_packages<'a>(
+    packages: impl IntoIterator<Item = &'a Package>,
+) -> Result<maka_plugin_core::package::Packages, Error> {
+    let mut declarations = maka_plugin_core::package::Packages::default();
+    let mut references = BTreeSet::new();
+    for package in packages {
+        let reference = package.application_ref();
+        if !references.insert(reference.clone()) {
+            return Err(Error::Invalid(
+                "duplicate application package revision".into(),
+            ));
+        }
+        if let Some(declaration) = package.manifest().application.as_ref() {
+            declarations
+                .insert_checked(reference, declaration.clone())
+                .map_err(|error| Error::Invalid(error.to_string()))?;
+        } else if package.manifest().room_spaces.is_empty() {
+            return Err(Error::Invalid(
+                "application or roomSpaces declaration required".into(),
+            ));
+        }
+    }
+    Ok(declarations)
 }
 
 /// Exact bundle identity, independent of declaration parsing or execution admission.

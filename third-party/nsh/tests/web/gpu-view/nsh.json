@@ -1,0 +1,5 @@
+{
+  "name": "GPU View Web",
+  "id": "com.example.nsh.gpu-view-web",
+  "rust": "native"
+}

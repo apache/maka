@@ -1,8 +1,8 @@
 ---
 title: Touch and gestures
 description: Presses and press feedback, hit areas, pointer events, raw touches, the responder system, PanResponder, and native pan, pinch and rotation gestures.
-order: 38
-group: ui
+order: 10
+group: interaction
 demo: guide-gestures
 ---
 
@@ -238,7 +238,7 @@ view().flex_1().child(map()).child(
 )
 ```
 
-`"none"` is inherited as CSS's `pointer-events`: a view inside it that sets `"auto"` takes touches again. `"box-none"` and `"box-only"` apply to the view that sets them. The Tailwind classes `pointer-events-none` and `pointer-events-auto` set `"none"` and `"auto"`, and as a style key `pointerEvents` also takes state styles (`activeStyle`, ...) and variants.
+`"none"` is inherited as CSS's `pointer-events`: a view inside it that sets `"auto"` takes touches again. `"box-none"` and `"box-only"` apply to the view that sets them. The Tailwind classes `pointer-events-none`, `pointer-events-auto` and `pointer-events-box-none` set `"none"`, `"auto"` and `"box-none"`, and as a style key `pointerEvents` also takes state styles (`activeStyle`, ...) and variants.
 
 ## Native gestures: pan, pinch and rotation
 
@@ -453,7 +453,7 @@ While responding:
 
 | Rust | TSX | Description |
 |---|---|---|
-| `.on_responder_grant(..)` | `onResponderGrant` | This view is now the responder. Rust keeps native scroll views, and on iOS the swipe back of the navigation stacks around it, from taking the touches by default (`TouchClaim::block_native(false)` lets them); in TSX, return `true` for that. |
+| `.on_responder_grant(..)` | `onResponderGrant` | This view is now the responder. Rust keeps native scroll views, the pans around it (a sheet's swipe to close), and on iOS the swipe back of the navigation stacks around it, from taking the touches by default (`TouchClaim::block_native(false)` lets them); in TSX, return `true` for that. |
 | `.on_responder_reject(..)` | `onResponderReject` | Another view is the responder and would not let go. |
 | `.on_responder_start(..)` | `onResponderStart` | Another finger went down. |
 | `.on_responder_move(..)` | `onResponderMove` | A finger moved. |
@@ -462,7 +462,7 @@ While responding:
 | `.keep_touches(true)` | `onResponderTerminationRequest` returning `false` | Another view wants the touches: keep them (by default they are handed over). |
 | `.on_responder_terminate(..)` | `onResponderTerminate` | Another view, or a native gesture, took the touches. |
 
-A Rust component's responder stays pressed from its grant until its touches end, wherever the finger or pointer goes, as CSS's `:active` holds until the button is released: its `.active(..)` styles and the `group-active:` classes inside it keep their look for the whole drag (a resize handle dragged off its band).
+A TSX or Rust responder stays pressed from grant until release or termination, even when the pointer leaves the view. Its `active:` or `.active(..)` styles and its descendants' `group-active:` styles stay in effect throughout the drag, whether or not it blocks native scrolling.
 
 The Rust handlers get a `ResponderEvent`: the finger's `location` in the view it went down on, its `page` position, the `timestamp`, the `modifiers` held when it went down and the `gesture` since the grant.
 
@@ -538,7 +538,7 @@ fn sketch() -> impl IntoElement {
 
 How it runs: a view with any touch or responder handler listens to touches natively; the platform reports the touches on it (and inside it) with the path of listening views, and the negotiation runs in NSH's Rust core, asking the claims and calling your handlers in order: the captures from the outermost view inwards, then the others from the target outwards. Two consequences:
 
-- **Native scroll views and responders compete.** While a responder blocks them, the scroll views around it stop taking the touches until it ends. If a native scroll view starts dragging first, it wins: the responder gets the terminate handler and the touch handlers a cancel.
+- **Native scroll views and responders compete.** While a responder blocks them, the scroll views and pans around it stop taking the touches until it ends: a drag on a list's index does not drag the sheet it is in. If a native scroll view starts dragging first, it wins: the responder gets the terminate handler and the touch handlers a cancel. A pan that started first is cancelled instead, and does not start again until the finger lifts.
 - **Each move is an event to your code.** Responder-driven drags are as smooth as your code is fast; for drags that only move views, prefer [bound values](#native-gestures-pan-pinch-and-rotation).
 
 ## PanResponder
@@ -616,7 +616,7 @@ The gesture state:
 | `vx`, `vy` | `vx`, `vy` | Velocity, in points per second. |
 | `active_touches` | `numberActiveTouches` | Fingers down. |
 
-`PanGesture::begin` and `PanGesture::update` follow a gesture from raw touches (`.on_touch`) in Rust. The TSX callbacks get `(event, gestureState)`: `onStartShouldSetPanResponder(Capture)`, `onMoveShouldSetPanResponder(Capture)`, `onPanResponderGrant`, `onPanResponderReject`, `onPanResponderStart`, `onPanResponderMove`, `onPanResponderEnd`, `onPanResponderRelease`, `onPanResponderTerminate`, `onPanResponderTerminationRequest` and `onShouldBlockNativeResponder`. The last one defaults to `true`: a granted PanResponder keeps native scroll views from taking its touches.
+`PanGesture::begin` and `PanGesture::update` follow a gesture from raw touches (`.on_touch`) in Rust. The TSX callbacks get `(event, gestureState)`: `onStartShouldSetPanResponder(Capture)`, `onMoveShouldSetPanResponder(Capture)`, `onPanResponderGrant`, `onPanResponderReject`, `onPanResponderStart`, `onPanResponderMove`, `onPanResponderEnd`, `onPanResponderRelease`, `onPanResponderTerminate`, `onPanResponderTerminationRequest` and `onShouldBlockNativeResponder`. The last one defaults to `true`: a granted PanResponder keeps native scroll views and the pans around it from taking its touches.
 
 ## Pans inside scroll views: panActivation
 

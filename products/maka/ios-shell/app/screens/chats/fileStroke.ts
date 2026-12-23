@@ -52,13 +52,17 @@ export function fileStroke(enabled: () => boolean, select: (paths: string[]) => 
       firstDown = undefined;
       const size = windowSize();
       const next = selectionStroke(touches, size.width);
-      if (!next || !enabled() || !rows.has(index)) return false;
+      const start = rows.get(index);
+      if (!next || !enabled() || !start) return false;
       stroke = next;
       const radius = Math.ceil(size.height / spacing.rowMinHeight) + 1;
-      const nearby = [];
-      for (let i = Math.max(0, index - radius); i <= index + radius; i++) {
-        const row = rows.get(i);
-        if (row) nearby.push(row);
+      // Spend limited quote slots from the origin out, even if layout arrives after several moves.
+      const nearby = [start];
+      for (let distance = 1; distance <= radius; distance++) {
+        const above = rows.get(index - distance);
+        const below = rows.get(index + distance);
+        if (above) nearby.push(above);
+        if (below) nearby.push(below);
       }
       void Promise.all(
         nearby.map(async ({ view, path }) => {

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -167,9 +167,25 @@ pub struct ReachScratch {
     stack: Vec<NodeId>,
 }
 
+/// Reusable BFS buffers for [`Graph::depends`].
+#[derive(Debug, Default)]
+struct DependsScratch {
+    queue: Vec<NodeId>,
+    seen: FxHashSet<NodeId>,
+}
+
+impl Clone for DependsScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// All animation nodes of one surface.
 #[derive(Debug, Default, Clone)]
 pub struct Graph {
+    /// The UI scale the platform's lengths are divided by before they set
+    /// values ([`AnimationOp::SetInputScale`]; `None`: 1.0).
+    input_scale: Option<f32>,
     /// The live nodes, each in a slot of its own: as many slots as nodes
     /// lived at once, not as ids were ever made (JS and the core each
     /// count theirs up and never reuse one).
@@ -208,6 +224,10 @@ pub struct Graph {
     snap_clamps: Vec<NodeId>,
     /// `diffClamp` nodes settling at a bound.
     snaps: Vec<NodeId>,
+    /// Reusable buffer of slot indices updated during [`Graph::run_snaps`].
+    snap_moved: Vec<u32>,
+    /// Reusable BFS buffers for [`Graph::depends`].
+    depends_scratch: RefCell<DependsScratch>,
     /// Monotonic stamp of changes to the active driver set (running leaf
     /// values, composite programs and settling snaps). Steady ticking does
     /// not change it, so visibility reachability can stay cached.
@@ -1579,6 +1599,10 @@ impl Graph {
                 finished: true,
                 value: Some(self.eval(node).number()),
             }),
+            AnimationOp::SetInputScale { scale } => {
+                self.input_scale =
+                    (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
+            }
         }
     }
 
@@ -1621,6 +1645,15 @@ impl Graph {
             && let Some(slot) = self.slots[moved_slot as usize].as_mut()
         {
             slot.animating_pos = pos as u32;
+        }
+    }
+
+    fn remove_snap(&mut self, id: NodeId) {
+        if !self.snaps.is_empty()
+            && let Some(pos) = self.snaps.iter().position(|&n| n == id)
+        {
+            self.snaps.swap_remove(pos);
+            self.drivers_epoch += 1;
         }
     }
 
@@ -1703,11 +1736,12 @@ impl Graph {
             if old_anim_pos != NONE_SLOT {
                 self.remove_animating_at(old_anim_pos as usize);
             }
-            if was_snap && !is_snap {
-                if let Some(pos) = self.snap_clamps.iter().position(|&n| n == id) {
+            if was_snap {
+                self.remove_snap(id);
+                if !is_snap && let Some(pos) = self.snap_clamps.iter().position(|&n| n == id) {
                     self.snap_clamps.swap_remove(pos);
                 }
-            } else if !was_snap && is_snap {
+            } else if is_snap {
                 self.snap_clamps.push(id);
             }
             self.slots[i as usize] = Some(Slot {
@@ -1780,10 +1814,11 @@ impl Graph {
         if slot.animating_pos != NONE_SLOT {
             self.remove_animating_at(slot.animating_pos as usize);
         }
-        if matches!(slot.node, Node::DiffClamp { snap: true, .. })
-            && let Some(pos) = self.snap_clamps.iter().position(|&n| n == id)
-        {
-            self.snap_clamps.swap_remove(pos);
+        if matches!(slot.node, Node::DiffClamp { snap: true, .. }) {
+            self.remove_snap(id);
+            if let Some(pos) = self.snap_clamps.iter().position(|&n| n == id) {
+                self.snap_clamps.swap_remove(pos);
+            }
         }
         let (old_inputs, old_len) = slot.node.inputs();
         for input_id in old_inputs[..old_len].iter().flatten() {
@@ -1868,6 +1903,17 @@ impl Graph {
             .max(self.index.capacity())
             .max(self.free.capacity())
             .max(self.pending_dependents.capacity())
+    }
+
+    /// `length`, measured by the platform in its own points (a scroll
+    /// offset, a pull, a drag's translation), as the value it sets: in the
+    /// app's points, divided by the UI scale
+    /// ([`AnimationOp::SetInputScale`]).
+    pub fn input_points(&self, length: crate::geometry::Points) -> f32 {
+        match self.input_scale {
+            Some(scale) => length.0 / scale,
+            None => length.0,
+        }
     }
 
     /// Sets a value directly (gestures, scroll offsets, JS `set`), stopping
@@ -2133,7 +2179,7 @@ impl Graph {
                     continue;
                 };
                 let input = input.id;
-                if !self.depends(input, source, 0) {
+                if !self.depends(input, source) {
                     continue;
                 }
                 let (min, max) = self.bounds(min, max, 0);
@@ -2144,7 +2190,7 @@ impl Graph {
                 if bounded != hold_bounds {
                     continue;
                 }
-                if hold_bounds && !self.snaps.iter().any(|&node| self.depends(input, node, 0)) {
+                if hold_bounds && !self.snaps.iter().any(|&node| self.depends(input, node)) {
                     continue;
                 }
                 let to = if hold_bounds {
@@ -2187,29 +2233,65 @@ impl Graph {
         (min, value(max).max(min))
     }
 
-    /// Whether `node` reads `source`, directly or through other nodes.
-    fn depends(&self, node: NodeId, source: NodeId, depth: u32) -> bool {
+    /// Whether `node` reads `source`, directly or through other nodes
+    /// (following `Interpolate.input`, `DiffClamp.input`, and `Math.{a, b}`
+    /// within `MAX_DEPTH + 1` edges).
+    pub fn depends(&self, node: NodeId, source: NodeId) -> bool {
         if node == source {
             return true;
         }
-        if depth > MAX_DEPTH {
-            return false;
-        }
-        match self.node(node) {
-            Some(Node::Interpolate { input, .. } | Node::DiffClamp { input, .. }) => {
-                self.depends(input.id, source, depth + 1)
+        let mut scratch = self.depends_scratch.borrow_mut();
+        let DependsScratch { queue, seen } = &mut *scratch;
+        queue.clear();
+        seen.clear();
+        queue.push(node);
+        seen.insert(node);
+
+        let mut head = 0;
+        let mut found = false;
+        'bfs: for depth in 0..=MAX_DEPTH {
+            let level_end = queue.len();
+            if head == level_end {
+                break;
             }
-            Some(Node::Math { a, b, .. }) => [a, b].into_iter().any(|o| match o {
-                Arg::Node(n) => self.depends(n.id, source, depth + 1),
-                Arg::Const(_) => false,
-            }),
-            _ => false,
+            let enqueue = depth < MAX_DEPTH;
+            while head < level_end {
+                let cur = queue[head];
+                head += 1;
+                let mut visit = |next: NodeId| -> bool {
+                    if next == source {
+                        return true;
+                    }
+                    if enqueue && seen.insert(next) {
+                        queue.push(next);
+                    }
+                    false
+                };
+                let hit = match self.node(cur) {
+                    Some(Node::Interpolate { input, .. } | Node::DiffClamp { input, .. }) => {
+                        visit(input.id)
+                    }
+                    Some(Node::Math { a, b, .. }) => [a, b].into_iter().any(|o| match o {
+                        Arg::Node(n) => visit(n.id),
+                        Arg::Const(_) => false,
+                    }),
+                    _ => false,
+                };
+                if hit {
+                    found = true;
+                    break 'bfs;
+                }
+            }
         }
+        queue.clear();
+        seen.clear();
+        found
     }
 
     /// Moves the settling `diffClamp` nodes to `now`. True if one moved.
     fn run_snaps(&mut self, now: f64) -> bool {
-        let mut moved = Vec::new();
+        let mut moved = std::mem::take(&mut self.snap_moved);
+        moved.clear();
         let before = self.snaps.len();
         let (index, slots) = (&self.index, &self.slots);
         self.snaps.retain(|&node| {
@@ -2242,9 +2324,10 @@ impl Graph {
             self.drivers_epoch += 1;
         }
         let changed = !moved.is_empty();
-        for slot_idx in moved {
+        for slot_idx in moved.drain(..) {
             self.mark_dirty_slot(slot_idx);
         }
+        self.snap_moved = moved;
         changed
     }
 
@@ -4332,6 +4415,175 @@ mod tests {
         assert_eq!(g.eval(6).number(), 50.0);
         // At a bound, nothing moves.
         assert!(!g.settle(1));
+    }
+
+    fn snap_clamp(node: NodeId, input: NodeId, max: f32) -> AnimationOp {
+        AnimationOp::CreateDiffClamp {
+            node,
+            input,
+            min: Operand::Const(0.0),
+            max: Operand::Const(max),
+            snap: true,
+        }
+    }
+
+    fn settling_with_capped() -> (Graph, Vec<Finished>) {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        snapping(&mut g, &mut f);
+        values(&mut g, &mut f, &[10]);
+        g.apply(
+            AnimationOp::Start {
+                node: 10,
+                animation: 1,
+                driver: capped(1.0, Some(30.0)),
+            },
+            &mut f,
+        );
+        scroll(&mut g, &mut f, &[0.0, 200.0, 190.0]);
+        assert!(g.settle(1));
+        (g, f)
+    }
+
+    #[test]
+    fn overwriting_an_active_snap_clears_its_driver_state() {
+        let (mut g, mut f) = settling_with_capped();
+        let mut scratch = ReachScratch::default();
+        assert!(g.is_animating() && g.is_finishing());
+        assert_eq!(g.frame_rate(), None);
+        assert!(g.deadline(1.0).is_some());
+        assert!(g.any_animating_reachable(&mut scratch, |n| n == 2));
+
+        let epoch = g.drivers_epoch();
+        g.apply(snap_clamp(2, 1, 50.0), &mut f);
+        assert!(g.drivers_epoch() > epoch);
+        assert_eq!(g.frame_rate(), Some(30.0));
+        assert!(!g.any_animating_reachable(&mut scratch, |n| n == 2));
+        g.apply(AnimationOp::Stop { node: 10 }, &mut f);
+        assert!(!g.is_animating() && !g.is_finishing());
+        assert_eq!(g.deadline(1.0), None);
+
+        // Overwriting an active snap must not leave a zombie entry that makes
+        // `settle`'s `hold_bounds` pass register a bound dependent.
+        g.apply(snap_clamp(4, 1, 50.0), &mut f);
+        for o in [0.0, 200.0, 190.0] {
+            g.set(1, o, &mut f);
+            let _ = (g.eval(2), g.eval(4));
+        }
+        assert!(g.settle(1));
+        g.apply(add(2, 1, Operand::Const(0.0)), &mut f);
+        g.apply(snap_clamp(3, 2, 10.0), &mut f);
+        assert_eq!(g.eval(3).number(), 10.0);
+        assert!(g.settle(1));
+        assert!(!g.any_animating_reachable(&mut scratch, |n| n == 3));
+        assert!(g.any_animating_reachable(&mut scratch, |n| n == 4));
+    }
+
+    #[test]
+    fn releasing_an_active_snap_clears_its_driver_state() {
+        let (mut g, mut f) = settling_with_capped();
+        let mut scratch = ReachScratch::default();
+        g.apply(add(3, 2, Operand::Const(1.0)), &mut f);
+        assert_eq!(g.frame_rate(), None);
+
+        let epoch = g.drivers_epoch();
+        g.apply(AnimationOp::Release { node: 2 }, &mut f);
+        assert!(g.drivers_epoch() > epoch);
+        assert_eq!(g.frame_rate(), Some(30.0));
+        assert!(!g.any_animating_reachable(&mut scratch, |n| n == 2 || n == 3));
+        g.apply(AnimationOp::Stop { node: 10 }, &mut f);
+        assert!(!g.is_animating() && !g.is_finishing());
+        assert_eq!(g.deadline(1.0), None);
+        assert!(!g.settle(1) && !g.tick(1.0, &mut f));
+    }
+
+    #[test]
+    fn depends_is_depth_bounded_and_ignores_diff_clamp_bounds() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1, 100]);
+        for k in 1..=(MAX_DEPTH + 2) {
+            g.apply(add(1 + k, k, Operand::Const(0.0)), &mut f);
+        }
+        assert!(g.depends(1, 1) && g.depends(999, 999));
+        assert!(g.depends(1 + MAX_DEPTH + 1, 1));
+        assert!(!g.depends(1 + MAX_DEPTH + 2, 1));
+
+        g.apply(
+            AnimationOp::CreateDiffClamp {
+                node: 101,
+                input: 100,
+                min: Operand::Node(1),
+                max: Operand::Node(1),
+                snap: true,
+            },
+            &mut f,
+        );
+        assert!(!g.depends(101, 1) && g.depends(101, 100));
+
+        g.apply(add(200, 200, Operand::Const(0.0)), &mut f);
+        g.apply(add(201, 202, Operand::Const(0.0)), &mut f);
+        g.apply(add(202, 201, Operand::Const(0.0)), &mut f);
+        assert!(!g.depends(200, 1) && !g.depends(201, 1) && g.depends(201, 202));
+    }
+
+    #[test]
+    fn settling_a_deep_math_diamond_is_linear() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1, 2]);
+        let mut prev = 1;
+        for layer in 0..63u32 {
+            let id = 10 + layer;
+            g.apply(add(id, prev, Operand::Node(prev)), &mut f);
+            prev = id;
+        }
+        g.apply(snap_clamp(100, prev, 50.0), &mut f);
+        let scale = 2.0f32.powi(-63);
+        for o in [0.0, 200.0 * scale, 190.0 * scale] {
+            g.set(1, o, &mut f);
+            g.eval(100);
+        }
+        assert_eq!(g.eval(100).number(), 40.0);
+        assert!(!g.settle(2));
+        assert!(g.settle(1));
+        run(&mut g, &mut f, 1.0, 1.3);
+        assert_eq!(g.eval(100).number(), 50.0);
+        assert!(!g.is_animating());
+    }
+
+    #[test]
+    fn removing_one_active_snap_keeps_other_snaps_and_clamps() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        let mut scratch = ReachScratch::default();
+        values(&mut g, &mut f, &[1]);
+        for node in [2, 3, 4] {
+            g.apply(snap_clamp(node, 1, 50.0), &mut f);
+        }
+        for o in [0.0, 200.0, 190.0] {
+            g.set(1, o, &mut f);
+            for node in [2, 3, 4] {
+                g.eval(node);
+            }
+        }
+        assert!(g.settle(1));
+        let epoch = g.drivers_epoch();
+        g.apply(AnimationOp::Release { node: 2 }, &mut f);
+        g.apply(add(3, 1, Operand::Const(0.0)), &mut f);
+        assert!(g.drivers_epoch() >= epoch + 2);
+        assert!(g.is_animating() && g.is_finishing() && g.deadline(1.0).is_some());
+        assert!(!g.any_animating_reachable(&mut scratch, |n| n == 2 || n == 3));
+        assert!(g.any_animating_reachable(&mut scratch, |n| n == 4));
+
+        run(&mut g, &mut f, 1.0, 1.3);
+        assert_eq!(g.eval(4).number(), 50.0);
+        assert!(!g.is_animating());
+        g.set(1, 160.0, &mut f);
+        assert_eq!(g.eval(4).number(), 20.0);
+        assert!(g.settle(1));
+        run(&mut g, &mut f, 2.0, 2.3);
+        assert_eq!(g.eval(4).number(), 0.0);
     }
 
     #[test]

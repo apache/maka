@@ -27,7 +27,7 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
             FileRequest::OpenDialog(dialog) => answer(id, pick_paths(&dialog, window).await),
             FileRequest::SaveDialog(dialog) => answer(
                 id,
-                pick_save_path(&dialog, window)
+                save_file(&dialog, window)
                     .await
                     .map(|path| path.into_iter().collect()),
             ),
@@ -110,8 +110,8 @@ fn dialog(
     dialog
 }
 
-/// `Picker.pickFiles`: GTK's file dialog for `request`; the files picked are
-/// read on a thread of their own and answer pick `id` as a root `Pick` event.
+/// `Picker.pickFiles`: GTK's file dialog for `request`; the files picked
+/// are read on a thread of their own and answer pick `id` as a root `Pick` event.
 pub(crate) fn pick_files(
     surface: &Rc<Surface>,
     id: u32,
@@ -144,7 +144,7 @@ async fn pick_paths(
     request: &OpenDialog,
     window: Option<gtk::Window>,
 ) -> Result<Vec<PathBuf>, glib::Error> {
-    let folders = !request.picks_files();
+    let folders = request.kind == nsh_core::file_dialog::OpenDialogKind::Folders;
     let filters: &[FileFilter] = if folders { &[] } else { &request.filters };
     let dialog = dialog(
         request.title.as_deref(),
@@ -163,7 +163,7 @@ async fn pick_paths(
 }
 
 /// The path chosen (none when the dialog was dismissed), or why it failed.
-async fn pick_save_path(
+async fn save_file(
     request: &SaveDialog,
     window: Option<gtk::Window>,
 ) -> Result<Option<PathBuf>, glib::Error> {

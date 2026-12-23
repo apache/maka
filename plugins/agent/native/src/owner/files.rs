@@ -26,7 +26,11 @@ use maka_fs_tools::files::{
     MAX_SPREADSHEET_ROWS, RegularFileCapture, SpreadsheetCapture, SpreadsheetReadOptions, Watch,
 };
 use maka_host_runtime::application::Context;
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 // The existing readFile byte quantum also targets path-observation batches.
 pub(super) const FILE_STREAM_BYTES: usize = 32 * 1024;
@@ -706,6 +710,7 @@ impl Owner {
                     owner.scoped_session(&scope, &input.session_id).await?;
                     return Ok(match parsed {
                         Ok(doc) => DocxPreviewResult::Ready {
+                            range_version: version.clone(),
                             version,
                             bytes: total,
                             markdown: doc.markdown,
@@ -743,7 +748,7 @@ impl Owner {
                                 path,
                                 policy.as_ref(),
                                 &cancel,
-                                |file, _| Ok(maka_docx_preview::parse_docx(file, &cancel)),
+                                |file, bytes| read_disk_docx(file, bytes, &cancel),
                             )
                         }
                         FileReadTarget::External { absolute } => {
@@ -751,7 +756,7 @@ impl Owner {
                             Directory::read_external_regular_file(
                                 Path::new(absolute),
                                 &cancel,
-                                |file, _| Ok(maka_docx_preview::parse_docx(file, &cancel)),
+                                |file, bytes| read_disk_docx(file, bytes, &cancel),
                             )
                         }
                         FileReadTarget::Attachment { .. } => {
@@ -766,8 +771,12 @@ impl Owner {
                     .await?;
                 Ok(match capture? {
                     RegularFileCapture::Ready(snapshot) => match snapshot.value {
-                        Ok(doc) => DocxPreviewResult::Ready {
-                            version: snapshot.version,
+                        Ok(DiskDocx { doc, digest }) => DocxPreviewResult::Ready {
+                            version: format!(
+                                "sha256:{}",
+                                hex::encode(digest.chain_update(&snapshot.version).finalize())
+                            ),
+                            range_version: snapshot.version,
                             bytes: snapshot.bytes,
                             markdown: doc.markdown,
                             title: doc.title,
@@ -1538,6 +1547,47 @@ fn read_policy(
             Err("File preview requires a local workspace.".into())
         }
     }
+}
+
+struct DiskDocx {
+    doc: maka_docx_preview::ParsedDocx,
+    digest: Sha256,
+}
+
+fn read_disk_docx(
+    file: &mut (impl io::Read + io::Seek),
+    bytes: u64,
+    cancel: &AtomicBool,
+) -> io::Result<Result<DiskDocx, maka_docx_preview::DocxParseError>> {
+    let doc = match maka_docx_preview::parse_docx(&mut *file, cancel) {
+        Ok(doc) => doc,
+        Err(error) => return Ok(Err(error)),
+    };
+    file.rewind()?;
+    let mut digest = Sha256::new();
+    digest.update(bytes.to_le_bytes());
+    let mut remaining = bytes;
+    let mut buffer = [0; FILE_STREAM_BYTES];
+    while remaining != 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Err(maka_docx_preview::DocxParseError::Cancelled));
+        }
+        let count = remaining.min(buffer.len() as u64) as usize;
+        match file.read_exact(&mut buffer[..count]) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(io::Error::other("files_changed"));
+            }
+            result => result?,
+        }
+        digest.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    // An in-place write can preserve metadata between ZIP extraction and the sequential read.
+    let title = doc.title.as_deref().unwrap_or_default();
+    digest.update((title.len() as u64).to_le_bytes());
+    digest.update(title);
+    digest.update(&doc.markdown);
+    Ok(Ok(DiskDocx { doc, digest }))
 }
 
 // Only backend-owned static causes cross the service boundary. OS paths and
@@ -2515,6 +2565,68 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes());
         out
+    }
+
+    #[tokio::test]
+    async fn disk_docx_version_detects_in_place_overwrites_with_unchanged_range_hints() {
+        let fx = FileRangeFixture::start().await;
+        let session_id = fx.create_session().await;
+        let request = fx.native_req();
+        let docx = |days: u32| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>within {days} days</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            build_stored_zip(&[("word/document.xml", xml.as_bytes())])
+        };
+        let before = docx(30);
+        let after = docx(60);
+        assert_eq!(before.len(), after.len());
+        let workspace = fx.ws_dir.join("terms.docx");
+        let external = fx.outside_dir.join("terms.docx");
+        for (file, path) in [
+            (&workspace, ws_path("terms.docx")),
+            (&external, json!({ "absolute": external })),
+        ] {
+            let preview = async || {
+                let input = json!({ "sessionId": session_id, "path": path });
+                let result = fx.query(&request, "readDocxPreview", input).await.unwrap();
+                assert_eq!(result["kind"], "ready", "{result}");
+                result
+            };
+            let range = async || {
+                let input =
+                    json!({ "sessionId": session_id, "path": path, "offset": 0, "limit": 1 });
+                let result = fx.query(&request, "readFileRange", input).await.unwrap();
+                assert_eq!(result["kind"], "ready", "{result}");
+                result
+            };
+            std::fs::write(file, &before).unwrap();
+            let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+            let initial = preview().await;
+            let hint = range().await;
+            assert_eq!(initial["rangeVersion"], hint["version"]);
+            assert_eq!(
+                initial["markdown"].as_str().unwrap().trim(),
+                "within 30 days"
+            );
+            assert_eq!(preview().await["version"], initial["version"]);
+
+            std::fs::write(file, &after).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            assert_eq!(range().await, hint);
+            let replaced = preview().await;
+            assert_eq!(replaced["rangeVersion"], hint["version"]);
+            assert_eq!(
+                replaced["markdown"].as_str().unwrap().trim(),
+                "within 60 days"
+            );
+            assert_ne!(replaced["version"], initial["version"], "{file:?}");
+        }
     }
 
     #[tokio::test]

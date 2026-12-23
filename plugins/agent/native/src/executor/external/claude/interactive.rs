@@ -473,14 +473,22 @@ async fn context_usage(path: &Path, session: &str, row: &Value) -> Option<Output
     ))
 }
 
+fn command_env(config: &NativeCommand, key: &str) -> Option<String> {
+    #[cfg(windows)]
+    let from_config = config
+        .env
+        .iter()
+        .rfind(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.clone());
+    #[cfg(not(windows))]
+    let from_config = config.env.get(key).cloned();
+    from_config
+        .or_else(|| std::env::var(key).ok())
+        .filter(|value| !value.is_empty())
+}
+
 fn transcript(config: &NativeCommand, cwd: &str, session: &str) -> Result<PathBuf, Error> {
-    let root = configuration_directory(|key| {
-        config
-            .env
-            .get(key)
-            .cloned()
-            .or_else(|| std::env::var(key).ok())
-    })?;
+    let root = configuration_directory(|key| command_env(config, key))?;
     // Native Claude encodes each non-ASCII-alphanumeric UTF-16 code unit as '-'.
     let project: String = cwd
         .encode_utf16()
@@ -499,13 +507,40 @@ fn transcript(config: &NativeCommand, cwd: &str, session: &str) -> Result<PathBu
 }
 
 fn configuration_directory(env: impl Fn(&str) -> Option<String>) -> Result<PathBuf, Error> {
-    env("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env("HOME")
-                .or_else(|| env("USERPROFILE"))
-                .map(|home| PathBuf::from(home).join(".claude"))
-        })
+    configuration_directory_with_fallback(env, cfg!(windows), || {
+        #[cfg(windows)]
+        {
+            maka_sandbox::account_home().ok()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })
+}
+
+fn configuration_directory_with_fallback(
+    env: impl Fn(&str) -> Option<String>,
+    windows: bool,
+    account_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, Error> {
+    let non_empty = |key: &str| env(key).filter(|value| !value.is_empty());
+    if let Some(dir) = non_empty("CLAUDE_CONFIG_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    let home = if windows {
+        // Claude Code uses Node.js `os.homedir()` on Windows, which resolves
+        // `USERPROFILE` (then the OS user profile directory) rather than `HOME`.
+        non_empty("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(account_home)
+            .or_else(|| non_empty("HOME").map(PathBuf::from))
+    } else {
+        non_empty("HOME")
+            .or_else(|| non_empty("USERPROFILE"))
+            .map(PathBuf::from)
+    };
+    home.map(|home| home.join(".claude"))
         .ok_or_else(|| Error::Invalid("Claude configuration directory is unavailable".into()))
 }
 
@@ -1006,14 +1041,8 @@ impl LiveTurn<'_> {
             }
             self.assistant = true;
             let id = runtime::string(&row, "/message/id")?;
-            if let Some(usage) = row.pointer("/message/usage") {
-                let tokens = maka_agent_facts::model::ModelUsage {
-                    input_tokens: usage["input_tokens"].as_u64(),
-                    output_tokens: usage["output_tokens"].as_u64(),
-                    cache_read_tokens: usage["cache_read_input_tokens"].as_u64(),
-                    cache_write_tokens: usage["cache_creation_input_tokens"].as_u64(),
-                    ..Default::default()
-                };
+            if let Some(usage) = row.pointer("/message/usage").and_then(Value::as_object) {
+                let tokens = super::model_usage(usage);
                 if tokens != Default::default() {
                     self.usage.insert(id.into(), tokens);
                 }
@@ -1182,7 +1211,7 @@ impl LiveTurn<'_> {
                                 output_tokens: sum(|usage| usage.output_tokens),
                                 cache_read_tokens: sum(|usage| usage.cache_read_tokens),
                                 cache_write_tokens: sum(|usage| usage.cache_write_tokens),
-                                ..Default::default()
+                                reasoning_tokens: sum(|usage| usage.reasoning_tokens),
                             },
                             total_tokens: None,
                             duration_ms: (self.duration_ms != 0).then_some(self.duration_ms),
@@ -1203,6 +1232,115 @@ impl LiveTurn<'_> {
             }));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod config_dir_tests {
+    use super::*;
+
+    fn env_from<'a>(entries: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            entries
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn windows_prefers_userprofile_and_account_home_over_home_and_skips_empty_values() {
+        let dir = configuration_directory_with_fallback(
+            env_from(&[
+                ("CLAUDE_CONFIG_DIR", ""),
+                ("HOME", r"C:\msys64\home\alice"),
+                ("USERPROFILE", r"C:\Users\Alice"),
+            ]),
+            true,
+            || Some(PathBuf::from(r"C:\Users\AccountHome")),
+        )
+        .unwrap();
+        assert_eq!(dir, PathBuf::from(r"C:\Users\Alice").join(".claude"));
+
+        let fallback = configuration_directory_with_fallback(
+            env_from(&[("HOME", r"C:\msys64\home\alice"), ("USERPROFILE", "")]),
+            true,
+            || Some(PathBuf::from(r"C:\Users\AccountHome")),
+        )
+        .unwrap();
+        assert_eq!(
+            fallback,
+            PathBuf::from(r"C:\Users\AccountHome").join(".claude")
+        );
+
+        let explicit = configuration_directory_with_fallback(
+            env_from(&[
+                ("CLAUDE_CONFIG_DIR", r"D:\custom-claude"),
+                ("USERPROFILE", r"C:\Users\Alice"),
+            ]),
+            true,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(explicit, PathBuf::from(r"D:\custom-claude"));
+    }
+
+    #[test]
+    fn unix_uses_non_empty_home_and_config_dir() {
+        let dir = configuration_directory_with_fallback(
+            env_from(&[("CLAUDE_CONFIG_DIR", ""), ("HOME", "/home/alice")]),
+            false,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(dir, PathBuf::from("/home/alice").join(".claude"));
+
+        let fallback = configuration_directory_with_fallback(
+            env_from(&[("HOME", ""), ("USERPROFILE", "/fallback/profile")]),
+            false,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(fallback, PathBuf::from("/fallback/profile").join(".claude"));
+
+        let empty =
+            configuration_directory_with_fallback(env_from(&[("HOME", "")]), false, || None);
+        assert!(empty.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_env_matches_windows_keys_case_insensitively_and_ignores_empty_override() {
+        use std::collections::BTreeMap;
+
+        let mut env = BTreeMap::new();
+        env.insert("USERPROFILE".to_owned(), r"C:\Users\Earlier".to_owned());
+        env.insert("userprofile".to_owned(), r"C:\Users\LastWins".to_owned());
+        env.insert("CLAUDE_CONFIG_DIR".to_owned(), r"D:\Earlier".to_owned());
+        env.insert("claude_config_dir".to_owned(), String::new());
+        let command = NativeCommand {
+            executable: "claude.exe".to_owned(),
+            args: Vec::new(),
+            env,
+        };
+        assert_eq!(
+            command_env(&command, "USERPROFILE").as_deref(),
+            Some(r"C:\Users\LastWins")
+        );
+        assert_eq!(command_env(&command, "CLAUDE_CONFIG_DIR"), None);
+
+        let mut env2 = BTreeMap::new();
+        env2.insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
+        env2.insert("claude_config_dir".to_owned(), r"D:\LastWins".to_owned());
+        let command2 = NativeCommand {
+            executable: "claude.exe".to_owned(),
+            args: Vec::new(),
+            env: env2,
+        };
+        assert_eq!(
+            command_env(&command2, "CLAUDE_CONFIG_DIR").as_deref(),
+            Some(r"D:\LastWins")
+        );
     }
 }
 

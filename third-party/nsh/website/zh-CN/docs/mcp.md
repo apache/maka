@@ -1,7 +1,7 @@
 ---
 title: NSH MCP 服务器
 description: Native Shell 的 MCP 服务器 https://mcp.nsh.dev 为 Claude、ChatGPT 和编程智能体提供对应版本的 NSH 文档，并把它们写出的界面在对话里作为可交互的 NSH 应用运行起来，可直接下载为 nsh 项目。
-order: 59.5
+order: 40
 group: tools
 ---
 

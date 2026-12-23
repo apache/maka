@@ -661,21 +661,17 @@ impl ModuleMeta {
         under(&mut config.ios.entitlements, &self.ios_entitlements);
         under(&mut config.macos.info_plist, &self.macos_info);
         under(&mut config.macos.entitlements, &self.macos_entitlements);
-        join_strings(
-            &mut config.android.permissions,
-            self.android_permissions.clone(),
-        );
-        join_strings(&mut config.android.queries, self.android_queries.clone());
-        join_strings(
-            &mut config.android.application,
-            self.android_application.clone(),
-        );
-        // The app's own first, then the crates'.
-        join_libraries(
-            &mut config.android.libraries,
-            self.android_libraries.clone(),
-        );
+        self.apply_android(&mut config.android);
         Ok(())
+    }
+
+    /// The APK and the development host take the app's entries first.
+    pub(crate) fn apply_android(&self, config: &mut crate::package::AndroidConfig) {
+        join_strings(&mut config.permissions, self.android_permissions.clone());
+        join_strings(&mut config.queries, self.android_queries.clone());
+        join_strings(&mut config.application, self.android_application.clone());
+        // The app's own first, then the crates'.
+        join_libraries(&mut config.libraries, self.android_libraries.clone());
     }
 }
 
@@ -882,6 +878,11 @@ fn app_entry_problem(xml: &str) -> Option<String> {
     if xml.contains("${applicationId}.files\"") {
         return Some(format!(
             "{xml:?}: `${{applicationId}}.files` is the authority of NSH's own file provider"
+        ));
+    }
+    if xml.contains("${applicationId}.nsh-updater\"") {
+        return Some(format!(
+            "{xml:?}: `${{applicationId}}.nsh-updater` is the authority of NSH's own update provider"
         ));
     }
     None
@@ -1637,12 +1638,14 @@ mod tests {
         let ours = "<provider android:name=\"com.longbridge.nsh.FilesProvider\" android:authorities=\"x\"/>";
         let files =
             "<provider android:name=\"a.Files\" android:authorities=\"${applicationId}.files\"/>";
+        let updater = "<provider android:name=\"a.Updater\" android:authorities=\"${applicationId}.nsh-updater\"/>";
         let mut queries = vec![query.clone(), service.clone()];
         let mut application = vec![
             escape.to_owned(),
             tools.to_owned(),
             ours.to_owned(),
             files.to_owned(),
+            updater.to_owned(),
             service.clone(),
         ];
         let mut ignored = Vec::new();
@@ -1650,7 +1653,7 @@ mod tests {
         assert_eq!(queries, std::slice::from_ref(&query));
         assert_eq!(application, std::slice::from_ref(&service));
         assert!(
-            ignored.len() == 5
+            ignored.len() == 6
                 && ignored[0].starts_with("android.queries: ")
                 && ignored[1..]
                     .iter()
@@ -1661,6 +1664,10 @@ mod tests {
         assert!(ignored[3].contains("`com.longbridge.nsh.`"), "{ignored:?}");
         assert!(
             ignored[4].contains("NSH's own file provider"),
+            "{ignored:?}"
+        );
+        assert!(
+            ignored[5].contains("NSH's own update provider"),
             "{ignored:?}"
         );
         // The crates' entries follow the app's, each once.

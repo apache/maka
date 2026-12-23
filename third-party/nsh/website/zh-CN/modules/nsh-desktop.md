@@ -197,7 +197,7 @@ let Some(doc) = open_window(
 | 分组 | 属性 | 说明 |
 |---|---|---|
 | 窗口外框 | `title` | 显示在标题栏、任务栏、窗口切换器中，也提供给辅助技术。浏览器中没有窗口：页面的标题来自 [`Head`](./nsh-web.md#head)，显示在标签页上。 |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controlsOffset`（`{ x, y? }`）设置隐藏标题栏中 macOS 红绿灯的位置（省略 `y` 时继续在 `height` 中垂直居中）；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y? }`）设置隐藏标题栏中 macOS 红绿灯的位置（省略 `y` 时继续在 `height` 中垂直居中）；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
 | 尺寸 | `minSize`、`maxSize` | 用户能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
 | | `aspectRatio` | 用户调整大小时内容保持的比例：宽除以高（`16 / 9`），用户拖动边或角时视频、画布始终铺满窗口。`null` 清除。只限制用户的调整：`setBounds`、`sizeToContent` 和最大化不受它约束；设置后窗口保持当前尺寸，直到用户调整。Windows 和 macOS 支持（GPUI 应用只有 macOS）；Linux 暂不支持（[见下文](#宽高比)）。 |
@@ -417,10 +417,12 @@ nsh.json 中没有 `"capabilities"` 的应用可以打开除浮层（overlay）�
 const Application: {
   quit(): void;
   restart(): void;
+  launch(): { args: string[]; cwd: string };
   launchAtLogin(): Promise<boolean>;
   setLaunchAtLogin(enabled: boolean): Promise<void>;
   on(event: "secondInstance", listener: (launch: { args: string[]; cwd: string }) => void): () => void;
   on(event: "openFiles", listener: (files: { paths: string[] }) => void): () => void;
+  on(event: "openText", listener: (text: { text: string; subject: string }) => void): () => void;
   on(event: "quit", listener: () => void): () => void;
   on(event: "quitRequest", listener: () => void): () => void;
   on(event: "reopen", listener: () => void): () => void;
@@ -433,10 +435,12 @@ const Application: {
 |---|---|---|
 | `quit()` | `quit()` | 退出应用，与应用菜单的「退出」项（`{ role: "quit" }`）和平台的退出快捷键相同。 |
 | `restart()` | `restart()` | 像 `quit()` 一样退出应用，然后用相同的参数重新启动它。 |
+| `launch()` | `launch()` | 读取首次启动的参数和工作目录，格式与 [`secondInstance`](#单实例) 相同。 |
 | `launchAtLogin()` | `launch_at_login()` | 系统是否在用户登录时打开应用（见[登录时打开](#登录时打开)）。 |
 | `setLaunchAtLogin(enabled)` | `set_launch_at_login(enabled)` | 打开或关闭登录时打开应用。 |
 | `on("secondInstance", listener)` | `next_second_instance()` | 应用运行时再次被启动（[单实例](#单实例)）。 |
 | `on("openFiles", listener)` | `next_open_files()` | 系统用应用声明的类型的文件打开了它（[打开文件](#打开文件)）。 |
+| `on("openText", listener)` | `next_open_text()` | 其他应用把文本分享给了它（[分享的文本](#分享的文本)）。 |
 | `on("quit", listener)` | `on_app_quit(f)` | 应用正在退出：运行它的清理（[退出](#退出)）。 |
 | `on("quitRequest", listener)` | `on_quit_request(f)` | 用户要求退出；监听期间由应用决定何时退出（[退出](#退出)）。 |
 | `on("reopen", listener)` | `on_reopen(f)` | 系统要求应用显示自己：macOS 的 Dock/访达重新打开，或 Windows/Linux 上的再次启动。应用自己打开或聚焦想要的窗口；不会隐式显示任何窗口。 |
@@ -607,15 +611,108 @@ Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应�
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。
 
-### 本地文件
+#### 打开文件夹
 
-`openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站），`pickSavePath(options)` 显示系统的保存对话框，返回用户选择的绝对路径，取消时为 `null`。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path`、`move_to_trash` 和 `pick_save_path`。
+打开文件夹的应用（打开项目的编辑器、文件浏览器）为文件夹加一种类型：`contentTypes` 写 `public.folder`（macOS），`mimeTypes`
+写 `inode/directory`（Linux）；Windows 认其中任意一个。文件夹和文件一样以绝对路径送到 `openFiles`，由应用自己区分。没有这种类型时，
+Linux 和 Windows 会丢弃文件夹；macOS 把 Launch Services 交来的内容原样交给应用（`open -a`），文件夹路径可能以 `/` 结尾。
+
+```json
+{
+  "fileTypes": [
+    { "name": "Folder", "contentTypes": ["public.folder"], "mimeTypes": ["inode/directory"] }
+  ]
+}
+```
+
+| 平台 | 应用如何打开文件夹 |
+| --- | --- |
+| macOS | `LSItemContentTypes` 中的 `public.folder`：把文件夹拖到程序坞里的应用图标上，或 `open -a <App> <文件夹>` |
+| Windows | 文件资源管理器中文件夹右键菜单的 `Open with <name>`（`HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\<app id>`，启动时写入，应用不再声明文件夹时删除；Windows 11 上在「显示更多选项」里），以及作为参数传入的文件夹。MSIX 包不声明 |
+| Linux | 桌面条目 `MimeType` 中的 `inode/directory`：文件管理器的「打开方式」，以及作为参数传入的文件夹 |
+| iOS、Android | 不支持：系统不会把文件夹交给应用 |
+
+### 分享的文本
+
+其他应用分享过来的文本送到 `Application.on("openText")`：浏览器里选中的文字、一条消息、一段笔记。
+目前只有 Android 的分享面板，应用在 `fileTypes` 的 `mimeTypes` 里列出 `text/plain` 就能收到；文本带着发送方给的主题
+`subject`，没有时为 `""`。没有监听时到达的文本，包括启动应用的那次分享，会立即交给下一个监听者（最多 16 条，丢弃最早的）。
+同时带文件的分享，文件另外通过 [`openFiles`](#打开文件) 送达。
+
+```json
+{ "fileTypes": [{ "name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"] }] }
+```
 
 ```tsx
-import { openPath, pickSavePath, revealPath } from "nsh/desktop";
-import { writeFile } from "fs/promises";
+import { Application } from "nsh/desktop";
 
-const path = await pickSavePath({
+Application.on("openText", ({ text, subject }) => compose(text, subject));
+```
+
+Rust 代码 await `nsh_core::prelude` 的 `next_open_text()`，得到带 `text` 和 `subject` 的 `SharedText`。文本是其他应用的输入：
+按纯文本处理，不要当作标记或命令。
+
+### FileDialog
+
+`FileDialog` 显示桌面端原生的打开和保存文件/文件夹对话框（macOS 上的 `NSOpenPanel` / `NSSavePanel`、Windows 上的 `IFileOpenDialog` / `IFileSaveDialog`、Linux 上的 `GtkFileDialog` / XDG FileChooser portal），返回用户选择的本地绝对路径。对话框本身不会读取或创建文件，拿到路径后用 `fs/promises` 读写即可。Rust 代码使用 `file_dialog()`（`nsh_core::prelude::FileDialog`）。
+
+```ts
+const FileDialog: {
+  openFile(options?: OpenFileOptions): Promise<string | null>;
+  openFiles(options?: OpenFileOptions): Promise<string[]>;
+  openFolder(options?: OpenFolderOptions): Promise<string | null>;
+  openFolders(options?: OpenFolderOptions): Promise<string[]>;
+  saveFile(options?: SaveFileOptions): Promise<string | null>;
+};
+
+interface FileFilter {
+  name: string;
+  extensions: string[];
+}
+
+interface OpenFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  filters?: FileFilter[];
+}
+
+interface OpenFolderOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+}
+
+interface SaveFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  fileName?: string;
+  filters?: FileFilter[];
+}
+```
+
+单选对话框（`openFile`、`openFolder`、`saveFile`）在用户取消时返回 `null`；多选对话框（`openFiles`、`openFolders`）取消时返回 `[]`。
+
+本次运行期间，`fs/promises` 会自动获得用户明确选定路径的最小权限（仍受宿主收窄后的权限上限约束）：
+
+- `openFile` / `openFiles`：获得所选文件精确路径的读权限。
+- `openFolder` / `openFolders`：获得所选文件夹及其下全部子路径的读权限；写入仍需 `capabilities.fs.write`。
+- `saveFile`：获得用户明确选定的目标文件精确路径的写权限与读权限（因此无需声明宽泛的 `capabilities.fs.write`，即可直接 `writeFile` 和 `revealPath`）；同级其他文件仍不可访问，所以“先在旁边写 `name.tmp` 再改名”的保存方式会因临时文件被拒绝：直接写入选定的路径，或在需要原子保存时为该文件夹声明 `capabilities.fs.write`。
+
+```tsx
+import { FileDialog, revealPath } from "nsh/desktop";
+import { readdir, writeFile } from "fs/promises";
+
+const workspace = await FileDialog.openFolder({
+  title: "打开工作区",
+  buttonLabel: "打开",
+});
+if (workspace) {
+  const entries = await readdir(workspace);
+}
+
+const path = await FileDialog.saveFile({
   fileName: "Report.md",
   filters: [{ name: "Markdown", extensions: ["md"] }],
 });
@@ -625,17 +722,21 @@ if (path) {
 }
 ```
 
-`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、粘贴、拖入的文件，否则以 `ERR_ACCESS_DENIED` 拒绝。`pickSavePath` 需要 `"picker": true`。保存对话框不会创建文件，用 `fs/promises` 写入仍需 `capabilities.fs.write` 覆盖该路径。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（用户选择的文件只可读，不算）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。四者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
+当应用声明了 `capabilities` 时，以上五个方法都需要 `"picker": true`（否则以 `ERR_ACCESS_DENIED` reject）；在 iOS、Android 和 Web 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject；`directory` 为相对路径时以 `TypeError` reject；过滤器没有扩展名时以 `RangeError` reject。需要跨平台（含移动端与 Web）选取相册图片或上传附件时，请使用 `nsh` 中的 [`Picker`](./nsh.md#picker)。
 
-| `pickSavePath` 选项 | 说明 |
-| --- | --- |
-| `fileName` | 建议的文件名（`"Untitled.md"`）。 |
-| `filters` | 文件可用的类型分组 `{ name, extensions }`，默认选第一个。 |
-| `title` | 对话框标题。 |
-| `buttonLabel` | 确认按钮的文字（`"Export"`）。 |
-| `directory` | 对话框打开时所在的绝对路径文件夹。 |
+### 本地文件
+
+`openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站）。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path` 和 `move_to_trash`。
+
+`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、保存、粘贴、拖入的路径，否则以 `ERR_ACCESS_DENIED` 拒绝。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（或在 `FileDialog.saveFile` 中选定的路径）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。三者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
 
 ### 单实例
+
+无论是否开启 `singleInstance`，桌面应用都能用 `Application.launch()`（Rust：`nsh_core::element::desktop::launch()`）读取首次启动的参数和工作目录。
+`args` 不含程序路径。参数中的相对路径以 `cwd` 为准，无法获取工作目录时 `cwd` 为空字符串。
+用 [`nsh run`](../docs/cli.md#nsh-run) 启动时，只有 `--` 后面的参数会传给应用。
+在 macOS 上从访达或程序坞启动时，`args` 为空，文档仍通过 `openFiles` 送达。
+嵌入其他应用的视图、无头测试和三大桌面平台以外的环境返回 `{ args: [], cwd: "" }`。
 
 桌面应用通常只运行一份：再次打开时把正在运行的应用带到前台。应用在 nsh.json 中写 `"singleInstance": true` 开启。
 之后第二次启动会把它的命令行交给正在运行的应用，并在打开窗口、启动引擎之前退出；正在运行的应用以
@@ -648,10 +749,13 @@ if (path) {
 ```tsx
 import { Application } from "nsh/desktop";
 
-Application.on("secondInstance", ({ args, cwd }) => {
+function openLaunch({ args, cwd }: ReturnType<typeof Application.launch>) {
   const file = args.find((arg) => !arg.startsWith("-"));
   if (file) openDocument(resolve(cwd, file));
-});
+}
+
+openLaunch(Application.launch());
+Application.on("secondInstance", openLaunch);
 ```
 
 Rust 代码 await `nsh_core::prelude` 的 `next_second_instance()`，得到带 `args` 和 `cwd` 的 `SecondInstance`。没有监听者时到达的启动会
@@ -800,6 +904,30 @@ fn TitleBar() -> impl IntoElement {
 </View>
 ```
 
+### 自定义窗口按钮
+
+隐藏标题栏后，系统窗口按钮仍显示在应用的标题栏上。应用用 `windowControl` 视图自己绘制按钮时，用 `controls: "app"` 关掉系统按钮：
+
+```tsx
+win.set({ titleBar: { style: "hidden", height: 40, controls: "app" } });
+```
+
+```rust
+let mut bar = TitleBarOptions::default();
+bar.style = TitleBarStyle::Hidden;
+bar.controls = TitleBarControls::App;
+```
+
+此时平台不绘制任何窗口按钮，`titleBar()` 报告的 `left` 和 `right` 为 0（`height` 仍是标题栏的高度）。`closable`、`minimizable`、`maximizable` 的含义不变：应用的 `windowControl` 视图像系统按钮一样遵循它们，关闭快捷键和窗口菜单照常可用。它是一个独立的开关，而不是根据标题栏里有没有 `windowControl` 视图来判断，这样系统按钮不会随应用状态出现又消失。它只作用于隐藏的标题栏：系统标题栏保留自己的按钮。
+
+| | `controls: "app"` 时 |
+|---|---|
+| macOS | 隐藏红绿灯（全屏时也是）；`controlsOffset` 不生效。 |
+| Windows | NSH 不绘制标题栏按钮，因此 Windows 11 的贴靠布局只在应用的 `windowControl: "maximize"` 视图上出现。 |
+| Linux | 不在应用上方添加 GTK 窗口按钮。窗口保留客户端装饰的阴影、圆角和调整大小的边缘。 |
+
+GPUI 后端暂不支持：它的窗口保留自己绘制的按钮。
+
 ### titleBar
 
 ```ts
@@ -819,6 +947,8 @@ interface TitleBarArea {
 | macOS | `height`，否则为标题栏的高度（28 或 32，视 macOS 版本而定） | 红绿灯的宽度 | 0 |
 | Windows | `height`，否则为 32 | 0 | 三个标题栏按钮（138） |
 | Linux | `height`，否则为标题栏（header bar）的高度 | 开头的窗口按钮（按桌面的按钮布局） | 末尾的窗口按钮 |
+
+使用 [`controls: "app"`](#自定义窗口按钮) 时，各平台的 `left` 和 `right` 都为 0。
 
 在 macOS 上，红绿灯在 `height` 中垂直居中，窗口保持普通标题栏窗口的圆角。在 Windows 上，标题栏按钮由 NSH 按 Windows 11 的样式绘制，跟随应用的外观；鼠标停在最大化按钮上会出现 Windows 11 的贴靠布局。在所有平台上窗口都保留调整大小的边框、阴影和圆角。嵌入应用已有的工具栏保留自身的高度，`titleBar()` 报告这个高度。
 
@@ -913,6 +1043,7 @@ fn App() -> impl IntoElement {
 ```ts
 const Menu: {
   setApplicationMenu(items: MenuItem[] | null): void;
+  setDockMenu(items: MenuItem[] | null): void;
   setMenuBar(mode: "shown" | "autoHide"): void;
   perform(role: MenuRole): void;
   popup(items: MenuItem[], at?: Point): Promise<void>;
@@ -922,6 +1053,7 @@ const Menu: {
 | 成员 | 说明 |
 |---|---|
 | `setApplicationMenu(items)` | 设置应用菜单：每个顶层项是一个子菜单（`File`、`Edit`……）。在 macOS 上是菜单栏，第一个菜单是应用菜单（AppKit 以应用名作为标题）。在 Windows 上是每个普通窗口的菜单栏（对话框、面板、弹出窗口和浮层窗口没有），窗口隐藏标题栏或处于全屏时不显示；`close` 等窗口角色作用于使用了其菜单或快捷键的那个窗口。窗口模型 v2 尚未在 Linux 上显示它：菜单发往应用宿主，因此请绘制应用自己的控件（用 `⋯` 按钮打开 `Menu.popup`），并用 `keymap` 绑定它们的快捷键。`null` 恢复平台默认菜单。 |
+| `setDockMenu(items)` | 设置 macOS 上应用 Dock 图标的菜单，显示在系统添加的条目（选项、显示所有窗口、隐藏、退出）上方，例如多窗口应用的「New Window」。条目与应用菜单相同，选中后在正在运行的应用里执行它的 `onSelect`。`null` 移除它。其他平台没有这种菜单，调用不起作用。Rust：`set_dock_menu(items)`。 |
 | `setMenuBar(mode)` | 在 GPUI 应用的 Windows 和 Linux 上，窗口把应用菜单绘制成应用上方的菜单栏：`"shown"`（默认）始终显示；`"autoHide"` 在单独按下并松开 Alt 后显示，再次单独按 Alt 时隐藏，与 Windows 和 GNOME 应用一致。两种模式下 F10 和 Alt 加菜单首字母都会打开菜单，菜单打开期间菜单栏显示。macOS 的菜单栏是系统的。Rust：`set_menu_bar(mode)`。 |
 | `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于当前窗口，`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用，其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
 | `popup(items, at?)` | 显示右键菜单，左上角在 `at`（窗口坐标，单位为点：`onContextMenu` 的 `e.pagePosition`），省略时在指针处。菜单关闭时（无论是否选中了菜单项）返回的 Promise 会 resolve：打开它的按钮可以在此之前一直保持按下样式。 |

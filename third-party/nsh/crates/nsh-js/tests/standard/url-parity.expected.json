@@ -112,36 +112,40 @@
   ],
   "paths": [
     [
-      "/a%20b.txt",
-      "/a%20b.txt"
+      "/a b.txt",
+      "/a b.txt"
     ],
     [
-      "/a%2Fb",
-      "/a%2Fb"
+      "TypeError",
+      "TypeError"
     ],
     [
-      "server/share/a",
-      "server/share/a"
+      "TypeError",
+      "TypeError"
     ],
     [
-      "/C:/hello%20world",
-      "/C:/hello%20world"
+      "/C:/hello world",
+      "/C:/hello world"
     ],
     [
-      "https://example.com/not-file",
-      "https://example.com/not-file"
+      "/你好.txt",
+      "/你好.txt"
+    ],
+    [
+      "TypeError",
+      "TypeError"
     ]
   ],
   "files": [
     [
       "file:///a%20b%23%25.txt",
       true,
-      "/a%20b%23%25.txt"
+      "/a b#%.txt"
     ],
     [
       "file:///%E4%BD%A0%E5%A5%BD/file.txt",
       true,
-      "/%E4%BD%A0%E5%A5%BD/file.txt"
+      "/你好/file.txt"
     ]
   ],
   "domain": [

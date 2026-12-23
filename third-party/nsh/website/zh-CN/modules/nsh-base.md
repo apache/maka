@@ -136,13 +136,17 @@ import type {
   DataTableSort,
   DialogProps,
   DiffAnnotation,
+  DiffDecoration,
   DiffFile,
   DiffHunk,
   DiffLineRange,
+  DiffRevealOptions,
   DiffSeparator,
   DiffStats,
   DiffViewProps,
   DiffViewRef,
+  DiffVisibleLines,
+  DiffVisibleRange,
   DockAreaLayout,
   DockNode,
   DockRegion,
@@ -347,7 +351,7 @@ use nsh_base::{
 
 ### Combobox
 
-从一组条目中选出值，列表与选择框的相同，在组合框的输入框中输入以筛选，本身没有外观：选一个，或者在 `multiple` 时选多个，这时一次选择会切换该条目，列表保持打开。值是一个数组，由应用持有（`value`、`onChange`），或交给组合框自己保存（`defaultValue`）；`onConfirm` 在列表关闭时告知它。搜索词可以由应用持有（`query`、`onQueryChange`），行下方可以显示底部区域，清除按钮会清空值。见 [Combobox](../elements/combobox.md)。
+从一组条目中选出值，列表与选择框的相同，在组合框的输入框中输入以筛选，本身没有外观：选一个，或者在 `multiple` 时选多个，这时一次选择会切换该条目，列表保持打开。值是一个数组，由应用持有（`value`、`onChange`），或交给组合框自己保存（`defaultValue`）；`onConfirm` 在列表关闭时告知它。搜索词可以由应用持有（`query`、`onQueryChange`），配合 `filterable={false}` 和 `loading` 由应用自己给出结果；行下方可以显示底部区域，清除按钮会清空值。见 [Combobox](../elements/combobox.md)。
 
 ### Calendar
 

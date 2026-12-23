@@ -3673,6 +3673,96 @@ mod external_steering_index {
     }
 
     #[test]
+    fn chat_positions_fold_large_turns_and_filter_room_inputs_at_the_cut() {
+        use crate::session_history::source_tree::{
+            PositionFilter, ROOM_USER_SQL, RunRows, TranscriptFilter, live_positions_sql,
+            unsealed_room_runs_sql,
+        };
+        let db = Connection::open_in_memory().unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+        db.execute_batch(r#"PRAGMA foreign_keys=OFF;
+            WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<4103)
+            INSERT INTO agent_recall_messages(namespace_id,sequence,ordinal,run,turn,message,at,role,body,fields_json,origin_json,internal,attachments,references_json,transcript_visible)
+            SELECT 1,i,0,CASE WHEN i<=4096 THEN 'big' WHEN i<=4099 THEN 'only' WHEN i=4101 THEN 'other' ELSE 'room' END,
+                   CASE WHEN i<=4096 THEN 'big' WHEN i<=4099 THEN 'only' ELSE 'mixed' END,
+                   i,i,CASE WHEN i IN (1,4097,4100,4101,4102,4103) THEN '"user"' WHEN i=4099 THEN '"compaction"' ELSE '"tool_call"' END,
+                   X'','[]',CASE WHEN i IN (4097,4100) THEN '{"kind":"room"}' WHEN i=4102 THEN '{}' WHEN i=4103 THEN '{"kind":"automation"}' END,
+                   0,'[]','[]',1 FROM seq;
+            INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,kind,prefix_digest,tool_start,opening_message,fact_id,result_source)
+            SELECT namespace_id,sequence,run,1,'model_observed','',0,0,message,0 FROM agent_recall_messages;"#).unwrap();
+        let positions = |cut: i64, turns: Option<&str>| {
+            let filter = PositionFilter::Transcript {
+                run: Some(RunRows::Folded {
+                    run: RunId::new(),
+                    attempt: None,
+                    anchor_step: None,
+                }),
+                transcript: TranscriptFilter::Chat,
+            };
+            let has_room = db
+                .prepare(ROOM_USER_SQL)
+                .unwrap()
+                .exists(params![1, cut])
+                .unwrap();
+            let mut stmt = db
+                .prepare(&live_positions_sql(true, false, &filter, has_room))
+                .unwrap();
+            let rows = stmt
+                .query_map(
+                    params![
+                        1,
+                        cut,
+                        0,
+                        cut,
+                        0,
+                        32,
+                        "big",
+                        None::<&str>,
+                        None::<i64>,
+                        None::<i64>,
+                        turns
+                    ],
+                    |r| r.get::<_, i64>(1),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            (rows, stmt.get_status(rusqlite::StatementStatus::VmStep))
+        };
+        let (small, steps) = positions(2048, None);
+        let (large, twice_steps) = positions(4096, None);
+        assert_eq!(small, [1]);
+        assert_eq!(large, [1]);
+        assert!(
+            twice_steps < 3 * steps,
+            "doubling the turn took {steps} -> {twice_steps} VM steps"
+        );
+        assert_eq!(positions(4100, None).0, [4099, 1]);
+        assert_eq!(positions(4101, None).0, [4101, 4100, 4099, 1]);
+        assert_eq!(
+            positions(4101, Some(r#"["only"]"#)).0,
+            [4101, 4100, 4099, 4098, 4097, 1]
+        );
+        let hidden_runs = |cut| {
+            db.prepare(&unsealed_room_runs_sql())
+                .unwrap()
+                .query_map(params![1, cut, r#"["room","other"]"#], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(hidden_runs(4102), ["room"]);
+        assert!(hidden_runs(4103).is_empty());
+    }
+
+    #[test]
     fn session_history_hot_queries_use_indexes_without_table_scans() {
         let dir = tempfile::tempdir().unwrap();
         let db = Connection::open(dir.path().join("agent.sqlite")).unwrap();
@@ -3734,6 +3824,12 @@ mod external_steering_index {
             "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
         );
         assert_indexed(
+            "run_stopped_at",
+            crate::session_history::RUN_STOPPED_AT_SQL,
+            params!["r1", 1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
             "final_attempt_at",
             crate::session_history::source_tree::FINAL_ATTEMPT_AT_SQL,
             params!["r1", "owner", "s1", 100i64, 1i64],
@@ -3775,6 +3871,151 @@ mod external_steering_index {
             params![1i64, "r1", 100i64],
             "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
         );
+        assert_indexed(
+            "bot_run_slept_indexed",
+            crate::session_history::source_tree::BOT_RUN_SLEPT_INDEXED_SQL,
+            params!["r1", 100i64, 1i64],
+            "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
+        );
+        assert_indexed(
+            "bot_run_slept_legacy",
+            crate::session_history::source_tree::BOT_RUN_SLEPT_LEGACY_SQL,
+            params!["r1", 100i64, 1i64],
+            "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
+        );
+        assert!(
+            !crate::session_history::source_tree::TRANSCRIPT_CELL_SQL.contains("maka_content_text")
+                && !crate::session_history::source_tree::TRANSCRIPT_CELL_SQL.contains("contents"),
+            "TRANSCRIPT_CELL_SQL must rely on indexed transcript_visible metadata without decompressing Cell BLOBs"
+        );
+        let cell_plan = explain(
+            &format!(
+                "SELECT d.sequence, d.ordinal, h.fact_id
+                 FROM agent_recall_messages d INDEXED BY agent_recall_turn
+                 JOIN agent_session_history h
+                   ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+                 WHERE d.namespace_id=?1 AND d.turn=?2 AND d.sequence<=?3 AND d.run=?4
+                   AND d.transcript_visible=1{}
+                 ORDER BY d.sequence ASC, d.ordinal ASC LIMIT 1",
+                crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
+            ),
+            params![1i64, "t1", 100i64, "r1"],
+        );
+        assert!(
+            !cell_plan
+                .iter()
+                .any(|d| d.contains("agent_facts") || d.contains("contents")),
+            "completed bot cell summary query must not read agent_facts or contents BLOBs: {cell_plan:?}"
+        );
+        assert!(
+            !crate::session_history::source_tree::COMPLETED_WORK_AGGREGATE_SQL
+                .contains("maka_content_text")
+                && !crate::session_history::source_tree::COMPLETED_WORK_AGGREGATE_SQL
+                    .contains("contents"),
+            "COMPLETED_WORK_AGGREGATE_SQL must stay pure metadata with zero BLOB decompression"
+        );
+        let aggregate_plan = explain(
+            crate::session_history::source_tree::COMPLETED_WORK_AGGREGATE_SQL,
+            params![1i64, "t1", 100i64, "r1", "a1"],
+        );
+        assert!(
+            !aggregate_plan.iter().any(|d| d.contains("SCALAR SUBQUERY")
+                || d.contains("agent_facts")
+                || d.contains("contents")
+                || d.starts_with("SCAN agent_session_history")
+                || d.starts_with("SCAN h")),
+            "ordinary completed-work aggregate must not run correlated scalar subqueries or read BLOBs: {aggregate_plan:?}"
+        );
+        let phase_plan = explain(
+            crate::session_history::source_tree::BOT_TURN_ASSISTANT_PHASE_SQL,
+            params![1i64, "t1", 100i64, "r1", "a1"],
+        );
+        assert!(
+            !phase_plan.iter().any(|d| d.contains("SCALAR SUBQUERY")
+                || d.starts_with("SCAN agent_session_history")
+                || d.starts_with("SCAN h")),
+            "bot assistant commentary check must be a single-pass indexed join without correlated subqueries: {phase_plan:?}"
+        );
+        use crate::session_history::source_tree::{
+            PositionFilter, ROOM_USER_SQL, RunRows, TranscriptFilter, live_positions_sql,
+            unsealed_room_runs_sql,
+        };
+        let check_plan = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
+            let plan = explain(sql, args);
+            assert!(
+                !plan.iter().any(|d| d.contains("CORRELATED")
+                    || (d.starts_with("SCAN ") && !d.contains("json_each"))
+                    || d.contains("agent_facts")
+                    || d.contains("contents")),
+                "history positions must not rescan turns or read BLOBs: {plan:?}"
+            );
+            plan
+        };
+        let meta = check_plan(crate::recall::index::INSERT_META_SQL, params![1, 0]);
+        assert!(
+            meta.iter()
+                .any(|d| d.contains("COVERING INDEX agent_recall_turn"))
+                && !meta.iter().any(|d| d.contains("TEMP B-TREE")),
+            "{meta:?}"
+        );
+        let probe = check_plan(ROOM_USER_SQL, params![1, 100]);
+        assert!(
+            probe
+                .iter()
+                .any(|d| d.contains("agent_recall_user_origin") && d.contains("sequence<?")),
+            "{probe:?}"
+        );
+        check_plan(&unsealed_room_runs_sql(), params![1, 100, r#"["room"]"#]);
+        check_plan(
+            &crate::recall::landmark_prompts_sql(),
+            params![1, 100, 0, "[]", "s"],
+        );
+        check_plan(&crate::recall::landmark_tail_sql(), params![1, 100, 0, "t"]);
+        let folded = RunRows::Folded {
+            run: RunId::new(),
+            attempt: None,
+            anchor_step: None,
+        };
+        for run in [
+            None,
+            Some(folded),
+            Some(RunRows::Only {
+                run: RunId::new(),
+                start: None,
+            }),
+        ] {
+            for (has_room, turns) in [(false, None), (true, None), (true, Some(r#"["t1"]"#))] {
+                let filter = PositionFilter::Transcript {
+                    run,
+                    transcript: if turns.is_some() {
+                        TranscriptFilter::BotChat {
+                            send_user_turns: ["t1".to_string()].into(),
+                        }
+                    } else {
+                        TranscriptFilter::Chat
+                    },
+                };
+                let plan = check_plan(
+                    &live_positions_sql(true, false, &filter, has_room),
+                    params![
+                        1,
+                        100,
+                        0,
+                        100,
+                        0,
+                        32,
+                        run.map(|_| "r1"),
+                        None::<&str>,
+                        None::<i64>,
+                        None::<i64>,
+                        turns
+                    ],
+                );
+                if !has_room {
+                    assert!(!plan.iter().any(|d| d.contains("SUBQUERY")), "{plan:?}");
+                }
+            }
+        }
 
         // Verify PRAGMA foreign_keys = ON DELETE FROM agent_run_specs checks
         // agent_session_history(run) via index rather than scanning the table.

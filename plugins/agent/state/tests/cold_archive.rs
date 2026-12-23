@@ -18,212 +18,35 @@
  */
 
 use maka_agent_facts::{
-    accounting::ModelEvidence,
-    composition::{CompositionSurface, RequestComposition},
+    composition::CompositionSurface,
     configuration::policy::StorageLifecyclePolicy,
-    context::ModelPurpose,
-    durable::{
-        BackendSpec, Budget, ContentRef, Fact, RequestSpec, RunId, RunOrigin, RunOwner, RunSpec,
-        SCHEMA_VERSION, StepId, Terminal, Trigger, UnixMillis,
-    },
-    execution::{CollaborationMode, ModelBinding},
-    input::{DeliveredMessage, MessageInput, RunInput},
-    language::Language,
-    message::{MessageDisposition, Placement, RootSourceMessage},
+    durable::{Fact, RunId, SCHEMA_VERSION, StepId, Terminal, UnixMillis},
 };
 use maka_agent_state::{
-    Admission, Change, ContentBlob, DriverClaim, DriverDomain, Head, Store,
+    Change, ContentBlob, DriverClaim, Head,
     cold_archive::{apply_storage_lifecycle, is_archived_sync},
     session_history::SessionHistory,
 };
-use maka_event_log::{
-    RootStore,
-    connection::Query,
-    root::{RootNamespaces, RootOwner},
-};
+use maka_event_log::{connection::Query, root::RootOwner};
 use rusqlite::Connection;
 use serde_json::json;
-use std::sync::Arc;
 use uuid::Uuid;
+
+#[allow(
+    dead_code,
+    reason = "the shared corpus emits differential probes as well as archive fixtures"
+)]
+#[path = "support/recall_corpus.rs"]
+mod recall_corpus;
+use recall_corpus::{Fixture, open_root, root_namespaces, step_spec};
 
 const MS_PER_DAY: u64 = 86_400_000;
 
-struct Fixture {
-    _temp: tempfile::TempDir,
-    root: Arc<RootStore>,
-    store: Store,
-    owner: RunOwner,
-    empty: ContentBlob,
-}
-
 impl Fixture {
-    async fn open() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path();
-        let root_owner = RootOwner::create(
-            &base.join("root"),
-            &RootNamespaces {
-                ownership: base.join("owners"),
-                control: base.join("control"),
-            },
-        )
-        .unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(maka_agent_state::MIGRATIONS)
-            .copied()
-            .collect();
-        let root = Arc::new(
-            RootStore::open(Arc::new(root_owner), &catalog)
-                .await
-                .unwrap(),
-        );
-        let data = root.data_writer().unwrap();
-        let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
-        let owner: RunOwner = serde_json::from_value(
-            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
-        )
-        .unwrap();
-        Self {
-            _temp: temp,
-            root,
-            store,
-            owner,
-            empty: ContentBlob::json(&json!({})).unwrap(),
-        }
-    }
-
-    fn spec(&self, session: &str, input: ContentRef) -> RunSpec {
-        let blob = self.empty.reference().clone();
-        RunSpec {
-            schema_version: SCHEMA_VERSION,
-            session_id: session.into(),
-            owner: self.owner.clone(),
-            turn_id: Uuid::new_v4().to_string(),
-            origin: RunOrigin::Local,
-            trigger: Trigger::Message {
-                message_id: format!("m-{}", Uuid::new_v4()),
-            },
-            workspace: "/tmp".into(),
-            permission_basis: maka_sandbox::workspace::PermissionBasis {
-                boundary_revision: 1,
-                binding: maka_sandbox::workspace::BindingStamp {
-                    id: Uuid::new_v4(),
-                    permission_epoch: 1,
-                },
-            },
-            permission_ceiling: maka_sandbox::Permissions {
-                sandbox: maka_sandbox::Sandbox::Disabled,
-                approval: maka_sandbox::Approval::Never,
-            },
-            host_capabilities: Default::default(),
-            network_approval_ceiling: None,
-            filesystem_approval_ceiling: None,
-            backend: BackendSpec::Model {
-                binding: binding(),
-                descriptor: blob.clone(),
-            },
-            collaboration: CollaborationMode::Agent,
-            language: Language::EN,
-            tool_discovery: false,
-            allowed_tools: None,
-            mcp_revision: None,
-            compaction_prompt: None,
-            memory_projection: None,
-            memory_admission: Default::default(),
-            automatic_memory_epoch: None,
-            system_prompt: blob.clone(),
-            tool_selection: blob,
-            input,
-            budget: Budget {
-                tokens: None,
-                retries: 2,
-                deadline: None,
-            },
-            budget_basis: None,
-        }
-    }
-
     async fn admit_at(&self, session: &str, at_ms: u64) -> (RunId, Head, DriverClaim) {
-        let input_text = MessageInput::from(format!("hello-{session}-{at_ms}"));
-        let msg = RootSourceMessage {
-            message: DeliveredMessage {
-                message_id: format!("m-{}", Uuid::new_v4()),
-                submitted_content_digest: input_text.content_digest().unwrap(),
-                content: input_text.clone(),
-                origin: None,
-            },
-            unprepared_content: input_text,
-            submitted_placement: Placement::CurrentTurn,
-            disposition: MessageDisposition::Steering,
-            submitted_intent: None,
-            from_channel: false,
-        };
-        let input = ContentBlob::json(&RunInput::Message {
-            content: msg.message.content.clone(),
-            request_fingerprint: None,
-            source_messages: vec![msg],
-        })
-        .unwrap();
-        let spec = self.spec(session, input.reference().clone());
-        let run = RunId::new();
-        let head = self
-            .store
-            .admit(Admission::with_identity(
-                run,
-                spec,
-                UnixMillis(at_ms as i64),
-                vec![input, self.empty.clone()],
-            ))
-            .await
-            .unwrap()
-            .head;
-        let claim = self.store.claim(run).await.unwrap();
-        (run, head, claim)
-    }
-}
-
-fn binding() -> ModelBinding {
-    ModelBinding {
-        host_root_id: None,
-        connection_id: "conn-1".into(),
-        connection_slug: "fixture".into(),
-        model: "fixture".into(),
-    }
-}
-
-fn step_spec(step: StepId, surface: ContentRef, blob: ContentRef) -> RequestSpec {
-    RequestSpec {
-        schema_version: SCHEMA_VERSION,
-        step,
-        composition: RequestComposition {
-            surface,
-            dynamic_context: Vec::new(),
-            tool_catalog_digest: blob.digest.clone(),
-            provider_options: None,
-            max_output_tokens: None,
-        },
-        summary_repair_of: None,
-        compaction_recovery: None,
-        source_capture: blob.clone(),
-        source_digest: blob.digest.clone(),
-        effective_source_digest: blob.digest.clone(),
-        provenance: blob.clone(),
-        tool_contracts: None,
-        projection: None,
-        adjudications: Vec::new(),
-        steering: Vec::new(),
-        request: blob.clone(),
-        protocol: "maka.agent.native.model/v1".into(),
-        protocol_version: 1,
-        recovery_contract: blob.clone(),
-        request_contents: vec![blob],
-        accounting: ModelEvidence {
-            binding: binding(),
-            model_id: "fixture".into(),
-            purpose: ModelPurpose::Main,
-            quote: None,
-        },
+        let turn = Uuid::new_v4().to_string();
+        let prompt = format!("hello-{session}-{at_ms}");
+        self.admit_turn(session, &turn, &prompt, at_ms, None).await
     }
 }
 
@@ -617,7 +440,7 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
     let run_str = run.to_string();
 
     // Seed agent_recall_messages with conversation rows + heavy tool_result/tool_call/internal rows
-    // and pack them into agent_recall_blocks + agent_recall_terms.
+    // and pack them into agent_recall_blocks.
     struct SeedRecall {
         owner_json: String,
         session: String,
@@ -635,6 +458,21 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
                 "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
                 rusqlite::params![self.owner_json, self.session],
                 |r| r.get(0),
+            )?;
+            let (sequence, digest): (i64, String) = c.query_row(
+                "SELECT sequence, prefix_digest FROM agent_session_history
+                 WHERE namespace_id=? ORDER BY sequence DESC LIMIT 1",
+                [ns_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        maka_agent_state::session_history::decode_prefix_digest(r.get_ref(1)?)?,
+                    ))
+                },
+            )?;
+            c.execute(
+                "INSERT INTO agent_recall_heads(owner,session,sequence,digest) VALUES(?,?,?,?)",
+                rusqlite::params![self.owner_json, self.session, sequence, digest],
             )?;
             let rows = [
                 (1i64, 0i64, r#""user""#, 0i64, "needle_user_question_alpha"),
@@ -664,11 +502,15 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
                         internal,
                     ],
                 )?;
-                let id = c.last_insert_rowid();
-                c.execute(
-                    "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
-                    rusqlite::params![-id, body],
-                )?;
+                if role == r#""tool_call""# || role == r#""tool_result""# {
+                    let id = c.last_insert_rowid();
+                    c.execute("INSERT INTO agent_recall_meta(id,ns_id,turn_seq,at,flags) VALUES(?,?,1,?,?)",
+                        rusqlite::params![id,ns_id,self.t0,if role==r#""tool_call""# {1}else{2}])?;
+                    c.execute(
+                        "INSERT INTO agent_recall_word_terms(rowid,words) VALUES(?,?)",
+                        rusqlite::params![id, body],
+                    )?;
+                }
             }
             Ok(maka_event_log::writeback::Prepared {
                 value: ns_id,
@@ -733,19 +575,19 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
             )?;
             assert_eq!(block_count, 1);
 
-            // Check FTS5: surviving conversation block must have postings, old loose negative rowids must be gone.
-            let loose_fts: i64 = c.query_row(
-                "SELECT COUNT(*) FROM agent_recall_terms WHERE rowid < 0",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(loose_fts, 0);
-            let block_fts: i64 = c.query_row(
-                "SELECT COUNT(*) FROM agent_recall_terms WHERE rowid > 0",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(block_fts, 1);
+            for table in ["agent_recall_word_terms", "agent_recall_conv_grams"] {
+                let keys: Vec<i64> = c
+                    .prepare(&format!("SELECT rowid FROM {table} ORDER BY rowid"))?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let survivors: Vec<i64> = c
+                    .prepare(
+                        "SELECT id FROM agent_recall_messages WHERE namespace_id=? ORDER BY id",
+                    )?
+                    .query_map([self.0], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(keys, survivors);
+            }
             Ok(())
         }
     }
@@ -1340,11 +1182,6 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
                     fields.as_bytes(),
                 ],
             )?;
-            let msg_id = c.last_insert_rowid();
-            c.execute(
-                "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
-                rusqlite::params![-msg_id, body],
-            )?;
             c.execute(
                 r#"INSERT INTO agent_recall_messages(
                      namespace_id, sequence, ordinal, run, turn, message, at, role,
@@ -1361,11 +1198,6 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
                     23i64,
                     br#"[{"field":"body","start":0,"end":23,"internal":false}]"#.as_slice(),
                 ],
-            )?;
-            let tool_msg_id = c.last_insert_rowid();
-            c.execute(
-                "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
-                rusqlite::params![-tool_msg_id, "pruned_tool_noise_zebra"],
             )?;
             c.execute(
                 "INSERT OR IGNORE INTO agent_catalog_messages(owner, session, sequence, message, at, preview)
@@ -1439,6 +1271,7 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
                 until: None,
                 exclude: None,
                 limit: Some(10),
+                tool_before: None,
                 transcript_only: true,
             },
             0,
@@ -1872,6 +1705,15 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
     let data = fx.root.data_writer().unwrap();
     let session = "ma_test_unknown_tool_outcome_search";
     let t0 = 1_700_000_000_000u64;
+    fx.root
+        .create_session(
+            session,
+            "fp-unknown",
+            &json!({"title":"Unknown","labels":[],"pinned":false}),
+            t0,
+        )
+        .await
+        .unwrap();
     let (run, head, claim) = fx.admit_at(session, t0).await;
 
     let step = StepId::new();
@@ -1891,7 +1733,10 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
     let provider_unknown_blob =
         ContentBlob::json(&AcceptedToolResult::ProviderOutcomeUnknown).unwrap();
     let outcome_unknown_blob = ContentBlob::json(&AcceptedToolResult::OutcomeUnknown {
-        diagnostic: "tool-timeout-8027".into(),
+        diagnostic: format!(
+            "tool-timeout-8027 content_packs parseXMLReader #8316 性能优化 {}",
+            "hello ".repeat(10240)
+        ),
     })
     .unwrap();
     let local_unknown_blob = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
@@ -2063,6 +1908,54 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
         .await
         .unwrap();
 
+    let recall =
+        maka_agent_state::recall::RecallStore::new(data.clone(), fx.owner.clone(), "ma_".into())
+            .unwrap();
+    for term in [
+        "content_packs",
+        "packs",
+        "parse",
+        "XML",
+        "reader",
+        "#8316",
+        "8316",
+        "能优",
+        "hello",
+        "nt_pa",
+        "优",
+    ] {
+        let batch = recall
+            .search(
+                maka_agent_state::recall::SearchQuery {
+                    terms: vec![term.into()],
+                    session_id: None,
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: Some(1),
+                    transcript_only: false,
+                    tool_before: None,
+                },
+                0,
+                0,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert!(batch.gaps.is_empty(), "{:?}", batch.gaps);
+        if matches!(term, "nt_pa" | "优") {
+            assert!(batch.hits.is_empty(), "{term}");
+        } else {
+            assert_eq!(batch.hits.len(), 1, "{term}");
+            let hit = &batch.hits[0];
+            if term == "hello" {
+                assert_eq!(hit.anchor.role, maka_agent_state::recall::Role::User);
+            } else {
+                assert_eq!(hit.anchor.role, maka_agent_state::recall::Role::ToolResult);
+                assert!(hit.score > 0.0 && hit.score < 0.55);
+            }
+        }
+    }
     let history = SessionHistory::new(data, fx.owner.clone(), session.into());
     let cut = history.capture().await.unwrap();
     let stop = tokio_util::sync::CancellationToken::new();
@@ -2104,4 +1997,632 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
         assert_eq!(live_hits.matches[0].field, snap_hits.matches[0].field);
     }
     let _ = run;
+}
+
+#[tokio::test]
+async fn v107_repairs_hot_and_frozen_recall_without_reviving_slimmed_traces() {
+    use maka_agent_state::{
+        cold_archive::{FreezeOutcome, PruneOutcome, freeze_session, prune_archive_traces},
+        recall::{ContextWindow, ExcludedTail, Hit, RecallStore, SearchQuery, backfill_step},
+    };
+    use recall_corpus::{Corpus, model_turn};
+    use rusqlite::params;
+    use tokio_util::sync::CancellationToken;
+
+    async fn hits(recall: &RecallStore, term: &str, exclude: Option<ExcludedTail>) -> Vec<Hit> {
+        let query = SearchQuery {
+            terms: vec![term.into()],
+            session_id: None,
+            since: None,
+            until: None,
+            exclude,
+            limit: None,
+            transcript_only: false,
+            tool_before: None,
+        };
+        let batch = recall
+            .search(query, 1, 1, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(batch.gaps.is_empty(), "{term}: {:?}", batch.gaps);
+        batch.hits
+    }
+
+    let fx = Fixture::open().await;
+    let data = fx.root.data_writer().unwrap();
+    let owner = serde_json::to_string(&fx.owner).unwrap();
+    let at = 1_700_000_000_000;
+    let [hot, frozen, lagging, slimmed, chat] = [
+        "v107-hot",
+        "v107-frozen",
+        "v107-lagging",
+        "v107-slimmed",
+        "v107-thinking",
+    ];
+    let db = fx
+        ._temp
+        .path()
+        .join("root")
+        .join(maka_event_log::root::ROOT_DATABASE);
+    let fixture_recall = RecallStore::new(data.clone(), fx.owner.clone(), "v107-".into()).unwrap();
+    let mut dirty = Vec::new();
+    let mut frozen_probe = None;
+    let mut lagging_completed = None;
+    for (seed, session) in [3, 6, 0, 2, 1]
+        .into_iter()
+        .zip([frozen, lagging, hot, slimmed, chat])
+    {
+        fx.root
+            .create_session(
+                session,
+                session,
+                &json!({"title":session,"labels":[],"pinned":false}),
+                at,
+            )
+            .await
+            .unwrap();
+        let (run, head, claim) = fx.admit_at(session, at).await;
+        let Corpus {
+            turn,
+            contents,
+            receipt,
+            evidenced,
+            host_return,
+            completed,
+        } = model_turn(run, at, seed, fx.empty.reference());
+        if session == lagging {
+            lagging_completed = completed;
+        }
+        let mut changes = turn.changes;
+        if session == chat {
+            use maka_agent_facts::model::ModelPart;
+            changes.retain(|c| {
+                matches!(
+                    c.fact,
+                    Fact::StepPrepared { .. }
+                        | Fact::ModelAttemptPrepared { .. }
+                        | Fact::ModelAttemptAdmitted { .. }
+                        | Fact::ModelClosed { .. }
+                        | Fact::ModelCleanupObserved { .. }
+                        | Fact::ModelObserved {
+                            part: ModelPart::Text { .. },
+                            ..
+                        }
+                )
+            });
+        }
+        changes.push(Change::new(
+            Fact::RunTerminated {
+                terminal: Terminal::Failed,
+                diagnostic: None,
+            },
+            UnixMillis((at + 90) as i64),
+        ));
+        fx.store
+            .append(&claim, head, changes, contents)
+            .await
+            .unwrap();
+        if session == hot || session == slimmed {
+            for i in 0..12 {
+                let turn_at = at + 100 + i;
+                let (_, head, claim) = fx.admit_at(session, turn_at).await;
+                fx.store
+                    .append(
+                        &claim,
+                        head,
+                        vec![Change::new(
+                            Fact::RunTerminated {
+                                terminal: Terminal::Completed,
+                                diagnostic: None,
+                            },
+                            UnixMillis((turn_at + 1) as i64),
+                        )],
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        if session == frozen {
+            let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+            let cut = history.capture().await.unwrap();
+            let sequence = history
+                .fact_sequence(&cut, run, host_return)
+                .await
+                .unwrap()
+                .unwrap();
+            frozen_probe = Some((sequence, completed.unwrap()));
+        }
+        if session == chat {
+            let c = Connection::open(&db).unwrap();
+            let lagging: bool = c.query_row(
+                "SELECT COALESCE((SELECT sequence FROM agent_recall_heads WHERE owner=?1 AND session=?2),0)
+                    < (SELECT MAX(h.sequence) FROM agent_session_history h JOIN agent_namespaces n
+                       ON n.id=h.namespace_id WHERE n.owner=?1 AND n.session=?2)",
+                params![owner, chat], |r| r.get(0),
+            ).unwrap();
+            assert!(
+                lagging,
+                "thinking-only fixture must freeze before its first Recall read"
+            );
+            drop(c);
+            assert!(matches!(
+                freeze_session(&data, owner.clone(), chat.into(), at + 40 * MS_PER_DAY)
+                    .await
+                    .unwrap(),
+                FreezeOutcome::Frozen { .. }
+            ));
+            assert!(
+                hits(&fixture_recall, "model-thought-1", None)
+                    .await
+                    .is_empty()
+            );
+            assert!(is_archived_sync(&Connection::open(&db).unwrap(), &owner, chat).unwrap());
+            continue;
+        }
+        let term = if seed == 2 {
+            "business-view-2".into()
+        } else {
+            format!("operation-view-{seed}")
+        };
+        assert_eq!(
+            hits(&fixture_recall, &term, None).await.len(),
+            1,
+            "{session}"
+        );
+        if session != hot {
+            assert!(matches!(
+                freeze_session(&data, owner.clone(), session.into(), at + 40 * MS_PER_DAY)
+                    .await
+                    .unwrap(),
+                FreezeOutcome::Frozen { .. }
+            ));
+        }
+        if session != slimmed && session != lagging {
+            dirty.push((session, receipt, evidenced));
+        }
+    }
+    assert!(matches!(
+        prune_archive_traces(&data, owner.clone(), slimmed.into())
+            .await
+            .unwrap(),
+        PruneOutcome::Pruned { .. }
+    ));
+    let recent = "v107-recent";
+    fx.root
+        .create_session(
+            recent,
+            recent,
+            &json!({"title":recent,"labels":[],"pinned":false}),
+            at + 200,
+        )
+        .await
+        .unwrap();
+    let exec_desc = recall_corpus::blob(&json!({
+        "protocol":"maka.native-executor-task",
+        "source":{"executor_id":"external","package_id":"maka.agent.agent","entry_id":"external","activation":"recent"},
+        "payload":{}
+    }));
+    let exec_backend = serde_json::from_value(json!({
+        "kind":"executor", "selection":{"executor":"external","settings":{}}, "descriptor":fx.empty.reference()
+    }))
+    .unwrap();
+    let (_, recent_head, recent_claim) = fx
+        .admit_turn(
+            recent,
+            "recent-turn",
+            "recent-prompt",
+            at + 200,
+            Some(exec_backend),
+        )
+        .await;
+    let recent_task = maka_agent_facts::durable::ExternalTaskId::new();
+    let recent_head = fx
+        .store
+        .append(
+            &recent_claim,
+            recent_head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task: recent_task,
+                        descriptor: exec_desc.reference().clone(),
+                        live_workspace: true,
+                    },
+                    UnixMillis((at + 201) as i64),
+                ),
+                Change::new(
+                    Fact::ExternalTaskAdmitted { task: recent_task },
+                    UnixMillis((at + 202) as i64),
+                ),
+            ],
+            vec![exec_desc],
+        )
+        .await
+        .unwrap()
+        .head;
+    let recent_tools: Vec<_> = (0..2_060_u64)
+        .map(|i| {
+            Change::new(
+                Fact::ExternalTaskObserved {
+                    task: recent_task,
+                    index: i,
+                    output: maka_agent_facts::executor::Output::ToolResult {
+                        tool_call_id: format!("recent-tool-{i}"),
+                        text: "operation-view-recent".into(),
+                        is_error: false,
+                        details: None,
+                    },
+                    model_time_ms: None,
+                },
+                UnixMillis((at + 203 + i) as i64),
+            )
+        })
+        .collect();
+    fx.store
+        .append(&recent_claim, recent_head, recent_tools, vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        hits(&fixture_recall, "operation-view-recent", None)
+            .await
+            .len(),
+        1
+    );
+    let (earlier, active_evidence) = frozen_probe.unwrap();
+    drop(fixture_recall);
+    drop(data);
+    let Fixture {
+        _temp,
+        root,
+        store,
+        owner: run_owner,
+        ..
+    } = fx;
+    drop(store);
+    root.shutdown().await.unwrap();
+    drop(root);
+    let base = _temp.path();
+    let path = base.join("root");
+    let archive = |c: &Connection, session| -> (Vec<u8>, i64, i64, bool) {
+        c.query_row("SELECT payload,archived_at_ms,last_activity_ms,recall_slimmed FROM agent_session_archives WHERE session=?",
+            [session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+    };
+    let unreferenced = |c: &Connection| -> i64 {
+        c.query_row("SELECT count(*) FROM contents c WHERE NOT EXISTS (SELECT 1 FROM content_references r WHERE r.content_id=c.id)", [], |r| r.get(0)).unwrap()
+    };
+    let trace_count = |c: &Connection| -> i64 {
+        c.query_row(r#"SELECT count(*) FROM agent_recall_messages d JOIN agent_namespaces n ON n.id=d.namespace_id
+            WHERE n.session=? AND (d.internal=1 OR d.role IN ('"tool_result"','"tool_call"'))"#, [slimmed], |r| r.get(0)).unwrap()
+    };
+    let thinking_block = |c: &Connection| -> i64 {
+        c.query_row(
+            r#"SELECT d.block_id FROM agent_recall_messages d JOIN agent_namespaces n ON n.id=d.namespace_id
+                WHERE n.session=? AND d.role='"assistant"' AND d.internal=1"#,
+            [chat], |r| r.get(0),
+        ).unwrap()
+    };
+    let (old_frozen, old_lagging, old_slimmed, old_unreferenced) = {
+        let c = Connection::open(&db).unwrap();
+        maka_event_log::content::register_sql_functions(&c).unwrap();
+        for configure in maka_agent_state::MIGRATIONS
+            .iter()
+            .filter_map(|m| m.configure)
+        {
+            configure(&c).unwrap();
+        }
+        c.execute("DELETE FROM pending_content_releases", [])
+            .unwrap();
+        for (session, receipt, evidenced) in dirty {
+            let winner = evidenced.last().unwrap().to_string();
+            let raw = receipt.to_string();
+            let fields =
+                json!([{"field":"result","start":0,"end":raw.len(),"internal":false}]).to_string();
+            let row: i64 = c.query_row(
+                "UPDATE agent_recall_messages SET block_id=NULL,block_slot=NULL,body=?2,body_encoding=0,
+                  body_bytes=?3,fields_json=?4,fields_encoding=0,internal=0 WHERE message=?1 RETURNING id",
+                params![winner, raw.as_bytes(), raw.len(), fields.as_bytes()], |r| r.get(0)).unwrap();
+            c.execute("DELETE FROM agent_recall_word_terms WHERE rowid=?", [row])
+                .unwrap();
+            c.execute("INSERT INTO agent_recall_word_terms(rowid,words) VALUES(?, 'state domain statedomain')", [row]).unwrap();
+            if session == hot {
+                for fact in evidenced {
+                    c.execute(
+                        "INSERT INTO agent_recall_legacy_evidenced(fact_id) VALUES(?)",
+                        [fact.to_string()],
+                    )
+                    .unwrap();
+                }
+            } else {
+                let evidence = json!({"kind":"conversation","reference":{"factId":active_evidence,"sessionId":session}}).to_string();
+                c.execute("INSERT INTO agent_memories(namespace,scope,id,revision,assertion,mode,state,created_at,modified_at)
+                    VALUES(?,'global','upgrade-fixture',1,1,'auto_recall','active',?,?2)", params![owner,at]).unwrap();
+                c.execute("INSERT INTO agent_memory_versions(namespace,scope,id,revision,body,source,digest,disposition)
+                    VALUES(?,'global','upgrade-fixture',1,'fixture',?,'fixture','current')", params![owner,evidence]).unwrap();
+                c.execute("INSERT INTO agent_memory_evidence(namespace,scope,id,assertion,source,source_key)
+                    VALUES(?,'global','upgrade-fixture',1,?,?2)", params![owner,evidence]).unwrap();
+            }
+        }
+        c.execute_batch(
+            "DELETE FROM agent_recall_messages WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE session='v107-lagging');
+            DELETE FROM agent_recall_blocks WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE session='v107-lagging');
+            DELETE FROM agent_recall_heads WHERE session='v107-lagging';
+            DELETE FROM pending_content_releases;
+            CREATE VIRTUAL TABLE agent_recall_terms USING fts5(grams,tokenize='ascii',detail=none,content='',contentless_delete=1);
+            INSERT INTO agent_recall_backfill SELECT 0,MAX(id),0,(SELECT MAX(id) FROM agent_recall_messages) FROM agent_recall_blocks;
+            UPDATE agent_recall_meta SET flags=flags & ~48;
+            DROP TRIGGER agent_recall_meta_stage;
+            DROP TABLE agent_recall_tool_stages;
+            DROP TABLE agent_recall_stage_backfill;
+            DROP TABLE agent_recall_block_repack;
+            DROP INDEX agent_recall_user_origin;
+            DELETE FROM _sqlx_migrations WHERE version IN (107, 108, 112);",
+        )
+        .unwrap();
+        assert_eq!(trace_count(&c), 0);
+        (
+            archive(&c, frozen),
+            archive(&c, lagging),
+            archive(&c, slimmed),
+            unreferenced(&c),
+        )
+    };
+    assert!(old_frozen.0.starts_with(b"MKSA") && !old_frozen.3 && old_slimmed.3);
+
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TEMP TRIGGER reject_frozen_recall BEFORE DELETE ON agent_recall_messages
+             WHEN OLD.namespace_id=(SELECT id FROM agent_namespaces WHERE session='v107-frozen')
+             BEGIN SELECT RAISE(ABORT, 'fixture rejects frozen Recall rebuild'); END;",
+        )
+        .unwrap();
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS)
+            .copied()
+            .collect();
+        let before: i64 = c
+            .query_row("SELECT COUNT(*) FROM agent_recall_word_terms WHERE agent_recall_word_terms MATCH 'statedomain'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, 2);
+        maka_event_log::migration::run(&c, &catalog).unwrap();
+        assert_eq!(
+            c.query_row("SELECT MAX(version) FROM _sqlx_migrations", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            112
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN (107,108,112) AND success",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
+        assert!(
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_recall_stage_backfill)",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert!(
+            !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_recall_tool_stages)",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            c.query_row("SELECT COUNT(*) FROM agent_recall_word_terms WHERE agent_recall_word_terms MATCH 'statedomain'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            before
+        );
+        assert_eq!(archive(&c, frozen), old_frozen);
+    }
+
+    let root_owner = RootOwner::open_existing(&path, &root_namespaces(base)).unwrap();
+    let root = open_root(root_owner.into(), i64::MAX).await;
+    let data = root.data_writer().unwrap();
+    let c = Connection::open(&db).unwrap();
+    let dialog_rows = |session| -> Vec<(i64, i64)> {
+        c.prepare(r#"SELECT d.id,d.block_id FROM agent_recall_messages d JOIN agent_namespaces n ON n.id=d.namespace_id
+                   WHERE n.session=? AND d.internal=0 AND d.role IN ('"user"','"assistant"','"failure"')
+                   ORDER BY d.id"#).unwrap()
+            .query_map([session], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let tool_rows = |session| -> std::collections::BTreeMap<(i64, i64), i64> {
+        c.prepare(r#"SELECT d.sequence,d.ordinal,d.id FROM agent_recall_messages d JOIN agent_namespaces n ON n.id=d.namespace_id
+                   WHERE n.session=? AND d.role IN ('"tool_call"','"tool_result"') ORDER BY d.id"#).unwrap()
+            .query_map([session], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let blocks = |rows: &[(i64, i64)]| {
+        rows.iter()
+            .map(|&(_, block)| block)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    while c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_recall_backfill)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    {
+        assert!(backfill_step(&data).await.unwrap());
+    }
+    let old_thinking_block = thinking_block(&c);
+    let compact_hot = dialog_rows(hot);
+    let (hot_tools, frozen_tools) = (tool_rows(hot), tool_rows(frozen));
+    assert!(compact_hot.len() >= 12);
+    assert_eq!(
+        blocks(&compact_hot).len(),
+        1,
+        "0106 packs short dialog runs together"
+    );
+    while backfill_step(&data).await.unwrap() {}
+    assert_eq!(dialog_rows(hot), compact_hot);
+    for (session, before) in [(hot, &hot_tools), (frozen, &frozen_tools)] {
+        assert!(!before.is_empty());
+        for (position, id) in tool_rows(session) {
+            if let Some(old_id) = before.get(&position) {
+                assert_eq!(*old_id, id, "tool row moved in {session} at {position:?}");
+            }
+        }
+    }
+    assert!(
+        tool_rows(frozen).values().max() < tool_rows(hot).values().min(),
+        "older Tier-1 frozen tool rowids must remain below newer hot tool rowids"
+    );
+    let recall = RecallStore::new(data, run_owner, "v107-".into()).unwrap();
+    let winners = hits(&recall, "operation-view", None).await;
+    let sessions = winners
+        .iter()
+        .map(|hit| hit.cut.session.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        sessions,
+        [hot, recent, frozen, lagging].into_iter().collect()
+    );
+    let frozen_hit = winners
+        .iter()
+        .find(|hit| hit.cut.session == frozen)
+        .unwrap();
+    let excluded = ExcludedTail {
+        session_id: frozen.into(),
+        turn_id: frozen_hit.anchor.turn_id.clone(),
+        covered_through: earlier,
+    };
+    for (term, tail, count) in [
+        ("host-view-3", Some(excluded), 1),
+        ("host-view-3", None, 0),
+        ("child-rejected-probe", None, 3),
+        ("stateDomain", None, 0),
+        ("vm_bound", None, 0),
+        ("business-view-2", None, 0),
+    ] {
+        assert_eq!(hits(&recall, term, tail).await.len(), count, "{term}");
+    }
+    {
+        let c = Connection::open(&db).unwrap();
+        assert_eq!(
+            thinking_block(&c),
+            old_thinking_block,
+            "v107 rebuilt a thinking-only archive"
+        );
+        assert_eq!(archive(&c, frozen), old_frozen);
+        assert_eq!(archive(&c, lagging), old_lagging);
+        assert_eq!(archive(&c, slimmed), old_slimmed);
+        assert_eq!(unreferenced(&c), old_unreferenced);
+        assert_eq!(trace_count(&c), 0);
+        let (reference, bytes): (Option<i64>, usize) = c
+            .query_row(
+                "SELECT body_ref_sequence, body_bytes FROM agent_recall_messages WHERE fact_id=?",
+                [active_evidence.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reference, None);
+        assert_eq!(bytes, "cell-completed-probe".len());
+        let pruned_cell: bool = c
+            .query_row(
+                "SELECT d.body_bytes=0 AND st.superseded_from_sequence<=d.body_ref_sequence
+                 AND st.superseded_until_sequence IS NULL
+             FROM agent_recall_messages d JOIN agent_recall_tool_stages st ON st.id=d.id
+             WHERE d.fact_id=?",
+                [lagging_completed.unwrap().to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(pruned_cell);
+    }
+    let mut query = SearchQuery {
+        terms: vec!["operation-view".into()],
+        session_id: None,
+        since: None,
+        until: None,
+        exclude: None,
+        limit: Some(16),
+        transcript_only: false,
+        tool_before: None,
+    };
+    let first = recall
+        .search(query.clone(), 0, 0, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        first.hits.iter().any(|hit| hit.cut.session == recent),
+        "{:?}",
+        first.hits
+    );
+    assert!(first.hits.iter().all(|hit| hit.cut.session != frozen));
+    let mut next_before = first.next_tool_before;
+    assert!(
+        next_before.is_some(),
+        "older tools must exceed the first-page budget"
+    );
+    let mut found_frozen = false;
+    while let Some(before) = next_before {
+        query.tool_before = Some(before);
+        let older = recall
+            .search(query.clone(), 0, 0, CancellationToken::new())
+            .await
+            .unwrap();
+        if older.hits.iter().any(|hit| hit.cut.session == frozen) {
+            found_frozen = true;
+            break;
+        }
+        next_before = older.next_tool_before;
+    }
+    assert!(
+        found_frozen,
+        "frozen archive must remain reachable via tool_before pagination"
+    );
+    assert!(is_archived_sync(&c, &owner, frozen).unwrap());
+    let retained = recall
+        .context(
+            frozen.into(),
+            active_evidence.to_string(),
+            ContextWindow {
+                before: 0,
+                after: 0,
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retained.anchor.fact, active_evidence);
+    assert_eq!(retained.anchor.body, "cell-completed-probe");
+    let slimmed_dialog = dialog_rows(slimmed);
+    recall.rebuild(hot.into()).await.unwrap();
+    assert_eq!(blocks(&dialog_rows(hot)).len(), 1);
+    assert_eq!(
+        dialog_rows(hot)
+            .iter()
+            .map(|&(id, _)| id)
+            .collect::<Vec<_>>(),
+        compact_hot.iter().map(|&(id, _)| id).collect::<Vec<_>>()
+    );
+    recall.rebuild(slimmed.into()).await.unwrap();
+    assert!(!is_archived_sync(&Connection::open(&db).unwrap(), &owner, slimmed).unwrap());
+    let thawed_dialog = dialog_rows(slimmed);
+    assert_eq!(blocks(&thawed_dialog).len(), 1);
+    assert_eq!(
+        thawed_dialog.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        slimmed_dialog.iter().map(|&(id, _)| id).collect::<Vec<_>>()
+    );
+    let restored = hits(&recall, "business-view-2", None).await;
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].cut.session, slimmed);
+    assert!(hits(&recall, "stateDomain", None).await.is_empty());
+    root.shutdown().await.unwrap();
 }

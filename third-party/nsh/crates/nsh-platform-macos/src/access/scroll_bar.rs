@@ -42,35 +42,41 @@ define_class!(
     impl ScrollBar {
         #[unsafe(method_id(accessibilityParent))]
         fn parent(&self) -> Option<Retained<AnyObject>> {
-            self.ivars()
-                .view
-                .load()
-                .map(|v| v.into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                self.ivars()
+                    .view
+                    .load()
+                    .map(|v| v.into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method_id(accessibilityValue))]
         fn value(&self) -> Option<Retained<AnyObject>> {
-            let at = self.ivars().view.load().map_or(0.0, |v| position(&v));
-            Some(NSNumber::new_f64(at).into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                let at = self.ivars().view.load().map_or(0.0, |v| position(&v));
+                Some(NSNumber::new_f64(at).into_super().into_super().into_super())
+            })
         }
 
         // Along the trailing edge of the view (its bottom edge for a
         // horizontal one), where AppKit's scrollers are.
         #[unsafe(method(accessibilityFrame))]
         fn frame(&self) -> NSRect {
-            let Some(view) = self.ivars().view.load() else {
-                return NSRect::ZERO;
-            };
-            let f = view.accessibilityFrame();
-            // Screen coordinates: y grows upwards.
-            if self.ivars().vertical {
-                NSRect::new(
-                    NSPoint::new(f.origin.x + (f.size.width - THICKNESS).max(0.0), f.origin.y),
-                    NSSize::new(THICKNESS.min(f.size.width), f.size.height),
-                )
-            } else {
-                NSRect::new(f.origin, NSSize::new(f.size.width, THICKNESS.min(f.size.height)))
-            }
+            crate::access::on_main(|| {
+                let Some(view) = self.ivars().view.load() else {
+                    return NSRect::ZERO;
+                };
+                let f = view.accessibilityFrame();
+                // Screen coordinates: y grows upwards.
+                if self.ivars().vertical {
+                    NSRect::new(
+                        NSPoint::new(f.origin.x + (f.size.width - THICKNESS).max(0.0), f.origin.y),
+                        NSSize::new(THICKNESS.min(f.size.width), f.size.height),
+                    )
+                } else {
+                    NSRect::new(f.origin, NSSize::new(f.size.width, THICKNESS.min(f.size.height)))
+                }
+            })
         }
     }
 );

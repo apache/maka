@@ -52,12 +52,29 @@ impl View<'_> {
         }
     }
 
-    pub fn line_count(self) -> usize {
-        let history = match self {
+    pub fn history_size(self) -> usize {
+        match self {
             Self::Live(screen) => screen.history_size(),
             Self::Settled(display) => display.scrollback.len(),
-        };
-        history + usize::from(self.size().rows())
+        }
+    }
+
+    pub fn line_count(self) -> usize {
+        self.history_size() + usize::from(self.size().rows())
+    }
+
+    pub fn is_alternate_screen(self) -> bool {
+        match self {
+            Self::Live(screen) => screen.state.term.mode().contains(TermMode::ALT_SCREEN),
+            Self::Settled(display) => display.metadata.alternate_screen,
+        }
+    }
+
+    pub fn bracketed_paste(self) -> bool {
+        match self {
+            Self::Live(screen) => screen.bracketed_paste(),
+            Self::Settled(_) => false,
+        }
     }
 
     pub fn cursor(self) -> TerminalCursor {
@@ -73,6 +90,182 @@ impl View<'_> {
                 pos.visible &= display.metadata.cursor_shape != display::CursorShape::Hidden;
                 pos
             }
+        }
+    }
+
+    pub fn cursor_shape(self) -> display::CursorShape {
+        match self {
+            Self::Live(screen) => match screen.state.term.cursor_style().shape {
+                ansi::CursorShape::Block => display::CursorShape::Block,
+                ansi::CursorShape::Underline => display::CursorShape::Underline,
+                ansi::CursorShape::Beam => display::CursorShape::Beam,
+                ansi::CursorShape::HollowBlock => display::CursorShape::HollowBlock,
+                ansi::CursorShape::Hidden => display::CursorShape::Hidden,
+            },
+            Self::Settled(display) => display.metadata.cursor_shape,
+        }
+    }
+
+    pub fn line_wrapped(self, index: usize) -> bool {
+        if index >= self.line_count() {
+            return false;
+        }
+        match self {
+            Self::Live(screen) => {
+                let term = &screen.state.term;
+                let cols = term.columns();
+                if cols == 0 {
+                    return false;
+                }
+                let row = &term.grid()[Line(index as i32 - screen.history_size() as i32)];
+                row[Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+            }
+            Self::Settled(display) => {
+                let history = display.scrollback.len();
+                let row = if index < history {
+                    &display.scrollback[index]
+                } else {
+                    &display.screen[index - history]
+                };
+                row.last().is_some_and(|run| {
+                    CellFlags::from_bits_retain(run.style.flags).contains(CellFlags::WRAPLINE)
+                })
+            }
+        }
+    }
+
+    pub fn visit_line_cells(
+        self,
+        index: usize,
+        scratch: &mut String,
+        mut visit: impl FnMut(u16, u16, &str, &Style),
+    ) {
+        if index >= self.line_count() {
+            return;
+        }
+        match self {
+            Self::Live(screen) => {
+                let term = &screen.state.term;
+                let row = &term.grid()[Line(index as i32 - screen.history_size() as i32)];
+                for column in 0..term.columns() {
+                    let cell = &row[Column(column)];
+                    if cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                    {
+                        continue;
+                    }
+                    let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                        2u16
+                    } else {
+                        1u16
+                    };
+                    scratch.clear();
+                    scratch.push(cell.c);
+                    scratch.extend(cell.zerowidth().unwrap_or_default());
+                    let style = cell_style(cell);
+                    visit(column as u16, width, scratch, &style);
+                }
+            }
+            Self::Settled(display) => {
+                let history = display.scrollback.len();
+                let row = if index < history {
+                    &display.scrollback[index]
+                } else {
+                    &display.screen[index - history]
+                };
+                let mut col = 0u16;
+                for run in row {
+                    let flags = CellFlags::from_bits_retain(run.style.flags);
+                    if flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    if flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER) {
+                        col = col.saturating_add(1);
+                        continue;
+                    }
+                    let width = if flags.contains(CellFlags::WIDE_CHAR) {
+                        2u16
+                    } else {
+                        1u16
+                    };
+                    let mut chars = run.text.chars().peekable();
+                    while let Some(ch) = chars.next() {
+                        scratch.clear();
+                        scratch.push(ch);
+                        while let Some(&next) = chars.peek() {
+                            if unicode_width::UnicodeWidthChar::width(next) == Some(0) {
+                                scratch.push(chars.next().unwrap());
+                            } else {
+                                break;
+                            }
+                        }
+                        visit(col, width, scratch, &run.style);
+                        col = col.saturating_add(width);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolve the native OSC 8 hyperlink `(uri, spans)` covering `(index, col)` across
+    /// `start_line..=end_line` without per-cell String allocations.
+    pub fn hyperlink_span_at(
+        self,
+        index: usize,
+        col: u16,
+        start_line: usize,
+        end_line: usize,
+        allow_uri: impl FnOnce(&str) -> bool,
+    ) -> Option<(String, Vec<(usize, u16, u16)>)> {
+        let line_count = self.line_count();
+        if index >= line_count {
+            return None;
+        }
+        match self {
+            Self::Live(screen) => {
+                let term = &screen.state.term;
+                let cols = term.columns();
+                let c = usize::from(col);
+                if cols == 0 || c >= cols {
+                    return None;
+                }
+                let hist = screen.history_size() as i32;
+                let target = term.grid()[Line(index as i32 - hist)][Column(c)].hyperlink()?;
+                let uri = target.uri().trim();
+                if !allow_uri(uri) {
+                    return None;
+                }
+                let lo = start_line.min(line_count - 1);
+                let hi = end_line.min(line_count - 1);
+                let cols_u16 = cols as u16;
+                let mut spans = Vec::new();
+                for l in lo..=hi {
+                    let row = &term.grid()[Line(l as i32 - hist)];
+                    let mut run_start: Option<u16> = None;
+                    for col_idx in 0..cols {
+                        let same = row[Column(col_idx)]
+                            .hyperlink()
+                            .is_some_and(|h| h == target);
+                        match (run_start, same) {
+                            (None, true) => run_start = Some(col_idx as u16),
+                            (Some(sc), false) => {
+                                spans.push((l, sc, col_idx as u16));
+                                run_start = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(sc) = run_start {
+                        spans.push((l, sc, cols_u16));
+                    }
+                }
+                if spans.is_empty() {
+                    spans.push((index, col, (col + 1).min(cols_u16)));
+                }
+                Some((uri.to_owned(), spans))
+            }
+            Self::Settled(_) => None,
         }
     }
 

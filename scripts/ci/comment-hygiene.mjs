@@ -18,13 +18,16 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const defaultRoot = resolve(import.meta.dirname, '../..');
 const trackedRoots = ['platform', 'plugins', 'products', 'tools', 'packages', 'scripts'];
 const sourceExtensions = ['.rs', '.ts', '.tsx', '.mjs', '.js'];
+// A source release has no index to say which files are source. Setup, build and the product
+// tests can leave these directories under the source roots, where .gitignore hides them.
+const buildDirectories = ['node_modules', 'target', 'dist', '.nsh'];
 
 const licenseMarkers = [
   'Licensed to the Apache Software Foundation',
@@ -218,8 +221,31 @@ function listTrackedSourceFiles(root) {
   return output.split('\0').filter((entry) => entry && isSourceFile(entry));
 }
 
+function listArchiveSourceFiles(root) {
+  const files = [];
+  const walk = (directory) => {
+    for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
+      const path = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (!buildDirectories.includes(entry.name)) walk(path);
+      } else if (entry.isFile() && isSourceFile(path)) {
+        files.push(path);
+      }
+    }
+  };
+  for (const tracked of trackedRoots) {
+    if (existsSync(join(root, tracked))) walk(tracked);
+  }
+  return files.sort();
+}
+
+function isCheckout(root) {
+  return existsSync(join(root, '.git'));
+}
+
 export function checkCommentHygiene({ root = defaultRoot, files = null } = {}) {
-  const targets = files ?? listTrackedSourceFiles(root);
+  const targets =
+    files ?? (isCheckout(root) ? listTrackedSourceFiles(root) : listArchiveSourceFiles(root));
   const existsCache = new Map();
   const pathExists = (refPath) => {
     if (!existsCache.has(refPath)) {
@@ -255,7 +281,8 @@ function main(args) {
       `Comment hygiene check failed with ${issues.length} issue(s):\n${formatted.join('\n')}`,
     );
   }
-  console.log(`Comment hygiene OK (${checkedFiles} tracked source files checked)`);
+  const scope = isCheckout(defaultRoot) ? 'tracked source files' : 'source files on disk';
+  console.log(`Comment hygiene OK (${checkedFiles} ${scope} checked)`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

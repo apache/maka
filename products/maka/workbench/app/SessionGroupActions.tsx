@@ -22,8 +22,9 @@ import { Input, MenuItem, MenuSeparator } from 'nsh/base';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import {
+  assertUniqueGroupName,
   assignSessionToGroup,
   createSessionGroup,
   deleteSessionGroup,
@@ -54,6 +55,8 @@ export function SessionGroupMenuItems(props: {
   canMarkRead?: boolean;
   markReadDisabled?: boolean;
   onMarkRead?(): void;
+  renameDisabled?: boolean;
+  deleteDisabled?: boolean;
   onRename(): void;
   onDelete(): void;
 }) {
@@ -98,6 +101,7 @@ export function SessionGroupMenuItems(props: {
         label={tr('Rename group {name}', { name: props.name })}
         text={tr('Rename…')}
         icon="edit"
+        disabled={props.renameDisabled}
         onSelect={props.onRename}
       />
       <MenuSeparator style={menuSeparatorStyle()} />
@@ -106,6 +110,7 @@ export function SessionGroupMenuItems(props: {
         text={tr('Delete group')}
         icon="trash"
         danger
+        disabled={props.deleteDisabled}
         onSelect={props.onDelete}
       />
     </>
@@ -113,6 +118,8 @@ export function SessionGroupMenuItems(props: {
 }
 
 export function SessionGroupCreateDialog(props: {
+  existingGroups?(): readonly Pick<SessionGroup, 'id' | 'name'>[];
+  onCreate?(name: string): Promise<SessionGroup>;
   blocked?(): boolean;
   close(): void;
   created?(group: SessionGroup): Promise<void> | void;
@@ -140,7 +147,10 @@ export function SessionGroupCreateDialog(props: {
     saving.set(true);
     error.set('');
     try {
-      const group = await createSessionGroup(host, trimmed);
+      if (props.existingGroups) assertUniqueGroupName(props.existingGroups(), trimmed);
+      const group = props.onCreate
+        ? await props.onCreate(trimmed)
+        : await createSessionGroup(host, trimmed);
       await props.created?.(group);
       if (alive) props.close();
     } catch (reason) {
@@ -196,7 +206,9 @@ export function SessionGroupCreateDialog(props: {
 }
 
 export function SessionGroupRenameDialog(props: {
-  group: SessionGroup;
+  group: Pick<SessionGroup, 'id' | 'name'>;
+  existingGroups?(): readonly Pick<SessionGroup, 'id' | 'name'>[];
+  onRename?(name: string): Promise<void>;
   blocked?(): boolean;
   close(): void;
   renamed?(group: SessionGroup): Promise<void> | void;
@@ -228,8 +240,15 @@ export function SessionGroupRenameDialog(props: {
     saving.set(true);
     error.set('');
     try {
-      const updated = await renameSessionGroup(host, props.group.id, trimmed);
-      await props.renamed?.(updated);
+      if (props.onRename) {
+        await props.onRename(trimmed);
+      } else {
+        if (props.existingGroups) {
+          assertUniqueGroupName(props.existingGroups(), trimmed, props.group.id);
+        }
+        const updated = await renameSessionGroup(host, props.group.id, trimmed);
+        await props.renamed?.(updated);
+      }
       if (alive) props.close();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not rename the group.'));
@@ -285,7 +304,8 @@ export function SessionGroupRenameDialog(props: {
 }
 
 export function SessionGroupDeleteDialog(props: {
-  group: SessionGroup;
+  group: Pick<SessionGroup, 'id' | 'name'>;
+  onDelete?(): Promise<void>;
   blocked?(): boolean;
   close(): void;
   deleted?(): Promise<void> | void;
@@ -307,7 +327,8 @@ export function SessionGroupDeleteDialog(props: {
     deleting.set(true);
     error.set('');
     try {
-      await deleteSessionGroup(host, props.group.id);
+      if (props.onDelete) await props.onDelete();
+      else await deleteSessionGroup(host, props.group.id);
       await props.deleted?.();
       if (alive) props.close();
     } catch (reason) {
@@ -346,8 +367,10 @@ export function SessionGroupDeleteDialog(props: {
 export function SessionMoveToGroupDialog(props: {
   sessionId: string;
   currentGroupId: string | null;
-  groups(): readonly SessionGroup[];
-  groupsLoaded?(): boolean;
+  groups(): readonly Pick<SessionGroup, 'id' | 'name'>[];
+  existingTargetHostGroups?(): readonly Pick<SessionGroup, 'id' | 'name'>[];
+  onAssign?(groupId: string | null): Promise<void>;
+  onCreateAndAssign?(name: string): Promise<void>;
   groupsError?(): string;
   blocked?(): boolean;
   close(): void;
@@ -374,7 +397,8 @@ export function SessionMoveToGroupDialog(props: {
     saving.set(true);
     error.set('');
     try {
-      await assignSessionToGroup(host, props.sessionId, groupId);
+      if (props.onAssign) await props.onAssign(groupId);
+      else await assignSessionToGroup(host, props.sessionId, groupId);
       if (alive) props.close();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not update the conversation group.'));
@@ -390,8 +414,15 @@ export function SessionMoveToGroupDialog(props: {
     saving.set(true);
     error.set('');
     try {
-      const group = await createSessionGroup(host, trimmed);
-      await assignSessionToGroup(host, props.sessionId, group.id);
+      if (props.existingTargetHostGroups) {
+        assertUniqueGroupName(props.existingTargetHostGroups(), trimmed);
+      }
+      if (props.onCreateAndAssign) {
+        await props.onCreateAndAssign(trimmed);
+      } else {
+        const group = await createSessionGroup(host, trimmed);
+        await assignSessionToGroup(host, props.sessionId, group.id);
+      }
       if (alive) props.close();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not update the conversation group.'));
@@ -401,8 +432,16 @@ export function SessionMoveToGroupDialog(props: {
   };
 
   return (
-    <ModalDialog size="form" accessibilityLabel={tr('Move to group')} onCancel={cancel}>
-      <DialogHeader title={tr('Move to group')} />
+    <ModalDialog
+      size="form"
+      dismissOnBackdrop={!newName()}
+      accessibilityLabel={tr('Move to group')}
+      onCancel={cancel}
+    >
+      <DialogHeader
+        title={tr('Move to group')}
+        trailing={<DialogClose disabled={saving()} onPress={cancel} />}
+      />
       <View style={{ gap: 2 }}>
         <Each of={props.groups()} key={(group) => group.id}>
           {(group) => {
@@ -472,11 +511,7 @@ export function SessionMoveToGroupDialog(props: {
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <Input
-          autoFocus={
-            props.groups().length === 0 &&
-            (props.groupsLoaded?.() ?? true) &&
-            !(props.groupsError?.() ?? '')
-          }
+          autoFocus={props.groups().length === 0}
           accessibilityLabel={tr('New group')}
           value={newName()}
           readonly={saving()}
@@ -512,9 +547,6 @@ export function SessionMoveToGroupDialog(props: {
           {renderText(error()) || (props.groupsError?.() ?? '')}
         </Text>
       </If>
-      <DialogFooter>
-        <SettingsButton label={tr('Close')} tone="quiet" disabled={saving()} onPress={cancel} />
-      </DialogFooter>
     </ModalDialog>
   );
 }

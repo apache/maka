@@ -221,8 +221,10 @@ impl Ctl {
         let (up, n) = nudge.direction();
         let (min, max) = self.bounds();
         let step = numeric::steps(self.step_size(), n);
-        self.text
-            .with(|text| numeric::step_text(text, up, step, min, max))
+        self.text.with(|text| {
+            numeric::step_text(&numeric::normalize_number_text(text), up, step, min, max)
+                .map(|next| numeric::with_separator_of(next, text))
+        })
     }
 
     /// Whether a step can change the value (tracked): from the numbers,
@@ -234,8 +236,9 @@ impl Ctl {
         let (up, n) = nudge.direction();
         let (min, max) = self.bounds();
         let step = numeric::steps(self.step_size(), n);
-        self.text
-            .with(|text| numeric::can_step_text(text, up, step, min, max))
+        self.text.with(|text| {
+            numeric::can_step_text(&numeric::normalize_number_text(text), up, step, min, max)
+        })
     }
 
     /// Reports `n` when it is not the number the field holds.
@@ -267,7 +270,9 @@ impl Ctl {
         }
         let n = numeric::parse_number(&normalized);
         self.pending.replace(None);
-        self.show(typed, normalized);
+        // The field keeps the user's decimal separator; the number reads a
+        // comma as the point.
+        self.show(typed, numeric::ascii_number_text(typed));
         self.report(n);
     }
 
@@ -297,7 +302,7 @@ impl Ctl {
         let Some(next) = untracked(|| self.stepped(nudge)) else {
             return;
         };
-        let n = numeric::parse_number(&next);
+        let n = numeric::parse_number(&numeric::normalize_number_text(&next));
         if self.controlled.get() {
             if let Some(n) = n {
                 self.pending.replace(Some((n, next)));
@@ -316,7 +321,7 @@ impl Ctl {
     /// range (none for a text that reads as none).
     fn commit(self) -> Option<f64> {
         let text = self.text.get_untracked();
-        let typed = numeric::parse_number(&text);
+        let typed = numeric::parse_number(&numeric::normalize_number_text(&text));
         if self.disabled.get_untracked() || self.readonly.get_untracked() {
             // Disabled and read-only fields must not clamp, rewrite text, or
             // emit `Change` on blur or submit.
@@ -332,13 +337,19 @@ impl Ctl {
             let value = self.value.get_untracked().filter(|v| v.is_finite());
             self.held.replace(value);
             if typed != value {
-                self.text
-                    .set(value.map(numeric::number_text).unwrap_or_default());
+                self.text.set(
+                    value
+                        .map(|v| numeric::with_separator_of(numeric::number_text(v), &text))
+                        .unwrap_or_default(),
+                );
             }
         } else if let (Some(typed), Some(held)) = (typed, held)
             && typed != held
         {
-            self.text.set(numeric::number_text(held));
+            self.text.set(numeric::with_separator_of(
+                numeric::number_text(held),
+                &text,
+            ));
         }
         held
     }
@@ -355,9 +366,15 @@ impl Ctl {
         self.held.replace(value);
         let shown = match self.pending.replace(None) {
             Some((n, text)) if Some(n) == value => text,
-            _ => value.map(numeric::number_text).unwrap_or_default(),
+            _ => value
+                .map(|v| {
+                    let text = numeric::number_text(v);
+                    self.text
+                        .with_untracked(|like| numeric::with_separator_of(text, like))
+                })
+                .unwrap_or_default(),
         };
-        self.text.set(shown);
+        untracked(|| self.text.set(shown));
     }
 
     /// What screen readers get of the field: the number it reads as
@@ -368,7 +385,7 @@ impl Ctl {
         AccessibilityValue {
             min: min.map(|v| v as f32),
             max: max.map(|v| v as f32),
-            now: numeric::parse_number(&text).map(|v| v as f32),
+            now: numeric::parse_number(&numeric::normalize_number_text(&text)).map(|v| v as f32),
             text: (!text.is_empty()).then(|| text.into()),
             ..Default::default()
         }
@@ -527,8 +544,8 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
             .child(content.place(|c| c))
     };
     let root = view().disabled(props.disabled);
-    let prefix = props.prefix.place(|c| c);
-    let suffix = props.suffix.place(|c| c);
+    let prefix = props.prefix.place(move |c| c.disabled(props.disabled));
+    let suffix = props.suffix.place(move |c| c.disabled(props.disabled));
     if props.controls_right.get_untracked() {
         // A terminal sets the pair side by side on the field's row, − then
         // +, as a row reads, where a column of them would be two rows high

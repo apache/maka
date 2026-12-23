@@ -28,7 +28,7 @@ pub(in crate::maka_server) fn publish(
 ) -> DbResult<ConfigRevision> {
     if !matches!(
         authenticate(db, token)?,
-        Principal::Admin | Principal::Device(ServerDeviceRole::Control)
+        Principal::Admin | Principal::Device(ServerDeviceRole::Control, _)
     ) {
         return Err(Error::Forbidden);
     }

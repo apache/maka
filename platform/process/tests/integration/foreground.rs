@@ -214,3 +214,23 @@ async fn foreground_shell_tool_result_includes_duration_ms() {
     assert!(result["durationMs"].as_u64().is_some(), "{result}");
     assert_eq!(result["output"]["stdout"], "ok");
 }
+
+#[test]
+fn shell_command_validation_matches_the_executor() {
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = ShellExecutor::new(cwd.path(), maka_sandbox::Sandbox::Disabled).unwrap();
+    for command in ["", "   ", "a\0b"] {
+        for result in [
+            maka_process::validate_command(command),
+            executor.command_pipes(command).map(|_| ()),
+        ] {
+            let Err(ToolError::Failed(message)) = result else {
+                panic!("expected an invalid shell command error for {command:?}, got {result:?}");
+            };
+            assert_eq!(message, "Shell requires a nonempty command without NUL");
+        }
+    }
+    let long = "x".repeat(70 * 1024);
+    maka_process::validate_command(&long).unwrap();
+    executor.command_pipes(&long).unwrap();
+}

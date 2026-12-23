@@ -19,6 +19,9 @@ test("a press in a scrolled single-line input places the caret in the visible te
   const app = await open("./Input.tsx", { platform: "macos", width: 140 });
   const line = "W".repeat(120);
   await app.type("field", line);
+  // Typing focused the field with a press: one right after it would be its
+  // double click, which selects a word (#6512).
+  await app.wait(600);
   // A zero-distance drag sends pointer down and up at the center of the field.
   await app.drag("field", { x: 0, y: 0 });
   await app.type("field", "x");

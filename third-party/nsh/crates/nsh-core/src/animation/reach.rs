@@ -202,7 +202,8 @@ impl Reach {
             | AnimationOp::ReleaseComposite { .. }
             | AnimationOp::Stop { .. }
             | AnimationOp::StopAnimation { .. }
-            | AnimationOp::Read { .. } => false,
+            | AnimationOp::Read { .. }
+            | AnimationOp::SetInputScale { .. } => false,
         }
     }
 

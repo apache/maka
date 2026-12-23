@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 mod directory;
 mod path;
 pub(crate) use directory::Directory;
+pub(crate) use path::{join_preserving_components, within_canonical_root};
 
 pub fn relative_to_captured<'a>(
     absolute: &'a Path,

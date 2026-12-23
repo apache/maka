@@ -133,6 +133,14 @@ impl Expansions {
         }
     }
 
+    /// Reveals at least `lines` of gap `gap` from its bottom (`up`) or its
+    /// top, as [`Expansions::expand`] counts them.
+    pub(crate) fn show(&mut self, gap: usize, up: bool, lines: usize) {
+        let entry = self.entry(gap);
+        let side = if up { &mut entry.1 } else { &mut entry.0 };
+        *side = (*side).max(lines);
+    }
+
     /// Reveals all of gap `gap`.
     pub(crate) fn expand_gap(&mut self, gap: usize) {
         self.entry(gap).0 = usize::MAX;

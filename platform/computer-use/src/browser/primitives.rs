@@ -187,7 +187,7 @@ impl Tab {
             }
             return Err(unknown("Browser evaluation interrupted after dispatch"));
         };
-        let mut result = cdp_value(reply).map_err(|error| unknown(error.to_string()))?;
+        let mut result = cdp_value(reply)?;
         Ok(if result.get("unserializableValue").is_some() {
             result["unserializableValue"].take()
         } else {
@@ -372,3 +372,105 @@ impl owned_input::Sequence {
 }
 
 pub(super) use maka_workspace_api::computer::Button;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn eval_js_reports_script_exceptions_as_step_failed_not_outcome_unknown() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = match req["method"].as_str().unwrap() {
+                    "Runtime.evaluate" => json!({
+                        "id": id,
+                        "result": {
+                            "result": {"type": "object", "subtype": "error"},
+                            "exceptionDetails": {
+                                "text": "Uncaught",
+                                "exception": {"description": "TypeError: Failed to fetch"}
+                            }
+                        }
+                    }),
+                    _ => json!({"id": id, "result": {}}),
+                };
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let conn = cua_driver_core::browser::cdp_ws::CdpConnection::connect_bounded(
+            &format!("ws://{addr}"),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        let mut socket = Cdp {
+            connection: std::sync::Arc::new(conn),
+            dialogs: None,
+        };
+        let dialogs = dialogs::Controller::start(socket.clone());
+        socket.dialogs = Some(dialogs.link.clone());
+        let tab = Tab {
+            provider: Provider::Cdp(BrowserConnection {
+                id: "test".into(),
+                endpoint: format!("http://{addr}"),
+            }),
+            generation: "gen-1".into(),
+            info: TabInfo {
+                id: "tab-1".into(),
+                url: "https://example.org/".into(),
+                title: "Example".into(),
+                kind: "page".into(),
+                websocket: Some(format!("ws://{addr}")),
+                extension: None,
+            },
+            connection: Some(TabConnection::Prepared(socket)),
+            observation: None,
+            origin_proof: None,
+            navigation_admission: None,
+            frame: None,
+            refs: HashMap::new(),
+            ax: ax::Projection::default(),
+            frames: frames::Frames::default(),
+            navigation: None,
+            cursor_epoch: crate::desktop::NativeEpochId::new(),
+            cursor_owner: uuid::Uuid::new_v4(),
+            cursor_host: std::sync::Arc::new(tokio::sync::Mutex::new(Host::default())),
+            cursor_spec: None,
+            last_turn: String::new(),
+            last_execution: crate::ExecutionCorrelation::new("test").unwrap(),
+            dialogs: Some(dialogs),
+            downloads: None,
+            filechoosers: None,
+            upload_staging: Vec::new(),
+            clipboard_store: std::sync::Arc::new(crate::browser_clipboard::Store::default()),
+            clipboard_authorization: None,
+            attachment_settlement: None,
+        };
+
+        let cancel = CancellationToken::new();
+        let err = tab
+            .eval_js("throw new TypeError('Failed to fetch')".into(), &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::Failed(ref msg) if msg.contains("TypeError: Failed to fetch")),
+            "expected ToolError::Failed for JS exception, got {err:?}"
+        );
+
+        drop(tab);
+        server.abort();
+    }
+}

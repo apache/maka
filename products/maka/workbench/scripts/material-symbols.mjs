@@ -130,6 +130,7 @@ const ICONS = [
   'tag',
   'terminal',
   'title',
+  'tune',
   'undo',
   'unfold_less',
   'view_column_2',

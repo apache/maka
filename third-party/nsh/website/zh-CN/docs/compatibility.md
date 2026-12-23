@@ -1,7 +1,7 @@
 ---
 title: 向下兼容
 description: Native Shell 如何让应用跨版本持续运行：兼容版本的承诺、nsh-compat 中约束每次改动的记录、发版流程，以及如何新增、重命名或修改 API。
-order: 22
+order: 70
 group: delivery
 ---
 
