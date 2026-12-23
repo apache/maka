@@ -56,6 +56,7 @@ test('one finger, edge gestures, horizontal movement, pinch and third touches do
     const stroke = selectionStroke(pair(40), 390)!;
     stroke.layout(rows);
     stroke.move(points);
+    assert.equal(stroke.cancelled, true);
     stroke.move(pair(220));
     assert.deepEqual(stroke.crossed(), []);
   }
@@ -81,4 +82,33 @@ test('a tap dismisses once, and removing a closing row cannot dismiss its succes
   assert.equal(list.dismiss(), true);
   assert.equal(list.dismiss(), false);
   assert.deepEqual(closed, ['first', 'second']);
+});
+
+test('defer responder capture until two measured rows and parallel vertical movement', () => {
+  const stroke = selectionStroke(pair(40), 390)!;
+  assert.equal(stroke.move(pair(45)), false);
+  stroke.layout(rows);
+  assert.equal(stroke.move(pair(48, 94)), false);
+  assert.equal(stroke.move(pair(50)), true);
+  assert.deepEqual(stroke.crossed(), []);
+  stroke.move(pair(140));
+  assert.deepEqual(stroke.crossed(), ['a', 'b']);
+});
+
+test('a missing starting row or lone measured row cannot own a stroke', () => {
+  for (const frames of [[], rows.slice(0, 1), rows.slice(1)]) {
+    const stroke = selectionStroke(pair(40), 390)!;
+    stroke.layout(frames);
+    assert.equal(stroke.cancelled, true);
+    stroke.move(pair(300));
+    assert.deepEqual(stroke.crossed(), []);
+  }
+});
+
+test('releasing a starting stroke selects its entire path even after reversing', () => {
+  const stroke = selectionStroke(pair(104), 390)!;
+  stroke.layout(rows);
+  stroke.move(pair(310));
+  stroke.move(pair(20));
+  assert.deepEqual(stroke.crossed(), ['a', 'b', 'c', 'd']);
 });
