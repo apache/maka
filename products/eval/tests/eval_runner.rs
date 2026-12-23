@@ -957,6 +957,9 @@ fn run_command_persists_summary_and_surfaces_root_cause_on_infra_failure() {
         None,
         &json!({
             "verifier_result": Value::Null,
+            "agent_setup": {"started_at": "2026-12-20T00:00:00Z", "finished_at": "2026-12-20T00:00:01.250Z"},
+            "agent_execution": {"started_at": "2026-12-20T00:00:02Z", "finished_at": "2026-12-20T00:00:04.500Z"},
+            "verifier": {"started_at": "2026-12-20T00:00:05Z", "finished_at": "2026-12-20T00:00:05.500Z"},
             "exception_info": { "exception_type": "MakaInfraError", "message": "guest-run exited with 1" },
         }),
         1,
@@ -967,6 +970,9 @@ fn run_command_persists_summary_and_surfaces_root_cause_on_infra_failure() {
     ));
     assert!(summary_path.is_file());
     let summary = read_json(&summary_path);
+    assert_eq!(summary["agentSetupMs"], 1250);
+    assert_eq!(summary["agentExecutionMs"], 2500);
+    assert_eq!(summary["verifierMs"], 500);
     assert_eq!(summary["guest"]["status"], "infraFailed");
     assert!(summary["guest"].get("usage").is_none());
     assert!(summary["guest"].get("metering").is_none());
@@ -1168,12 +1174,22 @@ async fn guest_run_forwards_thinking_level_and_settles_complete_metering() {
         String::from_utf8_lossy(&clean_out.stderr)
     );
     let clean_summary = read_json(&clean_summary_path);
+    assert!(clean_summary.get("trajectoryPath").is_none());
+    assert_eq!(clean_summary["guest"]["toolScope"], "provider");
     assert_eq!(clean_summary["reward"], 1.0);
     assert_eq!(clean_summary["guest"]["metering"], "complete");
     assert_eq!(
         clean_summary["guest"]["costUsd"].as_f64().unwrap(),
         known_usd
     );
+
+    let trial = json!({
+        "verifier_result": {"rewards": {"reward": 1.0}}, "reward_valid": false, "exception_info": null
+    });
+    let (rejected, path) = env.run_harbor(Some(&ok_res_path), Some(&ok_transcript_path), &trial, 0);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("reward_valid=false"));
+    assert_eq!(read_json(&path).get("reward"), Some(&Value::Null));
 }
 
 #[tokio::test]

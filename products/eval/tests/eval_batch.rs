@@ -59,6 +59,30 @@ impl TestEnv {
         dir
     }
 
+    fn subjects(&self, subjects: Value) -> PathBuf {
+        let path = self.tmp.join("subjects.json");
+        std::fs::write(&path, subjects.to_string()).unwrap();
+        path
+    }
+
+    fn harbor_batch(&self, out: &Path, harbor: &Path, args: &[&str]) -> Output {
+        self.cmd(out, args)
+            .arg("--harbor-bin")
+            .arg(harbor)
+            .output()
+            .unwrap()
+    }
+
+    fn run_matrix(&self, out: &Path, harbor: &Path, subjects: &Path, extra: &[&str]) -> Output {
+        let args = [
+            "--subjects-file",
+            subjects.to_str().unwrap(),
+            "--tasks-dir",
+            self.tasks_dir.to_str().unwrap(),
+        ];
+        self.harbor_batch(out, harbor, &[&args[..], extra].concat())
+    }
+
     fn cmd(&self, out_dir: &Path, args: &[&str]) -> StdCommand {
         let bin = std::env::var_os("CARGO_BIN_EXE_maka-eval")
             .map(PathBuf::from)
@@ -114,11 +138,19 @@ for (let i = 1; i < args.length; i++) {{
   else process.exit(2);
 }}
 const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
-const task = basename(cfg.tasks[0].path), kw = cfg.agents[0].kwargs;
+const task = basename(cfg.tasks[0].path), agent = cfg.agents[0], kw = agent.kwargs;
 const behavior = JSON.parse(readFileSync({}, "utf8"));
-const rule = behavior[`${{task}}|${{kw.thinking_level ?? "none"}}|${{kw.model_id}}`] ?? behavior["*"];
+const rule = behavior[task]?.[agent.name] ?? behavior[agent.name] ?? behavior[`${{task}}|${{kw.thinking_level ?? "none"}}|${{kw.model_id}}`] ?? behavior["*"];
 if (!rule) process.exit(3);
-appendFileSync({}, JSON.stringify({{ task, thinkingLevel: kw.thinking_level ?? null, timeoutMs: kw.timeout_ms ?? null, verifierEnv }}) + "\n");
+appendFileSync({}, JSON.stringify({{ task, agent: agent.name, thinkingLevel: kw.thinking_level ?? null, timeoutMs: kw.timeout_ms ?? null, verifierEnv }}) + "\n");
+if (rule.concurrentPeers) {{
+  const log = {};
+  const buf = new Int32Array(new SharedArrayBuffer(4));
+  for (let i = 0; readFileSync(log, "utf8").trim().split("\n").length < rule.concurrentPeers; i++) {{
+    if (i === 500) process.exit(4);
+    Atomics.wait(buf, 0, 0, 20);
+  }}
+}}
 if (rule.startedFile) writeFileSync(rule.startedFile, String(process.pid));
 if (rule.releaseFile) {{
   const buf = new Int32Array(new SharedArrayBuffer(4));
@@ -129,12 +161,15 @@ if (rule.trialResult) {{
   const tDir = join(cfg.jobs_dir, cfg.job_name, "trial-0"), mDir = join(tDir, "agent", "maka");
   mkdirSync(mDir, {{ recursive: true }});
   if (rule.guestResult) writeFileSync(join(mDir, "guest-result.json"), JSON.stringify(rule.guestResult));
-  if (!rule.omitTranscript) writeFileSync(join(mDir, "transcript.json"), "{{}}\n");
+  if (!rule.omitTranscript && !agent.name) writeFileSync(join(mDir, "transcript.json"), "{{}}\n");
+  if (rule.trajectoryText !== undefined) writeFileSync(join(tDir, "agent", "trajectory.json"), rule.trajectoryText);
+  else if (rule.trajectory) writeFileSync(join(tDir, "agent", "trajectory.json"), JSON.stringify(rule.trajectory));
   writeFileSync(join(tDir, "result.json"), JSON.stringify(rule.trialResult));
 }}
 process.exit(rule.exitCode ?? 0);
 "#,
             serde_json::to_string(&behavior_path).unwrap(),
+            serde_json::to_string(&log_path).unwrap(),
             serde_json::to_string(&log_path).unwrap(),
         );
         std::fs::write(&mjs, script).unwrap();
@@ -167,6 +202,26 @@ fn read_invocations(path: &Path) -> Vec<Value> {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
+}
+
+fn harbor_subject(agent: &str) -> Value {
+    json!({"id": "default", "kind": "harbor", "agent": agent,
+        "provider": "deepseek", "modelId": "deepseek-flash"})
+}
+
+fn assert_success(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn phase(second: u64, ms: u64) -> Value {
+    json!({
+        "started_at": format!("2026-12-20T00:00:{second:02}Z"),
+        "finished_at": format!("2026-12-20T00:00:{second:02}.{ms:03}Z")
+    })
 }
 
 fn tool_totals(calls: u64) -> Value {
@@ -238,8 +293,13 @@ fn batch_matrix_resume_retry_and_paired_report() {
         0,
         0,
     );
-    candidate["guestResult"]["completed"]["evidence"]["cellTools"] =
-        json!({"totals": tool_totals(3), "byTool": []});
+    let add_candidate_tools = |rule: &mut Value| {
+        let evidence = &mut rule["guestResult"]["completed"]["evidence"];
+        evidence["cellTools"] = json!({"totals": tool_totals(3), "byTool": []});
+        evidence["hostUsage"]["summary"]["byTool"] =
+            json!([{"name": "exec", "totals": tool_totals(1)}]);
+    };
+    add_candidate_tools(&mut candidate);
     let (harbor_bin, behavior_path, log_path) = env.fake_harbor(json!({
         "task-a|low|deepseek-chat": {
             "guestResult": { "subjectStopped": { "stopReason": "max_steps", "evidence": legacy_stopped, "settlement": { "metering": { "complete": { "costUsd": 0.01 } }, "inputTokens": 100, "cacheTokens": 0, "outputTokens": 20 } } },
@@ -297,14 +357,15 @@ fn batch_matrix_resume_retry_and_paired_report() {
     let s1 = read_json(&out_dir.join("summary.json"));
     assert_eq!(s1["subjects"][0]["toolScope"], "all");
     assert_eq!(s1["subjects"][0]["totalToolCalls"], 8);
-    assert_eq!(s1["subjects"][0]["providerToolCalls"], Value::Null);
-    assert_eq!(s1["subjects"][0]["cellToolCalls"], Value::Null);
+    let baseline = &s1["subjects"][0];
+    assert_eq!(baseline.get("providerToolCalls"), Some(&Value::Null));
+    assert_eq!(baseline.get("cellToolCalls"), Some(&Value::Null));
     assert_eq!(s1["subjects"][1]["toolScope"], "provider");
     assert_eq!(s1["subjects"][1]["providerToolCalls"], 1);
     assert_eq!(s1["subjects"][1]["cellToolCalls"], 3);
     assert_eq!(s1["subjects"][0]["meanReward"], 0.5);
     assert_eq!(s1["subjects"][0]["unpricedTrials"], 1);
-    assert_eq!(s1["subjects"][0]["completeCostUsd"], Value::Null);
+    assert_eq!(s1["subjects"][0].get("completeCostUsd"), Some(&Value::Null));
     assert!((s1["subjects"][0]["knownCostUsd"].as_f64().unwrap() - 0.022).abs() < 1e-12);
     assert_eq!(s1["subjects"][1]["scoredTrials"], 1);
     assert_eq!(s1["subjects"][1]["infraFailedTrials"], 1);
@@ -331,6 +392,12 @@ fn batch_matrix_resume_retry_and_paired_report() {
     stopped_evidence["hostUsage"]["summary"]["tools"] = tool_totals(1);
     stopped_evidence["cellTools"] = json!({"totals": tool_totals(3), "byTool": []});
     std::fs::write(&behavior_path, serde_json::to_vec(&updated).unwrap()).unwrap();
+    let plan_path = out_dir.join("plan.json");
+    let mut old_plan = read_json(&plan_path);
+    for subject in old_plan["subjects"].as_array_mut().unwrap() {
+        subject.as_object_mut().unwrap().remove("kind");
+    }
+    std::fs::write(plan_path, old_plan.to_string()).unwrap();
     std::fs::remove_file(&log_path).unwrap();
     std::fs::remove_file(out_dir.join("cells/task-a/base/r1/cell.json")).unwrap();
     assert!(
@@ -348,8 +415,7 @@ fn batch_matrix_resume_retry_and_paired_report() {
 
     // Flip infra_failed cell to lower_bound scored and run --retry-infra.
     let mut recovered_candidate = scored_rule(1.0, 110, 25, json!("lower_bound"), 0.015, 0, 0);
-    recovered_candidate["guestResult"]["completed"]["evidence"]["cellTools"] =
-        json!({"totals": tool_totals(3), "byTool": []});
+    add_candidate_tools(&mut recovered_candidate);
     updated["task-b|high|deepseek-chat"] = recovered_candidate;
     std::fs::write(&behavior_path, serde_json::to_vec(&updated).unwrap()).unwrap();
     std::fs::remove_file(&log_path).unwrap();
@@ -370,17 +436,32 @@ fn batch_matrix_resume_retry_and_paired_report() {
     let s2 = read_json(&out_dir.join("summary.json"));
     assert_eq!(s2["subjects"][0]["toolScope"], "mixed");
     assert_eq!(s2["subjects"][0]["totalToolCalls"], 5);
-    assert_eq!(s2["subjects"][0]["providerToolCalls"], Value::Null);
-    assert_eq!(s2["subjects"][0]["cellToolCalls"], Value::Null);
+    let baseline = &s2["subjects"][0];
+    assert_eq!(baseline.get("providerToolCalls"), Some(&Value::Null));
+    assert_eq!(baseline.get("cellToolCalls"), Some(&Value::Null));
     assert_eq!(s2["subjects"][1]["toolScope"], "provider");
     assert_eq!(s2["subjects"][1]["providerToolCalls"], 2);
     assert_eq!(s2["subjects"][1]["cellToolCalls"], 6);
     assert_eq!(s2["subjects"][1]["lowerBoundTrials"], 1);
-    assert_eq!(s2["subjects"][1]["completeCostUsd"], Value::Null);
+    assert_eq!(s2["subjects"][1].get("completeCostUsd"), Some(&Value::Null));
     assert!((s2["subjects"][1]["knownCostUsd"].as_f64().unwrap() - 0.045).abs() < 1e-12);
     let csv = std::fs::read_to_string(out_dir.join("paired.csv")).unwrap();
     assert!(csv.contains("base,cand,task-a,1,win,scored,scored,0,1,0.01,0.03,"));
     assert!(csv.contains("base,cand,task-b,1,tie,scored,scored,1,1,,,"));
+
+    assert_eq!(s2["subjects"][1]["byTool"][0]["totals"]["calls"], 2);
+    let path = out_dir.join("cells/task-a/cand/r1/cell.json");
+    let mut legacy = read_json(&path);
+    let outcome = legacy["outcome"].as_object_mut().unwrap();
+    assert!(outcome.remove("byTool").is_some());
+    std::fs::write(path, legacy.to_string()).unwrap();
+    assert_success(env.harbor_batch(&out_dir, &harbor_bin, &["--resume"]));
+    let summary = read_json(&out_dir.join("summary.json"));
+    let candidate = &summary["subjects"][1];
+    assert_eq!(candidate["toolScope"], "provider");
+    assert_eq!(candidate["totalToolCalls"], 2);
+    assert!(candidate.get("byTool").is_none());
+    assert_eq!(read_invocations(&log_path).len(), 1);
 }
 
 #[test]
@@ -807,4 +888,310 @@ fn batch_resume_rejects_drifted_inputs_and_sigterm_stops_harbor_before_unlock() 
             2
         );
     }
+}
+
+#[test]
+fn mixed_matrix_retries_only_infra_and_compares_normalized_usage() {
+    let env = TestEnv::new();
+    let task = env.task(&env.tasks_dir, "mixed", Some(30.0));
+    let subjects = env.subjects(json!([
+        {"id": "maka", "bundleDir": env.bundle, "provider": "deepseek", "modelId": "deepseek-flash", "apiKeyEnv": "EVAL_API_KEY"},
+        {"id": "pi", "kind": "harbor", "agent": "pi", "provider": "deepseek",
+         "modelId": "deepseek-flash", "apiKeyEnv": "EVAL_API_KEY", "thinkingLevel": "low",
+         "maxTurns": 12, "version": "0.85.1", "setupTimeoutMs": 1500,
+         "baseUrl": "https://example.com/v1", "modelApiFormat": "openai_chat_completions",
+         "env": ["HTTP_PROXY=${CONTAINER_PROXY}"], "mounts": [{"source": env.tmp, "target": "/opt/pi"}]}
+    ]));
+    let trial = |offset: u64| {
+        json!({
+            "agent_setup": phase(1, 110 + offset), "agent_execution": phase(2, 210 + offset),
+            "verifier": phase(3, 310 + offset), "verifier_result": {"rewards": {"reward": 1.0}},
+            "exception_info": null, "reward_valid": true
+        })
+    };
+    let metering = json!({"complete": {"costUsd": 0.002}});
+    let mut maka = scored_rule(1.0, 100, 25, metering, 0.002, 0, 0);
+    maka["trialResult"] = trial(0);
+    maka["concurrentPeers"] = json!(2);
+    let evidence = &mut maka["guestResult"]["completed"]["evidence"];
+    evidence["cellTools"] = json!({"totals": tool_totals(3), "byTool": []});
+
+    let mut failed = trial(10);
+    failed["agent_execution"] = Value::Null;
+    failed["exception_info"] =
+        json!({"exception_type": "RuntimeError", "exception_message": "nvm install failed"});
+    let (harbor, behavior, log) = env.fake_harbor(json!({
+        "*": maka, "pi": {"trialResult": failed, "concurrentPeers": 2}
+    }));
+    let proxy = "http://secret-proxy-value@proxy:7890";
+    let out = env.tmp.join("mixed-out");
+    let run = |args: &[&str]| {
+        env.cmd(&out, args)
+            .env("CONTAINER_PROXY", proxy)
+            .arg("--harbor-bin")
+            .arg(&harbor)
+            .output()
+            .unwrap()
+    };
+    let task = task.to_str().unwrap();
+    let subjects = subjects.to_str().unwrap();
+    let first = run(&[
+        "--task",
+        task,
+        "--subjects-file",
+        subjects,
+        "--concurrency=2",
+    ]);
+    assert!(!first.status.success());
+    assert_eq!(read_invocations(&log).len(), 2);
+    let maka_dir = out.join("cells/mixed/maka/r1");
+    let pi_dir = out.join("cells/mixed/pi/r1");
+    let cell = read_json(&pi_dir.join("cell.json"));
+    let failed = &cell["outcome"];
+    assert_eq!(failed["status"], "infra_failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("nvm install failed")
+    );
+
+    let plan_path = out.join("plan.json");
+    let pi_config = pi_dir.join("harbor-job-config.json");
+    let check_config = || {
+        let maka_config = maka_dir.join("harbor-job-config.json");
+        for path in [&plan_path, &pi_config, &maka_config] {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(!text.contains(proxy));
+            assert!(!text.contains("sk-secret-api-key"));
+        }
+        assert_eq!(read_json(&plan_path)["subjects"][1]["maxTurns"], 12);
+        let config = read_json(&pi_config);
+        assert_eq!(config["override_error_policy"], json!({}));
+        assert!(config["environment"].get("extra_docker_compose").is_none());
+        assert!(!pi_dir.join("harbor-init-compose.yaml").exists());
+        assert_eq!(config["agent_setup_timeout_multiplier"], 1.0);
+        assert_eq!(config["n_attempts"], 1);
+        assert_eq!(config["retry"]["max_retries"], 0);
+        assert_eq!(
+            config["agents"],
+            json!([{
+                "name": "pi", "base_url": "https://example.com/v1",
+                "model_api_format": "openai_chat_completions", "override_setup_timeout_sec": 1.5,
+                "model_name": "deepseek/deepseek-flash", "model_api_key_name": "EVAL_API_KEY",
+                "env": {"HTTP_PROXY": "${CONTAINER_PROXY}"},
+                "kwargs": {"max_turns": 12, "version": "0.85.1", "reasoning_effort": "low"}
+            }])
+        );
+        assert_eq!(
+            config["environment"]["mounts"],
+            json!([
+                {"type": "bind", "source": env.tmp, "target": "/opt/pi", "read_only": true}
+            ])
+        );
+    };
+    check_config();
+    std::fs::write(
+        behavior,
+        json!({"pi": {
+            "trialResult": trial(10),
+            "trajectory": {
+                "final_metrics": {"total_cost_usd": 0.25},
+                "steps": [{
+                    "source": "agent", "model_name": "harbor-endpoint/deepseek-flash",
+                    "metrics": {"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 0},
+                    "tool_calls": [{"tool_call_id": "run", "function_name": "bash"}],
+                    "observation": {"results": [{"source_call_id": "run"}]}
+                }]
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    assert_success(run(&["--retry-infra"]));
+    let invocations = read_invocations(&log);
+    assert_eq!(invocations.len(), 3);
+    assert_eq!(invocations[2]["agent"], "pi");
+    check_config();
+
+    let cell = |dir: &Path, attempt| {
+        let cell = read_json(&dir.join("cell.json"));
+        assert_eq!(cell["attempt"], attempt);
+        assert_eq!(cell["outcome"]["status"], "scored");
+        cell
+    };
+    let maka = cell(&maka_dir, 1);
+    let pi = cell(&pi_dir, 2);
+    let path = |cell: &Value, key: &str| PathBuf::from(cell[key].as_str().unwrap());
+    assert!(path(&maka, "transcriptPath").ends_with("agent/maka/transcript.json"));
+    assert!(path(&pi, "trajectoryPath").ends_with("agent/trajectory.json"));
+    assert!(maka.get("trajectoryPath").is_none());
+    assert!(pi.get("transcriptPath").is_none());
+
+    let summary_path = out.join("summary.json");
+    let summary = read_json(&summary_path);
+    let maka = &summary["subjects"][0];
+    let pi = &summary["subjects"][1];
+    assert_eq!(maka["cellToolCalls"], 3);
+    assert_eq!(pi.get("cellToolCalls"), Some(&Value::Null));
+    assert_eq!(pi["reportedCostUsd"], 0.25);
+    assert!(maka.get("reportedCostUsd").is_none());
+
+    let csv = std::fs::read_to_string(out.join("paired.csv")).unwrap();
+    let mut rows = csv.lines();
+    assert!(rows.next().unwrap().ends_with("baseline_agent_execution_ms,candidate_agent_execution_ms,baseline_agent_setup_ms,candidate_agent_setup_ms,baseline_verifier_ms,candidate_verifier_ms"));
+    let fields: Vec<_> = rows.next().unwrap().split(',').collect();
+    let paired = "maka,pi,mixed,1,tie,scored,scored,1,1,0.002";
+    assert!(fields[..10].iter().copied().eq(paired.split(',')));
+    assert!(rows.next().is_none());
+    assert!((fields[10].parse::<f64>().unwrap() - 0.000_027).abs() < 1e-12);
+    assert_eq!(&fields[13..], &["210", "220", "110", "120", "310", "320"]);
+
+    let mut plan = read_json(&plan_path);
+    plan["subjects"][1]["baseUrl"] = json!("https://example.com/v1?key=secret-token");
+    std::fs::write(plan_path, plan.to_string()).unwrap();
+    std::fs::remove_file(&summary_path).unwrap();
+    let rejected = run(&["--resume"]);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("baseUrl"));
+    assert!(!stderr.contains("secret-token"));
+    assert!(!summary_path.exists());
+    assert_eq!(read_invocations(&log).len(), 3);
+}
+
+#[test]
+fn harbor_invalid_subjects_fail_before_creating_batch_artifacts() {
+    let env = TestEnv::new();
+    let task = env.task(&env.tasks_dir, "invalid", Some(30.0));
+    let task = task.to_str().unwrap();
+    let mount = |target| json!({"source": env.tmp, "target": target});
+    let out = env.tmp.join("invalid-out");
+    let secret = "secret-token";
+    for (key, value) in [
+        ("env", json!(["HTTP_PROXY=http://secret-token@proxy:7890"])),
+        ("env", json!(["HTTP_PROXY=${ALL_PROXY}"])),
+        ("mounts", json!([mount("relative")])),
+        ("mounts", json!([mount("/opt/../pi")])),
+        ("mounts", json!([mount("/logs/foo")])),
+        ("mounts", json!([mount("/opt/pi"), mount("/opt/pi")])),
+        ("baseUrl", json!("https://user:secret-token@example.com/v1")),
+        ("baseUrl", json!("https://example.com/v1?key=secret-token")),
+        ("baseUrl", json!("https://example.com/v1#secret-token")),
+        ("kind", json!("unsupported")),
+        ("kwargs", json!({"api_key": secret})),
+        ("maxTurns", json!(0)),
+    ] {
+        let mut subject = harbor_subject("pi");
+        subject[key] = value;
+        let subjects = env.subjects(json!([subject]));
+        let path = subjects.to_str().unwrap();
+        let failure = env.run(&out, &["--task", task, "--subjects-file", path]);
+        assert!(!failure.status.success(), "{key}");
+        let stderr = String::from_utf8_lossy(&failure.stderr);
+        assert!(!stderr.contains(secret), "{key}");
+        assert!(!out.exists(), "{key}: {stderr}");
+    }
+}
+
+#[test]
+fn batch_preserves_unknown_tool_scope_for_agent_result_only() {
+    let env = TestEnv::new();
+    env.task(&env.tasks_dir, "aggregate", Some(30.0));
+    let (harbor, _, log) = env.fake_harbor(json!({"pi": {"trialResult": {
+        "exception_info": {"exception_type": "NonZeroAgentExitCodeError"},
+        "agent_execution": {"started_at": "2026-12-20T00:00:02Z"},
+        "verifier_result": {"rewards": {"reward": 1.0}},
+        "agent_result": {"n_input_tokens": 100, "n_output_tokens": 20, "n_cache_tokens": 0}
+    }}}));
+    let out = env.tmp.join("aggregate-out");
+    let subjects = env.subjects(json!([harbor_subject("pi")]));
+    assert_success(env.run_matrix(&out, &harbor, &subjects, &["--repeats", "2"]));
+    let path = out.join("cells/aggregate/default/r1/cell.json");
+    let mut cell = read_json(&path);
+    assert_eq!(cell["outcome"]["guestStatus"], "subjectStopped");
+    assert_eq!(cell["outcome"]["models"]["input"]["known"], 100);
+    assert_eq!(cell["outcome"].get("toolScope"), Some(&Value::Null));
+    let summary = read_json(&out.join("summary.json"));
+    let subject = &summary["subjects"][0];
+    assert_eq!(subject["scoredTrials"], 2);
+    assert_eq!(subject.get("toolScope"), Some(&Value::Null));
+    assert_eq!(subject.get("providerToolCalls"), Some(&Value::Null));
+    assert_eq!(subject["totalModelCalls"], 0);
+    assert!(subject["completeCostUsd"].as_f64().unwrap() > 0.0);
+
+    cell["outcome"].as_object_mut().unwrap().remove("toolScope");
+    std::fs::write(path, cell.to_string()).unwrap();
+    assert_success(env.harbor_batch(&out, &harbor, &["--resume"]));
+    let summary = read_json(&out.join("summary.json"));
+    let trials = &summary["trials"];
+    let subject = &summary["subjects"][0];
+    assert_eq!(trials[0]["outcome"]["toolScope"], "all");
+    assert_eq!(trials[1]["outcome"].get("toolScope"), Some(&Value::Null));
+    assert_eq!(subject["toolScope"], "mixed");
+    assert_eq!(subject.get("providerToolCalls"), Some(&Value::Null));
+    assert_eq!(read_invocations(&log).len(), 2);
+}
+
+#[test]
+fn batch_saved_plans_and_subject_files_conflict_with_single_subject_flags() {
+    let env = TestEnv::new();
+    let out = env.tmp.join("cli-conflict-out");
+    let cases: [(&[&str], &str); 3] = [
+        (&["--resume", "--provider=deepseek"], "--provider"),
+        (&["--retry-infra", "--max-steps=1"], "--max-steps"),
+        (
+            &[
+                "--subjects-file=subjects.json",
+                "--sandbox-mode=danger-full-access",
+            ],
+            "--sandbox-mode",
+        ),
+    ];
+    for (args, flag) in cases {
+        let run = env.run(&out, args);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success());
+        assert!(
+            stderr.contains("cannot be used with") && stderr.contains(flag),
+            "{stderr}"
+        );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn harbor_batch_separates_reward_from_metering() {
+    let env = TestEnv::new();
+    for task in ["nonzero", "corrupt", "missing"] {
+        env.task(&env.tasks_dir, task, Some(30.0));
+    }
+    let reward = json!({"verifier_result": {"rewards": {"reward": 1.0}}, "reward_valid": true});
+    let mut documented = reward.clone();
+    documented["agent_result"] =
+        json!({"n_input_tokens": 100, "n_output_tokens": 20, "n_cache_tokens": 0});
+    let (harbor, _, _) = env.fake_harbor(json!({
+        "nonzero": {"aider": {"trialResult": documented, "exitCode": 7}},
+        "corrupt": {"aider": {"trialResult": documented, "trajectoryText": "{"}},
+        "*": {"trialResult": reward}
+    }));
+    let subjects = env.subjects(json!([harbor_subject("aider")]));
+    let out = env.tmp.join("invalid-trials");
+    let result = env.run_matrix(&out, &harbor, &subjects, &[]);
+    assert!(!result.status.success());
+    let summary = read_json(&out.join("summary.json"));
+    let subject = &summary["subjects"][0];
+    assert_eq!(subject["infraFailedTrials"], 2);
+    assert_eq!(subject["scoredTrials"], 1);
+    assert_eq!(subject["lowerBoundTrials"], 1);
+    assert_eq!(subject.get("completeCostUsd"), Some(&Value::Null));
+    assert_eq!(subject.get("providerToolCalls"), Some(&Value::Null));
+    let outcome =
+        |task| read_json(&out.join(format!("cells/{task}/default/r1/cell.json")))["outcome"].take();
+    assert_eq!(outcome("nonzero")["status"], "infra_failed");
+    assert_eq!(outcome("corrupt")["status"], "infra_failed");
+    let missing = outcome("missing");
+    assert_eq!(missing["reward"], 1.0);
+    assert_eq!(missing["metering"], "lower_bound");
+    assert_eq!(missing.get("toolScope"), Some(&Value::Null));
 }

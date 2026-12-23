@@ -149,6 +149,22 @@ pub(crate) enum Metering {
     LowerBound,
 }
 
+impl Metering {
+    pub(crate) fn settle(models: &ModelTotals, incomplete: bool) -> Self {
+        if incomplete
+            || models.input.missing > 0
+            || models.output.missing > 0
+            || models.cost.unvalued > models.cost.unpriced
+        {
+            Self::LowerBound
+        } else {
+            Self::Complete {
+                cost_usd: (models.cost.unvalued == 0).then_some(models.cost.known_usd),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageSettlement {
@@ -1194,20 +1210,8 @@ fn settle_usage(
     }
 
     let settled_all = pending.models == 0 && models.aborted == 0 && models.unknown == 0;
-    let lower_bound = !settled_all
-        || models.input.missing > 0
-        || models.output.missing > 0
-        || models.cost.unvalued > models.cost.unpriced;
-    let metering = if lower_bound {
-        Metering::LowerBound
-    } else {
-        Metering::Complete {
-            cost_usd: (models.cost.unvalued == 0).then_some(models.cost.known_usd),
-        }
-    };
-
     Ok(UsageSettlement {
-        metering,
+        metering: Metering::settle(models, !settled_all),
         input_tokens: (settled_all && models.input.missing == 0).then_some(models.input.known),
         cache_tokens: (settled_all && models.cache_read.missing == 0)
             .then_some(models.cache_read.known),
