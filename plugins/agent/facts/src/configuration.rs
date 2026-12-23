@@ -134,7 +134,7 @@ pub struct ConnectionCredentialTarget {
     pub configuration: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConnectionTestSummary {
     pub status: ConnectionTestStatus,
@@ -147,7 +147,7 @@ pub struct ConnectionTestSummary {
     pub error_class: Option<ConnectionTestErrorClass>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionTestStatus {
     Verified,
@@ -155,13 +155,14 @@ pub enum ConnectionTestStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionTestErrorClass {
     Auth,
     Timeout,
     ProviderUnavailable,
     Network,
+    InvalidResponse,
     Unknown,
 }
 

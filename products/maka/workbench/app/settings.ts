@@ -45,6 +45,7 @@ import type {
   SettingsModelDefaults,
   ThinkingLevel,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
+import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
 
 import {
   credentialBasis,
@@ -60,6 +61,16 @@ import {
 import { readSettingsModels, settingsModelKey } from './settingsModels';
 
 type Detail = Extract<SettingsConnectionDetail, { kind: 'ready' }>;
+type ConnectionTestRunResult = ServiceMethods['settingsSetup']['testConnection']['output'];
+type ConnectionTestProjection = Extract<ConnectionTestRunResult, { kind: 'committed' }>['test'];
+type ConnectionTestRejectionReason = Extract<
+  ConnectionTestRunResult,
+  { kind: 'rejected' }
+>['reason'];
+type ConnectionEffectFailureClass = Extract<
+  ConnectionTestProjection,
+  { kind: 'failed' }
+>['errorClass'];
 export type ConnectionOrigin = 'connections' | 'providers';
 export type ConnectionEditor = {
   instance: number;
@@ -108,6 +119,18 @@ export type ModelAction = ConnectionAction & {
   modelId: string;
   originalId: string | null;
 };
+export type ConnectionTestAction = ConnectionAction & { modelId: string };
+export type ConnectionModelTest =
+  | { kind: 'testing' }
+  | { kind: 'verified'; checkedAt: string; latencyMs: number }
+  | {
+      kind: 'failed';
+      checkedAt: string;
+      errorClass: ConnectionEffectFailureClass;
+      statusCode: number | null;
+    }
+  | { kind: 'superseded' }
+  | { kind: 'not_applicable' };
 export type RemovalAction = ConnectionAction & {
   kind: 'connection' | 'key' | 'model';
   modelId: string | null;
@@ -260,6 +283,7 @@ export function createModelSettings(
   const loading = signal(false);
   const connectionsFailed = signal(false);
   const discovery = signal<'idle' | 'fetching' | 'ready' | 'failed'>(restored?.discovery ?? 'idle');
+  const connectionModelTests = signal<Record<string, ConnectionModelTest>>({});
   const confirmation = signal<'connection' | 'key' | 'model' | null>(
     restored?.confirmation ?? null,
   );
@@ -300,6 +324,23 @@ export function createModelSettings(
     form?.enabledModelIds ?? form?.baseline?.editing?.enabledModelIds ?? emptyIds;
   const draftEnabledModelIds = computed(() => draftEnabledIds(editor()));
   const enabledModels = computed(() => new Set(draftEnabledModelIds()));
+  const connectionModelTestKey = (connectionId: string, modelId: string | null) =>
+    `${connectionId}\u0000${modelId ?? '*'}`;
+  const modelTest = (connectionId: string, modelId: string) =>
+    connectionModelTests()[connectionModelTestKey(connectionId, modelId)];
+  const representativeTest = (connectionId: string) =>
+    connectionModelTests()[connectionModelTestKey(connectionId, null)];
+  const setModelTest = (
+    connectionId: string,
+    modelId: string | null,
+    state: ConnectionModelTest | null,
+  ) => {
+    const key = connectionModelTestKey(connectionId, modelId);
+    const next = { ...connectionModelTests() };
+    if (state) next[key] = state;
+    else delete next[key];
+    connectionModelTests.set(next);
+  };
   const knownModelIds = computed(() => {
     const facts = editing();
     return new Set([
@@ -842,6 +883,121 @@ export function createModelSettings(
     }
     return detail;
   };
+  const projectionSummary = (test: ConnectionTestProjection) =>
+    test.kind === 'verified'
+      ? { status: 'verified' as const, checkedAt: test.checkedAt }
+      : {
+          status: test.errorClass === 'auth' ? ('needs_reauth' as const) : ('error' as const),
+          checkedAt: test.checkedAt,
+          errorClass: test.errorClass,
+        };
+  const rejectedTestMessage = (reason: ConnectionTestRejectionReason) => {
+    if (reason === 'no_enabled_model') return message('No enabled model was available to test.');
+    if (reason === 'connection_not_found')
+      return message('The selected connection was removed. Choose another connection.');
+    if (reason === 'connection_disabled')
+      return message(
+        'The selected connection is disabled. Re-enable it in Models or choose another.',
+      );
+    return message('The connection could not be tested. Reload it and try again.');
+  };
+  /** Diagnostic probe; completion never rolls back the saved configuration. */
+  const testModelInline = async (
+    connectionId: string,
+    modelId: string | null,
+    instance: number,
+  ) => {
+    const form = editor();
+    if (
+      !alive ||
+      !form?.baseline ||
+      form.instance !== instance ||
+      form.baseline.target.connectionId !== connectionId
+    )
+      return;
+    setModelTest(connectionId, modelId, { kind: 'testing' });
+    let result: ConnectionTestRunResult;
+    try {
+      result = await mutate('setup', 'testConnection', { connectionId, modelId });
+    } catch {
+      if (alive && editor()?.instance === instance)
+        setModelTest(connectionId, modelId, {
+          kind: 'failed',
+          checkedAt: new Date().toISOString(),
+          errorClass: 'unknown',
+          statusCode: null,
+        });
+      return;
+    }
+    if (!alive || editor()?.instance !== instance) return;
+    if (result.kind === 'committed') {
+      const representative = modelId === null;
+      const testedModelId = result.test.modelId ?? modelId;
+      const state: ConnectionModelTest =
+        result.test.kind === 'verified'
+          ? {
+              kind: 'verified',
+              checkedAt: result.test.checkedAt,
+              latencyMs: result.test.latencyMs,
+            }
+          : {
+              kind: 'failed',
+              checkedAt: result.test.checkedAt,
+              errorClass: result.test.errorClass,
+              statusCode: result.test.statusCode,
+            };
+      setModelTest(connectionId, testedModelId, state);
+      if (representative) setModelTest(connectionId, null, state);
+      const current = editor();
+      if (current?.baseline?.target.connectionId === connectionId) {
+        editor.set({
+          ...current,
+          baseline: {
+            ...current.baseline,
+            target: { ...current.baseline.target, revision: result.connection.revision },
+            editing: current.baseline.editing
+              ? { ...current.baseline.editing, lastTest: projectionSummary(result.test) }
+              : current.baseline.editing,
+          },
+        });
+      }
+      revision.set(result.catalogRevision);
+      connections.set(
+        connections().map((connection) =>
+          connection.basis.connectionId === connectionId
+            ? { ...connection, basis: result.connection }
+            : connection,
+        ),
+      );
+      return;
+    }
+    if (result.kind === 'superseded') {
+      setModelTest(connectionId, modelId, { kind: 'superseded' });
+      try {
+        const latest = await readDetail({ connectionId }, true);
+        if (alive && editor()?.instance === instance) {
+          editor.set({
+            ...editor()!,
+            baseline: latest,
+            ...fields(latest, editor()!.provider),
+          });
+          await loadConnections();
+        }
+      } catch {}
+      return;
+    }
+    setModelTest(connectionId, modelId, { kind: 'not_applicable' });
+    if (alive && editor()?.instance === instance) notice.set(rejectedTestMessage(result.reason));
+  };
+  const testModel = (request: ConnectionTestAction) => {
+    if (!current(request) || busy() || dirty()) return;
+    const form = editor();
+    if (!form?.baseline) return;
+    return run(() =>
+      testModelInline(form.baseline!.target.connectionId, request.modelId, form.instance),
+    );
+  };
+
   const saveConnection = (request: ConnectionAction) => {
     if (!current(request)) return;
     return run(async () => {
@@ -1112,6 +1268,10 @@ export function createModelSettings(
       if (!alive || editor()?.instance !== form.instance) return false;
       discovery.set('ready');
       await loadConnections();
+      const current = editor();
+      if (current?.baseline) {
+        await testModelInline(current.baseline.target.connectionId, null, form.instance);
+      }
       return true;
     } catch (reason) {
       if (alive && editor()?.instance === form.instance) discovery.set('idle');
@@ -1443,6 +1603,7 @@ export function createModelSettings(
         model.set(null);
         page.set('connection');
         notice.set(message('Model saved.'));
+        await testModelInline(result.connection.connectionId, id, form.instance);
       }
     });
   };
@@ -1718,6 +1879,8 @@ export function createModelSettings(
     modelCount: () => modelIndex().length,
     enabledModelCount,
     enabledModels,
+    modelTest,
+    representativeTest,
     setModelEnabled,
     setModelsEnabled,
     discardModelSelection,
@@ -1812,6 +1975,7 @@ export function createModelSettings(
     supportsRequestCompression: () => supportsRequestCompression(editor()!.provider),
     toggleRequestCompression,
     discover,
+    testModel,
     editModel,
     changeModel,
     chooseCatalogModel(request: ModelAction & { reference: CatalogModelReference | null }) {
