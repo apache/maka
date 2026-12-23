@@ -149,17 +149,23 @@ fn apply_behavior_sections(
     session_system_prompt: Option<&str>,
     available_roles_section: &str,
 ) -> Result<Option<SystemPrompt>, String> {
-    if let Some(role) = role
-        && (!role.instruction.is_empty() || !role.skills.is_empty())
-    {
-        text.push_str(maka_agent_facts::i18n::assistant::session_role_heading(
-            language,
-        ));
-        text.push_str(&role.instruction);
-        if !role.skills.is_empty() {
-            text.push_str(maka_agent_facts::i18n::assistant::role_skills_heading(
+    if let Some(role) = role {
+        let has_instruction = !role.instruction.trim().is_empty();
+        if has_instruction || !role.skills.is_empty() {
+            text.push_str(maka_agent_facts::i18n::assistant::session_role_heading(
                 language,
             ));
+        }
+        if has_instruction {
+            text.push_str(&role.instruction);
+        }
+        if !role.skills.is_empty() {
+            let heading = maka_agent_facts::i18n::assistant::role_skills_heading(language);
+            text.push_str(if has_instruction {
+                heading
+            } else {
+                heading.trim_start_matches('\n')
+            });
             text.push_str(&role.skills.join(", "));
         }
     }
@@ -311,8 +317,60 @@ mod tests {
     }
 
     #[test]
+    fn skills_only_role_has_one_blank_line_before_skills() {
+        for language in Language::all() {
+            for instruction in ["", "  \n\t"] {
+                let mut role = test_role(instruction);
+                role.skills = vec!["review".into()];
+                let prompt = apply_behavior_sections(
+                    String::from("Core"),
+                    3,
+                    &test_source(),
+                    language,
+                    Some(&role),
+                    None,
+                    "",
+                )
+                .expect("compose skills-only role")
+                .expect("role prompt");
+                let (intro, skills) = prompt.text.rsplit_once("\n\n").expect("skills paragraph");
+                assert_eq!(intro, intro.trim_end());
+                assert_eq!(skills, skills.trim_start());
+                assert!(skills.ends_with("review"));
+            }
+        }
+    }
+
+    #[test]
     fn instructions_precede_role_and_skill_catalogs_for_both_kinds_of_session() {
+        use maka_agent_api::role::{RoleAvailability, RoleScope, RoleSummary};
         use maka_agent_facts::input::{InputReceipt, MessageInput, RunInput};
+
+        let reviewer = RoleSummary {
+            slug: RoleSlug::parse("reviewer").unwrap(),
+            name: "Reviewer".into(),
+            description: "Code review".into(),
+            location: RoleLocation::UserMaka,
+            scope: RoleScope::User,
+            path: "reviewer.md".into(),
+            enabled: true,
+            availability: RoleAvailability::Available,
+            permissions: RolePermissions::Inherit,
+            workspace: RoleWorkspace::Same,
+            backend: None,
+            backend_display: None,
+            host_capability_ceiling: None,
+            skills: vec![],
+            overridden: false,
+        };
+        let author = RoleSummary {
+            slug: RoleSlug::parse("author").unwrap(),
+            name: "Author".into(),
+            description: String::new(),
+            path: "author.md".into(),
+            ..reviewer.clone()
+        };
+        let catalog = roles::format_available_roles_prompt(&[author, reviewer], Language::EN);
 
         let mut content = MessageInput::from("hello");
         content.preparation.push(InputReceipt {
@@ -335,7 +393,7 @@ mod tests {
         for (mut text, identity) in [
             (bot::bot_prompt(Language::EN, &[], None), "You are Baka"),
             (
-                bot::ordinary_prompt(Language::EN, true, false),
+                bot::ordinary_prompt(Language::EN, &bot::prompt_settings(), None, false),
                 "You are Maka",
             ),
         ] {
@@ -353,7 +411,7 @@ mod tests {
                 Language::EN,
                 Some(&test_role("Check error handling carefully.")),
                 Some("  Reply in concise bullet points.  "),
-                "\n\n# Available Agent Roles\n- reviewer",
+                &catalog,
             )
             .expect("compose with session prompt");
             driver_model::merge_input_skills(&mut prompt, &input).expect("append skills");
@@ -370,8 +428,8 @@ mod tests {
                 "Check error handling carefully.",
                 "# Session instructions",
                 "<session_instructions>\nReply in concise bullet points.\n</session_instructions>",
-                "# Available Agent Roles\n- reviewer",
-                "Available skills",
+                "# Available Agent Roles",
+                "- `author` (Author)\n- `reviewer` (Reviewer): Code review\n\nAvailable skills",
             ] {
                 assert_eq!(text.matches(section).count(), 1, "{section}: {text}");
                 rest = rest.split_once(section).expect("section in order").1;

@@ -531,7 +531,8 @@ impl Owner {
         } else {
             bot::ordinary_prompt(
                 language,
-                self.settings.assistant.is_some(),
+                &self.settings,
+                allowed_tools.as_deref(),
                 self.settings.bot && self.inherits_bot_history(id).await?,
             )
         };

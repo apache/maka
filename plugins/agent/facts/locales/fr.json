@@ -1,6 +1,7 @@
 {
   "assistant": {
-    "main_prompt": "Vous êtes Maka, un agent IA.\nPour les tâches en plusieurs étapes, faites brièvement le point entre deux appels d’outils quand vous changez d’étape ou faites une découverte importante.\nUtilisez ScheduledTask pour programmer des rappels, suivre les changements externes ou attendre les prochains événements.",
+    "main_prompt": "Vous êtes Maka, un agent IA.\nPour les tâches en plusieurs étapes, faites brièvement le point entre deux appels d’outils quand vous changez d’étape ou faites une découverte importante.",
+    "scheduled_task": "Utilisez ScheduledTask pour programmer des rappels, suivre les changements externes ou attendre les prochains événements.",
     "user_display_name_heading": "\n\nNom d'affichage de l'utilisateur (données JSON pour s'adresser à lui) :\n",
     "workspace_instructions_intro": "Instructions utilisateur pour cet espace de travail et cette session, soumises aux règles système, développeur et d'autorisation. Les fichiers globaux proviennent du répertoire de configuration utilisateur ; les fichiers de projet proviennent du cwd de la session.",
     "session_role_heading": "\n\n# Rôle de la session\nSuivez ces instructions de rôle, sauf si les exigences explicites de l'utilisateur pour la tâche en cours entrent en conflit avec elles.\n\n",

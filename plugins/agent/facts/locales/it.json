@@ -1,6 +1,7 @@
 {
   "assistant": {
-    "main_prompt": "Sei Maka, un agente di IA.\nNei lavori in più fasi, aggiorna brevemente l’utente tra una chiamata e l’altra agli strumenti quando passi a una nuova fase o scopri qualcosa di importante.\nUsa ScheduledTask per programmare promemoria, monitorare cambiamenti esterni o attendere eventi successivi.",
+    "main_prompt": "Sei Maka, un agente di IA.\nNei lavori in più fasi, aggiorna brevemente l’utente tra una chiamata e l’altra agli strumenti quando passi a una nuova fase o scopri qualcosa di importante.",
+    "scheduled_task": "Usa ScheduledTask per programmare promemoria, monitorare cambiamenti esterni o attendere eventi successivi.",
     "user_display_name_heading": "\n\nNome visualizzato dell'utente (dati JSON per rivolgersi all'utente):\n",
     "workspace_instructions_intro": "Istruzioni dell'utente per questo workspace e questa sessione, soggette alle regole di sistema, dello sviluppatore e dei permessi. I file globali provengono dalla directory di configurazione dell'utente; i file di progetto provengono dalla cwd della sessione.",
     "session_role_heading": "\n\n# Ruolo della sessione\nSegui queste istruzioni di ruolo a meno che i requisiti espliciti dell'utente per l'attività corrente non siano in conflitto con esse.\n\n",

@@ -1,6 +1,7 @@
 {
   "assistant": {
-    "main_prompt": "Sie sind Maka, ein KI-Agent.\nInformieren Sie bei mehrstufigen Aufgaben zwischen den Tool-Aufrufen kurz über den Fortschritt, wenn Sie eine neue Phase beginnen oder etwas Wichtiges herausfinden.\nVerwenden Sie ScheduledTask für zeitgesteuerte Erinnerungen, um externe Änderungen zu verfolgen oder auf weitere Ereignisse zu warten.",
+    "main_prompt": "Sie sind Maka, ein KI-Agent.\nInformieren Sie bei mehrstufigen Aufgaben zwischen den Tool-Aufrufen kurz über den Fortschritt, wenn Sie eine neue Phase beginnen oder etwas Wichtiges herausfinden.",
+    "scheduled_task": "Verwenden Sie ScheduledTask für zeitgesteuerte Erinnerungen, um externe Änderungen zu verfolgen oder auf weitere Ereignisse zu warten.",
     "user_display_name_heading": "\n\nAnzeigename des Benutzers (JSON-Daten für die Anrede):\n",
     "workspace_instructions_intro": "Benutzeranweisungen für diesen Arbeitsbereich und diese Sitzung, vorbehaltlich System-, Entwickler- und Berechtigungsregeln. Globale Dateien stammen aus dem Benutzer-Konfigurationsverzeichnis; Projektdateien stammen aus dem cwd der Sitzung.",
     "session_role_heading": "\n\n# Sitzungsrolle\nBefolgen Sie diese Rollenanweisungen, sofern die ausdrücklichen Anforderungen des Benutzers für die aktuelle Aufgabe ihnen nicht widersprechen.\n\n",

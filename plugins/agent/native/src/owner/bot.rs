@@ -2132,14 +2132,22 @@ fn bot_modality_fact(
 
 pub(super) fn ordinary_prompt(
     language: Language,
-    assistant: bool,
+    settings: &Configuration,
+    allowed_tools: Option<&[String]>,
     inherited_bot_history: bool,
 ) -> String {
-    let mut text = if assistant {
-        maka_agent_facts::i18n::assistant::main_prompt(language).to_owned()
-    } else {
-        String::new()
-    };
+    use maka_agent_facts::i18n::assistant;
+
+    let mut text = String::new();
+    if settings.assistant.is_some() {
+        text.push_str(assistant::main_prompt(language));
+        if settings.scheduled_tasks
+            && allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "ScheduledTask"))
+        {
+            text.push('\n');
+            text.push_str(assistant::scheduled_task(language));
+        }
+    }
     if inherited_bot_history {
         if !text.is_empty() {
             text.push_str("\n\n");
@@ -2235,6 +2243,17 @@ fn storage(error: StoreError) -> ToolError {
 }
 
 #[cfg(test)]
+pub(super) fn prompt_settings() -> Configuration {
+    serde_json::from_value(serde_json::json!({
+        "assistant": {},
+        "scheduledTasks": true,
+        "permissions": {"access": "read_only", "requestPermissions": false},
+        "tools": []
+    }))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod prompt_tests {
     use super::*;
 
@@ -2244,6 +2263,7 @@ mod prompt_tests {
 
     #[test]
     fn bot_prompt_matches_held_tools_in_every_language() {
+        let settings = prompt_settings();
         let full = held(&[
             "SessionCreate",
             "SessionSend",
@@ -2290,8 +2310,16 @@ mod prompt_tests {
             ] {
                 assert!(!prompt.contains(name), "{prompt}");
             }
-            let ordinary = ordinary_prompt(language, true, false);
-            assert!(ordinary.contains("Maka") && ordinary.contains("ScheduledTask"));
+            let ordinary = ordinary_prompt(language, &settings, None, false);
+            assert_eq!(
+                ordinary_prompt(language, &settings, Some(&full), false),
+                ordinary
+            );
+            let restricted = ordinary_prompt(language, &settings, Some(&held(&["Read"])), false);
+            let (base, task) = ordinary.rsplit_once('\n').unwrap();
+            assert_eq!(restricted, base);
+            assert!(base.contains("Maka") && !base.contains("ScheduledTask"));
+            assert!(task.contains("ScheduledTask"));
             for name in [
                 "Baka",
                 "SendUser",
@@ -2388,18 +2416,25 @@ mod prompt_tests {
 
     #[test]
     fn ordinary_forks_clarify_direct_replies_without_becoming_baka() {
-        let ordinary = ordinary_prompt(Language::ZH_CN, true, false);
+        let mut settings = prompt_settings();
+        let ordinary = ordinary_prompt(Language::ZH_CN, &settings, None, false);
         assert!(ordinary.starts_with("你是 Maka，一个 AI Agent。\n在多步骤任务中"));
         assert_eq!(ordinary.lines().count(), 3);
-        let fork = ordinary_prompt(Language::ZH_CN, true, true);
+        let fork = ordinary_prompt(Language::ZH_CN, &settings, None, true);
         assert!(fork.starts_with(&ordinary));
         assert!(!fork.contains("Baka"));
-        let clarification = ordinary_prompt(Language::ZH_CN, false, true);
+        settings.scheduled_tasks = false;
+        let managed = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(managed.starts_with("你是 Maka"));
+        assert!(!managed.contains("ScheduledTask"));
+        settings.assistant = None;
+        let clarification = ordinary_prompt(Language::ZH_CN, &settings, None, true);
         assert!(clarification.contains(
             "reply directly to the user in plain text and do not call SendUser or sleep"
         ));
         assert!(fork.ends_with(&clarification));
-        assert!(ordinary_prompt(Language::ZH_CN, false, false).is_empty());
+        assert!(managed.ends_with(&clarification));
+        assert!(ordinary_prompt(Language::ZH_CN, &settings, None, false).is_empty());
     }
 
     #[test]

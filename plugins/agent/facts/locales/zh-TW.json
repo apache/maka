@@ -1,6 +1,7 @@
 {
   "assistant": {
-    "main_prompt": "你是 Maka，一個 AI Agent。\n執行多步驟任務時，若進入新階段或有重要發現，在工具呼叫之間簡短說明進度。\n需要定時提醒、持續追蹤外部狀態變化或等待後續事件時，請使用 ScheduledTask。",
+    "main_prompt": "你是 Maka，一個 AI Agent。\n執行多步驟任務時，若進入新階段或有重要發現，在工具呼叫之間簡短說明進度。",
+    "scheduled_task": "需要定時提醒、持續追蹤外部狀態變化或等待後續事件時，請使用 ScheduledTask。",
     "user_display_name_heading": "\n\n使用者顯示名稱（JSON 資料，用於稱呼）：\n",
     "workspace_instructions_intro": "適用於此工作區和對話的使用者指令，遵循系統、開發者和權限規則。全域檔案來自使用者設定目錄；專案檔案來自對話的 cwd。",
     "session_role_heading": "\n\n# 會話角色說明\n在目前任務的明確要求不與之衝突的前提下，遵循以下角色設定：\n\n",
