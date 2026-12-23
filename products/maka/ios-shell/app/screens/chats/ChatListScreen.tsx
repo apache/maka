@@ -125,7 +125,12 @@ import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
-import { adjacentChatKey, botReadTarget, selectableChats, type Selection } from './chatListSelection';
+import {
+  adjacentChatKey,
+  botReadTarget,
+  selectableChats,
+  type Selection,
+} from './chatListSelection';
 import {
   ChatListSelectionBar,
   type ChatSelection,
