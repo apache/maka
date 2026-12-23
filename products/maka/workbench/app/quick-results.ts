@@ -378,6 +378,28 @@ export function recommended<
 
 export const isFrequent = (used: Used) => used.uses >= FREQUENT_USES;
 
+export function entryRecommendedAt(entry: {
+  readonly unread?: boolean | undefined;
+  readonly recommendedAt?: number | undefined;
+}): number | undefined {
+  if (typeof entry.recommendedAt === 'number' && Number.isFinite(entry.recommendedAt)) {
+    return entry.recommendedAt;
+  }
+  return entry.unread === true ? 0 : undefined;
+}
+
+export function entryTrailing(options: {
+  readonly unread?: boolean | undefined;
+  readonly trailing?: string | undefined;
+  readonly shortcutLabel?: string | undefined;
+  readonly commandLabel: string;
+}): string {
+  if (options.unread && options.trailing) return options.trailing;
+  return options.shortcutLabel
+    ? `${options.shortcutLabel}   ${options.commandLabel}`
+    : (options.trailing ?? options.commandLabel);
+}
+
 export const STARTER_COMMANDS: readonly string[] = [
   'maka.quick-chat/bot',
   'maka.applications/search',

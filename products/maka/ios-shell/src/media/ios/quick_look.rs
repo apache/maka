@@ -36,6 +36,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     ffi::c_void,
+    fs::File,
     path::Path,
     ptr::NonNull,
     sync::Arc,
@@ -45,6 +46,8 @@ use tokio_util::sync::CancellationToken;
 
 #[link(name = "QuickLook", kind = "framework")]
 unsafe extern "C" {}
+
+type EditedCopy = Result<Option<File>, JsError>;
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -64,7 +67,9 @@ struct Items {
     count: u32,
     selected: watch::Sender<u32>,
     urls: RefCell<BTreeMap<u32, Retained<NSURL>>>,
-    closed: Cell<Option<oneshot::Sender<()>>>,
+    editable: bool,
+    saved: Cell<EditedCopy>,
+    closed: Cell<Option<oneshot::Sender<EditedCopy>>>,
 }
 
 define_class!(
@@ -109,6 +114,21 @@ define_class!(
             false
         }
 
+        #[unsafe(method(previewController:editingModeForPreviewItem:))]
+        fn editing_mode(&self, _: &UIViewController, _: &AnyObject) -> isize {
+            // QLPreviewItemEditingModeCreateCopy; never update the input.
+            if self.ivars().editable { 2 } else { 0 }
+        }
+
+        #[unsafe(method(previewController:didSaveEditedCopyOfPreviewItem:atURL:))]
+        fn saved(&self, _: &UIViewController, _: &AnyObject, url: &NSURL) {
+            // Quick Look owns the temporary URL. Pin only the latest file before
+            // returning; the worker can read it even after UIKit unlinks it.
+            let result = url.path().ok_or_else(|| error("Missing Markup image"))
+                .and_then(|path| File::open(path.to_string()).map_err(error));
+            self.ivars().saved.set(result.map(Some));
+        }
+
         #[unsafe(method(previewControllerDidDismiss:))]
         fn closed(&self, _: &UIViewController) {
             self.finish();
@@ -124,7 +144,7 @@ define_class!(
 impl Source {
     fn finish(&self) {
         if let Some(done) = self.ivars().closed.take() {
-            let _ = done.send(());
+            let _ = done.send(self.ivars().saved.replace(Ok(None)));
         }
     }
 }
@@ -187,9 +207,10 @@ fn present(
     mtm: MainThreadMarker,
     top: &UIViewController,
     path: &Path,
+    editable: bool,
     count: u32,
     selected: watch::Sender<u32>,
-    closed: oneshot::Sender<()>,
+    closed: oneshot::Sender<EditedCopy>,
     shown: oneshot::Sender<()>,
 ) -> Result<MainThreadBound<Presentation>, JsError> {
     let url = file_url(path);
@@ -207,6 +228,8 @@ fn present(
         count,
         selected,
         urls: RefCell::new(BTreeMap::from([(index, url)])),
+        editable,
+        saved: Cell::new(Ok(None)),
         closed: Cell::new(Some(closed)),
     });
     // SAFETY: Source implements the required Quick Look selectors and lives through dismissal.
@@ -246,7 +269,7 @@ enum Start {
     Presented(MainThreadBound<Presentation>),
     Waiting {
         transition: oneshot::Receiver<()>,
-        closed: oneshot::Sender<()>,
+        closed: oneshot::Sender<EditedCopy>,
         shown: oneshot::Sender<()>,
     },
     Cancelled,
@@ -255,9 +278,10 @@ enum Start {
 fn start(
     mtm: MainThreadMarker,
     path: &Path,
+    editable: bool,
     count: u32,
     selected: watch::Sender<u32>,
-    closed: oneshot::Sender<()>,
+    closed: oneshot::Sender<EditedCopy>,
     shown: oneshot::Sender<()>,
 ) -> Result<Start, JsError> {
     let mut top = root_presenter(mtm)?;
@@ -289,14 +313,15 @@ fn start(
             shown,
         });
     }
-    present(mtm, &top, path, count, selected, closed, shown).map(Start::Presented)
+    present(mtm, &top, path, editable, count, selected, closed, shown).map(Start::Presented)
 }
 
 pub(in crate::media) async fn show(
     files: &mut VecDeque<(u32, StagedFile)>,
+    editable: bool,
     cancel: CancellationToken,
     mut gallery: Option<DocumentGallery>,
-) -> Result<(), JsError> {
+) -> EditedCopy {
     let (mut shown, presented) = oneshot::channel();
     let (mut closed, mut dismissed) = oneshot::channel();
     let (selected, mut selection) = watch::channel(files[0].0);
@@ -314,11 +339,11 @@ pub(in crate::media) async fn show(
                 let _ = tx.send(Ok(Start::Cancelled));
             } else {
                 let mtm = MainThreadMarker::new().expect("main queue");
-                let _ = tx.send(start(mtm, &path, count, selected, closed, shown));
+                let _ = tx.send(start(mtm, &path, editable, count, selected, closed, shown));
             }
         });
         match rx.await.map_err(error)?? {
-            Start::Cancelled => return Ok(()),
+            Start::Cancelled => return Ok(None),
             Start::Presented(presentation) => break presentation,
             Start::Waiting {
                 transition,
@@ -327,7 +352,7 @@ pub(in crate::media) async fn show(
             } => {
                 match cancel.run_until_cancelled(transition).await {
                     Some(result) => result.map_err(error)?,
-                    None => return Ok(()),
+                    None => return Ok(None),
                 }
                 closed = next_closed;
                 shown = next_shown;
@@ -337,6 +362,9 @@ pub(in crate::media) async fn show(
     // Even on cancellation, wait for UIKit to accept dismissal before releasing the file.
     if presented.await.is_err() {
         release(Arc::new(presentation)).await?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         return Err(error("Could not present Quick Look"));
     }
     // Keep the weak UIKit data source and the staged file alive until either
@@ -366,7 +394,7 @@ pub(in crate::media) async fn show(
         }
     };
     release(presentation).await?;
-    result.map_err(error)
+    result.map_err(error)?
 }
 
 async fn install(

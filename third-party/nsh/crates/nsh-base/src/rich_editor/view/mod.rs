@@ -118,7 +118,7 @@ pub struct RichEditorProps {
     /// Inline styles of the parts, over their classes.
     #[prop(default)]
     pub styles: Prop<RichEditorStyles>,
-    /// What screen readers call the editor.
+    /// What screen readers call the editor (default: its `placeholder`).
     pub accessibility_label: Prop<Option<SharedString>>,
     /// Shows the input accessory with this `nativeID` over the keyboard
     /// while the editor has the focus (`input_accessory_view`, TS

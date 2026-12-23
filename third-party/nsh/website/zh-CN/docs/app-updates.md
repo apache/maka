@@ -1,7 +1,7 @@
 ---
 title: 应用更新
 description: "让打包后的应用自我更新：从 GitHub Releases 或自己的服务器，清单签名，下载校验。"
-order: 20.5
+order: 40
 group: delivery
 ---
 
@@ -12,7 +12,8 @@ group: delivery
 | 平台 | 行为 |
 | --- | --- |
 | macOS、Windows、Linux | 检查、下载、替换应用并重启 |
-| iOS、Android | 只检查，并给出引导用户前往的链接 |
+| Android（直发 `.apk`） | 检查、下载并校验 APK，拉起 Android 系统安装器 |
+| iOS、Android（Play 商店 `.aab` / `--link`） | 只检查，并给出引导用户前往的链接 |
 | Web | 无需处理，部署即更新，`checkForUpdate` 返回 `null` |
 | 所有原生平台 | 以签名包运行更新的 TSX 版本（见 [OTA 更新](#ota-更新)） |
 
@@ -83,9 +84,9 @@ if (update?.canInstall) {
 }
 ```
 
-`update` 包含 `version`、`notes`、`url` 和 `canInstall`。iOS、Android 上 `canInstall` 为 false；桌面端如果应用装在用户无法写入的位置（如系统包），也为 false。开发运行时 `checkForUpdate` 返回 `null`。
+`update` 包含 `version`、`notes`、`url` 和 `canInstall`。装在用户可写位置的桌面打包应用，以及清单提供了带 `sha256` 的 APK 且声明了 `REQUEST_INSTALL_PACKAGES` 与 `UpdateApkProvider` 的直发 Android `.apk` 上，`canInstall` 为 true；iOS、Android Play 商店 `.aab` 包（省略这两项声明，且在混合清单中仅选择 `"android"` 下的商店链接）、商店 `--link` 条目以及装在只有系统可写目录的桌面系统包上为 false。开发运行时 `checkForUpdate` 返回 `null`。
 
-`installAndRestart` 像 `Application.restart()` 一样重启应用：当前进程像用户退出时那样退出，进程结束后新版本启动。如果失败，应用保持原样。不想打断用户时改用 `installOnQuit()`：更新现在就校验好，应用退出时替换，下次启动就是新版本。每个函数、它的错误以及 `nsh.json` 的键见 [nsh/updater 参考](../modules/nsh-updater.md)。
+桌面上 `installAndRestart` 像 `Application.restart()` 一样重启应用：当前进程像用户退出时那样退出，进程结束后新版本启动。Android 上 `installAndRestart` 会检查「安装未知应用」权限（未授权时打开系统设置供用户开启），然后拉起系统包安装器安装已校验的 APK。失败或取消时应用保持原样。桌面上不想打断用户时改用 `installOnQuit()`：更新现在就校验好，应用退出时替换，下次启动就是新版本。每个函数、它的错误以及 `nsh.json` 的键见 [nsh/updater 参考](../modules/nsh-updater.md)。
 
 ## 发布新版本
 
@@ -93,15 +94,19 @@ if (update?.canInstall) {
 
 ```sh
 nsh package --target linux   # My-App-1.3.0-linux-x86_64.tar.gz
-nsh package --target macos   # My-App-1.3.0-macos-aarch64.tar.gz
+nsh package --target macos --sign "Developer ID Application: …"  # My-App-1.3.0-macos-aarch64.tar.gz
 nsh package --target windows # My-App-1.3.0-windows-x86_64.zip
+nsh package --target android --keystore release.jks --key-alias upload  # My-App-1.3.0-android-aarch64.apk、My-App-1.3.0-android-arm.apk
 
-nsh update-manifest *.tar.gz *.zip \
+nsh update-manifest My-App-1.3.0-*.tar.gz My-App-1.3.0-*.zip My-App-1.3.0-*.apk \
   --notes CHANGES.md \
   --key keys/update.secret \
   --base-url "https://github.com/<owner>/<repo>/releases/download/<tag>" \
-  --link ios=https://apps.apple.com/app/id000000000
+  --link ios=https://apps.apple.com/app/id000000000 \
+  --link android=https://play.google.com/store/apps/details?id=com.example.app
 ```
+
+Android 直发 APK 更新时，每个版本都必须用同一份 `--keystore` 和 `--key-alias` 签名，系统才会允许覆盖安装。`nsh package --target android` 会按 APK 实际包含的每个 ABI 写出带版本号的更新包（`arm64-v8a` 对应 `"android-aarch64"`，`armeabi-v7a` 对应 `"android-arm"`，`x86_64` 对应 `"android-x86_64"`），因此仅含 ARM 的包不会推送给 `x86_64` 设备，也可在同一份清单里与 `--link android=<Play 商店链接>` 共存。Google Play 的 `.aab` 构建（`--format aab`）省略 `REQUEST_INSTALL_PACKAGES` 与 `UpdateApkProvider`，不会触发应用内 APK 安装，且只选择 `"android"` 商店链接。
 
 把压缩包、`latest.json` 和 `latest.json.sig`（使用 `--key` 时）上传为 GitHub Release 的附件，或放到自己服务器的同一目录。GitHub 上标记为 draft 或 prerelease 的版本不会被推送。
 
@@ -146,9 +151,9 @@ if (await checkForPackage()) {
 - 压缩包的大小和 SHA-256。
 - 新应用：必须是一个可运行的应用（可执行文件，macOS 上还有代码签名）。它的 id 和可执行文件名可以和已安装的不同，所以更新可以给应用改名或换 id：把更新绑定到应用的是清单签名。共用签名密钥的应用会安装各自 `"updater"` 来源提供的任何内容。
 - 当前进程就是这个包本身：运行在其他应用内的 NSH 模块无法替换宿主。
-- OTA 包：按 `packages.roots` 校验签名、应用 id、比当前运行及之前运行过的都新的构建号、所需运行时、大小和 SHA-256。
+- OTA 包：按 `packages.roots` 校验签名、应用 id、比当前运行及之前运行过的都新的构建号、所需的运行时和原生代码（nshm 与运行时部件，下载前看清单条目，下载后看包本身）、大小和 SHA-256。
 
-macOS 上 `nsh package` 用的是 ad hoc 签名，可用于测试，但在其他 Mac 上可能被 Gatekeeper 拦截。正式分发时，请用 Developer ID 给 `.app` 签名并公证，再以同样的文件名重新打包（`tar -czf <压缩包> <Name>.app`），然后运行 `nsh update-manifest`。
+macOS 上 `nsh package` 只为它签了名的应用（`--sign`）生成更新压缩包，未签名的应用没有（见[未签名的包](./packaging.md#未签名的包)）。`--sign -` 是 ad hoc 签名，可用于测试，但在其他 Mac 上可能被 Gatekeeper 拦截。正式分发时，请用 Developer ID 给 `.app` 签名并公证，再以同样的文件名重新打包（`tar -czf <压缩包> <Name>.app`），然后运行 `nsh update-manifest`。
 
 ## Rust 应用
 

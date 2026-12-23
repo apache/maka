@@ -653,6 +653,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
     let surface_ref = surface.reference().clone();
     let hist_input = ContentBlob::json(&maka_agent_facts::input::RunInput::HistorySource {
         source: dummy_ref.clone(),
+        resume_discovery: false,
     })
     .unwrap();
 

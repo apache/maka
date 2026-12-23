@@ -1,7 +1,7 @@
 ---
 title: JSX and components
 description: How NSH describes UI in TSX and in Rust - elements, components, props, children, control flow, refs and spreads - and how the JSX compiler and Rust's builders make the same native elements.
-order: 30
+order: 10
 group: ui
 demo: guide-components
 ---

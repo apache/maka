@@ -19,7 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { diskFileActions, treeFileActions } from '../app/fileActions.ts';
+import {
+  diskFileActions,
+  externalBasename,
+  isMacOsAppBundlePath,
+  treeFileActions,
+} from '../app/fileActions.ts';
 
 const host = {
   localFolderPicker: true,
@@ -108,5 +113,44 @@ test('a tree menu cannot act after deactivation or a session switch', async () =
     await actions.openInDefaultApp();
     await actions.reveal();
     await directory.reveal();
+  }
+});
+
+test('externalBasename strips trailing forward and backward slashes on Windows and POSIX paths', () => {
+  assert.equal(externalBasename('C:\\Users\\ELAINA\\proj\\'), 'proj');
+  assert.equal(externalBasename('C:\\Users\\ELAINA\\proj\\\\'), 'proj');
+  assert.equal(externalBasename('C:\\'), 'C:');
+  assert.equal(externalBasename('\\\\server\\share\\'), 'share');
+  assert.equal(externalBasename('/Users/dev/proj/'), 'proj');
+  assert.equal(externalBasename('/'), '/');
+});
+
+test('isMacOsAppBundlePath matches macOS .app bundle paths and ignores dotfiles and non-macOS', () => {
+  for (const path of [
+    '/Applications/Safari.app',
+    '/Applications/Safari.APP',
+    '/Applications/My App.App/',
+    '/Applications/Safari.app///',
+    'Safari.app',
+    './build/Maka.app',
+    'C:\\Apps\\Demo.app\\',
+  ]) {
+    assert.equal(isMacOsAppBundlePath(path, 'macos'), true, path);
+    assert.equal(isMacOsAppBundlePath(path, 'linux'), false, path);
+    assert.equal(isMacOsAppBundlePath(path, 'windows'), false, path);
+    assert.equal(isMacOsAppBundlePath(path, 'web'), false, path);
+  }
+  for (const path of [
+    '',
+    '/',
+    '.app',
+    '/tmp/.app',
+    '/tmp/.app/',
+    'C:\\Users\\a\\.app',
+    '/Applications/Safari.app/Contents/Info.plist',
+    '/tmp/archive.app.zip',
+    '/tmp/myapp',
+  ]) {
+    assert.equal(isMacOsAppBundlePath(path, 'macos'), false, path);
   }
 });

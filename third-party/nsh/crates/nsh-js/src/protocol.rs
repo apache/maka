@@ -573,6 +573,22 @@ impl<'r, 'js> HostInput for Js<'r, 'js> {
     fn node(&self) -> Option<NodeId> {
         crate::dom::node_id(self.value.ctx().as_raw().as_ptr(), self.value.as_raw())
     }
+
+    fn json(&self) -> Option<nsh_core::JsonValue> {
+        // A value JSON cannot hold throws: the prop is refused with a
+        // warning, not an uncaught exception.
+        to_json(&self.value)
+            .inspect_err(|_| {
+                let _ = crate::web::js::take_exception(self.value.ctx().as_raw().as_ptr());
+            })
+            .ok()
+    }
+
+    fn callback(&self) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        let cx = self.value.ctx().as_raw().as_ptr();
+        let v = self.value.as_raw();
+        crate::web::js::is_function(cx, v).then(|| crate::classes::new_callback(cx, v))
+    }
 }
 
 /// The op setting prop `name` to `value`: a style, a registered native
@@ -1442,19 +1458,15 @@ fn decode_composite(
                 nsh_core::js::animation::keyframes_composite(input, node)
             })?
         }
-        // A motion's `play`: its channels' nodes (by `MotionChannel::ALL`) and
-        // the motion; `reduced` lands it at its end without moving.
+        // A motion's `play`: the tracks select the channels to materialize.
         "motion" => {
-            let list: Array = o.get("nodes")?;
-            let mut nodes = [0 as nsh_core::animation::NodeId; 9];
-            let len = take_len(&list, &mut r.budget)? as usize;
-            for (i, node) in nodes.iter_mut().enumerate().take(len) {
-                *node = list.get::<f64>(i)? as _;
-            }
+            let channels: Array = o.get("channels")?;
+            take_len(&channels, &mut r.budget)?;
             let motion = decode_host(o.get("motion")?, &mut r.budget, |input| {
                 nsh_core::js::animation::motion_spec(input)
             })?
             .ok_or_else(|| Exception::throw_type(r.cx, "motion: unknown motion"))?;
+            let nodes = crate::animated::motion_nodes(channels, &motion)?;
             motion.composite(
                 &nodes,
                 o.get::<_, Option<bool>>("reduced")?.unwrap_or(false),
@@ -1979,6 +1991,42 @@ mod tests {
 
     #[test]
     fn style_longhands_win_whatever_the_key_order() {
+        let shorthand = "transition: 'opacity 100ms ease-in, transform 250ms linear'";
+        let overrides =
+            "transitionDuration: 180, transitionDelay: 25, transitionTimingFunction: 'ease-out'";
+        for (properties, expected) in [
+            ("", vec![2, 4]),
+            (", transitionProperty: 'colors'", vec![1]),
+        ] {
+            for source in [
+                format!("{{ {shorthand}, {overrides}{properties} }}"),
+                format!("{{ {overrides}{properties}, {shorthand} }}"),
+            ] {
+                let mut result = nsh_core::Style::default();
+                style(&source).apply(&mut result);
+                let groups: Vec<_> = result
+                    .view
+                    .transitions()
+                    .map(|t| {
+                        assert_eq!(
+                            (t.duration, t.delay, t.easing),
+                            (180.0, 25.0, [0.0, 0.0, 0.58, 1.0])
+                        );
+                        t.properties.0
+                    })
+                    .collect();
+                assert_eq!(groups, expected, "{source}");
+            }
+        }
+        for source in [
+            "{transition: 'none', transitionDuration: 120}",
+            "{transitionDuration: 120, transition: 'none'}",
+        ] {
+            let mut result = nsh_core::Style::default();
+            style(source).apply(&mut result);
+            assert_eq!(result.view.transitions().count(), 0);
+        }
+
         // As React Native flattens the styles of an array into one object,
         // the longhand of a later style wins too.
         let longhand_last = style("{ borderWidth: 2, borderTopWidth: 5, padding: 4 }");

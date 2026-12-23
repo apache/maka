@@ -191,6 +191,12 @@ pub(crate) struct Ed {
     owner: Owner,
 }
 
+/// Prop effects track their inputs. Publishing the resulting change to the
+/// rows is bookkeeping for the editor's mutable state.
+fn bump_revision(revision: Signal<u64>) {
+    untracked(|| revision.update(|r| *r += 1));
+}
+
 impl Ed {
     /// Spawns `task` under the editor's owner (see `owner`).
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
@@ -374,7 +380,7 @@ impl Ed {
                 if on {
                     ed.load_syntaxes();
                 }
-                ed.hl_rev.update(|r| *r += 1);
+                bump_revision(ed.hl_rev);
             }
         });
         let ed = self.clone();
@@ -425,7 +431,7 @@ impl Ed {
                 st.set_search(search);
                 st.search_result()
             };
-            ed.marks_rev.update(|r| *r += 1);
+            bump_revision(ed.marks_rev);
             ed.cx.emit(EditorEvent::SearchChange(result));
         });
         let ed = self.clone();
@@ -436,7 +442,7 @@ impl Ed {
                 let marks = diagnostics::resolve(&st.buffer, &items, |d| d.range);
                 st.set_diagnostics(marks);
             }
-            ed.marks_rev.update(|r| *r += 1);
+            bump_revision(ed.marks_rev);
         });
         let ed = self.clone();
         effect(move || {
@@ -447,7 +453,7 @@ impl Ed {
                 let marks = diagnostics::resolve(&st.buffer, &indexes, |i| items[*i].range);
                 st.set_decorations(marks, items)
             };
-            ed.marks_rev.update(|r| *r += 1);
+            bump_revision(ed.marks_rev);
             if relaid {
                 ed.bump_text();
             }
@@ -477,7 +483,7 @@ impl Ed {
             }
             let composing = ed.st.borrow().composing();
             if ed.composing.with_untracked(|c| *c != composing) {
-                ed.composing.set(composing);
+                untracked(|| ed.composing.set(composing));
             }
         });
     }
@@ -516,17 +522,38 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
-            self.end_snippet();
-            self.bump_text();
-            self.bump_selection();
-            self.schedule_highlight();
+            untracked(|| self.after_text_replaced(false));
         }
+    }
+
+    /// Resets transient sessions and publishes view revisions and derived
+    /// state after a programmatic full-text replacement (`set_text` or a
+    /// controlled `value` update).
+    fn after_text_replaced(&self, report_text: bool) {
+        {
+            let st = self.st.borrow();
+            self.sel_history.borrow_mut().reset(&st.selections);
+        }
+        self.hide_completions();
+        self.hide_inline_completion();
+        self.end_snippet();
+        self.empty_sink();
+        self.bump_text();
+        self.bump_selection();
+        self.marks_rev.update(|r| *r += 1);
+        if report_text {
+            self.report_text();
+        }
+        self.report_selections();
+        self.report_search();
+        self.report_folds();
+        self.schedule_highlight();
     }
 
     // Revisions.
 
     pub(crate) fn bump_text(&self) {
-        self.text_rev.update(|r| *r += 1);
+        bump_revision(self.text_rev);
     }
 
     /// The selections changed: a label they now touch or no longer touch
@@ -1170,6 +1197,19 @@ impl Ed {
         self.after(outcome);
     }
 
+    /// A paste from the sink: reports `onPaste` (with native file grants for
+    /// `uris`) before inserting `p.text` when `pasteBehavior` is `Insert`.
+    /// Read-only editors ignore pastes.
+    pub(crate) fn paste_event(&self, p: &PasteEvent, emit: &dyn Fn(EditorEvent)) {
+        if self.props.read_only.get_untracked() {
+            return;
+        }
+        emit(EditorEvent::Paste(p.clone()));
+        if self.props.paste_behavior.get_untracked() == PasteBehavior::Insert {
+            self.paste(&p.text);
+        }
+    }
+
     /// Pastes `text` (what the sink reports a paste of).
     pub(crate) fn paste(&self, text: &str) {
         let line_wise = self.line_copy.borrow().as_deref() == Some(text);
@@ -1424,14 +1464,13 @@ impl Ed {
             let mut st = self.st.borrow_mut();
             let before = st.selections.clone();
             let changes = st.buffer.set_text(text, &before, &before);
+            st.unechoed.clear();
+            st.reported_pending = false;
             st.changed(&changes);
             changes
         };
         if !changes.is_empty() {
-            self.bump_text();
-            self.bump_selection();
-            self.report_text();
-            self.schedule_highlight();
+            self.after_text_replaced(true);
         }
     }
 
@@ -2137,6 +2176,7 @@ pub(crate) fn drawn_font(family: SharedString, size: Points, line_height: Points
     Font {
         family,
         size: size * scale,
+        weight: FontWeight::NORMAL,
         line_height: crate::terminal::row_height(line_height * scale),
     }
 }

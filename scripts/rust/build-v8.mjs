@@ -63,6 +63,7 @@ export async function buildV8({
   target,
   env,
   metadata,
+  host = { platform: process.platform, arch: process.arch },
   compile = compileV8,
   prepareSourceDir = prepareV8SourceDir,
 }) {
@@ -83,6 +84,13 @@ export async function buildV8({
             key: configuration.key,
             target,
           });
+        }
+        // Repeated from compileV8: editing compile-v8.mjs changes every V8 cache key and
+        // orphans the pins.
+        if (host.platform === 'linux' && host.arch === 'arm64') {
+          throw new Error(
+            `No V8 prebuilt is pinned for cache key ${configuration.key} (requested target ${target}). This linux/arm64 host cannot run Chromium's Linux_x64 Clang, so no V8 source build starts.`,
+          );
         }
         sourceDir = await prepareSourceDir(directory);
         return compile({ ...configuration, directory: sourceDir.directory, target, env });

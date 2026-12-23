@@ -128,11 +128,10 @@ impl Query for FindQuery {
         // Literal raw grams are safe only for exact-case pruning. Unicode regex simple
         // folding is not NFC/lowercase; that path verifies a bounded indexed range.
         let grams = if input.case_sensitive {
-            Some(crate::recall::terms::expression(&[input
-                .query
-                .chars()
-                .take(3)
-                .collect::<String>()]))
+            Some(crate::recall::terms::expression(
+                &[input.query.chars().take(3).collect::<String>()],
+                " AND ",
+            ))
         } else {
             None
         };

@@ -1,7 +1,7 @@
 ---
 title: 方案对比
 description: 写给 Electron、Tauri、React Native、Flutter、GPUI、Qt 和 Slint 团队：Native Shell 的来历、与各框架的能力对比和实测数字、迁移的得失与试点方法，以及与 WebView、服务端驱动 UI 等发布后下发界面方案的比较。
-order: 2
+order: 60
 group: start
 ---
 

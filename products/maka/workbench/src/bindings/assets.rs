@@ -161,6 +161,11 @@ fn validate_attachment_source(source: &AttachmentImageSource) -> Result<(), Stri
         AttachmentImageSource::Room { message_id, .. } if message_id.is_empty() => {
             Err("Invalid room attachment source".into())
         }
+        AttachmentImageSource::RoomAvatar { avatar_id }
+            if !maka_agent_facts::room::is_valid_room_avatar_id(avatar_id) =>
+        {
+            Err("Invalid room avatar source".into())
+        }
         AttachmentImageSource::History {
             through, position, ..
         } => {

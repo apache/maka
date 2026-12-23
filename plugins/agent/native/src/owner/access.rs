@@ -522,10 +522,8 @@ impl RunAccess {
         }
         // Any non-external-CLI Run (native model or service executor) on an auto-promoted
         // external session stays within the pre-external native access bound.
-        if !is_external_backend_spec(&self.spec.backend)
-            && let Some(native_access) = current.native_access_before_external
-        {
-            current.permissions.access = native_access;
+        if !is_external_backend_spec(&self.spec.backend) {
+            Owner::apply_native_access(&mut current);
         }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.
         current.host_capabilities = current
@@ -537,7 +535,11 @@ impl RunAccess {
             && owner.settings.bot
             && owner.bot.is(&self.execution.session_id)
         {
-            tools.extend([bot::SEND_USER.to_owned(), bot::SLEEP.to_owned()]);
+            tools.extend([
+                bot::SEND_USER.to_owned(),
+                bot::DISMISS_CHOICE.to_owned(),
+                bot::SLEEP.to_owned(),
+            ]);
         }
         current.permissions.request_permissions &= self
             .spec
@@ -1280,22 +1282,35 @@ impl Access for RunAccess {
                 return Err(ToolError::Failed("Permission boundary changed".into()));
             }
             let owner = self.owner().map_err(ToolError::Failed)?;
-            let grants = owner
-                .durable
-                .interactions()
-                .permission_grants(&self.execution, Some(target), basis, source)
+            owner
+                .permission_grants(&self.execution, target, basis, source)
                 .await
-                .map_err(|error| ToolError::Persistence(error.to_string()))?;
-            Ok(grants
-                .into_iter()
-                .map(|grant| PermissionGrant {
-                    approval_id: grant.approval_id,
-                    request_id: grant.request_id,
-                    permissions: grant.permissions,
-                    scope: grant.scope,
-                })
-                .collect())
         })
+    }
+}
+impl Owner {
+    pub(super) async fn permission_grants(
+        &self,
+        execution: &ExecutionIdentity,
+        target: &AuthorizationObligation,
+        basis: &PermissionBasis,
+        source: PermissionSource,
+    ) -> Result<Vec<PermissionGrant>, ToolError> {
+        let grants = self
+            .durable
+            .interactions()
+            .permission_grants(execution, Some(target), basis, source)
+            .await
+            .map_err(|error| ToolError::Persistence(error.to_string()))?;
+        Ok(grants
+            .into_iter()
+            .map(|grant| PermissionGrant {
+                approval_id: grant.approval_id,
+                request_id: grant.request_id,
+                permissions: grant.permissions,
+                scope: grant.scope,
+            })
+            .collect())
     }
 }
 

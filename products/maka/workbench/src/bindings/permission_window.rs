@@ -185,6 +185,7 @@ async fn configuration(
             owner: captured_owner.clone(),
             client: source.clone(),
             initial_session: None,
+            web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
         })
     });
     let mut config = crate::configuration(registry, owner.runtime.clone());

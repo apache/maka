@@ -21,6 +21,7 @@ use super::{ActiveHost, Authority, Bridge, State, error};
 use maka_remote_client::{RootId, ServerHostEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io, path::Path};
 use uuid::Uuid;
 
@@ -35,6 +36,14 @@ pub(super) enum Scope {
 }
 
 impl Scope {
+    pub(super) fn notification_binding(enrollment: Uuid, host: &ServerHostEntry) -> Option<String> {
+        let scope = Self::directory(enrollment, host)?;
+        // Don't expose directory identities in system notification identifiers.
+        let bytes =
+            serde_json::to_vec(&(host.root_id.as_str(), scope)).expect("serializable scope");
+        Some(format!("server-{}", hex::encode(Sha256::digest(bytes))))
+    }
+
     fn directory(enrollment: Uuid, host: &ServerHostEntry) -> Option<Self> {
         let authorization = Uuid::parse_str(host.authorization_id.as_deref()?).ok()?;
         (!authorization.is_nil()).then(|| Self::Directory {

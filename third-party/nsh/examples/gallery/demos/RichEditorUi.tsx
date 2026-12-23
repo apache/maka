@@ -4,7 +4,7 @@
 // sized to it and two columns from the next.
 import { Text, View } from "nsh";
 import { Button as BaseButton, Toggle as BaseToggle, ToggleGroup as BaseToggleGroup } from "nsh/base";
-import { colors, focusRing, ghostFill, terminal, TERMINAL_GAP, toggleGlyph, toggleLabel, toggleLook } from "../ui";
+import { colors, focusRing, ghostFill, terminal, TERMINAL_GAP, Tip, toggleGlyph, toggleLabel, toggleLook } from "../ui";
 import { LucideIcon, type LucideIconName } from "../icons";
 
 export { LucideIcon, type LucideIconName } from "../icons";
@@ -43,7 +43,7 @@ export function ToggleGroup<T extends string>(props: {
           // The toggles' shared look: bare while off, `finish.on` while pressed.
           const look = { disabled: () => item().disabled };
           return (
-            <View tooltip={item().label}>
+            <View tooltip={<Tip label={item().label} />}>
               <BaseToggle
                 pressed={pressed()}
                 disabled={item().disabled}
@@ -70,7 +70,7 @@ export function ToggleGroup<T extends string>(props: {
  */
 export function IconButton(props: { icon: LucideIconName; label: string; short?: string; disabled?: boolean; onPress: () => void }) {
   return (
-    <View tooltip={props.label}>
+    <View tooltip={<Tip label={props.label} />}>
       <BaseButton
         disabled={props.disabled}
         accessibilityLabel={props.label}

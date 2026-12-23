@@ -18,7 +18,7 @@
  */
 
 import { Text, View, token } from 'nsh';
-import { spacing, type } from '../theme/tokens';
+import { motion, spacing, type } from '../theme/tokens';
 import { Icon, type IconName } from './Icon';
 
 import { Button } from './Button';
@@ -106,10 +106,11 @@ export function ActionButton(props: {
       accessibilityLabel={props.accessibilityLabel ?? props.title}
       disabled={props.disabled}
       onPress={props.onPress}
+      pressScale="default"
       class={
         glass()
-          ? 'disabled:opacity-45'
-          : 'active:opacity-70 transition-opacity duration-150 disabled:opacity-45'
+          ? `transition-[background-color,opacity,transform] duration-${motion.release} motion-reduce:transition-none disabled:opacity-45`
+          : `active:opacity-80 transition-[opacity,transform] duration-${motion.release} motion-reduce:transition-none disabled:opacity-45`
       }
       activeStyle={glass() ? { backgroundColor: pressedColor() } : undefined}
       style={{

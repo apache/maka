@@ -11,10 +11,10 @@ pub(super) fn file_href(path: &str) -> String {
     url.into()
 }
 
-pub(super) fn file_url_to_path(_cx: Ctx<'_>, input: Coerced<String>) -> Result<String> {
-    // Preserve the native module's string projection, including its treatment
-    // of escaped characters. The existing API record owns these semantics.
-    Ok(input.0.trim_start_matches("file://").to_owned())
+pub(super) fn file_url_to_path(cx: Ctx<'_>, input: Coerced<String>) -> Result<String> {
+    // Browser paths live in the virtual POSIX root.
+    super::file_path::file_url_to_path(&input.0, false)
+        .map_err(|error| Exception::throw_type(&cx, error))
 }
 
 fn parse(cx: &Ctx<'_>, input: &str) -> Result<Url> {
@@ -123,7 +123,7 @@ mod tests {
             );
             assert_eq!(
                 file_url_to_path(cx, Coerced("file:///a%20b".to_owned())).unwrap(),
-                "/a%20b"
+                "/a b"
             );
         });
     }

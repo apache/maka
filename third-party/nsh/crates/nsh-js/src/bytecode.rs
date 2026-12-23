@@ -14,13 +14,13 @@ use crate::error::JsError;
 /// QuickJS-NG revision and serializer. The JIT leaves `JS_WriteObject`,
 /// `JS_ReadObject` and the compiler unchanged, so the CLI's bytecode loads
 /// in the browser too. The test below holds the linked engine to this record.
-pub const BYTECODE_VERSION: &str = "quickjs-ng-0.16.2+0fdea21/bc28/le";
+pub const BYTECODE_VERSION: &str = "quickjs-ng-0.18.0+d7215b0/bc29/le";
 
 /// The `-sys` crates whose QuickJS-NG [`BYTECODE_VERSION`] names: (package,
 /// version). The test `engines_build_the_named_quickjs` holds them to the
 /// lockfile.
 #[cfg(test)]
-const ENGINES: &[(&str, &str)] = &[("quickjs-jit-sys", "0.14.2")];
+const ENGINES: &[(&str, &str)] = &[("quickjs-jit-sys", "0.15.1")];
 
 /// Module name every bundle is evaluated under; JS stack frames reference
 /// it as `bundle.js:LINE:COL`.
@@ -180,6 +180,67 @@ pub fn compile_extension_bytecode(
     )
 }
 
+/// Compiles untrusted plugin JS source locally for a `<PluginSurface>`
+/// sandbox under explicit heap, stack, and CPU limits using the restricted
+/// sandbox module table.
+pub fn compile_sandbox_bytecode(
+    source: &str,
+    limits: nsh_core::js::Limits,
+    ui_sets: &[SetDescription],
+) -> Result<Vec<u8>, JsError> {
+    compile_sandbox_bytecode_with_stop(source, limits, ui_sets, None)
+}
+
+/// Like [`compile_sandbox_bytecode`], additionally aborting compilation
+/// immediately if `stop` is signaled (for example when a `<PluginSurface>`
+/// unmounts mid-compile).
+pub fn compile_sandbox_bytecode_with_stop(
+    source: &str,
+    limits: nsh_core::js::Limits,
+    ui_sets: &[SetDescription],
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Vec<u8>, JsError> {
+    let (allocator, exhausted, _) = crate::sandbox::HeapAllocator::new(limits.memory_bytes);
+    let rt = Runtime::new_with_alloc(allocator)?;
+    rt.set_max_stack_size(limits.stack_bytes);
+    let budget = crate::sandbox::Budget::new(limits);
+    rt.set_interrupt_handler(Some(budget.interrupt_handler(stop)));
+    rt.set_loader(crate::modules::Resolver, crate::modules::Loader);
+    let modules = crate::modules::ModuleTable::compiling_sandbox(ui_sets);
+    let cx = Context::full(&rt)?;
+    let _running = budget.run(crate::sandbox::Phase::Load);
+    cx.with(|cx| {
+        crate::modules::install(&cx, &modules);
+        let module = Module::declare(cx.clone(), BUNDLE_NAME, source)
+            .catch(&cx)
+            .map_err(JsError::caught)
+            .map_err(|err| {
+                if exhausted.load(std::sync::atomic::Ordering::Relaxed) {
+                    JsError::from(rquickjs::Error::Allocation)
+                } else if let Some(msg) = budget.take_trip() {
+                    JsError::new(msg)
+                } else {
+                    err
+                }
+            })?;
+        let options = WriteOptions {
+            endianness: WriteOptionsEndianness::Little,
+            strip_source: false,
+            strip_debug: false,
+            ..WriteOptions::default()
+        };
+        module.write(options).map_err(|e| {
+            if exhausted.load(std::sync::atomic::Ordering::Relaxed) {
+                JsError::from(rquickjs::Error::Allocation)
+            } else if let Some(msg) = budget.take_trip() {
+                JsError::new(msg)
+            } else {
+                JsError::from_engine(&cx, e)
+            }
+        })
+    })
+}
+
 /// Compiles module `name` with the loader of `modules`.
 fn compile(
     name: &str,
@@ -254,6 +315,24 @@ mod tests {
         )
         .unwrap();
         assert!(!bytes.is_empty());
+    }
+
+    // #6350: the release minifier can name any variable `of`; dividing it
+    // inside parentheses must compile and not leave a pending error that
+    // fails the bundle at an unrelated position.
+    #[test]
+    fn variable_named_of_divides_inside_parentheses() {
+        let source = r#"const of = 4;
+            const half = () => ({ width: of / 2, label: `rounded-[4px]` });
+            for (let i = of / 2; i < of; i++) {}
+            globalThis.result = half().width;"#;
+        let bytes = compile_bytecode(source, false).unwrap();
+        let host = crate::Host::new().unwrap();
+        host.eval_bytecode(&bytes).unwrap();
+        assert!(
+            host.eval_script("check", "globalThis.result === 2")
+                .unwrap()
+        );
     }
 
     #[test]

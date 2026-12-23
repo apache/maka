@@ -1,7 +1,7 @@
 ---
 title: Embedding in an existing app
 description: "Show an NSH app in part of an existing iOS, Android, macOS, Windows, Linux or GPUI app: which host view to use, whether it runs TSX or a Rust root, and the steps for each platform."
-order: 10.5
+order: 20
 group: platforms
 ---
 

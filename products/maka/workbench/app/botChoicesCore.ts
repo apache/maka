@@ -18,6 +18,7 @@
  */
 
 export type BotChoiceMode = 'single' | 'multi';
+export type BotChoiceDismissActor = 'bot' | 'user';
 
 export interface BotChoiceOptionLike {
   readonly id: string;
@@ -32,6 +33,14 @@ export interface BotChoiceResolutionLike {
   readonly resolvedAt: number;
   readonly messageId?: string | null;
   readonly turnId?: string | null;
+  readonly dismissedBy?: BotChoiceDismissActor | null;
+}
+
+export interface BotOpenChoiceLike {
+  readonly sequence: number;
+  readonly turnId?: string | null;
+  readonly at: number;
+  readonly choices: BotChoicePromptLike;
 }
 
 export interface BotChoicePromptLike {
@@ -49,6 +58,13 @@ export interface BotChoiceRespondInput {
   choiceId: string;
   selectedOptionIds: string[];
   note?: string;
+}
+
+export interface BotChoiceDismissInput {
+  sessionId: string;
+  sequence: number;
+  choiceId: string;
+  reason?: string;
 }
 
 export type BotChoiceRespondResultLike =
@@ -72,6 +88,22 @@ export type BotChoiceRespondResultLike =
       readonly reason: string;
     };
 
+export type BotChoiceDismissResultLike =
+  | {
+      readonly kind: 'dismissed';
+      readonly sequence: number;
+      readonly choiceId: string;
+      readonly resolution: BotChoiceResolutionLike;
+      readonly choiceResolutionRevision: number;
+    }
+  | {
+      readonly kind: 'already_resolved';
+      readonly sequence: number;
+      readonly choiceId: string;
+      readonly resolution: BotChoiceResolutionLike;
+      readonly choiceResolutionRevision?: number | null;
+    };
+
 export interface BotChoiceDraft {
   readonly selectedIds: readonly string[];
   readonly note: string;
@@ -82,7 +114,29 @@ export type BotChoiceErrorMessageKey =
   | 'Model is unavailable right now. Try again.'
   | 'That option is no longer valid.'
   | 'Your note is too long. Shorten it and try again.'
+  | 'This item is already closed.'
   | 'Could not submit your decision. Try again.';
+
+export function isBotChoiceDismissed(
+  resolution: BotChoiceResolutionLike | null | undefined,
+): boolean {
+  return resolution?.dismissedBy === 'bot' || resolution?.dismissedBy === 'user';
+}
+
+export function isSingleActionChoice(prompt: BotChoicePromptLike): boolean {
+  return prompt.mode === 'single' && prompt.options.length === 1;
+}
+
+export function resolveChoiceSubmitDraft(
+  prompt: BotChoicePromptLike,
+  draft: BotChoiceDraft,
+  selectSingleAction: boolean,
+): BotChoiceDraft {
+  if (selectSingleAction && isSingleActionChoice(prompt)) {
+    return { ...draft, selectedIds: [prompt.options[0]!.id] };
+  }
+  return draft;
+}
 
 export function createChoiceDraft(): BotChoiceDraft {
   return { selectedIds: [], note: '' };
@@ -257,12 +311,17 @@ export function formatBotChoicePlainText(prompt: BotChoicePromptLike, sequence?:
     lines.push(description ? `${i + 1}. ${label} — ${description}` : `${i + 1}. ${label}`);
   }
   if (prompt.resolution) {
-    const labels = prompt.resolution.selectedLabels
-      .map(collapseSingleLine)
-      .filter((label) => label.length > 0);
-    if (labels.length > 0) lines.push(`Selected: ${labels.join(', ')}`);
-    const note = prompt.resolution.note?.trim();
-    if (note) lines.push(`Note: ${note}`);
+    if (isBotChoiceDismissed(prompt.resolution)) {
+      const reason = prompt.resolution.note?.trim();
+      lines.push(reason ? `Closed: ${reason}` : 'Closed.');
+    } else {
+      const labels = prompt.resolution.selectedLabels
+        .map(collapseSingleLine)
+        .filter((label) => label.length > 0);
+      if (labels.length > 0) lines.push(`Selected: ${labels.join(', ')}`);
+      const note = prompt.resolution.note?.trim();
+      if (note) lines.push(`Note: ${note}`);
+    }
   } else if (prompt.mode === 'single') {
     lines.push(
       prompt.allowOther
@@ -315,6 +374,9 @@ export function mapBotChoiceErrorKey(error: unknown): BotChoiceErrorMessageKey {
   }
   if (code.includes('bot_choice_note_too_long')) {
     return 'Your note is too long. Shorten it and try again.';
+  }
+  if (code.includes('bot_choice_already_resolved') || code.includes('bot_choice_not_found')) {
+    return 'This item is already closed.';
   }
   return 'Could not submit your decision. Try again.';
 }
@@ -487,4 +549,382 @@ export function handleBotChoiceOptionPress(
     nextClickState: resetState,
     submit: false,
   };
+}
+
+export interface WaitingBotWorkerLike {
+  readonly id: string;
+  readonly title: string;
+  readonly activity: string;
+}
+
+export interface BotActionQueueState<W extends WaitingBotWorkerLike = WaitingBotWorkerLike> {
+  readonly openChoices: readonly BotOpenChoiceLike[];
+  readonly waitingWorkers: readonly W[];
+  readonly totalCount: number;
+  readonly isEmpty: boolean;
+  readonly firstSummary: string;
+  readonly itemKeys: readonly string[];
+}
+
+export function deriveBotActionQueue<W extends WaitingBotWorkerLike>(
+  openChoices: readonly BotOpenChoiceLike[],
+  workers: readonly W[],
+): BotActionQueueState<W> {
+  const open = openChoices.filter((item) => !item.choices.resolution);
+  const waitingWorkers = workers.filter((worker) => worker.activity === 'waiting');
+  const totalCount = open.length + waitingWorkers.length;
+  const firstSummary =
+    open.length > 0
+      ? collapseSingleLine(open[0]!.choices.prompt)
+      : waitingWorkers.length > 0
+        ? collapseSingleLine(waitingWorkers[0]!.title)
+        : '';
+  const itemKeys = [
+    ...open.map((item) => `c:${item.sequence}:${item.choices.id}`),
+    ...waitingWorkers.map((worker) => `w:${worker.id}`),
+  ];
+  return {
+    openChoices: open,
+    waitingWorkers,
+    totalCount,
+    isEmpty: totalCount === 0,
+    firstSummary,
+    itemKeys,
+  };
+}
+
+export function hasNewBotActionQueueItems(
+  previousKeys: ReadonlySet<string>,
+  nextKeys: readonly string[],
+): boolean {
+  return nextKeys.some((key) => !previousKeys.has(key));
+}
+
+export interface BotChoiceOperationReplyLike {
+  readonly receipt?: {
+    readonly kind?: string;
+    readonly outcome?: {
+      readonly kind?: string;
+      readonly result?:
+        | { readonly kind: 'success'; readonly value: unknown }
+        | { readonly kind: 'failure'; readonly diagnostic: string };
+    };
+  };
+}
+
+/**
+ * Per-card (`sessionId:sequence`) dispatcher for `respondBotChoice` / `dismissBotChoice`.
+ * Distinct cards execute concurrently without blocking each other, while concurrent presses
+ * on the exact same card coalesce onto the in-flight request.
+ */
+export type BotChoiceMutationMethod = 'respondBotChoice' | 'dismissBotChoice';
+
+export function createBotChoiceDispatcher(
+  invoke: (
+    method: BotChoiceMutationMethod,
+    input: BotChoiceRespondInput | BotChoiceDismissInput,
+  ) => Promise<{ reply: unknown }>,
+) {
+  const inFlight = new Map<
+    string,
+    { readonly method: BotChoiceMutationMethod; readonly promise: Promise<unknown> }
+  >();
+
+  const run = <T>(
+    method: BotChoiceMutationMethod,
+    input: BotChoiceRespondInput | BotChoiceDismissInput,
+  ): Promise<T> => {
+    const key = `${input.sessionId}:${input.sequence}`;
+    const existing = inFlight.get(key);
+    if (existing) {
+      if (existing.method === method) return existing.promise as Promise<T>;
+      return Promise.reject(new Error('bot_choice_action_in_flight'));
+    }
+    const promise = (async () => {
+      const attempt = await invoke(method, input);
+      const reply = attempt.reply as BotChoiceOperationReplyLike | undefined;
+      if (reply?.receipt?.kind !== 'recorded' || reply.receipt.outcome?.kind !== 'returned') {
+        throw new Error('bot_choice_outcome_unknown');
+      }
+      const outcomeResult = reply.receipt.outcome.result;
+      if (!outcomeResult) throw new Error('bot_choice_outcome_unknown');
+      if (outcomeResult.kind === 'failure') {
+        throw new Error(outcomeResult.diagnostic);
+      }
+      return outcomeResult.value as T;
+    })().finally(() => {
+      if (inFlight.get(key)?.promise === promise) inFlight.delete(key);
+    });
+    inFlight.set(key, { method, promise });
+    return promise;
+  };
+
+  return {
+    submit: (input: BotChoiceRespondInput) =>
+      run<BotChoiceRespondResultLike>('respondBotChoice', input),
+    dismiss: (input: BotChoiceDismissInput) =>
+      run<BotChoiceDismissResultLike>('dismissBotChoice', input),
+  };
+}
+
+export type BotChoiceDispatcher = ReturnType<typeof createBotChoiceDispatcher>;
+
+export function botChoiceItemKey(sequence: number, choiceId: string): string {
+  return `${sequence}:${choiceId}`;
+}
+
+export function botChoiceEntryKey(turnId: string): string {
+  return `bot/${turnId}`;
+}
+
+export interface BotChoiceNavPosition {
+  /** 1-based position among open choices in this conversation. */
+  readonly index: number;
+  /** Total count of open choices in this conversation. */
+  readonly total: number;
+  /** Previous open choice in cyclic order. */
+  readonly prev: BotOpenChoiceLike;
+  /** Next open choice in cyclic order. */
+  readonly next: BotOpenChoiceLike;
+}
+
+/**
+ * Computes cyclic 1/N navigation metadata for an unresolved choice card.
+ * Returns null when there are fewer than 2 open choices or when the card is already settled.
+ */
+export function resolveBotChoiceNavPosition(
+  openChoices: readonly BotOpenChoiceLike[],
+  sequence: number,
+  choiceId: string,
+): BotChoiceNavPosition | null {
+  const open = openChoices.filter((item) => !item.choices.resolution);
+  if (open.length <= 1) return null;
+  const idx = open.findIndex((item) => item.sequence === sequence && item.choices.id === choiceId);
+  if (idx < 0) return null;
+  const total = open.length;
+  return {
+    index: idx + 1,
+    total,
+    prev: open[(idx - 1 + total) % total]!,
+    next: open[(idx + 1) % total]!,
+  };
+}
+
+export function stepBotChoiceCyclic(
+  openChoices: readonly BotOpenChoiceLike[],
+  currentKey: string | null,
+  direction: -1 | 1,
+): BotOpenChoiceLike | null {
+  const open = openChoices.filter((item) => !item.choices.resolution);
+  if (open.length === 0) return null;
+  if (currentKey !== null) {
+    const idx = open.findIndex(
+      (item) => botChoiceItemKey(item.sequence, item.choices.id) === currentKey,
+    );
+    if (idx >= 0) {
+      return open[(idx + direction + open.length) % open.length]!;
+    }
+  }
+  return direction === -1 ? open[open.length - 1]! : open[0]!;
+}
+
+export interface VerticalRectLike {
+  readonly top: number;
+  readonly height: number;
+}
+
+/**
+ * Returns true when a choice card's vertical bounds overlap the conversation viewport
+ * by a meaningful sliver (default 28px, or half the card's height for compact/terminal cards).
+ */
+export function isChoiceCardRectVisible(
+  card: VerticalRectLike,
+  viewport: VerticalRectLike,
+  minVisiblePx = 28,
+): boolean {
+  if (
+    !Number.isFinite(card.top) ||
+    !Number.isFinite(card.height) ||
+    !Number.isFinite(viewport.top) ||
+    !Number.isFinite(viewport.height) ||
+    card.height <= 0 ||
+    viewport.height <= 0
+  ) {
+    return false;
+  }
+  const overlapTop = Math.max(card.top, viewport.top);
+  const overlapBottom = Math.min(card.top + card.height, viewport.top + viewport.height);
+  const overlap = overlapBottom - overlapTop;
+  if (overlap <= 0) return false;
+  const threshold = Math.min(minVisiblePx, card.height * 0.5);
+  return overlap >= threshold;
+}
+
+export interface ChoiceScrollOffsetInput {
+  readonly currentOffset: number;
+  readonly maxOffset: number | null;
+  readonly viewportTop: number;
+  readonly viewportHeight: number;
+  readonly cardTop: number;
+  readonly targetRatio?: number;
+}
+
+/**
+ * Computes the exact scroll offset needed to bring a mounted choice card's top edge
+ * to ~`targetRatio` (default 25%) from the top of the scroll viewport, clamping within bounds.
+ * Returns null if any measurement is non-finite or viewportHeight <= 0.
+ */
+export function computeChoiceScrollOffset(input: ChoiceScrollOffsetInput): number | null {
+  const { currentOffset, maxOffset, viewportTop, viewportHeight, cardTop } = input;
+  const ratio = input.targetRatio ?? 0.25;
+  if (
+    !Number.isFinite(currentOffset) ||
+    !Number.isFinite(viewportTop) ||
+    !Number.isFinite(viewportHeight) ||
+    !Number.isFinite(cardTop) ||
+    !Number.isFinite(ratio) ||
+    viewportHeight <= 0
+  ) {
+    return null;
+  }
+  const desiredTop = viewportTop + viewportHeight * Math.max(0, Math.min(1, ratio));
+  const raw = currentOffset + (cardTop - desiredTop);
+  const clampedLow = Math.max(0, raw);
+  if (maxOffset !== null && Number.isFinite(maxOffset) && maxOffset >= 0) {
+    return Math.min(maxOffset, clampedLow);
+  }
+  return clampedLow;
+}
+
+export interface BotChoiceVisibilitySnapshot {
+  /** True when the Chat reading pane is active (false in Trajectory view). */
+  readonly inChatView: boolean;
+  /** Row keys currently loaded in the active conversation window (e.g. `bot/<turnId>`). */
+  readonly loadedEntryKeys: ReadonlySet<string>;
+  /** Row keys currently viewable inside the conversation List viewport. */
+  readonly visibleRowKeys: ReadonlySet<string>;
+  /**
+   * Optional per-card measured viewport visibility (`sequence:choiceId` -> visible).
+   * Overrides coarse row visibility when present so tall multi-message turns stay accurate.
+   */
+  readonly measuredCardVisibility?: ReadonlyMap<string, boolean>;
+}
+
+/**
+ * Pure off-viewport predicate for a single open choice.
+ * Cold-history choices (not loaded in the current window) always return false (off-viewport).
+ */
+export function isOpenChoiceVisibleInViewport(
+  item: BotOpenChoiceLike,
+  snapshot: BotChoiceVisibilitySnapshot,
+): boolean {
+  if (item.choices.resolution) return true;
+  if (!snapshot.inChatView) return false;
+  const turnId = item.turnId?.trim();
+  if (!turnId) return false;
+  const entryKey = botChoiceEntryKey(turnId);
+  if (!snapshot.loadedEntryKeys.has(entryKey)) return false;
+  if (!snapshot.visibleRowKeys.has(entryKey)) return false;
+  const cardKey = botChoiceItemKey(item.sequence, item.choices.id);
+  if (snapshot.measuredCardVisibility?.has(cardKey)) {
+    return snapshot.measuredCardVisibility.get(cardKey)!;
+  }
+  return true;
+}
+
+export interface BotChoiceViewportStripState {
+  /** True iff at least one open choice is currently outside the conversation viewport. */
+  readonly visible: boolean;
+  /** Total count of open choices in this conversation. */
+  readonly openCount: number;
+  /** Open choices currently outside the viewport (including unloaded cold-history cards). */
+  readonly offViewportChoices: readonly BotOpenChoiceLike[];
+  /** Number of open choices currently outside the viewport. */
+  readonly offViewportCount: number;
+  /** Off-viewport choice highlighted in the strip summary and targeted on strip click. */
+  readonly activeChoice: BotOpenChoiceLike | null;
+  /** Collapsed single-line prompt summary for `activeChoice`. */
+  readonly summary: string;
+  /** True when `activeChoice` lives in an unloaded older history page. */
+  readonly activeIsColdHistory: boolean;
+}
+
+export function deriveBotChoiceViewportStrip(
+  openChoices: readonly BotOpenChoiceLike[],
+  snapshot: BotChoiceVisibilitySnapshot,
+  preferredKey: string | null = null,
+): BotChoiceViewportStripState {
+  const open = openChoices.filter((item) => !item.choices.resolution);
+  if (open.length === 0) {
+    return {
+      visible: false,
+      openCount: 0,
+      offViewportChoices: [],
+      offViewportCount: 0,
+      activeChoice: null,
+      summary: '',
+      activeIsColdHistory: false,
+    };
+  }
+  const offViewportChoices = open.filter((item) => !isOpenChoiceVisibleInViewport(item, snapshot));
+  if (offViewportChoices.length === 0) {
+    return {
+      visible: false,
+      openCount: open.length,
+      offViewportChoices: [],
+      offViewportCount: 0,
+      activeChoice: null,
+      summary: '',
+      activeIsColdHistory: false,
+    };
+  }
+  const preferred =
+    preferredKey !== null
+      ? (offViewportChoices.find(
+          (item) => botChoiceItemKey(item.sequence, item.choices.id) === preferredKey,
+        ) ?? null)
+      : null;
+  const activeChoice = preferred ?? offViewportChoices[0]!;
+  const turnId = activeChoice.turnId?.trim();
+  const activeIsColdHistory = !turnId || !snapshot.loadedEntryKeys.has(botChoiceEntryKey(turnId));
+  return {
+    visible: true,
+    openCount: open.length,
+    offViewportChoices,
+    offViewportCount: offViewportChoices.length,
+    activeChoice,
+    summary: collapseSingleLine(activeChoice.choices.prompt),
+    activeIsColdHistory,
+  };
+}
+
+/**
+ * Resolves the jump target when pressing ↑ (-1) or ↓ (+1) on the viewport strip.
+ * - If only 1 choice is off-viewport, jumps directly to it so neither arrow is ever a dead click.
+ * - If the user already jumped to a card, steps cyclically from that card through open choices.
+ * - Otherwise ↑ jumps to the latest off-viewport choice (closest upward from the bottom) and
+ *   ↓ jumps to the earliest off-viewport choice.
+ */
+export function resolveBotChoiceStripStepTarget(
+  strip: BotChoiceViewportStripState,
+  openChoices: readonly BotOpenChoiceLike[],
+  lastFocusedKey: string | null,
+  direction: -1 | 1,
+): BotOpenChoiceLike | null {
+  if (!strip.visible || strip.offViewportChoices.length === 0) return null;
+  if (strip.offViewportChoices.length === 1) {
+    return strip.offViewportChoices[0]!;
+  }
+  const open = openChoices.filter((item) => !item.choices.resolution);
+  if (lastFocusedKey !== null) {
+    const idx = open.findIndex(
+      (item) => botChoiceItemKey(item.sequence, item.choices.id) === lastFocusedKey,
+    );
+    if (idx >= 0) {
+      return open[(idx + direction + open.length) % open.length]!;
+    }
+  }
+  return direction === -1
+    ? strip.offViewportChoices[strip.offViewportChoices.length - 1]!
+    : strip.offViewportChoices[0]!;
 }

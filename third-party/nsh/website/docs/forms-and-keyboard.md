@@ -1,8 +1,8 @@
 ---
 title: Forms and the keyboard
 description: Text input with the input element - controlled and uncontrolled values, keyboard types, the return key, focus, selection, growing multiline inputs - and keeping content clear of the software keyboard.
-order: 42
-group: ui
+order: 50
+group: interaction
 demo: guide-forms
 ---
 
@@ -249,11 +249,11 @@ Events:
 
 An input is styled like text: `fontSize`, `color`, `fontFamily`, `textAlign`, `letterSpacing` and the rest of [text styles](./text.md), plus borders, padding and backgrounds. The focus style (`.focus(|s| ..)` in Rust, the `focus:` Tailwind variant or `focusStyle` in TSX) applies while the input has focus. The placeholder's color is `.placeholder_color(..)` (the
 `placeholderColor` style key, `placeholder:text-*`), the caret's is `.caret_color(..)` (`caretColor`, `caret-*`), and the selection highlight's is `.selection_color(..)`
-(`selectionColor`, `selection:text-*`); UIKit tints the caret and the selection with one color, the caret's when set:
+(`selectionColor`, `selection:bg-*`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written; on Windows it is blended over the color behind the field); UIKit tints the caret and the selection with one color, the caret's when set:
 
 ```tsx tabs
 <Input
-  class="rounded-lg border border-zinc-300 px-3 py-2 text-base focus:border-blue-500 placeholder:text-zinc-400 selection:text-blue-600"
+  class="rounded-lg border border-zinc-300 px-3 py-2 text-base focus:border-blue-500 placeholder:text-zinc-400 selection:bg-blue-600"
   placeholder="Search"
 />
 ```

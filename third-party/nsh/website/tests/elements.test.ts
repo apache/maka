@@ -44,7 +44,9 @@ test('a primitive page has an order and a base page none, so the base pages list
 });
 
 test("the gallery's primitives are primitive pages, in the pages' order", () => {
-  const shown = gallery('primitives').flatMap((entry) => entry.split(' and '));
+  // An entry is a page's title (`Drag and drop`), or two joined by `and`.
+  const titles = new Set(pages.map((page) => page.title));
+  const shown = gallery('primitives').flatMap((entry) => (titles.has(entry) ? [entry] : entry.split(' and ')));
   const site = pages
     .filter((page) => page.group === 'primitives')
     .sort((a, b) => (a.order as number) - (b.order as number) || byName(a.title, b.title))

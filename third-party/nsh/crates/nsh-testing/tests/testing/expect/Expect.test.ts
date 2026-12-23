@@ -128,4 +128,49 @@ test("resolves and rejects compare what the promise settles to as JS made it", a
   expect(await rejected(() => expect(Promise.resolve(undefined)).resolves.toBe(null))).toBe(
     "expected undefined to be null",
   );
+  // A resolved promise always fails `.rejects`, even with `.not`.
+  expect(await rejected(() => expect(Promise.resolve("ok")).rejects.not.toThrow())).toBe(
+    "expected the promise to reject; it resolved",
+  );
+  expect(await rejected(() => expect(Promise.resolve("ok")).rejects.not.toThrow("x"))).toBe(
+    'expected the promise to reject (not "x"); it resolved',
+  );
+  expect(await rejected(() => expect(Promise.resolve("ok")).not.rejects.toThrow("x"))).toBe(
+    'expected the promise to reject (not "x"); it resolved',
+  );
+  expect(await rejected(() => expect(async () => "ok").rejects.not.toThrow())).toBe(
+    "expected the function to reject; it resolved",
+  );
+  expect(await rejected(() => expect(Promise.resolve("ok")).rejects.not.toMatchObject({ code: "ENOENT" }))).toBe(
+    'expected the promise to reject with a value not matching {"code":"ENOENT"}; it resolved',
+  );
+  expect(await rejected(() => expect(async () => "ok").rejects.not.toMatchObject({ code: "ENOENT" }))).toBe(
+    'expected the function to reject with a value not matching {"code":"ENOENT"}; it resolved',
+  );
+  expect(await rejected(() => expect(Promise.resolve("ok")).rejects.toThrow())).toBe(
+    "expected the promise to reject; it resolved",
+  );
+  expect(await rejected(() => expect(Promise.resolve("ok")).rejects.toThrow("x"))).toBe(
+    'expected the promise to reject "x"; it resolved',
+  );
+  expect(await rejected(() => expect(Promise.resolve("ok")).rejects.toMatchObject({ code: "ENOENT" }))).toBe(
+    'expected the promise to reject with a value matching {"code":"ENOENT"}; it resolved',
+  );
+  // Rejected promises still evaluate `.rejects.not.*` against the rejection value.
+  await expect(Promise.reject(new TypeError("price: $5"))).rejects.not.toThrow(RangeError);
+  await expect(Promise.reject(new TypeError("price: $5"))).rejects.not.toThrow("other");
+  expect(await rejected(() => expect(Promise.reject(new TypeError("price: $5"))).rejects.not.toThrow(TypeError))).toBe(
+    'expected the promise not to reject TypeError; it threw TypeError "price: $5"',
+  );
+  await expect(Promise.reject(Object.assign(new Error("x"), { code: "E" }))).rejects.not.toMatchObject({
+    code: "ENOENT",
+  });
+  expect(
+    await rejected(() =>
+      expect(Promise.reject(Object.assign(new Error("x"), { code: "E" }))).rejects.not.toMatchObject({ code: "E" }),
+    ),
+  ).toContain('expected the promise not to reject with a value matching {"code":"E"}; it rejected with');
+  // Sync `.not.toThrow` still passes when the function does not throw.
+  expect(() => {}).not.toThrow();
+  expect(() => {}).not.toThrow("x");
 });

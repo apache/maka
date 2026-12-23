@@ -24,6 +24,9 @@
 //!   without activating and never comes to the foreground, so the keyboard
 //!   stays with the app the user works in (`nsh test --target windows` passes
 //!   it; the test agent's input goes to the window directly).
+//! - `--headless` keeps the app off the screen: its windows are drawn and
+//!   answer input as shown ones do, with `--background`'s effects (`nsh test
+//!   --target windows --headless` passes it).
 //!
 //! Without arguments it connects to the dev server on this machine.
 //!
@@ -49,6 +52,7 @@ pub fn main() -> std::process::ExitCode {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" => break,
             "--dev-server" => source = args.next().map(AppSource::DevServer),
             "--bundle" => {
                 let path = PathBuf::from(args.next().unwrap_or_default());
@@ -70,6 +74,7 @@ pub fn main() -> std::process::ExitCode {
             "--trace" => options.trace = true,
             "--fps" => options.fps = true,
             "--background" => options.background = true,
+            "--headless" => options.headless = true,
             "--app-id" => {
                 if let Some(id) = args.next().filter(|id| !id.is_empty()) {
                     options.app_id = id;
@@ -95,6 +100,7 @@ pub fn main() -> std::process::ExitCode {
             other => log::warn!("unknown argument {other}"),
         }
     }
+    let _launch = nsh_engine::dev_launch(args);
     let source = source.unwrap_or_else(|| {
         use nsh_dev::protocol::{DEFAULT_PORT, WS_PATH};
         AppSource::DevServer(format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}"))

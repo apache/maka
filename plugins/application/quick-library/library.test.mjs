@@ -837,3 +837,21 @@ test('upsertLibraryItem updates existing items in place and preserves drafts del
   const editedAfterDelete = { ...first, name: 'Standup v2', value: '[{date}] Recovered' };
   assert.deepEqual(upsertLibraryItem([second], editedAfterDelete), [second, editedAfterDelete]);
 });
+test('multiline snippet content passes validation, saves verbatim, and previews cleanly', () => {
+  const draft = {
+    id: null,
+    kind: 'snippet',
+    name: 'Review checklist',
+    value: 'Line 1: check invariants\nLine 2: run tests',
+    alias: '',
+  };
+  assert.equal(draftProblem(draft, []), null);
+  const saved = upsertLibraryItem([], {
+    id: 'snip-multiline',
+    kind: 'snippet',
+    name: draft.name,
+    value: draft.value,
+  });
+  assert.equal(saved[0].value, 'Line 1: check invariants\nLine 2: run tests');
+  assert.equal(compactSnippetPreview(saved[0].value), 'Line 1: check invariants Line 2: run tests');
+});
