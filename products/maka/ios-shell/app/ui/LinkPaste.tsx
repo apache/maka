@@ -21,19 +21,22 @@ import { nativeComponent, platform, type Signal } from 'nsh';
 import { hapticSelection } from '../state/preferences';
 import { spacing } from '../theme/tokens';
 
-const PasteControl = nativeComponent<{}, { start: {}; link: { value: string } }>(
+const PasteControl = nativeComponent<{ disabled: boolean }, { start: {}; link: { value: string } }>(
   'MakaPairingPaste',
-  { props: [], events: ['start', 'link'] },
+  { props: ['disabled'], events: ['start', 'link'] },
 );
 
 export function LinkPaste(props: { link: Signal<string>; disabled: boolean }) {
   let beforePaste: string | undefined;
   return (
-    <If
-      when={platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 16 && !props.disabled}
-    >
+    <If when={platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 16}>
       <PasteControl
-        style={{ height: spacing.rowMinHeight }}
+        disabled={props.disabled}
+        style={{
+          height: spacing.rowMinHeight,
+          marginHorizontal: spacing.pageX,
+          marginVertical: 8,
+        }}
         onStart={() => {
           beforePaste = props.link();
         }}

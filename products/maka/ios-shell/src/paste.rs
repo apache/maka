@@ -27,6 +27,7 @@ use std::rc::Rc;
 
 unsafe extern "C" {
     fn maka_pairing_paste(reply: &DynBlock<dyn Fn(*const NSString)>) -> *mut UIView;
+    fn maka_pairing_paste_disabled(view: &UIView, disabled: bool);
 }
 
 struct PairingPaste(Retained<UIView>);
@@ -36,7 +37,13 @@ impl NativeComponent for PairingPaste {
         &self.0
     }
 
-    fn set_prop(&mut self, _: &str, _: Option<&Value>) {}
+    fn set_prop(&mut self, name: &str, value: Option<&Value>) {
+        if name == "disabled" {
+            let disabled = value == Some(&Value::Bool(true));
+            // NSH updates the retained MakaPairingPasteView on the main thread.
+            unsafe { maka_pairing_paste_disabled(&self.0, disabled) }
+        }
+    }
 }
 
 pub(crate) fn register(components: &Components) {

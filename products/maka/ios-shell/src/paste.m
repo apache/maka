@@ -24,6 +24,7 @@ typedef void (^MakaPasteReply)(NSString *);
 @interface MakaPairingPasteView : UIView
 @property(nonatomic, copy) MakaPasteReply reply;
 @property(nonatomic) NSUInteger request;
+@property(nonatomic, weak) UIPasteControl *control API_AVAILABLE(ios(16.0));
 @end
 
 @implementation MakaPairingPasteView
@@ -55,11 +56,23 @@ UIView *maka_pairing_paste(MakaPasteReply reply) NS_RETURNS_RETAINED {
     view.pasteConfiguration = [[UIPasteConfiguration alloc] initWithAcceptableTypeIdentifiers:
         [NSString.readableTypeIdentifiersForItemProvider arrayByAddingObjectsFromArray:NSURL.readableTypeIdentifiersForItemProvider]];
     if (@available(iOS 16.0, *)) {
-        UIPasteControl *control = [[UIPasteControl alloc] initWithConfiguration:[UIPasteControlConfiguration new]];
+        UIPasteControlConfiguration *configuration = [UIPasteControlConfiguration new];
+        configuration.baseBackgroundColor = UIColor.systemGray5Color;
+        configuration.baseForegroundColor = UIColor.labelColor;
+        configuration.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+        UIPasteControl *control = [[UIPasteControl alloc] initWithConfiguration:configuration];
+        view.control = control;
         control.frame = view.bounds;
         control.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         control.target = view;
         [view addSubview:control];
     }
     return view;
+}
+
+void maka_pairing_paste_disabled(MakaPairingPasteView *view, bool disabled) {
+    if (@available(iOS 16.0, *)) {
+        if (disabled) view.request++;
+        view.control.enabled = !disabled;
+    }
 }
