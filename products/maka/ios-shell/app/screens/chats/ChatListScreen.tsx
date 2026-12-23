@@ -115,7 +115,7 @@ import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
-import { recentMessages, type PreviewMessage } from './chatPreview';
+import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
 import { selectableChats, type Selection } from './chatListSelection';
 import {
   ChatListSelectionBar,
@@ -492,8 +492,9 @@ function SessionRow(props: {
   };
 
   const canPreview = computed(() => previewGeneration(props.item) !== undefined);
-  const previewVisible = signal(false);
-  const previewRevision = signal(0);
+  const preview = signal({ visible: false, revision: 0 });
+  const previewVisible = computed(() => preview().visible);
+  const hidePreview = () => preview.update((state) => updateMenuPreview(state, 'hide'));
   const menuDisabled = () => selection.editing() || selection.busy();
   const rowTrigger = (
     <View
@@ -664,14 +665,14 @@ function SessionRow(props: {
               visible={previewVisible() && !menuDisabled()}
               members={members()}
               showComputer={showComputer()}
-              onUpdate={() => previewRevision.update((value) => value + 1)}
-              onDispose={() => previewVisible.set(false)}
+              onUpdate={() => preview.update((state) => updateMenuPreview(state, 'refresh'))}
+              onDispose={hidePreview}
             />
           )
         }
-        previewRevision={previewRevision()}
-        onPreviewShow={() => previewVisible.set(true)}
-        onPreviewHide={() => previewVisible.set(false)}
+        previewRevision={preview().revision}
+        onPreviewShow={() => preview.update((state) => updateMenuPreview(state, 'show'))}
+        onPreviewHide={hidePreview}
         onPreviewPress={() => {
           if (!menuDisabled()) props.onOpen(props.item);
         }}

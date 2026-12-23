@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AgentHistoryChunk, AgentHistoryPage } from '../app/bridge';
-import { recentMessages } from '../app/screens/chats/chatPreview.ts';
+import { recentMessages, updateMenuPreview } from '../app/screens/chats/chatPreview.ts';
 import {
   previewCatalogGeneration,
   previewHostGeneration,
@@ -171,4 +171,20 @@ test('a tail-only continuation is visible but internal continuations stay filter
     ],
   } as AgentHistoryPage;
   assert.deepEqual(recentMessages(page), [{ id: '0', sender: 'Maka', text: 'tail reply' }]);
+});
+
+test('only visible menus refresh, with distinct snapshots across openings', () => {
+  const hidden = { visible: false, revision: 0 };
+  assert.deepEqual(updateMenuPreview(hidden, 'refresh'), hidden);
+  const shown = updateMenuPreview(hidden, 'show');
+  assert.deepEqual(shown, { visible: true, revision: 0 });
+  const loaded = updateMenuPreview(shown, 'refresh');
+  assert.deepEqual(loaded, { visible: true, revision: 1 });
+  const closed = updateMenuPreview(loaded, 'hide');
+  assert.deepEqual(closed, { visible: false, revision: 1 });
+  assert.deepEqual(updateMenuPreview(closed, 'refresh'), closed);
+  assert.deepEqual(updateMenuPreview(updateMenuPreview(closed, 'show'), 'refresh'), {
+    visible: true,
+    revision: 2,
+  });
 });
