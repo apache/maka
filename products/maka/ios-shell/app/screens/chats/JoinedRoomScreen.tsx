@@ -440,15 +440,17 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             </View>
           }
         >
-          <IosRoomSpaceStage
-            rootId={rootId}
-            roomId={sessionId}
-            spaceId={roomSpace.activeBinding()?.id ?? ''}
-            title={roomSpace.primaryTitle()}
-            active={props.active}
-            onEscape={roomSpace.escapeToChat}
-            onOpenSpaces={roomSpace.openSpaces}
-          />
+          <View style={{ flex: 1, paddingLeft: insets().left, paddingRight: insets().right }}>
+            <IosRoomSpaceStage
+              rootId={rootId}
+              roomId={sessionId}
+              spaceId={roomSpace.activeBinding()?.id ?? ''}
+              title={roomSpace.primaryTitle()}
+              active={props.active}
+              onEscape={roomSpace.escapeToChat}
+              onOpenSpaces={roomSpace.openSpaces}
+            />
+          </View>
         </If>
         <If when={roomSpace.spacesOpen()}>
           <RoomSpacesSheet

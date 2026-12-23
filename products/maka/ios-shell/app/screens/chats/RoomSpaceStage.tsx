@@ -22,6 +22,7 @@ import {
   cleanup,
   computed,
   effect,
+  fontScale,
   lifecycle,
   PluginSurface,
   Scroll,
@@ -31,6 +32,7 @@ import {
   untracked,
   View,
   WebView,
+  windowSize,
   type JSX,
   type PluginSurfaceLimits,
   type PluginSurfaceRef,
@@ -103,9 +105,8 @@ export function IosRoomPluginSurface(props: {
   onMessage?: (data: unknown) => void;
   onBinary?: (bytes: Uint8Array) => void;
   onError?: (message: string) => void;
-  onEscape?: () => void;
-  onOpenSpaces?: () => void;
-  escapeLabel?: string;
+  onEscape: () => void;
+  onOpenSpaces: () => void;
 }): JSX.Element {
   const status = signal<IosPluginSurfaceStatus>('loading');
   const errorMessage = signal<string | null>(null);
@@ -122,6 +123,8 @@ export function IosRoomPluginSurface(props: {
     props.onError?.(event.message);
   };
 
+  const wide = () => windowSize().width >= 600 * fontScale();
+  const sourceLabel = () => [props.communityBadge, props.trustBadge].filter(Boolean).join(' · ');
   const dotColor = () => {
     const current = status();
     if (current === 'ready') return token('primary');
@@ -145,101 +148,85 @@ export function IosRoomPluginSurface(props: {
         testID={`ios-room-plugin-capsule-${props.spaceId}`}
         style={{
           flexDirection: 'row',
-          flexWrap: 'wrap',
           alignItems: 'center',
-          justifyContent: 'space-between',
-          paddingHorizontal: spacing.pageX,
-          paddingVertical: 8,
+          paddingLeft: spacing.pageX,
+          paddingRight: 8,
           gap: 8,
           backgroundColor: token('surface'),
           borderBottomWidth: 0.5,
           borderBottomColor: token('separator'),
         }}
       >
-        <View
-          style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1, minWidth: 0 }}
-        >
-          <View
-            style={{
-              width: 8,
-              height: 8,
-              borderRadius: 4,
-              backgroundColor: dotColor(),
-            }}
-          />
-          <Text
-            style={{
-              ...type.subheadline,
-              color: token('foreground'),
-              fontWeight: '600',
-              flexShrink: 1,
-              numberOfLines: 1,
-              textOverflow: 'ellipsis',
-            }}
-          >
-            {props.title}
-          </Text>
-          <If when={Boolean(props.communityBadge)}>
-            <View
-              testID={`ios-room-plugin-community-badge-${props.spaceId}`}
-              style={{
-                paddingHorizontal: 6,
-                paddingVertical: 2,
-                borderRadius: 999,
-                backgroundColor: token('inline-card'),
-              }}
-            >
-              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                {props.communityBadge}
-              </Text>
-            </View>
-          </If>
-          <If when={Boolean(props.trustBadge)}>
-            <View
-              style={{
-                paddingHorizontal: 6,
-                paddingVertical: 2,
-                borderRadius: 999,
-                backgroundColor: token('inline-card'),
-              }}
-            >
-              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                {props.trustBadge}
-              </Text>
-            </View>
-          </If>
-        </View>
-        <View
+        <Button
+          accessibilityLabel={[tr('Room spaces'), props.title, sourceLabel()]
+            .filter(Boolean)
+            .join(', ')}
+          onPress={props.onOpenSpaces}
           style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: spacing.rowMinHeight,
             flexDirection: 'row',
-            flexWrap: 'wrap',
             alignItems: 'center',
-            marginLeft: 'auto',
-            gap: 6,
+            gap: 8,
           }}
         >
-          <If when={Boolean(props.onOpenSpaces)}>
-            <ActionButton
-              pill
-              compact
-              variant="quiet"
-              minHeight={32}
-              title={tr('Room spaces')}
-              onPress={() => props.onOpenSpaces?.()}
-            />
-          </If>
-          <If when={Boolean(props.onEscape)}>
-            <ActionButton
-              testID={`ios-room-plugin-escape-${props.spaceId}`}
-              pill
-              compact
-              variant="secondary"
-              minHeight={32}
-              title={props.escapeLabel ?? tr('Back to chat')}
-              onPress={() => props.onEscape?.()}
-            />
-          </If>
-        </View>
+          <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor() }} />
+          <View
+            style={{
+              flexShrink: 1,
+              minWidth: 0,
+              flexDirection: wide() ? 'row' : 'column',
+              alignItems: wide() ? 'center' : 'flex-start',
+              gap: wide() ? 10 : 0,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                flexShrink: 1,
+                minWidth: 0,
+                gap: 5,
+              }}
+            >
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  color: token('foreground'),
+                  flexShrink: 1,
+                  numberOfLines: 1,
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {props.title}
+              </Text>
+              <Icon name="chevronDown" size={12} color={token('muted-foreground')} />
+            </View>
+            <If when={sourceLabel()}>
+              <Text
+                testID={
+                  props.communityBadge
+                    ? `ios-room-plugin-community-badge-${props.spaceId}`
+                    : undefined
+                }
+                style={{ ...type.caption, color: token('muted-foreground') }}
+              >
+                {sourceLabel()}
+              </Text>
+            </If>
+          </View>
+        </Button>
+        <ActionButton
+          testID={`ios-room-plugin-escape-${props.spaceId}`}
+          compact
+          variant="quiet"
+          icon="chat"
+          minHeight={spacing.rowMinHeight}
+          accessibilityLabel={tr('Back to chat')}
+          title={tr('Chat')}
+          onPress={props.onEscape}
+        />
       </View>
 
       <View style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
@@ -327,15 +314,6 @@ export function IosRoomPluginSurface(props: {
               title={tr('Unavailable')}
               detail={errorMessage() ?? undefined}
             />
-            <If when={Boolean(props.onEscape)}>
-              <ActionButton
-                pill
-                compact
-                variant="secondary"
-                title={props.escapeLabel ?? tr('Back to chat')}
-                onPress={() => props.onEscape?.()}
-              />
-            </If>
           </View>
         </If>
       </View>
@@ -350,7 +328,7 @@ export function IosRoomSpaceStage(props: {
   title: string;
   active: () => boolean;
   onEscape: () => void;
-  onOpenSpaces?: () => void;
+  onOpenSpaces: () => void;
 }): JSX.Element {
   const rpc = settingsRpc(props.rootId);
   const generation = computed(() => activeHostInfo(props.rootId)?.generation);
@@ -624,7 +602,6 @@ export function IosRoomSpaceStage(props: {
         onError={events.onError}
         onEscape={props.onEscape}
         onOpenSpaces={props.onOpenSpaces}
-        escapeLabel={tr('Back to chat')}
       />
     );
   };

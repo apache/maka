@@ -4846,8 +4846,8 @@ export function ChatScreen(
               bottom: 0,
               left: 0,
               paddingTop: insets().top,
-              paddingLeft: left(),
-              paddingRight: right(),
+              paddingLeft: insets().left,
+              paddingRight: insets().right,
               paddingBottom: keyboardFrame().height || insets().bottom,
               backgroundColor: token('canvas'),
             }}
