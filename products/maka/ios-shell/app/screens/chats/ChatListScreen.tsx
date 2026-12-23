@@ -26,11 +26,14 @@ import {
   fontScale,
   computed,
   effect,
+  nativeComponent,
   platform,
+  untracked,
   reduceMotion,
   type Bounds,
   type JSX,
   type ScrollRef,
+  type NativeComponentRef,
   type Signal,
   keyboardFrame,
   safeAreaInsets,
@@ -44,7 +47,7 @@ import {
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { AlertDialog, ContextMenu, Input, MenuButton, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
-import { hasAgentEndpoint } from '../../bridge';
+import { hasAgentEndpoint, type AgentHistoryPage } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
@@ -55,6 +58,7 @@ import {
   hostListStatus,
   hostStatusKind,
   hostStatusText,
+  isPairingModalOpen,
   joinedServer,
   openAddComputerFlow,
   savedHosts,
@@ -92,6 +96,9 @@ import {
   openHostBot,
   markHostBotRead,
   readRoom,
+  previewGeneration,
+  readPreview,
+  type RoomMember,
   type ScopedSession,
 } from '../../state/sessions';
 import { motion, spacing, type } from '../../theme/tokens';
@@ -116,6 +123,7 @@ import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
+import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
 import { botReadTarget, selectableChats, type Selection } from './chatListSelection';
 import {
   ChatListSelectionBar,
@@ -294,11 +302,130 @@ async function confirmDelete(title: string, computer: string) {
   return action === 'delete';
 }
 
+function previewSender(message: PreviewMessage) {
+  const sender = message.sender;
+  if (typeof sender !== 'string') return sender.name;
+  if (sender === 'You') return tr('You');
+  if (sender === 'Agent') return tr('Agent');
+  return 'Maka';
+}
+
+function ChatPreview(props: {
+  item: ScopedSession;
+  visible: boolean;
+  members: readonly RoomMember[];
+  showComputer: boolean;
+  onUpdate: () => void;
+  onDispose: () => void;
+}) {
+  const snapshot = signal<{ generation: number; page: AgentHistoryPage } | undefined>(undefined);
+  cleanup(() => props.onDispose());
+  const generation = computed(() => previewGeneration(props.item));
+  const messages = computed(() => {
+    const value = snapshot();
+    return value && value.generation === generation()
+      ? recentMessages(value.page, props.members)
+      : [];
+  });
+  effect(() => {
+    if (!props.visible || !snapshot() || generation() === undefined) return;
+    messages();
+    untracked(() => props.onUpdate());
+  });
+  effect(() => {
+    snapshot.set(undefined);
+    if (!props.visible) return;
+    const current = generation();
+    if (current === undefined) return;
+    let cancelled = false;
+    const item = untracked(() => props.item);
+    void readPreview(item, current)
+      .then((page) => {
+        if (!cancelled && previewGeneration(props.item) === current) {
+          snapshot.set({ generation: current, page });
+        }
+      })
+      .catch((cause) => {
+        if (!cancelled) console.warn('Chat preview unavailable', cause);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+  return (
+    <View
+      class="gap-3 p-4"
+      style={{
+        width: Math.min(320, windowSize().width - 32),
+        maxHeight: windowSize().height * 0.45,
+        overflow: 'hidden',
+        backgroundColor: token('surface'),
+      }}
+    >
+      <View class="gap-1">
+        <Text
+          style={{
+            ...type.headline,
+            color: token('foreground'),
+            numberOfLines: 2,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {props.item.session.title}
+        </Text>
+        <If when={props.showComputer}>
+          <Text
+            style={{
+              ...type.footnote,
+              color: token('muted-foreground'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {props.item.hostName}
+          </Text>
+        </If>
+      </View>
+      <If when={messages().length > 0}>
+        <View style={{ height: 1, backgroundColor: token('separator') }} />
+      </If>
+      <Each of={messages()} key={(message) => message.id}>
+        {(message) => (
+          <View
+            class="gap-1"
+            style={{
+              padding: message().sender === 'You' ? 8 : 0,
+              borderRadius: 8,
+              backgroundColor:
+                message().sender === 'You' ? token('user-bubble-tint') : 'transparent',
+            }}
+          >
+            <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+              {previewSender(message())}
+            </Text>
+            <Text
+              style={{
+                ...type.body,
+                color: token('foreground'),
+                numberOfLines: 2,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {message().text}
+            </Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
 function SessionRow(props: {
   selection: ChatSelection;
   item: ScopedSession;
   divider: boolean;
   onOpen: (item: ScopedSession) => void;
+  onDelete: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
   const s = () => props.item.session;
@@ -312,21 +439,25 @@ function SessionRow(props: {
   const attribution = () =>
     [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
 
-  const memberSummary = signal('');
+  const members = signal<RoomMember[]>([]);
+  const memberSummary = () =>
+    members()
+      .map((member) => member.title)
+      .join(', ');
   const roomId = computed(() => (s().kind === 'room' ? s().id : null));
   const rootId = computed(() => props.item.rootId);
   const generation = computed(() => activeHostInfo(rootId())?.generation);
   effect(() => {
     const id = roomId();
-    memberSummary.set('');
+    members.set([]);
     if (!id || generation() === undefined) return;
     let cancelled = false;
     cleanup(() => {
       cancelled = true;
     });
     void readRoom(rootId(), id)
-      .then(({ members }) => {
-        if (!cancelled) memberSummary.set(members.map((member) => member.title).join(', '));
+      .then(({ members: value }) => {
+        if (!cancelled) members.set(value);
       })
       .catch((cause) => {
         if (!cancelled) console.warn('Room members unavailable', cause);
@@ -360,7 +491,7 @@ function SessionRow(props: {
     if (selection.editing() || selection.busy()) return;
     if (id === 'pin') void togglePinSession(props.item);
     else if (id === 'rename') props.onRequestRename(props.item);
-    else if (id === actionId('delete')) void deleteSession(props.item, confirmDelete);
+    else if (id === actionId('delete')) props.onDelete(props.item);
     else if (id === archiveId()) void changeSessionArchive(props.item, generation());
     else showToast(tr('Refresh and try again.'));
   };
@@ -371,6 +502,11 @@ function SessionRow(props: {
     return null;
   };
 
+  const canPreview = computed(() => previewGeneration(props.item) !== undefined);
+  const preview = signal({ visible: false, revision: 0 });
+  const previewVisible = computed(() => preview().visible);
+  const hidePreview = () => preview.update((state) => updateMenuPreview(state, 'hide'));
+  const menuDisabled = () => selection.editing() || selection.busy();
   const rowTrigger = (
     <View
       role="button"
@@ -533,7 +669,25 @@ function SessionRow(props: {
   return (
     <View>
       <ContextMenu
-        disabled={selection.editing() || selection.busy()}
+        disabled={menuDisabled()}
+        preview={
+          !canPreview() ? undefined : (
+            <ChatPreview
+              item={props.item}
+              visible={previewVisible() && !menuDisabled()}
+              members={members()}
+              showComputer={showComputer()}
+              onUpdate={() => preview.update((state) => updateMenuPreview(state, 'refresh'))}
+              onDispose={hidePreview}
+            />
+          )
+        }
+        previewRevision={preview().revision}
+        onPreviewShow={() => preview.update((state) => updateMenuPreview(state, 'show'))}
+        onPreviewHide={hidePreview}
+        onPreviewPress={() => {
+          if (!menuDisabled()) props.onOpen(props.item);
+        }}
         title={s().title}
         items={actions()}
         onSelect={({ id }) => selectAction(id)}
@@ -594,6 +748,7 @@ function SessionSection(props: {
   items: readonly ScopedSession[];
   project?: ProjectDisclosure;
   onOpen: (item: ScopedSession) => void;
+  onDelete: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
   const closed = computed(() => props.project?.collapsed() ?? false);
@@ -657,6 +812,7 @@ function SessionSection(props: {
                 item={item()}
                 divider={index() < visible().length - 1}
                 onOpen={props.onOpen}
+                onDelete={props.onDelete}
                 onRequestRename={props.onRequestRename}
               />
             )}
@@ -690,6 +846,28 @@ function SessionSection(props: {
   );
 }
 
+const CatalogSearch = nativeComponent<
+  { initialQuery: string; placeholder: string },
+  { query: { value: string } }
+>('MakaCatalogSearch', {
+  props: ['initialQuery', 'placeholder'],
+  events: ['query'],
+});
+
+function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefined) => void }) {
+  cleanup(() => props.onRef(undefined));
+  const initialQuery = untracked(sessionSearchQuery);
+  return (
+    <CatalogSearch
+      ref={props.onRef}
+      style={{ position: 'absolute', width: 0, height: 0 }}
+      initialQuery={initialQuery}
+      placeholder={tr('Search chats or projects')}
+      onQuery={({ value }) => setSessionSearchQuery(value)}
+    />
+  );
+}
+
 export function ChatListScreen(props: {
   active: () => boolean;
   bottomPadding: number;
@@ -700,6 +878,7 @@ export function ChatListScreen(props: {
 }) {
   const insets = safeAreaInsets();
   const newChatOpen = signal(false);
+  const confirmingDelete = signal(false);
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
   const renameValue = signal('');
@@ -710,6 +889,7 @@ export function ChatListScreen(props: {
   // Start below every sticky threshold with a value that stays finite in f32.
   const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
   let catalog: ScrollRef | undefined;
+  let catalogSearch: NativeComponentRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
   const listScope = computed(() =>
@@ -721,6 +901,14 @@ export function ChatListScreen(props: {
     ]),
   );
   const catalogScope = computed(() => JSON.stringify([listScope(), category()]));
+  const positionScope = computed(() =>
+    JSON.stringify([
+      selectedScopeRootId(),
+      showingArchivedSessions(),
+      projects.selectionKey(),
+      category(),
+    ]),
+  );
   const pagingScope = computed(() =>
     JSON.stringify([
       catalogScope(),
@@ -765,8 +953,19 @@ export function ChatListScreen(props: {
   const catalogEnd = signal(0);
   const barHeight = signal(spacing.rowMinHeight + 8);
   const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
+  const searchAvailable = () =>
+    platform.os === 'ios' &&
+    !selection.editing() &&
+    !newChatOpen() &&
+    !renamingItem() &&
+    !isPairingModalOpen() &&
+    !confirmingDelete();
   const bottomPadding = () =>
-    selection.editing() ? selectionBarBottom() + barHeight() + spacing.pageX : props.bottomPadding;
+    selection.editing()
+      ? selectionBarBottom() + barHeight() + spacing.pageX
+      : props.active() && searchAvailable()
+        ? Math.max(props.bottomPadding, keyboardFrame().height)
+        : props.bottomPadding;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -854,6 +1053,8 @@ export function ChatListScreen(props: {
     announcedCount = count;
   });
   const beginSelection = () => {
+    if (!props.active() || !selection.canBegin()) return;
+    catalogSearch?.command('detach');
     if (selection.begin()) selectionEpoch++;
   };
   const title = () =>
@@ -952,7 +1153,27 @@ export function ChatListScreen(props: {
     });
   };
 
+  const addComputer = () => {
+    catalogSearch?.command('detach');
+    openAddComputerFlow();
+  };
+  const onDelete = (item: ScopedSession) => {
+    void deleteSession(item, async (title, computer) => {
+      catalogSearch?.command('detach');
+      confirmingDelete.set(true);
+      try {
+        return await confirmDelete(title, computer);
+      } finally {
+        confirmingDelete.set(false);
+      }
+    });
+  };
+  const openNewChat = () => {
+    catalogSearch?.command('detach');
+    newChatOpen.set(true);
+  };
   const openRename = (item: ScopedSession) => {
+    catalogSearch?.command('detach');
     renameValue.set(item.session.title);
     renamingItem.set(item);
   };
@@ -997,6 +1218,7 @@ export function ChatListScreen(props: {
         ],
   );
   const openJoinRoom = async () => {
+    catalogSearch?.command('detach');
     const { action, value } = await AlertDialog.show({
       title: tr('Join Room'),
       input: { placeholder: tr('Paste invitation link') },
@@ -1027,7 +1249,7 @@ export function ChatListScreen(props: {
   const selectMore = (id: string) => {
     if (id === 'select') beginSelection();
     else if (id === 'archive') setShowingArchivedSessions(!showingArchivedSessions());
-    else if (id === 'add-computer') openAddComputerFlow();
+    else if (id === 'add-computer') addComputer();
     else if (id === 'join-room') void openJoinRoom();
   };
   const headerRightItems = computed(() => {
@@ -1047,8 +1269,8 @@ export function ChatListScreen(props: {
         symbol: 'square.and.pencil',
         label: tr('New Chat'),
         onPress: () => {
-          if (canCompose()) newChatOpen.set(true);
-          else openAddComputerFlow();
+          if (canCompose()) openNewChat();
+          else addComputer();
         },
       },
       {
@@ -1115,7 +1337,7 @@ export function ChatListScreen(props: {
                 <View
                   role="button"
                   accessibilityLabel={tr('New Chat')}
-                  onPress={() => newChatOpen.set(true)}
+                  onPress={openNewChat}
                   style={{
                     minHeight: 44,
                     minWidth: 44,
@@ -1150,9 +1372,13 @@ export function ChatListScreen(props: {
       }
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+        <If when={searchAvailable()}>
+          <CatalogSearchControl onRef={(ref) => (catalogSearch = ref)} />
+        </If>
         <Scroll
           ref={(ref) => (catalog = ref)}
           testID="chat-catalog"
+          keyboardDismissMode="interactive"
           scrollValue={catalogOffset}
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
@@ -1199,11 +1425,13 @@ export function ChatListScreen(props: {
             paddingBottom: bottomPadding(),
           }}
         >
-          <SearchField
-            value={sessionSearchQuery()}
-            placeholder={tr('Search chats or projects')}
-            onChange={setSessionSearchQuery}
-          />
+          <If when={platform.os !== 'ios'}>
+            <SearchField
+              value={sessionSearchQuery()}
+              placeholder={tr('Search chats or projects')}
+              onChange={setSessionSearchQuery}
+            />
+          </If>
 
           <ChatTabs
             scroll={catalogOffset}
@@ -1409,6 +1637,7 @@ export function ChatListScreen(props: {
             title={tr('Needs Attention')}
             items={sections().attention}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <SessionSection
@@ -1416,6 +1645,7 @@ export function ChatListScreen(props: {
             title={tr('Running')}
             items={sections().working}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <SessionSection
@@ -1423,6 +1653,7 @@ export function ChatListScreen(props: {
             title={tr('Pinned')}
             items={sections().pinned}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <Each of={scopedJoinedRooms()} key={(group) => group.rootId}>
@@ -1466,6 +1697,7 @@ export function ChatListScreen(props: {
                 items={section().items}
                 project={disclosure(section().group)}
                 onOpen={openRow}
+                onDelete={onDelete}
                 onRequestRename={openRename}
               />
             )}
@@ -1481,6 +1713,7 @@ export function ChatListScreen(props: {
             }
             items={sections().recent}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
 
@@ -1536,7 +1769,7 @@ export function ChatListScreen(props: {
                   projects.selected()
                     ? () => projects.choose(null)
                     : canCreateFromEmpty()
-                      ? () => newChatOpen.set(true)
+                      ? openNewChat
                       : undefined
                 }
               />
@@ -1564,7 +1797,7 @@ export function ChatListScreen(props: {
               />
             </View>
           </If>
-          <Each of={[catalogScope()]} key={(scope) => scope}>
+          <Each of={[positionScope()]} key={(scope) => scope}>
             {() => {
               let first = true;
               return (

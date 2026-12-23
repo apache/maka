@@ -19,14 +19,20 @@
 
 mod attachments;
 pub mod bridge;
+#[cfg(target_os = "ios")]
+mod catalog_search;
 #[cfg(not(target_os = "ios"))]
 mod dictation_unavailable;
 mod identity;
 #[cfg(target_os = "ios")]
 mod launch;
 mod media;
+#[cfg(target_os = "ios")]
+mod notification_actions;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
+#[cfg(target_os = "ios")]
+mod symbols;
 
 use nsh_engine::{Bundle, Capabilities, EngineConfig, HostChannel, Limits, Policy};
 
@@ -130,12 +136,15 @@ pub fn run() {
                 .expect("iOS Application Support")
                 .join("Maka")
         });
+    notification_actions::install();
     let host = HostChannel::new();
     bridge::refresh::install(host.clone(), support_dir.clone(), runtime.handle().clone());
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
         bridge::preview::register(components);
+        symbols::register(components);
         scanner::register(components);
+        catalog_search::register(components);
         components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
         nsh_system_controls::__nsh_native_components_ios(components);
     });
