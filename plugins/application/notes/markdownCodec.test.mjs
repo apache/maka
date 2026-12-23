@@ -776,15 +776,30 @@ test('buildNoteExportHtml keeps inline code spans containing backticks whole', (
         ],
       }),
     );
-  // Save then export: the serializer writes a two-backtick span for backtick content.
-  assert.ok(chain('a`b').includes('<code>a`b</code>'), chain('a`b'));
-  assert.ok(!chain('a`b').includes('``'), chain('a`b'));
-  assert.ok(body('``a`b``\n').includes('<code>a`b</code>'), body('``a`b``\n'));
-  // A closer of equal length inside the content does not end the span early.
-  assert.ok(body('``a``b``\n').includes('<code>a</code>b'), body('``a``b``\n'));
-  // CommonMark strips one space from each end of a non-blank span.
-  assert.ok(body('`` `x ``\n').includes('<code>`x</code>'), body('`` `x ``\n'));
-  assert.ok(body('`npm run build`\n').includes('<code>npm run build</code>'));
+  assert.match(chain('a`b'), /<p><code>a`b<\/code><\/p>/);
+  for (const [markdown, expected] of [
+    ['``a`b``', '<code>a`b</code>'],
+    ['``a``b``', '<code>a</code>b``'],
+    ['``a```b``', '<code>a```b</code>'],
+    ['`` `x ``', '<code>`x</code>'],
+    ['`npm run build`', '<code>npm run build</code>'],
+    ['`  `', '<code>  </code>'],
+    ['` \t `', '<code>\t</code>'],
+    ['` \u00a0 `', '<code>\u00a0</code>'],
+    ['``', '``'],
+    ['``a`', '``a`'],
+    ['Use ```x``', 'Use ```x``'],
+    ['Use `` for fence and `npm` here', 'Use `` for fence and <code>npm</code> here'],
+    [
+      '``oops [link](https://a.com) `ok`',
+      '``oops <a href="https://a.com">link</a> <code>ok</code>',
+    ],
+  ]) {
+    const actual = body(markdown);
+    assert.ok(actual.includes('<p>' + expected + '</p>'), actual);
+  }
+  const uri = 'note-asset://' + 'a'.repeat(64) + '.png';
+  assert.deepEqual(extractExportImageAssetUris('``oops ![asset](' + uri + ') `ok`'), [uri]);
 });
 test('buildNoteExportHtml renders hard line breaks and joins soft ones', () => {
   const body = (markdown) => {
