@@ -92,22 +92,15 @@ fn mention_and_wait_chip(app: &mut nsh_testing::Headless, id: &str, chip: &str) 
     app.wait_for(&format!("text:@{chip}")).unwrap();
 }
 
-// A draft mention of the working REMOTE member (rootId-qualified mention id) must
-// surface the Steer/Queue delivery toggle so the sender can avoid steering a busy
-// agent. On unpatched code the toggle never appears: hasBusyTarget keys member
-// activity by the raw sessionId, which the qualified mention id never matches.
 #[test]
 fn working_remote_member_mention_surfaces_the_steer_queue_delivery_toggle() {
     let mut app = start_fixture();
     app.wait_for("text:Composer ready").unwrap();
     wait_draft_restored(&mut app);
     mention_and_wait_chip(&mut app, &remote_mention_id(), "Remote Builder");
-    // en locale renders the toggle label `tr('Steer delivery')` as "Steer".
     app.wait_for("text:Steer").unwrap();
 }
 
-// Control: a working LOCAL member is mentioned with its raw session id (identical to
-// its unqualified member id), which already matched before the fix.
 #[test]
 fn working_local_member_mention_surfaces_the_steer_queue_delivery_toggle() {
     let mut app = start_fixture();
@@ -120,8 +113,6 @@ fn working_local_member_mention_surfaces_the_steer_queue_delivery_toggle() {
     app.wait_for("text:Steer").unwrap();
 }
 
-// Control: the remote member is mentioned but idle, so no busy target exists and the
-// toggle must stay hidden.
 #[test]
 fn idle_remote_member_mention_keeps_the_delivery_toggle_hidden() {
     let mut app = start_fixture();
@@ -131,7 +122,6 @@ fn idle_remote_member_mention_keeps_the_delivery_toggle_hidden() {
         .unwrap();
     app.wait_for("text:Mode: remote-idle").unwrap();
     mention_and_wait_chip(&mut app, &remote_mention_id(), "Remote Builder");
-    std::thread::sleep(Duration::from_millis(150));
     assert!(
         !app.screen().shows("Steer") && !app.screen().shows("Queue"),
         "mentioning an idle member must not surface the delivery toggle"

@@ -96,10 +96,18 @@ function Fixture() {
       ...edit,
     }),
     pending: async () => [],
-    watchUploads: () => ({
-      next: () => new Promise((resolve) => setTimeout(() => resolve([]), 200)),
-      close: () => {},
-    }),
+    watchUploads: () => {
+      // Attachment recovery stays pending until the first upload snapshot.
+      let first = true;
+      return {
+        next: async () => {
+          if (!first) return new Promise<never>(() => {});
+          first = false;
+          return [];
+        },
+        close: () => {},
+      };
+    },
   });
 
   const hostStub = () =>
