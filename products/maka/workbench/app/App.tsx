@@ -150,7 +150,11 @@ import { RecallSearch, type RecallAnchor } from './RecallSearch';
 import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
-import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import {
+  ComputerSwitcher,
+  SettingsComputerSwitcher,
+  type WorkspaceBrowserFleet,
+} from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
@@ -1471,10 +1475,12 @@ function App(
     }
   };
   const pendingAutomations = signal<{ rootId: string; sessionId: string | null } | null>(null);
-  const activatingBotWsl = signal<string | null>(null);
-  const activatingAutomationsWsl = signal<string | null>(null);
-  let botWslGen = 0;
-  let automationsWslGen = 0;
+  type WslDestination = 'bot' | 'automations' | 'rooms';
+  const pendingWsl = signal<{ destination: WslDestination; distro: string } | null>(null);
+  const activatingFor = (destination: WslDestination) => {
+    const pending = pendingWsl();
+    return pending?.destination === destination ? pending.distro : null;
+  };
   const pendingOpenBot = new Map<string, Promise<string | null>>();
 
   const ensureBotSession = (targetRootId: string): Promise<string | null> => {
@@ -1625,8 +1631,7 @@ function App(
         activatingWsl.set(null);
         wslError.set(null);
         pendingAutomations.set(options?.automations ?? null);
-        activatingAutomationsWsl.set(null);
-        activatingBotWsl.set(null);
+        pendingWsl.set(null);
         if (next.kind === 'agent' && preferredSide() >= 0)
           preview()?.selectionConversation?.()?.dismiss();
         setSelection(next, options?.anchor);
@@ -1694,7 +1699,7 @@ function App(
       });
     });
   }
-  const openScoped = async (ref: ScopedSessionRef, anchor?: RecallAnchor) => {
+  const openScoped = async (ref: Selection, anchor?: RecallAnchor) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
     const opened = await switchSelection(ref, current, { anchor });
@@ -1742,38 +1747,6 @@ function App(
       }
     })();
   };
-  const activateWslForBot = (distro: string) => {
-    if (!alive || blocked()) return;
-    const gen = ++botWslGen;
-    const navGen = ++navigationGeneration;
-    activatingBotWsl.set(distro);
-    const syncWsl = () =>
-      void listWslEnvironments()
-        .then((latest) => {
-          if (alive) wslEnvs.set(latest);
-        })
-        .catch(() => {});
-    void activateWsl(distro)
-      .then((confirmed) => {
-        if (!alive) return;
-        replaceDistroRoot(distro, confirmed);
-        void refreshRoots().catch(reportRoots);
-        syncWsl();
-        if (botWslGen === gen) activatingBotWsl.set(null);
-        if (botWslGen !== gen || navigationGeneration !== navGen) return;
-        openBotOn(confirmed.rootId);
-      })
-      .catch((reason) => {
-        if (!alive) return;
-        syncWsl();
-        if (botWslGen === gen) activatingBotWsl.set(null);
-        if (botWslGen !== gen || navigationGeneration !== navGen) return;
-        toast.show({
-          tone: 'danger',
-          message: renderText(errorText(reason, 'Could not connect to WSL.')),
-        });
-      });
-  };
   const openAutomationsOn = (
     explicitRootId?: string | null,
     sessionFilter: string | null = null,
@@ -1792,8 +1765,7 @@ function App(
     ) {
       ++navigationGeneration;
       pendingAutomations.set(null);
-      activatingBotWsl.set(null);
-      activatingAutomationsWsl.set(null);
+      pendingWsl.set(null);
       mountedSession.openAutomations?.(sessionFilter);
       return;
     }
@@ -1811,37 +1783,41 @@ function App(
       if (target()?.rootId !== targetRootId) chooseTarget(targetRootId);
     })();
   };
-  const activateWslForAutomations = (distro: string) => {
+  const activateWslFor = async (destination: WslDestination, distro: string) => {
     if (!alive || blocked()) return;
-    const gen = ++automationsWslGen;
-    const navGen = ++navigationGeneration;
-    activatingAutomationsWsl.set(distro);
-    const syncWsl = () =>
-      void listWslEnvironments()
-        .then((latest) => {
-          if (alive) wslEnvs.set(latest);
-        })
-        .catch(() => {});
-    void activateWsl(distro)
-      .then((confirmed) => {
-        if (!alive) return;
-        replaceDistroRoot(distro, confirmed);
-        void refreshRoots().catch(reportRoots);
-        syncWsl();
-        if (automationsWslGen === gen) activatingAutomationsWsl.set(null);
-        if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
-        openAutomationsOn(confirmed.rootId, null);
-      })
-      .catch((reason) => {
-        if (!alive) return;
-        syncWsl();
-        if (automationsWslGen === gen) activatingAutomationsWsl.set(null);
-        if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
+    const generation = ++navigationGeneration;
+    const request = { destination, distro };
+    pendingWsl.set(request);
+    try {
+      const confirmed = await activateWsl(distro);
+      if (!alive) return;
+      replaceDistroRoot(distro, confirmed);
+      void refreshRoots().catch(reportRoots);
+      if (generation !== navigationGeneration) return;
+      switch (destination) {
+        case 'bot':
+          return openBotOn(confirmed.rootId);
+        case 'automations':
+          return openAutomationsOn(confirmed.rootId, null);
+        case 'rooms':
+          return openRoomsOn(confirmed.rootId);
+      }
+    } catch (reason) {
+      if (alive && generation === navigationGeneration)
         toast.show({
           tone: 'danger',
           message: renderText(errorText(reason, 'Could not connect to WSL.')),
         });
-      });
+    } finally {
+      if (alive) {
+        if (pendingWsl() === request) pendingWsl.set(null);
+        void listWslEnvironments()
+          .then((latest) => {
+            if (alive) wslEnvs.set(latest);
+          })
+          .catch(reportRoots);
+      }
+    }
   };
   const showLocal = async (options?: { preserveStageOpen?: boolean }) => {
     const generation = ++navigationGeneration;
@@ -2268,8 +2244,7 @@ function App(
       settingsWslGen++;
       batch(() => {
         settingsActivatingWsl.set(null);
-        activatingBotWsl.set(null);
-        activatingAutomationsWsl.set(null);
+        pendingWsl.set(null);
         settingsRootId.set(resolvedTarget);
         settingsModel.set(model);
         settingsPage.set(page);
@@ -2684,14 +2659,30 @@ function App(
     const id = assistant()?.id();
     if (id !== undefined && (await closeLauncher())) await showSession(id);
   };
-  const openRemoteRooms = (root: RootInfo) => {
-    chooseTarget(root.rootId);
-    const generation = ++navigationGeneration;
-    void switchSelection(
-      { rootId: root.rootId, sessionId: null, kind: 'room' },
-      () => alive && !blocked() && navigationGeneration === generation,
-    );
+  const openRoomsOn = (rootId: string) => {
+    if (!alive || blocked()) return;
+    void openScoped({ rootId, sessionId: lastRoomId(rootId), kind: 'room' });
   };
+  const openRemoteRooms = (root: RootInfo) => openRoomsOn(root.rootId);
+  const roomsModeSwitch = () => (
+    <View style={{ gap: 8 }}>
+      {modeSwitch()}
+      <If when={hasMultiComputer()}>
+        <ComputerSwitcher
+          title={tr('Rooms')}
+          testID="rooms-computer-switcher"
+          roots={() =>
+            roots().filter((root) => !root.connected || root.endpoints.includes('agent'))
+          }
+          wslEnvs={wslEnvs}
+          activeRootId={rootId}
+          activatingDistro={() => activatingFor('rooms')}
+          onSelectRoot={openRoomsOn}
+          onActivateWsl={(distro) => void activateWslFor('rooms', distro)}
+        />
+      </If>
+    </View>
+  );
   const targetCreating = () => {
     const root = target();
     return creating() || (root !== undefined && !canWrite(root));
@@ -2815,11 +2806,11 @@ function App(
     },
     openRoomsOn: openRemoteRooms,
     openBotOn,
-    activateWslForBot,
-    activatingBotWsl,
+    activateWslForBot: (distro) => void activateWslFor('bot', distro),
+    activatingBotWsl: () => activatingFor('bot'),
     openAutomationsOn,
-    activateWslForAutomations,
-    activatingAutomationsWsl,
+    activateWslForAutomations: (distro) => void activateWslFor('automations', distro),
+    activatingAutomationsWsl: () => activatingFor('automations'),
     automationsActive: () =>
       workspaceMode() === 'conversations' &&
       !settingsOpened() &&
@@ -3440,7 +3431,7 @@ function App(
                         setSidebarWidth: sidebarWidth.set,
                         openSession: (id) => void openSession(id),
                         openSettings: (model, page) => shell.openSettings(model, page),
-                        modeSwitch,
+                        modeSwitch: roomsModeSwitch,
                         flushSessionDraft,
                         sessionRemoved,
                         sessionChanged,
@@ -3456,7 +3447,7 @@ function App(
               </If>
             }
           >
-            {modeSwitch()}
+            {roomsModeSwitch()}
             <MirrorBrowser
               root={currentRoot()}
               selection={scopedSelection}
