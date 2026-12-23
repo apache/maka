@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { fencedLineTracker } from '../../../shared/markdownFence.ts';
+
 export interface SelectionBounds {
   readonly from: number;
   readonly to: number;
@@ -99,9 +101,7 @@ function findSectionLineBounds(
       }
     }
   }
-  let inFence = false;
-  let fenceChar = '';
-  let fenceLen = 0;
+  const inFence = fencedLineTracker();
   let matchedStart = -1;
   let matchedLevel = 0;
   let matchCount = 0;
@@ -112,27 +112,7 @@ function findSectionLineBounds(
     const leadingSpaces = line.length - line.replace(/^ +/, '').length;
     const indentedCode = leadingSpaces >= 4 || line.startsWith('\t');
     const trimmed = line.slice(leadingSpaces);
-    if (!indentedCode) {
-      const fence = /^(`{3,}|~{3,})/.exec(trimmed);
-      if (fence) {
-        const marker = fence[1]!;
-        if (!inFence) {
-          inFence = true;
-          fenceChar = marker[0]!;
-          fenceLen = marker.length;
-          continue;
-        }
-        if (
-          marker[0] === fenceChar &&
-          marker.length >= fenceLen &&
-          trimmed.slice(marker.length).trim() === ''
-        ) {
-          inFence = false;
-          continue;
-        }
-      }
-    }
-    if (inFence || indentedCode) continue;
+    if (indentedCode || inFence(line)) continue;
     const headingMatch = /^(#{1,6})[ \t]+(.+)$/.exec(trimmed);
     if (!headingMatch) continue;
     const level = headingMatch[1]!.length;

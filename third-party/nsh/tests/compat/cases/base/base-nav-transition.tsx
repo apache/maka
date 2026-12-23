@@ -20,16 +20,24 @@ function List() {
 }
 
 function Detail() {
+  const animation = signal<"shared" | "fade">("shared");
+  function close() {
+    animation.set("fade");
+    nav.popToRoot();
+  }
   return (
     <NavPage
       {...{ testID: "detail" }}
-      animation="shared"
+      animation={animation()}
       onTransitionStart={(e) => heard.set(`start ${e.closing}`)}
       onTransitionEnd={(e) => heard.set(`end ${e.closing}`)}
       onGestureCancel={(e) => heard.set(`cancel ${e.closing}`)}
     >
       <View sharedElement="photo" style={{ width: 200, height: 200 }} />
       <Text>Detail page</Text>
+      <Button onPress={close}>
+        <Text>Fade back</Text>
+      </Button>
     </NavPage>
   );
 }

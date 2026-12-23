@@ -25,6 +25,7 @@ import 'nsh';
 
 declare module 'nsh' {
   interface InputRef {
+    command(name: 'captureTextFromCamera'): void;
     command(name: 'appendParagraph', text: string): void;
   }
 }
@@ -52,7 +53,7 @@ declare module 'maka/host' {
       mimeType: string,
       name: string,
     ): {
-      present(blobUrl: string): Promise<void>;
+      present(blobUrl: string): Promise<File | null>;
       presentGallery(
         blobUrl: string,
         index: number,
@@ -63,6 +64,7 @@ declare module 'maka/host' {
       dispose(): void;
     } | null;
     share(blobUrl: string, name: string): Promise<void>;
+    scanTextAvailable(): Promise<boolean>;
     liveText(image: import('nsh').ViewRef): void;
     scanAvailable(): Promise<boolean>;
     scanDocument(): Promise<File | null>;

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{ApiProvider, Configuration, authentication, effects, inventory};
+use super::{ApiProvider, authentication, effects, inventory};
 use crate::facts::{
     adapter::RuntimeAdapter,
     discovery::{DiscoveryAuth, ModelDiscovery, ModelFilter, ModelProtocols, ResponseShape},
@@ -41,7 +41,7 @@ pub(super) async fn discover(
     request: Discovery,
     context: Context,
 ) -> Result<Vec<ModelInfo>, Error> {
-    let configuration = Configuration::read(&request.connection.configuration)?;
+    let configuration = provider.configuration(&request.connection.configuration)?;
     let declaration = &provider.facts.model_discovery;
     if matches!(declaration, ModelDiscovery::Fallback { .. }) {
         return Ok(provider

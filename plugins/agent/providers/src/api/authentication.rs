@@ -24,6 +24,10 @@ use maka_agent_ports::provider::authentication::Authenticate;
 use maka_agent_ports::provider::authentication::Credential;
 use maka_agent_ports::provider::authentication::Method;
 use serde::Deserialize;
+use std::collections::BTreeMap;
+
+pub(super) const COMMANDCODE_SESSION_ID_HEADER: &str = "commandcode-session-id";
+const COMMANDCODE_SESSION_ID_MAX_LEN: usize = 256;
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,4 +79,32 @@ pub(super) fn authorize(
         }
         None => Err(Error::AuthenticationRequired),
     }
+}
+
+pub(super) fn authorize_commandcode(
+    kind: AuthKind,
+    credential: Option<Credential>,
+    session_id: &str,
+) -> Result<Credentials, Error> {
+    let session_id = validate_commandcode_session_id(session_id)?;
+    let mut headers = match authorize(kind, credential)? {
+        Credentials::ApiKey(key) => {
+            BTreeMap::from([("authorization".into(), format!("Bearer {key}"))])
+        }
+        Credentials::RequestHeaders(headers) => headers,
+    };
+    headers.insert(COMMANDCODE_SESSION_ID_HEADER.into(), session_id.into());
+    Ok(Credentials::RequestHeaders(headers))
+}
+
+fn validate_commandcode_session_id(session_id: &str) -> Result<&str, Error> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty()
+        || session_id != trimmed
+        || session_id.len() > COMMANDCODE_SESSION_ID_MAX_LEN
+        || !session_id.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        return Err(Error::Invalid("invalid Command Code session id".into()));
+    }
+    Ok(session_id)
 }

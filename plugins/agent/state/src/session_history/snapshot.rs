@@ -48,8 +48,9 @@ mod ingest;
 mod install;
 pub(in crate::session_history) mod navigation;
 pub use archive::ExportedSnapshot;
-pub(crate) use imported::ImportedSessionIds;
 pub use imported::{IMPORT_TAPE_MAGIC, ImportedCaptureRequest, ImportedSessions};
+pub(crate) use imported::{ImportedSessionIds, LatestImportedSessionsBySource};
+pub(crate) use install::project_discovery;
 pub use install::{AdoptSnapshot, Adoption};
 pub(crate) use navigation::{IndexedRead, IndexedReadError, run_with_snapshot_rebuild};
 mod positions;
@@ -263,6 +264,9 @@ impl SessionHistory {
     }
 }
 impl Snapshot {
+    pub(super) fn store_instance_id(&self) -> Option<u64> {
+        self.data.store_instance_id()
+    }
     pub fn id(&self) -> SnapshotId {
         self.id
     }
@@ -386,19 +390,37 @@ impl Snapshot {
     pub(super) async fn tool_positions(
         &self,
         tool_use_id: &str,
-        after: Option<(u64, u64)>,
+        bound: Option<(u64, u64)>,
+        reverse: bool,
         min_admission: u64,
         limit: u32,
     ) -> Result<Vec<maka_agent_facts::history_snapshot::SnapshotPosition>, StoreError> {
         self.data
             .query(read::ToolPositions(
                 self.clone(),
-                tool_use_id.to_owned(),
-                after,
-                min_admission,
-                limit,
+                super::sql::ToolPositionWindow {
+                    id: tool_use_id.to_owned(),
+                    bound,
+                    reverse,
+                    admission: min_admission,
+                    limit,
+                },
             ))
             .await
+    }
+    pub(super) async fn resolve_tools(
+        &self,
+        request: super::tool_stages::Request,
+    ) -> Result<super::tool_stages::Output, StoreError> {
+        self.data
+            .query(read::ToolStages(self.clone(), request))
+            .await
+    }
+    pub(super) async fn items(
+        &self,
+        sequences: Vec<u64>,
+    ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
+        self.data.query(read::Items(self.clone(), sequences)).await
     }
     pub(super) async fn position_is_compact(
         &self,

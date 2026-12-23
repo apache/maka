@@ -209,7 +209,7 @@ fn ask(answer: Answer, top: Retained<UIViewController>) {
     }
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The delegates of the cameras shown (a picker holds its delegate
     /// weakly).
     static SHOWN: RefCell<Vec<Retained<CameraDelegate>>> = const { RefCell::new(Vec::new()) };

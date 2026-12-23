@@ -1526,6 +1526,35 @@ fn streamed_markers_never_flash_empty_items_or_headings() {
 }
 
 #[test]
+fn streamed_heading_markers_never_flash_empty_headings() {
+    // `#` markers alone: no heading until its text arrives, then the
+    // heading of their level, after a paragraph and after a closed fence.
+    for (source, level) in [("Intro\n\n### Title", 3), ("```\ncode\n```\n## Title", 2)] {
+        for (prefix, doc) in streamed_prefixes(source) {
+            let headings: Vec<_> = doc
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Heading { level, content, .. } => Some((*level, content.len())),
+                    _ => None,
+                })
+                .collect();
+            let expected = if prefix.contains("# T") {
+                vec![(level, 1)]
+            } else {
+                vec![]
+            };
+            assert_eq!(headings, expected, "{prefix:?}: {doc:?}");
+        }
+    }
+    // Finished, CommonMark as written.
+    assert!(matches!(
+        &blocks("###")[..],
+        [Block::Heading { level: 3, content, .. }] if content.is_empty()
+    ));
+}
+
+#[test]
 fn streamed_fences_never_flash_empty_code_or_their_closer() {
     // A fence's info string and its closer being typed: no block of code
     // before its opening line ends, and no backtick of the closer in the

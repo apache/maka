@@ -273,10 +273,11 @@ function stripColonLineSuffix(rawPath: string): string {
 }
 
 function toHostCompatibleRangeTarget(raw: string): string {
-  if (raw.includes('#')) return raw;
-  const qIdx = raw.indexOf('?');
-  const beforeQuery = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
-  const queryRest = qIdx >= 0 ? raw.slice(qIdx) : '';
+  const normalized = stripWindowsVerbatimPrefix(raw);
+  if (normalized.includes('#')) return normalized;
+  const qIdx = normalized.indexOf('?');
+  const beforeQuery = qIdx >= 0 ? normalized.slice(0, qIdx) : normalized;
+  const queryRest = qIdx >= 0 ? normalized.slice(qIdx) : '';
   const rangeMatch = COLON_RANGE_SUFFIX_RE.exec(beforeQuery);
   if (rangeMatch && !/^[A-Za-z]$/.test(rangeMatch[1]!)) {
     const [, prefix, startLine, startCol, endLine] = rangeMatch;
@@ -293,7 +294,7 @@ function toHostCompatibleRangeTarget(raw: string): string {
     const frag = col ? `L${line}C${col}` : `L${line}`;
     return `${prefix}${queryRest}#${frag}`;
   }
-  return raw;
+  return normalized;
 }
 
 function looksLikeUnsupportedScheme(target: string): boolean {
@@ -312,28 +313,62 @@ function looksLikeUnsupportedScheme(target: string): boolean {
 }
 
 function normalizeDriveLetter(path: string): string {
-  return /^[a-z]:\//.test(path) ? path[0]!.toUpperCase() + path.slice(1) : path;
+  return /^[a-z]:(?:\/|$)/.test(path) ? path[0]!.toUpperCase() + path.slice(1) : path;
+}
+
+function stripWindowsVerbatimPrefix(raw: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(raw)) {
+    return `\\\\${raw.slice(8)}`;
+  }
+  if (/^\\\\\?\\[A-Za-z]:(?:\\|$)/.test(raw)) {
+    return raw.slice(4);
+  }
+  return raw;
+}
+
+function isWindowsAbsoluteSlashPath(path: string): boolean {
+  return /^[A-Za-z]:(?:\/|$)/.test(path) || /^\/\/[^/]+\/[^/]+/.test(path);
+}
+
+function collapseSlashPath(raw: string): string {
+  const normalized = stripWindowsVerbatimPrefix(raw);
+  const isUnc = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(normalized);
+  const slashed = normalized.replace(/\\/g, '/');
+  if (isUnc) {
+    const tail = slashed.slice(2).replace(/\/+/g, '/').replace(/\/+$/, '');
+    return tail ? `//${tail}` : '//';
+  }
+  return normalizeDriveLetter(slashed.replace(/\/+/g, '/').replace(/\/+$/, '') || slashed);
 }
 
 function normalizeWorkspacePrefix(workspacePath: string | undefined): string | null {
   if (!workspacePath) return null;
-  const normalized = normalizeDriveLetter(workspacePath.replace(/\\/g, '/').replace(/\/+$/, ''));
-  return normalized.length > 0 ? normalized : null;
+  const normalized = collapseSlashPath(workspacePath);
+  if (!normalized || /^\/+$/.test(normalized)) return null;
+  return normalized;
 }
 
 function normalizeDiskCanonicalPath(raw: string, workspacePath?: string): string {
-  const beforeQuery = raw.split(/[?#]/, 1)[0];
+  const withoutVerbatim = stripWindowsVerbatimPrefix(raw);
+  const beforeQuery = withoutVerbatim.split(/[?#]/, 1)[0];
   const withoutLine = stripColonLineSuffix(beforeQuery);
   const decoded = decodePercentPath(withoutLine);
   if (decoded === null) return '';
-  const slashed = decoded.replace(/\\/g, '/');
-  const collapsed = normalizeDriveLetter(
-    slashed.replace(/\/+/g, '/').replace(/\/+$/, '') || slashed,
-  );
+  const collapsed = collapseSlashPath(decoded);
   const strippedDot = collapsed.replace(/^(?:\.\/)+/, '');
   const ws = normalizeWorkspacePrefix(workspacePath);
-  if (ws && strippedDot.startsWith(ws + '/')) {
-    return strippedDot.slice(ws.length + 1);
+  if (ws) {
+    const prefix = `${ws}/`;
+    if (isWindowsAbsoluteSlashPath(ws)) {
+      if (
+        strippedDot.length > prefix.length &&
+        strippedDot.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
+      ) {
+        return strippedDot.slice(prefix.length);
+      }
+    } else if (strippedDot.startsWith(prefix)) {
+      return strippedDot.slice(prefix.length);
+    }
   }
   return strippedDot;
 }
@@ -392,7 +427,9 @@ function extractFilename(target: string, isWeb: boolean): string {
   const directAtt = ATTACHMENT_DIRECT_RE.exec(target);
   if (directAtt) return directAtt[1];
   const web = isWeb ? /^https?:\/\/([^/?#]*)([^?#]*)/i.exec(target) : null;
-  const path = web ? web[2] : stripColonLineSuffix(target.split(/[?#]/, 1)[0]);
+  const path = web
+    ? web[2]
+    : stripColonLineSuffix(stripWindowsVerbatimPrefix(target).split(/[?#]/, 1)[0]);
   return (
     safePercentDecode(path)
       .replace(/[\\/]+$/, '')
@@ -795,6 +832,51 @@ export function extractWorkerReportSummary(
     attachmentIds: [...idSet],
     coverage: toRowCoverageSummary(row, coverage),
   };
+}
+
+export function extractFoldedWorkerReportSummaries(row: {
+  key: string;
+  metadataThrough?: number | null;
+  work?: { reportedAttachments?: readonly { attachmentId: string; sessionId: string }[] } | null;
+  foldedWork?: {
+    reportedAttachments?: readonly { attachmentId: string; sessionId: string }[];
+  } | null;
+}): WorkerReportSummary[] {
+  const entries = [
+    ...(row.work?.reportedAttachments ?? []),
+    ...(row.foldedWork?.reportedAttachments ?? []),
+  ];
+  if (entries.length === 0) return [];
+  const bySender = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    let ids = bySender.get(entry.sessionId);
+    if (!ids) {
+      ids = new Set();
+      bySender.set(entry.sessionId, ids);
+    }
+    ids.add(entry.attachmentId);
+  }
+  const summaries: WorkerReportSummary[] = [];
+  for (const [senderSessionId, ids] of bySender) {
+    summaries.push({
+      key: `${row.key}/reported/${senderSessionId}`,
+      senderSessionId,
+      originKind: 'bot_worker',
+      metadataThrough: row.metadataThrough ?? -1,
+      attachmentCount: ids.size,
+      textLength: 0,
+      attachmentIds: [...ids],
+      coverage: {
+        hasPrefix: true,
+        complete: true,
+        coveredBytes: 0,
+        finalOutput: true,
+        metadataThrough: row.metadataThrough ?? -1,
+        hasAttachments: ids.size > 0,
+      },
+    });
+  }
+  return summaries;
 }
 
 export function reportedImageSessionFromSummaries(
@@ -1783,7 +1865,10 @@ export function accessibleLinkNames(links: readonly SessionLink[]): Map<string, 
     if (counts.get(label)! > 1) {
       const web = /^https?:\/\/([^/?#]+)([^?#]*)/i.exec(target);
       const host = web?.[1].split('@').pop();
-      const path = (web ? web[2] : target.split(/[?#]/, 1)[0]).replace(/[\\/]+$/, '');
+      const path = (web ? web[2] : stripWindowsVerbatimPrefix(target).split(/[?#]/, 1)[0]).replace(
+        /[\\/]+$/,
+        '',
+      );
       const parts = path.split(/[\\/]/).filter(Boolean);
       if (parts.at(-1) === label) parts.pop();
       const context = [host !== label && host, ...parts].filter(Boolean).join('/');

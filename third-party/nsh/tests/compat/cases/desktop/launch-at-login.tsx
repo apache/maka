@@ -8,6 +8,7 @@ import { Text, View, signal } from "nsh";
 import { Application } from "nsh/desktop";
 
 function App() {
+  const launch = Application.launch();
   const read = signal("not read");
   const set = signal("not set");
   const misuse = signal("not misused");
@@ -17,6 +18,7 @@ function App() {
   );
   return (
     <View style={{ flex: 1, paddingTop: 64 }}>
+      <Text>{`First launch: ${JSON.stringify(launch.args)} in ${JSON.stringify(launch.cwd)}`}</Text>
       <Text>{`Launch at login: ${read()}`}</Text>
       <Text>{`Set: ${set()}`}</Text>
       <Text>{`Misuse: ${misuse()}`}</Text>

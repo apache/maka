@@ -28,6 +28,7 @@ function App() {
   const custom = LayoutAnimation.create(250, LayoutAnimation.Types.linear, LayoutAnimation.Properties.opacity);
   const keyboard = LayoutAnimation.create(250, LayoutAnimation.Types.keyboard);
   const width = signal(50);
+  const ends = signal(0);
   // A physical spring (stiffness, damping, mass), for every change or one view's.
   const physics = { type: "spring", stiffness: 620, damping: 36, mass: 1 } as const;
   const sprung = signal(50);
@@ -56,7 +57,10 @@ function App() {
       <View
         testID="grow"
         onPress={() => {
-          LayoutAnimation.configureNext(LayoutAnimation.Presets.linear);
+          LayoutAnimation.configureNext(
+            { duration: 10, update: { type: "linear", delay: 50, duration: 50 } },
+            () => ends.set(ends() + 1),
+          );
           width.set(150);
         }}
       >
@@ -102,6 +106,7 @@ function App() {
         onLayout={({ bounds }) => laidOut.set(`scoped ${bounds.size.width}`)}
       />
       <Text>Laid out: {laidOut()}</Text>
+      <Text>Layout ends: {ends()}</Text>
     </View>
   );
 }

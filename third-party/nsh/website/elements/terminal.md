@@ -73,7 +73,10 @@ default).
 | `fontSize` | `number` | `13` | The font size, in points. |
 | `lineHeight` | `number` | `18` | The height of a row, in points. |
 | `accessibilityLabel` | `string` | none | What screen readers say the terminal is. |
-| `cursorClass`, `cursorStyle` | `string`, `StyleProp<ViewStyle>` | none | The cursor: a box one cell wide over the cell it is at; its color and shape are the app's. |
+| `cursorClass`, `cursorStyle` | `string`, `StyleProp<ViewStyle>` | none | Override the default cursor: a translucent foreground block when focused, an outline when blurred, hidden when read-only. |
+| `cursorBlink` | `boolean` | `true` | Toggle the focused cursor every 530 ms. Input and cursor movement restart the visible phase. The cursor stays steady with reduced motion or after 10 idle seconds on Linux. |
+| `readOnly` | `boolean` | `false` | Stop sending user input, release keyboard focus and cancel pending focus. You can still scroll, select and copy text. The emulator still answers program queries. |
+| `palette` | `TerminalPalette` | none | Optional `foreground`, `background` and `ansi` (16 CSS colors, normal then bright). |
 | `sendComposing` | `boolean` | `false` | Send what a keyboard composes as it changes, not only what it commits: each letter of a word a phone's keyboard is still composing reaches the program at once (another screen on the same session shows it), and a change to letters sent already (autocorrect, a suggestion) sends backspaces and the new text. The composition is then not drawn at the cursor; the program echoes it. An input method that composes characters from letters (pinyin, kana) would send those letters and erase them. |
 | `class`, `style` | `string`, `StyleProp<ViewStyle>` | none | The terminal itself: its background, padding, border. |
 
@@ -95,13 +98,13 @@ default).
 | `reset()` | Clears the screen and the scrollback. |
 | `clear_input()` | Forgets what was typed into the hidden input, as Enter does: for an app that sends Enter to the program itself (a key bar), so a phone's keyboard composes only what is typed next. |
 | `text()` | The text of every line, as a promise. |
-| `focus()` | Takes the keyboard focus, showing the software keyboard on phones. |
+| `focus()` | Takes keyboard focus once the input is laid out, showing the software keyboard on phones. Ignored while read-only. |
 
 ## Colors
 
-The program's colors show as it asks for them: the 16 ANSI colors in VS Code's terminal palette, which reads well on
-light and dark backgrounds, 256-color and 24-bit colors as given. Text without a color is the theme's `foreground`;
-cells without a background show the terminal's own, the app's `class`.
+By default the first 16 ANSI colors use VS Code's terminal palette, uncolored text uses the theme's
+`foreground`, and cells without a background show the terminal's own. Override these with `palette`.
+The other indexed colors and 24-bit colors stay as the program requested.
 
 ## Another emulator
 

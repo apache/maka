@@ -1,8 +1,8 @@
 ---
 title: Web view and video
 description: Showing web pages with WebView and playing video with Video - sources, messaging between the page and the app, navigation, playback control, refs and capabilities.
-order: 45
-group: ui
+order: 80
+group: interaction
 ---
 
 # Web view and video
@@ -88,7 +88,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. |
 | `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. |
-| `scrollable` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. |
+| `scrollable` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. Inside a `Scroll`, a drag the page does not claim (`preventDefault`, `touch-action: none`) scrolls the `Scroll`, as on iOS. |
 | `userAgent` | `string` | | The browser's user agent string. |
 | `incognito` | `boolean` | `false` | The pages' website data lives only as long as the web view, as each platform keeps it ([below](#website-data)). Read when the web view is made. |
 | `zoomable` | `boolean` | `false` | The person can pinch to zoom the page, also past its viewport's scale limits: built-in zoom without on-screen buttons on Android, the viewport's limits ignored on iOS, magnification on macOS. Off keeps each platform's own behavior (Android and macOS do not zoom, iOS zooms as far as the viewport allows, Windows zooms). Read when the web view is made. |
@@ -517,6 +517,13 @@ function Preview(props: { url: string }) {
   );
 }
 ```
+
+### Inspecting the page
+
+While the app runs in a development host (`nsh run`, `nsh dev`), its pages open in the web engine's developer tools:
+F12 or the context menu's Inspect on Windows, Safari's Develop menu on macOS (13.3 and later) and iOS (16.4 and
+later), Inspect Element in the context menu on Linux, `chrome://inspect` on Android. A packaged app's pages cannot be
+inspected, so a signed-in page's cookies, storage and scripts, and its bridge to the app, stay out of a user's reach.
 
 ### When the page's process ends
 

@@ -568,6 +568,7 @@ export function MirrorBrowser(props: {
           <Input
             accessibilityLabel={props.labels().search}
             placeholder={props.labels().search}
+            autoFocus={props.embedded && !touch}
             returnKeyType={touch ? 'search' : undefined}
             submitBehavior={touch ? undefined : 'submit'}
             value={query()}

@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { GROUPS as GROUP_MAP } from '../src/lib/docs-taxonomy';
 
 // Content rules that the build cannot check on its own: frontmatter parses and
 // has what the schema needs, the Chinese pages mirror the English ones, and
@@ -12,8 +13,7 @@ const SECTIONS = ['docs', 'elements', 'modules'];
 
 interface Front { title?: unknown; description?: unknown; order?: unknown; demo?: unknown; group?: unknown }
 
-// The keys of `GROUPS` in src/lib/sections.ts (which imports astro:content, so it is not imported here).
-const GROUPS = ['start', 'platforms', 'publishing', 'delivery', 'ui', 'tools', 'primitives', 'base'];
+const GROUPS = Object.keys(GROUP_MAP);
 
 function pagesOf(dir: string): Map<string, Front | Error> {
   const out = new Map<string, Front | Error>();

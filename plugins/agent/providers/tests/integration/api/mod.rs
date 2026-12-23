@@ -255,6 +255,7 @@ fn image_generation_routing_prefers_active_connection_and_falls_back_determinist
     // OpenRouter splits chat-multimodal vs image-only wires.
     let or_chat = resolve(
         &ImageGenerationPolicy::Target {
+            host_root_id: None,
             connection_id: "conn-or".into(),
             model_id: "google/gemini-3-pro-image".into(),
         },
@@ -266,6 +267,7 @@ fn image_generation_routing_prefers_active_connection_and_falls_back_determinist
     assert_eq!(or_chat.wire, ImageWire::OpenRouterChat);
     let or_img = resolve(
         &ImageGenerationPolicy::Target {
+            host_root_id: None,
             connection_id: "conn-or".into(),
             model_id: "black-forest-labs/flux.2-pro".into(),
         },

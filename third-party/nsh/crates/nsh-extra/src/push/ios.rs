@@ -47,7 +47,7 @@ const NSH_MARKER: &str = "nsh";
 /// the module does not observe the app.
 pub(super) const UNAVAILABLE: &str = "remote notifications need a standalone iOS app";
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The module observes the app ([`install`]).
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }

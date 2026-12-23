@@ -29,6 +29,18 @@ import { Button } from '../../app/ui';
 function Fixture() {
   installWorkbenchLocaleCatalog();
   const idleStream = () => ({ next: () => new Promise(() => {}), async close() {} });
+  let primary = 'chat';
+  let revision = 0;
+  const deployment = signal(1);
+  const reads = signal(0);
+  const connections = signal(0);
+  const lastSend = signal('');
+  const watchFrame = () => ({ kind: 'room', through: 0, revision: ++revision });
+  let publish: (frame: ReturnType<typeof watchFrame>) => void;
+  const showSpace = (id: string) => {
+    primary = id;
+    publish(watchFrame());
+  };
   const room = {
     id: 'room-a',
     kind: 'room',
@@ -38,14 +50,36 @@ function Fixture() {
   const context = {
     configuration: {},
     services: {},
-    runtime: { reloading: () => false, contributions: () => [] },
+    runtime: {
+      source: () => ({ revision: deployment() }),
+      reloading: () => false,
+      contributions: () => [],
+    },
     application: {
       rootId: 'local',
       hasService: () => false,
       state: () => 'connected',
       pendingControls: async () => [],
-      async query(_endpoint: string, method: string) {
+      async query(
+        _endpoint: string,
+        method: string,
+        input: { token: string; payload: { type: string } },
+      ) {
+        if (method === 'roomSpaceSend') {
+          lastSend.set(`${input.token}:${input.payload.type}`);
+          return { ok: true };
+        }
         if (method === 'observe') return { session: room };
+        if (method === 'roomSpaces') {
+          const packages = ['first', 'second', 'rebuild']
+            .slice(0, deployment())
+            .map((revision) => ({
+              package: { id: 'maka.room.poker', revision },
+              version: revision === 'first' ? '1.0.0' : '1.1.0',
+              spaces: [{ id: 'main', displayName: 'Poker' }],
+            }));
+          return { packages };
+        }
         if (method === 'roomState') return { topic: '', members: [], pinned: [] };
         if (method === 'history')
           return { kind: 'room', page: { items: [], before: null, after: null } };
@@ -54,7 +88,47 @@ function Fixture() {
         if (method === 'connections') return { connections: [{}], next: null };
         throw new Error(`Unexpected query ${method}`);
       },
-      subscribe: async () => idleStream(),
+      async control(method: string) {
+        if (method !== 'roomManage') throw new Error(`Unexpected control ${method}`);
+        reads.update((n) => n + 1);
+        const spaces = ['chat', 'poker', 'arena'].map((id) => ({
+          id,
+          package: `maka.room.${id}`,
+          entry: 'main',
+        }));
+        const value = { kind: 'core', core: { layout: { primary, spaces, bindings: [] } } };
+        const outcome = { kind: 'returned', result: { kind: 'success', value } };
+        return { operationId: 'read', reply: { receipt: { kind: 'recorded', outcome } } };
+      },
+      async subscribe(_endpoint: string, method: string, input: { spaceId: string }) {
+        if (method === 'watch') {
+          let first = true;
+          return {
+            async next() {
+              if (first) {
+                first = false;
+                return watchFrame();
+              }
+              return new Promise((resolve) => {
+                publish = resolve;
+              });
+            },
+            async close() {},
+          };
+        }
+        if (method !== 'roomSpaceConnect') return idleStream();
+        connections.update((n) => n + 1);
+        const frames = [
+          {
+            kind: 'connected',
+            token: input.spaceId + revision,
+            capabilities: [],
+            uiRuntime: 'webview',
+            uiSource: '<html></html>',
+          },
+        ];
+        return { ...idleStream(), next: async () => frames.shift() ?? new Promise(() => {}) };
+      },
       session: () => ({
         loadDraft: async () => ({ revision: 0, text: '', attachments: [] }),
         pending: async () => [],
@@ -107,7 +181,15 @@ function Fixture() {
           </View>
         }
       >
-        <Button onPress={openRooms}>Rooms</Button>
+        <View style={{ flexDirection: 'row' }}>
+          <Button onPress={openRooms}>Rooms</Button>
+          <Button onPress={() => deployment.update((n) => n + 1)}>Deploy</Button>
+          <Button onPress={() => showSpace('poker')}>Poker</Button>
+          <Button onPress={() => showSpace('arena')}>Arena</Button>
+          <Button onPress={() => showSpace('chat')}>Chat only</Button>
+          <Text>{lastSend()}</Text>
+          <Text>{() => `reads:${reads()} connections:${connections()}`}</Text>
+        </View>
       </If>
       {session.render({ context, runtime: context.runtime, input })}
     </View>

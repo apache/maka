@@ -31,6 +31,10 @@ use maka_agent_facts::pricing::Update;
 use maka_agent_facts::pricing::Updated;
 use rusqlite::{Connection, OptionalExtension};
 
+pub fn builtin_pricing(model_key: &str) -> Option<&'static Pricing> {
+    catalog::lookup(model_key)
+}
+
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const PAGE_ITEMS: usize = 128;
 // A packing target; one complete larger entry still advances the cursor.

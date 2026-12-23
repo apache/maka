@@ -372,7 +372,7 @@ view()
 | `backdrop-blur`、`backdrop-blur-<size>`、`backdrop-blur-[<length>]` | 模糊视图背后的内容 |
 | `backdrop-brightness-<n>`、`backdrop-contrast-<n>`、`backdrop-grayscale`、`backdrop-hue-rotate-<deg>`、`backdrop-invert`、`backdrop-opacity-<n>`、`backdrop-saturate-<n>`、`backdrop-sepia` | 背景滤镜 |
 | `backdrop-filter-none` | 去掉背景滤镜 |
-| `glass`、`glass-clear`、`glass-none` | `glassEffect`：`"regular"`、`"clear"`、`"none"`（iOS 26 和 macOS 26 上的 Liquid Glass；配合 `backdrop-blur-*` 给其他系统回退） |
+| `glass`、`glass-clear`、`glass-none` | `glassEffect`：`"regular"`、`"clear"`、`"none"`（iOS 26 和 macOS 26 上的 Liquid Glass，Android 13 上外观一致的材质；配合 `backdrop-blur-*` 给其他系统回退） |
 
 > [!WARNING]
 > iOS 上视图只支持 `opacity`、不超过 1 的 `brightness` 和 `drop-shadow`；`<Image>` 支持所有颜色滤镜和 `blur`。Android 上 `blur`、`drop-shadow` 和背景模糊需要 API 31。见 [样式参考](./style-reference.md#滤镜与混合)。
@@ -414,6 +414,7 @@ view()
 | Class | 设置 |
 |---|---|
 | `pointer-events-none`、`pointer-events-auto` | `pointerEvents: "none"` / `"auto"`：视图是否接收触摸和指针事件，与 CSS 一样会继承：在 `pointer-events-none` 视图内，`pointer-events-auto` 的视图仍会接收事件 |
+| `pointer-events-box-none` | `pointerEvents: "box-none"`（NSH 扩展，不继承）：让视图本身忽略触摸，子视图照常接收 |
 | `cursor-<name>`、`cursor-[<name>]` | `cursor`：`cursor-pointer`、`cursor-grab`、`cursor-not-allowed` 等（所有 CSS 光标关键字） |
 | `select-none`、`select-text`、`select-auto` | 文字选择（见排版） |
 
@@ -616,7 +617,7 @@ each(items, |item: &Item| item.id, move |item, index| {
 
 ### 占位符与选区
 
-`placeholder:` 作用于 `<Input>` 的占位文字，只接受文字颜色：`placeholder:text-zinc-400`（样式键 `placeholderColor`）。`selection:` 作用于 `<Input>` 或可选 `<Text>` 的选区，写在任意元素上时也作用于其中的输入框和文本（Tailwind 的 `& *::selection`；以最近的元素为准），接受选区的背景色，即高亮颜色：`selection:bg-violet-200`（样式键 `selectionColor`；在平台用同一种颜色绘制光标和选区时，也决定输入框光标的颜色）。
+`placeholder:` 作用于 `<Input>` 的占位文字，只接受文字颜色：`placeholder:text-zinc-400`（样式键 `placeholderColor`）。`selection:` 作用于 `<Input>` 或可选 `<Text>` 的选区，写在任意元素上时也作用于其中的输入框和文本（Tailwind 的 `& *::selection`；以最近的元素为准），接受选区的背景色，即高亮颜色：`selection:bg-violet-200`（样式键 `selectionColor`；在平台用同一种颜色绘制光标和选区时，也决定输入框光标的颜色）。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮：`selection:bg-primary/20` 在所有平台上都是主题主色的 20%。
 
 ### 重要标记
 

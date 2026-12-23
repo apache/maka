@@ -245,6 +245,7 @@ pub(crate) fn wrap_spans(spans: Vec<Span>, starts: &[usize]) -> Vec<Vec<Span>> {
                 text: span.text[from - at..to - at].to_string(),
                 token: span.token,
                 changed: span.changed,
+                look: span.look.clone(),
             });
             from = to;
         }
@@ -407,8 +408,8 @@ mod tests {
     fn spans_follow_the_wrapped_lines() {
         let span = |text: &str, changed| Span {
             text: text.into(),
-            token: None,
             changed,
+            ..Default::default()
         };
         let spans = vec![span("ab", false), span("cd e", true), span("f", false)];
         // "abcd ef" at 5: "abcd ", "ef".

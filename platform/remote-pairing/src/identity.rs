@@ -41,16 +41,38 @@ pub fn parse_peer_id(id: &str) -> Result<DevicePublicKey, PairingError> {
     if id.bytes().any(|b| b.is_ascii_uppercase()) || hex::decode_to_slice(id, &mut bytes).is_err() {
         return Err(PairingError::PeerId);
     }
-    let key = VerifyingKey::from_bytes(&bytes).map_err(|_| PairingError::PeerId)?;
-    if key.is_weak() || key.to_edwards().compress().to_bytes() != bytes {
-        return Err(PairingError::PeerId);
-    }
-    Ok(DevicePublicKey(key))
+    DevicePublicKey::from_bytes(&bytes)
 }
 
+const ROOM_AUDIENCE_DOMAIN: &[u8] = b"maka.room.audience.v1\0";
+const ROOM_LANE_DOMAIN: &[u8] = b"maka.room.lane.v1\0";
 const ENROLLMENT_DOMAIN: &[u8] = b"maka.server.enrollment.v1\0";
 
 impl DevicePublicKey {
+    pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, PairingError> {
+        let key = VerifyingKey::from_bytes(bytes).map_err(|_| PairingError::PeerId)?;
+        if key.is_weak() || key.to_edwards().compress().to_bytes() != *bytes {
+            return Err(PairingError::PeerId);
+        }
+        Ok(Self(key))
+    }
+
+    pub fn verify_room_audience(
+        &self,
+        payload: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), PairingError> {
+        self.verify(ROOM_AUDIENCE_DOMAIN, payload, signature)
+    }
+
+    pub fn verify_room_lane(
+        &self,
+        payload: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), PairingError> {
+        self.verify(ROOM_LANE_DOMAIN, payload, signature)
+    }
+
     /// Verify a Maka Server enrollment proof against this transport identity.
     pub fn verify_enrollment(
         &self,
@@ -79,6 +101,7 @@ impl DevicePublicKey {
     }
 }
 
+#[derive(Clone)]
 pub struct DeviceIdentity(Zeroizing<[u8; 32]>);
 
 impl DeviceIdentity {
@@ -99,6 +122,14 @@ impl DeviceIdentity {
 
     pub fn public_key(&self) -> DevicePublicKey {
         DevicePublicKey(SigningKey::from_bytes(&self.0).verifying_key())
+    }
+
+    pub fn sign_room_audience(&self, payload: &[u8]) -> [u8; 64] {
+        self.sign(ROOM_AUDIENCE_DOMAIN, payload)
+    }
+
+    pub fn sign_room_lane(&self, payload: &[u8]) -> [u8; 64] {
+        self.sign(ROOM_LANE_DOMAIN, payload)
     }
 
     /// Prove ownership of this transport identity to a Maka Server.
@@ -144,7 +175,7 @@ impl DeviceIdentity {
         }
     }
 
-    fn load(path: &Path) -> Result<Self, PairingError> {
+    pub fn load(path: &Path) -> Result<Self, PairingError> {
         let mut file = fs::File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() != 32 {

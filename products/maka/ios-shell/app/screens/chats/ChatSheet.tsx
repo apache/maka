@@ -128,7 +128,7 @@ export function ConversationSheet(props: {
         flex: 1,
         minHeight: 0,
         paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
-        paddingBottom: 'env(safe-area-inset-bottom)',
+        backgroundColor: token('grouped-bg'),
         paddingLeft: 'env(safe-area-inset-left)',
         paddingRight: 'env(safe-area-inset-right)',
       }}

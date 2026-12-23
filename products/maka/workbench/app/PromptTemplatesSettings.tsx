@@ -215,10 +215,15 @@ export function PromptTemplatesSettings(props: {
     requestCloseEditor();
   };
 
+  const submitErrorTick = signal(0);
   const saveEditor = async () => {
     const draft = editor();
     const result = validation();
-    if (!draft || !result?.valid || saving() || blocked()) return;
+    if (!draft || saving() || blocked()) return;
+    if (!result?.valid) {
+      if (result?.nameIssue) submitErrorTick.update((n) => n + 1);
+      return;
+    }
     saveError.set(null);
     try {
       const { templates } = upsertPromptTemplate(
@@ -367,6 +372,7 @@ export function PromptTemplatesSettings(props: {
               disabled={saving()}
               autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
               error={nameError()}
+              errorTick={submitErrorTick()}
             />
             <SettingsField
               label={tr('Title (optional)')}
@@ -397,7 +403,7 @@ export function PromptTemplatesSettings(props: {
           </View>
           <SettingsSection>
             <SettingsSwitch
-              label={tr('Pin to Bot bar')}
+              label={tr('Pin to Baka bar')}
               checked={Boolean(editor()?.pinned)}
               disabled={saving()}
               onPress={() => updateDraft({ pinned: !(editor()?.pinned ?? false) })}

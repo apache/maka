@@ -32,6 +32,7 @@ import {
   formatTimestamp,
   hydrateLiveBlocks,
   joinFrontmatter,
+  normalizeVideoSrcInput,
   parseFrontmatterMeta,
   preprocessDisplayMathMarkdown,
   serializeDocToMarkdown,
@@ -61,6 +62,59 @@ test('splitFrontmatter, title extraction, and status updates skip fenced live bl
   assert.equal(parseFrontmatterMeta(updated).status, 'done');
   assert.equal(splitFrontmatter(updated).body, '# Heading\nBody');
   assert.equal(joinFrontmatter(null, '# Plain'), '# Plain');
+});
+test('title and wiki-link extraction close a fence only on a matching fence', () => {
+  for (const [open, inner] of [
+    ['~~~md', '```'],
+    ['````md', '```'],
+    ['```md', '~~~'],
+  ]) {
+    const close = open.replace('md', '');
+    const md = `${open}\n${inner}\n# Fake\n[[Ghost]]\n${close}\n# Real\n[[Target]]\n`;
+    assert.equal(extractDocumentTitle(md, 'Fallback'), 'Real', md);
+    assert.deepEqual(extractWikiLinks(md), ['Target'], md);
+  }
+  assert.equal(
+    extractDocumentTitle('---\ntitle: Meta\n---\n~~~\n```\n# Fake\n~~~\n# Real\n'),
+    'Meta',
+  );
+});
+
+test('Notes readers keep headings, links and math after long inline code', () => {
+  for (const prefix of ['```a``b```', '```` ``` ````', '    ```', '\t~~~']) {
+    const md = [prefix, '# Real', '[[Target]]', '$$x$$'].join('\n');
+    assert.equal(extractDocumentTitle(md), 'Real', prefix);
+    assert.deepEqual(extractWikiLinks(md), ['Target'], prefix);
+    assert.equal(
+      preprocessDisplayMathMarkdown(md),
+      md.replace('$$x$$', () => '```maka-math-dollar\nx\n```'),
+    );
+  }
+});
+
+test('only a matching marker with valid indentation can close a Notes code fence', () => {
+  for (const [open, inner, close] of [
+    ['  ~~~info`~', '    ~~~', '   ~~~~\t'],
+    ['`````md', '````', '``````'],
+    ['```', '```ts', '```'],
+    ['```', '\t```', '```'],
+    ['```', '```\u00a0', '```'],
+  ]) {
+    const code = [open, inner, '# Fake', '[[Ghost]]', '$$hidden$$', close].join('\n');
+    const md = [code, '# Real', '[[Target]]', '$$visible$$'].join('\n');
+    assert.equal(extractDocumentTitle(md), 'Real', code);
+    assert.deepEqual(extractWikiLinks(md), ['Target'], code);
+    assert.equal(
+      preprocessDisplayMathMarkdown(md),
+      [code, '# Real', '[[Target]]', '```maka-math-dollar', 'visible', '```'].join('\n'),
+    );
+  }
+});
+
+test('HTML export keeps a line-leading code span in its paragraph', () => {
+  const html = buildNoteExportHtml({ title: 'Demo', markdown: 'before\n```a``b```\n# Real' });
+  assert.ok(html.includes('<p>before <code>a``b</code></p>'), html);
+  assert.ok(html.includes('<h1>Real</h1>'), html);
 });
 
 test('hydrateLiveBlocks and dehydrateLiveBlocks round-trip all 6 live blocks cleanly', () => {
@@ -320,6 +374,74 @@ test('computeIncomingDiffHighlights reports changed line counts and inline range
   }
 });
 
+test('serializeDocToMarkdown keeps link and image destinations whole', () => {
+  const link = (href) =>
+    serializeDocToMarkdown({
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [{ type: 'text', text: 'docs', marks: [{ type: 'link', attrs: { href } }] }],
+        },
+      ],
+    });
+  assert.equal(link('https://example.org/a)b'), '[docs](<https://example.org/a)b>)\n');
+  assert.equal(link('My Notes/Design.md'), '[docs](<My Notes/Design.md>)\n');
+  assert.equal(link('a<b>'), '[docs](<a\\<b\\>>)\n');
+  assert.equal(link('C:\\My Docs\\'), '[docs](<C:\\\\My Docs\\\\>)\n');
+  assert.equal(link('https://example.org/a_(b)'), '[docs](<https://example.org/a_(b)>)\n');
+  assert.equal(link('https://example.org/a%29b'), '[docs](https://example.org/a%29b)\n');
+  assert.equal(link('C:\\docs\\'), '[docs](<C:\\\\docs\\\\>)\n');
+  assert.equal(link('guides\\#intro'), '[docs](<guides\\\\#intro>)\n');
+  assert.equal(link('\\\\server\\share\\doc.md'), '[docs](<\\\\\\\\server\\\\share\\\\doc.md>)\n');
+  assert.equal(link('a\rb\nc'), '[docs](a&#13;b&#10;c)\n');
+  assert.equal(link('a\u001fb\u007f'), '[docs](<a\u001fb\u007f>)\n');
+  assert.equal(link('/?a=1&b=2'), '[docs](/?a=1&b=2)\n');
+  assert.equal(link('a&#10;b&copy;'), '[docs](<a\\&#10;b\\&copy;>)\n');
+  const image = (src) => ({ type: 'image', attrs: { src, alt: 'pic' } });
+  assert.equal(
+    serializeDocToMarkdown({
+      type: 'doc',
+      content: [{ type: 'paragraph', content: [image('i)1.png')] }, image('a b.png')],
+    }),
+    '![pic](<i)1.png>)\n\n![pic](<a b.png>)\n',
+  );
+  assert.equal(
+    serializeDocToMarkdown({ type: 'doc', content: [image('a b\r\nc.png')] }),
+    '![pic](<a b&#13;&#10;c.png>)\n',
+  );
+  const html = buildNoteExportHtml({
+    title: 'Links',
+    markdown: `${link('https://example.org/a)b')}${link('My Notes/Design.md')}${link('a<b>')}`,
+  });
+  assert.ok(html.includes('<a href="https://example.org/a)b">docs</a>'), html);
+  assert.ok(html.includes('<a href="My Notes/Design.md">docs</a>'), html);
+  assert.ok(html.includes('<a href="a&lt;b&gt;">docs</a>'), html);
+});
+
+test('HTML export keeps wrapped destinations separate from nearby links and code', () => {
+  const asset = 'note-asset://' + 'a'.repeat(64) + '.png';
+  const markdown = [
+    '![pic](<https://example.org/a)b.png>)',
+    '[one](<https://example.org/1)2>) [two](<My Notes/Design.md>)',
+    '[path](<guides\\\\#intro>) [literal](<a\\&#10;b\\&copy;>)',
+    '[line](a&#10;b) [blocked](<javascript:alert(1)>)',
+    '``[code](<a)b>) `literal``',
+    `![asset](<${asset}>)`,
+  ].join(' ');
+  const html = buildNoteExportHtml({ title: 'Links', markdown });
+  assert.ok(html.includes('<img src="https://example.org/a)b.png" alt="pic" />'), html);
+  assert.ok(
+    html.includes('<a href="https://example.org/1)2">one</a> <a href="My Notes/Design.md">two</a>'),
+    html,
+  );
+  assert.ok(html.includes('<a href="guides\\#intro">path</a>'), html);
+  assert.ok(html.includes('<a href="a&amp;#10;b&amp;copy;">literal</a>'), html);
+  assert.ok(!html.includes('>line</a>') && !html.includes('javascript:'), html);
+  assert.ok(html.includes('<code>[code](&lt;a)b&gt;) `literal</code>'), html);
+  assert.deepEqual(extractExportImageAssetUris(markdown), [asset]);
+});
+
 test('serializeDocToMarkdown escapes literal Markdown syntax while preserving [[WikiLinks]]', () => {
   const doc = {
     type: 'doc',
@@ -404,6 +526,34 @@ test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
   const md = serializeDocToMarkdown(doc);
   assert.ok(md.includes('| A\\|B | `x\\|y` |'), md);
   assert.ok(!md.includes('\\\\|'), md);
+});
+test('serializeDocToMarkdown fences code longer than any backtick run inside it', () => {
+  const block = (text, language = 'md') => ({
+    type: 'doc',
+    content: [{ type: 'codeBlock', attrs: { language }, content: [{ type: 'text', text }] }],
+  });
+  assert.equal(serializeDocToMarkdown(block('````\n# inside')), '`````md\n````\n# inside\n`````\n');
+  assert.equal(serializeDocToMarkdown(block('x\n```\ny')), '````md\nx\n```\ny\n````\n');
+  assert.equal(serializeDocToMarkdown(block('plain')), '```md\nplain\n```\n');
+  assert.equal(serializeDocToMarkdown(block('~~~~', 'foo`bar')), '~~~~~foo`bar\n~~~~\n~~~~~\n');
+  assert.equal(serializeDocToMarkdown(block('x', '~foo`bar')), '~~~ ~foo`bar\nx\n~~~\n');
+  assert.equal(serializeDocToMarkdown(block('x', 'ts\r\n# extra')), '```ts\nx\n```\n');
+  const span = (text) => ({
+    type: 'doc',
+    content: [{ type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'code' }] }] }],
+  });
+  assert.equal(serializeDocToMarkdown(span('a``b')), '```a``b```\n');
+  assert.equal(serializeDocToMarkdown(span('```')), '```` ``` ````\n');
+  assert.equal(serializeDocToMarkdown(span('`x')), '`` `x ``\n');
+  assert.equal(serializeDocToMarkdown(span(' a ')), '`  a  `\n');
+  assert.equal(serializeDocToMarkdown(span('a`b')), '``a`b``\n');
+  assert.equal(serializeDocToMarkdown(span(' ')), '` `\n');
+  assert.equal(serializeDocToMarkdown(span('  ')), '`  `\n');
+  assert.equal(serializeDocToMarkdown(span(' \t ')), '`  \t  `\n');
+  assert.equal(serializeDocToMarkdown(span('x`')), '`` x` ``\n');
+  assert.equal(serializeDocToMarkdown(span(' `')), '``  ` ``\n');
+  assert.equal(serializeDocToMarkdown(span('` ')), '`` `  ``\n');
+  assert.equal(serializeDocToMarkdown(span('ab')), '`ab`\n');
 });
 
 test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code and list schema', () => {
@@ -761,6 +911,59 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   assert.ok(html.includes('<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>'));
 });
 
+test('buildNoteExportHtml keeps inline code spans containing backticks whole', () => {
+  const body = (markdown) => {
+    const html = buildNoteExportHtml({ markdown, title: 'T' });
+    return html.slice(html.indexOf('<body'), html.lastIndexOf('</body>'));
+  };
+  const chain = (text) =>
+    body(
+      serializeDocToMarkdown({
+        type: 'doc',
+        content: [
+          { type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'code' }] }] },
+        ],
+      }),
+    );
+  assert.match(chain('a`b'), /<p><code>a`b<\/code><\/p>/);
+  for (const [markdown, expected] of [
+    ['``a`b``', '<code>a`b</code>'],
+    ['``a``b``', '<code>a</code>b``'],
+    ['``a```b``', '<code>a```b</code>'],
+    ['`` `x ``', '<code>`x</code>'],
+    ['`npm run build`', '<code>npm run build</code>'],
+    ['`  `', '<code>  </code>'],
+    ['` \t `', '<code>\t</code>'],
+    ['` \u00a0 `', '<code>\u00a0</code>'],
+    ['``', '``'],
+    ['``a`', '``a`'],
+    ['Use ```x``', 'Use ```x``'],
+    ['Use `` for fence and `npm` here', 'Use `` for fence and <code>npm</code> here'],
+    [
+      '``oops [link](https://a.com) `ok`',
+      '``oops <a href="https://a.com">link</a> <code>ok</code>',
+    ],
+  ]) {
+    const actual = body(markdown);
+    assert.ok(actual.includes('<p>' + expected + '</p>'), actual);
+  }
+  const uri = 'note-asset://' + 'a'.repeat(64) + '.png';
+  assert.deepEqual(extractExportImageAssetUris('``oops ![asset](' + uri + ') `ok`'), [uri]);
+});
+test('buildNoteExportHtml renders hard line breaks and joins soft ones', () => {
+  const body = (markdown) => {
+    const html = buildNoteExportHtml({ markdown, title: 'T' });
+    return html.slice(html.indexOf('<body'), html.lastIndexOf('</body>'));
+  };
+  assert.ok(body('A  \nB\n').includes('<p>A<br />B</p>'), body('A  \nB\n'));
+  assert.ok(body('A\\\nB\n').includes('<p>A<br />B</p>'), body('A\\\nB\n'));
+  assert.ok(body('> **A  \n> B**\n').includes('<p><strong>A<br />B</strong></p>'));
+  assert.ok(body('A\\\\\nB\n').includes('<p>A\\\\ B</p>'), body('A\\\\\nB\n'));
+  assert.ok(body('A\nB\n').includes('<p>A B</p>'));
+  assert.ok(body('A\uE00BB').includes('<p>A\uE00BB</p>'));
+  assert.ok(body('`A  \nB`').includes('<code>A   B</code>'));
+  assert.ok(body('```\nA  \nB\n```\n').includes('<code>A  \nB</code>'));
+});
 test('buildNoteExportHtml preserves uploaded SVG note assets and external HTTPS images in standalone HTML', () => {
   const svgUri =
     'note-asset://ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.svg';
@@ -872,4 +1075,46 @@ test('H1-H6 headings round-trip and appear in outline with exact levels', () => 
     md,
     '# Level 1\n\n## Level 2\n\n### Level 3\n\n#### Level 4\n\n##### Level 5\n\n###### Level 6\n',
   );
+});
+
+test('normalizeVideoSrcInput converts Windows, verbatim, UNC, Explorer-quoted, and POSIX local paths into file URLs', () => {
+  assert.equal(
+    normalizeVideoSrcInput('C:\\Users\\alice\\Videos\\demo.mp4'),
+    'file:///C:/Users/alice/Videos/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('"C:\\Users\\alice\\My Videos\\clip [1]#?.mp4"'),
+    'file:///C:/Users/alice/My%20Videos/clip%20%5B1%5D%23%3F.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('\\\\?\\C:\\Users\\alice\\demo.mp4'),
+    'file:///C:/Users/alice/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('\\\\?\\UNC\\server\\share\\My Videos\\demo.mp4'),
+    'file://server/share/My%20Videos/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('C:/Users/alice/demo.mp4'),
+    'file:///C:/Users/alice/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('\\\\server\\share\\My Videos\\demo.mp4'),
+    'file://server/share/My%20Videos/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('/Users/alice/My Videos/demo [1].mp4'),
+    'file:///Users/alice/My%20Videos/demo%20%5B1%5D.mp4',
+  );
+  assert.equal(normalizeVideoSrcInput('//cdn.example.com/demo.mp4'), '//cdn.example.com/demo.mp4');
+  assert.equal(
+    normalizeVideoSrcInput('file:///C:/Users/alice/demo.mp4'),
+    'file:///C:/Users/alice/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('https://example.com/demo.mp4?t=10'),
+    'https://example.com/demo.mp4?t=10',
+  );
+  assert.equal(normalizeVideoSrcInput('note-asset://abc123.mp4'), 'note-asset://abc123.mp4');
+  assert.equal(normalizeVideoSrcInput('   '), '');
 });

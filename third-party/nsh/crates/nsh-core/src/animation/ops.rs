@@ -485,6 +485,14 @@ pub enum AnimationOp {
         /// Reported back with the value.
         request: AnimationId,
     },
+    /// The platform's lengths that set values (scroll offsets, pulls,
+    /// drags' translations) are `scale` times the app's: the surface's UI
+    /// scale ([`crate::Core::set_ui_scale`]), which
+    /// [`Graph::input_points`](super::Graph::input_points) divides them by.
+    SetInputScale {
+        /// The UI scale (1.0: the platform's points are the app's).
+        scale: f32,
+    },
 }
 
 /// A composite animation.

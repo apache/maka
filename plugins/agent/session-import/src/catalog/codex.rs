@@ -248,7 +248,7 @@ async fn database_page(
         let mut candidates = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for row in table.rows {
-            let Some((key, entry)) = entry(row, &location, &selected_root)? else {
+            let Some((key, mut entry)) = entry(row, &location, &selected_root)? else {
                 continue;
             };
             if !seen.insert(key.id.clone()) {
@@ -273,6 +273,29 @@ async fn database_page(
                 symlinks: Symlinks::Reject,
             }) {
                 Ok(_) => {}
+                Err(ReadError::Io(error))
+                    if error.kind() == io::ErrorKind::NotFound
+                        && entry.path.ends_with(".jsonl") =>
+                {
+                    // Modern Codex compresses rollouts to `.jsonl.zst` while
+                    // `state_*.sqlite` may still record the uncompressed `.jsonl` path.
+                    let zst_path = format!("{}.zst", entry.path);
+                    match reader.file_info(OpenFile {
+                        path: zst_path.clone(),
+                        symlinks: Symlinks::Reject,
+                    }) {
+                        Ok(_) => entry.path = zst_path,
+                        Err(ReadError::Io(zst_error))
+                            if matches!(
+                                zst_error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(zst_error) => return Err(zst_error.into()),
+                    }
+                }
                 Err(ReadError::Io(error))
                     if matches!(
                         error.kind(),
@@ -420,7 +443,10 @@ fn relative_path(root: &Path, path: &str, id: &str) -> Option<String> {
         return None;
     }
     let filename = relative.file_name()?.to_str()?;
-    if !filename.starts_with("rollout-") || !filename.ends_with(&format!("-{id}.jsonl")) {
+    let stem = filename
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| filename.strip_suffix(".jsonl"))?;
+    if !stem.starts_with("rollout-") || !stem.ends_with(&format!("-{id}")) {
         return None;
     }
     Some(relative.to_str()?.replace(std::path::MAIN_SEPARATOR, "/"))

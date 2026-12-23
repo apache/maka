@@ -11,7 +11,8 @@
 //! `NSH_GC_BENCH_SCENE` `rows` (default) scrolls from the frame callback,
 //! `scroll` from the host's scroll reports through `onScroll`, `list` a
 //! recycled `List` from the host; `NSH_GC_BENCH_TRACE` prints each automatic
-//! collection).
+//! collection; `NSH_GC_BENCH_EXTRA` JS run in the frame callback each frame,
+//! such as `Promise.resolve(1).then((v) => v);`).
 
 use std::time::{Duration, Instant};
 
@@ -54,7 +55,7 @@ impl MountSink for DisplaySink {
 /// The scenes: `rows` scrolls an `Each` window from the frame callback,
 /// `scroll` scrolls it from the host's scroll reports through `onScroll`,
 /// `list` scrolls a recycled `List` from the host.
-fn app(scene: &str, rows: usize, visible: usize, cycles: usize) -> String {
+fn app(scene: &str, rows: usize, visible: usize, cycles: usize, extra: &str) -> String {
     let row = r#"<View onPress={() => (globalThis.pressed = row().id)} style={{ padding: 8, height: 36, opacity: 0.5 + (frames() % 10) / 20 }}>
           <Text>{`${row().name} · ${row().price} · ${frames()}`}</Text>
         </View>"#;
@@ -123,6 +124,7 @@ const loop = () => {{
     const b = {{ a }};
     a.b = b;
   }}
+  {extra}
   frames.set(frames() + 1);
   {advance}
   requestAnimationFrame(loop);
@@ -153,7 +155,17 @@ fn bench_gc_animation() {
     let dir = crate::temporary_root().join(format!("nsh-gc-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
-    std::fs::write(&entry, app(&scene, rows, visible, cycles)).unwrap();
+    std::fs::write(
+        &entry,
+        app(
+            &scene,
+            rows,
+            visible,
+            cycles,
+            &std::env::var("NSH_GC_BENCH_EXTRA").unwrap_or_default(),
+        ),
+    )
+    .unwrap();
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,

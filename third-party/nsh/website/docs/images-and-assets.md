@@ -1,7 +1,7 @@
 ---
 title: Images and assets
 description: Showing images in TSX and Rust - the app's assets and @2x files, SVG images, remote URLs, resize modes, placeholders, blur, tint, load events, and reading an image's size or prefetching it.
-order: 36
+order: 70
 group: ui
 ---
 

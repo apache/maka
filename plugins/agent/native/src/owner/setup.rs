@@ -26,17 +26,80 @@ pub(crate) mod profile;
 use maka_process::isolated::{FrozenHome, TaskOwner};
 use profile::{PreparedProfile, ProfileBroker, SeededProfile};
 
-pub(crate) fn host_homes() -> std::io::Result<Vec<std::path::PathBuf>> {
-    let mut homes = vec![maka_sandbox::canonical_policy_path(
-        maka_sandbox::account_home()?,
-    )?];
-    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        let home = maka_sandbox::canonical_policy_path(home)?;
-        if !homes.contains(&home) {
+#[cfg(windows)]
+fn normalize_windows_env_home(raw: &std::ffi::OsStr) -> std::path::PathBuf {
+    if let Some(text) = raw.to_str() {
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && (bytes.len() == 2 || bytes[2] == b'/')
+        {
+            let drive = (bytes[1] as char).to_ascii_uppercase();
+            let rest = text.get(3..).unwrap_or("");
+            let mut out = format!("{drive}:\\");
+            if !rest.is_empty() {
+                out.push_str(&rest.replace('/', "\\"));
+            }
+            return std::path::PathBuf::from(out);
+        }
+    }
+    std::path::PathBuf::from(raw)
+}
+
+fn host_homes_from(
+    account_home: std::path::PathBuf,
+    extra_homes: impl IntoIterator<Item = std::ffi::OsString>,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut homes = vec![maka_sandbox::canonical_policy_path(account_home)?];
+    for home in extra_homes.into_iter().filter(|home| !home.is_empty()) {
+        // On Windows, `HOME` is non-authoritative and often set by Git Bash/MSYS2
+        // to `/c/Users/...` or a POSIX path like `/home/dev`. Translate MSYS2 drive
+        // paths and skip only non-absolute or missing directories; fail closed on
+        // PermissionDenied or other I/O/policy errors so deny rules are never dropped.
+        #[cfg(windows)]
+        let resolved = {
+            let candidate = normalize_windows_env_home(&home);
+            if !candidate.is_absolute() {
+                None
+            } else {
+                match maka_sandbox::canonical_policy_path(&candidate) {
+                    Ok(canonical) => Some(canonical),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound
+                                | std::io::ErrorKind::NotADirectory
+                                | std::io::ErrorKind::InvalidFilename
+                                | std::io::ErrorKind::InvalidInput
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let resolved = Some(maka_sandbox::canonical_policy_path(home)?);
+        if let Some(home) = resolved
+            && !homes.contains(&home)
+        {
             homes.push(home);
         }
     }
     Ok(homes)
+}
+
+pub(crate) fn host_homes() -> std::io::Result<Vec<std::path::PathBuf>> {
+    let extra = [
+        std::env::var_os("HOME"),
+        #[cfg(windows)]
+        std::env::var_os("USERPROFILE"),
+    ]
+    .into_iter()
+    .flatten();
+    host_homes_from(maka_sandbox::account_home()?, extra)
 }
 
 pub(crate) fn managed_profile_policy() -> std::io::Result<maka_sandbox::filesystem::Policy> {
@@ -367,5 +430,47 @@ impl SetupAccess for SetupSource {
             };
             self.broker.prepare_selector(context, prepared).map(Some)
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn host_homes_handles_msys_posix_and_missing_windows_env_homes() {
+        let account = tempfile::tempdir().unwrap();
+        let alt = tempfile::tempdir().unwrap();
+        let msys_alt = tempfile::tempdir().unwrap();
+        let missing = account.path().join("does-not-exist");
+
+        let msys_str = {
+            let p = maka_sandbox::canonical_policy_path(msys_alt.path()).unwrap();
+            let s = p.to_str().unwrap();
+            let drive = s.as_bytes()[0].to_ascii_lowercase() as char;
+            let rest = s[3..].replace('\\', "/");
+            format!("/{drive}/{rest}")
+        };
+
+        let homes = host_homes_from(
+            account.path().to_path_buf(),
+            [
+                OsString::from("/home/dev"),
+                missing.into_os_string(),
+                OsString::from(msys_str),
+                alt.path().as_os_str().to_os_string(),
+                account.path().as_os_str().to_os_string(),
+            ],
+        )
+        .unwrap();
+
+        let expected_account = maka_sandbox::canonical_policy_path(account.path()).unwrap();
+        let expected_msys_alt = maka_sandbox::canonical_policy_path(msys_alt.path()).unwrap();
+        let expected_alt = maka_sandbox::canonical_policy_path(alt.path()).unwrap();
+        assert_eq!(
+            homes,
+            vec![expected_account, expected_msys_alt, expected_alt]
+        );
     }
 }

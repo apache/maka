@@ -103,7 +103,7 @@ impl<T: 'static> Release for RustFn<T> {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// Keys whose last placement went: released after the commit unless
     /// placed again by then ([`release_unplaced`]). Held strongly: the
     /// renderer often goes with its last placement (a list's prop), and
@@ -174,7 +174,7 @@ impl<T> fmt::Debug for Renderer<T> {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The host whose props JS is decoding ([`__decoding_props_of`]).
     static DECODING: Cell<NodeId> = const { Cell::new(0) };
 }
