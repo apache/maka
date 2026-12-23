@@ -70,7 +70,7 @@ impl Items {
             return Some(value);
         }
         if self.shared.closed.is_cancelled() {
-            return None;
+            return self.receiver.try_recv().ok();
         }
         tokio::select! {
             biased;
