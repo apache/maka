@@ -60,7 +60,7 @@ use maka_agent_state::{
     session_history::{
         SessionHistory,
         navigation::SourceFind,
-        snapshot::{CaptureRequest, ForkSnapshotSource, Snapshot},
+        snapshot::{CaptureRequest, ContinuationCapture, ForkSnapshotSource, Snapshot},
         source_tree::SourceTree,
     },
 };
@@ -225,6 +225,7 @@ impl Fixture {
     ) -> (RunSpec, Vec<ContentBlob>) {
         let input = ContentBlob::json(&RunInput::HistorySource {
             source: snapshot.reference().clone(),
+            resume_discovery: false,
         })
         .unwrap();
         let mut spec = self.run_spec(target_session, input.reference().clone());
@@ -672,6 +673,165 @@ async fn cold_archived_session_end_fork_thaws_and_preserves_history() {
 }
 
 #[tokio::test]
+async fn rebuilding_cells_preserves_only_certified_and_admitted_discoveries() {
+    let fx = Fixture::open().await;
+    let revision = fx.create_session("s_source", "source", 1).await;
+    fx.create_session("s_target", "target", 2).await;
+    for (at, names) in [(10, vec!["Write"]), (210, vec!["Edit", "Read"])] {
+        let (run, head, claim) = fx.admit_message("s_source", "find tools", at).await;
+        let (_, tool, mut changes, mut contents) = fx.prepare_tool(run, "files", "tool_search", at);
+        let value = json!({"activated":names});
+        let names = names
+            .into_iter()
+            .map(String::from)
+            .collect::<std::collections::BTreeSet<_>>();
+        let returned = ContentBlob::json(&ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: vec![],
+            body: ReturnedToolResult {
+                output: ToolOutput::Json(value.clone()),
+                projection: DurableToolProjection::Json { value },
+                is_error: false,
+                loaded_tools: names.clone(),
+                display_budget_chars: None,
+            },
+        })
+        .unwrap();
+        let accepted = ContentBlob::json(&AcceptedToolResult::Local {
+            result: returned.reference().clone(),
+        })
+        .unwrap();
+        let stamp = UnixMillis(at as i64 + 80);
+        changes.push(Change::new(
+            Fact::LocalToolReturned {
+                tool: tool.clone(),
+                settlement: ToolSettlement::Returned,
+                result: returned.reference().clone(),
+                is_error: false,
+                cell_observation: None,
+            },
+            stamp,
+        ));
+        contents.push(returned);
+        let commit = fx
+            .store
+            .append(&claim, head, changes, contents)
+            .await
+            .unwrap();
+        let changes = vec![
+            Change::new(
+                Fact::ToolResultAccepted {
+                    tool: tool.clone(),
+                    result: accepted.reference().clone(),
+                    outcome: AcceptedResult::Succeeded,
+                },
+                stamp,
+            ),
+            Change::new(Fact::ToolsLoaded { tool, names }, stamp),
+            Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                stamp,
+            ),
+        ];
+        fx.store
+            .append(&claim, commit.head, changes, vec![accepted])
+            .await
+            .unwrap();
+    }
+    let history = fx.history("s_source");
+    let cut = history.capture().await.unwrap();
+    let ordinary = history
+        .capture_snapshot(
+            CaptureRequest {
+                id: SnapshotId::new(),
+                cut: cut.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let certified = history
+        .capture_checkpoint_snapshot(
+            CaptureRequest {
+                id: SnapshotId::new(),
+                cut,
+            },
+            fx.revision_guard("s_source", revision).await,
+            Some(ContinuationCapture::Eligible(
+                fx.store
+                    .quiescence_guard(fx.owner.clone(), "s_source".into())
+                    .unwrap(),
+            )),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        certified.manifest().await.unwrap().loaded_tools,
+        ["Write", "Edit", "Read"]
+    );
+    let adopt = |snapshot: &Snapshot, operation, resume_discovery, tools: &[&str]| {
+        let input = ContentBlob::json(&RunInput::HistorySource {
+            source: snapshot.reference().clone(),
+            resume_discovery,
+        })
+        .unwrap();
+        let mut spec = fx.run_spec("s_target", input.reference().clone());
+        spec.origin = RunOrigin::Imported {
+            source: snapshot.reference().clone(),
+        };
+        spec.trigger = Trigger::HistorySource;
+        spec.backend = BackendSpec::Historical {};
+        spec.allowed_tools = Some(tools.iter().map(|name| (*name).to_owned()).collect());
+        spec.budget.retries = 0;
+        snapshot
+            .adopt(
+                &fx.history("s_target"),
+                operation,
+                spec,
+                UnixMillis(500),
+                vec![fx.empty.clone(), input],
+            )
+            .unwrap()
+    };
+    let data = fx.root.data_writer().unwrap();
+    let cells = fx.store.cells();
+    let tools = &["Read", "Shell", "Write"];
+    assert!(matches!(
+        data.write(adopt(&ordinary, Uuid::new_v4(), true, tools))
+            .await,
+        Err(StoreError::InvalidTransition(_))
+    ));
+    let copy = Uuid::new_v4();
+    data.write(adopt(&certified, copy, false, tools))
+        .await
+        .unwrap();
+    assert!(cells.loaded("s_target").await.unwrap().is_empty());
+    let operation = Uuid::new_v4();
+    data.write(adopt(&certified, operation, true, tools))
+        .await
+        .unwrap();
+    assert_eq!(cells.loaded("s_target").await.unwrap(), ["Write", "Read"]);
+    data.write(adopt(&certified, operation, true, tools))
+        .await
+        .unwrap();
+    for changed in [
+        adopt(&certified, copy, true, tools),
+        adopt(&certified, operation, true, &["Read"]),
+    ] {
+        assert!(matches!(
+            data.write(changed).await,
+            Err(StoreError::EventConflict)
+        ));
+    }
+    cells.rebuild_session("s_target").await.unwrap();
+    assert_eq!(cells.loaded("s_target").await.unwrap(), ["Write", "Read"]);
+}
+
+#[tokio::test]
 async fn live_fork_defers_navigation_index_until_search_and_handles_cancellation_cleanly() {
     let fx = Fixture::open().await;
     let source = "s_defer_source";
@@ -879,6 +1039,7 @@ impl Fixture {
         &self,
         run: RunId,
         call: &str,
+        name: &str,
         at_ms: u64,
     ) -> (AgentStepLink, ToolKey, Vec<Change>, Vec<ContentBlob>) {
         let surface = ContentBlob::json(&CompositionSurface {
@@ -918,8 +1079,12 @@ impl Fixture {
                 part: ModelPart::ToolCall {
                     call: ModelToolCall {
                         id: call.into(),
-                        name: "exec".into(),
-                        input: ToolInput::Json(json!({"code":"1 + 1"})),
+                        name: name.into(),
+                        input: ToolInput::Json(if name == "tool_search" {
+                            json!({"query":call})
+                        } else {
+                            json!({"code":"1 + 1"})
+                        }),
                         provider_options: None,
                         provider_executed: false,
                     },
@@ -972,7 +1137,7 @@ impl Fixture {
         at_ms: u64,
     ) -> RunId {
         let (run, head, claim) = self.admit_message(session, prompt, at_ms).await;
-        let (link, tool, mut changes, mut contents) = self.prepare_tool(run, call, at_ms);
+        let (link, tool, mut changes, mut contents) = self.prepare_tool(run, call, "exec", at_ms);
         let owner = CellOwner::Agent {
             link,
             call: call.to_string(),
@@ -1991,7 +2156,7 @@ async fn snapshot_search_unwraps_operation_replies_without_leaking_envelope_fiel
     let (session, at) = ("s_op_reply_search", 1_700_000_000_000);
     fx.create_session(session, "OpReply Search", at).await;
     let (run, head, claim) = fx.admit_message(session, "run", at + 10).await;
-    let (link, tool, mut changes, mut contents) = fx.prepare_tool(run, "c1", at + 10);
+    let (link, tool, mut changes, mut contents) = fx.prepare_tool(run, "c1", "exec", at + 10);
     let digest = format!("sha256-{}", "a".repeat(64));
     let reference: RecoveryRef = serde_json::from_value(json!({
         "source": {"stateDomain":"a".repeat(64),"deployment":Uuid::new_v4(),"revision":1},
