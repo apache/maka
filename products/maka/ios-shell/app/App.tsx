@@ -603,6 +603,15 @@ function MainTabShell() {
         else chatsNav.push(confirmation);
         selectTab(0);
       });
+    } else if (link.target === 'activity') {
+      openRequest++;
+      untracked(() => {
+        if (isPairingModalOpen()) closeAddComputerFlow();
+        runningOpen.set(false);
+        chatSelection.set(null);
+        chatsNav.popToRoot();
+        selectTab(0);
+      });
     } else if (link.target === 'chats') selectTab(0);
     else if (link.target === 'pending') selectTab(1);
     else if (link.target === 'settings') selectTab(2);

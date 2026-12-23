@@ -213,7 +213,14 @@ export function takeSessionHead() {
 }
 
 export type LiveActivityInput =
-  | { kind: 'update'; running: number; waiting: number; observedAt: number; partial: boolean }
+  | {
+      kind: 'update';
+      running: number;
+      waiting: number;
+      observedAt: number;
+      partial: boolean;
+      offlineWaiting: boolean;
+    }
   | { kind: 'reconcile' | 'clear' };
 
 export function liveActivity(input: LiveActivityInput): Promise<void> {

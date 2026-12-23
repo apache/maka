@@ -91,7 +91,7 @@ export type SessionLink = {
 type DeepLink =
   | SessionLink
   | { target: 'roomInvite'; uri: string }
-  | { target: 'chats' | 'pending' | 'settings' | 'scan' }
+  | { target: 'activity' | 'chats' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
 
@@ -411,7 +411,7 @@ export function openChatLink(
 
 export function handleIncomingUrl(url: string) {
   if (url === 'maka://activity') {
-    deepLinkRequest.set({ target: 'chats' });
+    deepLinkRequest.set({ target: 'activity' });
     return;
   }
   const link = sessionLink(url);

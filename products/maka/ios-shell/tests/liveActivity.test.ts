@@ -65,13 +65,20 @@ test('complete multi-page snapshots count distinct hosts and exclude private or 
   const plan = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [a, b]))!;
   const ah = plan.start[0].host;
   const bh = plan.start[1].host;
-  const ar = model.receive(ah, '1')!;
-  const br = model.receive(bh, '1')!;
+  const ar = model.receive(ah)!;
+  const br = model.receive(bh)!;
   const pages = catalogPages(page('1', [row('same', 'working')], 'next'), 'head');
   assert.equal(pages.cursor, 'next');
   assert.equal(model.complete(ar, pages.result(), 100), false);
   assert.equal(model.complete(br, catalogHead(page('1', [row('same', 'waiting')])), 101), true);
-  assert.equal(model.publish([a, b], undefined, 101), undefined);
+  assert.deepEqual(model.publish([a, b], undefined, 101), {
+    kind: 'update',
+    running: 0,
+    waiting: 1,
+    observedAt: 101,
+    partial: true,
+    offlineWaiting: false,
+  });
   pages.next(
     page('1', [
       row('child', 'waiting'),
@@ -87,6 +94,7 @@ test('complete multi-page snapshots count distinct hosts and exclude private or 
     waiting: 2,
     observedAt: 100,
     partial: false,
+    offlineWaiting: false,
   });
   assert.equal(model.publish([a, b], undefined, 103), undefined);
 
@@ -99,10 +107,18 @@ test('complete multi-page snapshots count distinct hosts and exclude private or 
     waiting: 1,
     observedAt: 100,
     partial: true,
+    offlineWaiting: true,
   });
-  const empty = model.receive(ah, '2')!;
+  const empty = model.receive(ah)!;
   assert.equal(model.complete(empty, catalogHead(page('2', [])), 104), true);
-  assert.equal(model.publish([a], undefined, 104), undefined);
+  assert.deepEqual(model.publish([a], undefined, 104), {
+    kind: 'update',
+    running: 0,
+    waiting: 0,
+    observedAt: 104,
+    partial: true,
+    offlineWaiting: true,
+  });
   const unpaired = model.reconcile(environment([{ rootId: 'a' }], [a]))!;
   assert.equal(unpaired.clear, true);
   assert.deepEqual(unpaired.stop, [ah]);
@@ -114,11 +130,11 @@ test('late pages and old generations cannot overwrite a newer complete revision;
   const plan = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [a, b]))!;
   const ah = plan.start[0].host;
   const bh = plan.start[1].host;
-  const old = model.receive(ah, '1')!;
+  const old = model.receive(ah)!;
   const oldPages = catalogPages(page('1', [row('old', 'waiting')], 'next'), 'head');
-  const fresh = model.receive(ah, '2')!;
+  const fresh = model.receive(ah)!;
   assert.equal(model.complete(fresh, catalogHead(page('2', [row('new', 'working')])), 100), true);
-  const br = model.receive(bh, '1')!;
+  const br = model.receive(bh)!;
   assert.equal(model.complete(br, catalogHead(page('1', [])), 101), true);
   assert.deepEqual(model.publish([a, b], undefined, 102), {
     kind: 'update',
@@ -126,6 +142,7 @@ test('late pages and old generations cannot overwrite a newer complete revision;
     waiting: 0,
     observedAt: 100,
     partial: false,
+    offlineWaiting: false,
   });
   oldPages.next(page('1', [row('late', 'waiting')]));
   assert.equal(model.complete(old, oldPages.result(), 103), false);
@@ -134,25 +151,32 @@ test('late pages and old generations cannot overwrite a newer complete revision;
   const replaced = model.reconcile(environment([{ rootId: 'a' }, { rootId: 'b' }], [newer, b]))!;
   assert.deepEqual(replaced.stop, [ah]);
   assert.equal(model.current(fresh), false);
-  assert.equal(model.publish([newer, b], undefined, 104), undefined);
+  assert.deepEqual(model.publish([newer, b], undefined, 104), {
+    kind: 'update',
+    running: 0,
+    waiting: 0,
+    observedAt: 101,
+    partial: true,
+    offlineWaiting: false,
+  });
   const denied = model.reconcile(
     environment([{ rootId: 'a' }, { rootId: 'b' }], [newer, b], undefined, true),
   )!;
   assert.equal(denied.clear, true);
   assert.equal(denied.start.length, 0);
   assert.equal(model.current(br), false);
-  assert.equal(model.receive(bh, '2'), undefined);
+  assert.equal(model.receive(bh), undefined);
 });
 
 test('partial directory preserves mirrored hosts, stale data expires, and watch errors fence pending pages', () => {
   const model = liveActivityModel();
   const plan = model.reconcile(environment([{ rootId: 'a', mirrored: true }], [a], 'ready'))!;
   const ah = plan.start[0].host;
-  const pending = model.receive(ah, '1')!;
-  assert.equal(model.fail(ah), true);
+  const pending = model.receive(ah)!;
+  assert.deepEqual(model.fail(ah, 'watch'), { action: 'retry', delay: 1000 });
   assert.equal(model.complete(pending, catalogHead(page('1', [row('x', 'waiting')])), 100), false);
   assert.equal(
-    model.complete(model.receive(ah, '2')!, catalogHead(page('2', [row('x', 'waiting')])), 100),
+    model.complete(model.receive(ah)!, catalogHead(page('2', [row('x', 'waiting')])), 100),
     true,
   );
   assert.equal(model.publish([a], 'loading', 400), undefined);
@@ -164,10 +188,75 @@ test('partial directory preserves mirrored hosts, stale data expires, and watch 
     waiting: 1,
     observedAt: 100,
     partial: true,
+    offlineWaiting: false,
   });
   const authoritative = model.reconcile(environment([], [], 'ready'))!;
   assert.equal(authoritative.clear, true);
   assert.deepEqual(authoritative.stop, [ah]);
+});
+
+test('a quiet watch needs a real complete read to renew the same revision; idle peers age independently', () => {
+  const model = liveActivityModel();
+  const [{ host: active }, { host: idle }] = model.reconcile(environment([a, b], [a, b]))!.start;
+  const working = catalogHead(page('1', [row('x', 'working')]));
+  model.complete(model.receive(idle)!, catalogHead(page('1', [])), 10);
+  for (const time of [100, 280, 460]) {
+    const request = model.receive(active)!;
+    if (time === 280) assert.equal(model.publish([a, b], undefined, time), undefined);
+    model.complete(request, working, time);
+    assert.deepEqual(model.publish([a, b], undefined, time), {
+      kind: 'update',
+      running: 1,
+      waiting: 0,
+      observedAt: time,
+      partial: time >= 310,
+      offlineWaiting: false,
+    });
+  }
+  assert.equal(model.publish([a, b], undefined, 760), undefined);
+});
+
+test('same-generation watch recovery isolates waiting ownership and fences failed reads', () => {
+  const model = liveActivityModel();
+  const [{ host: online }, { host: other }] = model.reconcile(environment([a, b], [a, b]))!.start;
+  const waiting = catalogHead(page('w', [row('x', 'waiting')]));
+  const empty = catalogHead(page('e', []));
+  model.complete(model.receive(other)!, waiting, 90);
+  const pending = model.receive(other)!;
+  assert.deepEqual(model.fail(other, 'watch'), { action: 'retry', delay: 1000 });
+  assert.deepEqual(model.fail(other, 'watch'), { action: 'retry', delay: 2000 });
+  assert.equal(model.complete(pending, empty, 99), false);
+  assert.deepEqual(model.fail(other, 'catalog'), { action: 'read', delay: 4000 });
+  model.complete(model.receive(online)!, waiting, 100);
+  assert.deepEqual(model.publish([a, b], undefined, 100), {
+    kind: 'update',
+    running: 0,
+    waiting: 1,
+    observedAt: 100,
+    partial: true,
+    offlineWaiting: true,
+  });
+  model.complete(model.receive(other)!, empty, 101);
+  assert.deepEqual(model.publish([a, b], undefined, 101), {
+    kind: 'update',
+    running: 0,
+    waiting: 1,
+    observedAt: 100,
+    partial: false,
+    offlineWaiting: false,
+  });
+  assert.deepEqual(model.fail(other, 'watch'), { action: 'retry', delay: 1000 });
+  model.reconcile(environment([a, { ...b, mirrored: true }], [a]));
+  assert.equal(model.fail(other, 'watch'), undefined);
+  model.complete(model.receive(online)!, empty, 102);
+  assert.deepEqual(model.publish([a], undefined, 102), {
+    kind: 'update',
+    running: 0,
+    waiting: 0,
+    observedAt: 102,
+    partial: true,
+    offlineWaiting: false,
+  });
 });
 
 test('paging uses active non-root scope, detects invalid cursors, and extend advances only once', () => {

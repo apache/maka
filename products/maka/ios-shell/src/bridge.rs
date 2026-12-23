@@ -100,6 +100,7 @@ enum LiveActivity {
         waiting: i32,
         observed_at: f64,
         partial: bool,
+        offline_waiting: bool,
     },
     Reconcile,
     Clear,
@@ -107,7 +108,13 @@ enum LiveActivity {
 
 #[cfg(target_os = "ios")]
 unsafe extern "C" {
-    fn maka_activity_update(running: i32, waiting: i32, observed_at: f64, partial: bool);
+    fn maka_activity_update(
+        running: i32,
+        waiting: i32,
+        observed_at: f64,
+        partial: bool,
+        offline_waiting: bool,
+    );
     fn maka_activity_available() -> bool;
     fn maka_activity_control(clear: bool);
 }
@@ -989,13 +996,22 @@ impl Bridge {
                         waiting,
                         observed_at,
                         partial,
+                        offline_waiting,
                     } if running >= 0
                         && waiting >= 0
                         && observed_at.is_finite()
                         && observed_at >= 0.0 =>
                     {
                         // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
-                        unsafe { maka_activity_update(running, waiting, observed_at, partial) };
+                        unsafe {
+                            maka_activity_update(
+                                running,
+                                waiting,
+                                observed_at,
+                                partial,
+                                offline_waiting,
+                            )
+                        };
                     }
                     LiveActivity::Update { .. } => {
                         return Err("invalid Live Activity snapshot".into());

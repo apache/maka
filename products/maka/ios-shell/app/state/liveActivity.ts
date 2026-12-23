@@ -34,7 +34,8 @@ import { readCatalog } from './sessionCatalog';
 import { liveActivityModel, type ActivityHost } from './liveActivityModel';
 
 const model = liveActivityModel();
-const watches = new Map<ActivityHost, HostWatch>();
+const watches = new Map<ActivityHost, ReturnType<typeof subscribe>>();
+let available = false;
 let started = false;
 let watchId = 0;
 let send = Promise.resolve();
@@ -58,24 +59,71 @@ function publish() {
   if (output) submit(output);
 }
 
-function receive(host: ActivityHost, page: AgentSessionPage) {
-  const request = model.receive(host, page.revision);
-  if (!request) return;
-  const current = () => model.current(request);
-  void readCatalog(host.rootId, 'active', current, { kind: 'head', page }).then(
-    (catalog) => {
-      if (model.complete(request, catalog, Date.now() / 1000)) publish();
-    },
-    (cause) => {
-      if (current()) console.warn('Could not read active conversations for Live Activity', cause);
-    },
+function subscribe(host: ActivityHost, input: Record<string, unknown>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let action: 'retry' | 'read' = 'read';
+  function schedule(delay: number) {
+    clearTimeout(timer);
+    if (available) timer = setTimeout(refresh, delay);
+  }
+  function refresh() {
+    clearTimeout(timer);
+    if (action === 'retry') watch.retry();
+    else receive();
+  }
+  function fail(cause: unknown, source: 'watch' | 'catalog') {
+    const plan = model.fail(host, source);
+    if (!plan) return;
+    action = plan.action;
+    console.warn('Live Activity catalog failed', cause);
+    publish();
+    schedule(plan.delay);
+  }
+  function receive(page?: AgentSessionPage) {
+    const request = model.receive(host);
+    if (!request) return;
+    action = 'read';
+    clearTimeout(timer);
+    const current = () => model.current(request);
+    const observedAt = Date.now() / 1000;
+    void readCatalog(host.rootId, 'active', current, { kind: 'head', page }).then(
+      (catalog) => {
+        if (!model.complete(request, catalog, observedAt)) return;
+        publish();
+        schedule(Math.max(1000, observedAt * 1000 + 180_000 - Date.now()));
+      },
+      (cause) => {
+        if (current()) fail(cause, 'catalog');
+      },
+    );
+  }
+  const watch: HostWatch = watchHost<AgentSessionPage>(
+    host.rootId,
+    host.generation,
+    'live-activity:' + host.rootId + ':' + ++watchId,
+    'catalog',
+    input,
+    receive,
+    (cause) => fail(cause, 'watch'),
   );
+  return {
+    stop() {
+      clearTimeout(timer);
+      watch();
+    },
+    setAvailable(active: boolean) {
+      watch.setAvailable(active);
+      if (active) refresh();
+      else clearTimeout(timer);
+    },
+  };
 }
 
 export function startLiveActivityStore() {
   if (started) return;
   started = true;
-  onWatchAvailability((available) => {
+  onWatchAvailability((active) => {
+    available = active;
     for (const watch of watches.values()) watch.setAvailable(available);
   });
   effect(() => {
@@ -103,25 +151,15 @@ export function startLiveActivityStore() {
     if (!plan) return;
     if (plan.clear) submit({ kind: 'clear' });
     for (const host of plan.stop) {
-      watches.get(host)?.();
+      watches.get(host)?.stop();
       watches.delete(host);
     }
     if (plan.revoked) return;
     for (const { host, input } of plan.start) {
-      const watch = untracked(() =>
-        watchHost<AgentSessionPage>(
-          host.rootId,
-          host.generation,
-          'live-activity:' + host.rootId + ':' + ++watchId,
-          'catalog',
-          input,
-          (page) => receive(host, page),
-          (cause) => {
-            if (model.fail(host)) console.warn('Live Activity catalog subscription failed', cause);
-          },
-        ),
+      watches.set(
+        host,
+        untracked(() => subscribe(host, input)),
       );
-      watches.set(host, watch);
     }
     untracked(publish);
   });
