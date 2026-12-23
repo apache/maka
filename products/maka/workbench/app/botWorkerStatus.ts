@@ -91,7 +91,33 @@ export function stripWorkerPillMarkdown(text: string): string {
     .trim();
 }
 
-export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
+type WorkerMessage =
+  | 'Completed'
+  | 'Failed'
+  | 'Run cancelled'
+  | 'Waiting to retry'
+  | 'Waiting for access to be restored'
+  | 'Worker blocked'
+  | 'Waiting for approval'
+  | 'Awaiting form'
+  | 'Awaiting permission'
+  | 'Awaiting reply'
+  | 'Waiting'
+  | 'Worker thinking'
+  | 'Generating answer…'
+  | 'Running tests'
+  | 'Building'
+  | 'Inspecting repository'
+  | 'Running a command'
+  | 'Running {detail}'
+  | 'Editing {detail}'
+  | 'Reading {detail}'
+  | 'Worker running';
+
+export function workerStatus(
+  worker: ActiveWorker,
+  tr: (key: WorkerMessage, values?: { detail: string }) => string,
+) {
   const { activity, progress } = worker;
   const detail = progress?.detail;
   switch (activity) {
