@@ -1251,6 +1251,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_subjects_are_rejected_without_echoing_secrets() {
+        let mount = |target| json!({"source": ".", "target": target});
+        let harbor = json!({"kind": "harbor", "agent": "pi",
+            "provider": "deepseek", "modelId": "deepseek-flash"});
+        let maka = json!({"bundleDir": ".", "provider": "deepseek",
+            "modelId": "deepseek-chat", "apiKeyEnv": "EVAL_API_KEY"});
+        let secret = "secret-token";
+        let mount_cases = [
+            (json!([mount("relative")]), "absolute POSIX path"),
+            (json!([mount("/opt/../pi")]), "must be normalized"),
+            (json!([mount("/logs/foo")]), "is reserved"),
+            (
+                json!([mount("/opt/pi"), mount("/opt/pi")]),
+                "duplicate mount target",
+            ),
+        ];
+        let bad_urls = [
+            "https://user:secret-token@example.com/v1",
+            "https://example.com/v1?key=secret-token",
+            "https://example.com/v1#secret-token",
+        ];
+        let mut cases = vec![
+            (
+                &harbor,
+                "env",
+                json!([format!("HTTP_PROXY=http://{secret}@proxy:7890")]),
+                "only host env references",
+            ),
+            (
+                &harbor,
+                "env",
+                json!(["HTTP_PROXY=${ALL_PROXY}"]),
+                "stripped by maka-eval",
+            ),
+            (&harbor, "kind", json!("unsupported"), "unknown variant"),
+            (
+                &harbor,
+                "kwargs",
+                json!({"api_key": secret}),
+                "unknown field",
+            ),
+            (&harbor, "maxTurns", json!(0), "nonzero"),
+            (&maka, "apiKeyEnv", json!(secret), "invalid api-key-env"),
+            (
+                &maka,
+                "apiKeyEnv",
+                json!("ALL_PROXY"),
+                "stripped by maka-eval",
+            ),
+        ];
+        cases.extend(mount_cases.map(|(value, error)| (&harbor, "mounts", value, error)));
+        cases
+            .extend(bad_urls.map(|url| (&harbor, "baseUrl", json!(url), "baseUrl cannot contain")));
+        for (base, key, value, expected) in cases {
+            let mut subject = base.clone();
+            subject[key] = value;
+            let error = SubjectConfig::deserialize_with_default_kind(subject)
+                .map_err(|err| err.to_string())
+                .and_then(|mut subject| validate_subject(&mut subject))
+                .expect_err(key);
+            assert!(!error.contains(secret), "{key} leaked a secret");
+            assert!(error.contains(expected), "{key}: {error}");
+        }
+    }
+
+    #[test]
     fn rfc3339_extracts_harbor_phase_timings() {
         let start = "2026-12-20T19:17:03.418699+08:00";
         for (finish, expected) in [

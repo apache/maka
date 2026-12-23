@@ -31,6 +31,8 @@ use maka_mock_ai::{
 };
 use serde_json::{Value, json};
 
+use super::support::{eval_bin_path, read_json, write_fake_harbor_cli, write_task_toml};
+
 struct IsolatedEnv {
     _root: tempfile::TempDir,
     home: PathBuf,
@@ -242,10 +244,16 @@ impl IsolatedEnv {
         std::fs::create_dir_all(&stub_dir).unwrap();
         let fake_harbor = write_fake_harbor_cli(
             &stub_dir,
-            guest_result,
-            transcript,
-            trial_result_json,
-            exit_code,
+            &json!({
+                "strictMaka": true,
+                "behavior": {"*": {
+                    "guestResultFile": guest_result,
+                    "transcriptFile": transcript,
+                    "omitTranscript": true,
+                    "trialResult": trial_result_json,
+                    "exitCode": exit_code,
+                }},
+            }),
         );
         let out_dir = self.tmp.join(format!("run-out-{id}"));
         let mut cmd = self.eval_command();
@@ -331,16 +339,6 @@ impl Drop for IsolatedEnv {
             .join();
         }
     }
-}
-
-fn eval_bin_path() -> PathBuf {
-    std::env::var_os("CARGO_BIN_EXE_maka-eval")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_maka-eval")))
-}
-
-fn read_json(path: &Path) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 fn stage_executable(src: &Path, bundle: &Path, stem: &str) {
@@ -524,79 +522,6 @@ async fn start_mock_provider(mode: MockMode) -> MockAiServer {
         .await
         .expect("start mock-ai server")
 }
-fn write_fake_harbor_cli(
-    dir: &Path,
-    guest_result: Option<&Path>,
-    transcript: Option<&Path>,
-    trial_result_json: &Value,
-    exit_code: i32,
-) -> PathBuf {
-    let state_path = dir.join("harbor-stub-spec.json");
-    std::fs::write(
-        &state_path,
-        serde_json::to_vec(&json!({
-            "guestResult": guest_result,
-            "transcript": transcript,
-            "trialResult": trial_result_json,
-            "exitCode": exit_code,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mjs_path = dir.join("fake-harbor.mjs");
-    let script = format!(
-        r#"#!/usr/bin/env node
-import {{ copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync }} from "node:fs";
-import {{ delimiter, join }} from "node:path";
-const args = process.argv.slice(2);
-if (args[0] !== "run") process.exit(2);
-let configPath;
-const verifierEnv = [];
-for (let i = 1; i < args.length; i++) {{
-  if (args[i] === "-c" && i + 1 < args.length) {{
-    configPath = args[++i];
-  }} else if (args[i] === "--verifier-env" && i + 1 < args.length) {{
-    verifierEnv.push(args[++i]);
-  }} else {{
-    process.exit(2);
-  }}
-}}
-if (!configPath) process.exit(2);
-const cfg = JSON.parse(readFileSync(configPath, "utf8"));
-if (cfg.retry?.max_retries !== 0 || cfg.n_attempts !== 1) process.exit(2);
-const mount = cfg.environment?.mounts?.[0];
-if (mount?.target !== "/opt/maka-agent" || mount?.read_only !== true) process.exit(2);
-const pyDirs = (process.env.PYTHONPATH ?? "").split(delimiter).filter(Boolean);
-if (!pyDirs.some((d) => existsSync(join(d, "maka_host_agent.py")))) process.exit(2);
-const spec = JSON.parse(readFileSync({}, "utf8"));
-const trialDir = join(cfg.jobs_dir, cfg.job_name, "trial-0");
-const makaDir = join(trialDir, "agent", "maka");
-mkdirSync(makaDir, {{ recursive: true }});
-if (spec.guestResult) copyFileSync(spec.guestResult, join(makaDir, "guest-result.json"));
-if (spec.transcript) copyFileSync(spec.transcript, join(makaDir, "transcript.json"));
-writeFileSync(join(trialDir, "result.json"), JSON.stringify(spec.trialResult) + "\n");
-writeFileSync(join(cfg.jobs_dir, cfg.job_name, "argv-verifier-env.json"), JSON.stringify(verifierEnv) + "\n");
-process.exit(spec.exitCode);
-"#,
-        serde_json::to_string(&state_path).unwrap()
-    );
-    std::fs::write(&mjs_path, script).unwrap();
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&mjs_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        mjs_path
-    }
-    #[cfg(windows)]
-    {
-        let cmd_path = dir.join("fake-harbor.cmd");
-        std::fs::write(&cmd_path, "@node \"%~dp0fake-harbor.mjs\" %*\r\n").unwrap();
-        cmd_path
-    }
-}
-
 #[test]
 fn guest_run_unlinks_secret_request_and_records_infra_failure() {
     let env = IsolatedEnv::new(false);
@@ -987,13 +912,7 @@ fn run_cli_config_contract_and_corrupt_guest_result() {
     let env = IsolatedEnv::new(false);
     let trial_ok = json!({ "verifier_result": { "rewards": { "reward": 1.0 } }, "exception_info": Value::Null });
 
-    let task_frac = env.tmp.join("task-frac");
-    std::fs::create_dir_all(&task_frac).unwrap();
-    std::fs::write(
-        task_frac.join("task.toml"),
-        "[task]\nname = \"ws-frac\"\n[agent]\ntimeout_sec = 10.5\n",
-    )
-    .unwrap();
+    let task_frac = write_task_toml(&env.tmp.join("task-frac"), "ws-frac", Some(10.5));
     let (task_budget_out, task_budget_summary) =
         env.run_harbor_with_args(Some(&task_frac), None, None, &trial_ok, 0, &[], &[]);
     assert!(!task_budget_out.status.success());
