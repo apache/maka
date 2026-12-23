@@ -173,6 +173,8 @@ export function ApprovalOutcome(props: { title: string; accepted: boolean }) {
   );
 }
 
+export const stackApprovalActions = () => windowSize().width < 340 * fontScale();
+
 export function ApprovalActions(props: {
   allowLabel?: string;
   denyLabel?: string;
@@ -185,7 +187,7 @@ export function ApprovalActions(props: {
   return (
     <View
       style={{
-        flexDirection: !props.floating && windowSize().width < 340 * fontScale() ? 'column' : 'row',
+        flexDirection: !props.floating && stackApprovalActions() ? 'column' : 'row',
         flexWrap: props.floating ? 'nowrap' : 'wrap',
         gap: 8,
       }}

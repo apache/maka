@@ -46,12 +46,12 @@ import {
   type AgentDeliveryPage,
   type AgentInteractionRecord,
 } from '../../bridge';
-import { ApprovalActions, ApprovalOutcome } from '../../ui/ApprovalCard';
+import { ApprovalActions, ApprovalOutcome, stackApprovalActions } from '../../ui/ApprovalCard';
 import { QuestionFields, questionDraft } from '../../ui/QuestionForm';
 import { tr } from '../../locale';
 import { activeHostInfo, hostById } from '../../state/hostPool';
 import { isInboxItemBusy, respondInboxItem, type InboxItem } from '../../state/inbox';
-import { largePhoneText, spacing, type } from '../../theme/tokens';
+import { spacing, type } from '../../theme/tokens';
 import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader, StatusDot } from '../../ui';
 import { glassSurfaceStyle } from '../../ui/Glass';
 
@@ -196,7 +196,7 @@ export function ReviewDetailScreen(props: {
   function ReviewContent() {
     const insets = safeAreaInsets();
     const detailsRef = signal<ScrollRef | undefined>(undefined);
-    const inlineActions = () => largePhoneText() && !questions();
+    const inlineActions = () => stackApprovalActions() && !questions();
     const decisions = () => (
       <ApprovalActions
         floating={!inlineActions()}

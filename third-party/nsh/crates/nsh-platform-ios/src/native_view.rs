@@ -1130,10 +1130,15 @@ impl NshView {
                 drop.pending = None;
             }
         }
-        if self.ivars().props.borrow().large_content_symbol != props.large_content_symbol {
+        let symbol_changed =
+            self.ivars().props.borrow().large_content_symbol != props.large_content_symbol;
+        if symbol_changed {
             self.set_large_content_symbol(props.large_content_symbol.as_deref());
         }
-        if props.large_content_symbol.is_some() {
+        if props.large_content_symbol.is_some()
+            && (symbol_changed
+                || self.ivars().props.borrow().accessibility.label != props.accessibility.label)
+        {
             self.setLargeContentTitle(
                 props
                     .accessibility
