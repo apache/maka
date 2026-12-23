@@ -167,8 +167,8 @@ impl Source {
                 (root, catalog::Format::Antigravity)
             }
         };
-        let file = directory(views, root.clone())
-            .await?
+        let dir = directory(views, root.clone()).await?;
+        let file = dir
             .open_file(OpenFile {
                 path: selection.path.clone(),
                 symlinks: Symlinks::Reject,
@@ -179,7 +179,20 @@ impl Source {
                 crate::codex::read_exact(views, &file, &selection.session_id, sink).await
             }
             catalog::Format::ClaudeCode => {
-                crate::claude::read_exact(views, &file, &selection.session_id, sink).await
+                match crate::claude::read_exact(views, &file, &selection.session_id, sink).await {
+                    Ok(mut transcript) => {
+                        catalog::apply_claude_desktop_metadata(
+                            &dir,
+                            &selection.path,
+                            &selection.session_id,
+                            &mut transcript.title,
+                            &mut transcript.cwd,
+                        )
+                        .await;
+                        Ok(transcript)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             catalog::Format::Antigravity => {
                 crate::antigravity::read_exact(views, &file, &selection.session_id, sink).await
@@ -223,8 +236,8 @@ impl Source {
                 (root, catalog::Format::Antigravity)
             }
         };
-        let file = directory(views, root.clone())
-            .await?
+        let dir = directory(views, root.clone()).await?;
+        let file = dir
             .open_file(OpenFile {
                 path: selection.path.clone(),
                 symlinks: Symlinks::Reject,
@@ -232,7 +245,22 @@ impl Source {
             .await?;
         let result = match format {
             catalog::Format::Codex => crate::codex::read(&file, &selection.session_id).await,
-            catalog::Format::ClaudeCode => crate::claude::read(&file, &selection.session_id).await,
+            catalog::Format::ClaudeCode => {
+                match crate::claude::read(&file, &selection.session_id).await {
+                    Ok(mut transcript) => {
+                        catalog::apply_claude_desktop_metadata(
+                            &dir,
+                            &selection.path,
+                            &selection.session_id,
+                            &mut transcript.title,
+                            &mut transcript.cwd,
+                        )
+                        .await;
+                        Ok(transcript)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             catalog::Format::Antigravity => {
                 crate::antigravity::read(&file, &selection.session_id).await
             }
