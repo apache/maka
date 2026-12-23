@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { fileQuote, prepareQuote } from '../app/draftQuotes.ts';
 import { diffLines } from '../app/diffSelection.ts';
 
 const diff = diffLines(
@@ -66,4 +67,20 @@ test('deletion-only patches start on the old side and empty patches offer no lin
   assert.equal(deleted.snippet(both), 'first\n');
   assert.equal(deleted.move(both, 1, true), undefined);
   assert.equal(diffLines('Binary files differ').defaultQuote, undefined);
+});
+
+test('a selected range keeps its indentation in the outgoing quote reference', () => {
+  const lines = diffLines('@@ -1 +1,3 @@\n context\n+    a = 1\n+    b = 2');
+  const range = { side: 'new', start: 1, end: 2 } as const;
+  const quote = fileQuote('demo.py', lines.label(range), {
+    side: range.side,
+    text: lines.snippet(range),
+  });
+  assert.equal(quote.sourceKey, 'file:new:demo.py:2-3');
+  assert.deepEqual(prepareQuote(quote.reference), {
+    label: 'demo.py:2-3',
+    text: '    a = 1\n    b = 2',
+  });
+  assert.equal(prepareQuote({ text: '\t\n' }), undefined);
+  assert.equal(fileQuote('demo.py', 4, { side: 'old', text: '  ' }).reference.text, 'demo.py:4');
 });

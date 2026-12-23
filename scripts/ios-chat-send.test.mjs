@@ -193,21 +193,6 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   return { ...mod.exports, open, sends, recover, queue, history, bridge };
 }
 
-test('a diff range keeps its first line indentation through send', async () => {
-  const f = fixture({ idle: true });
-  const chat = f.open();
-  const text = '    a = 1\n    b = 2';
-  f.appendFileQuote('root', 'test-session', 'demo.py', '2-3', { side: 'new', text });
-  f.setDraft('root', 'test-session', 'Review this');
-  const result = chat.ctrl.sendMessage();
-  await setImmediate();
-  const call = f.sends[0];
-  assert.deepEqual(call.input.quotes, [{ label: 'demo.py:2-3', text }]);
-  call.resolve({ kind: 'started', messageId: 'msg-diff' });
-  await result;
-  chat.close();
-});
-
 test('a prepared steer settles after leaving and reopening the chat', async () => {
   const f = fixture();
   const first = f.open();

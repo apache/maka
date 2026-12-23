@@ -24,6 +24,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { fileQuote, prepareQuote } from '../draftQuotes';
 import { trimHostWhitespace } from '../hostText';
 import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
 import {
@@ -529,7 +530,8 @@ export function appendDraftQuotes(
   const { quotes } = getDraft(rootId, sessionId);
   const next = [...quotes];
   for (const { sourceKey, reference, anchor } of additions) {
-    if (!trimHostWhitespace(reference.text)) return false;
+    const prepared = prepareQuote(reference);
+    if (!prepared) return false;
     if (
       next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === reference.text)
     )
@@ -538,8 +540,7 @@ export function appendDraftQuotes(
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
       return false;
     }
-    const label = trimHostWhitespace(reference.label ?? '') || undefined;
-    next.push(draftQuote(sourceKey, { ...reference, label }, anchor));
+    next.push(draftQuote(sourceKey, prepared, anchor));
   }
   if (next.length === quotes.length) {
     showToast(tr('Already quoted'));
@@ -567,11 +568,7 @@ export function appendFileQuote(
   line: number | string,
   snippet?: { side: 'old' | 'new'; text: string },
 ): boolean {
-  const label = path + ':' + String(line);
-  return appendDraftQuote(rootId, sessionId, 'file:' + (snippet?.side ?? '') + ':' + label, {
-    label,
-    text: snippet && trimHostWhitespace(snippet.text) ? snippet.text : label,
-  });
+  return appendDraftQuotes(rootId, sessionId, [fileQuote(path, line, snippet)]);
 }
 
 export interface ParsedDiffFile {
