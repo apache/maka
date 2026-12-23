@@ -3469,6 +3469,8 @@ mod tests {
             let mut tools: Vec<Value> = [
                 ("sessionCreate", "SessionCreate", "preapproved"),
                 ("sessionSend", "SessionSend", "preapproved"),
+                ("roomSpaceObserve", "RoomSpaceObserve", "preapproved"),
+                ("roomSpaceAct", "RoomSpaceAct", "preapproved"),
                 (
                     "sessionList",
                     "SessionList",
@@ -4396,7 +4398,7 @@ mod tests {
         h.finish(mock).await;
     }
 
-    async fn assert_space_wake(owner: &Owner, session: &str, room: &str, seat: &str) {
+    async fn assert_space_wake(owner: &Owner, session: &str, room: &str, seat: &str) -> String {
         use maka_agent_facts::input::RunInput;
 
         let mut changes = owner
@@ -4422,7 +4424,7 @@ mod tests {
             panic!("expected a Space wake")
         };
         assert_eq!(source_messages.len(), 1);
-        let msg = &source_messages[0].message;
+        let msg = source_messages.into_iter().next().unwrap().message;
         assert_eq!(
             serde_json::to_value(&msg.origin).unwrap(),
             json!({
@@ -4432,6 +4434,7 @@ mod tests {
         assert!(msg.content.text.contains("RoomSpaceObserve"));
         assert!(msg.content.text.contains("RoomSpaceAct"));
         assert!(msg.content.text.contains("turn_changed"));
+        msg.content.text
     }
 
     #[tokio::test]
@@ -4443,10 +4446,16 @@ mod tests {
         let h = Harness::new(&mock).await;
         let (host, services, owner) = h.open_host_with_owner().await;
         let bot = open_bot(&services).await;
-        let agent = gateway_mutate(&services, "create", json!({
-            "title":"Guest","workspace":{"kind":"session","sessionId":bot},"labels":[],"backend":h.backend
-        })).await;
-        let session = agent["session"]["id"].as_str().unwrap();
+        let session = bot.as_str();
+        gateway_mutate(
+            &services,
+            "selectBackend",
+            json!({"sessionId":session, "backend":h.backend}),
+        )
+        .await;
+        let tools = owner.admitted_tools(session, &None).unwrap();
+        assert!(tools.iter().any(|t| t == "RoomSpaceObserve"));
+        assert!(tools.iter().any(|t| t == "RoomSpaceAct"));
         let data = h.store.data_writer().unwrap();
         let join = data
             .write(BeginJoin {
@@ -4503,13 +4512,14 @@ mod tests {
             .await
             .unwrap();
         receiver.guest_space_wake("member", wake).await.unwrap();
-        assert_space_wake(
+        let message = assert_space_wake(
             &owner,
             session,
             "maka://root/other/session/game",
             "member:actor",
         )
         .await;
+        assert!(message.contains(r#"Seat "member:actor" (you)"#));
         retire(&host).await;
         h.finish(mock).await;
     }

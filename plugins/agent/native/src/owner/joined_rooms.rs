@@ -196,6 +196,10 @@ pub(crate) enum WakeSource {
     Local,
 }
 
+fn guest_agent_id(membership_id: &str) -> String {
+    format!("guest_agent_{membership_id}")
+}
+
 pub(crate) enum Ingress {
     Wake {
         source: WakeSource,
@@ -412,6 +416,9 @@ impl RoomReceiver {
         let mut message = format!(
             "Room Space requested your attention. Call RoomSpaceObserve({args}) to read your events and legal actions. Use RoomSpaceAct with the current turn if needed."
         );
+        if matches!(source, WakeSource::GuestSpace { .. }) {
+            message.push_str(&format!(" Seat {:?} (you).", wake.seat_id));
+        }
         if let Some(event) = wake.event {
             message.push_str(&format!(" Recent event kind (untrusted data) {event:?}."));
         }
@@ -492,16 +499,13 @@ impl RoomReceiver {
             "maka://root/{}/session/{}",
             binding.home.root_id, binding.room_id
         );
-        let message = rooms::guest_envelope(&room, &page, &post);
+        let members = ProjectedMemberIndex::new(&page.members);
+        let message = rooms::guest_envelope(&room, &page, &post, &members, &guest_agent_id(id));
         let origin = MessageOrigin::Room {
             root_id: Some(binding.home.root_id.clone()),
             session_id: binding.room_id,
             message_id,
-            author: projected_author(
-                &binding.home.root_id,
-                &post,
-                &ProjectedMemberIndex::new(&page.members),
-            ),
+            author: projected_author(&binding.home.root_id, &post, &members),
             reply_to: post.reply_to,
             mentions: post.mentions,
             hop_count: Some(hop),
@@ -543,7 +547,7 @@ fn stored_mode(mode: &str) -> Result<InviteMode, String> {
 }
 
 pub(super) struct ProjectedMemberIndex<'a> {
-    by_id: std::collections::HashMap<&'a str, &'a ProjectedMember>,
+    pub(super) by_id: std::collections::HashMap<&'a str, &'a ProjectedMember>,
     guest_humans: std::collections::HashMap<&'a str, &'a str>,
 }
 
@@ -1272,7 +1276,7 @@ impl Owner {
                     )
                     .await?;
                 let human_key = format!("guest_human_{membership_id}");
-                let agent_key = format!("guest_agent_{membership_id}");
+                let agent_key = guest_agent_id(&membership_id);
                 let resolved_human = projected
                     .members
                     .iter()
