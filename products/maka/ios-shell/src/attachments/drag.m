@@ -82,7 +82,7 @@
 - (void)dropInteraction:(UIDropInteraction *)interaction performDrop:(id<UIDropSession>)session {
     if (![self dropInteraction:interaction canHandleSession:session]) return;
     MakaReference *item = session.items.firstObject.localObject;
-    self.notify(item.key);
+    if (self.notify) self.notify(item.key);
 }
 @end
 
