@@ -112,6 +112,8 @@ pub struct Start {
     /// Omit for an interactive shell; an explicit command runs with bounded pipes.
     pub command: Option<String>,
     pub size: Option<TerminalSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

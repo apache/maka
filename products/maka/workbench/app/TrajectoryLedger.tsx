@@ -30,6 +30,7 @@ import type { ImagePreview } from './ImageThumbnail';
 import { currentLocale, tr } from './locale';
 import { mix, readable } from './look';
 import { MessageRow, type MessageViewState } from './MessageRow';
+import type { MessageSenders } from './messageSenders';
 import { formatCompactCount, formatCount, formatDecimal } from './numberFormat';
 import { turnOutcome, type ToolRowTiming, type TurnPresentation } from './processGroups';
 import type { ToolActivity } from './toolActivity';
@@ -2073,6 +2074,7 @@ export function TrajectoryRecord(props: {
 }
 
 export function TrajectoryInspector(props: {
+  senders: MessageSenders;
   row(): Row;
   rowId: string;
   timing?: () => ToolRowTiming | undefined;
@@ -2185,6 +2187,7 @@ export function TrajectoryInspector(props: {
             sessionId={props.sessionId}
             through={props.through}
             viewState={viewState}
+            senders={props.senders}
             previewImage={props.previewImage}
             previewTerminal={props.previewTerminal}
             openLink={props.openLink}

@@ -182,3 +182,36 @@ fn the_thumbs_hover_follows_the_switch() {
     app.settle();
     assert!(blue_now(&seen), "the thumb takes its hover: class");
 }
+
+/// A required switch, invalid once Submit is pressed.
+#[component]
+fn RequiredSwitch() -> impl IntoElement {
+    let error = signal(false);
+    view()
+        .child(
+            switch()
+                .accessibility_label("Alerts")
+                .invalid(Prop::bind(move || error.get()))
+                .child(text("Alerts option")),
+        )
+        .child(
+            view()
+                .on_press(move |_: &()| error.set(true))
+                .child(text("Submit")),
+        )
+}
+
+#[test]
+fn invalid_reaches_the_switch_screen_readers_focus() {
+    let (mut app, _seen) = start::<RequiredSwitch>();
+    assert!(
+        !app.screen()
+            .accessibility_state("label:Alerts")
+            .unwrap()
+            .invalid
+    );
+    app.press("text:Submit").unwrap();
+    let state = app.screen().accessibility_state("label:Alerts").unwrap();
+    assert!(state.invalid, "screen readers hear the switch is invalid");
+    assert!(state.checked.is_some(), "and its value stays");
+}

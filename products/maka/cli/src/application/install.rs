@@ -82,6 +82,12 @@ impl InstallUrl {
             let package =
                 tokio::task::spawn_blocking(move || Package::from_bundle(&bytes)).await??;
             let reference = package.application_ref();
+            let room_spaces: Vec<maka_plugin_core::package::RoomSpaceSummary> = package
+                .manifest()
+                .room_spaces
+                .iter()
+                .map(Into::into)
+                .collect();
             let entries = package
                 .manifest()
                 .application
@@ -93,9 +99,15 @@ impl InstallUrl {
                         hosts: d.hosts.keys().cloned().collect(),
                         ui: d.ui.is_some(),
                         composition: d.composition.is_some(),
+                        room_spaces: room_spaces.clone(),
                     }
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(
+                    || maka_plugin_core::deployment::management::PackageEntries {
+                        room_spaces,
+                        ..Default::default()
+                    },
+                );
             if !packages
                 .iter()
                 .any(|old| old.application_ref() == reference)

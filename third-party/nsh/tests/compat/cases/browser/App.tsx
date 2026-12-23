@@ -6,6 +6,7 @@ import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import BaseAccessibilityHints from "./base-accessibility-hints";
 import BaseComboboxDesktop from "./base-combobox-desktop";
+import BaseContextMenuPressOutsideDesktop from "./base-context-menu-press-outside-desktop";
 import BaseDropdownLooks from "./base-dropdown-looks";
 import BaseHoverCardDesktop from "./base-hover-card-desktop";
 import BaseMenuPressOutsideDesktop from "./base-menu-press-outside-desktop";
@@ -37,6 +38,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-popup-anchors-desktop": BasePopupAnchorsDesktop,
   "base-tooltip-grace-period-desktop": BaseTooltipGracePeriodDesktop,
   "base-menu-press-outside-desktop": BaseMenuPressOutsideDesktop,
+  "base-context-menu-press-outside-desktop": BaseContextMenuPressOutsideDesktop,
 };
 const shown = signal("");
 

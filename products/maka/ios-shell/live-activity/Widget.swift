@@ -60,6 +60,7 @@ struct MakaLiveWidget: Widget {
 }
 
 private func historicalWaiting(_ context: ActivityViewContext<MakaActivity>) -> Bool {
+    if context.state.historicalOnly { return true }
     guard context.state.waiting > 0 else { return false }
     if #available(iOS 16.2, *) { return context.isStale }
     return true
@@ -127,11 +128,13 @@ private struct ActivityDetails: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .transition(motion ? .push(from: .bottom) : .identity)
             }
-            (Text(LocalizedStringKey(stale || historicalWaiting ? "Last observed" : "Observed at"))
-                + Text(" ") + Text(state.observedAt, style: .time))
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.72))
-                .fixedSize(horizontal: false, vertical: true)
+            if !state.historicalOnly {
+                (Text(LocalizedStringKey(stale || historicalWaiting ? "Last observed" : "Observed at"))
+                    + Text(" ") + Text(state.observedAt, style: .time))
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.72))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .animation(motion ? .easeInOut(duration: 0.32) : nil, value: messages)
         .privacySensitive()
@@ -205,7 +208,7 @@ private enum ActivityPhase: Hashable {
     }
 
     init(_ state: MakaActivity.ContentState) {
-        self = state.finished ? .finished : state.waiting > 0 ? .waiting : .running
+        self = state.finished ? .finished : state.historicalOnly || state.waiting > 0 ? .waiting : .running
     }
 }
 
@@ -255,7 +258,7 @@ private struct MakaMarkStroke: Shape {
 }
 
 private func miniFresh(_ context: ActivityViewContext<MakaActivity>) -> Bool {
-    if #available(iOS 16.2, *) { return !context.isStale }
+    if #available(iOS 16.2, *) { return !context.isStale && !context.state.historicalOnly }
     return false
 }
 

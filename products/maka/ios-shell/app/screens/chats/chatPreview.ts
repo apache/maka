@@ -25,6 +25,17 @@ import {
 import type { AgentHistoryPage } from '../../bridge';
 import type { RoomMember } from '../../state/sessions';
 
+type MenuPreview = { visible: boolean; revision: number };
+
+export function updateMenuPreview(
+  state: MenuPreview,
+  event: 'show' | 'hide' | 'refresh',
+): MenuPreview {
+  if (event === 'refresh')
+    return state.visible ? { visible: true, revision: state.revision + 1 } : state;
+  return { visible: event === 'show', revision: state.revision };
+}
+
 export interface PreviewMessage {
   id: string;
   sender: 'You' | 'Maka' | 'Agent' | { name: string };

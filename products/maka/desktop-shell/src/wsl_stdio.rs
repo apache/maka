@@ -46,18 +46,62 @@ use uuid::Uuid;
 
 const STDERR_LIMIT: usize = 2048;
 
-/// Appends `entry` (e.g. `MAKA_CUA_WINDOWS_EXECUTABLE/p`) to the inherited Windows
+/// Strip valid Windows verbatim disk (`\\?\C:\...`) and verbatim UNC
+/// (`\\?\UNC\server\share...`) prefixes so WSL's `/p` `WSLENV` path translator
+/// (`UtilTranslatePathList`) can translate the path. Other NT device/volume
+/// paths (`\\?\Volume{...}`, `\\?\GLOBALROOT\...`) are returned unchanged.
+fn wsl_launcher_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return PathBuf::from(rest);
+        }
+        if bytes
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            let tail = &rest[4..];
+            if let Some((server, share_rest)) = tail.split_once('\\')
+                && !server.is_empty()
+                && !share_rest.is_empty()
+                && !share_rest.starts_with('\\')
+            {
+                return PathBuf::from(format!(r"\\{tail}"));
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Appends `entry` (e.g. `MAKA_CUA_WINDOWS_EXECUTABLE/p`) to a Windows
 /// `WSLENV` list so `wsl.exe` translates and forwards the path using the distro's
 /// actual `automount.root` configuration.
-fn append_wslenv(entry: &str) -> String {
+fn append_wslenv_to(existing: &str, entry: &str) -> String {
     let var_name = entry.split('/').next().unwrap_or(entry);
-    let existing = std::env::var("WSLENV").unwrap_or_default();
     let mut parts: Vec<&str> = existing
         .split(':')
-        .filter(|item| !item.is_empty() && item.split('/').next() != Some(var_name))
+        .filter(|item| {
+            !item.is_empty()
+                && item
+                    .split('/')
+                    .next()
+                    .is_none_or(|name| !name.eq_ignore_ascii_case(var_name))
+        })
         .collect();
     parts.push(entry);
     parts.join(":")
+}
+
+fn append_wslenv(entry: &str) -> String {
+    let existing = std::env::var("WSLENV").unwrap_or_default();
+    append_wslenv_to(&existing, entry)
 }
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -248,7 +292,10 @@ impl WslProvider for DesktopWslProvider {
                 .kill_on_drop(true);
             // Let WSL's /p WSLENV translation convert the Windows launcher path using the
             // distro's actual /etc/wsl.conf automount.root instead of assuming /mnt/<drive>.
-            cmd.env("MAKA_CUA_WINDOWS_EXECUTABLE", &self.windows_launcher);
+            cmd.env(
+                "MAKA_CUA_WINDOWS_EXECUTABLE",
+                wsl_launcher_path(&self.windows_launcher),
+            );
             cmd.env("WSLENV", append_wslenv("MAKA_CUA_WINDOWS_EXECUTABLE/p"));
             let mut child = cmd
                 .spawn()
@@ -505,5 +552,54 @@ impl Bridge {
             Err(_) => eprintln!("WSL stdio helper stderr did not close"),
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wsl_launcher_path_strips_verbatim_disk_and_unc_prefixes() {
+        assert_eq!(
+            wsl_launcher_path(Path::new(r"\\?\C:\Program Files\Maka\maka.exe")),
+            PathBuf::from(r"C:\Program Files\Maka\maka.exe")
+        );
+        assert_eq!(
+            wsl_launcher_path(Path::new(r"\\?\UNC\server\share\maka.exe")),
+            PathBuf::from(r"\\server\share\maka.exe")
+        );
+        assert_eq!(
+            wsl_launcher_path(Path::new(r"\\?\unc\server\share\maka.exe")),
+            PathBuf::from(r"\\server\share\maka.exe")
+        );
+        assert_eq!(
+            wsl_launcher_path(Path::new(r"C:\Program Files\Maka\maka.exe")),
+            PathBuf::from(r"C:\Program Files\Maka\maka.exe")
+        );
+        // Non-drive / non-UNC NT device paths must not be corrupted into relative paths.
+        assert_eq!(
+            wsl_launcher_path(Path::new(r"\\?\Volume{deadbeef}\maka.exe")),
+            PathBuf::from(r"\\?\Volume{deadbeef}\maka.exe")
+        );
+        assert_eq!(
+            wsl_launcher_path(Path::new(r"\\?\UNC\")),
+            PathBuf::from(r"\\?\UNC\")
+        );
+    }
+
+    #[test]
+    fn append_wslenv_deduplicates_case_insensitively() {
+        assert_eq!(
+            append_wslenv_to(
+                "FOO/u:maka_cua_windows_executable/u:BAR/p",
+                "MAKA_CUA_WINDOWS_EXECUTABLE/p"
+            ),
+            "FOO/u:BAR/p:MAKA_CUA_WINDOWS_EXECUTABLE/p"
+        );
+        assert_eq!(
+            append_wslenv_to("", "MAKA_CUA_WINDOWS_EXECUTABLE/p"),
+            "MAKA_CUA_WINDOWS_EXECUTABLE/p"
+        );
     }
 }

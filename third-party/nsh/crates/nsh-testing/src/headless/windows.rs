@@ -158,6 +158,16 @@ impl Windows {
         self.main
     }
 
+    /// The content size of the app's primary window: the oldest of its own
+    /// windows still open, as a desktop platform reports it for
+    /// `windowSize()`. `None` while it shows none (the host's then).
+    pub(crate) fn primary_size(&self) -> Option<Size<Points>> {
+        self.own
+            .iter()
+            .find(|w| !w.closed)
+            .map(|w| w.state.content_bounds.size)
+    }
+
     /// The main window's content became `viewport` (`setViewport`).
     pub(crate) fn resize_main(&mut self, viewport: Size<Points>) {
         let origin = self.main.bounds.origin;

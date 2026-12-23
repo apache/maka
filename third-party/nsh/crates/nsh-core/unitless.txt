@@ -24,6 +24,7 @@ animation::graph::Graph::deadline(now)                           # time
 animation::graph::Graph::tick(now)                               # time
 animation::graph::Graph::tick_frame(now)                         # time
 animation::graph::Graph::value ->                                # a generic animated value (any prop: opacity, a color channel, a length)
+animation::graph::Graph::input_points ->                         # a generic animated value (a length of the platform's in the app's points)
 animation::ops::AnimationOp::Adjust.factor                       # an affine multiplier of a generic animated value
 animation::ops::AnimationOp::Adjust.offset                       # a generic animated value (any prop: opacity, a color channel, a length)
 animation::motion::Keyframe.offset                               # progress through an iteration (0..1, as easing coordinates)
@@ -46,6 +47,7 @@ animation::ops::AnimationOp::CreateInterpolate.input_range       # interpolation
 animation::ops::AnimationOp::CreateValue.value                   # a generic animated value (any prop: opacity, a color channel, a length)
 animation::ops::AnimationOp::Set.value                           # a generic animated value (any prop: opacity, a color channel, a length)
 animation::ops::AnimationOp::SetOffset.offset                    # a generic animated value (any prop: opacity, a color channel, a length)
+animation::ops::AnimationOp::SetInputScale.scale                 # a UI scale factor
 animation::ops::AnimatedPropValue::Number.0                          # a native component's animated prop, whatever the component makes of it
 animation::ops::Composite::Delay.0                               # time
 animation::ops::Curve::Back.0                                    # an easing curve parameter
@@ -114,15 +116,19 @@ canvas::tiles::TileCache::set_pixel_ratio(pixel_ratio)           # a pixel densi
 canvas::tiles::visible_tiles(pan)                                # a pan read from recorded slots (generic numbers, the view's points)
 canvas::tiles::visible_tiles(pixel_ratio)                        # a pixel density (device pixels per point)
 canvas::tiles::visible_tiles(zoom)                               # a zoom factor (a scale, a recorded slot)
+gpu::web::WebGpuViews::set_size(scale)                           # pixels per point, a ratio
 keyboard::KeyEvent.timestamp                                     # time
 ops::CoalescedSample.pressure                                    # a pressure, 0..1 as the DOM PointerEvent's
 ops::CoalescedSample.tilt_x                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.tilt_y                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.timestamp                                   # time
 ops::Command::RenderCanvas.scale                                 # pixels per point, a ratio
-core::Core::scroll_listener ->                                   # time and a zoom scale factor (the offset and sizes it gives are typed)
-core::Core::set_font_scale(scale)                                # a font scale factor
-core::Core::set_zoom(scale)                                      # a zoom scale factor
+core::viewport::Core::scroll_listener ->                         # time and a zoom scale factor (the sizes it gives are typed)
+core::config::Core::set_font_scale(scale)                        # a font scale factor
+core::viewport::Core::set_zoom(scale)                            # a zoom scale factor
+core::ui_scale::Core::set_ui_scale(scale)                        # a UI scale factor
+core::ui_scale::Core::ui_scale ->                                # a UI scale factor
+core::ui_scale::EventPayload::unscale(scale)                     # a UI scale factor
 css::Color::with_alpha(factor)                                   # an opacity factor
 desktop::menu_icon::fade(opacity)                                # an opacity factor
 desktop::menu_icon::want(scale)                                  # device pixels per point, a ratio
@@ -235,6 +241,7 @@ ops::ScrollProp::EventThrottle.0                                 # time
 ops::ScrollProp::MaxZoom.0                                       # a zoom scale factor
 ops::ScrollProp::MinZoom.0                                       # a zoom scale factor
 ops::ScrollProp::Zoom.0                                          # a zoom scale factor
+ops::SharedResize::scale_to ->                                   # a scale factor of a shared element's content (with its offset in points)
 ops::TouchEvent.timestamp                                        # time
 ops::TouchPoint.pressure                                         # a pressure, 0..1 as the DOM PointerEvent's
 ops::TouchPoint.tilt_x                                           # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
@@ -251,6 +258,11 @@ platform::HostEnvironment.font_scale                             # a font scale 
 platform::PerfStats.fps                                          # a frame rate (frames per second)
 platform::PerfStats.refresh_rate                                 # a refresh rate (Hz)
 platform::PerfStats::new(fps)                                    # a frame rate (frames per second)
+platform::Environment.ui_scale                                   # a UI scale factor
+platform::HostEnvironment.ui_scale                               # a UI scale factor
+platform::UI_SCALE_RANGE                                         # UI scale factors
+platform::clamp_ui_scale ->                                      # a UI scale factor
+platform::clamp_ui_scale(scale)                                  # a UI scale factor
 props::AccessibilityValue.max                                    # an app-defined value
 props::AccessibilityValue.min                                    # an app-defined value
 props::AccessibilityValue.now                                    # an app-defined value
@@ -265,6 +277,8 @@ props::LayoutTransition.duration_ms                              # time
 props::LayoutTransition::new(duration_ms)                        # time
 props::LayoutTransition::run_ms ->                               # time
 props::ViewProps.long_press_delay                                # time
+scroll::EdgeFade.strength                                        # a fade strength, 0..1
+scroll::EdgeFade::edge_opacity ->                                # an opacity, 0..1
 scroll::KeyMove::Pages.0                                         # a number of viewports
 scroll::KeyMove::sign ->                                         # a direction, -1 or 1
 scroll::Live.alpha                                               # an opacity, 0..1
@@ -276,9 +290,11 @@ scroll::drag_end(vx)                                             # a velocity, p
 scroll::drag_end(vy)                                             # a velocity, points per second
 scroll::ease_out ->                                              # easing curve coordinates (unit square)
 scroll::ease_out(t)                                              # easing curve coordinates (unit square)
+scroll::fading_edge_strength ->                                  # a fade strength, 0..1
 scroll::deadline ->                                              # time
 scroll::deadline(now)                                            # time
 scroll::frame(now)                                               # time
+scroll::handoff::Handoff::release(velocity)                      # a velocity, points per ms
 scroll::pinch(scale)                                             # a zoom scale factor (of the zoom the pinch began at)
 scroll::indicator_alpha ->                                       # an opacity, 0..1
 scroll::indicator_alpha(since)                                   # time
@@ -305,6 +321,9 @@ ops::WheelDelta::xy ->                                           # a delta in it
 shader::NavShaderSpec.duration                                   # time (milliseconds, as JS gives it)
 shader::builtins(scale)                                          # pixels per point, a ratio
 shader::builtins(time)                                           # time
+shader::ShaderLayer.frame_rate                                   # a frame rate (Hz)
+shader::ShaderLayer::with_frame_rate(hz)                         # a frame rate (Hz)
+ops::Prop::ShaderFrameRate.0                                     # a frame rate (Hz)
 shader::ShaderLayer.render_scale                                 # a fraction of the device's pixels per point, a ratio
 shader::ShaderLayer::with_render_scale(scale)                    # a fraction of the device's pixels per point, a ratio
 ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
@@ -327,6 +346,29 @@ style::StyleDecl::Transform.1                                    # a transform o
 style::StyleDecl::SetTransform.1                                 # transform operands (any of their kinds' units)
 style::Style::set_transform(steps)                               # transform operands (any of their kinds' units)
 style::StyleValue::Number.0                                      # a generic number (a JS value, a recorded slot)
+style::SkipInk.top                                               # a backend underline helper (doc-hidden): a y in the backend's drawing coordinates, down from the baseline
+style::SkipInk.bottom                                            # a backend underline helper (doc-hidden): a y in the backend's drawing coordinates, down from the baseline
+style::SkipInk.pad                                               # a backend underline helper (doc-hidden): a width in the backend's drawing coordinates
+style::SkipInk::PAD_EM                                           # a backend underline helper (doc-hidden): ems of the glyphs' font size
+style::SkipInk::band(top)                                        # a backend underline helper (doc-hidden): a y in the backend's drawing coordinates, down from the baseline
+style::SkipInk::band(thickness)                                  # a backend underline helper (doc-hidden): a line thickness in the backend's drawing coordinates
+style::SkipInk::band(size)                                       # a backend underline helper (doc-hidden): the font size in the backend's drawing coordinates
+style::SkipInk::segment(x0)                                      # a backend underline helper (doc-hidden): glyph outline coordinates as the backend reads them
+style::SkipInk::segment(y0)                                      # a backend underline helper (doc-hidden): glyph outline coordinates as the backend reads them
+style::SkipInk::segment(x1)                                      # a backend underline helper (doc-hidden): glyph outline coordinates as the backend reads them
+style::SkipInk::segment(y1)                                      # a backend underline helper (doc-hidden): glyph outline coordinates as the backend reads them
+style::SkipInk::segment ->                                       # a backend underline helper (doc-hidden): x in the backend's drawing coordinates
+style::SkipInk::draws_over(advance)                              # a backend underline helper (doc-hidden): a glyph advance in the backend's drawing coordinates
+style::SkipInk::draws_over(size)                                 # a backend underline helper (doc-hidden): the font size in the backend's drawing coordinates
+style::SkipInk::push(gaps)                                       # a backend underline helper (doc-hidden): x spans in the backend's drawing coordinates
+style::SkipInk::push(span)                                       # a backend underline helper (doc-hidden): an x span in the backend's drawing coordinates
+style::SkipInk::pieces(left)                                     # a backend underline helper (doc-hidden): an x in the backend's drawing coordinates
+style::SkipInk::pieces(right)                                    # a backend underline helper (doc-hidden): an x in the backend's drawing coordinates
+style::SkipInk::pieces(gaps)                                     # a backend underline helper (doc-hidden): x spans in the backend's drawing coordinates
+style::SkipInk::pieces ->                                        # a backend underline helper (doc-hidden): x spans in the backend's drawing coordinates
+style::TextDecoration::auto_underline(size)                      # a backend underline helper (doc-hidden): the font size in the backend's drawing coordinates
+style::TextDecoration::auto_underline(thickness)                 # a backend underline helper (doc-hidden): a line thickness in the backend's drawing coordinates
+style::TextDecoration::auto_underline ->                         # a backend underline helper (doc-hidden): a y down from the baseline and a thickness, in the backend's drawing coordinates
 style::TextStyle.letter_spacing_em                               # a multiple of the font size (em)
 style::TextStyle.text_indent_em                                  # a multiple of the font size (em)
 style::TextStyle.font_size_em                                    # a multiple of the inherited font size (em)
@@ -345,6 +387,7 @@ transform::Transform::push(value)                                # a transform o
 transform::TransformKind::identity ->                            # a transform operand (any of its kinds' units)
 transform::TransformOp.value                                     # a transform operand (any of its kinds' units)
 transition::Extra.scale                                          # a scale factor
+transition::Live::content_scale ->                               # a scale factor of a shared element's content (with its offset in points)
 transition::Live::opacity ->                                     # an opacity factor
 transition::Live::deadline ->                                    # time
 transition::Live::deadline(now)                                  # time
@@ -431,6 +474,7 @@ element::audio::Sound::play(rate)                                     # a playba
 element::audio::Sound::play(volume)                                   # audio volume, 0..1
 element::builder::Image::fade_duration(ms)                            # time
 element::builder::Interactive::long_press_delay(ms)                   # time
+element::builder::ListElement::load_more_at_start_threshold(viewports) # in viewport lengths (a ratio)
 element::builder::Text::max_font_size_multiplier(multiplier)          # a font scale factor
 element::builder::Text::shrink_to_fit(min_scale)                      # a font scale factor
 element::element_ref::ElementRef::capture_frame(time)                 # time
@@ -454,6 +498,7 @@ element::host::Painter::miter_limit(limit)                            # a ratio 
 element::host::Scroll::zoom(scale)                                    # a zoom scale factor
 element::host::Scroll::zoom_range(max)                                # a zoom scale factor
 element::host::Scroll::zoom_range(min)                                # a zoom scale factor
+element::host::ShaderView::frame_rate(hz)                             # a frame rate (Hz)
 element::host::ShaderView::render_scale(scale)                        # a fraction of the device's pixels per point, a ratio
 element::host::Video::progress_interval(ms)                           # time
 element::host::Video::rate(rate)                                      # a playback rate multiplier

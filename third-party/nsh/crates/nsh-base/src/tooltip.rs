@@ -143,13 +143,23 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
     // it shows in its look at once, without its entrance, as it skips its
     // delay (#4824).
     let at_once = stored(false);
+    // Turning disabled closes an uncontrolled tooltip (so re-enabling later
+    // does not reopen it) and clears any pending instant-entrance flag.
+    effect(move || {
+        if props.disabled.get() {
+            untracked(|| {
+                open.reset_own();
+                at_once.replace(false);
+            });
+        }
+    });
     let change = move |next: bool, why: HintReason| {
         let reason = match why {
             HintReason::Focus => OpenChangeReason::Focus,
             HintReason::Escape => OpenChangeReason::Cancel,
             _ => OpenChangeReason::Hover,
         };
-        if next && (props.disabled.get_untracked() || endless()) {
+        if props.disabled.get_untracked() || (next && endless()) {
             at_once.replace(false);
             return;
         }
@@ -172,6 +182,7 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
             starting_style: props.starting_style,
             ending_class: props.ending_class,
             ending_style: props.ending_style,
+            platform: None,
         },
         at_once,
     );

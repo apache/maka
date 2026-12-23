@@ -30,6 +30,9 @@ struct MakaActivity: ActivityAttributes {
         var waiting: Int
         var observedAt: Date
         var finished: Bool
+        var offlineWaiting: Bool?
+        var hasWaiting: Bool { waiting > 0 || offlineWaiting == true }
+        var historicalOnly: Bool { offlineWaiting == true && running + waiting == 0 }
     }
 }
 
@@ -39,7 +42,7 @@ enum MiniValue: Equatable {
 
     init(state: MakaActivity.ContentState, fresh: Bool) {
         if state.finished { self = .finished }
-        else if !fresh { self = .stale }
+        else if !fresh || state.historicalOnly { self = .stale }
         else if state.waiting > 0 { self = .waiting(state.waiting) }
         else { self = .running(state.running) }
     }
@@ -84,10 +87,11 @@ enum ActivityMessage: Identifiable, Equatable {
 @available(iOS 16.1, *)
 func activityMessages(state: MakaActivity.ContentState, stale: Bool, historicalWaiting: Bool) -> [ActivityMessage] {
     if state.finished { return [.finished] }
-    if historicalWaiting { return [.staleWaiting] }
+    if historicalWaiting || state.historicalOnly || (stale && state.hasWaiting) { return [.staleWaiting] }
     if stale { return [.stale] }
     var messages: [ActivityMessage] = []
     if state.waiting > 0 { messages.append(.waiting(state.waiting)) }
+    else if state.offlineWaiting == true { messages.append(.staleWaiting) }
     if state.running > 0 { messages.append(.running(state.running)) }
     return messages.isEmpty ? [.finished] : messages
 }

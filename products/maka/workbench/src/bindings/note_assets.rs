@@ -622,7 +622,7 @@ pub(super) async fn export_note_document(
     suggested_title: String,
     html: String,
 ) -> Result<Value, String> {
-    use nsh_core::file_dialog::{FileFilter, SaveDialog};
+    use nsh_core::file_dialog::{FileDialog, FileFilter};
     use std::ffi::OsString;
     use std::time::Duration;
 
@@ -635,12 +635,11 @@ pub(super) async fn export_note_document(
         "HTML Document"
     };
 
-    let chosen = nsh_core::element::pick_save_path(
-        SaveDialog::new()
-            .file_name(format!("{stem}.{ext}"))
-            .filter(FileFilter::new(filter_name, [ext])),
-    )
-    .await?;
+    let chosen = FileDialog::new()
+        .file_name(format!("{stem}.{ext}"))
+        .filter(FileFilter::new(filter_name, [ext]))
+        .save_file()
+        .await?;
 
     let Some(target_path) = chosen else {
         return Ok(json!({ "saved": false }));

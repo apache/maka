@@ -26,7 +26,7 @@ import UIKit
 final class ActivityManager {
     static let shared = ActivityManager()
     private var previous: Task<Void, Never>?
-    private var expiry: Task<Void, Never>?
+    private var inheritedWaiting: Bool?
 
     @discardableResult
     private func enqueue(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
@@ -39,26 +39,25 @@ final class ActivityManager {
     }
 
     @discardableResult
-    func update(running: Int, waiting: Int, observedAt: Date, partial: Bool = false) -> Task<Void, Never> {
+    func update(running: Int, waiting: Int, observedAt: Date, partial: Bool = false, offlineWaiting: Bool = false) -> Task<Void, Never> {
         enqueue {
             let activities = Activity<MakaActivity>.activities
             guard running >= 0, waiting >= 0, observedAt <= Date() else { return }
-            if activities.contains(where: { Self.state($0).observedAt > observedAt }) { return }
-            if partial && activities.contains(where: { Self.state($0).waiting > 0 }) { return }
+            // A later aggregate may include a slower host with an earlier observation.
+            guard observedAt.addingTimeInterval(MakaActivity.freshness) > Date() else { return }
             guard Self.hasExtension(), ActivityAuthorizationInfo().areActivitiesEnabled else {
-                self.expiry?.cancel()
+                self.inheritedWaiting = nil
                 await Self.end(activities)
-                return
-            }
-            guard observedAt.addingTimeInterval(MakaActivity.freshness) > Date() else {
-                await Self.end(activities.filter { !Self.state($0).finished && Self.state($0).waiting == 0 })
                 return
             }
             let finished = activities.filter { Self.state($0).finished }
             let active = activities.filter { !Self.state($0).finished }
-            if running + waiting == 0 {
-                self.expiry?.cancel()
-                if UIApplication.shared.applicationState == .background {
+            // After relaunch the catalog has not yet identified the old waiting hosts.
+            let inherited = partial && (self.inheritedWaiting ?? active.contains { Self.state($0).hasWaiting })
+            self.inheritedWaiting = inherited
+            let historical = inherited || offlineWaiting
+            if running + waiting == 0 && !historical {
+                if !partial && UIApplication.shared.applicationState == .background {
                     if finished.isEmpty, let activity = active.first {
                         let state = MakaActivity.ContentState(running: 0, waiting: 0, observedAt: observedAt, finished: true)
                         if #available(iOS 16.2, *) {
@@ -76,8 +75,7 @@ final class ActivityManager {
                 return
             }
             await Self.end(finished)
-            self.scheduleExpiry(observedAt)
-            let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observedAt, finished: false)
+            let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observedAt, finished: false, offlineWaiting: historical)
             let activity = active.first
             await Self.end(Array(active.dropFirst()))
             if #available(iOS 16.2, *) {
@@ -100,7 +98,7 @@ final class ActivityManager {
     @discardableResult
     func end() -> Task<Void, Never> {
         enqueue {
-            self.expiry?.cancel()
+            self.inheritedWaiting = nil
             await Self.end(Activity<MakaActivity>.activities)
         }
     }
@@ -110,28 +108,9 @@ final class ActivityManager {
         enqueue {
             let activities = Activity<MakaActivity>.activities
             let expired = activities.filter {
-                !Self.hasExtension() || Self.state($0).finished || (Self.state($0).waiting == 0 && Self.state($0).observedAt.addingTimeInterval(MakaActivity.freshness) <= Date())
+                !Self.hasExtension() || Self.state($0).finished || (!Self.state($0).hasWaiting && Self.state($0).observedAt.addingTimeInterval(MakaActivity.freshness) <= Date())
             }
             await Self.end(expired)
-            if Self.hasExtension(), let current = activities.first(where: { !Self.state($0).finished && Self.state($0).observedAt.addingTimeInterval(MakaActivity.freshness) > Date() }) {
-                self.scheduleExpiry(Self.state(current).observedAt)
-            }
-        }
-    }
-
-    private func scheduleExpiry(_ observedAt: Date) {
-        expiry?.cancel()
-        expiry = Task {
-            let delay = max(0, observedAt.addingTimeInterval(MakaActivity.freshness).timeIntervalSinceNow)
-            do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
-            catch is CancellationError { return }
-            catch { NSLog("Live Activity expiry timer failed: %@", String(describing: error)); return }
-            enqueue {
-                let expired = Activity<MakaActivity>.activities.filter {
-                    !Self.state($0).finished && Self.state($0).waiting == 0 && Self.state($0).observedAt <= observedAt && Self.state($0).observedAt.addingTimeInterval(MakaActivity.freshness) <= Date()
-                }
-                await Self.end(expired)
-            }
         }
     }
 
@@ -163,10 +142,10 @@ final class ActivityManager {
 }
 
 @_cdecl("maka_live_activity_update")
-public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observedAt: Double, _ partial: Bool) {
+public func makaLiveActivityUpdate(_ running: Int32, _ waiting: Int32, _ observedAt: Double, _ partial: Bool, _ offlineWaiting: Bool) {
     guard #available(iOS 16.1, *) else { return }
     Task { @MainActor in
-        ActivityManager.shared.update(running: Int(running), waiting: Int(waiting), observedAt: Date(timeIntervalSince1970: observedAt), partial: partial)
+        ActivityManager.shared.update(running: Int(running), waiting: Int(waiting), observedAt: Date(timeIntervalSince1970: observedAt), partial: partial, offlineWaiting: offlineWaiting)
     }
 }
 

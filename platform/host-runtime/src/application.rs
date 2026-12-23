@@ -37,10 +37,10 @@ pub use caller::Caller;
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
-    DynamicImportsSnapshot, NativeContext, NativePersistence, NativeRequest, NativeServices,
-    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, RootStream, RootStreamHandler,
-    RootStreamIo, RootStreamPeer, RootStreamRegistration, RootStreamRegistry, SelectedNativeMethod,
-    SettlingTarget,
+    DynamicImportsSnapshot, ModelShareExecutionGuard, ModelShareLease, NativeContext,
+    NativePersistence, NativeRequest, NativeServices, PeerRootSummary, RootCallError,
+    RootIngressGrant, RootRouter, RootStream, RootStreamHandler, RootStreamIo, RootStreamPeer,
+    RootStreamRegistration, RootStreamRegistry, SelectedNativeMethod, SettlingTarget, ShareTarget,
 };
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,

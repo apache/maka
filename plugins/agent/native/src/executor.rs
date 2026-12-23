@@ -128,10 +128,11 @@ impl Executors {
         }
     }
 
-    pub fn capture(
+    pub fn capture_with_router(
         context: &NativeContext,
         selected: &[ServiceExecutor],
         external: Option<&maka_agent_api::executor::ExternalConfiguration>,
+        root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     ) -> Result<Self, String> {
         let mut result = BTreeMap::new();
         for selection in selected {
@@ -209,7 +210,7 @@ impl Executors {
         }
         Ok(Self {
             backends: result,
-            root_router: context.root_router(),
+            root_router,
             package_id: context.package().id.clone(),
             activation: context.activation().epoch().to_string(),
         })

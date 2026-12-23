@@ -130,7 +130,11 @@ export async function compileCli({
     'maka-python-runtime',
   ];
   if (headless) args.push('--no-default-features', '--bin', 'maka', '--bin', 'maka-python-worker');
-  else if (!isRelease && triple === host)
+  else if (desktop && isRelease) {
+    args.push('--bin', 'maka', '--bin', 'maka-desktop-shell', '--bin', 'maka-python-worker');
+    if (triple.includes('-apple-darwin')) args.push('--bin', 'maka-host-shell');
+    if (triple.includes('-windows-')) args.push('--bin', 'maka-service');
+  } else if (!isRelease && triple === host)
     args.push(...developmentFeatures(env, platform, releaseName));
   if (profile) args.push('--profile', profile);
   else if (release) args.push('--release');
@@ -192,9 +196,20 @@ const desktopApp = {
   name: 'Maka',
   extra: [
     [
-      'NSMicrophoneUsageDescription',
-      'Maka uses the microphone to transcribe speech into your message draft.',
+      'CFBundleURLTypes',
+      [
+        {
+          CFBundleURLName: 'org.apache.maka.room-invite',
+          CFBundleTypeRole: 'Editor',
+          CFBundleURLSchemes: ['maka'],
+        },
+      ],
     ],
+    [
+      'NSMicrophoneUsageDescription',
+      'Maka uses the microphone for dictation and to share your voice when you turn on your microphone in a room.',
+    ],
+    ['NSCameraUsageDescription', 'Maka shares your video when you turn on your camera in a room.'],
     // macOS ATS treats `*.localhost` (e.g. local plugin sandboxes) outside
     // `NSAllowsLocalNetworking`; allow web content and loopback subdomains
     // without loosening native `URLSession` TLS on public hosts.
@@ -324,7 +339,7 @@ export async function signDesktopBundle(
     const jit = join(signingFiles, 'jit.plist');
     const desktop = join(signingFiles, 'desktop.plist');
     await writeFile(jit, jitEntitlementsPlist());
-    await writeFile(desktop, jitEntitlementsPlist({ microphone: true }));
+    await writeFile(desktop, jitEntitlementsPlist({ media: true }));
     for (const name of executables) {
       const target = join(contents, 'MacOS', name);
       signMachO(target, `${app.id}.${name}`, {
@@ -344,8 +359,11 @@ export async function signDesktopBundle(
         input: signed,
         encoding: 'utf8',
       });
-      if (JSON.parse(json)['com.apple.security.device.audio-input'] !== true) {
-        throw new Error('Signed desktop shell requires audio input');
+      const rights = JSON.parse(json);
+      for (const device of ['audio-input', 'camera']) {
+        if (rights[`com.apple.security.device.${device}`] !== true) {
+          throw new Error(`Signed desktop shell requires ${device}`);
+        }
       }
     }
   } finally {
@@ -423,7 +441,7 @@ export function resolveCodesignIdentity({
   }
 }
 
-function jitEntitlementsPlist({ microphone = false } = {}) {
+function jitEntitlementsPlist({ media = false } = {}) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -431,7 +449,14 @@ function jitEntitlementsPlist({ microphone = false } = {}) {
     '<dict>',
     '  <key>com.apple.security.cs.allow-jit</key>',
     '  <true/>',
-    ...(microphone ? ['  <key>com.apple.security.device.audio-input</key>', '  <true/>'] : []),
+    ...(media
+      ? [
+          '  <key>com.apple.security.device.audio-input</key>',
+          '  <true/>',
+          '  <key>com.apple.security.device.camera</key>',
+          '  <true/>',
+        ]
+      : []),
     '</dict>',
     '</plist>',
     '',
@@ -501,7 +526,14 @@ function infoPlist({
   const plistValue = (value, indent) => {
     if (typeof value === 'boolean') return `${indent}<${value}/>`;
     if (typeof value === 'string') return `${indent}<string>${escape(value)}</string>`;
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if (Array.isArray(value)) {
+      return [
+        `${indent}<array>`,
+        ...value.map((item) => plistValue(item, `${indent}  `)),
+        `${indent}</array>`,
+      ].join('\n');
+    }
+    if (value && typeof value === 'object') {
       return [
         `${indent}<dict>`,
         ...Object.entries(value).map(([k, v]) => plistEntry(k, v, `${indent}  `)),
@@ -530,10 +562,7 @@ function infoPlist({
       ['CFBundleVersion', build],
       ['LSMinimumSystemVersion', '11.0'],
     ].map(([key, value]) => `  <key>${key}</key>\n  <string>${escape(value)}</string>`),
-    '  <key>CFBundleLocalizations</key>',
-    '  <array>',
-    ...localizations.map((locale) => `    <string>${escape(locale)}</string>`),
-    '  </array>',
+    plistEntry('CFBundleLocalizations', localizations, '  '),
     '  <key>NSHighResolutionCapable</key>',
     '  <true/>',
     ...extra.map(([key, value]) => plistEntry(key, value, '  ')),

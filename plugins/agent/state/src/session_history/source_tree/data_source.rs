@@ -137,6 +137,8 @@ impl HistoryDataSource {
         &self,
         run: RunId,
         turn: &str,
+        include_bot_metadata: bool,
+        include_thinking: bool,
     ) -> Result<Option<CompletedWork>, StoreError> {
         match self {
             Self::Live { history, cut } => {
@@ -146,6 +148,8 @@ impl HistoryDataSource {
                         cut: cut.clone(),
                         run,
                         turn: turn.to_owned(),
+                        include_bot_metadata,
+                        include_thinking,
                     })
                     .await
             }

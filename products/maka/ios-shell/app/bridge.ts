@@ -93,7 +93,6 @@ export interface HostStateSnapshot {
   } | null;
   hosts: SavedHostItem[];
   connections: Record<string, HostConnectionState>;
-  pendingPairUri?: string;
 }
 
 export interface InvalidName {
@@ -106,6 +105,7 @@ type NameEditOutcome = { kind: 'saved'; snapshot: HostStateSnapshot } | InvalidN
 
 export interface BootstrapSnapshot extends HostStateSnapshot {
   liveActivityAvailable?: boolean;
+  pendingUri?: string;
 }
 
 export interface ParsedTicketInfo {
@@ -213,7 +213,14 @@ export function takeSessionHead() {
 }
 
 export type LiveActivityInput =
-  | { kind: 'update'; running: number; waiting: number; observedAt: number; partial: boolean }
+  | {
+      kind: 'update';
+      running: number;
+      waiting: number;
+      observedAt: number;
+      partial: boolean;
+      offlineWaiting: boolean;
+    }
   | { kind: 'reconcile' | 'clear' };
 
 export function liveActivity(input: LiveActivityInput): Promise<void> {
@@ -514,20 +521,6 @@ export function onHostState(listener: (state: HostStateSnapshot) => void): () =>
   });
 }
 
-export interface OperationRecovery {
-  rootId: string;
-  session: string;
-  settled: number;
-  pending: number;
-  error?: string;
-}
-
-export function onOperationRecovery(listener: (status: OperationRecovery) => void): () => void {
-  return host.on('ios.operationRecovery', (data) => {
-    if (data && typeof data === 'object') listener(data as unknown as OperationRecovery);
-  });
-}
-
 type RecoveredSend = { rootId: string; sessionId: string; operationId: string } & (
   | { value: AgentSendResult }
   | { rejected: string }
@@ -715,3 +708,19 @@ export const readMirror = (
   host.call('ios.readMirror', { generation, request }, { timeout: 0 }) as Promise<
     import('../../../../plugins/shared/makaServer').MirrorReply
   >;
+
+export const registerSpaceWebAssets = (
+  spaceId: string,
+  entryPath: string,
+  files: Record<string, string>,
+) =>
+  host.call(
+    'ios.registerSpaceWebAssets',
+    { spaceId, entryPath, files },
+    { timeout: 0 },
+  ) as Promise<{ ok: boolean; mountId: string }>;
+
+export const unregisterSpaceWebAssets = (mountId: string) =>
+  host.call('ios.unregisterSpaceWebAssets', { mountId }, { timeout: 0 }) as Promise<{
+    ok: boolean;
+  }>;

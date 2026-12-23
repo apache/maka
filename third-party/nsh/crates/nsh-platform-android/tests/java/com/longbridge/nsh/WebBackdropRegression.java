@@ -56,9 +56,9 @@ public final class WebBackdropRegression extends Instrumentation {
             require(contrast() < 8, "the overlay must still blur its backdrop");
 
             // Two backdrops share the page's layer. Releasing one must not disable the other.
-            onMain(() -> host.second.decor.setBackdrop(host.second, 20 * host.density));
+            onMain(() -> host.second.decor.setBlur(host.second, 20 * host.density));
             afterFrame();
-            onMain(() -> host.first.decor.setBackdrop(host.first, 0));
+            onMain(() -> host.first.decor.setBlur(host.first, 0));
             assertLayer(View.LAYER_TYPE_HARDWARE);
             assertPainted();
             onMain(() -> host.second.setVisibility(View.GONE));
@@ -93,7 +93,7 @@ public final class WebBackdropRegression extends Instrumentation {
             } else {
                 result.putString("renderer", "No separate WebView renderer to terminate on this device");
             }
-            onMain(() -> host.second.decor.setBackdrop(host.second, 0));
+            onMain(() -> host.second.decor.setBlur(host.second, 0));
             assertLayer(View.LAYER_TYPE_NONE);
             assertPainted();
             result.putString("stream", "WebBackdropRegression: PASS (pixels, blur, shared layer lifetime)\n");
@@ -212,7 +212,7 @@ public final class WebBackdropRegression extends Instrumentation {
             box.configure(new Object[]{2, html, "https://blur.test/"}, null, null, null, true, true, false, false, null, null);
             first = overlay(6, 36);
             second = overlay(8, 120);
-            if (getIntent().getBooleanExtra("blur", false)) first.decor.setBackdrop(first, 20 * density);
+            if (getIntent().getBooleanExtra("blur", false)) first.decor.setBlur(first, 20 * density);
             counter = new TextView(this);
             counter.setTextSize(16);
             counter.setGravity(Gravity.CENTER);
@@ -236,8 +236,8 @@ public final class WebBackdropRegression extends Instrumentation {
         }
 
         @Override protected void onDestroy() {
-            if (first != null) first.decor.setBackdrop(first, 0);
-            if (second != null) second.decor.setBackdrop(second, 0);
+            if (first != null) first.decor.setBlur(first, 0);
+            if (second != null) second.decor.setBlur(second, 0);
             if (box != null) box.destroy();
             if (owner != null) owner.destroy();
             super.onDestroy();

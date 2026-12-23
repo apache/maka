@@ -26,7 +26,7 @@
   "account.empty": "尚未配置任何飞书 / Lark 机器人。",
   "account.enableButton": "启用",
   "account.labelInput": "账号名称",
-  "account.labelPlaceholder": "可选备注名（例如：研发助手机器人）",
+  "account.labelPlaceholder": "可选备注名（例如：研发 Agent）",
   "account.noInstallation": "当前 Host 没有可用的机器人实例。",
   "account.removeButton": "移除",
   "account.saveChangesButton": "保存修改",

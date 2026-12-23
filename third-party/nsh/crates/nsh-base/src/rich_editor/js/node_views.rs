@@ -93,7 +93,7 @@ impl Entry {
     }
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The node views of the editors made on this thread, by number
     /// (`None` once their editor went).
     static ENTRIES: RefCell<Vec<Option<Rc<Entry>>>> = const { RefCell::new(Vec::new()) };

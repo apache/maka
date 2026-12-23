@@ -188,6 +188,17 @@ jobs:
           done
           run examples/gallery/tests/environment.test.tsx --filter appearance
 
+      # The same host with its windows cloaked: input, menus, the system's
+      # dialogs and screenshots work as in shown windows.
+      - name: Run tests in Win32 windows off the screen
+        shell: bash
+        run: |
+          run() { ./target/debug/nsh test "$@" --target windows --headless; }
+          run examples/counter
+          for file in context-menu hover keymap-defaults navigation storage; do
+            run "examples/gallery/tests/$file.test.tsx"
+          done
+
   # The release runner on x86_64-pc-windows-gnullvm (#1644): linked again by
   # `nsh package` from its link kit with only the parts an app imports, with
   # rust-lld and the mingw-w64 runtime alone (no Visual Studio). Builds it,

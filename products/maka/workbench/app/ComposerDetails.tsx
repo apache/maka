@@ -23,23 +23,17 @@ import {
   effect,
   inputAction,
   platform,
-  Scroll,
   signal,
   Text,
-  untracked,
   View,
   windowSize,
 } from 'nsh';
 import {
-  BotChoiceCard,
-  type BotChoiceDismissHandler,
-  type BotChoiceSubmitHandler,
-} from './BotChoiceCard';
-import {
-  deriveBotActionQueue,
-  hasNewBotActionQueueItems,
+  deriveBotChoiceViewportStrip,
+  resolveBotChoiceStripStepTarget,
+  type BotChoiceViewportStripState,
+  type BotChoiceVisibilitySnapshot,
   type BotOpenChoiceLike,
-  type WaitingBotWorkerLike,
 } from './botChoicesCore';
 import type {
   ComposerSession,
@@ -57,10 +51,15 @@ import {
   Button,
   C,
   captionTextStyle,
+  controlDisabledStyle,
   controlStyle,
   fontWeights,
+  isTouchIdiom,
   lineWidth,
+  PILL,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
   stateLayer,
   textTooltip,
@@ -91,7 +90,7 @@ export function ComposerDetails(props: {
   const goal = () => session.goal?.view()?.current;
   const goalPendingBusy = delayed(() => !!goal()?.pending, LOADING_DELAY_MS);
   const sendsBusy = delayed(() => session.sends().some((item) => item.busy), LOADING_DELAY_MS);
-  const renderGoal = session.goal ? createGoalContent({ goal: session.goal }) : null;
+  const renderGoal = session.goal ? createGoalContent({ goal: session.goal }).render : null;
   const todo = createChecklist(session.checklist, height, session.sessionId);
   const messages = createMessagesDock(session, height);
 
@@ -408,203 +407,148 @@ export function ComposerDetails(props: {
   );
 }
 
-export function BotActionQueueShelf<W extends WaitingBotWorkerLike>(props: {
-  sessionId(): string | null;
+export interface BotChoiceViewportStripProps {
   openChoices(): readonly BotOpenChoiceLike[];
-  waitingWorkers(): readonly W[];
-  onSubmitChoice?: BotChoiceSubmitHandler;
-  onDismissChoice?: BotChoiceDismissHandler;
-  onOpenWorker?(worker: W): void;
-}) {
-  const queue = computed(() => deriveBotActionQueue(props.openChoices(), props.waitingWorkers()));
-  const expanded = signal(true);
-  let knownKeys = new Set<string>();
+  visibility(): BotChoiceVisibilitySnapshot | null;
+  lastFocusedKey?(): string | null;
+  onJumpChoice(choice: BotOpenChoiceLike): void;
+  strip?(): BotChoiceViewportStripState;
+}
 
-  effect(() => {
-    const current = queue();
-    if (current.isEmpty) {
-      knownKeys = new Set();
-      return;
+export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
+  const strip = computed(() => {
+    if (props.strip) return props.strip();
+    const snapshot = props.visibility();
+    if (!snapshot) {
+      return deriveBotChoiceViewportStrip([], {
+        inChatView: true,
+        loadedEntryKeys: new Set(),
+        visibleRowKeys: new Set(),
+      });
     }
-    if (hasNewBotActionQueueItems(knownKeys, current.itemKeys)) {
-      expanded.set(true);
-    }
-    knownKeys = new Set(current.itemKeys);
+    return deriveBotChoiceViewportStrip(
+      props.openChoices(),
+      snapshot,
+      props.lastFocusedKey?.() ?? null,
+    );
   });
 
-  const toggleExpanded = () => {
-    expanded.set(!untracked(expanded));
+  const isTerminal = () => platform.idiom === 'terminal';
+  const isTouch = () => !isTerminal() && isTouchIdiom();
+  const canStep = () => strip().openCount > 1;
+  const controlSize = () => (isTerminal() ? 16 : 22);
+  const arrowWidth = () => (isTerminal() ? 16 : isTouch() ? 36 : 22);
+  const pillLabel = () => tr('botChoice.pillCount', { count: strip().openCount });
+  const pendingCountLabel = () => tr('botChoice.pendingCount', { count: strip().openCount });
+  const jumpActive = () => {
+    const target = strip().activeChoice;
+    if (target) props.onJumpChoice(target);
   };
-  const drawerMaxHeight = () => Math.max(120, Math.min(320, Math.floor(windowSize().height * 0.4)));
-  const countLabel = () => tr('{count} waiting on you', { count: queue().totalCount });
-  const chevronName = () => (expanded() ? 'down' : platform.idiom === 'terminal' ? 'right' : 'up');
-
-  const body = () => (
-    <If when={expanded()}>
-      <Scroll
-        accessibilityLabel={tr('Waiting on you')}
-        style={{
-          maxHeight: drawerMaxHeight(),
-          minHeight: 0,
-          flexShrink: 1,
-          flexGrow: 0,
-          borderBottomWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-          borderTopWidth: platform.idiom === 'terminal' ? lineWidth() : 0,
-          borderColor: C.line,
-        }}
-      >
-        <View
-          style={{
-            paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
-            paddingVertical: platform.idiom === 'terminal' ? 6 : 10,
-            gap: 8,
-          }}
-        >
-          <Each of={queue().openChoices} key={(item) => `${item.sequence}:${item.choices.id}`}>
-            {(item) => (
-              <BotChoiceCard
-                compact
-                sessionId={props.sessionId() ?? undefined}
-                sequence={item().sequence}
-                choices={() => item().choices}
-                onSubmit={props.onSubmitChoice}
-                onDismiss={props.onDismissChoice}
-              />
-            )}
-          </Each>
-          <Each of={queue().waitingWorkers} key={(worker) => worker.id}>
-            {(worker) => (
-              <Button
-                accessibilityLabel={tr('Open waiting task {title}', { title: worker().title })}
-                onPress={() => props.onOpenWorker?.(worker())}
-                style={{
-                  alignSelf: 'stretch',
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 8,
-                  paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
-                  paddingVertical: platform.idiom === 'terminal' ? 4 : 8,
-                  borderRadius: radius(6),
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
-                  backgroundColor: C.card,
-                }}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                activeStyle={{ backgroundColor: stateLayer('press') }}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon name="pause" color={C.warning} />
-                <Text
-                  style={[
-                    {
-                      ...captionTextStyle,
-                      color: C.text,
-                      fontWeight: fontWeights.medium,
-                      flex: 1,
-                      minWidth: 0,
-                    },
-                    { numberOfLines: 1 },
-                  ]}
-                >
-                  {worker().title}
-                </Text>
-                <Icon name="right" color={C.muted} />
-              </Button>
-            )}
-          </Each>
-        </View>
-      </Scroll>
-    </If>
-  );
-
-  const header = () => (
-    <Button
-      accessibilityLabel={countLabel()}
-      accessibilityState={{ expanded: expanded() }}
-      onPress={toggleExpanded}
-      style={{
-        alignSelf: 'stretch',
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
-        paddingVertical: platform.idiom === 'terminal' ? 4 : 7,
-      }}
-      hoverStyle={{ backgroundColor: stateLayer('hover') }}
-      activeStyle={{ backgroundColor: stateLayer('press') }}
-      focusStyle={quietFocusStyle()}
-    >
-      <View
-        style={{
-          minWidth: 18,
-          height: 18,
-          paddingHorizontal: 5,
-          borderRadius: 9,
-          backgroundColor: C.warning,
-          alignItems: 'center',
-          justifyContent: 'center',
-          flexShrink: 0,
-        }}
-      >
-        <Text
-          style={{
-            color: C.onAction,
-            fontSize: 11,
-            fontWeight: fontWeights.semibold,
-            lineHeight: 14,
-          }}
-        >
-          {String(queue().totalCount)}
-        </Text>
-      </View>
-      <Text
-        style={{
-          ...captionTextStyle,
-          color: C.text,
-          fontWeight: fontWeights.semibold,
-          flexShrink: 0,
-        }}
-      >
-        {countLabel()}
-      </Text>
-      <If when={!expanded() && queue().firstSummary.length > 0}>
-        <Text
-          style={[
-            { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
-            { numberOfLines: 1 },
-          ]}
-        >
-          {`· ${queue().firstSummary}`}
-        </Text>
-      </If>
-      <If when={expanded() || queue().firstSummary.length === 0}>
-        <View style={{ flex: 1 }} />
-      </If>
-      <Icon name={chevronName()} color={C.muted} />
-    </Button>
-  );
+  const stepChoice = (direction: -1 | 1) => {
+    if (!canStep()) return;
+    const target = resolveBotChoiceStripStepTarget(
+      strip(),
+      props.openChoices(),
+      props.lastFocusedKey?.() ?? null,
+      direction,
+    );
+    if (target) props.onJumpChoice(target);
+  };
 
   return (
-    <If when={!queue().isEmpty}>
-      <ComposerShelf
-        inset={composerCorner}
-        accessibilityLabel={tr('Waiting on you')}
-        style={
-          platform.idiom === 'terminal'
-            ? undefined
-            : {
-                backgroundColor: C.sheet,
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: radius(12),
-                marginBottom: 8,
-              }
-        }
+    <If when={strip().visible}>
+      <View
+        accessibilityLabel={pillLabel()}
+        style={{
+          height: isTerminal() ? undefined : isTouch() ? 36 : 28,
+          paddingHorizontal: isTerminal() ? 4 : isTouch() ? 0 : 2,
+          paddingVertical: isTerminal() ? 2 : 0,
+          borderRadius: radius(isTerminal() ? 6 : PILL),
+          backgroundColor: C.card,
+          borderWidth: lineWidth(),
+          borderColor: isTerminal() ? C.line : C.lineSoft,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: isTerminal() ? 2 : isTouch() ? 0 : 1,
+          flexShrink: 0,
+        }}
       >
-        {platform.idiom === 'terminal' ? null : body()}
-        {header()}
-        {platform.idiom === 'terminal' ? body() : null}
-      </ComposerShelf>
+        <Button
+          disabled={!canStep()}
+          accessibilityLabel={tr('Previous pending choice')}
+          tooltip={
+            isTerminal() || !canStep()
+              ? undefined
+              : textTooltip(() => tr('Previous pending choice'))
+          }
+          onPress={() => stepChoice(-1)}
+          style={{
+            width: arrowWidth(),
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
+            borderRadius: radius(isTerminal() ? 4 : PILL),
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: canStep() ? 'pointer' : 'default',
+          }}
+          hoverStyle={canStep() ? quietHoverStyle() : undefined}
+          activeStyle={canStep() ? quietActiveStyle() : undefined}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="send" size={12} color={C.secondary} />
+        </Button>
+        <Button
+          accessibilityLabel={pendingCountLabel()}
+          tooltip={isTerminal() ? undefined : textTooltip(() => tr('Jump to pending choice'))}
+          onPress={jumpActive}
+          style={{
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
+            paddingHorizontal: isTerminal() ? 4 : isTouch() ? 8 : 4,
+            borderRadius: radius(isTerminal() ? 4 : PILL),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: 'pointer',
+          }}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+          focusStyle={quietFocusStyle()}
+        >
+          <Text
+            style={{
+              ...captionTextStyle,
+              fontWeight: fontWeights.medium,
+              color: C.text,
+              fontVariant: ['tabular-nums'],
+              flexShrink: 0,
+            }}
+          >
+            {pillLabel()}
+          </Text>
+        </Button>
+        <Button
+          disabled={!canStep()}
+          accessibilityLabel={tr('Next pending choice')}
+          tooltip={
+            isTerminal() || !canStep() ? undefined : textTooltip(() => tr('Next pending choice'))
+          }
+          onPress={() => stepChoice(1)}
+          style={{
+            width: arrowWidth(),
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
+            borderRadius: radius(isTerminal() ? 4 : PILL),
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: canStep() ? 'pointer' : 'default',
+          }}
+          hoverStyle={canStep() ? quietHoverStyle() : undefined}
+          activeStyle={canStep() ? quietActiveStyle() : undefined}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="latest" size={12} color={C.secondary} />
+        </Button>
+      </View>
     </If>
   );
 }

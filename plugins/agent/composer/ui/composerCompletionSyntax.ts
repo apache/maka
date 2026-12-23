@@ -17,7 +17,41 @@
  * under the License.
  */
 
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type { AgentSession, WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+
+export type FileDirectoryHint = { prefix: string; path: WorkspacePath };
+
+/**
+ * Whether `workspacePath` belongs to a Windows filesystem Host (drive path
+ * such as `C:\...` / `C:/...` or UNC `\\server\...`). POSIX absolute paths
+ * (`/...`) return `false` regardless of the local UI client OS.
+ */
+export function isWindowsWorkspacePath(workspacePath: string | null | undefined): boolean {
+  if (!workspacePath || workspacePath.startsWith('/')) return false;
+  return /^[a-zA-Z]:[\\/]/.test(workspacePath) || workspacePath.startsWith('\\\\');
+}
+
+export function parseFileCompletionQuery(
+  typed: string,
+  directoryHint: FileDirectoryHint | null,
+  windows: boolean,
+): { query: string; directory: WorkspacePath | null } {
+  // `./` (and `.\` on Windows) names the workspace root; `~` is resolved by the Host.
+  const normalized = windows ? typed.replaceAll('\\', '/') : typed;
+  const value = normalized === '.' ? '' : normalized.replace(/^(\.\/)+/, '');
+  const slash = value === '~' ? value.length : value.lastIndexOf('/');
+  if (slash <= 0) return { query: value, directory: null };
+  const prefix = value.slice(0, slash);
+  if (directoryHint?.prefix === prefix) {
+    return { query: value.slice(slash + 1), directory: directoryHint.path };
+  }
+  let binary = '';
+  for (const byte of new TextEncoder().encode(prefix)) binary += String.fromCharCode(byte);
+  return {
+    query: value.slice(slash + 1),
+    directory: { bytesBase64: btoa(binary) },
+  };
+}
 
 export type Selection = { start: number; end: number };
 export type CompletionToken = {
@@ -46,15 +80,21 @@ export const validSelection = (text: string, selection: Selection) =>
   boundary(text, selection.start) &&
   boundary(text, selection.end);
 
-function quotedPrefix(text: string): string | null {
-  // The user may be between the slash and the next character of an escape.
-  // Preserve that partial path instead of treating the closing quote as escaped.
-  const trailing = text.match(/\\+$/)?.[0].length ?? 0;
-  try {
-    return JSON.parse(`"${text}${trailing % 2 ? '\\' : ''}"`) as string;
-  } catch {
-    return null;
+function quotedPrefix(text: string): string {
+  // Decode the scanner's quoting: only `\"` and `\\` collapse, so typed paths
+  // such as `C:\Users` and `C:\temp` keep their backslashes (JSON escapes
+  // reject or rewrite them).
+  let decoded = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const next = text[i + 1];
+    if (text[i] === '\\' && (next === '"' || next === '\\')) {
+      decoded += next;
+      i += 1;
+      continue;
+    }
+    decoded += text[i]!;
   }
+  return decoded;
 }
 
 function tokenAt(text: string, caret: number, start: number): CompletionToken | null {
@@ -176,6 +216,17 @@ export function referenceEdit(
   return { start, end, text: before + insert + after };
 }
 
+const pathDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export function decodeFilePath(path: WorkspacePath): string | null {
+  try {
+    return pathDecoder.decode(Uint8Array.from(atob(path.bytesBase64), (ch) => ch.charCodeAt(0)));
+  } catch {
+    // Opaque bytes stay authoritative; display labels are never decoded back into paths.
+    return null;
+  }
+}
+
 /** File references remain text; quoting preserves spaces and literal path characters. */
 export function fileInvocation(path: string): string {
   return '@' + (!path || /[\s"'\\\u0000-\u001f\u007f]/.test(path) ? JSON.stringify(path) : path);
@@ -210,7 +261,7 @@ export function sessionInvocation(
     readonly isBot?: boolean;
   },
 ): string {
-  const baseTitle = session.title || (session.isBot ? 'Maka Bot' : session.id);
+  const baseTitle = session.title || (session.isBot ? 'Baka' : session.id);
   const displayTitle =
     session.isBot && session.rootId && session.rootName
       ? `${baseTitle} (${session.rootName})`
@@ -228,8 +279,14 @@ export function matchesBotMentionQuery(rawQuery: string, computerName?: string):
   if (!query) return true;
   const compactQuery = query.replace(/\s+/g, '');
   const targets = computerName
-    ? ['maka bot', computerName.toLowerCase(), `maka bot ${computerName}`.toLowerCase()]
-    : ['maka bot'];
+    ? [
+        'baka',
+        'maka bot',
+        computerName.toLowerCase(),
+        `baka ${computerName}`.toLowerCase(),
+        `maka bot ${computerName}`.toLowerCase(),
+      ]
+    : ['baka', 'maka bot'];
   return targets.some(
     (target) => target.includes(query) || target.replace(/\s+/g, '').includes(compactQuery),
   );

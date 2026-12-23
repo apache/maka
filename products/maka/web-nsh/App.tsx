@@ -17,7 +17,22 @@
  * under the License.
  */
 
-import { cleanup, keyboardFrame, mount, safeArea, Scroll, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  keyboardFrame,
+  mount,
+  reduceMotion,
+  safeArea,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  type JSX,
+} from 'nsh';
 
 import { initializeAppearance } from '../workbench/app/appearance';
 import { PANEL_INSET } from '../workbench/app/chrome';
@@ -37,6 +52,7 @@ import {
   fontSizes,
   fontWeights,
   lineWidth,
+  motion,
   quietFocusStyle,
   radius,
   stateLayer,
@@ -106,6 +122,30 @@ function parseHashFragment(rawHash: string): {
 
 function cleanHashForSurface(surface: AppSurface): string {
   return surface === 'chat' ? '' : `#${surface}`;
+}
+
+/** Lightweight cross-fade on top-level view switches; silent on initial mount. */
+function SurfaceCrossFade(props: { surfaceKey(): string; children: JSX.Element }) {
+  const opacity = createAnimatedValue(1);
+  let lastKey = untracked(props.surfaceKey);
+  effect(() => {
+    const next = props.surfaceKey();
+    if (next === lastKey) return;
+    lastKey = next;
+    if (reduceMotion()) {
+      opacity.stop();
+      opacity.set(1);
+      return;
+    }
+    opacity.stop();
+    opacity.set(0.35);
+    void opacity.timing(1, {
+      duration: motion.indicatorIn,
+      easing: Easing.bezier(...motion.easeCurve),
+    });
+  });
+  cleanup(() => opacity.stop());
+  return <View style={{ flex: 1, minHeight: 0, opacity }}>{props.children}</View>;
 }
 
 export default function App() {
@@ -308,193 +348,195 @@ export default function App() {
               </View>
             </If>
             {/* Chat mode: 100% native Maka Workbench with zero extra outer top or bottom bars. */}
-            <If
-              when={surface() === 'chat'}
-              else={
-                /* Server Console: mirrors ModelSettings.tsx inverted-L two-column shell. */
-                <View
-                  style={{
-                    flex: 1,
-                    minHeight: 0,
-                    flexDirection: isCompact() ? 'column' : 'row',
-                    backgroundColor: C.chrome,
-                    paddingTop: safeArea().top,
-                    paddingLeft: safeArea().left,
-                    paddingRight: safeArea().right,
-                    paddingBottom: Math.max(safeArea().bottom, keyboardFrame().height),
-                  }}
-                >
-                  <If
-                    when={!isCompact()}
-                    else={
-                      <View
-                        style={{
-                          flexShrink: 0,
-                          backgroundColor: C.chrome,
-                          paddingHorizontal: 12,
-                          paddingTop: 8,
-                          paddingBottom: 8,
-                          gap: 8,
-                        }}
-                      >
+            <SurfaceCrossFade surfaceKey={() => `${surface()}:${webHostRuntime.authRevision()}`}>
+              <If
+                when={surface() === 'chat'}
+                else={
+                  /* Server Console: mirrors ModelSettings.tsx inverted-L two-column shell. */
+                  <View
+                    style={{
+                      flex: 1,
+                      minHeight: 0,
+                      flexDirection: isCompact() ? 'column' : 'row',
+                      backgroundColor: C.chrome,
+                      paddingTop: safeArea().top,
+                      paddingLeft: safeArea().left,
+                      paddingRight: safeArea().right,
+                      paddingBottom: Math.max(safeArea().bottom, keyboardFrame().height),
+                    }}
+                  >
+                    <If
+                      when={!isCompact()}
+                      else={
                         <View
                           style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
+                            flexShrink: 0,
+                            backgroundColor: C.chrome,
+                            paddingHorizontal: 12,
+                            paddingTop: 8,
+                            paddingBottom: 8,
                             gap: 8,
                           }}
                         >
-                          <Button
-                            surface="subtle"
-                            accessibilityLabel={tr('Back to app')}
-                            onPress={() => navigate('chat')}
+                          <View
                             style={{
-                              height: 32,
-                              paddingHorizontal: 8,
-                              borderRadius: radius(8),
                               flexDirection: 'row',
                               alignItems: 'center',
-                              gap: 6,
+                              justifyContent: 'space-between',
+                              gap: 8,
                             }}
                           >
-                            <Icon name="back" size={16} color={C.secondary} />
-                            <Text
+                            <Button
+                              surface="subtle"
+                              accessibilityLabel={tr('Back to app')}
+                              onPress={() => navigate('chat')}
                               style={{
-                                fontSize: fontSizes.body,
-                                lineHeight: 20,
-                                fontWeight: fontWeights.regular,
-                                color: C.text,
+                                height: 32,
+                                paddingHorizontal: 8,
+                                borderRadius: radius(8),
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 6,
                               }}
                             >
-                              {tr('Back to app')}
-                            </Text>
-                          </Button>
-                          <SettingsButton
-                            label={tr('Sign out')}
-                            tone="quiet"
-                            onPress={handleSignOut}
-                          />
+                              <Icon name="back" size={16} color={C.secondary} />
+                              <Text
+                                style={{
+                                  fontSize: fontSizes.body,
+                                  lineHeight: 20,
+                                  fontWeight: fontWeights.regular,
+                                  color: C.text,
+                                }}
+                              >
+                                {tr('Back to app')}
+                              </Text>
+                            </Button>
+                            <SettingsButton
+                              label={tr('Sign out')}
+                              tone="quiet"
+                              onPress={handleSignOut}
+                            />
+                          </View>
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                            <Each of={consoleSections()} key={(item) => item.id}>
+                              {(item) => (
+                                <SettingsButton
+                                  label={item().label}
+                                  selected={surface() === item().id}
+                                  tone={surface() === item().id ? undefined : 'quiet'}
+                                  onPress={() => navigate(item().id)}
+                                />
+                              )}
+                            </Each>
+                          </View>
                         </View>
-                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                      }
+                    >
+                      <View
+                        style={{
+                          width: 224,
+                          flexShrink: 0,
+                          backgroundColor: C.chrome,
+                          paddingTop: 12,
+                          paddingBottom: 12,
+                          paddingHorizontal: 12,
+                          gap: 8,
+                        }}
+                      >
+                        <SidebarNavRow
+                          icon="back"
+                          label={tr('Back to app')}
+                          onPress={() => navigate('chat')}
+                        />
+                        <Scroll
+                          style={{ flex: 1, minHeight: 0 }}
+                          contentStyle={{ gap: 2, paddingTop: 4 }}
+                        >
                           <Each of={consoleSections()} key={(item) => item.id}>
                             {(item) => (
-                              <SettingsButton
+                              <SidebarNavRow
+                                icon={item().icon}
                                 label={item().label}
                                 selected={surface() === item().id}
-                                tone={surface() === item().id ? undefined : 'quiet'}
                                 onPress={() => navigate(item().id)}
                               />
                             )}
                           </Each>
+                        </Scroll>
+                        <View style={{ gap: 6, paddingTop: 8 }}>
+                          <Text
+                            style={[
+                              { ...captionTextStyle, color: C.muted, paddingHorizontal: 8 },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            {accountCaption()}
+                          </Text>
+                          <SidebarNavRow
+                            icon="close"
+                            label={tr('Sign out')}
+                            onPress={handleSignOut}
+                          />
                         </View>
                       </View>
-                    }
-                  >
-                    <View
-                      style={{
-                        width: 224,
-                        flexShrink: 0,
-                        backgroundColor: C.chrome,
-                        paddingTop: 12,
-                        paddingBottom: 12,
-                        paddingHorizontal: 12,
-                        gap: 8,
-                      }}
-                    >
-                      <SidebarNavRow
-                        icon="back"
-                        label={tr('Back to app')}
-                        onPress={() => navigate('chat')}
-                      />
-                      <Scroll
-                        style={{ flex: 1, minHeight: 0 }}
-                        contentStyle={{ gap: 2, paddingTop: 4 }}
-                      >
-                        <Each of={consoleSections()} key={(item) => item.id}>
-                          {(item) => (
-                            <SidebarNavRow
-                              icon={item().icon}
-                              label={item().label}
-                              selected={surface() === item().id}
-                              onPress={() => navigate(item().id)}
-                            />
-                          )}
-                        </Each>
-                      </Scroll>
-                      <View style={{ gap: 6, paddingTop: 8 }}>
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.muted, paddingHorizontal: 8 },
-                            { numberOfLines: 1, textOverflow: 'ellipsis' },
-                          ]}
-                        >
-                          {accountCaption()}
-                        </Text>
-                        <SidebarNavRow
-                          icon="close"
-                          label={tr('Sign out')}
-                          onPress={handleSignOut}
-                        />
-                      </View>
-                    </View>
-                  </If>
+                    </If>
 
-                  <View
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      minHeight: 0,
-                      margin: PANEL_INSET,
-                      marginLeft: isCompact() ? PANEL_INSET : 0,
-                      marginTop: isCompact() ? 0 : PANEL_INSET,
-                      backgroundColor: C.panel,
-                      borderRadius: radius(12),
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
-                      overflow: 'hidden',
-                    }}
-                  >
                     <View
                       style={{
-                        width: '100%',
-                        maxWidth: 728,
-                        alignSelf: 'center',
-                        paddingHorizontal: 24,
-                        paddingTop: 20,
-                        paddingBottom: 8,
+                        flex: 1,
+                        minWidth: 0,
+                        minHeight: 0,
+                        margin: PANEL_INSET,
+                        marginLeft: isCompact() ? PANEL_INSET : 0,
+                        marginTop: isCompact() ? 0 : PANEL_INSET,
+                        backgroundColor: C.panel,
+                        borderRadius: radius(12),
+                        borderWidth: lineWidth(),
+                        borderColor: C.lineSoft,
+                        overflow: 'hidden',
                       }}
                     >
-                      <Text
+                      <View
                         style={{
-                          fontSize: fontSizes.title,
-                          lineHeight: 24,
-                          fontWeight: fontWeights.semibold,
-                          color: C.text,
+                          width: '100%',
+                          maxWidth: 728,
+                          alignSelf: 'center',
+                          paddingHorizontal: 24,
+                          paddingTop: 20,
+                          paddingBottom: 8,
                         }}
                       >
-                        {currentConsoleTitle()}
-                      </Text>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.title,
+                            lineHeight: 24,
+                            fontWeight: fontWeights.semibold,
+                            color: C.text,
+                          }}
+                        >
+                          {currentConsoleTitle()}
+                        </Text>
+                      </View>
+                      <If when={surface() === 'fleet'}>
+                        <FleetView onOpenComputer={openComputer} />
+                      </If>
+                      <If when={surface() === 'config' && isAdmin()}>
+                        <ConfigView />
+                      </If>
+                      <If when={surface() === 'storage' && isAdmin()}>
+                        <StorageView />
+                      </If>
                     </View>
-                    <If when={surface() === 'fleet'}>
-                      <FleetView onOpenComputer={openComputer} />
-                    </If>
-                    <If when={surface() === 'config' && isAdmin()}>
-                      <ConfigView />
-                    </If>
-                    <If when={surface() === 'storage' && isAdmin()}>
-                      <StorageView />
-                    </If>
                   </View>
+                }
+              >
+                <View style={{ flex: 1, minHeight: 0 }}>
+                  <Each of={[webHostRuntime.authRevision()]} key={(rev) => rev}>
+                    {() => <WorkbenchSurface />}
+                  </Each>
                 </View>
-              }
-            >
-              <View style={{ flex: 1, minHeight: 0 }}>
-                <Each of={[webHostRuntime.authRevision()]} key={(rev) => rev}>
-                  {() => <WorkbenchSurface />}
-                </Each>
-              </View>
-            </If>
+              </If>
+            </SurfaceCrossFade>
           </View>
         </If>
       </If>

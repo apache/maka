@@ -364,9 +364,9 @@ impl Owner {
         let owner = self.clone();
         let job = self.workers.spawn(async move {
             let session = match &input {
-                GoalChange::Create { session_id, .. } | GoalChange::Control { session_id, .. } => {
-                    session_id.clone()
-                }
+                GoalChange::Create { session_id, .. }
+                | GoalChange::Edit { session_id, .. }
+                | GoalChange::Control { session_id, .. } => session_id.clone(),
             };
             let current = owner.mutable_session(&session).await?;
             {
@@ -492,14 +492,18 @@ impl GoalMutation {
             ) => return Ok(rejected("goal_authorization_changed".into())),
             Err(error) => return Err(error),
         }
-        let revision = old.as_ref().map_or(1, |saved| saved.revision + 1);
-        match &self.input {
-            GoalChange::Create {
-                objective,
-                token_budget,
-                start,
-                ..
-            } => {
+        let actual = old.as_ref().map(|saved| saved.revision);
+        let revision = actual.unwrap_or(0) + 1;
+        let saved = match (&self.input, old) {
+            (
+                GoalChange::Create {
+                    objective,
+                    token_budget,
+                    start,
+                    ..
+                },
+                old,
+            ) => {
                 let grant = match &self.approval {
                     Ok(Some(grant)) => grant.clone(),
                     Err(error) => return Ok(rejected(error.clone())),
@@ -547,28 +551,39 @@ impl GoalMutation {
                     index,
                 )
                 .map_err(|error| StoreError::InvalidTransition(reason(error)))?;
-                Ok((
+                return Ok((
                     GoalResult::Committed {
                         goal_id: id,
                         revision,
                     },
                     mutations,
-                ))
+                ));
             }
-            GoalChange::Control {
-                goal_id,
-                revision: expected,
-                action,
-                budget,
-                approval,
-                ..
-            } => {
-                let actual = old.as_ref().map(|saved| saved.revision);
-                let Some(mut saved) =
-                    old.filter(|saved| saved.goal.id == *goal_id && saved.revision == *expected)
-                else {
-                    return Ok((GoalResult::Conflict { actual }, vec![]));
-                };
+            (
+                GoalChange::Edit {
+                    goal_id,
+                    revision: expected,
+                    objective,
+                    ..
+                },
+                Some(mut saved),
+            ) if saved.goal.id == *goal_id && saved.revision == *expected => {
+                if let Err(error) = saved.goal.edit(objective) {
+                    return Ok(rejected(reason(error)));
+                }
+                saved
+            }
+            (
+                GoalChange::Control {
+                    goal_id,
+                    revision: expected,
+                    action,
+                    budget,
+                    approval,
+                    ..
+                },
+                Some(mut saved),
+            ) if saved.goal.id == *goal_id && saved.revision == *expected => {
                 if approval.is_some() {
                     if *action != GoalControl::Resume || saved.goal.pending.is_some() {
                         return Ok(rejected("goal_approval_invalid".into()));
@@ -600,18 +615,15 @@ impl GoalMutation {
                 if let Err(error) = saved.goal.control(*action) {
                     return Ok(rejected(reason(error)));
                 }
-                let (index_revision, index) = self.schedule(connection)?;
-                let mutations = Repository::prepare_save(saved, index_revision, index)
-                    .map_err(|error| StoreError::InvalidTransition(reason(error)))?;
-                Ok((
-                    GoalResult::Committed {
-                        goal_id: *goal_id,
-                        revision,
-                    },
-                    mutations,
-                ))
+                saved
             }
-        }
+            _ => return Ok((GoalResult::Conflict { actual }, vec![])),
+        };
+        let goal_id = saved.goal.id;
+        let (index_revision, index) = self.schedule(connection)?;
+        let mutations = Repository::prepare_save(saved, index_revision, index)
+            .map_err(|error| StoreError::InvalidTransition(reason(error)))?;
+        Ok((GoalResult::Committed { goal_id, revision }, mutations))
     }
 }
 #[derive(Serialize)]

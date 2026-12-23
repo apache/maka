@@ -1,7 +1,7 @@
 ---
 title: Linux
 description: Run TSX and Rust NSH apps on Linux in GTK 4 windows, package them, embed them in a GTK app with AppView, and what differs on Linux.
-order: 15
+order: 70
 group: platforms
 ---
 
@@ -161,6 +161,18 @@ places the system's menus. Without a compositing manager (an X11 desktop without
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
 
+`AppView::set_appearance(Appearance::Dark)` (or `Light`) gives the app your app's light or dark mode in place of the
+system's, at once and for every app loaded later; `Appearance::System` follows the system's again. An appearance the
+app sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins, as it does over the system's.
+
+With the `dev` feature, `view.connect_dev_server(url)` loads the app from a `nsh dev` server (`ws://host:port/ws`)
+and reloads it as you edit, with errors shown over the view (Ctrl+R loads the latest build again). Call
+`nsh_platform_linux::dev::init_logging()` first for the app's logs to reach the `nsh dev` terminal.
+
+`AppView::set_ui_scale(scale)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text, spacing,
+sizes, borders and images grow together, and the app lays out in a window that many times smaller
+([Interface zoom](./device-and-environment.md#interface-zoom)).
+
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file
 in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light and dark mode
 while the app's others stay; classes such as `bg-primary` restyle at once, and apps loaded later start with it
@@ -226,6 +238,9 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 (`platform.idiom` is `"desktop"`), `os_version()` (`platform.version`) is the kernel's major and minor version, and dark mode follows the desktop's setting
 (through the XDG settings portal) live. See [Device and environment](./device-and-environment.md).
 
+A zoomable scroll view zooms with a touchpad pinch, a two-finger touch pinch or Ctrl + wheel around the pointer, and
+scrolls both ways while zoomed.
+
 ### Keyboard
 
 | Keys | Do |
@@ -259,7 +274,6 @@ frames: an `iframe` of a host your app was not granted stays empty. Escape in a 
 Not supported:
 
 - **Video `rate`**: GTK plays at normal speed only. `onEnd` only comes for videos that do not loop.
-- **Zooming scroll views** (`zoomTo`, the zoom props).
 - **`mixBlendMode` and `backdropFilter`** (the background color still draws). Backdrop blur is not implemented;
   experiments using GTK 4.22's copy and paste nodes are not part of the renderer.
 - **Window `backdrop`**: no system material is drawn; the window keeps its own background.

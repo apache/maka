@@ -289,6 +289,8 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
             "measure",
             "reveal",
             "animateLayout",
+            "requestPointerLock",
+            "exitPointerLock",
         ],
     ),
     (
@@ -343,6 +345,12 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
         "The ref of a native component the embedding app registered (`nativeComponent`).",
         &["command"],
     ),
+    (
+        "PluginSurfaceRef",
+        Some("ViewRef"),
+        "A `<PluginSurface>`'s ref.",
+        &["postMessage", "postBinary"],
+    ),
 ];
 
 /// `types.d.ts`: the styles, the elements' props and events, the node and
@@ -383,6 +391,26 @@ fn element_types() -> String {
         }
         out.push_str("}\n");
     }
+    out.push_str("\n/** A `<PluginSurface>`'s ref. */\n".to_owned().as_str());
+    out.push_str(concat!(
+        "export interface PluginSurfaceRef extends ViewRef {\n",
+        "  /** Sends a JSON-compatible message to the plugin's `SpaceBridge.onMessage` listeners. */\n",
+        "  postMessage(data: unknown): void;\n",
+        "  /** Sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding. */\n",
+        "  postBinary(bytes: Uint8Array): void;\n",
+        "}\n\n",
+        "/** Minimal controlled bridge injected as `globalThis.SpaceBridge` inside a `<PluginSurface>` sandbox. */\n",
+        "export interface SpaceBridge {\n",
+        "  /** Sends a JSON-compatible control message to the host `<PluginSurface>`'s `onMessage` callback. */\n",
+        "  postMessage(data: unknown): void;\n",
+        "  /** Sends raw binary bytes to the host `<PluginSurface>`'s `onBinary` callback without JSON encoding. */\n",
+        "  postBinary(bytes: Uint8Array | ArrayBuffer): void;\n",
+        "  /** Registers a listener for host messages and returns an unsubscribe function. */\n",
+        "  onMessage(handler: (data: unknown) => void): () => void;\n",
+        "  /** Registers a listener for host binary frames and returns an unsubscribe function. */\n",
+        "  onBinary(handler: (bytes: Uint8Array) => void): () => void;\n",
+        "}\n",
+    ));
     out
 }
 
@@ -1597,5 +1625,32 @@ declare const text: "export default ignored";
                 .expect("the module's names");
             assert_eq!(actual, declared.join(","), "{specifier}");
         }
+    }
+
+    #[test]
+    fn media_session_declares_writable_properties_and_action_handler() {
+        let files = bodies(&[nsh_base::registry().into()]);
+        let (_, index) = files
+            .iter()
+            .find(|(path, _)| path == "nsh/index.d.ts")
+            .expect("nsh/index.d.ts");
+        assert!(
+            index.contains("export declare const MediaSession: MediaSessionModule;"),
+            "{index}"
+        );
+        assert!(
+            index.contains("\n  metadata: MediaMetadata | null;\n"),
+            "metadata must be a read-write property (not readonly): {index}"
+        );
+        assert!(
+            index.contains("\n  playbackState: MediaSessionPlaybackState;\n"),
+            "playbackState must be a read-write property (not readonly): {index}"
+        );
+        assert!(
+            index.contains(
+                "setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void;"
+            ),
+            "{index}"
+        );
     }
 }

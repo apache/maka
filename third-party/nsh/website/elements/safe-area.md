@@ -150,6 +150,9 @@ For padding by the inset itself, `env()` is the simpler form: it updates nativel
   indicator.
 - **Android**: NSH reports the parts of the system bars and the display cutout that overlap the NSH view. When NSH is
   [embedded](../docs/android.md) below a native toolbar, the view's top inset is 0.
+  A [Dialog](./dialog.md) starts below the status bar by default. Its top inset covers any notch that extends
+  below the bar. A [Sheet](./sheet.md) reaches the screen edge. To keep a left drawer's controls clear of a
+  camera cutout while its background fills the edge, add `pl-[env(safe-area-inset-left)]` to `popupClass`.
 - **Mac Catalyst**: the top inset is the window's title bar.
 - **Desktops (macOS, Windows, Linux, GPUI) and the web**: a page's content starts below its `header`, and a dialog
   gives its content insets of its own, as on the phones.

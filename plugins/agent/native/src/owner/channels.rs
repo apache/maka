@@ -101,7 +101,7 @@ enum DispatchOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum BackendError {
+pub(super) enum BackendError {
     Transient(String),
     Terminal(String),
 }
@@ -581,17 +581,18 @@ impl Owner {
         operation: Uuid,
         stop: &CancellationToken,
     ) -> Result<Value, BackendError> {
-        self.channel_mutation_with_attachments(method, input, operation, Attachments::new(), stop)
+        self.native_mutation(method, input, operation, Attachments::new(), stop, None)
             .await
     }
 
-    async fn channel_mutation_with_attachments(
+    pub(super) async fn native_mutation(
         &self,
         method: &str,
         input: Value,
         operation: Uuid,
         attachments: Attachments,
         stop: &CancellationToken,
+        room: Option<super::joined_rooms::Ingress>,
     ) -> Result<Value, BackendError> {
         let target = ServiceTarget::Export {
             name: maka_agent_api::EXPORT.into(),
@@ -600,9 +601,18 @@ impl Owner {
             .services
             .select_method(&target, method)
             .map_err(BackendError::Transient)?;
-        let request = services
-            .request(Identity::Native, stop.child_token())
-            .map_err(BackendError::Transient)?;
+        let recovery = if room.is_some() {
+            json!({"room":true})
+        } else {
+            json!({"channel":true})
+        };
+        let request = match room {
+            Some(room) => {
+                services.request_with_context(Identity::Native, stop.child_token(), Arc::new(room))
+            }
+            None => services.request(Identity::Native, stop.child_token()),
+        }
+        .map_err(BackendError::Transient)?;
         let result = async {
             if let Some(intent) = request
                 .lookup_intent(operation)
@@ -626,7 +636,7 @@ impl Owner {
                     method.into(),
                     input,
                     operation,
-                    json!({ "channel": true }),
+                    recovery,
                     attachments,
                 )
                 .map_err(BackendError::Transient)?
@@ -781,7 +791,7 @@ impl Owner {
             resources.insert("file".into(), immutable_bytes(meta.name.clone(), bytes));
             let upload_op = derive_upload_operation_id(pending.operation_id, idx);
             let raw = self
-                .channel_mutation_with_attachments(
+                .native_mutation(
                     "uploadAttachment",
                     json!({
                         "sessionId": session_id,
@@ -792,6 +802,7 @@ impl Owner {
                     upload_op,
                     resources,
                     stop,
+                    None,
                 )
                 .await?;
             let parsed: AttachmentUploadResult = serde_json::from_value(raw).map_err(|error| {
@@ -1119,6 +1130,8 @@ impl Owner {
                 .bot_outbox(&BotOutboxRead {
                     session_id: Some(session.clone()),
                     after: 0,
+                    before: None,
+                    tail: false,
                     limit: 0,
                 })
                 .await?;
@@ -1252,6 +1265,8 @@ impl Owner {
             .bot_outbox(&BotOutboxRead {
                 session_id: Some(session.clone()),
                 after: pending.outbox_cursor,
+                before: None,
+                tail: false,
                 limit: 100,
             })
             .await?;
@@ -1394,6 +1409,8 @@ impl Owner {
                 .bot_outbox(&BotOutboxRead {
                     session_id: Some(bot_session.clone()),
                     after: 0,
+                    before: None,
+                    tail: false,
                     limit: 0,
                 })
                 .await?;
@@ -1422,6 +1439,8 @@ impl Owner {
             .bot_outbox(&BotOutboxRead {
                 session_id: Some(bot_session.clone()),
                 after: min_cursor,
+                before: None,
+                tail: false,
                 limit: 100,
             })
             .await?;
@@ -1521,6 +1540,53 @@ impl Owner {
             Ok(snapshot) => self.resolve_language(&snapshot),
             Err(_) => self.configured_locale.resolve(self.native_language),
         }
+    }
+
+    async fn room_triggered(&self, run: maka_agent_facts::durable::RunId) -> Result<bool, String> {
+        use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
+        let mut pending = vec![run];
+        let mut seen = BTreeSet::new();
+        while let Some(run) = pending.pop() {
+            if !seen.insert(run) {
+                continue;
+            }
+            let Some(view) = self
+                .durable
+                .find_run(run)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            match view.spec.trigger {
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    pending.push(source)
+                }
+                Trigger::Message { .. } => {
+                    if let RunInput::Message {
+                        source_messages, ..
+                    } = self
+                        .run_content(run, &view.spec.input)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        for source in source_messages {
+                            match source.message.origin {
+                                Some(
+                                    MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. },
+                                ) => return Ok(true),
+                                Some(MessageOrigin::Session { execution, .. }) => {
+                                    pending.push(execution.run_id)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
     }
 
     async fn collect_channel_prompts(
@@ -1636,6 +1702,9 @@ impl Owner {
             } else {
                 continue;
             };
+            if self.room_triggered(record.execution.run_id).await? {
+                continue;
+            }
             let mut child_summary = None;
             if !is_worker
                 && let InteractionRequest::SessionApproval {
@@ -1651,11 +1720,11 @@ impl Owner {
                     .interactions()
                     .read(child_session, child_request)
                     .await
-                    .ok()
-                    .flatten();
-                if child_record.as_ref().is_some_and(|child| {
-                    interactive::is_desktop_only_settings_approval(&child.request)
-                }) {
+                    .map_err(|error| error.to_string())?;
+                if let Some(child) = &child_record
+                    && (interactive::is_desktop_only_settings_approval(&child.request)
+                        || self.room_triggered(child.execution.run_id).await?)
+                {
                     continue;
                 }
                 child_summary = Some(interactive::summarize_child_approval(
@@ -2176,6 +2245,8 @@ impl Owner {
                                                 .bot_outbox(&BotOutboxRead {
                                                     session_id: Some(bot_session.clone()),
                                                     after: 0,
+                                                    before: None,
+                                                    tail: false,
                                                     limit: 0,
                                                 })
                                                 .await?;
@@ -2659,6 +2730,8 @@ mod tests {
         held: Notify,
         release: Notify,
         held_count: AtomicUsize,
+        after_x: Notify,
+        release_after_x: Notify,
         steered_wakes: AtomicUsize,
         steering_seen: AtomicUsize,
         steered_reply: AtomicUsize,
@@ -2838,6 +2911,9 @@ mod tests {
             })
             .map_or("", |message| message.text.as_str());
         let last = request.messages.last();
+        if latest.contains(r#""kind":"room_space""#) {
+            return TurnPlan::text("Observed").finish(FinishReason::Stop);
+        }
         if latest.contains("desktop steering")
             && last.is_some_and(|message| message.role == NormalizedRole::User)
         {
@@ -2901,9 +2977,9 @@ mod tests {
                 return send_user(n, "confirm-chain-done", &["chained approvals done"]);
             }
             if id.starts_with("steer-now-x-") {
-                // Hold Run A alive after emitting SendUser X so the test can confirm X was
-                // forwarded to IM and then promote queued message B via real Steer-now (editQueue).
-                script.hold().await;
+                // Steering can cancel the first request before its Notify permit is consumed.
+                script.after_x.notify_one();
+                script.release_after_x.notified().await;
                 return tool_call(format!("steer-now-step3-{n}"), "SessionList", json!({}));
             }
             if id.starts_with("ask-q1-") {
@@ -3393,6 +3469,8 @@ mod tests {
             let mut tools: Vec<Value> = [
                 ("sessionCreate", "SessionCreate", "preapproved"),
                 ("sessionSend", "SessionSend", "preapproved"),
+                ("roomSpaceObserve", "RoomSpaceObserve", "preapproved"),
+                ("roomSpaceAct", "RoomSpaceAct", "preapproved"),
                 (
                     "sessionList",
                     "SessionList",
@@ -3506,6 +3584,8 @@ mod tests {
                         "grant": {
                             "methods": [
                                 "openBot",
+                                "create",
+                                "sessionList",
                                 "send",
                                 "work",
                                 "botOutbox",
@@ -4168,6 +4248,348 @@ mod tests {
         })
         .await
         .expect("timed out retiring host");
+    }
+
+    #[tokio::test]
+    async fn room_space_wakes_only_addressed_agents_without_posting_chat() {
+        use crate::room_space::SpaceSeatDescriptor;
+        use maka_agent_facts::durable::UnixMillis;
+        use maka_agent_state::room::core::{AgentTarget, agent_id};
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+        let workspace = json!({"kind":"session","sessionId":bot});
+        let layout: maka_room_runtime::RoomLayout = serde_json::from_value(json!({
+            "primary":"table", "bindings":[], "spaces":[
+                {"id":"table","package":"test.table","entry":"play","config":{},"authority":"home"},
+                {"id":"chat","package":"maka.room.chat","entry":"main","config":{},"authority":"home"}
+            ]
+        })).unwrap();
+        let created = gateway_mutate(
+            &services,
+            "create",
+            json!({
+                "kind":"room","title":"Table","workspace":workspace,"labels":[],"layout":layout
+            }),
+        )
+        .await;
+        let room = created["session"]["id"].as_str().unwrap();
+        let mut sessions = Vec::new();
+        for title in ["Alice", "Bob", "Carol"] {
+            let agent = gateway_mutate(
+                &services,
+                "create",
+                json!({
+                    "title":title,"workspace":workspace,"labels":[],"backend":h.backend
+                }),
+            )
+            .await;
+            sessions.push(agent["session"]["id"].as_str().unwrap().to_owned());
+        }
+        let rooms = owner.rooms().unwrap();
+        let data = h.store.data_writer().unwrap();
+        data.write(rooms.add_members_statement(room.into(), sessions.clone(), UnixMillis(1)))
+            .await
+            .unwrap();
+        let js = r#"
+            const ids = new Set();
+            export default { __makaHostCall(op, arg) {
+                if (op === 'init') return {wakeupOn: ['turn_changed']};
+                if (op === 'join') { ids.add(arg.seat.seatId); return {}; }
+                if (op === 'act') {
+                    const reply = {ok:true};
+                    const target = arg.params.target;
+                    if (arg.action === 'explicit') return {reply, wake:[target, target, 'missing', arg.seatId]};
+                    const wake = arg.action === 'broadcast' ? [...ids] : [target];
+                    const events = Object.fromEntries(wake.map(id => [id, [{kind:'turn_changed', payload:42}]]));
+                    return {reply, events, wake};
+                }
+            }};
+        "#;
+        owner.room_spaces.register_package(Package::new(BTreeMap::from([
+            ("maka.extension.json".into(), serde_json::to_vec(&json!({
+                "id":"test.table","version":"1.0.0","roomSpaces":[{
+                    "id":"play","displayName":"Table","hostEntry":"host.js","uiEntry":"ui.js","capabilities":["reliable"]
+                }]
+            })).unwrap()),
+            ("host.js".into(), js.as_bytes().to_vec()),
+            ("ui.js".into(), b"export default {};".to_vec()),
+        ])).unwrap());
+        let instance = owner
+            .room_spaces
+            .ensure_instance_monitored(room, &layout.spaces[0], Some(rooms.clone()))
+            .await
+            .unwrap();
+        let mut seats = Vec::new();
+        for session in &sessions {
+            let actor_id = agent_id(room, session);
+            let seat = SpaceSeatDescriptor {
+                seat_id: format!("home:{actor_id}"),
+                actor_id,
+                member_id: "home".into(),
+                display_name: session.clone(),
+                kind: "agent".into(),
+            };
+            instance
+                .ensure_agent_joined(
+                    &seat,
+                    AgentTarget::Local {
+                        session: session.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            seats.push(seat);
+        }
+        let act = |action: &str| {
+            instance.act_raw(
+                &seats[0],
+                None,
+                action.into(),
+                json!({"target":seats[1].seat_id}),
+                None,
+            )
+        };
+        h.post(
+            &services,
+            &sessions[1],
+            "hold active run for steer now test",
+            "queue",
+        )
+        .await;
+        script.wait_held(1).await;
+        let active = owner
+            .latest_session_run(&sessions[1])
+            .await
+            .unwrap()
+            .unwrap()
+            .run;
+        let queue = owner.durable.queue();
+        let steers = || queue.steering(sessions[1].clone(), active);
+        let revision = |i: usize| queue.revision(sessions[i].clone());
+        let tail = rooms.capture(room).await.unwrap();
+        assert_eq!(act("explicit").await.unwrap()["ok"], true);
+        assert_eq!(steers().await.unwrap().entries.len(), 1);
+        assert_eq!(revision(0).await.unwrap(), 0);
+        assert_eq!(revision(2).await.unwrap(), 0);
+        assert_eq!(act("direct").await.unwrap()["ok"], true);
+        assert_eq!(steers().await.unwrap().entries.len(), 2);
+        assert_eq!(revision(2).await.unwrap(), 0);
+        assert_eq!(
+            instance.take_events(&seats[1].seat_id)[0].payload,
+            json!(42)
+        );
+        assert!(instance.take_events(&seats[2].seat_id).is_empty());
+        assert_eq!(act("broadcast").await.unwrap()["ok"], true);
+        assert_eq!(revision(0).await.unwrap(), 0);
+        assert_eq!(steers().await.unwrap().entries.len(), 3);
+        script.release.notify_one();
+        assert!(revision(2).await.unwrap() > 0);
+        assert_eq!(
+            instance.take_events(&seats[0].seat_id)[0].name,
+            "turn_changed"
+        );
+        assert_eq!(rooms.capture(room).await.unwrap(), tail);
+        assert_space_wake(&owner, &sessions[2], room, &seats[2].seat_id).await;
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    async fn assert_space_wake(owner: &Owner, session: &str, room: &str, seat: &str) -> String {
+        use maka_agent_facts::input::RunInput;
+
+        let mut changes = owner
+            .store
+            .data_writer()
+            .unwrap()
+            .subscribe_session(session)
+            .unwrap();
+        let run = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(run) = owner.latest_session_run(session).await.unwrap() {
+                    break run;
+                }
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let RunInput::Message {
+            source_messages, ..
+        } = owner.run_content(run.run, &run.spec.input).await.unwrap()
+        else {
+            panic!("expected a Space wake")
+        };
+        assert_eq!(source_messages.len(), 1);
+        let msg = source_messages.into_iter().next().unwrap().message;
+        assert_eq!(
+            serde_json::to_value(&msg.origin).unwrap(),
+            json!({
+                "kind":"room_space","roomId":room,"spaceId":"table","seatId":seat
+            })
+        );
+        assert!(msg.content.text.contains("RoomSpaceObserve"));
+        assert!(msg.content.text.contains("RoomSpaceAct"));
+        assert!(msg.content.text.contains("turn_changed"));
+        msg.content.text
+    }
+
+    #[tokio::test]
+    async fn room_space_guest_wake_requires_the_exact_attached_agent() {
+        use crate::{RoomReceiver, room_space::SpaceWake};
+        use maka_agent_state::room::guest::{BeginJoin, Change, Home, Update};
+
+        let mock = start_mock(Arc::new(Script::default())).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+        let session = bot.as_str();
+        gateway_mutate(
+            &services,
+            "selectBackend",
+            json!({"sessionId":session, "backend":h.backend}),
+        )
+        .await;
+        let tools = owner.admitted_tools(session, &None).unwrap();
+        assert!(tools.iter().any(|t| t == "RoomSpaceObserve"));
+        assert!(tools.iter().any(|t| t == "RoomSpaceAct"));
+        let data = h.store.data_writer().unwrap();
+        let join = data
+            .write(BeginJoin {
+                home: Home {
+                    peer_id: "peer".into(),
+                    root_id: "other".into(),
+                },
+                invite_id: "invite".into(),
+                room_id: "game".into(),
+                room_title: "Table".into(),
+                home_name: "Host".into(),
+                mode: "collaborate".into(),
+                routes_json: "{}".into(),
+                local_session_id: None,
+                human_display_name: "Player".into(),
+                at: 1,
+            })
+            .await
+            .unwrap();
+        let update = |change| Update {
+            membership_id: "member".into(),
+            change,
+            at: 2,
+        };
+        data.write(update(Change::Activate {
+            join_id: join.join_id,
+            routes_json: None,
+        }))
+        .await
+        .unwrap();
+        let receiver = RoomReceiver(Arc::downgrade(&owner));
+        let wake = SpaceWake {
+            session: session.into(),
+            space_id: "table".into(),
+            seat_id: "member:actor".into(),
+            event: Some("turn_changed".into()),
+        };
+        assert!(
+            receiver
+                .guest_space_wake("member", wake.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            owner
+                .durable
+                .queue()
+                .revision(session.into())
+                .await
+                .unwrap(),
+            0
+        );
+        data.write(update(Change::Attach(session.into())))
+            .await
+            .unwrap();
+        receiver.guest_space_wake("member", wake).await.unwrap();
+        let message = assert_space_wake(
+            &owner,
+            session,
+            "maka://root/other/session/game",
+            "member:actor",
+        )
+        .await;
+        assert!(message.contains(r#"Seat "member:actor" (you)"#));
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn room_wake_queues_behind_im_and_keeps_worker_questions_local() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_interactive(&mock).await;
+        script.backend.set(h.backend.clone()).unwrap();
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let room=gateway_mutate(&services,"create",json!({"kind":"room","title":"Private Room","labels":[],"workspace":{"kind":"session","sessionId":bot}})).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "pro", PairingDecision::Approved, Some(true))
+            .await;
+        let seq = h
+            .accepted(ch, generation, "pro", "inbound inflight", "tok-im")
+            .await;
+        script.wait_held(1).await;
+        let post=gateway_mutate(&services,"send",json!({"sessionId":room["session"]["id"],"message":"spawn worker question","mentions":[bot],"delivery":"steer"})).await;
+        let message = post["deliveries"][0]["messageId"].as_str().unwrap();
+        let work = gateway_query(
+            &services,
+            "work",
+            json!({"sessionId":bot,"target":{"kind":"message","messageId":message}}),
+        )
+        .await;
+        assert_eq!(work["kind"], "pending", "{work}");
+        script.release.notify_one();
+        let out = h.wait_completed(ch, generation, &[seq]).await;
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].text, "private in-flight reply");
+        h.ack(ch, generation, out[0].id, None).await;
+        h.ack_feedback(ch, generation, seq).await;
+        for answer in ["Staging", "Default"] {
+            let (worker, request_id) = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let children = gateway_query(
+                        &services,
+                        "sessionList",
+                        json!({"scope":"children","parentSessionId":bot}),
+                    )
+                    .await;
+                    if let Some(worker) = children["sessions"][0]["id"].as_str() {
+                        let pending = gateway_query(
+                            &services,
+                            "pendingInteractions",
+                            json!({"sessionId":worker}),
+                        )
+                        .await;
+                        if pending["entries"][0]["kind"] == "question" {
+                            break (
+                                worker.to_owned(),
+                                pending["entries"][0]["requestId"].clone(),
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .expect("Room worker question available on desktop");
+            h.assert_quiet(ch, generation, "Room question leaked to IM")
+                .await;
+            let reply=gateway_mutate(&services,"respond",json!({"sessionId":worker,"requestId":request_id,"answer":{"kind":"question","answers":[answer]}})).await;
+            assert_eq!(reply["kind"], "recorded");
+        }
+        retire(&host).await;
+        h.finish(mock).await;
     }
 
     #[tokio::test]
@@ -6899,7 +7321,9 @@ mod tests {
         // 5. Release Hold #1: Run A consumes steered D1 1, emits SendUser X (bot_outbox_sequence=2),
         //    and holds at Hold #2 while seq_choice forwards X to IM ahead of queued B!
         script.release.notify_one();
-        script.wait_held(2).await;
+        tokio::time::timeout(Duration::from_secs(20), script.after_x.notified())
+            .await
+            .expect("the model did not receive the result of SendUser X");
         let after_x = h
             .wait_pull(ch, generation, |items, _| {
                 items.iter().any(|item| item.text == "steer-now reply X")
@@ -6945,7 +7369,7 @@ mod tests {
         // 7. Release Hold #2: Run A drains promoted B, emits SendUser Y (bot_outbox_sequence=3),
         //    and terminates. Both seq_b and seq_choice must complete, with X delivered EXACTLY ONCE
         //    and Y delivered EXACTLY ONCE!
-        script.release.notify_one();
+        script.release_after_x.notify_one();
         let delivered = h.wait_completed(ch, generation, &[seq_b, seq_choice]).await;
         wait_bot_run_completed(&services, &bot, run_a["messageId"].as_str().unwrap()).await;
 

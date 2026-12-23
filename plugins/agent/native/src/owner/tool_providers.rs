@@ -52,14 +52,14 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
-struct ProviderBinding {
+pub(super) struct ProviderBinding {
     provider_identity: String,
     binding: Binding,
     tool_name: String,
     definition: ToolDefinition,
     nesting: ToolNesting,
     semantics: ToolSemantics,
-    input_projection: Projection,
+    pub(super) input_projection: Projection,
     presentation: Option<String>,
 }
 
@@ -95,7 +95,7 @@ pub(crate) struct Snapshot {
     pub(crate) registrations: Vec<ToolRegistration>,
     pub(crate) definitions: Vec<ToolDefinition>,
     pub(crate) internal_bindings: BTreeMap<String, Option<String>>,
-    bindings: BTreeMap<String, ProviderBinding>,
+    pub(super) bindings: BTreeMap<String, ProviderBinding>,
 }
 
 impl Snapshot {
@@ -307,6 +307,57 @@ impl Registry {
             .clone()
     }
 
+    pub(super) async fn invoke(
+        &self,
+        frozen: &ProviderBinding,
+        arguments: Value,
+        context: ToolCallContext,
+        workspace_path: String,
+        floor: &maka_sandbox::Sandbox,
+        cancellation: CancellationToken,
+    ) -> Result<ToolSuccess, ToolError> {
+        require_compatible_floor(floor).map_err(|e| ToolError::Failed(e.into()))?;
+        let snapshot = self.snapshot();
+        let current = snapshot
+            .bindings
+            .get(&frozen.tool_name)
+            .ok_or_else(|| ToolError::Failed("plugin tool provider is unavailable".into()))?;
+        if !compatible_provider_binding(frozen, current) {
+            return Err(ToolError::Failed(
+                "plugin tool contract changed before dispatch".into(),
+            ));
+        }
+        let operation = crate::tools::operation_uuid(&context.execution, &context.operation_id);
+        let session_id = context.execution.session_id.clone();
+        let request = self
+            .services
+            .request_with_work(
+                maka_capabilities::call::Identity::Agent {
+                    execution: context.execution,
+                    operation_id: Some(context.operation_id),
+                },
+                cancellation,
+                context
+                    .custody
+                    .ok_or_else(|| ToolError::Failed("agent_work_custody_required".into()))?,
+            )
+            .map_err(ToolError::Failed)?
+            .with_sandbox_floor(floor)
+            .map_err(ToolError::Failed)?;
+        dispatch_call(
+            request,
+            current.binding.clone(),
+            CallToolInput {
+                name: frozen.tool_name.clone(),
+                arguments,
+                session_id,
+                workspace_path: Some(workspace_path),
+            },
+            operation,
+        )
+        .await
+    }
+
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.snapshot
             .read()
@@ -502,57 +553,15 @@ impl ToolPreparer for RunProviderTool {
                 Box::pin(async move {
                     access.target_for_context(&context).await?;
                     let floor = access.sandbox_floor(&context.call.origin).await?;
-                    require_compatible_floor(&floor)
-                        .map_err(|message| ToolError::Failed(message.into()))?;
                     let live = access.live_configuration().await?;
                     if !crate::mcp::permitted(&live, &name) {
                         return Err(ToolError::Failed(
                             "plugin tool permissions changed before dispatch".into(),
                         ));
                     }
-                    let target_binding = {
-                        let snapshot = registry.snapshot();
-                        let Some(current) = snapshot.bindings.get(&frozen.tool_name) else {
-                            return Err(ToolError::Failed(
-                                "plugin tool provider is unavailable".into(),
-                            ));
-                        };
-                        if !compatible_provider_binding(&frozen, current) {
-                            return Err(ToolError::Failed(
-                                "plugin tool contract changed before dispatch".into(),
-                            ));
-                        }
-                        current.binding.clone()
-                    };
-                    let session_id = context.execution.session_id.clone();
-                    let workspace_path = Some(live.workspace.path.clone());
-                    let operation =
-                        crate::tools::operation_uuid(&context.execution, &context.operation_id);
-                    let request = registry
-                        .services
-                        .request_with_work(
-                            maka_capabilities::call::Identity::Agent {
-                                execution: context.execution,
-                                operation_id: Some(context.operation_id),
-                            },
-                            cancel,
-                            access.custody().clone(),
-                        )
-                        .map_err(ToolError::Failed)?
-                        .with_sandbox_floor(&floor)
-                        .map_err(ToolError::Failed)?;
-                    dispatch_call(
-                        request,
-                        target_binding,
-                        CallToolInput {
-                            name,
-                            arguments: input,
-                            session_id,
-                            workspace_path,
-                        },
-                        operation,
-                    )
-                    .await
+                    registry
+                        .invoke(&frozen, input, context, live.workspace.path, &floor, cancel)
+                        .await
                 })
             });
             Ok(match presentation {
@@ -1020,7 +1029,7 @@ async fn discover_providers(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use base64::Engine as _;
     use maka_agent_api::tool_provider::{
@@ -1062,6 +1071,14 @@ mod tests {
             serde_json::to_vec(&manifest).unwrap(),
         );
         Package::new(files).unwrap()
+    }
+
+    pub(in crate::owner) fn provider() -> Arc<dyn Handler> {
+        Arc::new(HealthyProvider {
+            parallel_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            both_in_flight: Default::default(),
+            release_sibling: Default::default(),
+        })
     }
 
     struct HealthyProvider {

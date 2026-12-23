@@ -17,8 +17,12 @@
  * under the License.
  */
 
-use super::{Deployment, ExistingDeployment, Install, activation};
-use crate::{access, host_client::LiveHost};
+use super::{Deployment, ExistingDeployment, Install, Mode, activation};
+use crate::{
+    access,
+    args::{OutputMode, root_flag_suffix},
+    host_client::LiveHost,
+};
 use clap::Args;
 use maka_host_runtime::HostError;
 use serde::Serialize;
@@ -33,6 +37,9 @@ pub(crate) struct Setup {
     /// Reserve the result line so an interactive launcher can hide pairing secrets.
     #[arg(long)]
     framed: bool,
+    /// Print raw JSON even in an interactive terminal.
+    #[arg(long)]
+    json: bool,
 }
 
 // Contains a secret when pairing; never log or derive Debug.
@@ -46,7 +53,11 @@ struct Receipt {
 }
 
 impl Setup {
-    pub async fn run(self) -> Result<(), HostError> {
+    pub async fn run(self, stdout_tty: bool) -> Result<(), HostError> {
+        let explicit_root = self
+            .installation
+            .explicit_root()
+            .map(std::path::Path::to_owned);
         let pairing_input = self.principal.map(access::pairing_input).transpose()?;
         let (mut deployment, mut lease) =
             self.installation.install(ExistingDeployment::Reuse).await?;
@@ -65,18 +76,65 @@ impl Setup {
             None => None,
         };
         lease.validate()?;
-        let receipt = serde_json::to_string(&Receipt {
+        let receipt = Receipt {
             deployment,
             host,
             pairing,
-        })?;
-        let prefix = if self.framed {
-            "__MAKA_NATIVE_HOST_SETUP__"
-        } else {
-            ""
         };
-        println!("{prefix}{receipt}");
+        if self.framed || OutputMode::resolve(self.json, stdout_tty) == OutputMode::Json {
+            let json = serde_json::to_string(&receipt)?;
+            let prefix = if self.framed {
+                "__MAKA_NATIVE_HOST_SETUP__"
+            } else {
+                ""
+            };
+            println!("{prefix}{json}");
+        } else {
+            print!("{}", format_human(&receipt, explicit_root.as_deref()));
+        }
         drop(client);
         Ok(())
     }
+}
+
+fn format_human(receipt: &Receipt, explicit_root: Option<&std::path::Path>) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let root_flag = root_flag_suffix(explicit_root);
+    let mode = match receipt.deployment.mode {
+        Mode::OnDemand => "on-demand",
+        Mode::Supervised => "supervised",
+    };
+    let _ = writeln!(out, "Maka Host ready ({mode})");
+    let _ = writeln!(out, "  Root ID:   {}", receipt.deployment.root_id);
+    let _ = writeln!(
+        out,
+        "  Root dir:  {}",
+        receipt.deployment.root_path.display()
+    );
+    let _ = writeln!(
+        out,
+        "  Host:      pid {} · ws://127.0.0.1:{}/runtime-host",
+        receipt.host.pid, receipt.host.port
+    );
+    if let Some(pairing) = &receipt.pairing {
+        let _ = writeln!(out, "  Pairing:   credentialId={}", pairing.credential_id);
+        let _ = writeln!(out, "  Secret:    {}", pairing.credential);
+    }
+    let _ = writeln!(out, "Next steps:");
+    let _ = writeln!(
+        out,
+        "  Join a Maka Server:    maka host join --invite-link '<INVITE_LINK>'{root_flag}"
+    );
+    let _ = writeln!(
+        out,
+        "  Use a Public Relay:    maka host relay set <RELAY_URL>{root_flag}"
+    );
+    let _ = writeln!(
+        out,
+        "  Inspect Host logs:     maka host logs --root-id {}",
+        receipt.deployment.root_id
+    );
+    out
 }

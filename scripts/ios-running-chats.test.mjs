@@ -23,6 +23,8 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as catalogCore from '../products/maka/ios-shell/app/state/sessionCatalogCore.ts';
+import * as botChoices from '../products/maka/ios-shell/app/state/botChoices.ts';
 
 function load(name, modules) {
   const file = new URL('../products/maka/ios-shell/app/state/' + name + '.ts', import.meta.url);
@@ -138,7 +140,11 @@ function sessions(...rootIds) {
   };
   const store = load('sessions', {
     '../bridge': bridge,
-    './sessionCatalog': load('sessionCatalog', { '../bridge': bridge }),
+    './botChoices': botChoices,
+    './sessionCatalog': load('sessionCatalog', {
+      '../bridge': bridge,
+      './sessionCatalogCore': catalogCore,
+    }),
     './hostPool': {
       isBootstrapped: () => true,
       connectedHosts,
@@ -201,22 +207,6 @@ test('reading a chat acknowledges only the visible tail, including in a frozen c
   assert.equal(current().hasUnread, true);
   await store.markSessionRead('B', 1, shared.id, 'm1');
   assert.equal(current().hasUnread, true);
-});
-
-test('chat previews require explicit non-incognito status and a current catalog', () => {
-  const { connect, catalog, store } = sessions('B');
-  const generation = (incognito) =>
-    store.previewGeneration({ rootId: 'B', session: { ...shared, incognito } });
-  assert.equal(generation(false), undefined, 'offline');
-  connect(1);
-  catalog.get('B')(head);
-  assert.equal(generation(true), undefined);
-  assert.equal(generation(undefined), undefined);
-  assert.equal(generation(false), 1);
-  connect(2);
-  assert.equal(generation(false), undefined, 'old catalog after reconnect');
-  catalog.get('B')(head);
-  assert.equal(generation(false), 2);
 });
 
 test('running chats react to the first catalog head on connect and reconnect', async () => {

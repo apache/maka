@@ -20,7 +20,7 @@ use nsh_core::{
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{DragOptions, Headless};
+use nsh_testing::{DragOptions, Headless, TouchAction, TouchPointer};
 
 thread_local! {
     /// How many times each panel was rendered.
@@ -246,6 +246,13 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                         .render_drop_indicator(|_: &DockDropIndicator| {
                             view().test_id("drop-indicator")
                         })
+                        .render_drag_preview(|tab: &DockTab| {
+                            view()
+                                .test_id("drag-preview")
+                                .w(px(60.0))
+                                .h(px(20.0))
+                                .child(text(format!("Preview {}", tab.panel)))
+                        })
                         .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
                         .on_panel_remove(move |panel: &PanelId| removed.set(panel.to_string()))
                         .on_dock_open_change(move |event: &DockAreaEvent| {
@@ -349,6 +356,13 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                         .w(px(20.0))
                         .h(px(20.0))
                         .on_press(move || locked.set(true)),
+                )
+                .child(
+                    view()
+                        .test_id("unlock")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || locked.set(false)),
                 ),
         )
 }
@@ -635,6 +649,14 @@ fn shows_indicator(screen: &nsh_testing::Screen) -> bool {
         .layout_nodes()
         .iter()
         .any(|node| node.test_id.as_deref() == Some("drop-indicator"))
+}
+
+/// Whether the screen shows the drag preview the app renders.
+fn shows_preview(screen: &nsh_testing::Screen) -> bool {
+    screen
+        .layout_nodes()
+        .iter()
+        .any(|node| node.test_id.as_deref() == Some("drag-preview"))
 }
 
 /// A line 2 wide and 24 tall (a tab bar's height) at `x`, on the bars'
@@ -973,6 +995,184 @@ fn a_tab_released_inside_the_window_off_every_target_is_not_reported() {
     app.wait(std::time::Duration::from_millis(200)).unwrap();
     assert!(app.shows("Layout h([*a b]:400 [*c])"));
     assert!(app.shows("Outside []"));
+}
+
+#[test]
+fn locking_during_a_tab_drag_cancels_it_and_suppresses_outside_drop() {
+    let mut app = start(two_groups(), 1000.0);
+    // Start dragging tab `a` over group `c`'s content.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "id:tab-a".into(),
+                position: Some(point(px(40.0), px(12.0))),
+            },
+            TouchAction::Move {
+                position: point(px(600.0), px(300.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_until(
+        "the drag preview and indicator over c",
+        std::time::Duration::from_secs(5),
+        |screen| shows_preview(screen) && shows_indicator(screen),
+    )
+    .unwrap();
+
+    // Locking mid-drag cancels the active drag immediately.
+    app.press("id:lock").unwrap();
+    app.settle();
+    let preview_after_lock = shows_preview(app.screen());
+    let indicator_after_lock = shows_indicator(app.screen());
+
+    // Continuing to move (including outside the window) and releasing must
+    // neither revive the drag nor emit PanelDropOutside or alter the layout.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Move {
+                position: point(px(560.0), px(260.0)),
+            },
+            TouchAction::Move {
+                position: point(px(-20.0), px(120.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(
+        !preview_after_lock,
+        "drag preview must clear immediately when locked"
+    );
+    assert!(
+        !indicator_after_lock,
+        "drop indicator must clear immediately when locked"
+    );
+    assert!(!shows_preview(app.screen()));
+    assert!(!shows_indicator(app.screen()));
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Outside []"));
+
+    // Unlocking mid-drag after a lock-cancel also must not revive the cancelled
+    // gesture, and a subsequent fresh drag works normally.
+    app.press("id:unlock").unwrap();
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "id:tab-a".into(),
+                position: Some(point(px(40.0), px(12.0))),
+            },
+            TouchAction::Move {
+                position: point(px(600.0), px(300.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_until(
+        "the second drag preview and indicator over c",
+        std::time::Duration::from_secs(5),
+        |screen| shows_preview(screen) && shows_indicator(screen),
+    )
+    .unwrap();
+    app.press("id:lock").unwrap();
+    app.press("id:unlock").unwrap();
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Move {
+                position: point(px(-20.0), px(120.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(!shows_preview(app.screen()));
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    assert!(app.shows("Outside []"));
+
+    // A fresh drag while unlocked succeeds.
+    app.drag(
+        "id:tab-a",
+        point(px(560.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
+}
+
+#[test]
+fn zooming_during_a_tab_drag_cancels_it_and_suppresses_outside_drop() {
+    let mut app = start(two_groups(), 1000.0);
+    // Start dragging tab `a` over group `c`'s content.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "id:tab-a".into(),
+                position: Some(point(px(40.0), px(12.0))),
+            },
+            TouchAction::Move {
+                position: point(px(600.0), px(300.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_until(
+        "the drag preview and indicator over c",
+        std::time::Duration::from_secs(5),
+        |screen| shows_preview(screen) && shows_indicator(screen),
+    )
+    .unwrap();
+
+    // Zooming a group mid-drag cancels the active drag immediately.
+    app.press("id:zoom-a").unwrap();
+    app.wait_for("Zoom a").unwrap();
+    let preview_after_zoom = shows_preview(app.screen());
+    let indicator_after_zoom = shows_indicator(app.screen());
+
+    // Continuing to move outside the window and releasing must not revive
+    // the drag, emit PanelDropOutside, or alter the layout.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Move {
+                position: point(px(-20.0), px(120.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(
+        !preview_after_zoom,
+        "drag preview must clear immediately when zoomed"
+    );
+    assert!(
+        !indicator_after_zoom,
+        "drop indicator must clear immediately when zoomed"
+    );
+    assert!(!shows_preview(app.screen()));
+    assert!(!shows_indicator(app.screen()));
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Outside []"));
+
+    // Unzooming restores normal dragging.
+    app.press("id:unzoom").unwrap();
+    app.wait_for("Zoom out").unwrap();
+    app.drag(
+        "id:tab-a",
+        point(px(560.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
 }
 
 #[test]

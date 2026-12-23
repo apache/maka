@@ -196,10 +196,9 @@ export function ServerUpdates({
               </If>
               <If
                 when={
-                  current().mode === 'standalone' &&
-                  !waiting() &&
-                  !error() &&
-                  current().availableVersion
+                  current().mode === 'standalone' && !waiting() && !error()
+                    ? current().availableVersion
+                    : null
                 }
               >
                 {(version) => (
@@ -234,7 +233,7 @@ export function ServerUpdates({
         <If when={!status() && waiting()}>
           <SettingsRow label={tr('Reconnecting…')} />
         </If>
-        <If when={error() && !waiting() && expected()}>
+        <If when={error() && !waiting() ? expected() : null}>
           {(version) => (
             <SettingsRow
               label={tr('Could not confirm the update to {version}.', { version: version() })}

@@ -41,6 +41,13 @@ struct ManagerScenario: App {
 
     @MainActor
     func scenario() async throws {
+        func eventually(_ failure: Failure, _ matches: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !matches() {
+                guard Date() < deadline else { throw failure }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
         let mixed = MakaActivity.ContentState(running: 7, waiting: 2, observedAt: Date(), finished: false)
         let runningOnly = MakaActivity.ContentState(running: 3, waiting: 0, observedAt: Date(), finished: false)
         let waitingOnly = MakaActivity.ContentState(running: 0, waiting: 1, observedAt: Date(), finished: false)
@@ -70,10 +77,27 @@ struct ManagerScenario: App {
         }
         await manager.reconcile().value
         await manager.update(running: 1, waiting: 0, observedAt: Date(), partial: true).value
-        guard waiting.contentState.waiting == 1 else { throw Failure.lostWaiting }
+        try await eventually(.lostWaiting) {
+            let state = waiting.contentState
+            return state.running == 1 && state.waiting == 0 &&
+                activityMessages(state: state, stale: false, historicalWaiting: false) == [.staleWaiting, .running(1)]
+        }
         guard waiting.activityState != .ended && waiting.activityState != .dismissed else { throw Failure.lostWaiting }
         await manager.update(running: 0, waiting: 0, observedAt: Date()).value
-        guard waiting.activityState == .ended || waiting.activityState == .dismissed else { print("waiting state: \(waiting.activityState)"); throw Failure.waitingNotEnded }
+        try await eventually(.waitingNotEnded) { waiting.activityState == .ended || waiting.activityState == .dismissed }
+        await manager.update(running: 0, waiting: 2, observedAt: Date(), partial: true).value
+        guard let online = Activity<MakaActivity>.activities.first(where: { $0.contentState.waiting == 2 }) else { throw Failure.noActivity }
+        await manager.update(running: 3, waiting: 0, observedAt: Date(), partial: true).value
+        try await eventually(.lostWaiting) { online.contentState.running == 3 && !online.contentState.hasWaiting }
+        await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true, offlineWaiting: true).value
+        try await eventually(.lostWaiting) {
+            let state = online.contentState
+            return state.historicalOnly && !state.finished && MiniValue(state: state, fresh: true) == .stale
+        }
+        await manager.update(running: 0, waiting: 0, observedAt: Date(), partial: true).value
+        try await eventually(.waitingNotEnded) {
+            (online.activityState == .ended || online.activityState == .dismissed) && !online.contentState.finished
+        }
         let expired = MakaActivity.ContentState(running: 1, waiting: 0, observedAt: Date().addingTimeInterval(-301), finished: false)
         let running: Activity<MakaActivity>
         if #available(iOS 16.2, *) {
