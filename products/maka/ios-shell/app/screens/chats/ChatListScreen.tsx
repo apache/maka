@@ -129,7 +129,12 @@ import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
 import { selectionStroke } from './selectionStroke';
 import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
-import { adjacentChatKey, botReadTarget, selectableChats, type Selection } from './chatListSelection';
+import {
+  adjacentChatKey,
+  botReadTarget,
+  selectableChats,
+  type Selection,
+} from './chatListSelection';
 import {
   animateEditing,
   ChatListSelectionBar,
@@ -1289,7 +1294,7 @@ export function ChatListScreen(props: {
   const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
   const searchAvailable = () =>
     platform.os === 'ios' &&
-    !selection.editing() &&
+    !selection.editingLayout() &&
     !newChatOpen() &&
     !renamingItem() &&
     !isPairingModalOpen() &&
@@ -1370,8 +1375,6 @@ export function ChatListScreen(props: {
     () => selectionEpoch,
   );
   const begin = (keys?: string[]) => {
-    if (!props.active() || !batch.canBegin()) return;
-    catalogSearch?.command('detach');
     if (batch.begin(keys)) selectionEpoch++;
   };
   const selection = { ...batch, ...rowGestures(batch, visibleRows, begin) };
