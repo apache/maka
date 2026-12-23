@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  adjacentChatKey,
   beginBatch,
   botReadTarget,
   planBatch,
@@ -286,6 +287,18 @@ test('a delete confirmation binds the exact selection, revision and connection, 
   );
   epoch++;
   assert.equal(next.canConfirm(selection), false);
+});
+
+test('keyboard navigation follows visible chat identities and stops at either edge', () => {
+  const rows = [{ key: 'b' }, { key: 'a' }, { key: 'c' }];
+  assert.equal(adjacentChatKey([], undefined, 1), undefined);
+  assert.equal(adjacentChatKey(rows, undefined, 1), 'b');
+  assert.equal(adjacentChatKey(rows, undefined, -1), 'c');
+  assert.equal(adjacentChatKey(rows, 'b', -1), 'b');
+  assert.equal(adjacentChatKey(rows, 'c', 1), 'c');
+  assert.equal(adjacentChatKey(rows, 'a', -1), 'b');
+  assert.equal(adjacentChatKey(rows, 'a', 1), 'c');
+  assert.equal(adjacentChatKey(rows, 'removed', 1), undefined);
 });
 
 test('Baka marks only unread cursors, including an outbox outside the loaded catalog', () => {
