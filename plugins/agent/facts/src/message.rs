@@ -64,6 +64,11 @@ pub enum MessageOrigin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hop_count: Option<u8>,
     },
+    RoomSpace {
+        room_id: String,
+        space_id: String,
+        seat_id: String,
+    },
     Automation {
         automation_id: String,
         title: String,
@@ -165,6 +170,7 @@ impl MessageOrigin {
                 ));
             }
             Self::SessionCompletion { .. }
+            | Self::RoomSpace { .. }
             | Self::CrossRoot { .. }
             | Self::BotWorker { .. }
             | Self::DiscoveryReport { .. } => {}
@@ -240,6 +246,19 @@ impl MessageOrigin {
                 }
                 for mention in mentions {
                     crate::interaction::entity_id(mention)?;
+                }
+                Ok(())
+            }
+            Self::RoomSpace {
+                room_id,
+                space_id,
+                seat_id,
+            } => {
+                if room_id.trim().is_empty()
+                    || space_id.trim().is_empty()
+                    || seat_id.trim().is_empty()
+                {
+                    return Err("Room Space wake requires a room, space and seat");
                 }
                 Ok(())
             }

@@ -65,6 +65,7 @@ import {
   codeTextStyle,
   controlShadow,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontSizes,
   fontWeights,
@@ -426,6 +427,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         align="end"
         offset={4}
         margin={8}
+        {...dropdownMotionProps('bottom', 'end')}
         style={{ flexShrink: 0 }}
         popupStyle={{ ...floatingStyle(), width: 280, padding: 12, gap: 10 }}
         trigger={

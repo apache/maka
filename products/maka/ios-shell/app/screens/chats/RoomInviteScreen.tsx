@@ -117,7 +117,13 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
           });
           void refreshJoinedRooms(rootId);
           if (work.canWrite())
-            props.open({ rootId, title: room.title, hostName: room.hostName, ...joined });
+            props.open({
+              rootId,
+              title: room.title,
+              hostName: room.hostName,
+              mode: room.mode,
+              ...joined,
+            });
         })
         .finally(() => {
           props.busy(false);
@@ -128,6 +134,7 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
       rootId,
       title: room.title,
       hostName: room.hostName,
+      mode: room.mode,
       sessionId: room.sessionId,
       membershipId: room.membershipId,
     });
@@ -140,7 +147,13 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
       const joined = await rpc.mutate('agent', 'joinRoom', { uri, name: name().trim() });
       void refreshJoinedRooms(rootId);
       if (work.canWrite())
-        props.open({ rootId, title: room.title, hostName: room.hostName, ...joined });
+        props.open({
+          rootId,
+          title: room.title,
+          hostName: room.hostName,
+          mode: room.mode,
+          ...joined,
+        });
     });
     props.busy(false);
   };

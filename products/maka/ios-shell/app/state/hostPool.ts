@@ -40,6 +40,7 @@ import {
   enrollServer,
   refreshServer,
   hostQuery,
+  liveActivity,
   hostSnapshot as snapshot,
   networkChange,
   onHostState,
@@ -90,7 +91,7 @@ export type SessionLink = {
 type DeepLink =
   | SessionLink
   | { target: 'roomInvite'; uri: string }
-  | { target: 'chats' | 'pending' | 'settings' | 'scan' }
+  | { target: 'activity' | 'chats' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
 
@@ -409,6 +410,10 @@ export function openChatLink(
 }
 
 export function handleIncomingUrl(url: string) {
+  if (url === 'maka://activity') {
+    deepLinkRequest.set({ target: 'activity' });
+    return;
+  }
   const link = sessionLink(url);
   if (link) {
     deepLinkRequest.set(link);
@@ -885,10 +890,16 @@ export function startHostPool() {
     const active = lifecycle() === 'active';
     const route = network();
     const resumed = wasActive === false && active;
+    const firstActive = wasActive === undefined && active;
     const routeChanged = previousNetwork !== undefined && previousNetwork !== route;
     wasActive = active;
     previousNetwork = route;
     untracked(() => {
+      if (firstActive || resumed) {
+        void liveActivity({ kind: 'reconcile' }).catch((cause) =>
+          console.warn('Could not reconcile Live Activity', cause),
+        );
+      }
       if (active && (resumed || routeChanged) && connectedHosts().length > 0) {
         void networkChange().catch((cause) =>
           console.warn('Could not refresh network paths', cause),

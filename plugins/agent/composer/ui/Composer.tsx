@@ -1497,9 +1497,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               </If>
             </View>
           </ToolbarCompactProvider>
-          <If when={fileDragging()}>
-            <FileDropHint radius={cardRadius()} />
-          </If>
+          <FileDropHint visible={fileDragging()} radius={cardRadius()} />
           <If when={!fileDragging() && Boolean(externalDrop()?.active)}>
             <View
               style={[

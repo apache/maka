@@ -325,7 +325,7 @@ pub(crate) fn drop_char(surface: &Surface, window: NodeId) {
 /// elsewhere by dispatch. A null HWND would search the whole thread.
 pub(crate) fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
     let hwnd = if window == ROOT_ID {
-        surface.hwnd()
+        surface.display_hwnd()
     } else {
         crate::app_window::hwnd_of(surface, window)?
     };

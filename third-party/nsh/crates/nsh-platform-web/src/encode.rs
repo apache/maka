@@ -15,7 +15,7 @@ use nsh_core::{
     BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
     GradientKind, GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition,
     MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
-    Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
+    Transform, TransformKind, ViewKind, ViewProps, ViewStyle, WebSource,
     element::PropEnum,
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
     shader::ShaderLayer,
@@ -668,9 +668,8 @@ fn filters(list: &[Filter]) -> String {
     out
 }
 
-fn bezier(e: [f32; 4]) -> String {
-    format!("cubic-bezier({},{},{},{})", e[0], e[1], e[2], e[3])
-}
+use motion::{bezier, sampled_easing};
+mod motion;
 
 /// The CSS of a view's visual style, and of its border overlay (drawn
 /// over the children, as UIKit draws layer borders; also keeps borders
@@ -770,61 +769,7 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if cursor != "auto" {
         let _ = write!(css, "cursor:{cursor};");
     }
-    let mut border_transition = String::new();
-    if let Some(t) = &s.transition {
-        let mut props = Vec::new();
-        let p = t.properties;
-        if p.has(TransitionProps::COLORS) {
-            // `color`: a text's, on its element (`op_t`).
-            props.extend(["background-color", "outline-color", "color"]);
-        }
-        if p.has(TransitionProps::OPACITY) {
-            props.push("opacity");
-        }
-        if p.has(TransitionProps::TRANSFORM) {
-            props.push("transform");
-        }
-        if p.has(TransitionProps::SHADOW) {
-            props.push("box-shadow");
-        }
-        if p.has(TransitionProps::SHAPE) {
-            props.extend(["border-radius", "outline-width"]);
-        }
-        if p.has(TransitionProps::CLIP_PATH) {
-            props.push("clip-path");
-        }
-        if p.has(TransitionProps::FILTER) {
-            props.push("filter");
-        }
-        let easing = match t.spring {
-            // It times itself: its progress over the time it settles in.
-            Some(spring) => sampled_easing(|x| {
-                if x >= 1.0 {
-                    1.0
-                } else {
-                    spring.progress(x * spring.settle_ms())
-                }
-            }),
-            None => bezier(t.easing),
-        };
-        let timing = format!(
-            "transition-duration:{}ms;transition-delay:{}ms;transition-timing-function:{easing};",
-            t.run_ms(),
-            t.delay,
-        );
-        let _ = write!(css, "transition-property:{};{timing}", props.join(","));
-        // The overlay draws the border.
-        let mut border = Vec::new();
-        if p.has(TransitionProps::COLORS) {
-            border.push("border-color");
-        }
-        if p.has(TransitionProps::SHAPE) {
-            border.extend(["border-width", "border-radius"]);
-        }
-        if !border.is_empty() {
-            border_transition = format!("transition-property:{};{timing}", border.join(","));
-        }
-    }
+    let border_transition = motion::transitions(s, &mut css);
     if let Some(a) = &s.animation {
         let name = match a.keyframes {
             Keyframes::Spin => "nsh-spin",
@@ -914,6 +859,7 @@ fn kind_name(kind: ViewKind) -> &'static str {
         ViewKind::WebView => "web",
         ViewKind::Native => "native",
         ViewKind::Video => "video",
+        ViewKind::PluginSurface => "plugin",
     }
 }
 
@@ -1380,19 +1326,6 @@ fn spring(damping: f32, x: f32) -> f32 {
 /// enough points that the overshoot keeps its shape).
 fn spring_easing(damping: f32) -> String {
     sampled_easing(|x| spring(damping, x))
-}
-
-/// Samples of `curve` (progress at a fraction of the duration, from 0 to
-/// 1) as a CSS `linear()` easing.
-fn sampled_easing(curve: impl Fn(f32) -> f32) -> String {
-    const SAMPLES: usize = 48;
-    let mut out = String::from("linear(0");
-    for i in 1..=SAMPLES {
-        let v = curve(i as f32 / SAMPLES as f32);
-        let _ = write!(out, ",{}", (v * 1000.0).round() / 1000.0);
-    }
-    out.push(')');
-    out
 }
 
 /// The last shader snapshot sent to each DOM view. A changed constant
@@ -1945,6 +1878,25 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .num(v.progress_interval_ms)
                     .end();
             }
+            NativeProps::PluginSurface(p) => {
+                out.item("plugin")
+                    .num(*id)
+                    .opt_str(p.source.as_deref())
+                    .opt_str(p.content_hash.as_deref());
+                match p.limits.heap_mb {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                match p.limits.stack_kb {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                match p.limits.cpu_budget_ms {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                out.end();
+            }
         },
         MountItem::Command { id, command } => encode_command(out, *id, command),
         MountItem::Component { id, name } => out.item("comp").num(*id).str(name).end(),
@@ -1996,6 +1948,13 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         // (`preventScroll`): in place, as the pointer's focus asks.
         Command::Focus | Command::FocusInPlace => out.item("cmd").num(id).str("focus").end(),
         Command::Blur => out.item("cmd").num(id).str("blur").end(),
+        Command::SetPointerLock(locked) => {
+            out.item("cmd")
+                .num(id)
+                .str("pointerLock")
+                .bool(*locked)
+                .end();
+        }
         Command::ClearSelection => out.item("cmd").num(id).str("clearSelection").end(),
         Command::SelectAll => out.item("cmd").num(id).str("selectAll").end(),
         Command::ScrollTo { x, y, animated } => {
@@ -2079,6 +2038,22 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         Command::GoBack => out.item("cmd").num(id).str("goBack").end(),
         Command::GoForward => out.item("cmd").num(id).str("goForward").end(),
         Command::PostMessage(m) => out.item("cmd").num(id).str("postMessage").str(m).end(),
+        Command::PluginMessage(data) => {
+            let json = serde_json::to_string(data).unwrap_or_else(|_| "null".into());
+            out.item("cmd")
+                .num(id)
+                .str("pluginMessage")
+                .raw(&json)
+                .end();
+        }
+        Command::PluginBinary(bytes) => {
+            let handle = crate::store_plugin_binary(bytes.clone());
+            out.item("cmd")
+                .num(id)
+                .str("pluginBinary")
+                .num(handle)
+                .end();
+        }
         Command::InjectJavaScript(s) => {
             out.item("cmd").num(id).str("injectJavaScript").str(s).end();
         }

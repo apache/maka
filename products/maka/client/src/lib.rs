@@ -2297,6 +2297,22 @@ fn error(error: impl std::fmt::Display) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn test_local_socket(dir: &std::path::Path, label: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        std::path::PathBuf::from(format!(
+            r"\\.\pipe\maka-client-test-{label}-{}",
+            Uuid::new_v4()
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        dir.join(format!("{label}.sock"))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use maka_host_runtime::{
@@ -2321,7 +2337,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let epoch = Uuid::new_v4();
         let session = Uuid::new_v4();
@@ -2422,7 +2438,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let epoch = Uuid::new_v4();
         let session = Uuid::new_v4();
@@ -2575,7 +2591,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let epoch = Uuid::new_v4();
         let root_session = Uuid::new_v4();
@@ -2801,7 +2817,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let epoch = Uuid::new_v4();
         let session = Uuid::new_v4();
@@ -3069,7 +3085,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
         let connected = Connected {
@@ -3193,7 +3209,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
         let connected = Connected {
@@ -3300,7 +3316,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
         let connected = Connected {
@@ -3324,8 +3340,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 1) Query: accept, reserve, notify test that open() has succeeded and query()
-            // is mid-receive(), then verify dropping query() immediately closes the stream.
             let mut q = wire::Reader::new(listener.accept().await.unwrap());
             let opening: Opening = q.read().await.unwrap();
             assert!(matches!(opening.request, Request::Call { session: s } if s == session));
@@ -3334,7 +3348,7 @@ mod tests {
                 .unwrap();
             let _open: Value = q.read().await.unwrap();
             let _desc: Value = q.read().await.unwrap();
-            wire::write(&mut q.inner, &Reply::Ready).await.unwrap();
+            // Linux can report ECONNRESET instead of EOF if the peer drops with unread Ready bytes.
             server_query_in_flight.notify_one();
             let mut buf = [0u8; 1];
             let eof = tokio::time::timeout(Duration::from_secs(2), q.inner.read(&mut buf))
@@ -3343,7 +3357,6 @@ mod tests {
                 .unwrap();
             assert_eq!(eof, 0);
 
-            // 2) Subscription dropped without close(): verify stream drops immediately too.
             let mut sub = wire::Reader::new(listener.accept().await.unwrap());
             let opening: Opening = sub.read().await.unwrap();
             assert!(matches!(opening.request, Request::Call { session: s } if s == session));
@@ -3382,7 +3395,7 @@ mod tests {
                 _ = &mut query_fut => panic!("server never replied to query"),
                 () = query_in_flight.notified() => {}
             }
-            // query_fut drops here while mid-receive() after open() succeeded.
+            assert_eq!(client.pending_requests().await, 1);
         }
         assert_eq!(
             client.pending_requests().await,
@@ -3417,7 +3430,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
         let connected = Connected {
@@ -3521,7 +3534,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let (epoch, root_session, source, consumers, catalogue) = read_and_subscribe_catalogue();
         let ui_session = Uuid::new_v4();
@@ -3666,7 +3679,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let (epoch, session, source, consumers, catalogue) = read_and_subscribe_catalogue();
         let connected = Connected {
@@ -3752,7 +3765,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = dir.path().join("host.sock");
+        let socket = test_local_socket(dir.path(), "host");
         let mut listener = LocalListener::bind(&socket).unwrap();
         let (epoch, root_session, source, consumers, catalogue) = read_and_subscribe_catalogue();
         let ui_session = Uuid::new_v4();

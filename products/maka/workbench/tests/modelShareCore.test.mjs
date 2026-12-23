@@ -26,6 +26,9 @@ import {
   draftSharesExternalAgents,
   editShareDraft,
   extractUriDelivery,
+  formatTokenCount,
+  parseTokenLimit,
+  resolveTokenLimit,
   isPlausibleModelShareUri,
   isShareDraftValid,
   normalizeModelShareUri,
@@ -161,6 +164,7 @@ test('editShareDraft preserves existing scope, note, and custom expiry preset', 
     note: 'Workstation',
     inviteExpiresAtMs: 1000,
     grantExpiresAtMs: 999_999,
+    tokenLimit: 500_000_000,
     createdAtMs: 100,
     updatedAtMs: 200,
     consumerName: 'Alice Mac',
@@ -172,6 +176,10 @@ test('editShareDraft preserves existing scope, note, and custom expiry preset', 
   assert.equal(draft.note, 'Workstation');
   assert.equal(draft.expiryPreset, 'keep');
   assert.equal(draft.existingGrantExpiresAtMs, 999_999);
+  assert.equal(draft.tokenPreset, 'keep');
+  assert.equal(resolveTokenLimit(draft), undefined);
+  assert.equal(resolveTokenLimit({ ...draft, tokenPreset: 'unlimited' }), null);
+  assert.equal(resolveTokenLimit({ ...draft, tokenPreset: '100M' }), 100_000_000);
   assert.deepEqual(buildShareScope(draft), share.scope);
 
   const neverShare = { ...share, grantExpiresAtMs: null };
@@ -306,4 +314,39 @@ test('classifyExpiry categorizes never, expired, minutes, hours, and days', () =
   assert.deepEqual(classifyExpiry(now + 10 * 60_000, now), { kind: 'minutes', count: 10 });
   assert.deepEqual(classifyExpiry(now + 3 * 3_600_000, now), { kind: 'hours', count: 3 });
   assert.deepEqual(classifyExpiry(now + 5 * 86_400_000, now), { kind: 'days', count: 5 });
+});
+
+test('token limits accept exact positive counts and decimal SI suffixes', () => {
+  for (const [raw, count] of [
+    ['840', 840],
+    ['50M', 50_000_000],
+    ['1.5B', 1_500_000_000],
+    [' 250k ', 250_000],
+    ['1.001K', 1001],
+    ['0.000001m', 1],
+    ['1b', 1_000_000_000],
+  ])
+    assert.equal(parseTokenLimit(raw), count);
+  for (const raw of ['', '0', '-1', '1e6', '10mB', '2.5', '0.0001K', '9007199254740992', '20 K']) {
+    assert.equal(parseTokenLimit(raw), null);
+  }
+  const draft = { ...createShareDraft(), tokenPreset: 'custom', customTokens: '0' };
+  assert.equal(isShareDraftValid(draft), false);
+  draft.customTokens = '1.5B';
+  assert.equal(isShareDraftValid(draft), true);
+  assert.equal(resolveTokenLimit(draft), 1_500_000_000);
+});
+
+test('token counts round to tenths and promote rounded units', () => {
+  assert.deepEqual(
+    [0, 840, 12_400, 999_999, 12_400_000, 500_000_000, 1_200_000_000].map(formatTokenCount),
+    ['0', '840', '12.4K', '1M', '12.4M', '500M', '1.2B'],
+  );
+});
+
+test('an exhausted source can stay online and expiry takes precedence', () => {
+  const source = { state: 'exhausted', connectionStatus: 'online', needsReconnectTicket: false };
+  assert.deepEqual(sourceStatusMeta(source), { key: 'exhausted', tone: 'warning' });
+  assert.equal(sourceStatusMeta({ ...source, connectionStatus: 'expired' }).key, 'expired');
+  assert.equal(sourceStatusMeta({ ...source, connectionStatus: 'revoked' }).key, 'revoked');
 });

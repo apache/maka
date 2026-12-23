@@ -195,7 +195,11 @@ test('CLI builds use the requested target and artifact path', async (t) => {
         ['CFBundleDisplayName', 'Maka'],
         [
           'NSMicrophoneUsageDescription',
-          'Maka uses the microphone to transcribe speech into your message draft.',
+          'Maka uses the microphone for dictation and to share your voice when you turn on your microphone in a room.',
+        ],
+        [
+          'NSCameraUsageDescription',
+          'Maka shares your video when you turn on your camera in a room.',
         ],
         ['CFBundleExecutable', 'maka-desktop-shell'],
         ['CFBundleIconFile', 'Maka'],
@@ -290,6 +294,14 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       ...(macos ? ['-p', 'maka-host-shell'] : []),
       '-p',
       'maka-python-runtime',
+      '--bin',
+      'maka',
+      '--bin',
+      'maka-desktop-shell',
+      '--bin',
+      'maka-python-worker',
+      ...(macos ? ['--bin', 'maka-host-shell'] : []),
+      ...(triple.includes('-windows-') ? ['--bin', 'maka-service'] : []),
       '--release',
       '--timings',
       ...(linux ? ['--target', triple + '.2.28'] : target ? ['--target', target] : []),
@@ -673,7 +685,7 @@ test('linuxSystemLibraryRustflags appends host system library dirs only to final
   });
 });
 
-test('hardened desktop signing grants audio input only to the desktop shell', {
+test('hardened desktop signing grants audio input and camera only to the desktop shell', {
   skip: process.platform !== 'darwin',
 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'maka-microphone-signature-'));
@@ -717,7 +729,8 @@ test('hardened desktop signing grants audio input only to the desktop shell', {
   };
   const jit = 'com.apple.security.cs.allow-jit';
   const audio = 'com.apple.security.device.audio-input';
-  assert.deepEqual(rights(join(macos, names[0])), { [jit]: true, [audio]: true });
+  const camera = 'com.apple.security.device.camera';
+  assert.deepEqual(rights(join(macos, names[0])), { [jit]: true, [audio]: true, [camera]: true });
   assert.deepEqual(rights(join(macos, 'maka')), { [jit]: true });
   assert.deepEqual(rights(join(macos, 'maka-python-worker')), {});
   assert.deepEqual(

@@ -29,8 +29,8 @@ mod summary;
 mod tool;
 pub use activity::{Activity, ActivityKind, ActivityStatus, Selection};
 pub use summary::{
-    Cost, Group, ModelSummary, ModelTotals, Pending, ProviderSummary, Summary, Tokens, ToolSummary,
-    ToolTotals,
+    Cost, Group, ModelSummary, ModelTotals, Pending, ProviderSummary, Summary, Tokens, ToolScope,
+    ToolSummary, ToolTotals,
 };
 pub use tool::{ToolStatus, ToolUsage, ToolUsageResult, ToolUsageSource};
 
@@ -124,6 +124,7 @@ pub enum Origin {
 #[schemars(rename = "UsageModelAttempt")]
 pub struct ModelAttempt {
     pub request_id: String,
+    pub admission_sequence: u64,
     pub origin: Origin,
     pub session_id: Option<String>,
     pub binding: Option<ModelBinding>,
