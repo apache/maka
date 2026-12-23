@@ -336,7 +336,7 @@ async fn catalog_titles_follow_import_filtering_without_hiding_user_tag_mentions
     );
     let claude = format!(
         "{}\n{}\n{}\n{}\n",
-        json!({"type":"user","sessionId":"aa-bb","message":{"content":[{"type":"text","text":instructions}]}}),
+        json!({"type":"user","sessionId":"aa-aa","message":{"content":[{"type":"text","text":instructions}]}}),
         json!({"type":"assistant","sessionId":"aa-bb","message":{"content":"Hidden readiness acknowledgement"}}),
         json!({"type":"user","sessionId":"aa-bb","message":{"content":request}}),
         json!({"type":"last-prompt","sessionId":"aa-bb","lastPrompt":instructions}),
