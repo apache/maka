@@ -266,8 +266,15 @@ pub(super) enum Response {
         namespace: Option<String>,
         input: Option<String>,
     },
-    #[serde(rename = "function_call_output", alias = "custom_tool_call_output")]
-    Output {
+    #[serde(rename = "function_call_output")]
+    FunctionOutput {
+        call_id: Option<String>,
+        output: Value,
+        id: Option<String>,
+        name: Option<String>,
+    },
+    #[serde(rename = "custom_tool_call_output")]
+    CustomOutput {
         call_id: String,
         output: Value,
         id: Option<String>,
