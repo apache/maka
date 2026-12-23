@@ -93,6 +93,7 @@ import {
   captionTextStyle,
   codeTextStyle,
   defaultColors,
+  dropdownMotionProps,
   floatingStyle,
   lineWidth,
   PILL,
@@ -603,6 +604,7 @@ function ColorWell(props: {
         align="end"
         offset={4}
         margin={8}
+        {...dropdownMotionProps('bottom', 'end')}
         popupStyle={{ ...floatingStyle(), width: 248, padding: 12, gap: 10 }}
         trigger={
           <Button

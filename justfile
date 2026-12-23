@@ -76,6 +76,16 @@ fmt-check: setup
 typecheck: setup
     node scripts/ci.mjs run contracts
 
+# Run the pure-TypeScript typecheck gate without Rust compilation.
+[group('Checks')]
+typecheck-ts: setup
+    node scripts/ci.mjs check typecheck-ts
+
+# Regenerate checked-in workbench UI TypeScript declarations from Rust bindings.
+[group('Development')]
+ui-types-generate:
+    cargo run --locked -p maka-workbench --example ui_types -- --write
+
 # Run Rust behavior tests; pass nextest filters after the recipe name.
 [group('Checks')]
 test *args: setup

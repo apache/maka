@@ -78,6 +78,16 @@ export function insetSurface(): ViewStyle {
   return { backgroundColor: colors.inset, borderWidth: 1, borderColor: colors.line, borderRadius: radius.inset, borderCurve: "continuous", ...finish.inset };
 }
 
+/**
+ * Where content shows once it is chosen (a stage before a photo opens, a
+ * drop target): a dashed outline in the `faint` color, which stays clear on
+ * the card in both appearances (the `border` hairline nearly vanishes
+ * dashed on the dark card). Add the corners of what takes its place.
+ */
+export function emptySurface(): ViewStyle {
+  return { borderWidth: 1, borderStyle: "dashed", borderColor: colors.faint, borderCurve: "continuous" };
+}
+
 /** How far a row's hover fill reaches past its content on each side, and its
  * corners: none in the terminal, where a negative margin rounds away but
  * the padding stays a column, pushing the label in. */

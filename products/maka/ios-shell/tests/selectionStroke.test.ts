@@ -18,137 +18,127 @@
  */
 
 import assert from 'node:assert/strict';
-import { test, type TestContext } from 'node:test';
-import { setImmediate } from 'node:timers/promises';
-import { selectionStroke, nearbyRows } from '../app/screens/chats/selectionStroke.ts';
+import { test } from 'node:test';
+import { strokeModel, type Frame } from '../app/screens/chats/selectionStrokeModel.ts';
 
-function fingers(pageY: number) {
-  return [1, 2].map((identifier) => ({
+const pair = (y: number, x = 100) =>
+  [1, 2].map((identifier) => ({
     identifier,
-    pageY,
-    pageX: 100 + identifier * 40,
+    pageY: y,
+    pageX: x + identifier * 40,
     pointerType: 'touch' as const,
   }));
+const inset = { top: 30, bottom: 30 };
+const row = (index: number): Frame => ({
+  key: index === 14 ? undefined : String(index),
+  top: 40 + 50 * index,
+  bottom: 90 + 50 * index,
+});
+const catalog = Array.from({ length: 35 }, (_, i) => row(i));
+
+function sweep(y = 190, offset = 400) {
+  const model = strokeModel(pair(y), 360)!;
+  model.initialize(offset);
+  return model;
 }
 
-function gesture(t: TestContext, limit = 20, virtual = false) {
-  const ticks = new Map<number, () => void>();
-  let id = 0;
-  Object.assign(globalThis, {
-    requestAnimationFrame(fn: () => void) {
-      ticks.set(++id, fn);
-      return id;
-    },
-    cancelAnimationFrame(id: number) {
-      ticks.delete(id);
-    },
-  });
-  t.after(() => {
-    Reflect.deleteProperty(globalThis, 'requestAnimationFrame');
-    Reflect.deleteProperty(globalThis, 'cancelAnimationFrame');
-  });
-  const selected: string[] = [];
-  const commands: number[] = [];
-  let y = 400;
-  const frame = (top: number, height: number) => ({
-    bounds: { origin: { x: 0, y: top }, size: { height, width: 360 } },
-    pagePosition: { x: 0, y: top },
-  });
-  const row = (index: number) => ({
-    key: index === 14 ? undefined : String(index),
-    view: { measure: async () => frame(40 + 50 * index - y, 50) },
-  });
-  const stroke = selectionStroke(
-    fingers(190),
-    360,
-    {
-      ref: {
-        measure: async () => frame(40, 300),
-        scrollTo({ y: target, animated }) {
-          assert.equal(animated, false);
-          commands.push(target!);
-        },
-      },
-      offset: () => y,
-      insets: () => ({ top: 30, bottom: 30 }),
-    },
-    virtual
-      ? () => Array.from({ length: 8 }, (_, i) => row(Math.floor(y / 50) + i))
-      : nearbyRows(11, 7, row),
-    () => selected.length < limit,
-    (keys) => selected.push(...keys),
-  )!;
-  return {
-    stroke,
-    selected,
-    commands,
-    ticks,
-    async advance(clamped = false) {
-      assert.equal(ticks.size, 1);
-      const [id, fn] = ticks.entries().next().value!;
-      ticks.delete(id);
-      fn();
-      if (!clamped) y = commands.at(-1)!;
-      stroke.scroll();
-      await setImmediate();
-    },
-  };
-}
-
-test('holding the edge sweeps past the initial viewport once, skipping unavailable rows', async (t) => {
-  const { stroke, selected, commands, ticks, advance } = gesture(t);
-  stroke.move(fingers(306));
-  await setImmediate();
-  for (let i = 0; i < 10; i++) stroke.move(fingers(306));
-  assert.deepEqual(selected, ['11', '12', '13']);
-  for (let i = 0; i < 36; i++) await advance();
-  assert.ok(commands[0] > 400);
+test('edge sweep accumulates visible rows once, skips unavailable entries, and reverses direction', () => {
+  const model = sweep();
+  assert.equal(model.move(pair(306)), 'move');
+  assert.deepEqual(model.select(catalog, 40, 340, inset).keys, ['11', '12', '13']);
+  const selected = ['11', '12', '13'];
+  for (let i = 0; i < 36; i++) {
+    const dy = model.step(40, 340, inset);
+    assert.ok(dy > 0);
+    assert.equal(model.scroll(model.offset + dy), true);
+    selected.push(...model.select(catalog, 40, 340, inset).keys);
+  }
   assert.deepEqual(selected, ['11', '12', '13', '15', '16', '17', '18', '19', '20', '21']);
-  stroke.move(fingers(75));
-  await advance();
-  assert.ok(commands.at(-1)! < commands.at(-2)!);
-  stroke.cancel();
-  assert.equal(ticks.size, 0);
+  assert.equal(model.move(pair(75)), 'move');
+  assert.ok(model.step(40, 340, inset) < 0);
+  assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
+  model.cancel();
+  assert.equal(model.scroll(model.offset - 12), false);
+  assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
 });
 
-test('returning to the middle stops scrolling; losing a finger cancels the gesture', async (t) => {
-  const { stroke, ticks, advance, commands } = gesture(t);
-  stroke.move(fingers(78));
-  await setImmediate();
-  await advance();
-  assert.ok(commands[0] < 400);
-  stroke.move(fingers(210));
-  assert.equal(ticks.size, 0);
-  assert.equal(commands.length, 1);
-  stroke.move(fingers(78));
-  assert.equal(ticks.size, 1);
-  stroke.move(fingers(78).slice(1));
-  assert.equal(ticks.size, 0);
+test('center movement stops, an edge reverses, and losing a finger cancels', () => {
+  const model = sweep();
+  assert.equal(model.move(pair(78)), 'move');
+  assert.ok(model.step(40, 340, inset) < 0);
+  assert.equal(model.scroll(model.offset + model.step(40, 340, inset)), true);
+  assert.equal(model.move(pair(210)), 'move');
+  assert.equal(model.step(40, 340, inset), 0);
+  assert.equal(model.next(model.step(40, 340, inset), true), 'stop');
+  assert.equal(model.move(pair(78)), 'move');
+  assert.notEqual(model.step(40, 340, inset), 0);
+  assert.equal(model.move(pair(78).slice(1)), 'cancel');
+  assert.equal(model.move(pair(300)), 'cancel');
+  assert.equal(model.scroll(model.offset + 12), false);
 });
 
-test('termination before layout cannot select or start scrolling', async (t) => {
-  const { stroke, ticks, selected } = gesture(t);
-  stroke.move(fingers(78));
-  stroke.cancel();
-  await setImmediate();
-  assert.deepEqual(selected, []);
-  assert.equal(ticks.size, 0);
+test('termination before measured frames cannot select or advance', () => {
+  const model = sweep();
+  assert.equal(model.move(pair(78)), 'move');
+  model.cancel();
+  assert.equal(model.next(model.step(40, 340, inset), true), 'stop');
+  assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
+  assert.equal(model.scroll(model.offset - 12), false);
 });
 
-test('dragging over the dock cannot spend slots on hidden rows or scroll past the quota', async (t) => {
-  const { stroke, selected, ticks } = gesture(t, 3);
-  stroke.move(fingers(480));
-  await setImmediate();
+test('dragging beyond the dock only covers visible rows and the quota can stop further work', () => {
+  const model = sweep();
+  assert.equal(model.move(pair(480)), 'move');
+  const selected = model.select(catalog, 40, 340, inset).keys;
   assert.deepEqual(selected, ['11', '12', '13']);
-  assert.equal(ticks.size, 0);
+  assert.equal(selected.length, 3);
+  const dy = model.step(40, 340, inset);
+  assert.ok(dy > 0);
+  assert.equal(model.next(dy, selected.length < 3), 'stop');
+  assert.equal(model.next(dy, true), 'scroll');
 });
 
-test('recycled message rows keep joining the sweep until the native offset clamps', async (t) => {
-  const { stroke, selected, ticks, advance } = gesture(t, 20, true);
-  stroke.move(fingers(305));
-  await setImmediate();
-  for (let i = 0; i < 60 && !selected.includes('20'); i++) await advance();
+test('recycled frames continue the sweep until the native offset clamps', () => {
+  const model = sweep();
+  const selected: string[] = [];
+  assert.equal(model.move(pair(305)), 'move');
+  for (let i = 0; i < 60 && !selected.includes('20'); i++) {
+    const start = Math.floor(model.offset / 50);
+    const frames = Array.from({ length: 8 }, (_, index) => row(start + index));
+    selected.push(...model.select(frames, 40, 340, inset).keys);
+    assert.ok(model.step(40, 340, inset) > 0);
+    assert.equal(model.scroll(model.offset + model.step(40, 340, inset)), true);
+  }
   assert.deepEqual(selected, ['11', '12', '13', '15', '16', '17', '18', '19', '20']);
-  await advance(true);
-  assert.equal(ticks.size, 0);
+  assert.equal(model.scroll(model.offset), false);
+});
+
+test('vertical sweep waits for another row, covers skipped rows and never toggles on reversal', () => {
+  const rows = [
+    { key: 'a', top: 0, bottom: 70 },
+    { key: 'b', top: 70, bottom: 152 },
+    { key: 'c', top: 190, bottom: 260 },
+    { key: 'd', top: 260, bottom: 330 },
+  ];
+  const model = sweep(104, 0);
+  const none = { top: 0, bottom: 0 };
+  assert.equal(model.move(pair(136)), 'move');
+  assert.deepEqual(model.select(rows, -60, 460, none).keys, []);
+  assert.equal(model.move(pair(310).reverse()), 'move');
+  assert.deepEqual(model.select(rows, -60, 460, none).keys, ['b', 'c', 'd']);
+  assert.equal(model.move(pair(20)), 'move');
+  assert.deepEqual(model.select(rows, -60, 460, none).keys, ['a']);
+  assert.equal(model.move(pair(300)), 'move');
+  assert.deepEqual(model.select(rows, -60, 460, none).keys, []);
+});
+
+test('one finger, edge gestures, horizontal movement, pinch and third touches do not select', () => {
+  assert.equal(strokeModel(pair(40).slice(1), 360), undefined);
+  assert.equal(strokeModel(pair(40, -28), 360), undefined);
+  for (const points of [pair(45, 200), [pair(40)[0], pair(180)[1]], [...pair(120), pair(140)[0]]]) {
+    const model = sweep(40, 0);
+    assert.equal(model.move(points), 'cancel');
+    assert.equal(model.move(pair(220)), 'cancel');
+    assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
+  }
 });

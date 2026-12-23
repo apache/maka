@@ -636,12 +636,19 @@ fn evidence_source(
     let Some(fact) = fact else {
         return Err(invalid("memory evidence source unavailable"));
     };
+    let mut blocks = crate::recall::blocks::BlockReader::default();
     if let (Some(bid), Some(bslot)) = (block_id, block_slot) {
-        body = crate::recall::blocks::load_slot(c, bid, bslot)?.body;
+        body = blocks.slot(c, bid, bslot)?.body;
     }
     if let Some(ref_seq) = ref_seq {
         body = crate::recall::index::resolve_body_ref(
-            c, ns_id, sequence, ref_seq, ref_start, ref_end,
+            c,
+            ns_id,
+            sequence,
+            ref_seq,
+            ref_start,
+            ref_end,
+            &mut blocks,
         )?;
     }
     let configuration: serde_json::Value = serde_json::from_str(&configuration)?;

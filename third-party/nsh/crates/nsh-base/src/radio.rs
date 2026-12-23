@@ -10,9 +10,14 @@ use crate::{
 };
 
 /// What a [`Radio`] finds of its [`RadioGroup`] through context: the set
-/// it moves in, and the element that describes the set.
+/// it moves in, the element that describes the set, and whether the set
+/// is invalid.
 #[derive(Clone)]
-struct RadioGroupContext(Roving, Prop<Option<nsh_core::element::ElementTarget>>);
+struct RadioGroupContext(
+    Roving,
+    Prop<Option<nsh_core::element::ElementTarget>>,
+    Prop<bool>,
+);
 
 /// The props of [`Radio`].
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -32,6 +37,12 @@ pub struct RadioProps {
     /// What screen readers say: the option, when its children have no text
     /// that says it.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The value does not pass the app's checks: screen readers say it is
+    /// invalid each time they reach it, as [`crate::Checkbox`]'s
+    /// `invalid`. In a [`RadioGroup`], the group's `invalid` marks every
+    /// radio of the set. No look of its own; the app styles the error.
+    #[prop(default)]
+    pub invalid: Prop<bool>,
     /// How far outside its bounds presses still count, as a view's
     /// `hitSlop`: one number for every side, or the sides named (each left
     /// out 0). A small radio (a dot with no label) takes presses a finger
@@ -80,8 +91,10 @@ pub fn Radio(props: RadioProps, cx: Scope<RadioEvent>) -> impl IntoElement {
     let terminal = is_terminal();
     let node = element_ref();
     let group = use_context::<RadioGroupContext>();
-    let described_by = group.as_ref().map(|RadioGroupContext(_, d)| *d);
-    let set = group.map(|RadioGroupContext(set, _)| {
+    let described_by = group.as_ref().map(|RadioGroupContext(_, d, _)| *d);
+    let group_invalid = group.as_ref().map(|RadioGroupContext(_, _, i)| *i);
+    let invalid = props.invalid;
+    let set = group.map(|RadioGroupContext(set, _, _)| {
         set.register(node, checked, props.disabled, move || {
             if !checked.get_untracked() {
                 cx.emit(RadioEvent::Change(true));
@@ -101,6 +114,7 @@ pub fn Radio(props: RadioProps, cx: Scope<RadioEvent>) -> impl IntoElement {
             AccessibilityState {
                 checked: Some(if on { Checked::True } else { Checked::False }),
                 selected: on,
+                invalid: invalid.get() || group_invalid.is_some_and(|i| i.get()),
                 ..AccessibilityState::default()
             }
         })
@@ -137,6 +151,12 @@ pub struct RadioGroupProps {
     /// (the radios take the focus, not the set), as a view's
     /// `accessibilityDescribedBy`.
     pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
+    /// The choice does not pass the app's checks (a required set left
+    /// unpicked): screen readers say each radio is invalid as it is
+    /// focused (the radios take the focus, not the set). No look of its
+    /// own; the app styles the error.
+    #[prop(default)]
+    pub invalid: Prop<bool>,
     /// The radios of the set, and whatever the app lays out between them.
     pub children: Prop<Children>,
 }
@@ -164,6 +184,7 @@ pub fn RadioGroup(props: RadioGroupProps, _cx: Scope<NoEvent>) -> impl IntoEleme
     provide_context(RadioGroupContext(
         Roving::new(Pattern::Radios(axis)),
         props.accessibility_described_by,
+        props.invalid,
     ));
     view()
         .role(AccessibilityRole::Radiogroup)

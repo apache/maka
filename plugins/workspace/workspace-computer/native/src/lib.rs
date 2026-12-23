@@ -175,6 +175,12 @@ impl Computer {
                 basis,
                 surface: native.confirmation.clone(),
             });
+            if native.emergency_stopped() {
+                drop(native);
+                self.sessions
+                    .end(&invocation.session_id, &epoch, sessions::End::Interrupted);
+                return Err(failed("Computer run interrupted"));
+            }
             let mut value = if name == "desktop" {
                 let request: api::DesktopRequest = serde_json::from_value(input).map_err(failed)?;
                 let required = maka_computer_use::system_permission::required(&request);
@@ -256,10 +262,7 @@ impl Computer {
                 .as_str()
                 .and_then(|id| epoch.preview.target(id));
             drop(native);
-            if matches!(
-                value["stop"]["reason"].as_str(),
-                Some("emergency" | "user_input" | "cancelled")
-            ) {
+            if matches!(value["stop"]["reason"].as_str(), Some("emergency")) {
                 self.sessions
                     .end(&invocation.session_id, &epoch, sessions::End::Interrupted);
             }

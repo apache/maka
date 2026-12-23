@@ -1,7 +1,6 @@
 // A case of the API's test suite (docs/dev/compatibility.md): the look and
 // the input props of `Terminal` of `nsh/base`: the app's font
-// (`fontFamily`, `fontSize`) and row height (`lineHeight`), the cursor's
-// class and style (`cursorClass`, `cursorStyle`), how many lines scrolled
+// (`fontFamily`, `fontSize`) and row height (`lineHeight`), how many lines scrolled
 // off the top are kept (`scrollback`), the bell a program rings
 // (`onBell`), and what a keyboard composes sent as it changes
 // (`sendComposing`).
@@ -23,8 +22,6 @@ export default function BaseTerminalProps() {
         fontSize={20}
         lineHeight={30}
         scrollback={2}
-        cursorClass="bg-[#00ff00]"
-        cursorStyle={{ opacity: 0.5 }}
         sendComposing
         onData={({ data }) => typed.set(typed() + data)}
         onBell={() => bells.set(bells() + 1)}

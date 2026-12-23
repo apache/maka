@@ -322,6 +322,8 @@ fn key_code(key: Key) -> Option<u16> {
         Key::PageUp => 116,
         Key::PageDown => 121,
         Key::F(n) => return crate::keymap::function_key_code(n),
+        // Apple keyboards have no Print Screen; F13 sits there.
+        Key::PrintScreen => 105,
     })
 }
 

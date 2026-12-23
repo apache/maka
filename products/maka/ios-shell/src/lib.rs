@@ -39,6 +39,9 @@ pub fn ios_bundle() -> Bundle {
     caps.share = true;
     caps.speech = true;
     caps.status_bar = true;
+    caps.notifications = true;
+    caps.application = true;
+    caps.webview = Some(Vec::new());
     let mut open_url = nsh_core::access::OpenUrlGrant::default();
     open_url.schemes.push("https".into());
     caps.open_url = Some(open_url);
@@ -79,11 +82,29 @@ pub fn engine_config_with_bridge(
     shell_config(host, runtime, Some(bridge))
 }
 
+pub fn register_space_web_scheme() {
+    if let Ok(scheme) = nsh_core::web_resource::WebUrlScheme::new(
+        maka_plugin_core::space_web::SPACE_WEB_SCHEME,
+        |request| match maka_plugin_core::space_web::global_space_web_assets()
+            .resolve_url(request.url())
+        {
+            Ok(asset) => request.respond(nsh_core::web_resource::WebResource::new(
+                asset.mime_type,
+                asset.bytes,
+            )),
+            Err(_) => request.fail(),
+        },
+    ) {
+        nsh_core::web_resource::register_global_url_scheme(scheme);
+    }
+}
+
 fn shell_config(
     host: HostChannel,
     runtime: tokio::runtime::Handle,
     bridge: Option<&bridge::HostBridge>,
 ) -> EngineConfig {
+    register_space_web_scheme();
     EngineConfig {
         header_heights: nsh_core::NO_NATIVE_HEADER,
         limits: Limits::standalone(),
@@ -200,6 +221,22 @@ fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
         ..EngineConfig::new(bundle)
     })
     .unwrap()
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn quoting_an_excerpt_preserves_the_draft_without_submitting() {
+    let host = HostChannel::new();
+    let (sent, received) = std::sync::mpsc::channel();
+    host.handle("ios.hostMutate", move |mut call| {
+        sent.send(call.take_data()).unwrap();
+    });
+    let mut app = preview_fixture("tests/quoteExcerpt.tsx", host);
+    app.wait_for("text:unfinished | ell | original").unwrap();
+    assert_eq!(
+        received.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
 }
 
 #[cfg(all(test, not(target_os = "ios")))]
@@ -346,4 +383,30 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
         app.screen().clipboard(),
         Some(format!("a*b\n- user\n  2) next\n\n{plain}").as_str())
     );
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn menu_only_exposes_verified_bytes_from_the_current_connection() {
+    use serde_json::json;
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| {
+        let query = call.data().clone();
+        send.send(query.clone()).unwrap();
+        call.resolve(json!({"value":{
+            "source":query["input"]["source"], "kind":"ready", "offset":0,
+            "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "totalBytes":68, "mimeType":"image/png",
+            "digest":"sha256:6b1048f8a6d40bac0b2954c18fefa40c4ea7a96120fc2e54b7317c0e43c2bbec"
+        }}));
+    });
+    let mut app = preview_fixture("tests/menuPreview.tsx", host);
+    app.wait_for("text:cold").unwrap();
+    assert!(reads.try_recv().is_err());
+    app.press("role:button[Open]").unwrap();
+    app.wait_for("text:verified").unwrap();
+    assert_eq!(reads.try_iter().collect::<Vec<_>>(), [
+        json!({"kind":"uploaded","id":"doc"}), json!({"kind":"artifact","id":"art"})
+    ].map(|source| json!({"rootId":"root","generation":1,"endpoint":"agent","method":"attachmentImage",
+        "input":{"sessionId":"chat","source":source,"offset":0}})));
 }

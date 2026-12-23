@@ -140,7 +140,7 @@ export function DiffScreen(props: {
     const extendLabel = (delta: -1 | 1) =>
       delta < 0 ? tr('Extend selection up') : tr('Extend selection down');
     function lineActions() {
-      if (!props.canQuote || !props.active() || !lines().first) return [];
+      if (!props.canQuote || !props.active() || !lines().defaultQuote) return [];
       const range = selected();
       if (!range)
         return [{ name: 'first', label: tr('Select first line'), run: () => move(1, false) }];
@@ -366,8 +366,8 @@ export function DiffScreen(props: {
                   compact
                   pill
                   minHeight={spacing.rowMinHeight}
-                  disabled={limitReached() || !lines().first}
-                  onPress={() => quoteAndReturn(selected() ?? lines().first)}
+                  disabled={limitReached() || !lines().defaultQuote}
+                  onPress={() => quoteAndReturn(selected() ?? lines().defaultQuote)}
                 />
               </View>
             </View>

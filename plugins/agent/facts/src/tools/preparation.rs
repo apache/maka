@@ -205,6 +205,20 @@ impl PreparedEffect {
         Ok(())
     }
 
+    pub async fn execute_background(
+        mut self,
+        cancellation: CancellationToken,
+    ) -> Result<ToolSuccess, ToolError> {
+        if self.approval_id().is_some()
+            || matches!(self.execution, Some(PreparedExecution::NativeApproval(_)))
+        {
+            return Err(ToolError::Failed(
+                "Background tools cannot request approval".into(),
+            ));
+        }
+        self.start(cancellation).await
+    }
+
     pub(super) fn start(&mut self, cancellation: CancellationToken) -> ToolFuture<ToolSuccess> {
         if let Err(error) = self.admit() {
             return Box::pin(async { Err(error) });

@@ -1,7 +1,7 @@
 ---
 title: 样式
 description: Rust 中的类型化样式方法与 TSX 中的 style 属性：flexbox、grid 和 CSS 效果，包括颜色、边框、圆角、阴影、渐变、滤镜、变换和过渡，以及各平台的差异。
-order: 32
+order: 30
 group: ui
 demo: guide-styling
 ---
@@ -188,7 +188,7 @@ view()
 - **宽度和颜色**可按边设置：`borderTopWidth`、`borderRightWidth`……`borderTopColor`……，它们在两个方向上都保持各自的一侧；以及跟随[布局方向](./layout.md)的 `borderStartWidth`、`borderEndWidth`、`borderStartColor`、`borderEndColor`（Rust 中的 `.border_t(..)`、`.border_t_color(..)`、`.border_s(..)`、`.border_e_color(..)` 等）。
 - **颜色**：设置了宽度而没有设置颜色的边，用文字颜色绘制，与 CSS 的 `currentColor` 相同：`{ borderWidth: 1, color: "#0969da" }` 画出蓝色边框。
 - **圆角半径**可按角设置：`borderTopLeftRadius`、`borderTopRightRadius`、`borderBottomRightRadius`、`borderBottomLeftRadius`，以及跟随[布局方向](./layout.md)的 `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius`（顶部起始、顶部结束、底部起始、底部结束；Rust 中的 `.rounded_tl(..)` 等、`.rounded_ss(..)`、`.rounded_se(..)`、`.rounded_es(..)`、`.rounded_ee(..)`，以及预设 `.rounded_lg()`、`.rounded_full()` 等）。
-- **`borderCurve: "continuous"`**（`.border_curve(BorderCurve::Continuous)`，类名 `corner-squircle`）绘制超椭圆圆角，曲率平滑过渡到边，就像 iOS 应用图标：iOS、Android、macOS、Linux 支持，Web 上在浏览器支持 CSS `corner-shape` 时生效（Chromium）；其他情况下是相同半径的圆角。胶囊形状（`borderRadius` 为高度一半）仍是胶囊。
+- **`borderCurve: "continuous"`**（`.border_curve(BorderCurve::Continuous)`，类名 `corner-squircle`）绘制超椭圆圆角，曲率平滑过渡到边，就像 iOS 应用图标：iOS、Android、macOS、Linux、Windows 支持，Web 上在浏览器支持 CSS `corner-shape` 时生效（Chromium）；其他情况下是相同半径的圆角。胶囊形状（`borderRadius` 为高度一半）仍是胶囊。
 - **`overflow: "hidden"`**（`.overflow_hidden()`）把子视图裁剪到圆角形状内。裁掉的部分在布局上同样被裁掉：它不会进入外层滚动视图的内容尺寸，所以一个盒子把子视图按更大的尺寸排版、再用 `transform` 缩小（transform 不影响布局）时，不会让滚动视图多出可滚动的范围。
 
 超过边长一半的半径会被截断，所以 `borderRadius: 9999`（`.rounded_full()`）会得到圆形或胶囊。
@@ -270,8 +270,8 @@ view()
 |---|---|---|
 | `filter` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`（不写颜色时用文字颜色，与 CSS 相同）；多个之间用空格分隔 | `.brightness(n)`、`.contrast(n)`、`.grayscale(n)`、`.hue_rotate(angle)`、`.invert(n)`、`.saturate(n)`、`.sepia(n)`、`.blur(px(..))` |
 | `backdropFilter` | 作用于视图背后内容的滤镜：`"blur(10px)"`（毛玻璃） | `.backdrop_blur(px(10.0))`、`.backdrop_saturate(n)` 等 |
-| `glassEffect` | `"regular"` 或 `"clear"`，在 iOS 26、macOS 26 及更高版本绘制 Apple 的 Liquid Glass；`"none"`（默认值）使用 `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
-| `glassTintColor` | 在 iOS 26 和 macOS 26 上，玻璃材质染上的颜色；`null`（默认值）恢复系统默认 | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
+| `glassEffect` | `"regular"` 或 `"clear"`，在 iOS 26、macOS 26 及更高版本绘制 Apple 的 Liquid Glass，在 Android 13 及更高版本绘制外观一致的玻璃材质；`"none"`（默认值）使用 `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
+| `glassTintColor` | 在 iOS 26、macOS 26 和 Android 13 上，玻璃材质染上的颜色；`null`（默认值）恢复系统默认 | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
 | `mixBlendMode` | 视图与其背后内容的混合方式：`"multiply"`、`"screen"`、`"overlay"` 等 | `.mix_blend_mode(BlendMode::Multiply)` |
 
 ```tsx tabs
@@ -317,8 +317,9 @@ Web、Windows 和 Linux 对视图应用所有滤镜；macOS 视图在 iOS 支持
 view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 ```
 
-`glassEffect` 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass。`"regular"` 使用标准材质，
-`"clear"` 从背景获取的颜色更少。配合 `backdropFilter`，可在更早的 iOS 版本及其他平台上显示模糊效果。
+`glassEffect` 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass。Android 13 及更高版本
+绘制外观一致的自有玻璃材质：磨砂的主体、折射的边缘和一圈细边。`"regular"` 使用标准材质，
+`"clear"` 从背景获取的颜色更少。配合 `backdropFilter`，可在更早的系统及其他平台上显示模糊效果。
 玻璃层随视图的尺寸和圆角更新。
 
 ```tsx
@@ -330,7 +331,7 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 仍然会透出窗口在它背后的内容。类名 `glass`、`glass-clear` 和 `glass-none` 设置 `glassEffect`（`"regular"`、
 `"clear"`、`"none"`）。面板背景保持透明或轻微半透明：不透明的填充画在玻璃之上，会把玻璃遮住。
 
-在材质后加上 `interactive`（`"regular interactive"`、`"clear interactive"`），玻璃会在 iOS 26、macOS 27 及更高版本上响应按压：按住时向外扩展，高光随手指或指针移动。互动玻璃按自身形状裁剪内容，即使 `overflow` 为 `"visible"` 也如此。其他系统上与普通材质相同。Rust 中传入 `GlassEffect::Regular.interactive()`。
+在材质后加上 `interactive`（`"regular interactive"`、`"clear interactive"`），玻璃会在 iOS 26、macOS 27、Android 13 及更高版本上响应按压：按住时向外扩展，高光随手指或指针移动。互动玻璃按自身形状裁剪内容，即使 `overflow` 为 `"visible"` 也如此。在 iOS 和 macOS 上，它还会接收落在上面的触摸；在 Android 上，没有按压或拖动处理的玻璃会把触摸留给外层视图，因此从列表内的玻璃头部开始拖动，列表仍会滚动。其他系统上与普通材质相同。Rust 中传入 `GlassEffect::Regular.interactive()`。
 
 ```tsx tabs
 <View onPress={onAction} style={{ height: 36, paddingHorizontal: 18, borderRadius: 18, backdropFilter: "blur(20px)", glassEffect: "regular interactive" }}>
@@ -355,7 +356,7 @@ view()
 </Sheet>
 ```
 
-`glassTintColor` 在 iOS 26 和 macOS 26 上给玻璃染色：`null`（或移除该键）恢复系统默认。
+`glassTintColor` 在 iOS 26、macOS 26 和 Android 13 上给玻璃染色：`null`（或移除该键）恢复系统默认。
 显式透明色仍是 tint，不等于重置。没有 `glassEffect` 时不产生效果，更早系统的模糊回退不变。
 Rust 可以直接传颜色，也可以绑定 `Signal<Option<AdaptiveColor>>`：
 
@@ -549,11 +550,11 @@ view()
 | 样式键 | 类 | 作用 |
 |---|---|---|
 | `placeholderColor` | `placeholder:text-*` | `<Input>` 占位文字的颜色 |
-| `selectionColor` | `selection:bg-*` | `<Input>` 或可选中 `<Text>` 的选区高亮 |
+| `selectionColor` | `selection:bg-*` | `<Input>` 或可选中 `<Text>` 的选区高亮：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮（`selection:bg-primary/20`） |
 | `tintColor` | `tint-*` | 重新给 `<Image>` 的不透明像素上色（模板图片、图标） |
 | `borderCurve` | | `"continuous"`：与边平滑衔接的圆角，与系统自身的圆角一致（Apple 的连续圆角） |
-| `glassEffect` | | 在 iOS 26 和 macOS 26 上于视图背后绘制 Apple 的 Liquid Glass，其他平台使用 `backdropFilter` |
-| `glassTintColor` | | 该玻璃在 iOS 26 和 macOS 26 上的染色；`null` 恢复原生默认值 |
+| `glassEffect` | | 在 iOS 26 和 macOS 26 上于视图背后绘制 Apple 的 Liquid Glass，在 Android 13 上绘制外观一致的材质，其他平台使用 `backdropFilter` |
+| `glassTintColor` | | 该玻璃在 iOS 26、macOS 26 和 Android 13 上的染色；`null` 恢复原生默认值 |
 | `writingDirection` | | 文字的基础方向：`"auto"`（默认，按内容判断，与平台自带的文字控件一致）、`"ltr"` 或 `"rtl"`；布局方向由 `direction` 设置 |
 | `textAlignVertical` | | 文字比 `<Text>` 的框矮时的位置：`"top"`（默认）、`"center"` 或 `"bottom"` |
 | `textAlign: "auto"` | | 文字的自然一侧，由其方向决定（默认） |

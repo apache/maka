@@ -1,0 +1,32 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+"No active sessions" = "沒有活躍對話";
+"Attention was needed at last sync" = "上次同步時有待處理項目";
+"Activity expired" = "活動狀態已過期";
+"Observed at" = "更新於";
+"Last observed" = "上次更新";
+"Activity at last sync" = "上次同步時的活動";
+"Running: %lld" = "執行中：%lld";
+"Waiting: %lld" = "待處理：%lld";
+"%lld session is running" = "%lld 個對話正在執行";
+"%lld sessions are running" = "%lld 個對話正在執行";
+"%lld session is waiting" = "%lld 個對話等待處理";
+"%lld sessions are waiting" = "%lld 個對話等待處理";
+"Sessions are waiting" = "有對話等待處理";
+"Sessions are running" = "有對話正在執行";

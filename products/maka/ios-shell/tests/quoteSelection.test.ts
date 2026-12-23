@@ -26,6 +26,8 @@ import {
   replyQuoteRows,
   sentQuoteSource,
 } from '../app/screens/chats/quoteSelection.ts';
+import { earlierPages, joinHistory } from '../app/state/earlierPages.ts';
+import type { AgentHistoryChunk } from '../app/bridge';
 import type { HistoryRow } from '../app/state/chat';
 
 const row = (key: string, role: 'user' | 'assistant', text: string): HistoryRow =>
@@ -99,4 +101,39 @@ test('foreign or unaddressed quotes cannot initiate a local history seek', () =>
   const quote = { ...preview, sourceSessionId: 'elsewhere', sourceMessageId: 'm' };
   assert.equal(sentQuoteSource(quote, 'chat'), undefined);
   assert.ok(sentQuoteSource(quote, 'elsewhere'));
+});
+
+test('quote seek keeps duplicate excerpts in order and stops at the original page', () => {
+  const quote = { text: 'Hello', sourceMessageId: 'original', truncated: false };
+  const cursor = (sequence: number) => ({
+    position: { kind: 'live' as const, sequence, itemIndex: 0, fact: 'message' },
+    offset: 0,
+  });
+  const message = (messageId: string, sequence: number): AgentHistoryChunk => ({
+    role: 'user',
+    field: 'body',
+    importedTurn: null,
+    tool: null,
+    totalBytes: 5,
+    ...cursor(sequence),
+    order: { path: [sequence], itemIndex: 0 },
+    messageId,
+    text: quote.text,
+  });
+  const tail = { ...message('new', 4), quotes: [quote] };
+  const source = sentQuoteSource(tail.quotes[0], 'test-session');
+  assert.ok(source);
+  const seek = earlierPages(tail, cursor(3), (page) => page.some(source));
+  assert.deepEqual(seek.next(), { done: false, value: cursor(3) });
+  assert.deepEqual(seek.next({ chunks: [message('other', 3)], before: cursor(2) }), {
+    done: false,
+    value: cursor(2),
+  });
+  const result = seek.next({ chunks: [message('original', 2)], before: cursor(1) });
+  assert.ok(result.done);
+  assert.deepEqual(result.value.before, cursor(1));
+  assert.deepEqual(
+    joinHistory(result.value.chunks, [tail]).map((chunk) => chunk.messageId),
+    ['original', 'other', 'new'],
+  );
 });

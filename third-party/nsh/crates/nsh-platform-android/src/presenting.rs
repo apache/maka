@@ -20,7 +20,7 @@ use nsh_core::{NodeId, flatten::Flattener};
 
 use crate::java::java;
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The `NshView` of the surface whose UI-thread function runs now.
     static CURRENT: RefCell<Option<GlobalRef>> = const { RefCell::new(None) };
     /// Its mount rewrite: a node mounted without a `View` resolves to its host.

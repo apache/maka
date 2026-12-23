@@ -27,12 +27,12 @@ import { computerPermissionClient } from './computerPermissionClient';
 import { SettingsButton } from './SettingsPage';
 import {
   ComputerPermissionSetup,
-  PermissionApplication,
+  PermissionDragRow,
   systemPermissionName,
   type SystemPermissionDisplayGrant,
 } from './ComputerPermissionSetup';
 import type { SystemPermissionRequest } from './computerPermissionSetupState';
-import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
+import { C, captionTextStyle, fontWeights } from './ui';
 
 function ComputerPermissionSetupEntry() {
   const params = shell.params as {
@@ -63,6 +63,7 @@ function ComputerPermissionSetupEntry() {
     const error = signal('');
     const reveal = async () => {
       try {
+        error.set('');
         await shell.call('permissionGuide.reveal');
       } catch {
         error.set(tr('permissionGuide.finderFailed'));
@@ -74,35 +75,30 @@ function ComputerPermissionSetupEntry() {
         title={systemPermissionName(grant)}
         titleBar={{ style: 'hidden', height: 0 }}
       >
-        <View class="flex-1 p-3 gap-1" style={{ backgroundColor: C.surface }}>
-          <Text
-            style={{ fontSize: fontSizes.title, fontWeight: fontWeights.semibold, color: C.text }}
-          >
-            {systemPermissionName(grant) + ' · ' + application}
+        <View class="flex-1 p-3 gap-2" style={{ backgroundColor: C.surface }}>
+          <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}>
+            {systemPermissionName(grant)}
           </Text>
-          <View class="flex-row items-center gap-3">
-            <If when={params.nativeApplicationDrag}>
-              <PermissionApplication
-                class="w-12 h-12"
-                accessibilityLabel={application}
-                onDragError={() => error.set(tr('permissionSetup.dragFailed'))}
-              />
-            </If>
-            <View class="flex-1 gap-1">
+          <If
+            when={params.nativeApplicationDrag}
+            else={
               <Text style={{ ...captionTextStyle, color: C.text }}>
                 {tr('permissionGuide.switch', { application })}
               </Text>
-              <If when={params.nativeApplicationDrag}>
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {tr('permissionGuide.drag')}
-                </Text>
-              </If>
-            </View>
-          </View>
-          <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+            }
+          >
+            <PermissionDragRow
+              application={application}
+              onStart={() => error.set('')}
+              onError={() => error.set(tr('permissionSetup.dragFailed'))}
+            />
           </If>
-          <View class="flex-row justify-end gap-2">
+          <View class="flex-row items-center justify-end gap-2">
+            <If when={error()}>
+              <Text role="alert" style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
+                {error()}
+              </Text>
+            </If>
             <If when={params.nativeApplicationDrag}>
               <SettingsButton
                 tone="quiet"

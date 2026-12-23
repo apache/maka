@@ -3,7 +3,7 @@
 //! outside their parents' bounds, which platforms hit-test
 //! ([`MountItem::Overflow`]).
 
-use std::{cell::RefCell, cmp::Reverse};
+use std::{cell::RefCell, cmp::Reverse, sync::Arc};
 
 use super::{Core, Key, Kind, NO_KEY, list::ListState, scroll_axis_range, scroll_end_offset};
 use crate::{
@@ -90,6 +90,51 @@ impl ListScrollPosition {
 /// Descendants reaching less than this far out of a view do not count
 /// (rounding).
 const OVERFLOW_EPSILON: f32 = 0.5;
+
+/// Minimum child count before [`Core::find_hit_child`] builds a cached
+/// monotonic [`HitColumn`] index; smaller parents are scanned linearly.
+const HIT_COLUMN_MIN: usize = 64;
+
+/// Maximum ranked children sorted on the stack in [`Core::find_ranked_hit_child`]
+/// without heap allocation.
+const RANKED_STACK_CAP: usize = 32;
+
+/// Cached hit-testing indices for large parents, valid for one
+/// `(cull_epoch, hit_epoch)` pair.
+pub(super) struct HitColumns {
+    epoch: (u64, u64),
+    by_parent: rustc_hash::FxHashMap<Key, Arc<HitColumn>>,
+}
+
+impl Default for HitColumns {
+    fn default() -> Self {
+        Self {
+            epoch: (u64::MAX, u64::MAX),
+            by_parent: rustc_hash::FxHashMap::default(),
+        }
+    }
+}
+
+enum HitColumn {
+    /// Plain children are not monotonically ordered along either axis (or
+    /// contain large unclipped subtrees): fall back to reverse linear scan.
+    Walked {
+        ranked_pos: Option<Vec<Key>>,
+        ranked_neg: Option<Vec<Key>>,
+    },
+    /// Plain (`stack_rank == (0, false)`) hittable children with valid frames
+    /// are monotonically ordered by hit-interval start along one axis.
+    /// `max_ends[i] = max_{j <= i} ends[j]`, so both `starts` and `max_ends`
+    /// are non-decreasing and binary search narrows candidates to `lo..hi`.
+    Stacked {
+        horizontal: bool,
+        plain: Vec<Key>,
+        starts: Vec<f32>,
+        max_ends: Vec<f32>,
+        ranked_pos: Option<Vec<Key>>,
+        ranked_neg: Option<Vec<Key>>,
+    },
+}
 
 impl super::Node {
     fn clips_hits(&self) -> bool {
@@ -218,7 +263,7 @@ impl<M: TextEngine> Core<M> {
     ) -> Option<(NodeId, Point<Points>)> {
         let hit = self.pointer_hit(key, p, top)?;
         if hit.children
-            && let Some(found) = self.find_hit_child(key, |child| {
+            && let Some(found) = self.find_hit_child(key, hit.inner, |child| {
                 let origin = self.nodes[child as usize].frame.origin;
                 let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
                 self.press_target_in(child, at, false)
@@ -281,36 +326,384 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// The first `Some` `f` gives for the children of `key` a pointer
-    /// can hit, topmost first, as the platform stacks them: the last of the
-    /// highest [`super::Node::stack_rank`] (a sticky view above plain
-    /// siblings of its `zIndex`).
-    fn find_hit_child<T>(&self, key: Key, f: impl FnMut(Key) -> Option<T>) -> Option<T> {
+    /// The first `Some` `f` gives for the children of `key` a pointer at
+    /// `inner` (`key`'s content coordinates) can hit, topmost first, as the
+    /// platform stacks them: the last of the highest
+    /// [`super::Node::stack_rank`] (a sticky view above plain siblings of its
+    /// `zIndex`).
+    fn find_hit_child<T>(
+        &self,
+        key: Key,
+        inner: Point<Points>,
+        mut f: impl FnMut(Key) -> Option<T>,
+    ) -> Option<T> {
         let node = &self.nodes[key as usize];
-        let hittable = |c: Key| {
-            let child = &self.nodes[c as usize];
-            !child.inline && !child.is_overlay()
-        };
-        if !node.has_ranked_children() {
-            // None was ever stacked apart: all rank the same, so the tree
-            // order is the stacking order, with nothing to sort.
-            return node
+        let has_ranked = node.has_ranked_children();
+        if node.children.len() < HIT_COLUMN_MIN {
+            if !has_ranked {
+                return node
+                    .children
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&c| self.is_hittable_child(c))
+                    .find_map(f);
+            }
+            if let Some(hit) = self.find_ranked_hit_child(key, true, &mut f) {
+                return Some(hit);
+            }
+            if let Some(hit) = node
                 .children
                 .iter()
                 .rev()
                 .copied()
-                .filter(|&c| hittable(c))
-                .find_map(f);
+                .filter(|&c| {
+                    let child = &self.nodes[c as usize];
+                    !child.inline && !child.is_overlay() && child.stack_rank() == (0, false)
+                })
+                .find_map(&mut f)
+            {
+                return Some(hit);
+            }
+            return self.find_ranked_hit_child(key, false, &mut f);
         }
-        let mut children: Vec<Key> = node
-            .children
-            .iter()
-            .copied()
-            .filter(|&c| hittable(c))
-            .collect();
-        // Stable: equal ranks keep their tree order, the last on top.
-        children.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
-        children.into_iter().rev().find_map(f)
+
+        // Large parent: reuse (or build once per layout/hit epoch) a cached
+        // `HitColumn`, dropping the RefCell guard before invoking `f` so
+        // nested large parents never double-borrow `hit_columns`.
+        let col = self.hit_column_for(key);
+        let (ranked_pos, ranked_neg) = match col.as_ref() {
+            HitColumn::Walked {
+                ranked_pos,
+                ranked_neg,
+            }
+            | HitColumn::Stacked {
+                ranked_pos,
+                ranked_neg,
+                ..
+            } => (ranked_pos.as_deref(), ranked_neg.as_deref()),
+        };
+
+        // 1. Positive ranked children (`stack_rank > (0, false)`), topmost first.
+        if has_ranked {
+            if let Some(cached) = ranked_pos {
+                if let Some(hit) = cached.iter().copied().find_map(&mut f) {
+                    return Some(hit);
+                }
+            } else if let Some(hit) = self.find_ranked_hit_child(key, true, &mut f) {
+                return Some(hit);
+            }
+        }
+
+        // 2. Plain children (`stack_rank == (0, false)`), topmost (latest) first.
+        match col.as_ref() {
+            HitColumn::Stacked {
+                horizontal,
+                plain,
+                starts,
+                max_ends,
+                ..
+            } => {
+                let coord = if *horizontal { inner.x.0 } else { inner.y.0 };
+                if coord.is_nan() {
+                    if let Some(hit) = plain.iter().rev().copied().find_map(&mut f) {
+                        return Some(hit);
+                    }
+                } else {
+                    // Widen slightly for IEEE-754 rounding between `coord - orig < size`
+                    // and `orig + size`.
+                    let eps = coord.abs() * 1e-5 + 1e-3;
+                    let lo = max_ends.partition_point(|&me| me + eps < coord);
+                    let hi = starts.partition_point(|&s| s <= coord + eps);
+                    if lo < hi
+                        && let Some(hit) = plain[lo..hi].iter().rev().copied().find_map(&mut f)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+            HitColumn::Walked { .. } => {
+                let node = &self.nodes[key as usize];
+                if let Some(hit) = node
+                    .children
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&c| {
+                        let child = &self.nodes[c as usize];
+                        !child.inline
+                            && !child.is_overlay()
+                            && (!has_ranked || child.stack_rank() == (0, false))
+                    })
+                    .find_map(&mut f)
+                {
+                    return Some(hit);
+                }
+            }
+        }
+
+        // 3. Negative ranked children (`stack_rank < (0, false)`), topmost first.
+        if has_ranked {
+            if let Some(cached) = ranked_neg {
+                if let Some(hit) = cached.iter().copied().find_map(&mut f) {
+                    return Some(hit);
+                }
+            } else if let Some(hit) = self.find_ranked_hit_child(key, false, &mut f) {
+                return Some(hit);
+            }
+        }
+
+        None
+    }
+
+    fn is_hittable_child(&self, child: Key) -> bool {
+        let node = &self.nodes[child as usize];
+        !node.inline && !node.is_overlay()
+    }
+
+    /// Tests either the positive (`stack_rank > (0, false)`) or negative
+    /// (`stack_rank < (0, false)`) half of `key`'s `ranked_children` topmost
+    /// first without touching unranked siblings.
+    fn find_ranked_hit_child<T>(
+        &self,
+        key: Key,
+        positive: bool,
+        f: &mut impl FnMut(Key) -> Option<T>,
+    ) -> Option<T> {
+        let node = &self.nodes[key as usize];
+        let ranked = node.ranked_children();
+        let in_half = |r: (i32, bool)| {
+            if positive {
+                r > (0, false)
+            } else {
+                r < (0, false)
+            }
+        };
+        let mut stack_buf = [0 as Key; RANKED_STACK_CAP];
+        let mut stack_len = 0usize;
+        let mut heap_buf: Vec<Key> = Vec::new();
+        let mut first_rank: Option<(i32, bool)> = None;
+        let mut all_same_rank = true;
+
+        for &c in ranked {
+            let child = &self.nodes[c as usize];
+            if child.inline || child.is_overlay() {
+                continue;
+            }
+            let rank = child.stack_rank();
+            if !in_half(rank) {
+                continue;
+            }
+            match first_rank {
+                None => first_rank = Some(rank),
+                Some(r) if r != rank => all_same_rank = false,
+                _ => {}
+            }
+            if heap_buf.is_empty() && stack_len < RANKED_STACK_CAP {
+                stack_buf[stack_len] = c;
+                stack_len += 1;
+            } else {
+                if heap_buf.is_empty() {
+                    heap_buf.reserve(ranked.len());
+                    heap_buf.extend_from_slice(&stack_buf[..stack_len]);
+                }
+                heap_buf.push(c);
+            }
+        }
+
+        let len = if heap_buf.is_empty() {
+            stack_len
+        } else {
+            heap_buf.len()
+        };
+        if len == 0 {
+            return None;
+        }
+        let slice: &mut [Key] = if heap_buf.is_empty() {
+            &mut stack_buf[..stack_len]
+        } else {
+            &mut heap_buf
+        };
+        if len == 1 {
+            return f(slice[0]);
+        }
+
+        if node.ranked_ordered() {
+            if !all_same_rank {
+                slice.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
+            }
+            return slice.iter().rev().copied().find_map(f);
+        }
+
+        // `ranked_children` is unordered: sort by rank first; if every rank is
+        // distinct, sibling order cannot affect the result.
+        slice.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
+        let has_tie = slice.windows(2).any(|w| {
+            self.nodes[w[0] as usize].stack_rank() == self.nodes[w[1] as usize].stack_rank()
+        });
+        if !has_tie {
+            return slice.iter().rev().copied().find_map(f);
+        }
+
+        // Equal ranks with unordered `ranked_children`: recover true sibling
+        // order from `node.children` for just this half's ranked children.
+        let mut ordered = Vec::with_capacity(len);
+        for &c in &node.children {
+            let child = &self.nodes[c as usize];
+            if !child.inline && !child.is_overlay() && in_half(child.stack_rank()) {
+                ordered.push(c);
+            }
+        }
+        ordered.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
+        ordered.into_iter().rev().find_map(f)
+    }
+
+    fn hit_column_for(&self, key: Key) -> Arc<HitColumn> {
+        let epoch = (self.cull_epoch, self.hit_epoch);
+        {
+            let mut cache = self.hit_columns.borrow_mut();
+            if cache.epoch != epoch {
+                cache.by_parent.clear();
+                cache.epoch = epoch;
+            } else if let Some(existing) = cache.by_parent.get(&key) {
+                return Arc::clone(existing);
+            }
+        }
+        let built = Arc::new(self.build_hit_column(key));
+        let mut cache = self.hit_columns.borrow_mut();
+        if cache.epoch == epoch {
+            cache.by_parent.insert(key, Arc::clone(&built));
+        }
+        built
+    }
+
+    fn build_hit_column(&self, key: Key) -> HitColumn {
+        let node = &self.nodes[key as usize];
+        let (ranked_pos, ranked_neg) = if node.has_ranked_children() && !node.ranked_ordered() {
+            let mut pos = Vec::new();
+            let mut neg = Vec::new();
+            for &c in &node.children {
+                let child = &self.nodes[c as usize];
+                if child.inline || child.is_overlay() {
+                    continue;
+                }
+                let rank = child.stack_rank();
+                if rank > (0, false) {
+                    pos.push(c);
+                } else if rank < (0, false) {
+                    neg.push(c);
+                }
+            }
+            pos.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
+            pos.reverse();
+            neg.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
+            neg.reverse();
+            (Some(pos), Some(neg))
+        } else {
+            (None, None)
+        };
+
+        let scroll_horizontal = node.scroll.as_deref().is_some_and(|s| s.horizontal);
+        for horizontal in [scroll_horizontal, !scroll_horizontal] {
+            if let Some((plain, starts, max_ends)) = self.try_build_hit_column_axis(key, horizontal)
+            {
+                return HitColumn::Stacked {
+                    horizontal,
+                    plain,
+                    starts,
+                    max_ends,
+                    ranked_pos,
+                    ranked_neg,
+                };
+            }
+        }
+        HitColumn::Walked {
+            ranked_pos,
+            ranked_neg,
+        }
+    }
+
+    fn try_build_hit_column_axis(
+        &self,
+        parent: Key,
+        horizontal: bool,
+    ) -> Option<(Vec<Key>, Vec<f32>, Vec<f32>)> {
+        let children = &self.nodes[parent as usize].children;
+        let mut plain = Vec::with_capacity(children.len());
+        let mut starts = Vec::with_capacity(children.len());
+        let mut max_ends = Vec::with_capacity(children.len());
+        let mut prev_start = f32::NEG_INFINITY;
+        let mut prev_max_end = f32::NEG_INFINITY;
+        let mut budget = children.len().saturating_mul(8).min(100_000);
+
+        for &child in children {
+            let c = &self.nodes[child as usize];
+            if c.inline || c.is_overlay() || c.stack_rank() != (0, false) {
+                continue;
+            }
+            let Some((s, e)) = self.hit_bounds_1d(child, horizontal, &mut budget)? else {
+                continue;
+            };
+            if s < prev_start {
+                return None;
+            }
+            prev_start = s;
+            prev_max_end = prev_max_end.max(e);
+            plain.push(child);
+            starts.push(s);
+            max_ends.push(prev_max_end);
+        }
+        Some((plain, starts, max_ends))
+    }
+
+    /// Exact 1D hit bounding interval `[start, end]` of `key` (and its
+    /// unclipped hittable descendants) in its parent's coordinates along
+    /// `horizontal`. Returns `None` to abort indexing (budget exceeded or
+    /// non-clipping scroll container), `Some(None)` if `key` can never be hit.
+    fn hit_bounds_1d(
+        &self,
+        key: Key,
+        horizontal: bool,
+        budget: &mut usize,
+    ) -> Option<Option<(f32, f32)>> {
+        let c = &self.nodes[key as usize];
+        if c.layout.is_none() || !valid(&c.frame) {
+            return Some(None);
+        }
+        let (orig, size) = if horizontal {
+            (c.frame.origin.x.0, c.frame.size.width.0)
+        } else {
+            (c.frame.origin.y.0, c.frame.size.height.0)
+        };
+        if !orig.is_finite() || !size.is_finite() {
+            return None;
+        }
+        let has_area = c.frame.size.width.0 > 0.0 && c.frame.size.height.0 > 0.0;
+        let mut bounds = has_area.then_some((orig, orig + size));
+        if c.clips_hits() || c.children.is_empty() {
+            return Some(bounds);
+        }
+        if c.scroll.is_some() {
+            return None;
+        }
+        for &gc in &c.children {
+            let g = &self.nodes[gc as usize];
+            if g.inline || g.is_overlay() {
+                continue;
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            if let Some((gs, ge)) = self.hit_bounds_1d(gc, horizontal, budget)? {
+                let (ts, te) = (orig + gs, orig + ge);
+                bounds = Some(match bounds {
+                    Some((s, e)) => (s.min(ts), e.max(te)),
+                    None => (ts, te),
+                });
+            }
+        }
+        Some(bounds)
     }
 
     /// The views a pointer at `p` (`key`'s coordinates) is over in `key`,
@@ -328,7 +721,7 @@ impl<M: TextEngine> Core<M> {
         };
         let inner = hit.children
             && self
-                .find_hit_child(key, |child| {
+                .find_hit_child(key, hit.inner, |child| {
                     let origin = self.nodes[child as usize].frame.origin;
                     let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
                     self.hover_path_in(child, at, false, path).then_some(())
@@ -526,6 +919,31 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The root view view `key`'s page position is in: a root view of its
+    /// own (a modal, a view UIKit places), an overlay's host (a window's
+    /// content, else the surface), or the surface.
+    pub(super) fn root_view_of(&self, key: Key) -> Key {
+        let mut k = key;
+        while k != NO_KEY {
+            if self.own_root_view(k) {
+                break;
+            }
+            let n = &self.nodes[k as usize];
+            if n.is_overlay() {
+                return self
+                    .overlay(k)
+                    .and_then(|o| o.host)
+                    .and_then(|host| self.key(host).ok())
+                    .unwrap_or(self.root);
+            }
+            if n.parent == NO_KEY {
+                break;
+            }
+            k = n.parent;
+        }
+        k
+    }
+
     /// Where view `id` is, from the last layout; `None` when it is not in
     /// the tree or was never laid out.
     ///
@@ -551,28 +969,7 @@ impl<M: TextEngine> Core<M> {
         if !origin.in_tree {
             return None;
         }
-        // The root view the page position is in: a root view of its own
-        // (a modal, a view UIKit places), an overlay's host (a window's
-        // content, else the surface), or the surface.
-        let mut k = key;
-        while k != NO_KEY {
-            if self.own_root_view(k) {
-                break;
-            }
-            let n = &self.nodes[k as usize];
-            if n.is_overlay() {
-                k = self
-                    .overlay(k)
-                    .and_then(|o| o.host)
-                    .and_then(|host| self.key(host).ok())
-                    .unwrap_or(self.root);
-                break;
-            }
-            if n.parent == NO_KEY {
-                break;
-            }
-            k = n.parent;
-        }
+        let k = self.root_view_of(key);
         // The surface's root is the viewport; a modal's (a window's
         // content) is as large as its layout made it.
         let root = if k == self.root {
@@ -1355,5 +1752,519 @@ mod tests {
     fn presses_land_on_the_last_of_plain_siblings() {
         assert_eq!(pressed([(3, false), (4, false)]), (4, false));
         assert_eq!(pressed([(4, false), (3, false)]), (3, false));
+    }
+
+    /// Reference implementation of [`Core::find_hit_child`] (full collect +
+    /// stable sort by `stack_rank` + reverse), used to verify exact order
+    /// equivalence across small, large, stacked, walked, nested, and unordered
+    /// ranked layouts.
+    fn ref_hit_order(c: &Core<ApproxTextEngine>, parent: super::Key) -> Vec<super::Key> {
+        let mut children: Vec<super::Key> = c.nodes[parent as usize]
+            .children
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let ch = &c.nodes[k as usize];
+                !ch.inline && !ch.is_overlay()
+            })
+            .collect();
+        children.sort_by_key(|&k| c.nodes[k as usize].stack_rank());
+        children.reverse();
+        children
+    }
+
+    #[test]
+    fn find_hit_child_matches_reference_across_ranked_stacked_walked_and_nested() {
+        // 1. Large vertical scroll container (120 rows) with positive zIndex,
+        //    negative zIndex, sticky headers (unordered ranked_children),
+        //    unclipped overflowing descendant, and nested 80-child container.
+        let mut c = Core::new(ApproxTextEngine, size_pt(400.0, 800.0));
+        c.apply(Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        })
+        .unwrap();
+        c.apply(style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(400.0)),
+                ("height", StyleValue::Number(800.0)),
+            ],
+        ))
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        })
+        .unwrap();
+
+        for i in 0..120u32 {
+            let id = 100 + i;
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            c.apply(style_op(
+                id,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            ))
+            .unwrap();
+            c.apply(Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+
+        // Unclipped overflowing descendant on row 10 sticking down into row 11..12.
+        c.apply(Op::Create {
+            id: 500,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(style_op(
+            500,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(10.0)),
+                ("top", StyleValue::Number(25.0)),
+                ("width", StyleValue::Number(50.0)),
+                ("height", StyleValue::Number(20.0)),
+            ],
+        ))
+        .unwrap();
+        c.apply(Op::Listen {
+            id: 500,
+            event: EventKind::Press,
+            enabled: true,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: 110,
+            child: 500,
+            before: None,
+        })
+        .unwrap();
+
+        // Nested large container (>= 64 children) inside row 5 to verify no
+        // RefCell double-borrow when find_hit_child recurses.
+        for j in 0..80u32 {
+            let id = 1000 + j;
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            c.apply(style_op(
+                id,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("left", StyleValue::Number(j as f32 * 4.0)),
+                    ("top", StyleValue::Number(0.0)),
+                    ("width", StyleValue::Number(4.0)),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            ))
+            .unwrap();
+            c.apply(Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: 105,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+
+        // Add overlapping ranked children out of sibling order (negative,
+        // positive, and tied sticky/zIndex) so `ranked_ordered` turns false.
+        let ranked_specs: &[(NodeId, i32, bool, f32)] = &[
+            (2000, 2, false, 60.0),
+            (2001, -1, false, 60.0),
+            (2002, 2, false, 60.0),
+            (2003, -1, false, 60.0),
+        ];
+        for &(id, z, sticky, top) in ranked_specs {
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            c.apply(style_op(
+                id,
+                &[
+                    (
+                        "position",
+                        StyleValue::Str(if sticky { "sticky" } else { "absolute" }),
+                    ),
+                    ("left", StyleValue::Number(200.0)),
+                    ("top", StyleValue::Number(top)),
+                    ("width", StyleValue::Number(60.0)),
+                    ("height", StyleValue::Number(20.0)),
+                    ("zIndex", StyleValue::Number(z as f32)),
+                ],
+            ))
+            .unwrap();
+            c.apply(Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+        // Mark two rows sticky in descending order to force `ranked_ordered = false`.
+        for idx in [80u32, 30u32] {
+            c.apply(style_op(
+                100 + idx,
+                &[
+                    ("position", StyleValue::Str("sticky")),
+                    ("top", StyleValue::Number(0.0)),
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            ))
+            .unwrap();
+        }
+        let _ = c.commit();
+        let scroll_key = c.key(2).unwrap();
+
+        // Helper comparing `press_target` against brute-force reference order.
+        let check_points = |c: &Core<ApproxTextEngine>, points: &[(f32, f32)]| {
+            let ref_order = ref_hit_order(c, scroll_key);
+            for &(x, y) in points {
+                let p = point(px(x), px(y));
+                let got = c.press_target(2, p);
+                // Compute reference press target on `scroll_key` using `ref_order`.
+                let hit = c.pointer_hit(scroll_key, p, true).unwrap();
+                let expected = ref_order
+                    .iter()
+                    .copied()
+                    .find_map(|child| {
+                        let origin = c.nodes[child as usize].frame.origin;
+                        let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
+                        c.press_target_in(child, at, false)
+                    })
+                    .or_else(|| {
+                        let n = &c.nodes[scroll_key as usize];
+                        (hit.own && n.mounted_events().contains(EventKind::Press))
+                            .then_some((n.id, p))
+                    });
+                assert_eq!(got, expected, "mismatch at ({x}, {y})");
+            }
+        };
+
+        let sample_points = [
+            (20.0, 5.0),    // row 0
+            (20.0, 19.999), // row 0 bottom edge
+            (20.0, 20.0),   // row 1 top edge
+            (22.0, 105.0),  // nested 80-child container in row 5
+            (220.0, 65.0),  // tied zIndex=2 (2002 must beat 2000)
+            (20.0, 230.0),  // row 11 overlaps overflowing descendant 500 of row 10
+            (20.0, 610.0),  // sticky row 30
+            (20.0, 795.0),  // bottom of viewport
+            (220.0, 70.0),  // inside row 3 + ranked 2000/2001/2002/2003
+        ];
+        check_points(&c, &sample_points);
+        // Verify tied zIndex=2 picks the later sibling (2002), and overflowing
+        // child 500 loses to later plain sibling row 11 (111) while still
+        // winning if row 11 has pointerEvents: none.
+        assert_eq!(
+            c.press_target(2, point(px(220.0), px(65.0))).unwrap().0,
+            2002
+        );
+        assert_eq!(
+            c.press_target(2, point(px(22.0), px(105.0))).unwrap().0,
+            1005
+        );
+
+        // Hide row 11 (`pointerEvents: none`) so overflowing child 500 from row 10 is hit!
+        c.apply(Op::SetProp {
+            id: 111,
+            prop: crate::ops::Prop::PointerEvents(crate::props::PointerEvents::None),
+        })
+        .unwrap();
+        let _ = c.commit();
+        assert_eq!(
+            c.press_target(2, point(px(20.0), px(230.0))).unwrap().0,
+            500
+        );
+        check_points(&c, &sample_points);
+
+        // Mutate `overflow_hidden` on row 10 so child 500 is clipped out (`hit_epoch` invalidation).
+        c.apply(style_op(
+            110,
+            &[
+                ("width", StyleValue::Number(400.0)),
+                ("height", StyleValue::Number(20.0)),
+                ("overflow", StyleValue::Str("hidden")),
+            ],
+        ))
+        .unwrap();
+        let _ = c.commit();
+        assert_eq!(c.press_target(2, point(px(20.0), px(230.0))), None);
+
+        // Make row 3 (`y = 60..80`) non-pressable and remove positive zIndex
+        // overlays so negative zIndex (-1) sibling 2003 beats 2001 (both behind plain rows).
+        c.apply(Op::SetProp {
+            id: 103,
+            prop: crate::ops::Prop::PointerEvents(crate::props::PointerEvents::None),
+        })
+        .unwrap();
+        c.apply(Op::SetProp {
+            id: 2000,
+            prop: crate::ops::Prop::PointerEvents(crate::props::PointerEvents::None),
+        })
+        .unwrap();
+        c.apply(Op::SetProp {
+            id: 2002,
+            prop: crate::ops::Prop::PointerEvents(crate::props::PointerEvents::None),
+        })
+        .unwrap();
+        let _ = c.commit();
+        assert_eq!(
+            c.press_target(2, point(px(220.0), px(65.0))).unwrap().0,
+            2003
+        );
+        check_points(&c, &sample_points);
+
+        // Verify `> RANKED_STACK_CAP` (40 ranked children) heap spill path.
+        for i in 0..40u32 {
+            let id = 3000 + i;
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            c.apply(style_op(
+                id,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("left", StyleValue::Number(300.0)),
+                    ("top", StyleValue::Number(100.0)),
+                    ("width", StyleValue::Number(20.0)),
+                    ("height", StyleValue::Number(20.0)),
+                    ("zIndex", StyleValue::Number((i % 5 + 1) as f32)),
+                ],
+            ))
+            .unwrap();
+            c.apply(Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+        let _ = c.commit();
+        // Highest zIndex is 5 (at i = 4, 9, ..., 39); last of those is 3039.
+        assert_eq!(
+            c.press_target(2, point(px(310.0), px(110.0))).unwrap().0,
+            3039
+        );
+
+        // Explicitly exercise the `ranked_ordered == false` tie-breaking path
+        // (both in `build_hit_column` for a large parent and in
+        // `find_ranked_hit_child` for a small parent) by forcing
+        // `ranked_ordered = false` with tied positive and negative ranks.
+        c.nodes[scroll_key as usize]
+            .rare
+            .as_deref_mut()
+            .unwrap()
+            .ranked_ordered = false;
+        c.hit_epoch += 1;
+        assert_eq!(
+            c.press_target(2, point(px(310.0), px(110.0))).unwrap().0,
+            3039
+        );
+        check_points(&c, &sample_points);
+    }
+
+    /// `cargo test -p nsh-core --release bench_find_hit_child -- --ignored --nocapture`
+    ///
+    /// Hit-testing 120 pointer positions (one second at 120 Hz) inside a
+    /// 10,000-row scroll container with ranked children (sticky / zIndex) or
+    /// plain rows.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_find_hit_child() {
+        use std::{hint::black_box, time::Instant};
+
+        let n_rows = 10_000usize;
+        let row_h = 40.0f32;
+        let build = |mode: &str| -> Core<ApproxTextEngine> {
+            let mut c = Core::new(ApproxTextEngine, size_pt(400.0, 800.0));
+            c.apply(Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            })
+            .unwrap();
+            c.apply(style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(800.0)),
+                ],
+            ))
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            })
+            .unwrap();
+            for i in 0..n_rows {
+                let id = 100 + i as NodeId;
+                c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+                c.apply(style_op(
+                    id,
+                    &[
+                        ("width", StyleValue::Number(400.0)),
+                        ("height", StyleValue::Number(row_h)),
+                    ],
+                ))
+                .unwrap();
+                c.apply(Op::Listen {
+                    id,
+                    event: EventKind::Press,
+                    enabled: true,
+                })
+                .unwrap();
+                c.apply(Op::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                })
+                .unwrap();
+            }
+            match mode {
+                "1_sticky" => {
+                    c.apply(style_op(
+                        100,
+                        &[
+                            ("position", StyleValue::Str("sticky")),
+                            ("top", StyleValue::Number(0.0)),
+                            ("width", StyleValue::Number(400.0)),
+                            ("height", StyleValue::Number(row_h)),
+                        ],
+                    ))
+                    .unwrap();
+                }
+                "1_zindex" => {
+                    let badge = 20_000;
+                    c.apply(Op::Create {
+                        id: badge,
+                        tag: Tag::View,
+                    })
+                    .unwrap();
+                    c.apply(style_op(
+                        badge,
+                        &[
+                            ("position", StyleValue::Str("absolute")),
+                            ("top", StyleValue::Number(0.0)),
+                            ("left", StyleValue::Number(350.0)),
+                            ("width", StyleValue::Number(40.0)),
+                            ("height", StyleValue::Number(40.0)),
+                            ("zIndex", StyleValue::Number(1.0)),
+                        ],
+                    ))
+                    .unwrap();
+                    c.apply(Op::Listen {
+                        id: badge,
+                        event: EventKind::Press,
+                        enabled: true,
+                    })
+                    .unwrap();
+                    c.apply(Op::Insert {
+                        parent: 2,
+                        child: badge,
+                        before: None,
+                    })
+                    .unwrap();
+                }
+                "5_sticky_unordered" => {
+                    // Mark several rows sticky in descending order so
+                    // `ranked_ordered` becomes `false`.
+                    for idx in [8000, 6000, 4000, 2000, 500] {
+                        c.apply(style_op(
+                            100 + idx,
+                            &[
+                                ("position", StyleValue::Str("sticky")),
+                                ("top", StyleValue::Number(0.0)),
+                                ("width", StyleValue::Number(400.0)),
+                                ("height", StyleValue::Number(row_h)),
+                            ],
+                        ))
+                        .unwrap();
+                    }
+                }
+                "plain" => {}
+                _ => unreachable!(),
+            }
+            let _ = c.commit();
+            c
+        };
+
+        fn measure_median_us(mut f: impl FnMut()) -> f64 {
+            // Warmup once
+            f();
+            let mut samples = [0.0f64; 7];
+            for s in &mut samples {
+                let t0 = Instant::now();
+                f();
+                *s = t0.elapsed().as_secs_f64() * 1e6;
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples[samples.len() / 2]
+        }
+
+        for mode in ["1_sticky", "1_zindex", "5_sticky_unordered", "plain"] {
+            let c = build(mode);
+            let scroll_key = c.key(2).unwrap();
+            let mut path = Vec::with_capacity(8);
+
+            // 120 hover frames moving down across the first 120 rows (y inside viewport
+            // via scroll offset = 0 for top 20 rows, repeating 6x across rows 1..19).
+            let hover_us = measure_median_us(|| {
+                for frame in 0..120usize {
+                    let row = 1 + (frame % 19);
+                    let y = row as f32 * row_h + 10.0;
+                    path.clear();
+                    let hit = black_box(&c).hover_path_in(
+                        scroll_key,
+                        point(px(100.0), px(y)),
+                        true,
+                        &mut path,
+                    );
+                    black_box(hit);
+                    black_box(path.len());
+                }
+            });
+
+            let press_us = measure_median_us(|| {
+                for frame in 0..120usize {
+                    let row = 1 + (frame % 19);
+                    let y = row as f32 * row_h + 10.0;
+                    let target = black_box(&c).press_target(2, point(px(100.0), px(y)));
+                    black_box(target);
+                }
+            });
+
+            eprintln!(
+                "bench_find_hit_child [{mode}] 120x hover={hover_us:.1} us ({:.2} us/frame)  120x press={press_us:.1} us ({:.2} us/frame)",
+                hover_us / 120.0,
+                press_us / 120.0,
+            );
+        }
     }
 }

@@ -95,10 +95,14 @@ pub(super) async fn collect(
 }
 
 async fn git_identity(common_dir: &Path) -> Result<Option<String>, HostError> {
+    let config_path = common_dir.join("config");
+    let git_config_path = maka_sandbox::policy_path_from_resolved(&config_path)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| dunce::simplified(&config_path).to_path_buf());
     let mut command = Command::new("git");
     command
         .args(["config", "--no-includes", "--file"])
-        .arg(common_dir.join("config"))
+        .arg(&git_config_path)
         .args(["--get-regexp", "^remote\\..*\\.url$"])
         .kill_on_drop(true);
     #[cfg(windows)]

@@ -1,7 +1,7 @@
 ---
 title: Tailwind
 description: Tailwind CSS classes resolved natively in TSX and their typed equivalents in Rust - class and classList, variants for pressed states, dark mode and breakpoints, the theme in nsh.json, and the build-time class check.
-order: 33
+order: 40
 group: ui
 demo: guide-tailwind
 ---
@@ -293,14 +293,39 @@ A token's name is its CSS variable's without `--`, as the theme file writes it: 
 - **Your own tokens.** Every name in the theme file is a token, as every variable of a CSS `@theme` is: `"up": "#16a34a"` makes `bg-up`, `text-up` and `bg-up/30`; `"radius-card": "14px"` makes `rounded-(--radius-card)`; `"font-display": "Pacifico"` makes `font-(family-name:--font-display)`. Lengths are in points; `(number:--name)` passes the plain number.
 - **Radius and font size steps.** The named steps of `rounded-*` and `text-*` take the theme's numbers of the same names, as Tailwind 4 makes `rounded-md` `var(--radius-md)` and `text-sm` `var(--text-sm)`: with `"radius-md": "calc(var(--radius) - 2px)"` in the theme, `rounded-md`, `rounded-t-md` and the other corners follow `radius`; `rounded` and the bare sides are `sm`. `text-sm` takes `text-sm` as its size and `text-sm--line-height` as its line height, which `text-sm/6` and `leading-*` replace. A line height written with a length unit is that length (`"text-sm--line-height": "20px"`, `"1.25rem"`); one written without a unit is a multiple of the size, as in CSS (`"1.4286"`, `"calc(1.25 / 0.875)"`, Tailwind's own form), and so is a `calc()` that divides a length by a length; a `var()` is what the token it names is. A JSON number is unitless too: `"text-sm--line-height": 20` is 20 times the size, not 20pt; write `"20px"` for a fixed line height. Without `text-sm--line-height`, the line height is the step's, a multiple of the size. A step the theme does not set keeps its value from `"tailwind"` or Tailwind's default, and the steps are the ones those scales have (`xs` to `4xl` for radii, `xs` to `9xl` for sizes, and the app's own). Typed methods (`.rounded_md()`, `.text_sm()`) keep Tailwind's default scales.
 - **Fonts.** `font-sans` is the app's font: every text that sets no family of its own is drawn with it, as a page is with Tailwind's `--font-sans`. `font-mono` is the font of `font-mono` and of code in `TextView`. Unset, both are the system's fonts.
+- **Code colors.** A `syntax` group in a section (`theme`, `light` or `dark`) colors the code of `TextView`'s code blocks, `Editor` and `DiffView`, with GPUI Kit's highlight theme keys and value shape: `comment`, `keyword`, `string`, `number`, `title` (names of functions and classes), `attribute` (attributes, parameters, properties, keys), `type` (types and other built-ins, tags) and `operator` (operators that are words, such as `as` and `typeof`, which follow `keyword` when unset; `=` and other symbols stay plain), each `{ "color": "#d73a49", "font_style": "italic" | "normal", "font_weight": 600 }` with every field optional. `color` has a value per appearance like any theme color; `font_style` and `font_weight` hold one value for both, `dark`'s when both sections write one, as every number token does. A key or field the theme leaves out keeps the built-in color and style, so an app that sets none looks the same; a diff's removed lines keep their red. The values are tokens too: `syntax-keyword` is the color (`text-syntax-keyword`, `token("syntax-keyword")`), `syntax-keyword-italic` (1 or 0) and `syntax-keyword-font-weight` the style.
+
+  ```json
+  { "cssVars": {
+    "light": { "syntax": { "comment": { "color": "#6a737d", "font_style": "italic" }, "keyword": { "color": "#d73a49" } } },
+    "dark": { "syntax": { "comment": { "color": "#8b949e" }, "keyword": { "color": "#ff7b72" } } }
+  } }
+  ```
 - **Both appearances.** A token has the light and the dark value of the theme: `bg-primary`, `theme().primary` and `token("primary")` switch with the appearance by themselves, with no `dark:` class. A color the theme sets in one appearance only is used in both.
 - **Your Tailwind colors win.** A name in `"tailwind"` `colors` or Tailwind's palette is that color, so `bg-primary` is a theme token when the Tailwind theme has no color `primary`.
 - **The theme can change while the app runs.** When an app embedded in a native app is given that app's theme, and whenever the theme changes, the classes naming tokens, the Rust bindings reading `theme()` and the TSX code reading `token()` are updated, the classes and bindings natively. Tokens the embedding app's theme does not have keep the values of the app's own `"theme"` (then the default theme's). A host that only adds its brand gives theme overrides, the tokens its brand changes in the same file format ([iOS](./ios.md#theme-overrides), [Android](./android.md#theme-overrides), `AppView::set_theme_overrides` on the desktops). The overrides go over the theme as written, as CSS variables cascade: colors the app derives from others (`"ring": "var(--primary)"`) follow the host's values, and a `var()` in the overrides may name the app's own tokens.
-- **The app can set another theme.** [`setTheme(theme)`](../modules/nsh.md#settheme) from `nsh` makes a theme in the same format the app's in place of its `"theme"`, while it runs, on every platform and in `nsh test`; `setTheme(null)` gives the app's own back. `token()` reads the new tokens at once. The theme is read whole: a value NSH cannot read throws a `TypeError` naming it, and the theme shown stays. Build it from the app's own theme file so every token the classes name keeps a value. A Rust app sets the tokens of an `nsh_base::Theme` with `set_tokens(theme.into())`.
+- **The app can set another theme.** [`setTheme(theme)`](../modules/nsh.md#settheme) from `nsh` makes a theme in the same format the app's in place of its `"theme"`, while it runs, on every platform and in `nsh test`; `setTheme(null)` gives the app's own back. `token()` reads the new tokens at once. The theme is read whole: a value NSH cannot read throws a `TypeError` naming it, and the theme shown stays. Build it from the app's own theme file so every token the classes name keeps a value ([Changing a few tokens](#changing-a-few-tokens)). A Rust app sets the tokens of an `nsh_base::Theme` with `set_tokens(theme.into())`.
 - **Runtime density and zoom.** Tailwind's named spacing and size steps (`h-9`, `gap-2`) and the bundle's `rem` are fixed when the app is built; radius and font size steps follow the theme's `radius-<step>`, `text-<step>` and `text-<step>--line-height`. To let users scale controls or text while the app runs, give the sizes that should follow as number tokens in the app's `"theme"` (`"control-h": "36px"`, `"text-body": "14px"`, `"icon": "16px"`), name them in the components' classes (`h-(--control-h)`, `text-(length:--text-body)`, `size-(--icon)`), and change them with `setTheme`: every class naming them is resolved again at once.
 - **Checked like other classes.** A name that is no token of the default theme or of the app's `"theme"` is an unknown class when building (`unknown class 'bg-chart-up'`). To use a token only the embedding app or a theme set while the app runs provides, give it a value in the app's `"theme"` too: that value shows when the app runs on its own.
 
 Classes naming tokens are resolved once per theme, like any other class: drawing them costs what a palette color does.
+
+### Changing a few tokens
+
+`setTheme` takes a whole theme, so to change a few tokens, spread the app's theme and write only what differs. A color has a value per appearance: write it in `light` and `dark` both; a number goes where the app's theme writes it, usually `theme`.
+
+```tsx
+import { setTheme } from "nsh";
+import theme from "./theme.json"; // the file `"theme"` in nsh.json names
+
+const { light, dark } = theme.cssVars;
+setTheme({
+  ...theme,
+  cssVars: { ...theme.cssVars, light: { ...light, primary: "#4f46e5" }, dark: { ...dark, primary: "#4f46e5" } },
+});
+```
+
+Every other token keeps its value, and `setTheme(null)` gives the app's own theme back.
 
 ### `token()` in TSX
 

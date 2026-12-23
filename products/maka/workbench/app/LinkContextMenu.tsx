@@ -127,8 +127,11 @@ export function MessageTextView(
       own.streaming
     )
       return 'none';
-    return markdownFileMenu(host, own.markdown, (text) =>
-      TextView.parse(text, rest.options, rest.extensions),
+    return markdownFileMenu(
+      host,
+      own.markdown,
+      (text) => TextView.parse(text, rest.options, rest.extensions),
+      platform.os,
     );
   });
   const menu = () => {
@@ -145,7 +148,9 @@ export function MessageTextView(
     if (event.id === 'reveal' || event.id === 'openInDefaultApp') {
       const mode = fileMenu();
       if (mode === 'none' || (event.id === 'openInDefaultApp' && mode !== 'openAndReveal')) return;
-      const action = linkFileActions(host, platform.idiom, own.sessionId, event.url)[event.id];
+      const action = linkFileActions(host, platform.idiom, own.sessionId, event.url, platform.os)[
+        event.id
+      ];
       if (action) void runFileAction(event.id, action);
       return;
     }
@@ -237,6 +242,7 @@ export function LinkContextMenu(props: {
             platform.idiom,
             props.sessionId,
             props.openUrl ? props.openUrl() : props.url(),
+            platform.os,
           )}
         />
       </If>

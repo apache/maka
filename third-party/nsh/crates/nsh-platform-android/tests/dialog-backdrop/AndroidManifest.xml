@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.dialogbackdropchecks">
+  <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
+  <application android:debuggable="true" android:hardwareAccelerated="true" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <activity android:name="com.longbridge.nsh.DialogBackdropRegression$HostActivity" android:exported="true" />
+  </application>
+  <instrumentation android:name="com.longbridge.nsh.DialogBackdropRegression" android:targetPackage="com.longbridge.nsh.dialogbackdropchecks" />
+</manifest>

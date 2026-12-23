@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::wire::*;
+use super::{ServerApiRelayTransport, ServerRelayTarget, wire::*};
 use crate::{Result, TlsTrust, peer::validate_bearer, tls};
 use maka_remote_pairing::DeviceIdentity;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, redirect::Policy};
@@ -28,15 +28,16 @@ use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
-struct ActiveHttpClient {
+struct ActiveClient {
+    relay: Option<ServerApiRelayTransport>,
     origin: Url,
     http: Client,
+    allow_insecure_http: bool,
 }
 
 #[derive(Clone)]
 pub struct MakaServerClient {
-    active: Arc<std::sync::RwLock<ActiveHttpClient>>,
-    allow_insecure_http: bool,
+    active: Arc<std::sync::RwLock<Arc<ActiveClient>>>,
 }
 
 fn is_loopback_host(url: &Url) -> bool {
@@ -173,43 +174,136 @@ impl MakaServerClient {
             }
             builder = builder.tls_backend_preconfigured(trust.client_config(&origin)?);
         }
-        Ok(Self {
-            active: Arc::new(std::sync::RwLock::new(ActiveHttpClient {
-                origin,
-                http: builder.build()?,
-            })),
+        Ok(Self::from_active(ActiveClient {
+            origin,
+            http: builder.build()?,
             allow_insecure_http,
-        })
+            relay: None,
+        }))
+    }
+
+    pub async fn via_relay(target: ServerRelayTarget) -> Result<Self> {
+        Self::via_relay_with_identity(target, None).await
+    }
+
+    pub async fn via_relay_with_identity(
+        target: ServerRelayTarget,
+        identity: Option<&DeviceIdentity>,
+    ) -> Result<Self> {
+        let relay = ServerApiRelayTransport::bind_with_identity(target, identity).await?;
+        Ok(Self::from_active(ActiveClient {
+            origin: relay.origin(),
+            http: relay.request_client()?,
+            allow_insecure_http: false,
+            relay: Some(relay),
+        }))
+    }
+
+    pub fn from_relay_endpoint(
+        endpoint: Arc<crate::PeerEndpoint>,
+        server_peer_id: &str,
+    ) -> Result<Self> {
+        let relay = ServerApiRelayTransport::from_endpoint(endpoint, server_peer_id)?;
+        Ok(Self::from_active(ActiveClient {
+            origin: relay.origin(),
+            http: relay.request_client()?,
+            allow_insecure_http: false,
+            relay: Some(relay),
+        }))
+    }
+
+    pub fn is_relay_backed(&self) -> bool {
+        self.active().relay.is_some()
+    }
+
+    pub fn relay_control_peer_id(&self) -> Option<String> {
+        self.active()
+            .relay
+            .as_ref()
+            .map(ServerApiRelayTransport::server_peer_id)
+    }
+
+    pub fn is_relay_closed(&self) -> bool {
+        self.active()
+            .relay
+            .as_ref()
+            .is_some_and(ServerApiRelayTransport::is_closed)
+    }
+
+    pub fn has_relay_auth_denied(&self) -> bool {
+        self.active()
+            .relay
+            .as_ref()
+            .is_some_and(ServerApiRelayTransport::has_relay_auth_denied)
+    }
+
+    pub fn has_newer_valid_grant(&self, now_unix_secs: u64, next_relays: &[crate::Relay]) -> bool {
+        self.active()
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.has_newer_valid_grant(now_unix_secs, next_relays))
+    }
+
+    fn from_active(active: ActiveClient) -> Self {
+        Self {
+            active: Arc::new(std::sync::RwLock::new(Arc::new(active))),
+        }
     }
 
     pub fn server_url(&self) -> String {
-        self.active.read().unwrap().origin.to_string()
+        self.active().origin.to_string()
     }
 
-    /// Atomically switch this client (and every clone sharing it across sibling Host tasks)
-    /// to another validated client's origin and HTTP pool.
     pub fn switch_endpoint(&self, next: &Self) {
-        let (origin, http) = {
-            let guard = next.active.read().unwrap();
-            (guard.origin.clone(), guard.http.clone())
-        };
-        let mut guard = self.active.write().unwrap();
-        guard.origin = origin;
-        guard.http = http;
+        let next = next.active();
+        *self.active.write().unwrap() = next;
     }
 
-    fn snapshot_active(&self) -> (Url, Client) {
-        let guard = self.active.read().unwrap();
-        (guard.origin.clone(), guard.http.clone())
+    pub async fn close(&self) {
+        let active = self.active();
+        if let Some(relay) = &active.relay {
+            relay.close().await;
+        }
+    }
+
+    pub async fn switch_and_close_previous(&self, next: &Self) {
+        let previous = {
+            let next = next.active();
+            let mut guard = self.active.write().unwrap();
+            std::mem::replace(&mut *guard, next)
+        };
+        if let Some(relay) = &previous.relay {
+            relay.close().await;
+        }
+    }
+
+    fn active(&self) -> Arc<ActiveClient> {
+        self.active.read().unwrap().clone()
+    }
+}
+
+impl ActiveClient {
+    fn supports_web_host_streams(&self) -> bool {
+        self.relay.is_some()
+            || self.origin.scheme() == "https"
+            || self.allow_insecure_http
+            || is_loopback_host(&self.origin)
     }
 
     fn request(&self, method: Method, endpoint: &str) -> RequestBuilder {
-        let (origin, http) = self.snapshot_active();
-        http.request(method, origin.join(endpoint).expect("static API path"))
+        self.http
+            .request(method, self.origin.join(endpoint).expect("static API path"))
     }
 
-    async fn send(request: RequestBuilder) -> Result<Response> {
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+    async fn execute(&self, request: RequestBuilder) -> Result<Response> {
+        match &self.relay {
+            Some(relay) => relay.send(request, Duration::from_secs(5)).await,
+            None => Ok(request.send().await.map_err(reqwest::Error::without_url)?),
+        }
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response> {
+        let response = self.execute(request).await?;
         if !response.status().is_success() {
             let status = response.status();
             #[derive(serde::Deserialize)]
@@ -231,26 +325,60 @@ impl MakaServerClient {
         Ok(response)
     }
 
-    async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-        Ok(Self::send(request)
+    async fn json<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+        Ok(self
+            .send(request)
             .await?
             .json()
             .await
             .map_err(reqwest::Error::without_url)?)
     }
 
+    async fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<T> {
+        let request = self
+            .request(Method::POST, path)
+            .bearer_auth(token)
+            .json(body);
+        self.json(request).await
+    }
+
+    fn mirror_get<'a>(
+        &self,
+        token: &str,
+        path: &[&str],
+        params: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Result<RequestBuilder> {
+        validate_bearer(token)?;
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .expect("validated origin")
+            .pop_if_empty()
+            .extend(["api", "v1", "mirror"])
+            .extend(path.iter().copied());
+        for (key, value) in params {
+            if let Some(value) = value {
+                url.query_pairs_mut().append_pair(key, value);
+            }
+        }
+        Ok(self.http.get(url).bearer_auth(token))
+    }
+}
+
+impl MakaServerClient {
     pub async fn publish_config(
         &self,
         token: &str,
         request: &PublishConfig,
     ) -> Result<ConfigRevision> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/config/publish")
-                .bearer_auth(token)
-                .json(request),
-        )
-        .await
+        self.active()
+            .post_json("/api/v1/config/publish", token, request)
+            .await
     }
 
     pub async fn latest_config(
@@ -259,15 +387,16 @@ impl MakaServerClient {
         since: Option<u64>,
     ) -> Result<Option<SharedConfigSnapshot>> {
         validate_bearer(token)?;
-        let (origin, http) = self.snapshot_active();
-        let mut url = origin
+        let active = self.active();
+        let mut url = active
+            .origin
             .join("/api/v1/config/latest")
             .expect("static API path");
         if let Some(since) = since {
             url.query_pairs_mut()
                 .append_pair("sinceRevision", &since.to_string());
         }
-        let response = Self::send(http.get(url).bearer_auth(token)).await?;
+        let response = active.send(active.http.get(url).bearer_auth(token)).await?;
         if response.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
         }
@@ -277,10 +406,7 @@ impl MakaServerClient {
     }
 
     pub fn supports_web_host_streams(&self) -> bool {
-        let origin = self.active.read().unwrap().origin.clone();
-        origin.scheme() == "https"
-            || (origin.scheme() == "http"
-                && (self.allow_insecure_http || is_loopback_host(&origin)))
+        self.active().supports_web_host_streams()
     }
 
     pub async fn web_host_control(&self, token: &str) -> Result<reqwest::Upgraded> {
@@ -293,18 +419,17 @@ impl MakaServerClient {
     }
 
     async fn web_host_upgrade(&self, endpoint: &str, token: &str) -> Result<reqwest::Upgraded> {
-        if !self.supports_web_host_streams() {
+        let active = self.active();
+        if !active.supports_web_host_streams() {
             return Err("Host Web streams require HTTPS or explicit --allow-insecure-http".into());
         }
         validate_bearer(token)?;
-        let response = self
+        let req = active
             .request(Method::GET, endpoint)
             .bearer_auth(token)
             .header(reqwest::header::CONNECTION, "upgrade")
-            .header(reqwest::header::UPGRADE, WEB_HOST_UPGRADE)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+            .header(reqwest::header::UPGRADE, WEB_HOST_UPGRADE);
+        let response = active.execute(req).await?;
         if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS
             || !response
                 .headers()
@@ -324,17 +449,17 @@ impl MakaServerClient {
     }
 
     pub async fn health(&self) -> Result<Health> {
-        Self::json(self.request(Method::GET, "/api/v1/health")).await
+        let active = self.active();
+        active
+            .json(active.request(Method::GET, "/api/v1/health"))
+            .await
     }
 
     pub async fn invite(&self, token: &str, request: &InviteRequest) -> Result<Invite> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/invites")
-                .bearer_auth(token)
-                .json(request),
-        )
-        .await
+        self.active()
+            .post_json("/api/v1/invites", token, request)
+            .await
     }
 
     pub async fn join_host(
@@ -359,12 +484,9 @@ impl MakaServerClient {
         validate_bearer(token)?;
         let mut request = host_join_request(token, identity, root_id, display_name)?;
         request.device = device;
-        Self::json(
-            self.request(Method::POST, "/api/v1/hosts/join")
-                .bearer_auth(token)
-                .json(&request),
-        )
-        .await
+        self.active()
+            .post_json("/api/v1/hosts/join", token, &request)
+            .await
     }
 
     pub async fn join_device(
@@ -374,36 +496,37 @@ impl MakaServerClient {
         display_name: String,
     ) -> Result<DeviceJoined> {
         validate_bearer(token)?;
-        let request = DeviceJoinRequest {
-            peer_id: identity.public_key().to_string().try_into()?,
-            display_name,
-            proof: Enrollment::Device.proof(identity, token),
-        };
-        Self::json(
-            self.request(Method::POST, "/api/v1/devices/join")
-                .bearer_auth(token)
-                .json(&request),
-        )
-        .await
+        let request = device_join_request(token, identity, display_name)?;
+        self.active()
+            .post_json("/api/v1/devices/join", token, &request)
+            .await
     }
 
     pub async fn heartbeat(&self, token: &str, request: &HeartbeatRequest) -> Result<Heartbeat> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/hosts/heartbeat")
-                .bearer_auth(token)
-                .json(request),
-        )
-        .await
+        self.active()
+            .post_json("/api/v1/hosts/heartbeat", token, request)
+            .await
+    }
+
+    pub async fn mint_host_relay_grant(
+        &self,
+        host_token: &str,
+        request: &HostRelayGrantRequest,
+    ) -> Result<HostRelayGrantResponse> {
+        validate_bearer(host_token)?;
+        self.active()
+            .post_json("/api/v1/host/relay-grant", host_token, request)
+            .await
     }
 
     pub async fn directory(&self, token: &str) -> Result<ServerDirectorySnapshot> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::GET, "/api/v1/directory")
-                .bearer_auth(token),
-        )
-        .await
+        let active = self.active();
+        let req = active
+            .request(Method::GET, "/api/v1/directory")
+            .bearer_auth(token);
+        active.json(req).await
     }
 
     pub async fn check_host_device(
@@ -412,22 +535,20 @@ impl MakaServerClient {
         request: &CheckHostDeviceRequest,
     ) -> Result<bool> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/hosts/check-device")
-                .bearer_auth(token)
-                .json(request),
-        )
-        .await
+        self.active()
+            .post_json("/api/v1/hosts/check-device", token, request)
+            .await
     }
 
     pub async fn revoke(&self, token: &str, peer_id: ServerPeerId) -> Result<Revoked> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/devices/revoke")
-                .bearer_auth(token)
-                .json(&RevokeDeviceRequest { peer_id }),
-        )
-        .await
+        self.active()
+            .post_json(
+                "/api/v1/devices/revoke",
+                token,
+                &RevokeDeviceRequest { peer_id },
+            )
+            .await
     }
 
     pub async fn revoke_host(&self, token: &str, root_id: RegisteredRootId) -> Result<Revoked> {
@@ -441,7 +562,8 @@ impl MakaServerClient {
         purge_mirror: bool,
     ) -> Result<Revoked> {
         validate_bearer(token)?;
-        let mut request = self
+        let active = self.active();
+        let mut request = active
             .request(Method::POST, "/api/v1/hosts/revoke")
             .bearer_auth(token)
             .json(&RevokeHostRequest {
@@ -451,49 +573,53 @@ impl MakaServerClient {
         if purge_mirror {
             request = request.timeout(Duration::from_secs(65));
         }
-        Self::json(request).await
+        active.json(request).await
     }
 
     pub async fn notify(&self, token: &str, notification: &Notification) -> Result<()> {
         validate_bearer(token)?;
-        Self::send(
-            self.request(Method::POST, "/api/v1/notify")
-                .bearer_auth(token)
-                .json(notification),
-        )
-        .await?;
+        let active = self.active();
+        let req = active
+            .request(Method::POST, "/api/v1/notify")
+            .bearer_auth(token)
+            .json(notification);
+        active.send(req).await?;
         Ok(())
     }
 
     pub async fn host_offline(&self, token: &str) -> Result<()> {
         validate_bearer(token)?;
-        Self::send(
-            self.request(Method::POST, "/api/v1/hosts/offline")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(1)),
-        )
-        .await?;
+        let active = self.active();
+        let req = active
+            .request(Method::POST, "/api/v1/hosts/offline")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(1));
+        active.send(req).await?;
         Ok(())
     }
 
     pub async fn mirror_sync(&self, token: &str, cursor: Option<Uuid>) -> Result<MirrorSync> {
         let cursor = cursor.map(|cursor| cursor.to_string());
-        Self::json(self.mirror_get(token, &["push"], [("cursor", cursor.as_deref())])?).await
+        let active = self.active();
+        let request = active.mirror_get(token, &["push"], [("cursor", cursor.as_deref())])?;
+        active.json(request).await
     }
 
     pub async fn mirror_push(&self, token: &str, push: &MirrorPush) -> Result<MirrorPushed> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/mirror/push")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(16))
-                .json(push),
-        )
-        .await
+        let active = self.active();
+        let req = active
+            .request(Method::POST, "/api/v1/mirror/push")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(16))
+            .json(push);
+        active.json(req).await
     }
 
     pub async fn mirror_projects(&self, token: &str) -> Result<MirrorProjects> {
-        Self::json(self.mirror_get(token, &["projects"], [])?).await
+        let active = self.active();
+        let request = active.mirror_get(token, &["projects"], [])?;
+        active.json(request).await
     }
 
     pub async fn mirror_sessions(
@@ -507,7 +633,8 @@ impl MakaServerClient {
             .map(serde_json::to_string)
             .transpose()?;
         let limit = filter.limit.map(|value| value.to_string());
-        Self::json(self.mirror_get(
+        let active = self.active();
+        let request = active.mirror_get(
             token,
             &["sessions"],
             [
@@ -519,8 +646,8 @@ impl MakaServerClient {
                 ("cursor", cursor.as_deref()),
                 ("limit", limit.as_deref()),
             ],
-        )?)
-        .await
+        )?;
+        active.json(request).await
     }
 
     /// Pass the previous page's cursor to resume. A history change expires the cursor (409).
@@ -535,15 +662,15 @@ impl MakaServerClient {
     ) -> Result<MirrorTranscript> {
         let cursor = cursor.map(serde_json::to_string).transpose()?;
         let limit = limit.map(|value| value.to_string());
-        Self::json(
-            self.mirror_get(
+        let active = self.active();
+        let req = active
+            .mirror_get(
                 token,
                 &["sessions", root.as_str(), session],
                 [("cursor", cursor.as_deref()), ("limit", limit.as_deref())],
             )?
-            .timeout(Duration::from_secs(15)),
-        )
-        .await
+            .timeout(Duration::from_secs(15));
+        active.json(req).await
     }
 
     pub async fn mirror_search(
@@ -553,22 +680,23 @@ impl MakaServerClient {
         limit: Option<u32>,
     ) -> Result<MirrorSearch> {
         let limit = limit.map(|value| value.to_string());
-        Self::json(self.mirror_get(
+        let active = self.active();
+        let request = active.mirror_get(
             token,
             &["search"],
             [("q", Some(query)), ("limit", limit.as_deref())],
-        )?)
-        .await
+        )?;
+        active.json(request).await
     }
 
     pub async fn storage_overview(&self, token: &str) -> Result<StorageOverview> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::GET, "/api/v1/storage")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(20)),
-        )
-        .await
+        let active = self.active();
+        let req = active
+            .request(Method::GET, "/api/v1/storage")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(20));
+        active.json(req).await
     }
 
     pub async fn storage_policy_preview(
@@ -577,13 +705,13 @@ impl MakaServerClient {
         request: &StoragePolicyPreviewRequest,
     ) -> Result<StoragePolicyPreview> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/storage/policy/preview")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(20))
-                .json(request),
-        )
-        .await
+        let active = self.active();
+        let req = active
+            .request(Method::POST, "/api/v1/storage/policy/preview")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(20))
+            .json(request);
+        active.json(req).await
     }
 
     pub async fn storage_update_policy(
@@ -592,13 +720,13 @@ impl MakaServerClient {
         request: &StoragePolicyUpdateRequest,
     ) -> Result<StorageActionResult> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::PUT, "/api/v1/storage/policy")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(65))
-                .json(request),
-        )
-        .await
+        let active = self.active();
+        let req = active
+            .request(Method::PUT, "/api/v1/storage/policy")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(65))
+            .json(request);
+        active.json(req).await
     }
 
     pub async fn storage_set_host_pause(
@@ -608,18 +736,19 @@ impl MakaServerClient {
         request: &HostMirrorPauseRequest,
     ) -> Result<StorageActionResult> {
         validate_bearer(token)?;
-        let (mut url, http) = self.snapshot_active();
+        let active = self.active();
+        let mut url = active.origin.clone();
         url.path_segments_mut()
             .expect("validated origin")
             .pop_if_empty()
             .extend(["api", "v1", "storage", "hosts", root_id.as_str(), "pause"]);
-        Self::json(
-            http.post(url)
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(65))
-                .json(request),
-        )
-        .await
+        let req = active
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(65))
+            .json(request);
+        active.json(req).await
     }
 
     pub async fn storage_delete_host(
@@ -629,19 +758,20 @@ impl MakaServerClient {
         compact: bool,
     ) -> Result<StorageActionResult> {
         validate_bearer(token)?;
-        let (mut url, http) = self.snapshot_active();
+        let active = self.active();
+        let mut url = active.origin.clone();
         url.path_segments_mut()
             .expect("validated origin")
             .pop_if_empty()
             .extend(["api", "v1", "storage", "hosts", root_id.as_str()]);
         url.query_pairs_mut()
             .append_pair("compact", if compact { "true" } else { "false" });
-        Self::json(
-            http.delete(url)
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(65)),
-        )
-        .await
+        let req = active
+            .http
+            .delete(url)
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(65));
+        active.json(req).await
     }
 
     pub async fn storage_prune_orphans(
@@ -650,13 +780,13 @@ impl MakaServerClient {
         request: &PruneOrphansRequest,
     ) -> Result<StorageActionResult> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/storage/prune-orphans")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(65))
-                .json(request),
-        )
-        .await
+        let active = self.active();
+        let req = active
+            .request(Method::POST, "/api/v1/storage/prune-orphans")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(65))
+            .json(request);
+        active.json(req).await
     }
 
     pub async fn storage_exclude_session(
@@ -665,13 +795,13 @@ impl MakaServerClient {
         request: &ExcludeSessionRequest,
     ) -> Result<StorageActionResult> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/storage/sessions/exclude")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(65))
-                .json(request),
-        )
-        .await
+        let active = self.active();
+        let req = active
+            .request(Method::POST, "/api/v1/storage/sessions/exclude")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(65))
+            .json(request);
+        active.json(req).await
     }
 
     pub async fn storage_restore_session(
@@ -680,44 +810,23 @@ impl MakaServerClient {
         request: &RestoreSessionRequest,
     ) -> Result<RestoreSessionResponse> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/storage/sessions/restore")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(20))
-                .json(request),
-        )
-        .await
+        let active = self.active();
+        let req = active
+            .request(Method::POST, "/api/v1/storage/sessions/restore")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(20))
+            .json(request);
+        active.json(req).await
     }
 
     pub async fn storage_compact(&self, token: &str) -> Result<StorageActionResult> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/storage/compact")
-                .bearer_auth(token)
-                .timeout(Duration::from_secs(65)),
-        )
-        .await
-    }
-
-    fn mirror_get<'a>(
-        &self,
-        token: &str,
-        path: &[&str],
-        params: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
-    ) -> Result<RequestBuilder> {
-        validate_bearer(token)?;
-        let (mut url, http) = self.snapshot_active();
-        url.path_segments_mut()
-            .expect("validated origin")
-            .pop_if_empty()
-            .extend(["api", "v1", "mirror"])
-            .extend(path.iter().copied());
-        for (key, value) in params {
-            if let Some(value) = value {
-                url.query_pairs_mut().append_pair(key, value);
-            }
-        }
-        Ok(http.get(url).bearer_auth(token))
+        let active = self.active();
+        let req = active
+            .request(Method::POST, "/api/v1/storage/compact")
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(65));
+        active.json(req).await
     }
 }
 
@@ -751,6 +860,15 @@ pub async fn race_reachable_server_client(
     trust: &TlsTrust,
     allow_insecure_http: bool,
 ) -> Result<(MakaServerClient, Health)> {
+    race_reachable_server_client_with_relay(candidates, trust, allow_insecure_http, None).await
+}
+
+pub async fn race_reachable_server_client_with_relay(
+    candidates: &[String],
+    trust: &TlsTrust,
+    allow_insecure_http: bool,
+    relay: Option<ServerRelayTarget>,
+) -> Result<(MakaServerClient, Health)> {
     use futures_util::future::select_ok;
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -772,6 +890,16 @@ pub async fn race_reachable_server_client(
                     valid_clients.push(client);
                 }
             }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(target) = relay {
+        match MakaServerClient::via_relay(target).await {
+            Ok(client) => valid_clients.push(client),
             Err(err) => {
                 if first_err.is_none() {
                     first_err = Some(err);

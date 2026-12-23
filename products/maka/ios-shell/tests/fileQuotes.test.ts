@@ -37,3 +37,9 @@ test('a diff snippet does not shadow a whole-file reference or leak into its tex
     [{ label: 'a.ts:1', text: 'a.ts:1' }],
   );
 });
+
+test('diff quotes preserve indentation and use the label for whitespace-only lines', () => {
+  const text = '  return value;  ';
+  assert.equal(fileQuote('a.ts', 3, { side: 'new', text }).reference.text, text);
+  assert.equal(fileQuote('a.ts', 4, { side: 'old', text: '  \t' }).reference.text, 'a.ts:4');
+});

@@ -29,6 +29,12 @@ pub struct SwitchProps {
     /// What activating the switch does, for screen readers, as a view's
     /// `accessibilityHint`.
     pub accessibility_hint: Prop<Option<SharedString>>,
+    /// The value does not pass the app's checks (a required setting left
+    /// off): screen readers say it is invalid each time they reach it, as
+    /// [`crate::Checkbox`]'s `invalid`. No look of its own; the app styles
+    /// the error.
+    #[prop(default)]
+    pub invalid: Prop<bool>,
     /// The element whose text describes it for screen readers (its error
     /// or help line), read after its name each time it is focused, as a
     /// view's `accessibilityDescribedBy`.
@@ -116,6 +122,7 @@ pub fn Switch(props: SwitchProps, cx: Scope<SwitchEvent>) -> impl IntoElement {
             } else {
                 Checked::False
             }),
+            invalid: props.invalid.get(),
             ..AccessibilityState::default()
         })
         .checked_style(props.checked_style)

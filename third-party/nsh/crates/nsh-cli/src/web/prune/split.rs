@@ -1015,16 +1015,54 @@ impl Plan {
         let own: Vec<u32> = (0..module.func_count() as u32)
             .filter(|&f| funcs[f as usize] == owner)
             .collect();
+        let base = module.data_low();
         let mut wanted = vec![false; module.func_count()];
+        // Side modules it refers to without importing from them: the table
+        // slot of one of their functions (filled when that module is
+        // instantiated) or an address in their data (written then). They
+        // load before it too, or the slot is null / the bytes zero (#6168).
+        let mut reaches: Vec<Owner> = Vec::new();
+        let mut reach = |has: Owner, what: &str| -> anyhow::Result<()> {
+            if has == owner || has == MAIN || has == NONE {
+                return Ok(());
+            }
+            ensure!(
+                has & owner == owner,
+                "a side module refers to {what} of a module it may not load before it"
+            );
+            if !reaches.contains(&has) {
+                reaches.push(has);
+            }
+            Ok(())
+        };
         let mut note = |entry: &RelocationEntry| -> anyhow::Result<()> {
-            if matches!(
-                entry.ty,
-                RelocationType::FunctionIndexLeb | RelocationType::FunctionIndexI32
-            ) {
-                let func = module.func_of(entry)?;
-                if funcs[func as usize] != owner {
-                    wanted[func as usize] = true;
+            match entry.ty {
+                RelocationType::FunctionIndexLeb | RelocationType::FunctionIndexI32 => {
+                    let func = module.func_of(entry)?;
+                    if funcs[func as usize] != owner {
+                        wanted[func as usize] = true;
+                    }
                 }
+                RelocationType::TableIndexSleb | RelocationType::TableIndexI32 => {
+                    let func = module.func_of(entry)?;
+                    if func >= module.imported_funcs {
+                        reach(funcs[func as usize], "the table slot of a function")?;
+                    }
+                }
+                RelocationType::MemoryAddrLeb
+                | RelocationType::MemoryAddrSleb
+                | RelocationType::MemoryAddrI32 => {
+                    if let Some(super::Symbol::Data(data)) =
+                        module.symbols.get(entry.index as usize)
+                    {
+                        for at in data.start..data.end {
+                            if let Some(&has) = bytes.get((at - base) as usize) {
+                                reach(has, "data")?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             Ok(())
         };
@@ -1034,14 +1072,13 @@ impl Plan {
                 note(entry)?;
             }
         }
-        let base = module.data_low();
         for reloc in &module.data_relocs {
             if bytes[(reloc.address - base) as usize] == owner {
                 note(&reloc.entry)?;
             }
         }
         let mut imports = Vec::new();
-        let mut from = Vec::new();
+        let mut from = reaches;
         for func in (0..module.func_count() as u32).filter(|&f| wanted[f as usize]) {
             let has = if func < module.imported_funcs {
                 MAIN
@@ -1392,6 +1429,105 @@ mod tests {
                     0, 0x41, 0, 0x11, 0, 0, 0x10, 0x80, 0x80, 0x80, 0x80, 0, 0x0b
                 ][..]]
             );
+        }
+    }
+
+    /// Two gates that only take the table slot of a function they share
+    /// (`g0` and `g1` each `i32.const` its slot, as Rust does for a
+    /// `dyn` method or a callback), large enough for a module of its own:
+    /// nothing imports from that module, yet both gates' modules need it
+    /// loaded first, or the slot is null when they call through it
+    /// (`RuntimeError: null function`, #6168).
+    #[test]
+    fn a_shared_module_reached_only_by_its_table_slots_loads_first() {
+        use super::{RelocationType, put_uleb, put_uleb5};
+        fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
+            out.push(id);
+            put_uleb(out, contents.len() as u64);
+            out.extend_from_slice(contents);
+        }
+        fn name(out: &mut Vec<u8>, name: &str) {
+            put_uleb(out, name.len() as u64);
+            out.extend_from_slice(name.as_bytes());
+        }
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut wasm, 1, &[1, 0x60, 0, 0]);
+        section(&mut wasm, 3, &[3, 0, 0, 0]);
+        section(&mut wasm, 4, &[1, 0x70, 0, 2]);
+        section(&mut wasm, 5, &[1, 0, 1]);
+        let mut exports = Vec::new();
+        put_uleb(&mut exports, 3);
+        for k in 0..2 {
+            name(&mut exports, &format!("g{k}"));
+            exports.extend_from_slice(&[0, k]);
+        }
+        name(&mut exports, "memory");
+        exports.extend_from_slice(&[2, 0]);
+        section(&mut wasm, 7, &exports);
+        // Function 2 in slot 1.
+        section(&mut wasm, 9, &[1, 0, 0x41, 1, 0x0b, 1, 2]);
+        let mut code = vec![3];
+        let mut relocations = Vec::new();
+        for _ in 0..2 {
+            // i32.const <slot of function 2>, drop.
+            let mut body = vec![0, 0x41];
+            let at = body.len();
+            body.extend_from_slice(&[0; 5]);
+            put_uleb5(&mut body[at..], 1);
+            body[at + 4] &= 0x7f;
+            body.extend_from_slice(&[0x1a, 0x0b]);
+            put_uleb(&mut code, body.len() as u64);
+            relocations.push((RelocationType::TableIndexSleb, code.len() + at, 2u64));
+            code.extend_from_slice(&body);
+        }
+        let mut body = vec![0];
+        body.extend(std::iter::repeat_n(0x01, super::MIN_SHARED));
+        body.push(0x0b);
+        put_uleb(&mut code, body.len() as u64);
+        code.extend_from_slice(&body);
+        section(&mut wasm, 10, &code);
+
+        let mut linking = Vec::new();
+        name(&mut linking, "linking");
+        linking.push(2);
+        let mut symbols = Vec::new();
+        put_uleb(&mut symbols, 3);
+        for k in 0..3 {
+            symbols.extend_from_slice(&[0, 0]);
+            put_uleb(&mut symbols, k);
+            name(&mut symbols, &format!("f{k}"));
+        }
+        linking.push(8);
+        put_uleb(&mut linking, symbols.len() as u64);
+        linking.extend_from_slice(&symbols);
+        section(&mut wasm, 0, &linking);
+        let mut reloc = Vec::new();
+        name(&mut reloc, "reloc.CODE");
+        // The code section's index.
+        reloc.push(6);
+        put_uleb(&mut reloc, relocations.len() as u64);
+        for (kind, at, symbol) in relocations {
+            reloc.push(kind as u8);
+            put_uleb(&mut reloc, at as u64);
+            put_uleb(&mut reloc, symbol);
+        }
+        section(&mut wasm, 0, &reloc);
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+
+        let split = super::split(&wasm, &["memory"], &["g0", "g1"], false).unwrap();
+        let shared = split
+            .sides
+            .iter()
+            .find(|side| side.gate.is_none())
+            .expect("a module of what g0 and g1 share");
+        assert_eq!(shared.gates, ["g0", "g1"]);
+        for gate in ["g0", "g1"] {
+            let side = split
+                .sides
+                .iter()
+                .find(|side| side.gate.as_deref() == Some(gate))
+                .unwrap();
+            assert_eq!(side.needs, std::slice::from_ref(&shared.name), "{gate}");
         }
     }
 
@@ -2005,5 +2141,67 @@ mod tests {
         assert!(linked.main.len() > without.main.len() + 35_000);
         assert!(linked.main.len() > lazy.main.len() + 35_000);
         assert!(side.bytes.len() > 35_000);
+    }
+
+    /// The main module of a blank app's runtime leaves `runtime::media_session`
+    /// and `encode_media_session` behind `nsh_feature_media_session`.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn split_media_session_off_the_runtime() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        let gate = "nsh_feature_media_session";
+        assert!(
+            module.exports.iter().any(|e| e.name == gate),
+            "the runtime has no {gate}"
+        );
+        let blank_roots: Vec<u32> = module
+            .exports
+            .iter()
+            .filter(|e| {
+                e.kind == super::ExternalKind::Func
+                    && (!crate::web::is_gate(e.name) || e.name == "nsh_part_core")
+            })
+            .map(|e| e.index)
+            .collect();
+        let mut linked_roots = blank_roots.clone();
+        let gate_func = module
+            .exports
+            .iter()
+            .find(|e| e.kind == super::ExternalKind::Func && e.name == gate)
+            .expect("the media-session gate export")
+            .index;
+        linked_roots.push(gate_func);
+
+        let blank_live = module.mark_from(blank_roots, Vec::new()).unwrap();
+        let linked_live = module.mark_from(linked_roots, Vec::new()).unwrap();
+
+        for needle in [
+            "7runtime13media_session7granted",
+            "7runtime22media_session_registry",
+            "20encode_media_session",
+        ] {
+            assert!(
+                module
+                    .func_names
+                    .iter()
+                    .any(|&(func, name)| linked_live.funcs[func as usize] && name.contains(needle)),
+                "expected `{needle}` to be reachable when {gate} is linked"
+            );
+            let leaked: Vec<&str> = module
+                .func_names
+                .iter()
+                .filter(|&&(func, name)| blank_live.funcs[func as usize] && name.contains(needle))
+                .map(|&(_, name)| name)
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "blank app still reaches `{needle}` functions: {leaked:?}"
+            );
+        }
     }
 }

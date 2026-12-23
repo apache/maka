@@ -92,6 +92,14 @@ mount(() => {
     ],
   } as const;
   const reply = { key: 'a', role: 'assistant', bodies } as const;
+  const actions = createReplyActions(
+    () => reply,
+    async () => {
+      throw new Error('The share fixture has no folded rows');
+    },
+    () => true,
+    () => false,
+  );
   const preview = signal('');
   let previews = 0;
   const previewImage = (rows: Parameters<typeof projectReply>[0]) =>
@@ -144,13 +152,9 @@ mount(() => {
         <Text>Batch</Text>
       </Button>
       <ReplyActions
-        bodies={bodies}
-        actions={createReplyActions(
-          () => reply,
-          async () => bodies,
-          () => true,
-        )}
         details={{ label: 'Details', onSelect: () => status.set('details') }}
+        bodies={bodies}
+        actions={actions}
         drag={() => {}}
         onQuote={() => false}
         share={{

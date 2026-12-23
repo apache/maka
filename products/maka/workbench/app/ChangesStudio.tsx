@@ -52,6 +52,7 @@ import {
 import { useHost } from './host';
 import { NativeFileTree } from './NativeFileTree';
 import { pathTree } from './fileTreePaths';
+import { unquoteGitPath, workspacePatchPath } from './gitPatchPath';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { LoadingState } from './Loading';
@@ -90,6 +91,8 @@ import {
 } from './reviewState';
 import { errorText, renderText } from './text';
 import { WorktreePicker } from './WorktreePicker';
+import { countPatchLines } from './patchStats';
+import { workingFileEntries } from './workingChanges';
 import {
   Button,
   bodyTextStyle,
@@ -99,6 +102,7 @@ import {
   controlDisabledStyle,
   controlStyle,
   DisclosureChevron,
+  dropdownMotionProps,
   floatingStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -130,23 +134,6 @@ type PatchSection = {
   digest: string;
 };
 
-function unquoteGitPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === '/dev/null') return '';
-  let unquoted = trimmed;
-  if (unquoted.startsWith('"') && unquoted.endsWith('"')) {
-    try {
-      unquoted = JSON.parse(unquoted);
-    } catch {
-      unquoted = unquoted.slice(1, -1);
-    }
-  }
-  if (unquoted.startsWith('a/') || unquoted.startsWith('b/')) {
-    return unquoted.slice(2);
-  }
-  return unquoted;
-}
-
 function parseMultiFilePatch(patch: string): PatchSection[] {
   if (!patch.trim()) return [];
   const sections: PatchSection[] = [];
@@ -158,8 +145,6 @@ function parseMultiFilePatch(patch: string): PatchSection[] {
     if (!chunk.startsWith('diff --git ')) continue;
     let oldPath: string | null = null;
     let newPath: string | null = null;
-    let added = 0;
-    let deleted = 0;
     let inHunk = false;
 
     for (const line of chunk.split('\n')) {
@@ -179,11 +164,9 @@ function parseMultiFilePatch(patch: string): PatchSection[] {
         } else if (line.startsWith('rename to ')) {
           newPath = line.slice('rename to '.length).trim() || newPath;
         }
-      } else {
-        if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
-        else if (line.startsWith('-') && !line.startsWith('---')) deleted += 1;
       }
     }
+    const { added, deleted } = countPatchLines(chunk);
 
     const resolvedPath = newPath ?? oldPath ?? '';
     if (!resolvedPath) continue;
@@ -496,14 +479,12 @@ export function ChangesStudio(props: {
     const tab = sourceTab();
     const wt = activeWorktree() ?? undefined;
     if (tab === 'working') {
-      const entries = scopedData(workingStatus())?.entries ?? [];
-      const seen = new Set<string>();
+      const entries = workingFileEntries(scopedData(workingStatus())?.entries ?? []);
       const out: FileRowItem[] = [];
       for (const entry of entries) {
         const pathStr = host.pathLabel(entry.path);
-        if (seen.has(entry.path.bytesBase64)) continue;
-        seen.add(entry.path.bytesBase64);
-        const sec = secMap.get(pathStr);
+        const diffPath = workspacePatchPath(entry.path, pathStr);
+        const sec = secMap.get(diffPath);
         const target: CurrentDiffTarget = {
           sessionId: sid,
           ...(wt ? { worktreePath: wt } : {}),
@@ -514,7 +495,7 @@ export function ChangesStudio(props: {
           title: pathStr,
         };
         out.push({
-          diffPath: pathStr,
+          diffPath,
           displayPath: pathStr,
           status: entry.kind,
           added: sec?.added ?? 0,
@@ -547,7 +528,8 @@ export function ChangesStudio(props: {
 
     return cmp.entries.map((entry) => {
       const pathStr = host.pathLabel(entry.path);
-      const sec = secMap.get(pathStr);
+      const diffPath = workspacePatchPath(entry.path, pathStr);
+      const sec = secMap.get(diffPath);
       const target: CurrentDiffTarget = {
         sessionId: sid,
         ...(wt ? { worktreePath: wt } : {}),
@@ -557,7 +539,7 @@ export function ChangesStudio(props: {
         title: pathStr,
       };
       return {
-        diffPath: pathStr,
+        diffPath,
         displayPath: pathStr,
         status: entry.kind,
         added: sec?.added ?? 0,
@@ -1135,9 +1117,9 @@ export function ChangesStudio(props: {
 
   const renderFileHeader = (file: DiffFile) => {
     const row = allFileRows().find((r) => r.diffPath === file.path);
-    const base = basenameLabel(file.path);
-    const dir =
-      file.path.length > base.length ? file.path.slice(0, file.path.length - base.length) : '';
+    const label = row && !isPrMode() ? row.displayPath : file.path;
+    const base = basenameLabel(label);
+    const dir = label.slice(0, label.length - base.length);
     const isViewed = () =>
       row
         ? props.reviewStore.isViewed(props.sessionId, row.sourceKey, row.pathKey, row.digest)
@@ -1158,8 +1140,8 @@ export function ChangesStudio(props: {
         }}
       >
         <Button
-          accessibilityLabel={file.path}
-          tooltip={textTooltip(() => (file.oldPath ? `${file.oldPath} → ${file.path}` : file.path))}
+          accessibilityLabel={label}
+          tooltip={textTooltip(() => (file.oldPath ? `${file.oldPath} → ${label}` : label))}
           onPress={() => {
             diffRef?.toggleFile(file.path);
           }}
@@ -1289,7 +1271,7 @@ export function ChangesStudio(props: {
                   sessionId: props.sessionId,
                   path: row.wsPath,
                   parent: parentPathOf(row.wsPath),
-                  title: row.diffPath,
+                  title: label,
                 });
               }}
               style={{
@@ -1438,6 +1420,7 @@ export function ChangesStudio(props: {
               align="start"
               offset={4}
               margin={8}
+              {...dropdownMotionProps('bottom', 'start')}
               style={{ flexShrink: 0 }}
               popupStyle={{ ...floatingStyle(), width: 168 }}
               trigger={
@@ -1546,6 +1529,7 @@ export function ChangesStudio(props: {
                 align="start"
                 offset={4}
                 margin={8}
+                {...dropdownMotionProps('bottom', 'start')}
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
                   ...floatingStyle(),
@@ -1673,6 +1657,7 @@ export function ChangesStudio(props: {
                 align="start"
                 offset={4}
                 margin={8}
+                {...dropdownMotionProps('bottom', 'start')}
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
                   ...floatingStyle(),
@@ -1803,6 +1788,7 @@ export function ChangesStudio(props: {
             align="end"
             offset={4}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{ ...floatingStyle(), width: 220 }}
             trigger={
               <Button
@@ -1904,6 +1890,7 @@ export function ChangesStudio(props: {
             align="end"
             offset={4}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{ ...floatingStyle(), width: 208 }}
             trigger={
               <Button

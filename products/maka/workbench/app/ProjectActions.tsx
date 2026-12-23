@@ -54,6 +54,7 @@ export function ProjectMenuItems(props: {
   canRemove: boolean;
   removeConfirms: boolean;
   onCreate(): void;
+  onImport?(): void;
   onMarkRead?(): void;
   onRename(): void;
   onRemove(): void;
@@ -94,6 +95,14 @@ export function ProjectMenuItems(props: {
           onSelect={props.onCreate}
         />
       </If>
+      <If when={Boolean(props.onImport)}>
+        <Item
+          label={tr('Import conversation into {name}…', { name: props.name })}
+          text={tr('Import conversation…')}
+          icon="download"
+          onSelect={() => props.onImport?.()}
+        />
+      </If>
       <If when={Boolean(props.canMarkRead && props.onMarkRead)}>
         <Item
           label={tr('Mark all conversations in {name} as read', { name: props.name })}
@@ -113,7 +122,10 @@ export function ProjectMenuItems(props: {
       </If>
       <If
         when={
-          (props.canCreate || Boolean(props.canMarkRead && props.onMarkRead) || props.canRename) &&
+          (props.canCreate ||
+            Boolean(props.onImport) ||
+            Boolean(props.canMarkRead && props.onMarkRead) ||
+            props.canRename) &&
           props.canRemove
         }
       >

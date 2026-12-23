@@ -220,6 +220,82 @@ fn SelectScreen(props: ScreenProps) -> impl IntoElement {
         .child(log_text(log))
 }
 
+#[component]
+fn PresenceScreen(_props: ScreenProps) -> impl IntoElement {
+    let open = signal(false);
+    let closed = signal(0);
+    view()
+        .child(
+            view()
+                .w(px(50.0))
+                .h(px(50.0))
+                .test_id("toggle")
+                .on_press(move || open.set(!open.get_untracked())),
+        )
+        .child(
+            nsh_base::presence()
+                .present(open)
+                .app_class("bg-black transition-opacity duration-200")
+                .starting_class("opacity-0")
+                .ending_class("opacity-0 duration-100")
+                .on_close(move || closed.update(|n| *n += 1))
+                .child(text("kept")),
+        )
+        .child(text(move || format!("closed: {}", closed.get())))
+}
+
+#[test]
+fn presence_revives_the_same_content_and_only_the_last_exit_removes_it() {
+    for reduced in [false, true] {
+        let mut app = start(
+            nsh_testing::windowed_root_with::<PresenceScreen>(|| ScreenProps { looks: true }),
+            reduced,
+        );
+        assert!(!app.app.shows("kept"));
+        let before = app.popup_styles().len();
+        app.app.press("id:toggle").unwrap();
+        app.app.wait_for("kept").unwrap();
+        if !reduced {
+            assert_eq!(app.popup_styles()[before], 0.0);
+        }
+        app.app.run_for(Duration::from_millis(60)).unwrap();
+        assert_eq!(app.popup_opacity(), 1.0);
+        app.app.press("id:toggle").unwrap();
+        if !reduced {
+            app.app.run_for(Duration::from_millis(50)).unwrap();
+            assert!(app.app.shows("kept"));
+            assert!(app.popup_inert());
+            app.app.press("id:toggle").unwrap();
+            app.app.run_for(Duration::from_millis(200)).unwrap();
+            assert!(app.app.shows("kept") && app.app.shows("closed: 0"));
+            assert!(!app.popup_inert());
+            assert_eq!(app.popup_opacity(), 1.0);
+            app.app.press("id:toggle").unwrap();
+            app.app.run_for(Duration::from_millis(120)).unwrap();
+        }
+        assert!(!app.app.shows("kept"));
+        assert!(app.app.shows("closed: 1"));
+    }
+}
+
+#[test]
+fn reduced_motion_during_exit_releases_the_pending_children() {
+    let mut app = start(
+        nsh_testing::windowed_root_with::<PresenceScreen>(|| ScreenProps { looks: true }),
+        false,
+    );
+    app.app.press("id:toggle").unwrap();
+    app.app.press("id:toggle").unwrap();
+    assert!(app.app.shows("kept"));
+    app.app
+        .set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(!app.app.shows("kept"));
+    app.app.press("id:toggle").unwrap();
+    app.app.run_for(Duration::from_millis(250)).unwrap();
+    assert!(app.app.shows("kept") && app.app.shows("closed: 1"));
+}
+
 fn select_app(looks: bool, reduce_motion: bool) -> App {
     start(
         nsh_testing::windowed_root_with::<SelectScreen>(move || ScreenProps { looks }),
