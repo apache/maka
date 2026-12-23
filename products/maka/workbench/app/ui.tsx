@@ -850,16 +850,18 @@ export const composerTrayStyle = (corner: number, hasShelf = true) =>
         padding: COMPOSER_TRAY_INSET - lineWidth(),
         ...sheetElevation(),
       };
-/** The composer's field. Standalone renders a full border + elevation; inside a tray it avoids
- * double-framing on heavy-border/high-contrast looks while keeping accent focus consistent. */
+/** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
+ * pass `focused`. Standalone renders a full border + elevation (`lineSoft` at rest, `line` on focus);
+ * inside a tray, heavy-border/high-contrast looks let the tray's line frame the field at rest while
+ * focus still draws `line`. */
 export const composerFieldStyle = (focused = false, standalone = false) => ({
   backgroundColor: C.sheet,
   ...(lineWidth() > 1 || highContrast()
     ? {
         borderWidth: standalone ? lineWidth() : 1,
-        borderColor: focused ? C.accent : standalone ? C.line : 'transparent',
+        borderColor: focused ? C.line : standalone ? C.lineSoft : 'transparent',
       }
-    : { borderWidth: lineWidth(), borderColor: focused ? C.accent : C.line }),
+    : { borderWidth: lineWidth(), borderColor: focused ? C.line : C.lineSoft }),
   ...(standalone
     ? sheetElevation()
     : (() => {

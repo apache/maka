@@ -25,6 +25,7 @@ import {
   platform,
   signal,
   Text,
+  untracked,
   View,
   windowSize,
 } from 'nsh';
@@ -384,10 +385,11 @@ export function ComposerDetails(props: {
   const statuses = () => props.statuses?.() ?? [];
   const visible = computed(() => available().length > 0 || statuses().length > 0);
   effect(() => {
-    props.onVisibleChange?.(visible());
+    const isVisible = visible();
+    untracked(() => props.onVisibleChange?.(isVisible));
   });
   cleanup(() => {
-    props.onVisibleChange?.(false);
+    untracked(() => props.onVisibleChange?.(false));
   });
   return (
     <If when={visible()}>

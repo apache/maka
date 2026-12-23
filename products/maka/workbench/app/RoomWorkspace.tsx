@@ -92,6 +92,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   isTouchIdiom,
+  layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -101,7 +102,8 @@ import {
   radius,
   SearchClearButton,
   sectionHeaderTextStyle,
-  selectedRowStyle,
+  sidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
   stateLayer,
   SubtleNumber,
   textTooltip,
@@ -1013,16 +1015,23 @@ export function createRoomWorkspace(options: {
                               : sidebarRowHeight(),
                             borderRadius: radius(CONTROL_RADIUS),
                             backgroundColor: 'transparent',
-                            ...(isActive() ? selectedRowStyle() : {}),
+                            ...(isActive() ? sidebarSelectedRowStyle() : {}),
                           }}
                           hoverStyle={{
                             backgroundColor: isActive()
                               ? platform.idiom === 'terminal'
                                 ? C.raised
-                                : stateLayer('selected')
+                                : sidebarSelectedUsesSheet()
+                                  ? layered(C.sheet, 'hover')
+                                  : stateLayer('selected')
                               : stateLayer('quiet'),
                           }}
-                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          activeStyle={{
+                            backgroundColor:
+                              isActive() && sidebarSelectedUsesSheet()
+                                ? layered(C.sheet, 'press')
+                                : stateLayer('press'),
+                          }}
                           focusStyle={quietFocusStyle()}
                         >
                           <View
