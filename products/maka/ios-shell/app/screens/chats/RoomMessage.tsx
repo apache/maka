@@ -446,7 +446,7 @@ export function RoomTranscriptItem(
   const voiceOver = messageActions(
     () =>
       menu().map((item) =>
-        item.checked ? { ...item, label: tr('Remove') + ' ' + item.label } : item,
+        item.checked ? { ...item, label: tr('Remove {name}', { name: item.label }) } : item,
       ),
     select,
   );
