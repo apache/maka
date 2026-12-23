@@ -90,6 +90,7 @@ impl<M: TextEngine> Core<M> {
                 return None;
             }
             self.nodes[key as usize].rare_mut().follow = Some(Box::default());
+            self.invalidate_parent_column(key);
             self.sync_reclaim_self(key);
             self.followers.push(key);
             // Placed by `place_followers` from now on, which takes the

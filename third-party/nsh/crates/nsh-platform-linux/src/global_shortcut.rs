@@ -547,6 +547,16 @@ mod tests {
     }
 
     #[test]
+    fn print_screen_has_a_trigger_the_portal_binds() {
+        // the key was missing, so Print Screen never registered.
+        let print = Shortcut::parse("ctrl+shift+print", false).unwrap();
+        assert_eq!(trigger(&print).as_deref(), Some("CTRL+SHIFT+Print"));
+        assert_eq!(portal_id(&print), "ctrl+shift+prtsc");
+        let bare = Shortcut::key(Key::PrintScreen);
+        assert_eq!(trigger(&bare).as_deref(), Some("Print"));
+    }
+
+    #[test]
     fn two_surfaces_keep_independent_shortcut_ids() {
         crate::gtk_test::run(|| {
             reset();

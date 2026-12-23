@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{ApplicationClient, ApplicationHost, Owner, execute};
+use super::{ApplicationClient, ApplicationHost, Owner, RoomVideo, execute};
 use maka_app_client::{
     RootConnectionState as FleetConnectionState, RootKind as FleetRootKind,
     RootSubscription as Subscription,
@@ -182,19 +182,28 @@ pub(super) fn fleet_owner(this: &Instance<ApplicationHost>) -> Result<Arc<Owner>
 pub struct RootSubscription {
     owner: Arc<Owner>,
     subscription: Arc<Subscription>,
+    video: Option<RoomVideo>,
 }
 
 impl RootSubscription {
-    pub(super) fn new(owner: Arc<Owner>, subscription: Subscription) -> Self {
+    pub(super) fn new(
+        owner: Arc<Owner>,
+        subscription: Subscription,
+        video: Option<RoomVideo>,
+    ) -> Self {
         Self {
             owner,
             subscription: Arc::new(subscription),
+            video,
         }
     }
 }
 
 impl Drop for RootSubscription {
     fn drop(&mut self) {
+        if let Some(video) = &self.video {
+            video.close();
+        }
         let subscription = self.subscription.clone();
         let _ = self.owner.spawn(async move { subscription.close().await });
     }
@@ -203,16 +212,33 @@ impl Drop for RootSubscription {
 #[class]
 impl RootSubscription {
     pub async fn next(this: Instance<Self>) -> Result<JsonValue, String> {
-        let (owner, subscription) =
-            this.with(|item| (item.owner.clone(), item.subscription.clone()));
+        let (owner, subscription, video) = this.with(|item| {
+            (
+                item.owner.clone(),
+                item.subscription.clone(),
+                item.video.clone(),
+            )
+        });
         drop(this);
-        execute(owner, async move {
-            Ok(subscription.next().await?.unwrap_or(JsonValue::Null))
+        execute(owner.clone(), async move {
+            let mut event = subscription.next().await;
+            if let Some(video) = video {
+                match &mut event {
+                    Ok(Some(value)) => video.observe(&owner, value)?,
+                    _ => video.close(),
+                }
+            }
+            Ok(event?.unwrap_or(JsonValue::Null))
         })
         .await
     }
 
     pub async fn close(this: Instance<Self>) -> Result<(), String> {
+        this.with(|item| {
+            if let Some(video) = &item.video {
+                video.close();
+            }
+        });
         let (owner, subscription) =
             this.with(|item| (item.owner.clone(), item.subscription.clone()));
         drop(this);

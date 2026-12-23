@@ -21,3 +21,4 @@ mod environment;
 mod gateway;
 mod proxy;
 mod tls_proxy;
+mod websocket_deflate;

@@ -550,7 +550,7 @@ fn resolve_opaque_ground(
                 }
                 if cs.transform().is_some()
                     || cs.shift != (0.0, 0.0)
-                    || cs.radii() != [0.0; 4]
+                    || !cs.radii().is_zero()
                     || state.child_scale() != 1.0
                 {
                     continue;
@@ -665,7 +665,7 @@ fn resolve_opaque_ground(
                 && bounds_in_parent.top >= 0.0
                 && bounds_in_parent.right <= pw
                 && bounds_in_parent.bottom <= ph;
-            if covers && p_state.radii() == [0.0; 4] {
+            if covers && p_state.radii().is_zero() {
                 return Some(OpaqueGround {
                     source: GroundSource::Ancestor(p_state.id),
                     color: p_bg,
@@ -851,9 +851,8 @@ fn blit_cached(
             let state = view.state();
             let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
             let radii = state.radii();
-            let has_radii = radii.iter().any(|&r| r > 0.0);
-            let clip_inset = if has_radii && external_frame {
-                crate::decor::under_border(&state)
+            let clip_inset = if external_frame {
+                crate::decor::under_border(&state, radii, scale)
             } else {
                 0.0
             };
@@ -869,7 +868,7 @@ fn blit_cached(
             crate::decor::draw_outer_shadows(cx, &state);
         }
 
-        let has_radii = radii.iter().any(|&r| r > 0.0);
+        let has_radii = !radii.is_zero();
         let needs_rounded_clip = opaque && has_radii;
         let is_self_or_child_ground = matches!(
             ground.map(|g| g.source),
@@ -887,7 +886,7 @@ fn blit_cached(
         if needs_rounded_clip {
             let cw = (w - 2.0 * clip_inset).max(0.0);
             let ch = (h - 2.0 * clip_inset).max(0.0);
-            let cr = radii.map(|r| (r - clip_inset).max(0.0));
+            let cr = radii.inset(nsh_core::Points(clip_inset));
             cx.push_clip_rounded(rect(clip_inset, clip_inset, cw, ch), cr);
         } else if needs_edge_aa_clip {
             let clip_rect = rect_f(0.0, 0.0, w, h);
@@ -1184,7 +1183,7 @@ pub(crate) fn try_draw_cached(
     let overflows_box =
         interior.left < 0.0 || interior.top < 0.0 || interior.right > w || interior.bottom > h;
     let radii = state.radii();
-    let has_radii = radii.iter().any(|&r| r > 0.0);
+    let has_radii = !radii.is_zero();
     let has_outer_decor =
         crate::decor::has_outer_shadows(&state) || state.style.outline.is_visible();
 

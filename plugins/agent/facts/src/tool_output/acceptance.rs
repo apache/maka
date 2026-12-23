@@ -17,7 +17,8 @@
  * under the License.
  */
 use super::{DurableToolProjection, ToolOutput};
-use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+use crate::operation::{OperationDisplay, display_outcome};
+use maka_plugin_core::operation::{OperationOutcome, OperationReply, OperationResult, Receipt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -304,6 +305,33 @@ pub enum OperationProjection {
 }
 
 impl OperationProjection {
+    pub fn display_for_reply(reply: &OperationReply) -> DurableToolProjection {
+        match display_outcome(reply) {
+            OperationDisplay::Result(OperationResult::Success { value }) => {
+                DurableToolProjection::Json {
+                    value: value.clone(),
+                }
+            }
+            OperationDisplay::Result(OperationResult::Failure { diagnostic }) => {
+                DurableToolProjection::Text {
+                    text: diagnostic.clone(),
+                }
+            }
+            OperationDisplay::Diagnostic(diagnostic) => DurableToolProjection::Text {
+                text: diagnostic.to_owned(),
+            },
+        }
+    }
+
+    pub fn is_receipt_value(
+        reply: &OperationReply,
+        value: &serde_json::Value,
+    ) -> Result<bool, serde_json::Error> {
+        Ok(value.get("reference").is_some()
+            && value.get("receipt").is_some()
+            && *value == serde_json::to_value(reply)?)
+    }
+
     pub fn record(
         reply: &maka_plugin_core::operation::OperationReply,
         projection: DurableToolProjection,
@@ -320,10 +348,7 @@ impl OperationProjection {
             {
                 return Ok(Self::Result);
             }
-            if value.get("reference").is_some()
-                && value.get("receipt").is_some()
-                && value == &serde_json::to_value(reply)?
-            {
+            if Self::is_receipt_value(reply, value)? {
                 return Ok(Self::Receipt);
             }
         }
@@ -439,4 +464,101 @@ pub enum AcceptedToolResult {
         blocker: crate::durable::BlockerId,
         decision: crate::durable::RiskDecision,
     },
+}
+
+#[cfg(test)]
+#[test]
+fn operation_projection_round_trips_every_receipt_outcome() {
+    use serde_json::json;
+
+    let reference: maka_plugin_core::operation::RecoveryRef = serde_json::from_value(json!({
+        "source":{"stateDomain":"a".repeat(64),"deployment":uuid::Uuid::from_u128(1),"revision":1},
+        "namespace":[uuid::Uuid::from_u128(2)], "export":"tools", "method":"run",
+        "operation":uuid::Uuid::from_u128(3), "fingerprint":format!("sha256-{}", "a".repeat(64)),
+        "recovery":"journal_v1",
+        "contract":{"name":"fixture","version":1,"transport":"local","digest":format!("sha256-{}", "a".repeat(64))}
+    })).unwrap();
+    let recorded =
+        |outcome| json!({"kind":"recorded","outcome":outcome,"cleanup":{"kind":"confirmed"}});
+    let json_projection = |value| DurableToolProjection::Json { value };
+    let cases = [
+        (
+            json!({"kind":"not_recorded"}),
+            "No operation receipt was recorded.",
+            false,
+        ),
+        (
+            json!({"kind":"unavailable","diagnostic":"offline"}),
+            "offline",
+            false,
+        ),
+        (
+            recorded(json!({"kind":"unresolved"})),
+            "Operation outcome is unresolved.",
+            false,
+        ),
+        (
+            recorded(
+                json!({"kind":"not_executed","proof":{"kind":"provider_prevented_before_start"}}),
+            ),
+            "Operation was not executed before start.",
+            false,
+        ),
+        (
+            recorded(json!({"kind":"unknown","diagnostic":"unknown"})),
+            "unknown",
+            false,
+        ),
+        (
+            recorded(json!({"kind":"returned","result":{"kind":"failure","diagnostic":"failed"}})),
+            "failed",
+            false,
+        ),
+        (
+            recorded(json!({"kind":"returned","result":{"kind":"success","value":"ok"}})),
+            "ok",
+            true,
+        ),
+    ];
+    for (receipt, display, shares_result) in cases {
+        let receipt = serde_json::from_value(receipt).unwrap();
+        let display = if shares_result {
+            json_projection(json!(display))
+        } else {
+            DurableToolProjection::Text {
+                text: display.into(),
+            }
+        };
+        let reply = OperationReply {
+            reference: reference.clone(),
+            receipt,
+        };
+        let envelope = serde_json::to_value(&reply).unwrap();
+        let business = json!({"reference":"order", "receipt":"paid"});
+        assert_eq!(OperationProjection::display_for_reply(&reply), display);
+        assert_eq!(
+            OperationProjection::Result.resolve(&reply).is_ok(),
+            shares_result
+        );
+        for (projection, receipt, result) in [
+            (display, false, shares_result),
+            (json_projection(envelope), true, false),
+            (json_projection(business), false, false),
+        ] {
+            if let DurableToolProjection::Json { value } = &projection {
+                assert_eq!(
+                    OperationProjection::is_receipt_value(&reply, value).unwrap(),
+                    receipt
+                );
+            }
+            let recorded = OperationProjection::record(&reply, projection.clone()).unwrap();
+            assert_eq!(matches!(recorded, OperationProjection::Receipt), receipt);
+            assert_eq!(matches!(recorded, OperationProjection::Result), result);
+            assert_eq!(
+                matches!(recorded, OperationProjection::Inline { .. }),
+                !receipt && !result
+            );
+            assert_eq!(recorded.resolve(&reply).unwrap(), projection);
+        }
+    }
 }

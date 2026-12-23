@@ -86,7 +86,7 @@ fn more_button() -> impl IntoElement {
 - `anchor` 是一个视图（一个 `ref`）、根视图坐标系中的一个 `Point`（`{ x, y }`），即触摸的 `pageX` / `pageY`（显示在指针位置的菜单），或那里的一个 `Bounds`（`{ origin, size }`）：输入框的光标（`onCaretMove` 的 `pageBounds`），输入内容的候选在那里打开。
 - `placement` 是它所在的一侧：`"top"`、`"bottom"`（默认）、`"left"` 或 `"right"`。这一侧放不下而另一侧放得下时，它会去另一侧；两侧都放不下时，它会去空间更大的一侧。
 - `align` 决定它沿这一侧如何对齐：`"start"`、`"center"`（默认）或 `"end"`。在锚点上方和下方时，start 和 end 跟随布局方向：start 是左边缘，在从右到左的布局中是右边缘。
-- `offset` 是锚点与浮层之间的间距；`margin` 是它与安全区边缘保持的距离，它始终位于安全区之内：放不下时会沿所在一侧滑动。它也在这片区域里排版，比区域更宽的内容（如一段文字）会在其中换行，它的百分比尺寸和 inset（`w-full`、`max-w-[50%]`）也相对这片区域。在桌面平台上，这片区域是窗口所在屏幕除去任务栏、菜单栏或程序坞的部分：带锚点的浮层可以伸出窗口边缘，和系统自己的菜单一样（见平台说明）。
+- `offset` 是锚点与浮层之间的间距；`margin` 是它与安全区边缘保持的距离，它始终位于安全区之内：放不下时会沿所在一侧滑动。它也在这片区域里排版，比区域更宽的内容（如一段文字）会在其中换行，它的百分比尺寸和 inset（`w-full`、`max-w-[50%]`）也相对这片区域。在桌面平台上，这片区域是窗口所在屏幕除去任务栏、菜单栏或程序坞的部分：带锚点的浮层可以伸出窗口边缘，和系统自己的菜单一样（见平台说明）。在 macOS 上，层级在程序坞和菜单栏之上的窗口（`level: "aboveDock"` 或 `"screenSaver"`）会盖住它们，它的浮层也可以伸到它们上面，只避开摄像头所在的那一条。
 
 锚定的浮层会跟随锚点：锚点滚动、移动或改变尺寸时，浮层会在 NSH 布局它的同一帧里随之移动。`onPosition` 告诉你它放在了哪里，这样箭头可以指向锚点，较长的菜单可以限制自己的高度：
 
@@ -113,6 +113,14 @@ fn more_button() -> impl IntoElement {
 
 要挡住弹出层后面的屏幕，在它下面再放一个 `class="inset-0"`、带有关闭两者的 `onPress` 的浮层：[Sheet](./sheet.md) 和 [Popover](./popover.md) 在手机上的呈现方式就是这样实现的。
 
+要给弹出层做退出动画，就在退出动画运行期间保留浮层，并在移除它之前把 `closing` 设为 true。正在关闭的浮层仍会绘制，但不再收到 `onPressOutside` 和 `onCancel`：外部的按下、Escape 和返回键会交给它下面的内容，就像它已经消失一样。
+
+```tsx
+<Overlay anchor={anchor} closing={leaving} onPressOutside={close} onCancel={close}>
+  …
+</Overlay>
+```
+
 <a id="props"></a>
 
 ## 属性
@@ -124,6 +132,7 @@ fn more_button() -> impl IntoElement {
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | 它沿这一侧如何与锚点对齐。 |
 | `offset` | `.offset(px(..))` | `number` | `0` | 锚点与浮层之间的间距。 |
 | `margin` | `.margin(px(..))` | `number` | `0` | 它与安全区边缘保持的距离（在桌面平台上是屏幕工作区的边缘）。 |
+| `closing` | `.closing(..)` | `boolean` | `false` | 它正在关闭：外部的按下、Escape 和返回键交给它下面的内容。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 它显示的内容。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 它的外观，以及没有锚点时它的位置。 |
 

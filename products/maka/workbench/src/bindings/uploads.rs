@@ -43,6 +43,7 @@ pub enum IntakeInput {
     Paste {
         uris: Vec<String>,
         files: Vec<RichEditorFile>,
+        fallback_text: Option<String>,
     },
     Files {
         paths: Vec<String>,
@@ -62,7 +63,7 @@ impl Arg for IntakeInput {
             let file = <RichEditorFile as JsValue>::ts_type(types);
             format!(
                 "export type ComposerIntake = {{ kind: 'clipboard' }} | \
-                 {{ kind: 'paste'; uris: string[]; files: {file}[] }} | \
+                 {{ kind: 'paste'; uris: string[]; files: {file}[]; fallbackText?: string | null; tooLarge?: {{ name: string }}[] }} | \
                  {{ kind: 'files'; paths: string[] }};"
             )
         })
@@ -73,7 +74,7 @@ impl Arg for IntakeInput {
         let kind = <IntakeKind as JsValue>::from_js(kind.get())?;
         let fields: &[&str] = match kind {
             IntakeKind::Clipboard => &["kind"],
-            IntakeKind::Paste => &["kind", "uris", "files"],
+            IntakeKind::Paste => &["kind", "uris", "files", "fallbackText", "tooLarge"],
             IntakeKind::Files => &["kind", "paths"],
         };
         for key in value.keys()? {
@@ -86,6 +87,9 @@ impl Arg for IntakeInput {
             IntakeKind::Paste => Ok(Self::Paste {
                 uris: <Vec<String> as JsValue>::from_js(value.field("uris")?.get())?,
                 files: <Vec<RichEditorFile> as JsValue>::from_js(value.field("files")?.get())?,
+                fallback_text: <Option<String> as JsValue>::from_js(
+                    value.field("fallbackText")?.get(),
+                )?,
             }),
             IntakeKind::Files => Ok(Self::Files {
                 paths: <Vec<String> as JsValue>::from_js(value.field("paths")?.get())?,
@@ -545,6 +549,58 @@ impl SelectedFile {
     }
 }
 
+enum PathProbe {
+    Missing,
+    File,
+    Dir,
+}
+
+fn probe_path(path: &std::path::Path) -> PathProbe {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => PathProbe::Dir,
+        Ok(_) => PathProbe::File,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            PathProbe::Missing
+        }
+        Err(_) => PathProbe::File,
+    }
+}
+
+fn pasted_text_paths(
+    paths: Vec<String>,
+    fallback_text: String,
+) -> Result<Selection<SelectedFile>, String> {
+    let Ok(resolved) = crate::attachment_paths::resolve(&paths) else {
+        return Ok(Selection::Text(fallback_text));
+    };
+    let mut has_dir = false;
+    for path in &resolved {
+        match probe_path(path) {
+            PathProbe::Missing => return Ok(Selection::Text(fallback_text)),
+            PathProbe::Dir => has_dir = true,
+            PathProbe::File => {}
+        }
+    }
+    if has_dir {
+        return resolved
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .ok_or_else(|| "The pasted path is not valid Unicode".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|joined| Selection::Text(joined.join("\n")));
+    }
+    Ok(Selection::Files(
+        paths.into_iter().map(SelectedFile::Path).collect(),
+    ))
+}
+
 /// Interpret the source once, before either staging or uploading its files.
 /// All path checks and system clipboard reads run on a blocking worker.
 fn select(input: IntakeInput) -> Result<Selection<SelectedFile>, String> {
@@ -561,13 +617,21 @@ fn select(input: IntakeInput) -> Result<Selection<SelectedFile>, String> {
         IntakeInput::Files { paths } => Ok(Selection::Files(
             paths.into_iter().map(SelectedFile::Path).collect(),
         )),
-        IntakeInput::Paste { uris, files } => {
+        IntakeInput::Paste {
+            uris,
+            files,
+            fallback_text,
+        } => {
             if uris.is_empty() {
                 Ok(Selection::Files(
                     files.into_iter().map(SelectedFile::Bytes).collect(),
                 ))
             } else if files.is_empty() {
-                pasted_paths(uris)
+                if let Some(fallback) = fallback_text {
+                    pasted_text_paths(uris, fallback)
+                } else {
+                    pasted_paths(uris)
+                }
             } else if let Some(text) = crate::attachment_paths::pasted_directories(&uris)? {
                 Ok(Selection::Text(text))
             } else {
@@ -586,7 +650,7 @@ fn select(input: IntakeInput) -> Result<Selection<SelectedFile>, String> {
             }
             crate::clipboard::Selection::Text(text) => {
                 if let Some(paths) = nsh_core::platform::clipboard::files_from_text(&text) {
-                    pasted_paths(paths)
+                    pasted_text_paths(paths, text)
                 } else {
                     Ok(Selection::Text(text))
                 }
@@ -638,32 +702,29 @@ impl UploadIntake {
         };
         let failed = updates.clone();
         let id = Uuid::new_v4();
-        let is_clipboard = matches!(&input, IntakeInput::Clipboard);
-        let name = match &input {
-            IntakeInput::Files { paths } => paths.first().map(|path| display_name(path)),
-            IntakeInput::Paste { uris, files } => uris
-                .first()
-                .map(|path| display_name(path))
-                .or_else(|| files.first().map(|file| clean_name(&file.name))),
-            IntakeInput::Clipboard => Some("Clipboard".into()),
-        }
-        .unwrap_or_else(|| "Selected file".into());
-        let worker_name = name.clone();
+        let failed_name = match &input {
+            IntakeInput::Files { paths } => Some(
+                paths
+                    .first()
+                    .map(|path| display_name(path))
+                    .unwrap_or_else(|| "Selected file".into()),
+            ),
+            IntakeInput::Clipboard | IntakeInput::Paste { .. } => None,
+        };
+        let worker_failed_name = failed_name.clone();
         let owner = scope.owner.clone();
         let admitted = owner.spawn(async move {
             if let Err(error) = intake(scope, input, &updates).await {
-                updates.emit(if is_clipboard {
-                    serde_json::json!({"kind": "notice", "error": error})
-                } else {
-                    status(id, "failed", &worker_name, Some(&error))
+                updates.emit(match &worker_failed_name {
+                    Some(name) => status(id, "failed", name, Some(&error)),
+                    None => serde_json::json!({"kind": "notice", "error": error}),
                 });
             }
         });
         if let Err(error) = admitted {
-            failed.emit(if is_clipboard {
-                serde_json::json!({"kind": "notice", "error": error})
-            } else {
-                status(id, "failed", &name, Some(&error))
+            failed.emit(match &failed_name {
+                Some(name) => status(id, "failed", name, Some(&error)),
+                None => serde_json::json!({"kind": "notice", "error": error}),
             });
         }
         Self {
@@ -823,5 +884,70 @@ fn clean_name(name: &str) -> String {
         "Selected file".into()
     } else {
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_text_paste_falls_back_to_original_text_when_paths_are_missing_or_invalid() {
+        let missing = select(IntakeInput::Paste {
+            uris: vec!["file:///definitely-missing-maka-path/api/v1/users".into()],
+            files: vec![],
+            fallback_text: Some("/definitely-missing-maka-path/api/v1/users".into()),
+        })
+        .unwrap();
+        assert!(matches!(
+            missing,
+            Selection::Text(ref text) if text == "/definitely-missing-maka-path/api/v1/users"
+        ));
+
+        let invalid = select(IntakeInput::Paste {
+            uris: vec!["file://88x45h=EY:507Zr4=Tkpw26xm6TQ9@/".into()],
+            files: vec![],
+            fallback_text: Some("//88x45h=EY:507Zr4=Tkpw26xm6TQ9@".into()),
+        })
+        .unwrap();
+        assert!(matches!(
+            invalid,
+            Selection::Text(ref text) if text == "//88x45h=EY:507Zr4=Tkpw26xm6TQ9@"
+        ));
+
+        let native_invalid = select(IntakeInput::Paste {
+            uris: vec!["file://88x45h=EY:507Zr4=Tkpw26xm6TQ9@/".into()],
+            files: vec![],
+            fallback_text: None,
+        });
+        assert!(matches!(native_invalid, Err(ref error) if error.starts_with("Invalid file URI:")));
+    }
+
+    #[test]
+    fn terminal_text_paste_attaches_existing_files_and_unwraps_existing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let file_uri = nsh_core::platform::clipboard::file_url(file.to_str().unwrap());
+        let selected_file = select(IntakeInput::Paste {
+            uris: vec![file_uri],
+            files: vec![],
+            fallback_text: Some(format!("'{}'", file.display())),
+        })
+        .unwrap();
+        assert!(matches!(selected_file, Selection::Files(ref items) if items.len() == 1));
+
+        let dir_uri = nsh_core::platform::clipboard::file_url(dir.path().to_str().unwrap());
+        let selected_dir = select(IntakeInput::Paste {
+            uris: vec![dir_uri],
+            files: vec![],
+            fallback_text: Some(format!("'{}'", dir.path().display())),
+        })
+        .unwrap();
+        assert!(matches!(
+            selected_dir,
+            Selection::Text(ref text) if text == &dir.path().display().to_string()
+        ));
     }
 }

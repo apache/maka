@@ -1,8 +1,8 @@
 ---
 title: nshpkg
 description: "nshpkg 是把 JS/TSX 模块构建成的一个文件，已安装的应用可以加载它：替换随应用发布的模块，或在旁边加上新功能。它不包含 Rust。包里能放什么、不能放什么、适合哪些场景，以及开源应用闭源 Pro 版的例子。"
-order: 5.75
-group: start
+order: 10
+group: delivery
 ---
 
 # nshpkg

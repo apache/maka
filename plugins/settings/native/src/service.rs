@@ -36,6 +36,7 @@ pub(crate) struct Settings {
         Arc<super::usage_cache::UsageLimitsCache<super::usage_cache::UsageLimitsKey>>,
     pub configured_locale: maka_agent_facts::language::LanguagePreference,
     pub native_language: maka_agent_facts::language::Language,
+    pub model_shares: Option<Arc<dyn super::model_shares::ModelShareNetwork>>,
 }
 
 fn rejected(reason: ConfigurationRejection) -> Result<Value, String> {
@@ -296,6 +297,7 @@ impl Handler for Settings {
         let usage_limits_cache = self.usage_limits_cache.clone();
         let configured_locale = self.configured_locale.clone();
         let native_language = self.native_language;
+        let model_shares = self.model_shares.clone();
         let source = self.source.clone();
         let result = async move {
             match method.as_str() {
@@ -381,6 +383,7 @@ impl Handler for Settings {
                 }
                 "connection" => super::connections::detail(&store, input).await,
                 "dictationConnections" => super::connections::dictation_connections(&store).await,
+                "dictationStatus" => super::connections::dictation_status(&store, input).await,
                 "transcribeDictation" => {
                     let request = serde_json::from_value(input).map_err(|_| "Invalid recording")?;
                     tokio::select! {
@@ -751,6 +754,37 @@ impl Handler for Settings {
                         return rejected(ConfigurationRejection::InvalidInput);
                     };
                     catalog_result(store.set_default_target(input).await)
+                }
+                "listModelShares" => super::model_shares::list(model_shares.as_ref(), input).await,
+                "watchModelShares" => {
+                    super::model_shares::watch(model_shares.as_ref(), input, context).await
+                }
+                "previewModelShare" => {
+                    super::model_shares::preview(model_shares.as_ref(), input).await
+                }
+                "createModelShareInvite" => {
+                    super::model_shares::create_invite(
+                        &store,
+                        model_shares.as_ref(),
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                "reissueModelShareInvite" => {
+                    super::model_shares::reissue_invite(model_shares.as_ref(), input, context).await
+                }
+                "updateModelShare" => {
+                    super::model_shares::update(&store, model_shares.as_ref(), input, context).await
+                }
+                "revokeModelShare" => {
+                    super::model_shares::revoke(model_shares.as_ref(), input, context).await
+                }
+                "connectModelShare" => {
+                    super::model_shares::connect(model_shares.as_ref(), input, context).await
+                }
+                "removeModelShareSource" => {
+                    super::model_shares::remove_source(model_shares.as_ref(), input, context).await
                 }
                 _ => Err("settings_method_unknown".into()),
             }

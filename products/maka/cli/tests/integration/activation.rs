@@ -18,6 +18,9 @@
  */
 
 //! Actual product CLI processes with an independent persistent repository.
+#[path = "../support/activation_history.rs"]
+mod activation_history;
+
 use super::run::{TestEnv, start_mock_ai};
 use maka_mock_ai::{FinishReason, TurnPlan, Usage};
 use serde_json::{Value, json};
@@ -103,31 +106,39 @@ fn terminal(output: &Output) -> Value {
     terminals[0]["outcome"].clone()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn activation_three_processes_continue_without_source_roots_and_replay_without_resending() {
+async fn activation_continues_after_tools_without_source_roots_or_repeating_work() {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let mock = start_mock_ai(move |req, _| {
         let n = observed.fetch_add(1, Ordering::SeqCst);
+        let turn = n / 2;
         let messages = req.raw_body["messages"].to_string();
-        let turn = n.min(2);
-        if turn > 0 {
-            assert!(
-                messages.contains("checkpoint reply 0"),
-                "missing first history: {messages}"
-            );
+        for prior in 0..turn {
+            assert!(messages.contains(&format!("checkpoint reply {prior}")), "{messages}");
         }
-        if turn > 1 {
-            assert!(
-                messages.contains("checkpoint reply 1"),
-                "missing second history: {messages}"
-            );
+        if n >= 5 {
+            assert!(messages.contains("checkpoint-output-42"), "missing Shell result: {messages}");
         }
-        if n == 2 {
-            assert!(req.raw_body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"]=="exec"),"expected product Code Mode surface");
-            return TurnPlan::new().push_tool_call(format!("read-{turn}"), "exec", json!({"code":"text(await tools.Read({path: \"answer.txt\"}));", "yield_time_ms":15000,"max_output_tokens":2000})).finish(FinishReason::ToolCalls);
+        if n.is_multiple_of(2) {
+            let code = match turn {
+                0 => r#"text(await tools.Write({path:"main.py",content:"print('checkpoint-output-' + str(6 * 6))\n"}));
+                        await tools.Write({path:"draft.txt",content:"draft"});
+                        await tools.Write({path:"unused.txt",content:"unused"});"#,
+                1 => r#"text(await tools.Read({path:"main.py"}));
+                        text(await tools.Edit({path:"main.py",old_string:"6 * 6",new_string:"6 * 7"}));"#,
+                2 => r#"text(await tools.Shell({command:"grep -q 'checkpoint-output' main.py && mv draft.txt reviewed.txt && rm unused.txt && python3 main.py | tee -a run.log",login:false,title:"Run the edited script"}));"#,
+                3 => r#"if (typeof tools.Write !== "undefined" || typeof tools.Shell !== "undefined") throw Error("stale tools");
+                        text(await tools.Read({path:"run.log"}));
+                        text("restricted-" + "catalog");"#,
+                _ => panic!("unexpected activation"),
+            };
+            return TurnPlan::new()
+                .push_tool_call(format!("work-{turn}"), "exec",
+                    json!({"code":code,"yield_time_ms":15000,"max_output_tokens":2000}))
+                .finish(FinishReason::ToolCalls);
         }
-        if n == 3 {
-            assert!(messages.contains("original checkpoint bytes"), "tool did not read restored workspace: {messages}");
+        if turn == 3 {
+            assert!(messages.contains("restricted-catalog"), "{messages}");
         }
         TurnPlan::new()
             .push_text(format!("checkpoint reply {turn}"))
@@ -139,13 +150,13 @@ async fn activation_three_processes_continue_without_source_roots_and_replay_wit
     let config = env.init_root("config", &mock.base_url(), "danger-full-access");
     let repository = env.base_dir().join("shared-repository");
     let mut input = request();
-    input["tools"] = json!(["Read"]);
+    input["tools"] = json!(["Write", "Read", "Edit", "Shell"]);
     input["ceiling"]["tools"] = input["tools"].clone();
     let mut previous: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
     let mut identity = None;
     let mut old_revision = Value::Null;
     let mut receipts = Vec::new();
-    for index in 0..3 {
+    for index in 0..4 {
         if let Some((state, workspace)) = previous.take() {
             std::fs::remove_dir_all(state).unwrap();
             std::fs::remove_dir_all(workspace).unwrap();
@@ -153,8 +164,10 @@ async fn activation_three_processes_continue_without_source_roots_and_replay_wit
         let state = env.base_dir().join(format!("state-{index}"));
         let workspace = env.base_dir().join(format!("workspace-{index}"));
         std::fs::create_dir(&workspace).unwrap();
-        if index == 0 {
-            std::fs::write(workspace.join("answer.txt"), "original checkpoint bytes").unwrap();
+        if index == 3 {
+            input["tools"] = json!(["Read"]);
+            input["ceiling"]["tools"] = input["tools"].clone();
+            input["permissions"]["access"] = json!("read_only");
         }
         let output = run(
             command(&env, &state, &workspace, &config, &repository),
@@ -173,11 +186,7 @@ async fn activation_three_processes_continue_without_source_roots_and_replay_wit
         assert!(output.status.success());
         assert_eq!(
             result["checkpoint"]["continuation"],
-            if index == 2 {
-                json!({"kind":"unavailable","reason":"loaded_tools"})
-            } else {
-                json!({"kind":"ordinary_native_v1"})
-            }
+            json!({"kind":"ordinary_native_v1"})
         );
         let ready = events(&output)
             .into_iter()
@@ -195,20 +204,45 @@ async fn activation_three_processes_continue_without_source_roots_and_replay_wit
         receipts.push((query, result["checkpoint"].clone()));
         let revision = result["checkpoint"]["revision"].clone();
         assert_ne!(revision, old_revision);
-        if index == 0 {
-            std::fs::write(workspace.join("answer.txt"), "later local edit").unwrap();
+        let project = if index == 0 {
+            workspace.clone()
         } else {
-            let restored: Vec<_> = std::fs::read_dir(&workspace)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .filter(|p| p.is_dir())
-                .collect();
-            assert_eq!(restored.len(), 1);
+            let mut restored = std::fs::read_dir(&workspace).unwrap();
+            let path = restored.next().unwrap().unwrap().path();
+            assert!(restored.next().is_none());
+            path
+        };
+        let script = project.join("main.py");
+        let factor = if index == 0 { 6 } else { 7 };
+        assert_eq!(
+            std::fs::read_to_string(&script).unwrap(),
+            format!("print('checkpoint-output-' + str(6 * {factor}))\n")
+        );
+        if index == 0 {
+            std::fs::write(script, "later local edit").unwrap();
+        }
+        if index >= 2 {
+            assert!(!project.join("draft.txt").exists());
+            assert!(!project.join("unused.txt").exists());
             assert_eq!(
-                std::fs::read_to_string(restored[0].join("answer.txt")).unwrap(),
-                "original checkpoint bytes"
+                std::fs::read_to_string(project.join("reviewed.txt")).unwrap(),
+                "draft"
+            );
+            assert_eq!(
+                std::fs::read_to_string(project.join("run.log")).unwrap(),
+                "checkpoint-output-42\n"
             );
         }
+        let expected: &[&str] = match index {
+            0 => &["Write"],
+            1 => &["Write", "Edit", "Read"],
+            2 => &["Write", "Edit", "Read", "Shell"],
+            _ => &["Read"],
+        };
+        assert_eq!(
+            activation_history::discovery(&repository, &result["checkpoint"]).await,
+            expected
+        );
         let replay = run(
             command(&env, &state, &workspace, &config, &repository),
             &input,
@@ -217,7 +251,7 @@ async fn activation_three_processes_continue_without_source_roots_and_replay_wit
         assert_eq!(terminal(&replay), result);
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            if index == 2 { 4 } else { index + 1 },
+            (index + 1) * 2,
             "same activation must not send twice"
         );
         let journal = std::fs::read_to_string(state.join("activation.json")).unwrap();
@@ -243,10 +277,7 @@ async fn activation_three_processes_continue_without_source_roots_and_replay_wit
         )
         .await;
         assert_eq!(terminal(&rejected)["status"], "fatal_failure");
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            if index == 2 { 4 } else { index + 1 }
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), (index + 1) * 2);
         input["activationId"] = json!(Uuid::new_v4());
         input["start"] = json!({"kind":"resume","identity":identity,"revision":revision});
         input["stimulus"]["text"] = json!(format!("turn {}", index + 1));
@@ -269,27 +300,89 @@ async fn activation_three_processes_continue_without_source_roots_and_replay_wit
         );
         assert_eq!(events(&output)[0]["publication"]["head"], expected);
     }
-    // Executing a Code Mode tool saves discovery preferences. This state is not
-    // silently discarded: the next preparation must reject the unsupported closure.
-    let mut rejected = input.clone();
-    rejected["activationId"] = json!(Uuid::new_v4());
-    let workspace = env.base_dir().join("unsupported-parent");
+    input["tools"] = json!(["MissingTool"]);
+    input["ceiling"]["tools"] = input["tools"].clone();
+    let workspace = env.base_dir().join("missing-tool-parent");
     std::fs::create_dir(&workspace).unwrap();
     let output = run(
         command(
             &env,
-            &env.base_dir().join("unsupported"),
+            &env.base_dir().join("missing-tool"),
             &workspace,
             &config,
             &repository,
         ),
-        &rejected,
+        &input,
     )
     .await;
-    assert_eq!(terminal(&output)["status"], "blocked");
-    assert_eq!(terminal(&output)["reason"], "recovery_required");
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        terminal(&output),
+        json!({"status":"fatal_failure","reason":"tools_unavailable"})
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_with_saved_cell_values_still_requires_recovery() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let mock = start_mock_ai(move |_, _| {
+        match observed.fetch_add(1, Ordering::SeqCst) {
+            0 => TurnPlan::new()
+                .push_tool_call("save","exec",json!({"code":"text(await tools.Read({path:'answer.txt'})); store('answer', 42);","yield_time_ms":15000}))
+                .finish(FinishReason::ToolCalls),
+            1 => TurnPlan::new().push_text("saved").finish(FinishReason::Stop),
+            _ => panic!("unsupported checkpoint resumed"),
+        }
+    }).await;
+    let mut env = TestEnv::new();
+    let config = env.init_root("config", &mock.base_url(), "danger-full-access");
+    let repository = env.base_dir().join("repository");
+    std::fs::write(env.workspace.join("answer.txt"), "42").unwrap();
+    let mut input = request();
+    input["tools"] = json!(["Read"]);
+    input["ceiling"]["tools"] = input["tools"].clone();
+    let source = run(
+        command(
+            &env,
+            &env.base_dir().join("source"),
+            &env.workspace,
+            &config,
+            &repository,
+        ),
+        &input,
+    )
+    .await;
+    let result = terminal(&source);
+    assert_eq!(result["status"], "completed");
+    assert_eq!(
+        result["checkpoint"]["continuation"],
+        json!({"kind":"unavailable","reason":"saved_cell_state"})
+    );
+    let identity = events(&source)
+        .into_iter()
+        .find(|e| e["type"] == "session_ready")
+        .unwrap()["binding"]["identity"]
+        .clone();
+    input["activationId"] = json!(Uuid::new_v4());
+    input["start"] =
+        json!({"kind":"resume","identity":identity,"revision":result["checkpoint"]["revision"]});
+    let rejected = run(
+        command(
+            &env,
+            &env.base_dir().join("target"),
+            &env.workspace,
+            &config,
+            &repository,
+        ),
+        &input,
+    )
+    .await;
+    assert_eq!(terminal(&rejected)["status"], "blocked");
+    assert_eq!(terminal(&rejected)["reason"], "recovery_required");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn activation_rejects_invalid_and_overlapping_roots_without_model_calls() {
     let calls = Arc::new(AtomicUsize::new(0));

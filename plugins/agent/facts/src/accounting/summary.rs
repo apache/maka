@@ -29,8 +29,21 @@ pub enum Group {
     ByTool,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "UsageToolScope")]
+pub enum ToolScope {
+    #[default]
+    All,
+    Provider,
+    Cell,
+    External,
+}
+
 /// Sum of reported counters, qualified by calls that omitted this counter.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "UsageTokens")]
 pub struct Tokens {
@@ -38,7 +51,7 @@ pub struct Tokens {
     pub missing: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "UsageCost")]
 pub struct Cost {
@@ -48,7 +61,7 @@ pub struct Cost {
     pub unpriced: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "UsageModelTotals")]
 pub struct ModelTotals {
@@ -67,7 +80,7 @@ pub struct ModelTotals {
     pub cost: Cost,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "UsageToolTotals")]
 pub struct ToolTotals {

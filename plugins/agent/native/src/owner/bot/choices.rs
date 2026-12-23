@@ -23,9 +23,9 @@
 
 use super::*;
 use crate::contract::{
-    BotChoiceMode, BotChoiceOption, BotChoicePrompt, BotChoiceResolution,
-    BotChoiceResolutionUpdate, BotChoiceRespond, BotChoiceRespondResult, BotMessage, Send,
-    SendDelivery, SendResult,
+    BotChoiceDismiss, BotChoiceDismissActor, BotChoiceDismissResult, BotChoiceMode,
+    BotChoiceOption, BotChoicePrompt, BotChoiceResolution, BotChoiceRespond,
+    BotChoiceRespondResult, BotMessage, BotOpenChoice, Send, SendDelivery, SendResult,
 };
 use crate::owner::send::{NativeMutation, PreparedAgentSend, PreparedSend};
 use maka_agent_facts::input::QuoteRef;
@@ -41,7 +41,8 @@ use std::sync::{Arc, Mutex as StdMutex, Weak as StdWeak};
 
 pub(super) const MAX_CHOICE_ID_CHARS: usize = 24;
 pub(super) const MAX_CHOICE_PROMPT_CHARS: usize = 400;
-pub(super) const MIN_CHOICE_OPTIONS: usize = 2;
+pub(super) const MIN_CHOICE_OPTIONS: usize = 1;
+pub(super) const MAX_CHOICE_DISMISS_REASON_CHARS: usize = 240;
 pub(super) const MAX_CHOICE_OPTIONS: usize = 8;
 pub(super) const MAX_CHOICE_OPTION_ID_CHARS: usize = 48;
 pub(super) const MAX_CHOICE_OPTION_LABEL_CHARS: usize = 120;
@@ -81,8 +82,8 @@ pub(super) struct SendUserChoiceInput {
     /// `"single"` (default) or `"multi"`.
     #[serde(default)]
     pub mode: BotChoiceMode,
-    /// Between 2 and 8 distinct selectable options.
-    #[schemars(length(min = 2, max = 8))]
+    /// Between 1 and 8 distinct selectable options.
+    #[schemars(length(min = 1, max = 8))]
     pub options: Vec<SendUserChoiceOptionInput>,
     /// When true, the user may add a free-text note or reply with a note alone.
     #[serde(default)]
@@ -113,6 +114,39 @@ impl NormalizedChoiceInput {
             resolution: None,
         }
     }
+}
+
+/// Flat-object input for the Bot `DismissChoice` tool (root JSON Schema is `"type": "object"`).
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct DismissChoiceInput {
+    #[schemars(length(min = 1, max = 24))]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 240))]
+    pub reason: Option<String>,
+}
+
+pub(super) fn validate_dismiss_reason(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim) {
+        Some("") | None => Ok(None),
+        Some(r) if r.chars().count() > MAX_CHOICE_DISMISS_REASON_CHARS => Err(format!(
+            "dismiss reason must be at most {MAX_CHOICE_DISMISS_REASON_CHARS} characters"
+        )),
+        Some(r) => Ok(Some(r.to_owned())),
+    }
+}
+
+pub(super) fn validate_dismiss_choice_input(
+    input: DismissChoiceInput,
+) -> Result<(String, Option<String>), String> {
+    let id = input.id.trim().to_owned();
+    if !is_valid_choice_id(&id) {
+        return Err(format!(
+            "DismissChoice.id must match ^[A-Za-z0-9_-]{{1,{MAX_CHOICE_ID_CHARS}}}$"
+        ));
+    }
+    Ok((id, validate_dismiss_reason(input.reason.as_deref())?))
 }
 
 fn is_valid_choice_id(id: &str) -> bool {
@@ -252,20 +286,27 @@ pub(in crate::owner) fn format_bot_choice_prompt_plain_text(
         }
     }
     if let Some(resolution) = &prompt.resolution {
-        let labels: Vec<&str> = resolution
-            .selected_labels
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .collect();
-        if !labels.is_empty() {
-            lines.push(format!("Selected: {}", labels.join(", ")));
-        }
-        if let Some(note) = resolution.note.as_deref().map(str::trim)
-            && !note.is_empty()
-        {
-            lines.push(format!("Note: {note}"));
+        if resolution.is_dismissed() {
+            match resolution.note.as_deref().map(str::trim) {
+                Some(reason) if !reason.is_empty() => lines.push(format!("Closed: {reason}")),
+                _ => lines.push("Closed.".into()),
+            }
+        } else {
+            let labels: Vec<&str> = resolution
+                .selected_labels
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .collect();
+            if !labels.is_empty() {
+                lines.push(format!("Selected: {}", labels.join(", ")));
+            }
+            if let Some(note) = resolution.note.as_deref().map(str::trim)
+                && !note.is_empty()
+            {
+                lines.push(format!("Note: {note}"));
+            }
         }
     } else {
         let code = format!("D{sequence}");
@@ -647,6 +688,14 @@ pub(in crate::owner) fn format_bot_choice_im_already_resolved(
     sequence: u64,
     resolution: &BotChoiceResolution,
 ) -> String {
+    if resolution.is_dismissed() {
+        return match resolution.note.as_deref().map(str::trim) {
+            Some(reason) if !reason.is_empty() => {
+                format!("Decision D{sequence} is closed ({reason}).")
+            }
+            _ => format!("Decision D{sequence} is closed."),
+        };
+    }
     let mut parts = Vec::new();
     if !resolution.selected_labels.is_empty() {
         parts.push(resolution.selected_labels.join(", "));
@@ -666,12 +715,40 @@ pub(in crate::owner) fn format_bot_choice_im_already_resolved(
     }
 }
 
+pub(in crate::owner) const OPEN_CHOICES_TRANSIENT_PREFIX: &str = "[Open user action cards";
+
+pub(in crate::owner) fn format_open_choices_transient_note(
+    open_choices: &[BotOpenChoice],
+) -> String {
+    let mut lines = Vec::with_capacity(open_choices.len() + 1);
+    lines.push(format!(
+        "{OPEN_CHOICES_TRANSIENT_PREFIX} (visible in pinned queue; use DismissChoice to close silently)]"
+    ));
+    for item in open_choices {
+        let prompt_summary: String = item.choices.prompt.chars().take(120).collect();
+        let ellipsis = if item.choices.prompt.chars().count() > 120 {
+            "…"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- id={} seq={}: {}{}",
+            item.choices.id, item.sequence, prompt_summary, ellipsis
+        ));
+    }
+    lines.join("\n")
+}
+
 pub(in crate::owner) fn format_bot_choice_im_invalid(
     sequence: u64,
     prompt: &BotChoicePrompt,
 ) -> String {
     let code = format!("D{sequence}");
-    let range = format!("1-{}", prompt.options.len());
+    let range = if prompt.options.len() == 1 {
+        "1".to_owned()
+    } else {
+        format!("1-{}", prompt.options.len())
+    };
     match (prompt.mode, prompt.allow_other) {
         (BotChoiceMode::Single, false) => {
             format!(
@@ -787,12 +864,12 @@ fn validate_choice_response(
     })
 }
 
-struct CommitBotChoiceValue {
-    result: BotChoiceRespondResult,
+struct ChoiceMutationValue<T> {
+    result: T,
     changed: Option<tokio::sync::watch::Sender<()>>,
 }
 
-impl Serialize for CommitBotChoiceValue {
+impl<T: Serialize> Serialize for ChoiceMutationValue<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.result.serialize(serializer)
     }
@@ -816,25 +893,59 @@ struct CommitBotChoice {
     guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-impl CommitBotChoice {
-    fn read_required<T: serde::de::DeserializeOwned>(
-        &self,
-        db: &Connection,
-        key: &str,
-        missing_err: &str,
-    ) -> Result<(u64, T), RootError> {
-        let entry = self
-            .bot
-            .storage
-            .read_in_transaction(db, key, &self.writer)?
-            .ok_or_else(|| RootError::InvalidTransition(missing_err.into()))?;
-        let value = entry
-            .data
-            .value()
-            .ok_or_else(|| RootError::InvalidTransition(missing_err.into()))?;
-        Ok((entry.revision, serde_json::from_value(value.clone())?))
-    }
+fn read_required_in_tx<T: serde::de::DeserializeOwned>(
+    storage: &maka_host_runtime::storage::Storage,
+    db: &Connection,
+    writer: &DataWriter,
+    key: &str,
+    missing_err: &str,
+) -> Result<(u64, T), RootError> {
+    let entry = storage
+        .read_in_transaction(db, key, writer)?
+        .ok_or_else(|| RootError::InvalidTransition(missing_err.into()))?;
+    let value = entry
+        .data
+        .value()
+        .ok_or_else(|| RootError::InvalidTransition(missing_err.into()))?;
+    Ok((entry.revision, serde_json::from_value(value.clone())?))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn write_choice_outbox_in_tx(
+    storage: &maka_host_runtime::storage::Storage,
+    db: &Connection,
+    writer: &DataWriter,
+    session: &str,
+    msg_key: String,
+    msg_revision: u64,
+    message: &BotMessage,
+    head_k: String,
+    head_revision: u64,
+    head: &Head,
+    open_rev: Option<u64>,
+    open_index: &OpenChoicesIndex,
+) -> Result<Prepared<Vec<maka_plugin_core::storage::Record>>, RootError> {
+    let writes = vec![
+        Mutation {
+            key: msg_key,
+            expected_revision: Some(msg_revision),
+            data: Data::Present(serde_json::to_value(message)?),
+        },
+        Mutation {
+            key: head_k,
+            expected_revision: Some(head_revision),
+            data: Data::Present(serde_json::to_value(head)?),
+        },
+        Mutation {
+            key: open_choices_key(session),
+            expected_revision: open_rev,
+            data: Data::Present(serde_json::to_value(open_index)?),
+        },
+    ];
+    storage.prepare_statement(writes, writer)?.execute(db)
+}
+
+impl CommitBotChoice {
     fn send_turn_id(&self) -> Option<String> {
         match &self.send.queue.command.edit {
             QueueEdit::Enqueue { request, .. } => Some(request.spec.turn_id.clone()),
@@ -844,7 +955,7 @@ impl CommitBotChoice {
 }
 
 impl Statement for CommitBotChoice {
-    type Value = CommitBotChoiceValue;
+    type Value = ChoiceMutationValue<BotChoiceRespondResult>;
     type Output = ();
 
     fn allows_optimistic_batch(&self) -> bool {
@@ -859,8 +970,13 @@ impl Statement for CommitBotChoice {
 
     fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
         let msg_key = message_key(&self.session, self.sequence);
-        let (msg_revision, mut message): (u64, BotMessage) =
-            self.read_required(db, &msg_key, "bot_choice_not_found")?;
+        let (msg_revision, mut message): (u64, BotMessage) = read_required_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &msg_key,
+            "bot_choice_not_found",
+        )?;
         let Some(choices) = message.choices.as_mut() else {
             return Err(RootError::InvalidTransition("bot_choice_not_found".into()));
         };
@@ -870,15 +986,20 @@ impl Statement for CommitBotChoice {
             ));
         }
         let head_k = head_key(&self.session);
-        let (head_revision, mut head): (u64, Head) =
-            self.read_required(db, &head_k, "bot_outbox_head_missing")?;
+        let (head_revision, mut head): (u64, Head) = read_required_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &head_k,
+            "bot_outbox_head_missing",
+        )?;
         if let Some(existing) = choices.resolution.clone() {
             let current_rev = head
                 .choice_resolution
                 .as_ref()
                 .map(|update| update.revision);
             return Ok(Prepared {
-                value: CommitBotChoiceValue {
+                value: ChoiceMutationValue {
                     result: BotChoiceRespondResult::AlreadyResolved {
                         sequence: self.sequence,
                         choice_id: choices.id.clone(),
@@ -892,6 +1013,13 @@ impl Statement for CommitBotChoice {
             });
         }
 
+        let (open_rev, mut open_index) = read_open_choices_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            head.through,
+        )?;
         // Execute the user send inside the same transaction first, refreshing queue revision
         // and active Run head (falling back to Followup if the target Run stopped/completed).
         // If send fails (e.g. workspace changed), the transaction rolls back and the card stays open.
@@ -906,53 +1034,35 @@ impl Statement for CommitBotChoice {
             resolved_at: self.resolved_at,
             message_id: Some(self.message_id.clone()),
             turn_id: if steered { None } else { self.send_turn_id() },
+            dismissed_by: None,
         };
         choices.resolution = Some(resolution.clone());
-        let source_turn_id = message.turn_id.clone();
-
-        let next_revision = head
-            .choice_resolution
-            .as_ref()
-            .map_or(1, |prev| prev.revision + 1);
-        let update = BotChoiceResolutionUpdate {
-            revision: next_revision,
-            sequence: self.sequence,
-            turn_id: source_turn_id,
-            choice_id: self.choice_id.clone(),
-            resolution: resolution.clone(),
-        };
-        if head.choice_resolutions.is_empty()
-            && let Some(prev) = head.choice_resolution.clone()
-        {
-            head.choice_resolutions.push(prev);
-        }
-        head.choice_resolution = Some(update.clone());
-        head.choice_resolutions.push(update);
-        if head.choice_resolutions.len() > BOT_CHOICE_RESOLUTION_HISTORY_LIMIT {
-            let overflow = head.choice_resolutions.len() - BOT_CHOICE_RESOLUTION_HISTORY_LIMIT;
-            head.choice_resolutions.drain(..overflow);
-        }
-
-        let writes = vec![
-            Mutation {
-                key: msg_key,
-                expected_revision: Some(msg_revision),
-                data: Data::Present(serde_json::to_value(&message)?),
-            },
-            Mutation {
-                key: head_k,
-                expected_revision: Some(head_revision),
-                data: Data::Present(serde_json::to_value(&head)?),
-            },
-        ];
-        let outbox = self
-            .bot
-            .storage
-            .prepare_statement(writes, &self.writer)?
-            .execute(db)?;
+        let next_revision = head.push_choice_resolution(
+            self.sequence,
+            message.turn_id.clone(),
+            self.choice_id.clone(),
+            resolution.clone(),
+        );
+        open_index
+            .items
+            .retain(|entry| entry.sequence != self.sequence);
+        let outbox = write_choice_outbox_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            msg_key,
+            msg_revision,
+            &message,
+            head_k,
+            head_revision,
+            &head,
+            open_rev,
+            &open_index,
+        )?;
 
         Ok(Prepared {
-            value: CommitBotChoiceValue {
+            value: ChoiceMutationValue {
                 result: BotChoiceRespondResult::Resolved {
                     sequence: self.sequence,
                     choice_id: self.choice_id.clone(),
@@ -1039,6 +1149,10 @@ impl Owner {
             ));
         }
 
+        self.bot
+            .open_choices(&input.session_id)
+            .await
+            .map_err(|error| error.to_string())?;
         let validated = validate_choice_response(prompt, &input)?;
         let message_text = format_bot_choice_user_message(
             input.sequence,
@@ -1124,6 +1238,240 @@ impl Owner {
             }
         }
     }
+
+    /// Close an open Bot choice card on behalf of the user without waking the Bot.
+    pub async fn dismiss_bot_choice(
+        self: &Arc<Self>,
+        input: BotChoiceDismiss,
+        parent: &maka_capabilities::call::Scope,
+    ) -> Result<NativeMutation<BotChoiceDismissResult>, String> {
+        if !self.settings.bot {
+            return Err("bot_session_unavailable".into());
+        }
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        if !self.owns(&input.session_id) || !self.bot.is(&input.session_id) {
+            return Err("bot_session_unavailable".into());
+        }
+        let reason = validate_dismiss_reason(input.reason.as_deref())?;
+        let guard = Arc::new(
+            self.bot
+                .choice_locks
+                .lock(&input.session_id, input.sequence)
+                .await,
+        );
+        self.bot
+            .open_choices(&input.session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let resolved_at = i64::try_from(now()).map_err(|_| "agent_clock_invalid")?;
+        let bot = self.bot.clone();
+        let session = input.session_id;
+        let sequence = input.sequence;
+        let choice_id = input.choice_id.trim().to_owned();
+        let change = self
+            .message_writer(parent)?
+            .prepare_result(move |writer| {
+                Ok(DismissBotChoice {
+                    bot,
+                    writer,
+                    session,
+                    sequence,
+                    choice_id,
+                    actor: BotChoiceDismissActor::User,
+                    reason,
+                    resolved_at,
+                    guard,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(NativeMutation::Computed { change })
+    }
+}
+
+/// Single-transaction dismiss statement shared by User RPC (`dismissBotChoice`) and Bot tool
+/// (`DismissChoice`), returning `BotChoiceDismissResult` directly.
+struct DismissBotChoice {
+    bot: Arc<Bot>,
+    writer: DataWriter,
+    session: String,
+    sequence: u64,
+    choice_id: String,
+    actor: BotChoiceDismissActor,
+    reason: Option<String>,
+    resolved_at: i64,
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Statement for DismissBotChoice {
+    type Value = ChoiceMutationValue<BotChoiceDismissResult>;
+    type Output = BotChoiceDismissResult;
+
+    fn allows_optimistic_batch(&self) -> bool {
+        false
+    }
+
+    fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
+        vec![self.guard.clone()]
+    }
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
+        let msg_key = message_key(&self.session, self.sequence);
+        let (msg_revision, mut message): (u64, BotMessage) = read_required_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &msg_key,
+            "bot_choice_not_found",
+        )?;
+        let Some(choices) = message.choices.as_mut() else {
+            return Err(RootError::InvalidTransition("bot_choice_not_found".into()));
+        };
+        if choices.id != self.choice_id {
+            return Err(RootError::InvalidTransition(
+                "bot_choice_id_mismatch".into(),
+            ));
+        }
+        let head_k = head_key(&self.session);
+        let (head_revision, mut head): (u64, Head) = read_required_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &head_k,
+            "bot_outbox_head_missing",
+        )?;
+        if let Some(existing) = choices.resolution.clone() {
+            let current_rev = head.choice_resolution.as_ref().map(|u| u.revision);
+            return Ok(Prepared {
+                value: ChoiceMutationValue {
+                    result: BotChoiceDismissResult::AlreadyResolved {
+                        sequence: self.sequence,
+                        choice_id: choices.id.clone(),
+                        resolution: existing,
+                        choice_resolution_revision: current_rev,
+                    },
+                    changed: None,
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+        let (open_rev, mut open_index) = read_open_choices_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            head.through,
+        )?;
+        let resolution = BotChoiceResolution {
+            selected_option_ids: Vec::new(),
+            selected_labels: Vec::new(),
+            note: self.reason.clone(),
+            resolved_at: self.resolved_at,
+            message_id: None,
+            turn_id: None,
+            dismissed_by: Some(self.actor),
+        };
+        choices.resolution = Some(resolution.clone());
+        let next_revision = head.push_choice_resolution(
+            self.sequence,
+            message.turn_id.clone(),
+            self.choice_id.clone(),
+            resolution.clone(),
+        );
+        open_index
+            .items
+            .retain(|entry| entry.sequence != self.sequence);
+        let outbox = write_choice_outbox_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            msg_key,
+            msg_revision,
+            &message,
+            head_k,
+            head_revision,
+            &head,
+            open_rev,
+            &open_index,
+        )?;
+        Ok(Prepared {
+            value: ChoiceMutationValue {
+                result: BotChoiceDismissResult::Dismissed {
+                    sequence: self.sequence,
+                    choice_id: self.choice_id.clone(),
+                    resolution,
+                    choice_resolution_revision: next_revision,
+                },
+                changed: Some(self.bot.changed.clone()),
+            },
+            changed: outbox.changed,
+            notification: outbox.notification,
+        })
+    }
+
+    fn committed(value: Self::Value) -> Self::Output {
+        if let Some(tx) = value.changed {
+            tx.send_replace(());
+        }
+        value.result
+    }
+
+    fn isolated_rejection(error: &RootError) -> bool {
+        matches!(
+            error.underlying(),
+            RootError::InvalidTransition(_) | RootError::RevisionConflict { .. }
+        )
+    }
+}
+
+impl Bot {
+    pub(super) async fn dismiss_open_choice_by_id(
+        self: &Arc<Self>,
+        writer: DataWriter,
+        session: &str,
+        choice_id: &str,
+        reason: Option<String>,
+        dismissed_at: u64,
+    ) -> Result<Option<BotChoiceDismissResult>, ToolError> {
+        let open = self.open_choices(session).await.map_err(storage)?;
+        let matches: Vec<u64> = open
+            .iter()
+            .filter(|item| item.choices.id == choice_id && item.choices.is_open())
+            .map(|item| item.sequence)
+            .collect();
+        if matches.len() > 1 {
+            let seqs = matches
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ToolError::Failed(format!(
+                "Multiple open choice cards share id '{choice_id}' (sequences: {seqs})."
+            )));
+        }
+        let Some(&sequence) = matches.first() else {
+            return Ok(None);
+        };
+        let guard = Arc::new(self.choice_locks.lock(session, sequence).await);
+        let resolved_at = i64::try_from(dismissed_at)
+            .map_err(|_| ToolError::Failed("agent_clock_invalid".into()))?;
+        let result = writer
+            .write(DismissBotChoice {
+                bot: self.clone(),
+                writer: writer.clone(),
+                session: session.to_owned(),
+                sequence,
+                choice_id: choice_id.to_owned(),
+                actor: BotChoiceDismissActor::Bot,
+                reason,
+                resolved_at,
+                guard,
+            })
+            .await
+            .map_err(|error| append_root_error(&error))?;
+        Ok(Some(result))
+    }
 }
 
 #[cfg(test)]
@@ -1180,8 +1528,18 @@ mod tests {
         long_prompt.prompt = "a".repeat(MAX_CHOICE_PROMPT_CHARS + 1);
         assert!(validate_and_normalize_choice(&long_prompt).is_err());
 
+        let mut single_action = sample_choice_input();
+        single_action.options.truncate(1);
+        assert_eq!(
+            validate_and_normalize_choice(&single_action)
+                .expect("1 option is valid")
+                .options
+                .len(),
+            1
+        );
+
         let mut too_few = sample_choice_input();
-        too_few.options.truncate(1);
+        too_few.options.clear();
         assert!(validate_and_normalize_choice(&too_few).is_err());
 
         let mut too_many = sample_choice_input();
@@ -1306,6 +1664,7 @@ mod tests {
             resolved_at: 1_700_000_000_000,
             message_id: Some("msg-1".into()),
             turn_id: Some("turn-2".into()),
+            dismissed_by: None,
         });
         let single_done = format_bot_choice_prompt_plain_text(12, &resolved_single);
         assert!(
@@ -1333,6 +1692,7 @@ mod tests {
             resolved_at: 1_700_000_000_001,
             message_id: Some("msg-2".into()),
             turn_id: None,
+            dismissed_by: None,
         });
         let multi_done = format_bot_choice_prompt_plain_text(5, &resolved_multi);
         assert!(

@@ -475,7 +475,7 @@ fn launch_args_from(
                 Err(arg) => {
                     let path = Path::new(&arg);
                     let file = gio::File::for_path(path);
-                    (path.is_file() && file_types.iter().any(|t| t.matches(path)))
+                    nsh_core::file_type::opens_path(file_types, path)
                         .then(|| file.uri().to_string())
                 }
             }
@@ -485,7 +485,7 @@ fn launch_args_from(
 
 /// The `file://` URL of `arg` (a path, relative to `cwd` or the process's
 /// directory, or a `file:` URL) when it names an existing file of one of
-/// `file_types`.
+/// `file_types`, or a folder when one of them is folders (`inode/directory`).
 pub(crate) fn file_url(
     arg: &str,
     cwd: Option<&std::path::Path>,
@@ -499,7 +499,7 @@ pub(crate) fn file_url(
         None => gio::File::for_commandline_arg(arg),
     };
     let path = file.path()?;
-    (path.is_file() && file_types.iter().any(|t| t.matches(&path))).then(|| file.uri().to_string())
+    nsh_core::file_type::opens_path(file_types, &path).then(|| file.uri().to_string())
 }
 
 /// Whether `arg` is a URL of one of `schemes`.
@@ -547,6 +547,42 @@ mod tests {
     }
 
     #[test]
+    fn folders_open_when_the_app_declares_inode_directory() {
+        let dir = std::env::temp_dir().join(format!("nsh-links-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let parse = |json: &str| {
+            nsh_core::file_type::file_types_from_json(&json.parse::<nsh_core::JsonValue>().unwrap())
+        };
+        let text = parse(r#"[{ "name": "Text", "extensions": ["txt"] }]"#);
+        let folders = parse(
+            r#"[{ "name": "Text", "extensions": ["txt"] },
+                { "name": "Folder", "contentTypes": ["public.folder"], "mimeTypes": ["inode/directory"] }]"#,
+        );
+        // Undeclared: a folder is dropped, a file of the types still passes.
+        assert_eq!(file_url("project", Some(&dir), &text), None);
+        assert!(file_url("notes.txt", Some(&dir), &text).is_some());
+        // Declared: the folder comes as its `file://` URL.
+        let url = file_url("project", Some(&dir), &folders).unwrap();
+        assert!(
+            url.starts_with("file:///") && url.ends_with("/project"),
+            "{url}"
+        );
+        let program = std::ffi::OsString::from("/opt/b/b");
+        let folder = dir.join("project").into_os_string();
+        assert_eq!(
+            launch_args_from([program.clone(), folder.clone()], &[], &text),
+            ["/opt/b/b"]
+        );
+        assert_eq!(
+            launch_args_from([program, folder.clone()], &[], &folders),
+            ["/opt/b/b".to_owned(), folder.into_string().unwrap()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn links_are_urls_of_the_schemes() {
         let schemes = vec!["myapp".to_owned()];
         assert!(is_link("myapp://open/1", &schemes));
@@ -575,7 +611,7 @@ mod tests {
         let args = ["--app-id".to_owned(), "a%b".to_owned()];
         let e = entry("com.a.b", "B", exe, &args, &types(&["b", "bb"], &[]), None);
         assert!(
-            e.contains("Exec=\"/opt/my \\\\\"b\\\\\"/b\" \"--app-id\" \"a%%b\" %u\n"),
+            e.contains("Exec=\"/opt/my \\\\\"b\\\\\"/b\" --app-id \"a%%b\" %u\n"),
             "{e}"
         );
         assert_eq!(
@@ -601,10 +637,14 @@ mod tests {
         );
         assert_eq!(
             e,
-            "[Desktop Entry]\nType=Application\nName=B C\nExec=\"/opt/b/b\" %U\n\
+            "[Desktop Entry]\nType=Application\nName=B C\nExec=/opt/b/b %U\n\
              TryExec=/opt/b/b\nIcon=/opt/b/com.a.b.png\nStartupWMClass=com.a.b\n\
              Terminal=false\nMimeType=x-scheme-handler/b;video/mp4;\nX-NSH-Generated=true\n"
         );
+        // A plain path stays unquoted: xdg-open's generic launcher runs the
+        // first word as written, so a quoted one names no program (#6609).
+        let e = entry("a", "A", Path::new("/home/me/app/app"), &[], &types, None);
+        assert!(e.contains("\nExec=/home/me/app/app %U\n"), "{e}");
     }
 
     #[test]

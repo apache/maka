@@ -122,6 +122,16 @@ impl RootStore {
         self.require_open()?;
         self.log.read_application_metadata_at(reference).await
     }
+    pub async fn application_package_install_order_at(
+        &self,
+        source: &DeploymentRef,
+        package_id: &str,
+    ) -> Result<Vec<PackageRef>, StoreError> {
+        self.require_open()?;
+        self.log
+            .application_package_install_order_at(source, package_id)
+            .await
+    }
     pub async fn compare_and_set_application_launch_configuration(
         &self,
         source: maka_plugin_core::deployment::DeploymentRef,

@@ -294,6 +294,7 @@ impl Guard {
              AND (?2 IS NULL OR EXISTS(SELECT 1 FROM agent_queue_content_pins p
                  WHERE p.session=?3 AND p.request=?2 AND p.content_id=b.id))",
         )?;
+        let mut blocks = crate::recall::blocks::BlockReader::default();
         while let Some(row) = rows.next()? {
             let kind: String = row.get(11)?;
             let decode = |value, encoding| {
@@ -357,7 +358,7 @@ impl Guard {
                 row.get::<_, Option<i64>>(18)?,
                 row.get::<_, Option<i64>>(19)?,
             ) {
-                Some(crate::recall::blocks::load_slot(c, bid, bslot)?)
+                Some(blocks.slot(c, bid, bslot)?)
             } else {
                 None
             };
@@ -441,6 +442,7 @@ impl Guard {
                     target,
                     row.get(9)?,
                     row.get(10)?,
+                    &mut blocks,
                 )?;
             }
             let body = text

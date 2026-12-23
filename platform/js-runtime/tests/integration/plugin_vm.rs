@@ -269,3 +269,186 @@ async fn runaway_terminates_its_vm_and_not_an_independent_vm() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn binary_policy_60hz() {
+    let vm = Vm::pure(Limits::default()).unwrap();
+    let module = vm
+        .load(
+            "policy.mjs".into(),
+            r#"
+        export function tick(bytes) {
+            const [entity, frame] = bytes;
+            bytes[2] = entity + frame;
+            return bytes.subarray(1, 3);
+        }
+    "#
+            .into(),
+        )
+        .unwrap();
+    module.ready().await.unwrap();
+    let slice = Duration::from_millis(4);
+    assert_eq!(
+        module
+            .call_binary_batch("tick", vec![vec![5, 2, 0], vec![1, 8, 0]], slice)
+            .await
+            .unwrap(),
+        [vec![2, 7], vec![8, 9]]
+    );
+    let mut ticker = tokio::time::interval(Duration::from_secs_f64(1.0 / 60.0));
+    let mut times = Vec::with_capacity(600);
+    for frame in 0..60 {
+        ticker.tick().await;
+        for entity in 0..10 {
+            let start = std::time::Instant::now();
+            let result = module
+                .call_binary_with_slice("tick", vec![entity, frame, 0], slice)
+                .await
+                .unwrap();
+            times.push(start.elapsed());
+            assert_eq!(result, [frame, entity + frame]);
+        }
+    }
+    times.sort_unstable();
+    eprintln!(
+        "600 binary ticks, 10 entities x 60 Hz: p50 {:?}, p99 {:?}, max {:?}",
+        times[299], times[593], times[599]
+    );
+    assert!(times[593] < Duration::from_secs_f64(1.0 / 60.0));
+}
+
+#[tokio::test]
+async fn binary_policy_interrupt_is_local_to_call() {
+    let vm = Vm::pure(Limits::default()).unwrap();
+    let module = vm
+        .load(
+            "interrupt.mjs".into(),
+            r#"
+        let previous;
+        export function tick(bytes) {
+            if (previous?.byteLength) throw new Error("input retained");
+            previous = bytes;
+            if (!bytes.length) while (true) {}
+            if (bytes[0] === 1) throw new Error("bad tick");
+            return bytes;
+        }
+    "#
+            .into(),
+        )
+        .unwrap();
+    module.ready().await.unwrap();
+    assert!(matches!(
+        module.call_binary("tick", &[1]).await,
+        Err(Error::Rejected { diagnostic }) if diagnostic == "Error: bad tick"
+    ));
+    assert_eq!(module.call_binary("tick", &[7]).await.unwrap(), [7]);
+    let start = std::time::Instant::now();
+    let error = module
+        .call_binary_with_slice("tick", vec![], Duration::from_millis(3))
+        .await
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    eprintln!("3ms policy interrupt: {elapsed:?}");
+    assert!(
+        matches!(error, Error::Rejected { diagnostic } if diagnostic.contains("budget exceeded"))
+    );
+    assert!(elapsed >= Duration::from_millis(3) && elapsed < Duration::from_millis(100));
+    assert_eq!(
+        module.call_binary("tick", &[255, 0, 42]).await.unwrap(),
+        [255, 0, 42]
+    );
+}
+
+#[tokio::test]
+async fn binary_tick_preserves_external_vm_stop_reason_with_large_slice() {
+    let vm = Vm::pure(Limits {
+        synchronous_slice: Duration::MAX,
+        ..Limits::default()
+    })
+    .unwrap();
+    let module = vm
+        .load(
+            "stop.mjs".into(),
+            r#"
+        export function tick(bytes) {
+            if (bytes.length === 0) while (true) {}
+            return bytes;
+        }
+    "#
+            .into(),
+        )
+        .unwrap();
+    module.ready().await.unwrap();
+    assert_eq!(module.call_binary("tick", &[3]).await.unwrap(), [3]);
+    let (result, ()) = tokio::join!(module.call_binary("tick", &[]), async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        vm.terminate("space retired during tick");
+    });
+    assert!(matches!(
+        result,
+        Err(Error::Unavailable { diagnostic }) if diagnostic.contains("space retired during tick")
+    ));
+}
+
+async fn wasm_policy() -> Module {
+    let vm = Vm::pure(Limits::default()).unwrap();
+    let module = vm
+        .load(
+            "policy-wasm.mjs".into(),
+            r#"
+        const bytes = new Uint8Array([
+            0,97,115,109,1,0,0,0,
+            1,6,1,96,1,127,1,127,
+            3,3,2,0,0,
+            7,14,2,3,97,100,100,0,0,4,115,112,105,110,0,1,
+            10,18,2,
+            7,0,32,0,65,1,106,11,
+            8,0,3,64,12,0,11,0,11
+        ]);
+        const {add, spin} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+        export function tick(input) {
+            return new Uint8Array([input.length ? add(input[0]) : spin(0)]);
+        }
+        export async function check() {
+            const {instance} = await WebAssembly.instantiate(bytes);
+            return [instance.exports.add(8), typeof fetch, typeof WebAssembly.compileStreaming,
+                typeof WebAssembly.instantiateStreaming];
+        }
+    "#
+            .into(),
+        )
+        .unwrap();
+    module.ready().await.unwrap();
+    module
+}
+
+#[tokio::test]
+async fn pure_wasm_runs_in_memory_and_returns_binary_actions() {
+    let module = wasm_policy().await;
+    assert_eq!(module.call_binary("tick", &[41]).await.unwrap(), [42]);
+    assert_eq!(
+        module.call(vec!["check".into()], vec![]).await.unwrap(),
+        json!([9, "undefined", "undefined", "undefined"])
+    );
+}
+
+#[tokio::test]
+async fn pure_wasm_interrupt_preserves_the_instance() {
+    let module = wasm_policy().await;
+    let slice = Duration::from_millis(3);
+    let start = std::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        module.call_binary_with_slice("tick", vec![], slice),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    let elapsed = start.elapsed();
+    eprintln!("3ms Wasm interrupt: {elapsed:?}");
+    assert!(
+        matches!(error, Error::Rejected { diagnostic } if diagnostic.contains("budget exceeded"))
+    );
+    assert!(elapsed >= slice && elapsed < Duration::from_millis(100));
+    assert_eq!(module.call_binary("tick", &[16]).await.unwrap(), [17]);
+}

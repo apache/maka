@@ -1,61 +1,15 @@
 import { getCollection, type CollectionEntry } from 'astro:content';
+import {
+  GROUPS,
+  SECTIONS,
+  compareSectionEntries,
+  type Section,
+  type SectionId,
+} from './docs-taxonomy';
 import { isMachine } from './locales';
 import { url, type Lang } from './site';
 
-export type SectionId = 'docs' | 'elements' | 'modules';
-
-export interface Section {
-  id: SectionId;
-  label: Record<Lang, string>;
-  blurb: Record<Lang, string>;
-}
-
-/** The three content sections, in navigation order. Their directories are `website/<id>`. */
-export const SECTIONS: Section[] = [
-  {
-    id: 'docs',
-    label: { en: 'Docs', 'zh-CN': '文档' },
-    blurb: {
-      en: 'Install the toolchain, write a first app, and learn how state, layout, styles and navigation work.',
-      'zh-CN': '安装工具链、编写第一个应用，了解状态、布局、样式与导航的工作方式。',
-    },
-  },
-  {
-    id: 'elements',
-    label: { en: 'Elements', 'zh-CN': '元素' },
-    blurb: {
-      en: 'The primitives every UI is built from — View, Text, Image, scroll views, lists — and the base components of nsh/base, in Rust and TSX.',
-      'zh-CN': '构成所有界面的原语——View、Text、Image、滚动视图、列表——以及 nsh/base 的基础组件，均附 Rust 与 TSX 示例。',
-    },
-  },
-  {
-    id: 'modules',
-    label: { en: 'API', 'zh-CN': 'API' },
-    blurb: {
-      en: 'The modules apps import: nsh, nsh/base, navigation, storage, the platform modules and the global APIs.',
-      'zh-CN': '应用导入的模块：nsh、nsh/base、导航、存储、平台模块与全局 API。',
-    },
-  },
-];
-
-/**
- * Sidebar groups, by the `group` frontmatter key. A section's pages are
- * sorted by `order`, so a group is a run of consecutive pages; the Guide
- * uses them to give every platform its own entry next to the others. The
- * Elements' groups follow the order of this table: the primitives by
- * `order`, from the simplest, the base components by name.
- */
-export const GROUPS: Record<string, Record<Lang, string>> = {
-  start: { en: 'Start here', 'zh-CN': '入门' },
-  platforms: { en: 'Platforms', 'zh-CN': '平台' },
-  publishing: { en: 'Publishing', 'zh-CN': '发布' },
-  delivery: { en: 'Delivery and security', 'zh-CN': '下发与安全' },
-  ui: { en: 'Building UI', 'zh-CN': '构建界面' },
-  tools: { en: 'Tools and internals', 'zh-CN': '工具与原理' },
-  // Elements: the primitives of `nsh`, then the base components of `nsh/base`.
-  primitives: { en: 'Primitives', 'zh-CN': '原语' },
-  base: { en: 'Base', 'zh-CN': 'Base' },
-};
+export { GROUPS, SECTIONS, type Section, type SectionId };
 
 export interface Page {
   section: SectionId;
@@ -121,25 +75,19 @@ async function load(lang: Lang): Promise<Page[]> {
     // A Chinese page sorts by its English counterpart, so both locales list
     // the same pages in the same order whatever the translated titles are.
     const english = lang === 'en' ? entries : await getCollection(collectionName(section.id, 'en'));
-    // Elements list their groups in the order of `GROUPS` (the primitives,
-    // then the base components); within a group, and in the other sections,
-    // pages sort by `order`, then by title. Base components have no `order`,
-    // so they list by name (`tests/elements.test.ts`).
-    const groups = Object.keys(GROUPS);
+    // Pages sort by `GROUPS` order (when grouped), then `order`, then title.
+    // `index` always leads. Base components have no `order`, so they list by
+    // name (`tests/elements.test.ts`).
     const key = (entry: CollectionEntry<any>) => {
       const source = english.find((e) => e.id === entry.id) ?? entry;
       return {
-        group: section.id === 'elements' ? groups.indexOf(source.data.group) : 0,
-        order: source.data.order ?? 999,
+        slug: entry.id,
+        group: source.data.group as string | undefined,
+        order: source.data.order as number | undefined,
         title: source.data.title as string,
       };
     };
-    const sorted = [...entries].sort((a, b) => {
-      if (a.id === 'index' || b.id === 'index') return a.id === 'index' ? -1 : 1;
-      const ka = key(a);
-      const kb = key(b);
-      return ka.group - kb.group || ka.order - kb.order || ka.title.localeCompare(kb.title, 'en', { sensitivity: 'base' });
-    });
+    const sorted = [...entries].sort((a, b) => compareSectionEntries(key(a), key(b)));
     for (const entry of sorted) {
       const route = routeOf(section.id, entry.id, lang);
       all.push({

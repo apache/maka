@@ -27,6 +27,16 @@ import {
   projectUnreadSessions,
   withinLimit,
 } from '../app/conversationGroups.ts';
+import {
+  createSessionGroupCreationCache,
+  executeAssignSessionToLogicalGroup,
+  executeDeleteLogicalSessionGroup,
+  executeRenameLogicalSessionGroup,
+  hasDuplicateGroupName,
+  pickPrimaryGroupForName,
+  resolveCreateGroupTargetRoot,
+  validateUniqueGroupName,
+} from '../app/sessionGroupCore.ts';
 
 function makeSession(id, overrides = {}) {
   return {
@@ -182,4 +192,371 @@ test('mergeGroupedSessions preserves recency order so newer grouped child stays 
   const visible = withinLimit(group, group.sessions, projectSessionLimit(group));
   assert.equal(visible[0], 'child-new');
   assert.equal(visible.length, 6);
+});
+
+function makeFakeOps(overrides = {}) {
+  const calls = [];
+  let seq = 0;
+  const ops = {
+    async create(host, name) {
+      calls.push({ op: 'create', host, name });
+      if (overrides.create) return overrides.create(host, name);
+      const id = host + '-created-' + ++seq;
+      return { id, name, createdAt: 1, updatedAt: 1 };
+    },
+    async rename(host, groupId, name) {
+      calls.push({ op: 'rename', host, groupId, name });
+      if (overrides.rename) return overrides.rename(host, groupId, name);
+      return { id: groupId, name, createdAt: 1, updatedAt: 2 };
+    },
+    async remove(host, groupId) {
+      calls.push({ op: 'remove', host, groupId });
+      if (overrides.remove) return overrides.remove(host, groupId);
+    },
+    async assign(host, sessionId, groupId) {
+      calls.push({ op: 'assign', host, sessionId, groupId });
+      if (overrides.assign) return overrides.assign(host, sessionId, groupId);
+    },
+    uiError(key, values) {
+      const err = new Error(values ? key + ':' + JSON.stringify(values) : key);
+      err.key = key;
+      return err;
+    },
+  };
+  return { calls, ops };
+}
+
+test('case-insensitive duplicate group name validation rejects collisions and allows self-recasing', () => {
+  const existing = [
+    { id: 'g1', name: 'Work', createdAt: 1, updatedAt: 1 },
+    { id: 'g2', name: 'Personal', createdAt: 2, updatedAt: 2 },
+  ];
+  assert.equal(hasDuplicateGroupName(existing, '  WORK '), true);
+  assert.equal(hasDuplicateGroupName(existing, 'work', 'g1'), false);
+  assert.equal(hasDuplicateGroupName(existing, 'personal', 'g1'), true);
+  assert.throws(
+    () => validateUniqueGroupName(existing, 'work', (k) => new Error(k)),
+    /already exists/,
+  );
+  assert.equal(
+    validateUniqueGroupName(existing, '  WORK ', (k) => new Error(k), 'g1'),
+    'WORK',
+  );
+});
+
+test('pickPrimaryGroupForName deterministically selects the lowest-position (first) matching group', () => {
+  const groups = [
+    { id: 'g-first', name: 'Work', createdAt: 1, updatedAt: 1 },
+    { id: 'g-second', name: 'work', createdAt: 2, updatedAt: 2 },
+  ];
+  assert.equal(pickPrimaryGroupForName(groups, '  WORK ')?.id, 'g-first');
+});
+
+test('executeAssignSessionToLogicalGroup lazily creates missing group on target remote Host before assigning', async () => {
+  const { calls, ops } = makeFakeOps();
+  const result = await executeAssignSessionToLogicalGroup(
+    {
+      targetRootId: 'root-win',
+      sessionId: 's-win-1',
+      targetGroup: {
+        name: 'Work',
+        backing: [{ rootId: 'root-mac', groupId: 'mac-g1', name: 'Work' }],
+      },
+      existingRootGroups: [{ id: 'win-other', name: 'Other', createdAt: 1, updatedAt: 1 }],
+      hostForRoot: (id) => id,
+    },
+    ops,
+  );
+
+  assert.deepEqual(result, { groupId: 'root-win-created-1', created: true });
+  assert.deepEqual(calls, [
+    { op: 'create', host: 'root-win', name: 'Work' },
+    { op: 'assign', host: 'root-win', sessionId: 's-win-1', groupId: 'root-win-created-1' },
+  ]);
+});
+
+test('executeAssignSessionToLogicalGroup reuses lowest-position existing group on target Host without creating duplicates', async () => {
+  const { calls, ops } = makeFakeOps();
+  const result = await executeAssignSessionToLogicalGroup(
+    {
+      targetRootId: 'root-win',
+      sessionId: 's-win-2',
+      targetGroup: {
+        name: 'Work',
+        backing: [{ rootId: 'root-mac', groupId: 'mac-g1', name: 'Work' }],
+      },
+      existingRootGroups: [
+        { id: 'win-g1', name: 'work', createdAt: 1, updatedAt: 1 },
+        { id: 'win-g2', name: 'WORK', createdAt: 2, updatedAt: 2 },
+      ],
+      hostForRoot: (id) => id,
+    },
+    ops,
+  );
+
+  assert.deepEqual(result, { groupId: 'win-g1', created: false });
+  assert.deepEqual(calls, [
+    { op: 'assign', host: 'root-win', sessionId: 's-win-2', groupId: 'win-g1' },
+  ]);
+});
+
+test('executeAssignSessionToLogicalGroup unassigns when targetGroup is null', async () => {
+  const { calls, ops } = makeFakeOps();
+  const result = await executeAssignSessionToLogicalGroup(
+    {
+      targetRootId: 'root-win',
+      sessionId: 's-win-3',
+      targetGroup: null,
+      existingRootGroups: [],
+      hostForRoot: (id) => id,
+    },
+    ops,
+  );
+  assert.deepEqual(result, { groupId: null, created: false });
+  assert.deepEqual(calls, [
+    { op: 'assign', host: 'root-win', sessionId: 's-win-3', groupId: null },
+  ]);
+});
+
+test('executeRenameLogicalSessionGroup updates online hosts, reports offline hosts, and rejects duplicates before any write', async () => {
+  const roots = [
+    { rootId: 'root-mac', name: 'MacBook', connected: true, endpoints: ['agent'] },
+    { rootId: 'root-win', name: 'Windows PC', connected: false, endpoints: ['agent'] },
+  ];
+  const logical = {
+    key: 'name:work',
+    name: 'Work',
+    backing: [
+      { rootId: 'root-mac', groupId: 'mac-g1', name: 'Work' },
+      { rootId: 'root-win', groupId: 'win-g1', name: 'work' },
+    ],
+    primary: { rootId: 'root-mac', groupId: 'mac-g1', name: 'Work' },
+  };
+  const groupsByRoot = new Map([
+    [
+      'root-mac',
+      [
+        { id: 'mac-g1', name: 'Work', createdAt: 1, updatedAt: 1 },
+        { id: 'mac-g2', name: 'Ops', createdAt: 2, updatedAt: 2 },
+      ],
+    ],
+  ]);
+
+  // Duplicate collision blocks before any mutation.
+  const dup = makeFakeOps();
+  await assert.rejects(
+    executeRenameLogicalSessionGroup(
+      { group: logical, rawName: ' ops ', roots, groupsByRoot, hostForRoot: (id) => id },
+      dup.ops,
+    ),
+    /already exists/,
+  );
+  assert.equal(dup.calls.length, 0);
+
+  // Valid rename updates online MacBook and reports offline Windows PC.
+  const ok = makeFakeOps();
+  const summary = await executeRenameLogicalSessionGroup(
+    { group: logical, rawName: 'Projects', roots, groupsByRoot, hostForRoot: (id) => id },
+    ok.ops,
+  );
+  assert.deepEqual(summary, {
+    updatedRootIds: ['root-mac'],
+    offlineRootNames: ['Windows PC'],
+    failed: [],
+  });
+  assert.deepEqual(ok.calls, [
+    { op: 'rename', host: 'root-mac', groupId: 'mac-g1', name: 'Projects' },
+  ]);
+});
+
+test('executeDeleteLogicalSessionGroup deletes across online hosts, handles duplicate backings, offline skips, and partial failures', async () => {
+  const roots = [
+    { rootId: 'root-mac', name: 'MacBook', connected: true, endpoints: ['agent'] },
+    { rootId: 'root-linux', name: 'Linux Box', connected: true, endpoints: ['agent'] },
+    { rootId: 'root-win', name: 'Windows PC', connected: false, endpoints: ['agent'] },
+  ];
+  const logical = {
+    key: 'name:work',
+    name: 'Work',
+    backing: [
+      { rootId: 'root-mac', groupId: 'mac-g1', name: 'Work' },
+      { rootId: 'root-mac', groupId: 'mac-g2', name: 'work' },
+      { rootId: 'root-linux', groupId: 'lin-g1', name: 'Work' },
+      { rootId: 'root-win', groupId: 'win-g1', name: 'Work' },
+    ],
+    primary: { rootId: 'root-mac', groupId: 'mac-g1', name: 'Work' },
+  };
+
+  const partial = makeFakeOps({
+    remove(host) {
+      if (host === 'root-linux') throw new Error('network timeout');
+    },
+  });
+  const summary = await executeDeleteLogicalSessionGroup(
+    { group: logical, roots, hostForRoot: (id) => id },
+    partial.ops,
+  );
+  assert.deepEqual(summary.updatedRootIds, ['root-mac']);
+  assert.deepEqual(summary.offlineRootNames, ['Windows PC']);
+  assert.equal(summary.failed.length, 1);
+  assert.equal(summary.failed[0].rootName, 'Linux Box');
+  assert.deepEqual(
+    partial.calls.filter((c) => c.host === 'root-mac'),
+    [
+      { op: 'remove', host: 'root-mac', groupId: 'mac-g1' },
+      { op: 'remove', host: 'root-mac', groupId: 'mac-g2' },
+    ],
+  );
+
+  // All hosts offline rejects cleanly.
+  const allOffline = makeFakeOps();
+  await assert.rejects(
+    executeDeleteLogicalSessionGroup(
+      {
+        group: logical,
+        roots: roots.map((r) => ({ ...r, connected: false })),
+        hostForRoot: (id) => id,
+      },
+      allOffline.ops,
+    ),
+    /This computer is offline/,
+  );
+});
+
+test('resolveCreateGroupTargetRoot routes + button to filtered computer, local on desktop All, or active online on web All', () => {
+  const roots = [
+    { rootId: 'mac', name: 'Mac', connected: true, endpoints: ['agent'] },
+    { rootId: 'win', name: 'Win', connected: true, endpoints: ['agent'] },
+    { rootId: 'off', name: 'Off', connected: false, endpoints: ['agent'] },
+  ];
+  assert.equal(
+    resolveCreateGroupTargetRoot({
+      computerFilter: 'win',
+      localRootId: 'mac',
+      activeRootId: 'mac',
+      roots,
+    }),
+    'win',
+  );
+  assert.equal(
+    resolveCreateGroupTargetRoot({
+      computerFilter: null,
+      localRootId: 'mac',
+      activeRootId: 'win',
+      roots,
+    }),
+    'mac',
+  );
+  assert.equal(
+    resolveCreateGroupTargetRoot({
+      computerFilter: null,
+      localRootId: null,
+      activeRootId: 'win',
+      roots,
+    }),
+    'win',
+  );
+  assert.equal(
+    resolveCreateGroupTargetRoot({
+      computerFilter: null,
+      localRootId: null,
+      activeRootId: 'off',
+      roots,
+    }),
+    'mac',
+  );
+  assert.equal(
+    resolveCreateGroupTargetRoot({
+      computerFilter: null,
+      localRootId: null,
+      activeRootId: 'off',
+      roots: [roots[2]],
+    }),
+    null,
+  );
+});
+
+test('executeAssignSessionToLogicalGroup deduplicates concurrent and rapid back-to-back lazy group creates before watchSessionGroups catches up', async () => {
+  let createCount = 0;
+  let releaseCreate;
+  const createGate = new Promise((resolve) => {
+    releaseCreate = resolve;
+  });
+  const { calls, ops } = makeFakeOps({
+    async create(_host, name) {
+      createCount += 1;
+      await createGate;
+      return { id: 'win-new-' + createCount, name, createdAt: 1, updatedAt: 1 };
+    },
+  });
+  const cache = createSessionGroupCreationCache();
+  const targetGroup = {
+    name: 'Work',
+    backing: [{ rootId: 'root-mac', groupId: 'mac-g1', name: 'Work' }],
+  };
+
+  // 1. Two concurrent moves onto root-win (which has no Work group yet) must share one create.
+  const p1 = executeAssignSessionToLogicalGroup(
+    {
+      targetRootId: 'root-win',
+      sessionId: 's-win-1',
+      targetGroup,
+      existingRootGroups: [],
+      hostForRoot: (id) => id,
+      creationCache: cache,
+    },
+    ops,
+  );
+  const p2 = executeAssignSessionToLogicalGroup(
+    {
+      targetRootId: 'root-win',
+      sessionId: 's-win-2',
+      targetGroup: { name: '  WORK ', backing: targetGroup.backing },
+      existingRootGroups: [],
+      hostForRoot: (id) => id,
+      creationCache: cache,
+    },
+    ops,
+  );
+  releaseCreate();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(createCount, 1);
+  assert.equal(r1.groupId, 'win-new-1');
+  assert.equal(r2.groupId, 'win-new-1');
+
+  // 2. Immediate follow-up move before watchSessionGroups pushes the new group still reuses cached id.
+  const r3 = await executeAssignSessionToLogicalGroup(
+    {
+      targetRootId: 'root-win',
+      sessionId: 's-win-3',
+      targetGroup,
+      existingRootGroups: [],
+      hostForRoot: (id) => id,
+      creationCache: cache,
+    },
+    ops,
+  );
+  assert.equal(
+    createCount,
+    1,
+    'back-to-back move before subscription push must not create a duplicate group',
+  );
+  assert.equal(r3.groupId, 'win-new-1');
+  assert.equal(calls.filter((c) => c.op === 'assign').length, 3);
+
+  // 3. Invalidating the root (e.g. after delete/rename) clears cached id so next move can recreate.
+  cache.invalidateRoot('root-win');
+  const r4 = await executeAssignSessionToLogicalGroup(
+    {
+      targetRootId: 'root-win',
+      sessionId: 's-win-4',
+      targetGroup,
+      existingRootGroups: [],
+      hostForRoot: (id) => id,
+      creationCache: cache,
+    },
+    ops,
+  );
+  assert.equal(createCount, 2);
+  assert.equal(r4.groupId, 'win-new-2');
 });

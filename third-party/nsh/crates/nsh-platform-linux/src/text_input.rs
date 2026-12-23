@@ -1838,15 +1838,19 @@ fn css(config: &InputConfig) -> String {
     );
     // Always set: GTK themes draw the selection with the background this
     // sheet clears, and hide it while the window is in the backdrop. iOS
-    // tints it with the system blue when there is no `selectionColor`.
-    let selection = config
-        .selection_color
-        .map_or_else(|| "#007aff".to_owned(), css_color);
+    // tints it with the system blue when there is no `selectionColor`; a
+    // translucent one is drawn as written.
+    let selection = css_color(nsh_core::selection::highlight_color(
+        config
+            .selection_color
+            .unwrap_or(nsh_core::Color(0x007a_ffff)),
+        nsh_core::geometry::percentage(0.3),
+    ));
     let _ = writeln!(
         css,
         "text > selection, textview > text > selection, \
          text > selection:backdrop, textview > text > selection:backdrop {{ \
-         background-color: alpha({selection}, 0.3); color: {color}; }}"
+         background-color: {selection}; color: {color}; }}"
     );
     if s.line_height.0 > 0.0 {
         let _ = writeln!(

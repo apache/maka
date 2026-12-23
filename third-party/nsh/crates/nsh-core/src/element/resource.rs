@@ -8,12 +8,13 @@
 //! cancels what it awaited (an HTTP request, a timer), so only the latest
 //! load ever ends.
 
-use std::{future::Future, rc::Rc};
+use std::{cell::Cell, future::Future, rc::Rc};
 
 use super::{
     Spawned,
     reactive::{
-        Signal, SignalEquals, Stored, batch, render_effect, signal, signal_with, stored, untracked,
+        Signal, SignalEquals, Stored, batch, cleanup, render_effect, signal, signal_with, stored,
+        untracked, use_context,
     },
     spawn,
 };
@@ -151,6 +152,39 @@ where
     make(Some(value), source, fetcher)
 }
 
+/// A `computed` whose function is async (TS: `computed(() => promise)`):
+/// `f` runs tracked, as a computed's, and gives the future of the value;
+/// it runs again when what it read changes, and that load replaces the
+/// one running. The result is a [`Resource`] (its value, error and state;
+/// the last value kept while loading again), shown by a [`super::loading`]
+/// boundary's fallback until its first load ends.
+///
+/// ```ignore
+/// let user = resource(move || Some(id.get()), |id, _| api::user(id));
+/// let posts = async_computed(move || {
+///     let user = user.get();
+///     async move { api::posts(user?).await }
+/// });
+/// ```
+///
+/// What `f` reads before it returns the future is tracked; what the
+/// future reads while it runs is not.
+pub fn async_computed<T, E, Fut>(f: impl Fn() -> Fut + 'static) -> Resource<T, E>
+where
+    T: 'static,
+    E: 'static,
+    Fut: Future<Output = Result<T, E>> + 'static,
+{
+    make(None, move || Some(f()), |load, _| load)
+}
+
+/// The nearest [`super::loading`] boundary: how many resources made under
+/// it have their first load running.
+#[derive(Clone, Copy)]
+pub(crate) struct LoadingScope {
+    pub(crate) pending: Signal<u32>,
+}
+
 fn make<S, T, E, F, Fut>(
     initial: Option<T>,
     source: impl Fn() -> Option<S> + 'static,
@@ -178,6 +212,29 @@ where
     };
     let task = stored(None::<Spawned<()>>);
     let fetcher = Rc::new(fetcher);
+    // A first load counts in the nearest loading boundary until it ends
+    // (or the resource goes); a resource made with a value has none.
+    let scope = resource
+        .value
+        .with_untracked(Option::is_none)
+        .then(use_context::<LoadingScope>)
+        .flatten();
+    // Outside the graph: the owner's cleanups run after what it made is
+    // disposed, so a value of the owner's is gone by then. The boundary's
+    // count is still there: it was made before the boundary's content,
+    // and what an owner made goes last made first.
+    let counted = Rc::new(Cell::new(false));
+    let uncount = {
+        let counted = counted.clone();
+        move || {
+            if counted.replace(false)
+                && let Some(scope) = scope
+            {
+                scope.pending.update(|n| *n = n.saturating_sub(1));
+            }
+        }
+    };
+    cleanup(uncount.clone());
     // Before the bindings: what a load starts with is there when they run.
     render_effect(move || {
         resource.trigger.with(|_| ());
@@ -192,7 +249,15 @@ where
             };
             let (run, state) = resource.runs.with(Runs::start);
             resource.state.set(state);
+            if let Some(scope) = scope
+                && state.loading()
+                && resource.value.with(Option::is_none)
+                && !counted.replace(true)
+            {
+                scope.pending.update(|n| *n += 1);
+            }
             let load = fetcher(source, ResourceInfo { refetching });
+            let uncount = uncount.clone();
             task.replace(Some(spawn(async move {
                 let loaded = load.await;
                 batch(|| match loaded {
@@ -201,12 +266,14 @@ where
                             resource.value.set(Some(value));
                             resource.error.set(None);
                             resource.state.set(state);
+                            uncount();
                         }
                     }
                     Err(error) => {
                         if let Some(state) = resource.runs.with(|r| r.reject(run)) {
                             resource.error.set(Some(error));
                             resource.state.set(state);
+                            uncount();
                         }
                     }
                 });

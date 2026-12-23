@@ -3,6 +3,7 @@
 //!
 //! - Each surface draws into one window ([`create`]): top-level for
 //!   [`crate::run_app`], or a child of the embedding app's window.
+//!   A plugin only receives messages here and draws into a DComp portal.
 //!   `GWLP_USERDATA` holds a [`WindowData`] that finds the surface.
 //! - The engine thread wakes the surface with [`WM_NSH_WAKE`] ([`wake`]);
 //!   worker threads run closures on a UI thread with [`UiThread::invoke`]
@@ -22,7 +23,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -133,6 +134,9 @@ struct WindowData {
     last_press: Cell<Option<MousePress>>,
     /// A high surrogate waiting for its low half (`WM_CHAR`).
     surrogate: Cell<u16>,
+    /// ImmNotifyIME can synchronously send the last composition messages
+    /// after the plugin has lost the host's keyboard focus.
+    notifying_plugin: Cell<Option<u64>>,
     /// The Alt key combination just handled: its `WM_SYSCHAR` (Alt+Return
     /// makes one) must not reach `DefWindowProc`, which beeps for a menu
     /// mnemonic it cannot find.
@@ -269,6 +273,7 @@ pub(crate) fn create(
         buttons: Cell::new(0),
         last_press: Cell::new(None),
         surrogate: Cell::new(0),
+        notifying_plugin: Cell::new(None),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
         margins: Cell::new(None),
@@ -290,6 +295,7 @@ pub(crate) fn create(
             WS_EX_NOREDIRECTIONBITMAP,
         ),
         None => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
+        Some(HWND_MESSAGE) => (WINDOW_STYLE(0), WINDOW_EX_STYLE(0)),
         Some(_) => (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, WINDOW_EX_STYLE(0)),
     };
     let raw = Rc::into_raw(data.clone());
@@ -321,6 +327,9 @@ pub(crate) fn create(
         }
     };
     surface.set_hwnd(hwnd);
+    if parent == Some(HWND_MESSAGE) {
+        return Ok(hwnd);
+    }
     if transparent && parent.is_none() {
         // SetWindowPos can synchronously paint through WM_SIZE. Composition
         // must exist before that first frame chooses its swap chain.
@@ -391,6 +400,7 @@ pub(crate) fn create_app_window(
         buttons: Cell::new(0),
         last_press: Cell::new(None),
         surrogate: Cell::new(0),
+        notifying_plugin: Cell::new(None),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
         margins: Cell::new(None),
@@ -826,8 +836,9 @@ pub(crate) fn set_foreground(hwnd: HWND) {
         return;
     }
     if let Some(surface) = surface_of(hwnd) {
-        let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
-        crate::text_input::window_focus(&surface, window, true);
+        let _root = app_window_root(hwnd).and_then(|id| crate::app_window::enter(&surface, id));
+        crate::text_input::window_focus(&surface, true);
+        crate::keyboard::window_activated(&surface, false);
     }
     for h in old.into_iter().chain([hwnd]) {
         let Some(surface) = surface_of(h) else {
@@ -850,20 +861,19 @@ pub(crate) fn set_foreground(hwnd: HWND) {
 }
 
 /// Window `hwnd` hides or goes: in a background app, when it was the
-/// window that would have the keyboard, the main window `main` becomes it
-/// while it shows, as the system gives the keyboard to the next window.
-fn lost_key(hwnd: HWND, main: HWND) {
+/// window that would have the keyboard, another visible focusable window
+/// of `surface` becomes it (falling back to the main window while it
+/// shows), as the system gives the keyboard to the next window.
+fn lost_key(surface: &Rc<Surface>, hwnd: HWND) {
     if !in_background() || BACKGROUND_KEY.get() != Some(hwnd) {
         return;
     }
     BACKGROUND_KEY.set(None);
-    // SAFETY: plain queries; a handle that is no window answers false.
-    if main != hwnd && unsafe { IsWindow(Some(main)).as_bool() && IsWindowVisible(main).as_bool() }
-    {
-        set_foreground(main);
-    } else if let Some(surface) = surface_of(hwnd) {
+    if let Some(next) = crate::app_window::activation_target_except(surface, surface.hwnd(), hwnd) {
+        set_foreground(next);
+    } else {
         let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
-        crate::text_input::window_focus(&surface, window, false);
+        crate::text_input::window_focus_for(surface, window, false);
     }
 }
 
@@ -901,8 +911,9 @@ fn should_reclaim_keyboard(
 }
 
 /// Reclaims Win32 keyboard focus back to `hwnd` when focus is currently held by
-/// a child HWND (such as an embedded WebView2) inside the same active top-level
-/// window, without stealing foreground activation from another window, app, or
+/// a child HWND (including an out-of-process embedded WebView2 where `GetFocus`
+/// on this thread returns `NULL`) inside the same active top-level window,
+/// without stealing foreground activation from another window, app, or
 /// same-thread sibling control.
 pub(crate) fn reclaim_keyboard(hwnd: HWND) {
     let valid_hwnd = !hwnd.is_invalid();
@@ -1187,8 +1198,9 @@ unsafe extern "system" fn dispatch_proc(
 /// Keeps the window out of DWM's composition (cloaked) while its first
 /// background is prepared. A window shown without this is composited and
 /// animated with its default light client surface before the app paints.
+/// A headless app's windows stay so ([`crate::headless`]).
 pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
-    let value: i32 = cloaked.into();
+    let value: i32 = (cloaked || crate::headless::is_enabled()).into();
     // SAFETY: a BOOL-sized attribute value.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -1225,18 +1237,26 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) -> bool {
         .is_ok();
         let changed = set && (!known || (current != 0) != dark);
         if changed && known && IsWindowVisible(hwnd).as_bool() {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            frame_changed(hwnd);
         }
         changed
     }
+}
+
+/// Has DWM redraw the frame of `hwnd` (`SWP_FRAMECHANGED`).
+pub(crate) fn frame_changed(hwnd: HWND) {
+    // SAFETY: a plain call on a live window.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
 }
 
 /// Runs the message loop until the last top-level window closes.
@@ -1365,6 +1385,21 @@ fn data(hwnd: HWND) -> Option<Rc<WindowData>> {
         Rc::increment_strong_count(ptr);
         Some(Rc::from_raw(ptr))
     }
+}
+
+pub(crate) fn notifying_plugin(hwnd: HWND, surface: &Surface) -> Option<impl Drop> {
+    if surface.portal.get()?.owner() != hwnd {
+        return None;
+    }
+    struct Restore(Rc<WindowData>, Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.notifying_plugin.set(self.1);
+        }
+    }
+    let window = data(hwnd)?;
+    let previous = window.notifying_plugin.replace(Some(surface.key()));
+    Some(Restore(window, previous))
 }
 
 fn lo(l: isize) -> i32 {
@@ -1509,7 +1544,7 @@ unsafe extern "system" fn window_proc(
         && (msg == WM_DESTROY || (msg == WM_SHOWWINDOW && wparam.0 == 0))
         && let Some(surface) = &surface
     {
-        lost_key(hwnd, surface.hwnd());
+        lost_key(surface, hwnd);
     }
     if let Some(surface) = surface {
         let result = handle(&surface, &data, hwnd, msg, wparam, lparam);
@@ -1722,12 +1757,24 @@ fn handle(
     if data.top_level || data.window.is_some() || hwnd == surface.hwnd() {
         match msg {
             // The host's root window moved, or a press on its frame.
-            WM_NSH_ROOT => crate::popup::window_moved(surface),
+            WM_NSH_ROOT => {
+                crate::popup::window_moved(surface);
+                crate::native::window_position_changed(surface, hwnd);
+            }
             WM_NSH_ROOT_PRESS => crate::popup::press_beyond(surface, hwnd),
             // It moved, was shown or hidden: they follow it, and their room
             // its display. (A new scale is taken once the message is
             // handled: `window_proc`.)
-            WM_WINDOWPOSCHANGED => crate::popup::window_moved(surface),
+            WM_WINDOWPOSCHANGED => {
+                crate::popup::window_moved(surface);
+                if lparam.0 != 0 {
+                    // SAFETY: `lparam` is the system's WINDOWPOS for `WM_WINDOWPOSCHANGED`.
+                    let pos = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+                    if !pos.flags.contains(SWP_NOMOVE) {
+                        crate::native::window_position_changed(surface, hwnd);
+                    }
+                }
+            }
             // The user drags or sizes it: the room is told once it settles
             // (a press on its frame closed its overlays already).
             WM_ENTERSIZEMOVE => crate::popup::size_move(surface, true),
@@ -1815,7 +1862,7 @@ fn handle(
         // focused window of the app's own, where the app is working.
         WM_NSH_MENU => crate::chrome::show_popup(
             surface,
-            crate::app_window::focused_hwnd(surface).unwrap_or(hwnd),
+            crate::app_window::focused_hwnd(surface).unwrap_or_else(|| surface.display_hwnd()),
         ),
         crate::tray::WM_NSH_TRAY => {
             crate::tray::message(surface, hwnd, wparam, lparam);
@@ -1855,7 +1902,7 @@ fn handle(
             // the same frame again.
             // SAFETY: a plain call on this window.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
-            if is_paintable(hwnd) {
+            if surface.paintable() {
                 surface.paint();
             }
             return Some(LRESULT(0));
@@ -1897,6 +1944,9 @@ fn handle(
             }
         }
         WM_DPICHANGED if surface.terminal_active.get().is_none() => {
+            // Refresh cached display scales before `SetWindowPos` emits
+            // synchronous `WM_WINDOWPOSCHANGED` bounds reports.
+            crate::window_state::displays_changed(surface);
             // In full screen it keeps covering its monitor.
             if !is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -1918,7 +1968,9 @@ fn handle(
             crate::chrome::dpi_changed(surface, hwnd);
             crate::tray::refresh(hwnd);
             crate::window_icons::dpi_changed(hwnd);
-            crate::window_state::displays_changed(surface);
+            crate::native::dpi_changed(surface, hwnd);
+            // Re-emit main window state in case `SetWindowPos` was skipped (full screen or placing).
+            crate::window_state::report_main(surface);
         }
         WM_MOUSEMOVE => {
             if crate::chrome::press_moved(surface, hwnd, lparam) {
@@ -1950,6 +2002,26 @@ fn handle(
             surface.retry_timer_fired();
             return Some(LRESULT(0));
         }
+        WM_PARENTNOTIFY
+            if !surface.testing()
+                && matches!(
+                    wparam.0 as u32 & 0xffff,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                ) =>
+        {
+            // Windows notifies each ancestor in its own client pixels.
+            // Leave the original click to the child.
+            let at = POINT {
+                x: lo(lparam.0),
+                y: hi(lparam.0),
+            };
+            if let Some(id) = crate::native::component_at(surface, hwnd, at)
+                && !agent_holds(wparam.0 as u32 & 0xffff)
+            {
+                let (x, y) = point(lparam);
+                crate::input::press_on_native(surface, id, x, y);
+            }
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
         | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
@@ -1965,7 +2037,11 @@ fn handle(
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
-            // is clicked: it takes the keyboard itself.
+            // is clicked (it takes the keyboard itself) or the window is
+            // not focusable: `SetFocus` would activate it, which its
+            // `WM_MOUSEACTIVATE` answer refused, and take the keyboard
+            // from the window that has it, as a submenu would from its
+            // menu.
             if !crate::input::raw_at(surface, x, y) {
                 take_keyboard(hwnd);
             }
@@ -2075,7 +2151,14 @@ fn handle(
             } else {
                 String::from_utf16_lossy(&[unit])
             };
-            crate::text_input::char_input(surface, &text);
+            if let Some(child) = data.notifying_plugin.get().and_then(Surface::by_key) {
+                // The normal focus fence would hold the IME result until
+                // after the old editor has gone.
+                crate::text_input::char_input_now(&child, &text);
+            } else {
+                let plugin = crate::keyboard::focused_plugin(surface, surface.input_root().id());
+                crate::text_input::char_input(plugin.as_ref().unwrap_or(surface), &text);
+            }
             return Some(LRESULT(0));
         }
         WM_IME_SETCONTEXT
@@ -2084,14 +2167,38 @@ fn handle(
         | WM_IME_ENDCOMPOSITION
         | WM_IME_NOTIFY
         | WM_IME_REQUEST => {
-            return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
+            let plugin = data
+                .notifying_plugin
+                .get()
+                .and_then(Surface::by_key)
+                .or_else(|| crate::keyboard::focused_plugin(surface, surface.input_root().id()));
+            return crate::text_input::ime(
+                plugin.as_ref().unwrap_or(surface),
+                hwnd,
+                msg,
+                wparam,
+                lparam,
+            );
         }
         WM_ACTIVATE => surface.activation_changed(activation_active(wparam)),
         WM_SETFOCUS if surface.terminal_active.get().is_none() => {
-            crate::text_input::window_focus(surface, data.window.unwrap_or(ROOT_ID), true)
+            crate::text_input::window_focus(surface, true);
+            let prev = HWND(wparam.0 as *mut _);
+            // SAFETY: plain query on windows of this thread.
+            let from_child = !prev.is_invalid() && unsafe { IsChild(hwnd, prev).as_bool() };
+            crate::keyboard::window_activated(surface, from_child);
+            if let Some(child) = crate::keyboard::focused_plugin(surface, surface.input_root().id())
+            {
+                crate::text_input::window_focus(&child, true);
+                crate::keyboard::window_activated(&child, from_child);
+            }
         }
         WM_KILLFOCUS if surface.terminal_active.get().is_none() => {
-            crate::text_input::window_focus(surface, data.window.unwrap_or(ROOT_ID), false)
+            crate::text_input::window_focus(surface, false);
+            if let Some(child) = crate::keyboard::focused_plugin(surface, surface.input_root().id())
+            {
+                crate::text_input::window_focus(&child, false);
+            }
         }
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
@@ -2269,6 +2376,7 @@ fn window_api(
             if !active {
                 // The press on a drag region it held will see no release.
                 crate::chrome::press_lost(surface, hwnd);
+                crate::input::window_deactivated(surface, data.window.unwrap_or(ROOT_ID));
             }
             match data.window {
                 Some(id) => {
@@ -2421,6 +2529,32 @@ fn touch_or_pen(
     );
     if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
         crate::input::set_pen_sample(id + 2, None);
+    }
+    // Handled pointer messages never reach `DefWindowProc`, so a pen gets
+    // no `WM_SETCURSOR`: the resize arrow it showed over the frame would
+    // stay (#6362). Set the cursor of the view under the pen, as
+    // `WM_SETCURSOR` does for the mouse, only over the client area (a
+    // custom title bar's caption keeps the system's cursor).
+    if info.pointerType.0 == 3 && kind != PointerKind::Cancel {
+        let screen = info.ptPixelLocation;
+        // SAFETY: the window's own hit test, with plain values.
+        let hit = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                None,
+                Some(LPARAM(
+                    ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
+                )),
+            )
+        };
+        if hit.0 as u32 == HTCLIENT {
+            set_cursor(crate::input::cursor(
+                surface,
+                p.x as f32 / scale,
+                p.y as f32 / scale,
+            ));
+        }
     }
     Some(LRESULT(0))
 }
@@ -3053,7 +3187,9 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
         return;
     }
     // The window may show its own dialog root rather than the host surface.
-    if !surface_of(hwnd).is_some_and(|owner| Rc::ptr_eq(&owner, surface)) {
+    if !surface_of(hwnd)
+        .is_some_and(|owner| Rc::ptr_eq(&owner, surface) || hwnd == surface.display_hwnd())
+    {
         return;
     }
     // SAFETY: plain calls with a local value; the hit test is the window's
@@ -3122,15 +3258,63 @@ struct TickerShared {
     hwnd: isize,
     /// Frames are wanted.
     running: AtomicBool,
+    /// Earliest composition to post, in nanoseconds since the ticker
+    /// started. Zero lets the next composition through.
+    not_before: AtomicU64,
+    epoch: std::time::Instant,
     /// A tick is posted and not handled yet.
     pending: AtomicBool,
     /// The ticker is dropped: the thread ends.
     quit: AtomicBool,
 }
 
+impl TickerShared {
+    fn due(&self) -> bool {
+        let at = self.not_before.load(Ordering::Acquire);
+        at == 0 || self.epoch.elapsed().as_nanos() >= u128::from(at)
+    }
+}
+
+/// An animation's next slot on the ticker's clock, in seconds.
+#[derive(Clone, Copy)]
+struct Cadence {
+    hz: f32,
+    next: f64,
+}
+
+impl Cadence {
+    /// Carry fractional slots across display frames (e.g. 24 Hz on 60 Hz).
+    /// A stall or rate change starts a new period, without catch-up frames.
+    fn advance(previous: Option<Self>, hz: f32, now: f64) -> Self {
+        let period = 1.0 / f64::from(hz);
+        let base = match previous {
+            // Another animation ended before this slot. Keep the slot
+            // for the animations still running at the same rate.
+            Some(slot) if slot.hz == hz && nanos(now) < nanos(slot.next) => return slot,
+            Some(slot) if slot.hz == hz && now - slot.next < period => slot.next,
+            _ => now,
+        };
+        Self {
+            hz,
+            next: base + period,
+        }
+    }
+
+    /// Never sample early: a stepped easing would repeat the previous
+    /// step. Only an earlier finite deadline needs an extra frame.
+    fn not_before(self, deadline: Option<f64>) -> u64 {
+        nanos(deadline.map_or(self.next, |end| self.next.min(end)))
+    }
+}
+
+/// Compare fractional animation slots and the ticker at the same precision.
+fn nanos(seconds: f64) -> u64 {
+    (seconds * 1e9).round() as u64
+}
+
 /// Paces animation frames to the compositor: while running, a thread waits
-/// for each composition (`DwmFlush`) and posts [`WM_NSH_TICK`] unless the
-/// last one is still in the queue. While nothing composes (`DwmFlush`
+/// for each composition (`DwmFlush`) and posts [`WM_NSH_TICK`] when a frame
+/// is due and none is pending. While nothing composes (`DwmFlush`
 /// fails: a locked or remote session) no frames are shown, so none are
 /// ticked: the thread asks again every [`COMPOSITION_RETRY`], and the
 /// surface keeps the times its animations end with a timer meanwhile
@@ -3138,6 +3322,8 @@ struct TickerShared {
 /// left.
 pub(crate) struct Ticker {
     shared: Arc<TickerShared>,
+    /// The UI thread sets the next slot before releasing the pending tick.
+    cadence: Cell<Option<Cadence>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -3150,6 +3336,8 @@ impl Ticker {
         let shared = Arc::new(TickerShared {
             hwnd: hwnd.0 as isize,
             running: AtomicBool::new(true),
+            not_before: AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
             pending: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         });
@@ -3171,31 +3359,59 @@ impl Ticker {
                         std::thread::park_timeout(COMPOSITION_RETRY);
                         continue;
                     }
-                    if !s.pending.swap(true, Ordering::AcqRel) {
-                        // SAFETY: posting is thread-safe.
-                        let posted = unsafe {
-                            PostMessageW(
-                                Some(HWND(s.hwnd as *mut _)),
-                                WM_NSH_TICK,
-                                WPARAM(0),
-                                LPARAM(0),
-                            )
-                        };
-                        if posted.is_err() {
-                            break;
-                        }
+                    // Read the limit after the UI thread released the last
+                    // tick. Keep waiting on DWM even at a low rate: new input
+                    // can ask for the very next composition.
+                    if s.pending.load(Ordering::Acquire) || !s.due() {
+                        continue;
+                    }
+                    s.pending.store(true, Ordering::Release);
+                    // SAFETY: posting is thread-safe.
+                    let posted = unsafe {
+                        PostMessageW(
+                            Some(HWND(s.hwnd as *mut _)),
+                            WM_NSH_TICK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                    if posted.is_err() {
+                        break;
                     }
                 }
             })
             .ok()?;
         Some(Ticker {
             shared,
+            cadence: Cell::new(None),
             thread: Some(thread),
         })
     }
 
-    /// The posted tick was handled.
-    pub(crate) fn ticked(&self) {
+    /// New frame demand must not wait behind a slow animation.
+    pub(crate) fn uncap(&self) {
+        if self.cadence.take().is_some() {
+            self.shared.not_before.store(0, Ordering::Release);
+        }
+    }
+
+    /// Whether the test driver's fallback may give a frame without DWM.
+    pub(crate) fn due(&self) -> bool {
+        self.shared.due()
+    }
+
+    /// The posted tick was handled. A finite animation may need its last
+    /// frame before the next slot, even at a very low rate.
+    pub(crate) fn ticked(&self, limit: Option<(f32, Option<f64>)>) {
+        if let Some((hz, remaining)) = limit {
+            let now = self.shared.epoch.elapsed().as_secs_f64();
+            let slot = Cadence::advance(self.cadence.get(), hz, now);
+            self.cadence.set(Some(slot));
+            let at = slot.not_before(remaining.map(|left| now + left));
+            self.shared.not_before.store(at, Ordering::Release);
+        } else {
+            self.uncap();
+        }
         self.shared.pending.store(false, Ordering::Release);
     }
 
@@ -3219,6 +3435,7 @@ impl Ticker {
 
     /// No frames are wanted until [`Ticker::resume`].
     pub(crate) fn pause(&self) {
+        self.uncap();
         self.shared.pending.store(false, Ordering::Release);
         self.shared.running.store(false, Ordering::Release);
     }
@@ -3272,8 +3489,56 @@ fn activation_active(wparam: WPARAM) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn test_child(parent: HWND) -> HWND {
+    // SAFETY: the parent belongs to this test thread and owns the child.
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD,
+            0,
+            0,
+            10,
+            10,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_slots_keep_the_requested_average_without_catching_up() {
+        for display in [60_i32, 120, 144] {
+            for hz in [10, 24, 30, 60, 144, 240] {
+                let mut slot: Option<Cadence> = None;
+                let mut ticks = 0;
+                for i in 0..display * 10 {
+                    let now = f64::from(i) / f64::from(display);
+                    if slot.is_none_or(|s| nanos(now) >= s.not_before(None)) {
+                        slot = Some(Cadence::advance(slot, hz as f32, now));
+                        ticks += 1;
+                    }
+                }
+                assert!(
+                    (ticks - 10 * hz.min(display)).abs() <= 1,
+                    "{display} Hz at {hz}: {ticks}"
+                );
+            }
+        }
+        let slot = Cadence::advance(None, 10.0, 0.9);
+        assert_eq!(slot.not_before(Some(0.95)), 950_000_000);
+        assert_eq!(Cadence::advance(Some(slot), 10.0, 0.95).next, 1.0);
+        assert_eq!(Cadence::advance(Some(slot), 10.0, 2.0).next, 2.1);
+        assert_eq!(Cadence::advance(Some(slot), 20.0, 0.95).next, 1.0);
+    }
 
     fn apply(surface: &Rc<Surface>, items: &[nsh_core::MountItem]) {
         for item in items {
@@ -3683,6 +3948,53 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
+    #[test]
+    fn bindings_use_the_character_of_the_window_that_received_the_key() {
+        use nsh_core::keymap::{KeyBinding, Keymap, Keystroke, When};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let a = crate::app_window::tests::open_test_window(surface, 7, None);
+        let b = crate::app_window::tests::open_test_window(surface, 8, None);
+        let binding = KeyBinding::new(
+            1,
+            Keystroke::parse_with("a", false).unwrap(),
+            When::Always,
+            false,
+        )
+        .in_window(7);
+        for table in [
+            Keymap::new(vec![binding]),
+            Keymap::new(vec![]).with_typed(vec![binding]),
+        ] {
+            crate::keymap::set(surface, Arc::new(table));
+            // SAFETY: both windows belong to this thread.
+            let _ = unsafe { SetFocus(Some(a)) };
+            drain_messages(a);
+            drain_messages(b);
+            post_key(a, 0x41, 0x1E);
+            let down = next_message(a).unwrap();
+            assert_eq!(down.message, WM_KEYDOWN);
+            // SAFETY: the message and both windows belong to this test thread.
+            unsafe {
+                let _ = TranslateMessage(&down);
+                assert!(char_queued(a));
+                let _ = SetFocus(Some(b));
+                assert_eq!(GetFocus(), b);
+                // B's character cannot fire A's typed binding or be removed by it.
+                PostMessageW(Some(b), WM_CHAR, WPARAM(13), LPARAM(1)).unwrap();
+                DispatchMessageW(&down);
+            }
+            assert!(!char_queued(a), "A's binding consumes its character");
+            assert!(char_queued(b), "B keeps its character");
+            drain_char(b);
+        }
+        crate::app_window::close_all(surface);
+        // SAFETY: this test's own host.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
     /// A private, untranslated captured key down consumed by an app
     /// binding never scavenges a character it did not make: one posted
     /// after translation would have run and before the dispatch stays.
@@ -3775,6 +4087,230 @@ mod tests {
             !char_queued(hwnd),
             "the consumed key made no character, and none was taken"
         );
+        // SAFETY: the test's own window.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    /// A secure text field (`secureTextEntry`) keeps the keys that type into
+    /// it — characters, Space, Backspace and AltGr characters — from the app's
+    /// keymap, even for `when: "always"` consuming and pass-through bindings
+    /// (nsh#6800). Shortcuts (`mod+k`, non-typing `ctrl+alt+k`) and non-typing
+    /// keys (`Escape`) keep their bindings, and the same `when: "always"`
+    /// bindings fire in a normal field or once focus leaves the field.
+    #[test]
+    fn a_secure_field_keeps_its_typed_keys_from_app_shortcuts() {
+        use nsh_core::{
+            EventKind, EventPayload, InputConfig, MountItem, PayloadValue, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+
+        struct KeyboardGuard([u8; 256]);
+        impl Drop for KeyboardGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores this thread's keyboard state.
+                let _ = unsafe { SetKeyboardState(&self.0) };
+            }
+        }
+
+        let mut saved = [0u8; 256];
+        // SAFETY: a 256-byte buffer for this thread's keyboard state.
+        let _guard = unsafe { GetKeyboardState(&mut saved) }
+            .ok()
+            .map(|()| KeyboardGuard(saved));
+        let set_keys = |vks: &[u16]| -> bool {
+            let mut state = [0u8; 256];
+            for &vk in vks {
+                state[vk as usize] = 0x80;
+            }
+            // SAFETY: a 256-byte buffer for this thread's keyboard state.
+            unsafe { SetKeyboardState(&state) }.is_ok()
+        };
+        let _ = set_keys(&[]);
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 240.0, 160.0);
+        let hwnd = create(&surface, "NSH secure keymap test", (240, 160), None, false).unwrap();
+
+        let mount_input = |id: NodeId, secure: bool| {
+            let cfg = InputConfig {
+                secure,
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::geom::rect(0.0, 0.0, 200.0, 40.0),
+                    },
+                    MountItem::Input {
+                        id,
+                        config: Box::new(cfg),
+                    },
+                    MountItem::InputContent {
+                        id,
+                        content: crate::geom::rect(0.0, 0.0, 200.0, 40.0),
+                    },
+                ],
+            );
+        };
+        mount_input(2, true);
+        mount_input(3, false);
+        let secure_view = surface.view(2).expect("secure input");
+        let plain_view = surface.view(3).expect("plain input");
+
+        let bind = |id: u32, key: &str, pass_through: bool| {
+            KeyBinding::new(
+                id,
+                Keystroke::parse(key, Os::Windows).expect("binding stroke"),
+                When::Always,
+                false,
+            )
+            .passing_through(pass_through)
+        };
+        apply(
+            &surface,
+            &[MountItem::Keymap(Arc::new(Keymap::new(vec![
+                bind(1, "q", false),
+                bind(2, "w", true),
+                bind(3, "backspace", false),
+                bind(4, "space", false),
+                bind(5, "mod+k", false),
+                bind(6, "escape", false),
+                bind(7, "ctrl+alt+k", false),
+                bind(8, "ctrl+alt+q", false),
+            ])))],
+        );
+
+        let press = |vk: u16, scan: usize| {
+            post_key(hwnd, vk, scan);
+            drain_messages(hwnd);
+        };
+        let commands = || -> Vec<u32> {
+            surface
+                .take_events()
+                .into_iter()
+                .filter_map(|(_, kind, payload)| match (kind, payload) {
+                    (EventKind::KeyCommand, EventPayload::Value(PayloadValue::Number(id))) => {
+                        Some(id as u32)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Focus inside the secure field: typed keys go to the field and
+        //    no binding fires, neither consuming nor pass-through.
+        crate::text_input::focus(&secure_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        for (vk, scan) in [
+            (0x41, 0x1E), // a
+            (0x51, 0x10), // q (consuming always binding)
+            (0x57, 0x11), // w (pass-through always binding)
+            (0x53, 0x1F), // s
+            (0x20, 0x39), // Space (consuming always binding)
+            (0x58, 0x2D), // x
+            (0x08, 0x0E), // Backspace (consuming always binding)
+        ] {
+            press(vk, scan);
+        }
+        assert_eq!(
+            crate::text_input::text_for_test(&secure_view),
+            "aqws ",
+            "the secure field gets every typed character, Space and Backspace"
+        );
+        assert!(
+            commands().is_empty(),
+            "no always binding (consuming or pass-through) may fire on typed password keys"
+        );
+
+        // Non-typing keys (Escape) keep their bindings in a secure field.
+        press(0x1B, 0x01);
+        assert_eq!(commands(), [6], "Escape keeps its binding");
+
+        // Ctrl shortcuts and non-typing Ctrl+Alt shortcuts keep their bindings,
+        // while a Ctrl+Alt key that queues a typed character (AltGr) stays in
+        // the secure field.
+        if set_keys(&[VK_CONTROL.0]) {
+            press(0x4B, 0x25);
+            assert_eq!(commands(), [5], "mod+k fires in a secure field");
+        }
+        if set_keys(&[VK_CONTROL.0, VK_MENU.0]) {
+            press(0x4B, 0x25);
+            assert_eq!(
+                commands(),
+                [7],
+                "a non-typing ctrl+alt+k shortcut fires in a secure field"
+            );
+
+            // Simulate AltGr+Q producing '@' via WM_CHAR: the ctrl+alt+q
+            // binding must stay silent and the field receives '@'.
+            post_key(hwnd, 0x51, 0x10);
+            let down = next_message(hwnd).expect("ctrl+alt+q key down");
+            // SAFETY: translating and dispatching the test's own message.
+            unsafe {
+                let _ = TranslateMessage(&down);
+                if !char_queued(hwnd) {
+                    PostMessageW(Some(hwnd), WM_CHAR, WPARAM('@' as usize), LPARAM(1)).unwrap();
+                }
+                DispatchMessageW(&down);
+            }
+            drain_messages(hwnd);
+            assert!(
+                commands().is_empty(),
+                "an AltGr character must not fire its ctrl+alt binding in a secure field"
+            );
+            assert_eq!(
+                crate::text_input::text_for_test(&secure_view),
+                "aqws @",
+                "the secure field receives the AltGr character"
+            );
+        }
+        let _ = set_keys(&[]);
+
+        // 2. In a normal (non-secure) text field, when: "always" bindings fire
+        //    as before: consuming ones swallow their keys, pass-through ones
+        //    fire and let the character through.
+        crate::text_input::focus(&plain_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        press(0x51, 0x10); // q
+        press(0x57, 0x11); // w
+        press(0x20, 0x39); // Space
+        press(0x08, 0x0E); // Backspace
+        assert_eq!(
+            commands(),
+            [1, 2, 4, 3],
+            "always bindings fire in a normal text field"
+        );
+        assert_eq!(
+            crate::text_input::text_for_test(&plain_view),
+            "w",
+            "pass-through w still types while consuming bindings take q, Space and Backspace"
+        );
+
+        // 3. Outside any text field, the bindings fire as before.
+        crate::text_input::blur(&plain_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        press(0x51, 0x10); // q
+        press(0x57, 0x11); // w
+        assert_eq!(commands(), [1, 2], "bindings fire outside text fields");
+
+        crate::text_input::stopped(&surface);
         // SAFETY: the test's own window.
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
@@ -4087,97 +4623,6 @@ mod tests {
     }
 
     #[test]
-    fn should_reclaim_keyboard_covers_webview_child_and_background_guards() {
-        // Out-of-process WebView2 holds focus inside our foreground top-level window
-        // (`GetFocus()` returns NULL on our thread, while `GetForegroundWindow() == root`).
-        assert!(should_reclaim_keyboard(
-            true, false, true, false, true, true, false
-        ));
-        // Same-thread child HWND holds focus inside `hwnd`.
-        assert!(should_reclaim_keyboard(
-            true, false, true, false, false, false, true
-        ));
-        // Same-thread sibling control under the same foreground parent (embedded mode):
-        // `GetFocus()` is non-null and not a child of `hwnd`, so never steal focus.
-        assert!(!should_reclaim_keyboard(
-            true, false, true, false, false, true, false
-        ));
-        // Already focused on `hwnd`: no redundant `SetFocus`.
-        assert!(!should_reclaim_keyboard(
-            true, false, true, true, false, true, false
-        ));
-        // Another app or another window is foreground and no child of `hwnd` has focus:
-        // never steal foreground activation.
-        assert!(!should_reclaim_keyboard(
-            true, false, true, false, true, false, false
-        ));
-        // Background test/agent mode and non-focusable overlay windows never call `SetFocus`.
-        assert!(!should_reclaim_keyboard(
-            true, true, true, false, true, true, true
-        ));
-        assert!(!should_reclaim_keyboard(
-            true, false, false, false, true, true, true
-        ));
-        assert!(!should_reclaim_keyboard(
-            false, false, true, false, true, true, true
-        ));
-    }
-
-    #[test]
-    #[ignore = "requires an interactive desktop session for Win32 SetFocus"]
-    fn reclaim_keyboard_does_not_steal_focus_from_embedded_sibling_control() {
-        let surface = Surface::new(Default::default());
-        let parent = create(&surface, "NSH embedded parent", (240, 160), None, false).unwrap();
-        let embedded_surface = Surface::new(Default::default());
-        let embedded = create(
-            &embedded_surface,
-            "NSH embedded child",
-            (100, 100),
-            Some(parent),
-            false,
-        )
-        .unwrap();
-        // SAFETY: creates a sibling EDIT control under `parent` on this thread.
-        let sibling = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                w!(""),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                110,
-                0,
-                100,
-                30,
-                Some(parent),
-                None,
-                Some(instance()),
-                None,
-            )
-            .unwrap()
-        };
-        // SAFETY: shows `parent` and focuses the sibling control on this thread.
-        unsafe {
-            let _ = ShowWindow(parent, SW_SHOW);
-            let _ = SetForegroundWindow(parent);
-            let _ = SetFocus(Some(sibling));
-            assert_eq!(GetFocus(), sibling);
-        }
-        reclaim_keyboard(embedded);
-        // SAFETY: plain query on this thread.
-        assert_eq!(
-            unsafe { GetFocus() },
-            sibling,
-            "embedded NSH surface must not steal focus from a same-thread sibling control"
-        );
-        // SAFETY: destroys the test's own windows.
-        unsafe {
-            let _ = DestroyWindow(sibling);
-            let _ = DestroyWindow(embedded);
-            let _ = DestroyWindow(parent);
-        }
-    }
-
-    #[test]
     fn wm_activate_dismisses_popups_once_and_checks_host_ownership() {
         use nsh_core::desktop::DesktopCommand;
         use windows::Win32::UI::WindowsAndMessaging::WA_INACTIVE;
@@ -4266,5 +4711,41 @@ mod tests {
         app.stop();
         // SAFETY: destroys the test's own host window synchronously.
         unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn should_reclaim_keyboard_covers_webview_child_and_background_guards() {
+        // Out-of-process WebView2 child focused: GetFocus() returns NULL while our top-level root is foreground.
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, true, true, false
+        ));
+        // In-process child HWND focused inside our window.
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, false, true, true
+        ));
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, false, false, true
+        ));
+        // Same-thread sibling control focused in embedded mode: do NOT steal focus.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, false, false, true, false
+        ));
+        // Another application is foreground (`GetFocus()` NULL, root not foreground): do NOT steal activation.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, false, true, false, false
+        ));
+        // Background mode, non-focusable, invalid HWND, or already focused: never reclaim.
+        assert!(!should_reclaim_keyboard(
+            true, true, true, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            true, false, false, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            false, false, true, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            true, false, true, true, false, true, true
+        ));
     }
 }

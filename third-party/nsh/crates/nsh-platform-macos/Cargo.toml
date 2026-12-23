@@ -56,7 +56,7 @@ crypto = ["js", "nsh-engine/crypto"]
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
 websocket = ["nsh-engine/websocket"]
 # App self-updates (`nsh/updater`). Without it a check finds no update.
-updater = ["nsh-core/updater"]
+updater = ["nsh-core/updater", "nsh-engine/updater"]
 
 # SVG images (resvg). Without it an SVG is recognized and shows nothing,
 # its load failing with a message naming the feature.
@@ -105,6 +105,8 @@ harness = false
 required-features = ["terminal", "js"]
 
 [dev-dependencies]
+# Decodes a test step's screenshot (`tests/native/screenshot_images.rs`).
+base64.workspace = true
 # Exercise standalone engine replacement through a real development session.
 nsh-dev = { workspace = true, features = ["server"] }
 # A GPU view's renderer (`tests/native/gpu_view.rs`).

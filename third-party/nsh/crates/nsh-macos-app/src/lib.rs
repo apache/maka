@@ -26,7 +26,12 @@ pub fn main() -> std::process::ExitCode {
         }
     };
     let support_dir = nsh_engine::support_dir();
-    let launch = nsh_engine::updates::launch(bundle, &dir, support_dir.as_deref());
+    let launch = nsh_engine::updates::launch(
+        bundle,
+        &dir,
+        support_dir.as_deref(),
+        &nsh_platform_macos::host_profile(),
+    );
     // The app's assets, then its extensions' (`asset:/ext/<id>/…`).
     let mut dirs = launch.asset_dirs();
     options.asset_base = Some(match dirs.len() {
@@ -41,6 +46,13 @@ pub fn main() -> std::process::ExitCode {
 #[cfg(target_os = "macos")]
 pub fn run_rust(root: nsh_platform_macos::Root) -> std::process::ExitCode {
     let (_, options) = setup();
+    // `nsh run` adds -ApplePersistenceIgnoreState YES before the app's args.
+    let _launch = (std::env::var_os("NSH_APP_DIR").is_some()
+        && std::env::args_os()
+            .skip(1)
+            .take(2)
+            .eq(["-ApplePersistenceIgnoreState", "YES"]))
+    .then(|| nsh_engine::dev_launch(std::env::args().skip(3)));
     nsh_platform_macos::run_app(nsh_platform_macos::AppSource::Rust(root), options)
 }
 

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{ApiProvider, Configuration, Selection, route};
+use super::{ApiProvider, Selection, route};
 use maka_agent_facts::configuration::ModelInfo;
 use maka_agent_ports::model::Credentials;
 use maka_agent_ports::model::{ProviderKind, RequestCompression};
@@ -27,7 +27,10 @@ use maka_agent_ports::provider::Error;
 use maka_agent_ports::provider::Verification;
 use maka_capabilities::http;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) async fn discover(
     provider: &ApiProvider,
@@ -42,7 +45,7 @@ pub(super) async fn verify(
     request: Verification,
     context: Context,
 ) -> Result<(), Error> {
-    let configuration = Configuration::read(&request.connection.configuration)?;
+    let configuration = provider.configuration(&request.connection.configuration)?;
     let route = route::resolve(
         &Selection {
             provider: provider.id,
@@ -58,9 +61,19 @@ pub(super) async fn verify(
         ProviderKind::Anthropic => HeaderAuth::Anthropic,
         _ => HeaderAuth::Bearer,
     };
-    let credentials =
-        super::authentication::authorize(provider.facts.auth_kind, request.credential)?;
-    let mut headers = headers(kind, credentials, request.request_headers)?;
+    let credentials = if provider.id == "commandcode" {
+        let probe_session = commandcode_verify_session_id(&request.connection.id);
+        super::authentication::authorize_commandcode(
+            provider.facts.auth_kind,
+            request.credential,
+            &probe_session,
+        )?
+    } else {
+        super::authentication::authorize(provider.facts.auth_kind, request.credential)?
+    };
+    let mut custom_headers = request.request_headers;
+    super::strip_managed_request_headers(provider.id, &mut custom_headers);
+    let mut headers = headers(kind, credentials, custom_headers)?;
     if let Some(encoding) = configuration.request_compression.header_value() {
         if let Some((_, existing)) = headers
             .iter()
@@ -232,6 +245,21 @@ fn streaming_json_body(
             None => http::RequestBody::stream(stream),
         }
     })
+}
+
+fn commandcode_verify_session_id(connection_id: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(connection_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("maka-verify-{}", &digest[..32])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
