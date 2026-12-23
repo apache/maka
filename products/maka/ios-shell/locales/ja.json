@@ -762,6 +762,7 @@
   "{used} tokens used": "使用済み：{used} トークン",
   "{window} token window": "コンテキスト上限：{window} トークン",
   "“{title}” on {computer} will be permanently deleted.": "{computer} 上の「{title}」を完全に削除します。",
+  "View computer preview full screen": "コンピュータのプレビューを全画面で表示",
   "Computer preview": "コンピュータのプレビュー",
   "Computer preview ended": "コンピュータのプレビューが終了しました",
   "Follow agent": "エージェントをフォロー",

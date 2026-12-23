@@ -762,6 +762,7 @@
   "{used} tokens used": "已用 {used} tokens",
   "{window} token window": "上下文視窗：{window} tokens",
   "“{title}” on {computer} will be permanently deleted.": "將永久刪除 {computer} 上的「{title}」。",
+  "View computer preview full screen": "全螢幕檢視電腦預覽",
   "Computer preview": "電腦操作預覽",
   "Computer preview ended": "電腦操作預覽已結束",
   "Follow agent": "跟隨 Agent",
