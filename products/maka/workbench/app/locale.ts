@@ -87,6 +87,18 @@ const state: WorkbenchLocaleState =
 
 export const currentLocale = state.currentLocale;
 
+// NSH follows the negotiated catalog language, which falls back to English for Arabic and Hebrew.
+export function isRtlLayout() {
+  const tag = nativeHost.systemLocale;
+  const script = tag
+    .split('-')
+    .slice(1)
+    .find((part) => part.length === 4);
+  return script
+    ? /^(Arab|Hebr|Thaa|Syrc|Nkoo|Adlm|Rohg)$/i.test(script)
+    : /^(ar|he|iw|fa|ur|ps|sd|ug|yi|dv|ckb|syr|ks)(-|$)/i.test(tag);
+}
+
 export function setLocaleAuthorityRoot(rootId: string | null): void {
   state.authorityRootId = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
 }

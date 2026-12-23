@@ -24,6 +24,10 @@ fn main() {
         compile_shortcuts(&output, &crate_dir.join("src/MakaShortcuts.swift"));
         let source = "src/attachments/document_scan.m";
         println!("cargo:rerun-if-changed=src/refresh.m");
+        println!("cargo:rerun-if-changed=src/symbols.m");
+        println!("cargo:rustc-link-lib=framework=Symbols");
+        println!("cargo:rerun-if-changed=src/catalog_search.m");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=BackgroundTasks");
         println!("cargo:rerun-if-changed={source}");
         println!("cargo:rerun-if-changed=src/live_activity.m");
@@ -31,6 +35,8 @@ fn main() {
             .object(live_text())
             .file(source)
             .file("src/refresh.m")
+            .file("src/symbols.m")
+            .file("src/catalog_search.m")
             .file("src/live_activity.m")
             .flag("-fobjc-arc")
             .compile("maka_document_scan");
