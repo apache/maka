@@ -274,12 +274,8 @@ fn observe(bytes: &[u8], last_complete: bool, format: Format, scan: &mut Scan) {
                 if scan.cwd.is_none() {
                     scan.cwd = head.cwd;
                 }
-                if let Some(id) = head.session_id {
-                    if scan.id.as_ref().is_some_and(|previous| previous != &id) {
-                        scan.sidechain = true;
-                    }
-                    scan.id = Some(id);
-                }
+                // A forked session starts with its parent's ID; the last one is its own.
+                scan.id = head.session_id.or(scan.id.take());
                 scan.title(5, head.custom_title);
                 scan.title(
                     4,
