@@ -35,6 +35,7 @@ import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { listHostFiles, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { BannerNotice, EmptyState, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
+import { chatDrag } from './chatDrag';
 
 function statusBadgeProps(status: ParsedDiffFile['status']): {
   letter: string;
@@ -55,6 +56,7 @@ function statusBadgeProps(status: ParsedDiffFile['status']): {
 
 export function ProjectFilesScreen(props: {
   item: ScopedSession;
+  fileDragScope: () => string | undefined;
   onBack: () => void;
   onOpenDiff: (file: ParsedDiffFile) => void;
   onQuotedBackToChat: () => void;
@@ -429,21 +431,34 @@ export function ProjectFilesScreen(props: {
                 <Each of={dirEntries()} key={(e) => e.path}>
                   {(entry, index) => {
                     const isFile = () => entry().kind !== 'directory';
+                    const drag = chatDrag(() => {
+                      const scope = props.fileDragScope();
+                      if (scope && isFile())
+                        return {
+                          scope,
+                          key: 'file:' + entry().path,
+                          event: () => {
+                            if (props.fileDragScope() === scope) props.onQuotedBackToChat();
+                          },
+                        };
+                    });
                     return (
-                      <GroupRow
-                        leading={
-                          <Icon
-                            name={isFile() ? 'file' : 'folder'}
-                            color={isFile() ? token('muted-foreground') : token('primary')}
-                            size={18}
-                          />
-                        }
-                        title={entry().name}
-                        chevron={!isFile()}
-                        divider={index() < dirEntries().length - 1}
-                        onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
-                        disabled={isFile() && canQuote && limitReached()}
-                      />
+                      <View ref={drag}>
+                        <GroupRow
+                          leading={
+                            <Icon
+                              name={isFile() ? 'file' : 'folder'}
+                              color={isFile() ? token('muted-foreground') : token('primary')}
+                              size={18}
+                            />
+                          }
+                          title={entry().name}
+                          chevron={!isFile()}
+                          divider={index() < dirEntries().length - 1}
+                          onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
+                          disabled={isFile() && canQuote && limitReached()}
+                        />
+                      </View>
                     );
                   }}
                 </Each>

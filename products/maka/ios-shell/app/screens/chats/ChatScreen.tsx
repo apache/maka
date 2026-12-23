@@ -78,8 +78,10 @@ import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbenc
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuotes,
+  appendFileQuote,
   appendSideLink,
   assembleHistoryRows,
+  formatFilePath,
   isCompleteHistoryRow,
   backendKey,
   displayModelKey,
@@ -240,6 +242,8 @@ import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
 import { botRows, visibleBotRead, type BotOutbox } from './botTranscript';
+import { chatDrag } from './chatDrag';
+import { dragScope, dragReference } from './dragReference';
 import { SwipeReply } from './SwipeReply';
 import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
@@ -726,7 +730,7 @@ export function ChatScreen(
         mainChat?: ScopedSession;
         onBotRestarted: (item: ScopedSession) => void;
         onFamily: (target: FamilyTarget, zoomSource?: string) => void;
-        onOpenProjectFiles: (item: ScopedSession) => void;
+        onOpenProjectFiles: (item: ScopedSession, fileDragScope: () => string | undefined) => void;
         onAskSideQuestion: (request: SideDraftRequest) => void;
         onOpenSideQuestion: (
           main: ScopedSession,
@@ -929,6 +933,7 @@ export function ChatScreen(
   });
   const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
+  const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
   const links = computed(() => (sideDraft ? [] : draft().links));
   const composerText = () => (sideDraft ? sideDraft.text() : draft().input.text);
@@ -1917,27 +1922,26 @@ export function ChatScreen(
     }
     announcedCount = count;
   });
-  const drop = attachments?.dropTarget(
-    () =>
-      ctrl.observation()?.session.archived === false &&
-      !selection.active() &&
-      !ctrl.sending() &&
-      !dictation.active() &&
-      !queueEditor() &&
-      moving() === null &&
-      !composerSheet() &&
-      !codeBlockOpen() &&
-      !attachmentPreview.state() &&
-      !searching() &&
-      !replyImage() &&
-      !picker() &&
-      !goalOpen() &&
-      !familyOpen() &&
-      !sideList() &&
-      !thinkingOpen() &&
-      !detailsOpen() &&
-      !tocOpen(),
-  );
+  const editableDrop = () =>
+    ctrl.observation()?.session.archived === false &&
+    !selection.active() &&
+    !ctrl.sending() &&
+    !dictation.active() &&
+    !queueEditor() &&
+    moving() === null &&
+    !composerSheet() &&
+    !codeBlockOpen() &&
+    !attachmentPreview.state() &&
+    !searching() &&
+    !replyImage() &&
+    !picker() &&
+    !goalOpen() &&
+    !familyOpen() &&
+    !sideList() &&
+    !thinkingOpen() &&
+    !detailsOpen() &&
+    !tocOpen();
+  const drop = attachments?.dropTarget(editableDrop);
   effect(() => {
     if (drop?.review()) inputRef?.blur();
   });
@@ -1953,6 +1957,43 @@ export function ChatScreen(
     !composing() &&
     !queueEditor() &&
     !ctrl.sending();
+  // The file page covers this chat during lift. Only the destination requires it to be active.
+  const fileDragScope = computed(() =>
+    mainDraft() &&
+    !pending &&
+    editableDrop() &&
+    !composing() &&
+    !attachments?.picking() &&
+    !drop?.review() &&
+    !quoteLimitReached() &&
+    ctrl.historyFence()?.generation === generation()
+      ? dragScope(rootId, sessionId, generation())
+      : undefined,
+  );
+  const referenceScope = computed(() => (drop?.listening() ? fileDragScope() : undefined));
+  const composerDrop = chatDrag(() => {
+    const scope = referenceScope();
+    if (!scope) return;
+    return {
+      scope,
+      key: '',
+      event(key: string) {
+        const current = () => referenceScope() === scope;
+        if (!current()) return;
+        const ref = dragReference(key);
+        if (!ref) return;
+        if (ref.kind === 'file') {
+          if (
+            appendFileQuote(rootId, sessionId, formatFilePath(Buffer.from(ref.path, 'base64')), 1)
+          )
+            hapticSelection();
+          return;
+        }
+        const turn = turns().find((turn) => turn.key === ref.id);
+        if (turn && selection.candidate(turn)?.quotable) void addReplies([turn], current);
+      },
+    };
+  });
   const startSelecting = (turn?: DisplayTurn) => {
     if (!canSelect()) return;
     const initial = turn && selection.candidate(turn);
@@ -2129,10 +2170,13 @@ export function ChatScreen(
     if (isBot() || !props.onOpenProjectFiles) return;
     closeSearch();
     inputRef?.blur();
-    props.onOpenProjectFiles({
-      ...props.item,
-      session: ctrl.observation()?.session ?? props.item.session,
-    });
+    props.onOpenProjectFiles(
+      {
+        ...props.item,
+        session: session(),
+      },
+      fileDragScope,
+    );
   };
 
   const history = computed(() => {
@@ -2151,7 +2195,6 @@ export function ChatScreen(
     }
     return dedupePromptHistory(entries);
   });
-  const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const suggestions = createSuggestions({
     rootId,
     sessionId,
@@ -2365,6 +2408,10 @@ export function ChatScreen(
         previewImage,
       );
     });
+    const drag = chatDrag(() => {
+      const scope = referenceScope();
+      if (scope && candidate()?.quotable) return { scope, key: 'message:' + props.turn.key };
+    });
     const select = () => startSelecting(props.turn);
     const hasReply = () =>
       props.turn.bodies.length > 0 && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
@@ -2395,6 +2442,7 @@ export function ChatScreen(
             onReply={() => actions.quoteReply(appendQuote)}
           >
             <AgentMessage
+              drag={drag}
               actions={actions}
               hasReply={hasReply()}
               turn={props.turn}
@@ -2407,6 +2455,7 @@ export function ChatScreen(
     );
   };
   const AgentMessage = (props: {
+    drag: (view: ViewRef) => void;
     actions: ReturnType<typeof createReplyActions>;
     hasReply: boolean;
     turn: DisplayTurn;
@@ -2451,6 +2500,7 @@ export function ChatScreen(
               }
             >
               <ReplyActions
+                drag={props.drag}
                 details={detailsAction(props.turn.key)}
                 onSelectMessages={props.onSelectMessages}
                 share={props.share}
@@ -4526,6 +4576,7 @@ export function ChatScreen(
               </MenuButton>
             </If>
             <View
+              ref={composerDrop}
               testID="chat-composer-input"
               accessible={false}
               onPress={!sideDraft?.busy() ? () => inputRef?.focus() : undefined}
