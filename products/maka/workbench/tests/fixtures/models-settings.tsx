@@ -261,6 +261,7 @@ function Fixture() {
             enabledModelIds,
             modelOverrides,
             requestBodyOverlay: null,
+            lastTest: null,
           },
         };
       if (method === 'credentialStatus')

@@ -2461,6 +2461,14 @@ export type SettingsConnectionDetail =
 export type ApiProtocol = 'openai-chat-completions' | 'openai-responses' | 'anthropic-messages';
 export type ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type RelayServiceTier = 'fast';
+export type ConnectionTestStatus = 'verified' | 'needs_reauth' | 'error';
+export type ConnectionTestErrorClass =
+  | 'auth'
+  | 'timeout'
+  | 'provider_unavailable'
+  | 'network'
+  | 'invalid_response'
+  | 'unknown';
 export type UsageAuthentication = 'provider' | 'access_key' | 'team_access_key';
 export type SettingsCredentialLoginResult =
   | {
@@ -7871,6 +7879,7 @@ export interface SettingsConnectionEditingFacts {
   requestBodyOverlay: {
     [k: string]: unknown | undefined;
   } | null;
+  lastTest: ConnectionTestSummary | null;
 }
 export interface ModelOverride {
   /**
@@ -7960,6 +7969,11 @@ export interface ModelOverrideCapabilities {
 export interface ModelModalities {
   input: ModelModality[];
   output: ModelModality[];
+}
+export interface ConnectionTestSummary {
+  status: ConnectionTestStatus;
+  checkedAt: string;
+  errorClass?: ConnectionTestErrorClass | null;
 }
 export interface SettingsProvidersRead {
   offset: number;

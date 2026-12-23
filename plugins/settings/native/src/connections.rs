@@ -344,6 +344,7 @@ pub(crate) async fn detail(store: &ConfigurationStore, input: Value) -> Result<V
                     enabled_model_ids: row.enabled_model_ids,
                     model_overrides: row.model_overrides,
                     request_body_overlay: row.request_body_overlay,
+                    last_test: row.last_test,
                 }),
             })
         }

@@ -91871,6 +91871,16 @@ export const contracts: {
                     type: ['object', 'null'],
                     additionalProperties: true,
                   },
+                  lastTest: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ConnectionTestSummary',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -91878,6 +91888,7 @@ export const contracts: {
                   'enabledModelIds',
                   'modelOverrides',
                   'requestBodyOverlay',
+                  'lastTest',
                 ],
               },
               ModelOverride: {
@@ -92117,6 +92128,44 @@ export const contracts: {
               RelayServiceTier: {
                 type: 'string',
                 enum: ['fast'],
+              },
+              ConnectionTestSummary: {
+                type: 'object',
+                properties: {
+                  status: {
+                    $ref: '#/$defs/ConnectionTestStatus',
+                  },
+                  checkedAt: {
+                    type: 'string',
+                  },
+                  errorClass: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ConnectionTestErrorClass',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['status', 'checkedAt'],
+              },
+              ConnectionTestStatus: {
+                type: 'string',
+                enum: ['verified', 'needs_reauth', 'error'],
+              },
+              ConnectionTestErrorClass: {
+                type: 'string',
+                enum: [
+                  'auth',
+                  'timeout',
+                  'provider_unavailable',
+                  'network',
+                  'invalid_response',
+                  'unknown',
+                ],
               },
             },
           },
@@ -117999,6 +118048,199 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['connectionId', 'revision'],
+              },
+            },
+          },
+          resources: {},
+        },
+        testConnection: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ConnectionTestRunInput',
+            type: 'object',
+            properties: {
+              connectionId: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 256,
+              },
+              modelId: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['connectionId', 'modelId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ConnectionTestRunResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'committed',
+                  },
+                  catalogRevision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  connection: {
+                    $ref: '#/$defs/ConnectionVersionBasis',
+                  },
+                  test: {
+                    $ref: '#/$defs/ConnectionTestProjection',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'catalogRevision', 'connection', 'test'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'rejected',
+                  },
+                  reason: {
+                    $ref: '#/$defs/ConnectionEffectRejectionReason',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'reason'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'superseded',
+                  },
+                  changed: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ConnectionEffectChangedDomain',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'changed'],
+              },
+            ],
+            $defs: {
+              ConnectionVersionBasis: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'revision'],
+              },
+              ConnectionTestProjection: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'verified',
+                      },
+                      checkedAt: {
+                        type: 'string',
+                        minLength: 1,
+                        maxLength: 64,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                        maxLength: 256,
+                      },
+                      latencyMs: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 600000,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'checkedAt', 'modelId', 'latencyMs'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'failed',
+                      },
+                      checkedAt: {
+                        type: 'string',
+                        minLength: 1,
+                        maxLength: 64,
+                      },
+                      modelId: {
+                        type: ['string', 'null'],
+                      },
+                      latencyMs: {
+                        type: ['integer', 'null'],
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      statusCode: {
+                        type: ['integer', 'null'],
+                        format: 'uint16',
+                        minimum: 0,
+                        maximum: 65535,
+                      },
+                      errorClass: {
+                        $ref: '#/$defs/ConnectionEffectFailureClass',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: [
+                      'kind',
+                      'checkedAt',
+                      'modelId',
+                      'latencyMs',
+                      'statusCode',
+                      'errorClass',
+                    ],
+                  },
+                ],
+              },
+              ConnectionEffectFailureClass: {
+                type: 'string',
+                enum: [
+                  'auth',
+                  'timeout',
+                  'provider_unavailable',
+                  'network',
+                  'invalid_response',
+                  'unknown',
+                ],
+              },
+              ConnectionEffectRejectionReason: {
+                type: 'string',
+                enum: [
+                  'connection_not_found',
+                  'connection_disabled',
+                  'provider_action_unavailable',
+                  'credential_not_configured',
+                  'no_enabled_model',
+                ],
+              },
+              ConnectionEffectChangedDomain: {
+                type: 'string',
+                enum: ['connection', 'credential', 'network_proxy'],
               },
             },
           },

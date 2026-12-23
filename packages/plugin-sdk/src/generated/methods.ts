@@ -5386,6 +5386,38 @@ export type SettingsAuthenticationProviderOutput_UsageAuthentication =
   | 'provider'
   | 'access_key'
   | 'team_access_key';
+export type SettingsSetupTestConnectionOutput_ConnectionTestProjection =
+  | {
+      kind: 'verified';
+      checkedAt: string;
+      modelId: string;
+      latencyMs: number;
+    }
+  | {
+      kind: 'failed';
+      checkedAt: string;
+      modelId: string | null;
+      latencyMs: number | null;
+      statusCode: number | null;
+      errorClass: SettingsSetupTestConnectionOutput_ConnectionEffectFailureClass;
+    };
+export type SettingsSetupTestConnectionOutput_ConnectionEffectFailureClass =
+  | 'auth'
+  | 'timeout'
+  | 'provider_unavailable'
+  | 'network'
+  | 'invalid_response'
+  | 'unknown';
+export type SettingsSetupTestConnectionOutput_ConnectionEffectRejectionReason =
+  | 'connection_not_found'
+  | 'connection_disabled'
+  | 'provider_action_unavailable'
+  | 'credential_not_configured'
+  | 'no_enabled_model';
+export type SettingsSetupTestConnectionOutput_ConnectionEffectChangedDomain =
+  | 'connection'
+  | 'credential'
+  | 'network_proxy';
 /**
  * UI runtime hosting a Room Space's client surface.
  */
@@ -9586,6 +9618,28 @@ export interface ServiceMethods {
           }
         | {
             kind: 'superseded';
+          };
+    };
+    testConnection: {
+      mode: 'mutation';
+      input: {
+        connectionId: string;
+        modelId: string | null;
+      };
+      output:
+        | {
+            kind: 'committed';
+            catalogRevision: number;
+            connection: SettingsSetupTestConnectionOutput_ConnectionVersionBasis;
+            test: SettingsSetupTestConnectionOutput_ConnectionTestProjection;
+          }
+        | {
+            kind: 'rejected';
+            reason: SettingsSetupTestConnectionOutput_ConnectionEffectRejectionReason;
+          }
+        | {
+            kind: 'superseded';
+            changed: SettingsSetupTestConnectionOutput_ConnectionEffectChangedDomain[];
           };
     };
   };
@@ -14225,6 +14279,10 @@ export interface SettingsAuthenticationProviderOutput_Method {
     [k: string]: unknown | undefined;
   };
   interactive: boolean;
+}
+export interface SettingsSetupTestConnectionOutput_ConnectionVersionBasis {
+  connectionId: string;
+  revision: number;
 }
 export interface DeploymentManagerRoomSpacesOutput_DeploymentRef {
   stateDomain: string;

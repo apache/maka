@@ -154,6 +154,7 @@ function Fixture() {
       enabledModelIds: ['gpt-4.1'],
       modelOverrides: {},
       requestBodyOverlay: null,
+      lastTest: null,
     },
   });
 

@@ -37,7 +37,11 @@ fn failed(error_class: ConnectionEffectFailureClass) -> ConnectionTestProjection
         checked_at: "2026-09-12T00:00:00.000Z".into(),
         model_id: Some("private-model-result".into()),
         latency_ms: Some(23),
-        status_code: Some(401),
+        status_code: Some(match error_class {
+            ConnectionEffectFailureClass::Auth => 401,
+            ConnectionEffectFailureClass::ProviderUnavailable => 503,
+            _ => 500,
+        }),
         error_class,
     }
 }
@@ -116,6 +120,36 @@ impl Fixture {
         ));
     }
 
+    async fn enable_models(&self, models: &[&str]) {
+        let row = self.store.catalog().await.unwrap().connections.remove(0);
+        let input = serde_json::from_value(json!({
+            "expected":{"connectionId":self.id,"revision":row.revision},
+            "changes":{"enabledModelIds":models}
+        }))
+        .unwrap();
+        assert!(matches!(
+            self.store.update_connection(input).await.unwrap(),
+            CatalogMutationResult::Committed { .. }
+        ));
+    }
+
+    async fn set_default(&self, model: &str) {
+        let revision = self.store.catalog().await.unwrap().revision;
+        assert!(matches!(
+            self.store
+                .set_default_target(SetDefaultConnectionTargetInput {
+                    expected_catalog_revision: revision,
+                    target: Some(ConnectionTarget {
+                        connection_id: self.id.clone(),
+                        model_id: model.into(),
+                    }),
+                })
+                .await
+                .unwrap(),
+            CatalogMutationResult::Committed { .. }
+        ));
+    }
+
     async fn edit(&self, overlay: Option<Value>) {
         let row = self.store.catalog().await.unwrap().connections.remove(0);
         let mut input = json!({
@@ -159,11 +193,92 @@ async fn preparation_allows_anonymous_providers_and_admits_only_known_models() {
             .await
             .is_err()
     );
-    for model in [None, Some("manual"), Some("discovered")] {
+    assert_eq!(fixture.prepare(None).await.model_id(), Some("manual"));
+    for model in [Some("manual"), Some("discovered")] {
         assert_eq!(fixture.prepare(model).await.model_id(), model);
     }
     assert_eq!(before.connections[0].enabled_model_ids, ["manual"]);
     assert_eq!(fixture.store.catalog().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn default_model_wins_over_the_first_enabled_model() {
+    let fixture = Fixture::new().await;
+    fixture.inventory(json!({"id":"discovered"})).await;
+    fixture.enable_models(&["manual", "discovered"]).await;
+    fixture.set_default("discovered").await;
+
+    assert_eq!(fixture.prepare(None).await.model_id(), Some("discovered"));
+}
+
+#[tokio::test]
+async fn preparation_rejects_when_the_connection_has_no_enabled_model() {
+    let fixture = Fixture::new().await;
+    fixture.enable_models(&[]).await;
+
+    assert!(matches!(
+        fixture
+            .store
+            .prepare_connection_test(fixture.input(None))
+            .await
+            .unwrap(),
+        ConnectionTestPreparation::Rejected(ConnectionEffectRejectionReason::NoEnabledModel)
+    ));
+}
+
+#[tokio::test]
+async fn failed_probe_is_persisted_without_changing_connection_configuration() {
+    let fixture = Fixture::new().await;
+    let before = fixture.store.catalog().await.unwrap();
+    let result = fixture
+        .prepare(Some("manual"))
+        .await
+        .complete(failed(ConnectionEffectFailureClass::ProviderUnavailable))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        result,
+        ConnectionTestRunResult::Committed {
+            test: ConnectionTestProjection::Failed {
+                error_class: ConnectionEffectFailureClass::ProviderUnavailable,
+                status_code: Some(503),
+                ..
+            },
+            ..
+        }
+    ));
+    let after = fixture.store.catalog().await.unwrap();
+    let before_connection = &before.connections[0];
+    let after_connection = &after.connections[0];
+    assert_eq!(after_connection.name, before_connection.name);
+    assert_eq!(after_connection.provider, before_connection.provider);
+    assert_eq!(
+        after_connection.configuration,
+        before_connection.configuration
+    );
+    assert_eq!(after_connection.enabled, before_connection.enabled);
+    assert_eq!(
+        after_connection.enabled_model_ids,
+        before_connection.enabled_model_ids
+    );
+    assert_eq!(after_connection.models, before_connection.models);
+    assert_eq!(
+        after_connection.model_overrides,
+        before_connection.model_overrides
+    );
+    assert_eq!(
+        after_connection.request_body_overlay,
+        before_connection.request_body_overlay
+    );
+    assert_eq!(
+        after_connection.last_test.as_ref().unwrap().status,
+        ConnectionTestStatus::Error
+    );
+    assert_eq!(
+        after_connection.last_test.as_ref().unwrap().error_class,
+        Some(ConnectionTestErrorClass::ProviderUnavailable)
+    );
 }
 
 #[tokio::test]

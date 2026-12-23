@@ -47,6 +47,7 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio-util.workspace = true
+time = { version = "0.3.55", features = ["formatting"] }
 tracing.workspace = true
 uuid.workspace = true
 

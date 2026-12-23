@@ -1091,6 +1091,110 @@ async fn api_request_compression_defaults_to_none_and_verify_handles_zstd_and_41
 }
 
 #[tokio::test]
+async fn probe_uses_protocol_specific_minimal_chat_requests() {
+    use super::DiscoveryTransport;
+    use futures_util::StreamExt;
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Verification};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    for (provider, endpoint, path, max_tokens) in [
+        (
+            "openai-compatible",
+            "https://relay.test/v1",
+            "chat/completions",
+            "max_tokens",
+        ),
+        (
+            "openai-responses-compatible",
+            "https://relay.test/v1",
+            "responses",
+            "max_output_tokens",
+        ),
+        (
+            "anthropic-compatible",
+            "https://relay.test/v1",
+            "messages",
+            "max_tokens",
+        ),
+    ] {
+        let binding = binding(provider);
+        let connection = Connection {
+            id: "probe".into(),
+            revision: 1,
+            configuration: binding.configure(json!({ "baseUrl": endpoint })).unwrap(),
+        };
+        let transport = Arc::new(DiscoveryTransport {
+            requests: Mutex::new(vec![]),
+            response: json!({
+                "secret": "remote response bodies must not become probe output",
+                "data": []
+            }),
+        });
+        binding
+            .verify(
+                Verification {
+                    connection,
+                    credential: Some(Credential {
+                        secret: "sk-probe-secret".into(),
+                        refresh_at: None,
+                    }),
+                    request_headers: BTreeMap::from([("X-Trace".into(), "probe".into())]),
+                    model: ModelInfo::new("selected-model"),
+                    overrides: None,
+                    request_body_overlay: Some(json!({ "temperature": 0.25 })),
+                },
+                Context {
+                    transport: transport.clone(),
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut requests = std::mem::take(&mut *transport.requests.lock().unwrap());
+        assert_eq!(
+            requests.len(),
+            1,
+            "{provider} must issue exactly one probe request"
+        );
+        let request = requests.pop().unwrap();
+        assert_eq!(request.url, format!("{endpoint}/{path}"), "{provider}");
+        {
+            let header = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str())
+            };
+            assert_eq!(header("X-Trace"), Some("probe"), "{provider}");
+            if provider == "anthropic-compatible" {
+                assert_eq!(header("x-api-key"), Some("sk-probe-secret"));
+                assert_eq!(header("anthropic-version"), Some("2023-06-01"));
+                assert_eq!(header("authorization"), None);
+            } else {
+                assert_eq!(header("authorization"), Some("Bearer sk-probe-secret"));
+            }
+        }
+
+        let mut stream = request.body.into_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["model"], "selected-model", "{provider}");
+        assert_eq!(body[max_tokens], 16, "{provider}");
+        assert_eq!(body["temperature"], 0.25, "{provider}");
+        assert!(!body.to_string().contains("sk-probe-secret"), "{provider}");
+    }
+}
+
+#[tokio::test]
 async fn responses_discovery_and_probe_share_the_configured_base() {
     use super::DiscoveryTransport;
     use maka_agent_ports::provider::authentication::Credential;

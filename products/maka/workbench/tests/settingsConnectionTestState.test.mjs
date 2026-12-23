@@ -1,0 +1,403 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { drainCleanups } from './settingsTestHost.mjs';
+
+const { createModelSettings } = await import('../app/settings.ts');
+
+const connectionId = 'openai';
+const baseUrl = 'https://api.openai.com/v1';
+const providerIdentity = {
+  packageId: 'maka.providers',
+  entryId: 'maka.providers',
+  scope: 'profile',
+  name: 'openai',
+};
+const provider = {
+  identity: providerIdentity,
+  descriptor: {
+    label: 'OpenAI',
+    customEndpoint: true,
+    discovery: true,
+    configurationSchema: { properties: { baseUrl: { type: 'string' } } },
+    configurationDefaults: { baseUrl },
+    authentication: [{ id: 'api-key', label: 'API key', interactive: false, inputSchema: {} }],
+    anonymous: false,
+  },
+};
+
+function editing(overrides = {}) {
+  return {
+    discoveredModelIds: ['existing-model'],
+    enabledModelIds: ['existing-model'],
+    modelOverrides: {},
+    requestBodyOverlay: null,
+    lastTest: null,
+    ...overrides,
+  };
+}
+
+function detail(revision = 1, facts = editing()) {
+  return {
+    kind: 'ready',
+    name: 'OpenAI',
+    enabled: true,
+    enabledModelCount: facts.enabledModelIds.length,
+    target: {
+      connectionId,
+      revision,
+      slug: connectionId,
+      provider: providerIdentity,
+      configuration: { baseUrl },
+    },
+    editing: facts,
+  };
+}
+
+function editorState(revision = 1, facts = editing()) {
+  return {
+    instance: 1,
+    baseline: detail(revision, facts),
+    provider,
+    name: 'OpenAI',
+    slug: connectionId,
+    baseUrl,
+    serverSideCompaction: false,
+    requestCompression: false,
+    enabled: true,
+    enabledModelIds: [...facts.enabledModelIds],
+    overlay: 'null',
+    apiKey: '',
+  };
+}
+
+function snapshot(editor = editorState()) {
+  return {
+    page: 'connection',
+    connections: [
+      {
+        editable: true,
+        basis: { connectionId, revision: editor.baseline.target.revision },
+        slug: connectionId,
+        name: 'OpenAI',
+        provider: providerIdentity,
+        enabled: true,
+        enabledModelCount: editor.baseline.editing.enabledModelIds.length,
+        usageLimits: false,
+      },
+    ],
+    providers: [],
+    connectionQuery: '',
+    providerQuery: '',
+    modelQuery: '',
+    revision: 1,
+    defaultTarget: { connectionId, modelId: 'existing-model' },
+    next: null,
+    providerNext: null,
+    editor,
+    model: null,
+    credential: {
+      locator: { scope: 'connection', connectionId, kind: 'provider' },
+      configured: true,
+      credentialId: 'credential-1',
+      revision: 1,
+      updatedAt: null,
+    },
+    discovery: 'idle',
+    confirmation: null,
+    selectedExternal: null,
+    initialModel: null,
+  };
+}
+
+function committedTest(overrides = {}) {
+  return {
+    kind: 'committed',
+    test: {
+      kind: 'verified',
+      checkedAt: '2026-12-23T01:00:00Z',
+      modelId: 'existing-model',
+      latencyMs: 42,
+      ...overrides,
+    },
+    connection: { connectionId, revision: 3 },
+    catalogRevision: 4,
+  };
+}
+
+function createHarness(t, options = {}) {
+  const s = globalThis.__makaTestNsh.signal;
+  let current = options.editor ?? editorState();
+  const calls = [];
+  const errors = [];
+  const notice = s('');
+  const operations = {
+    busy: s(false),
+    error: s(''),
+    notice,
+    pending: s([]),
+    pendingKnown: s(true),
+    report(reason) {
+      errors.push(reason);
+    },
+    run: async (action) => action(),
+    async mutate(endpoint, method, input) {
+      calls.push({ endpoint, method, input });
+      if (options.mutate) return options.mutate({ endpoint, method, input, calls, setDetail });
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  };
+  const host = {
+    async query(endpoint, method, input) {
+      if (endpoint === 'settings' && method === 'connection') return current;
+      if (endpoint === 'settings' && method === 'credentialStatus') {
+        return {
+          kind: 'status',
+          status: {
+            locator: { scope: 'connection', connectionId, kind: 'provider' },
+            configured: true,
+            credentialId: 'credential-1',
+            revision: 1,
+            updatedAt: null,
+          },
+        };
+      }
+      if (endpoint === 'settings' && method === 'connections') {
+        return {
+          kind: 'page',
+          revision: current.target.revision,
+          next: null,
+          defaultTarget: { connectionId, modelId: 'existing-model' },
+          connections: [
+            {
+              editable: true,
+              basis: { connectionId, revision: current.target.revision },
+              slug: connectionId,
+              name: 'OpenAI',
+              provider: providerIdentity,
+              enabled: true,
+              enabledModelCount: current.editing.enabledModelIds.length,
+              usageLimits: false,
+            },
+          ],
+        };
+      }
+      if (endpoint === 'settings' && method === 'models') {
+        return {
+          kind: 'ready',
+          revision: current.target.revision,
+          next: null,
+          choices: [],
+          defaultModel: null,
+        };
+      }
+      if (endpoint === 'settings' && method === 'resolveModel') return { kind: 'unavailable' };
+      throw new Error(`Unexpected query ${endpoint}.${method} ${JSON.stringify(input)}`);
+    },
+  };
+  function setDetail(next) {
+    current = next;
+  }
+  const owner = createModelSettings(host, operations, () => true, undefined, snapshot(current));
+  t.after(() => {
+    owner.deactivate();
+    drainCleanups();
+  });
+  return {
+    owner,
+    calls,
+    errors,
+    notice,
+    current: () => current,
+    setDetail,
+  };
+}
+
+async function flush(turns = 12) {
+  for (let i = 0; i < turns; i += 1) await Promise.resolve();
+}
+
+test('manual model save probes exactly once and a failed probe keeps the model saved', async (t) => {
+  let probe = 0;
+  const h = createHarness(t, {
+    mutate({ endpoint, method, setDetail }) {
+      if (endpoint === 'settings' && method === 'update') {
+        const facts = editing({
+          enabledModelIds: ['existing-model', 'manual-model'],
+          modelOverrides: { 'manual-model': {} },
+        });
+        setDetail(detail(2, facts));
+        return { kind: 'committed', connection: { connectionId, revision: 2 } };
+      }
+      if (endpoint === 'setup' && method === 'testConnection') {
+        probe += 1;
+        if (probe === 1) {
+          return {
+            kind: 'committed',
+            test: {
+              kind: 'failed',
+              checkedAt: '2026-12-23T01:00:00Z',
+              modelId: 'manual-model',
+              latencyMs: 88,
+              statusCode: null,
+              errorClass: 'network',
+            },
+            connection: { connectionId, revision: 3 },
+            catalogRevision: 4,
+          };
+        }
+        return {
+          kind: 'committed',
+          test: {
+            kind: 'verified',
+            checkedAt: '2026-12-23T01:01:00Z',
+            modelId: 'manual-model',
+            latencyMs: 31,
+          },
+          connection: { connectionId, revision: 4 },
+          catalogRevision: 5,
+        };
+      }
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  h.owner.editModel({ ...h.owner.action(), id: null });
+  h.owner.changeModel({ id: 'manual-model' });
+  await flush();
+  await h.owner.saveModel(h.owner.modelAction());
+  await flush();
+
+  assert.deepEqual(
+    h.calls.filter(({ method }) => method === 'testConnection').map(({ input }) => input),
+    [{ connectionId, modelId: 'manual-model' }],
+  );
+  assert.equal(h.owner.modelTest(connectionId, 'manual-model')?.kind, 'failed');
+  assert.ok(h.owner.editor()?.baseline?.editing?.enabledModelIds.includes('manual-model'));
+
+  h.owner.editModel({ ...h.owner.action(), id: 'manual-model' });
+  h.owner.changeModel({ label: 'Manual Precision' });
+  await flush();
+  await h.owner.saveModel(h.owner.modelAction());
+  await flush();
+
+  assert.deepEqual(
+    h.calls.filter(({ method }) => method === 'testConnection').map(({ input }) => input),
+    [
+      { connectionId, modelId: 'manual-model' },
+      { connectionId, modelId: 'manual-model' },
+    ],
+  );
+  assert.equal(h.owner.modelTest(connectionId, 'manual-model')?.kind, 'verified');
+  assert.ok(h.owner.editor()?.baseline?.editing?.enabledModelIds.includes('manual-model'));
+});
+
+test('successful discovery probes one representative model and updates its row', async (t) => {
+  const h = createHarness(t, {
+    mutate({ endpoint, method, setDetail }) {
+      if (endpoint === 'setup' && method === 'discoverModels') {
+        setDetail(detail(2));
+        return { kind: 'ready', connection: { connectionId, revision: 2 } };
+      }
+      if (endpoint === 'setup' && method === 'testConnection') {
+        return committedTest();
+      }
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  await h.owner.discover(h.owner.action());
+  await flush();
+
+  const probes = h.calls.filter(({ method }) => method === 'testConnection');
+  assert.equal(probes.length, 1);
+  assert.deepEqual(probes[0].input, { connectionId, modelId: null });
+  assert.equal(h.owner.representativeTest(connectionId)?.kind, 'verified');
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model')?.kind, 'verified');
+});
+
+test('a saved model can be explicitly retested and records the new result', async (t) => {
+  const h = createHarness(t, {
+    mutate({ endpoint, method }) {
+      if (endpoint === 'setup' && method === 'testConnection') return committedTest();
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  await h.owner.testModel({ ...h.owner.action(), modelId: 'existing-model' });
+  await flush();
+
+  assert.deepEqual(
+    h.calls.filter(({ method }) => method === 'testConnection').map(({ input }) => input),
+    [{ connectionId, modelId: 'existing-model' }],
+  );
+  assert.deepEqual(h.owner.modelTest(connectionId, 'existing-model'), {
+    kind: 'verified',
+    checkedAt: '2026-12-23T01:00:00Z',
+    latencyMs: 42,
+  });
+  assert.equal(h.owner.editor()?.baseline?.editing?.lastTest?.status, 'verified');
+});
+
+test('superseded probe reloads the latest connection without overwriting its configuration', async (t) => {
+  const latestFacts = editing({
+    enabledModelIds: ['latest-model'],
+    modelOverrides: { 'latest-model': { displayName: 'Latest' } },
+  });
+  const h = createHarness(t, {
+    mutate({ endpoint, method, setDetail }) {
+      if (endpoint === 'setup' && method === 'testConnection') {
+        setDetail(detail(9, latestFacts));
+        return { kind: 'superseded' };
+      }
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  await h.owner.testModel({ ...h.owner.action(), modelId: 'existing-model' });
+  await flush();
+
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model')?.kind, 'superseded');
+  assert.equal(h.owner.editor()?.baseline?.target.revision, 9);
+  assert.deepEqual(h.owner.editor()?.baseline?.editing?.enabledModelIds, ['latest-model']);
+  assert.equal(
+    h.owner.editor()?.baseline?.editing?.modelOverrides?.['latest-model']?.displayName,
+    'Latest',
+  );
+});
+
+test('an unavailable model produces not-applicable state without a persisted test result', async (t) => {
+  const h = createHarness(t, {
+    mutate({ endpoint, method }) {
+      if (endpoint === 'setup' && method === 'testConnection') {
+        return { kind: 'rejected', reason: 'no_enabled_model' };
+      }
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  await h.owner.testModel({ ...h.owner.action(), modelId: 'existing-model' });
+  await flush();
+
+  assert.equal(h.owner.modelTest(connectionId, 'existing-model')?.kind, 'not_applicable');
+  assert.equal(h.notice()?.key, 'No enabled model was available to test.');
+  assert.equal(h.owner.editor()?.baseline?.editing?.lastTest, null);
+});
