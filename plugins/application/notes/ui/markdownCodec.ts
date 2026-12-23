@@ -23,6 +23,7 @@
  * extraction with document positions, and block diff highlights.
  */
 
+import { fencedLineTracker } from '../../../shared/markdownFence.ts';
 import {
   extractFrontmatterStatus,
   joinFrontmatter,
@@ -118,21 +119,6 @@ export interface DiffSummary {
   highlights: DiffHighlightRange[];
 }
 
-function fencedLineTracker(): (line: string) => boolean {
-  let fence: string | null = null;
-  return (line) => {
-    const run = /^(`{3,}|~{3,})(.*)$/.exec(line.trim());
-    if (fence === null) {
-      fence = run?.[1] ?? null;
-      return fence !== null;
-    }
-    if (run && run[1]![0] === fence[0] && run[1]!.length >= fence.length && !run[2]!.trim()) {
-      fence = null;
-    }
-    return true;
-  };
-}
-
 /** Extract all unique [[WikiLink]] target names from a Markdown document (skipping fenced blocks). */
 export function extractWikiLinks(markdown: string): string[] {
   const { body } = splitFrontmatter(markdown);
@@ -158,8 +144,9 @@ export function extractDocumentTitle(markdown: string, fallback = 'Untitled'): s
   const inFence = fencedLineTracker();
   let firstPlain = '';
   for (const rawLine of body.split(/\r?\n/)) {
+    if (inFence(rawLine)) continue;
     const line = rawLine.trim();
-    if (inFence(line) || !line) continue;
+    if (!line) continue;
     const heading = /^#{1,6}\s+(.+)$/.exec(line);
     if (heading) return heading[1].trim().slice(0, 80);
     if (!firstPlain) firstPlain = line.slice(0, 80);
@@ -215,25 +202,14 @@ function nodeSize(node: RichDocNode): number {
 export function preprocessDisplayMathMarkdown(markdown: string): string {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
-  let inFence: { ch: string; len: number } | null = null;
+  const inFence = fencedLineTracker();
   let i = 0;
 
   while (i < lines.length) {
     const line = lines[i]!;
     const trimmed = line.trim();
 
-    if (inFence) {
-      out.push(line);
-      const closeRe = new RegExp(`^ {0,3}${inFence.ch}{${inFence.len},}[ \\t]*$`);
-      if (closeRe.test(line)) inFence = null;
-      i += 1;
-      continue;
-    }
-
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      inFence = { ch: marker[0]!, len: marker.length };
+    if (inFence(line)) {
       out.push(line);
       i += 1;
       continue;

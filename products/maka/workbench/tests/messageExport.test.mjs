@@ -208,6 +208,10 @@ test('exports preserve spaced asterisks alongside emphasis', () => {
   assert.ok(buildMessageExportHtml(messages).includes('Volume: 2 * 3 * 4 = <em>24</em>'));
 });
 
+test('markdownToPlainText keeps a line-leading code span and the next heading', () => {
+  assert.equal(markdownToPlainText('```a``b```\n# Real'), 'a``b\nReal');
+});
+
 test('markdownToPlainText strips syntax while preserving code blocks and readable structure', () => {
   const input = [
     '# Heading',
