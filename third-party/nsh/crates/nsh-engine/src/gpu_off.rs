@@ -15,6 +15,10 @@ use nsh_core::{
 use crate::shader_frame::SharedTexture;
 use crate::shader_frame::{Frame, PixelFormat};
 
+/// Apple: shows a view's frames from the render thread; never called here.
+#[cfg(target_vendor = "apple")]
+pub type Presenter = Box<dyn Fn(Option<&objc2_io_surface::IOSurfaceRef>) + Send>;
+
 /// The GPU views of a surface, in a build without wgpu: they draw nothing.
 pub struct GpuViews {
     warned: bool,
@@ -126,6 +130,12 @@ impl GpuViews {
     pub fn surface(&self, id: NodeId) -> Option<SharedTexture> {
         let _ = id;
         None
+    }
+
+    /// Nothing: no render thread runs.
+    #[cfg(target_vendor = "apple")]
+    pub fn present_on_render_thread(&mut self, id: NodeId, presenter: Option<Presenter>) {
+        let _ = (id, presenter);
     }
 
     /// None.

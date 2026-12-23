@@ -30,6 +30,7 @@ import type {
   Schedule,
   Status,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
+import { pathBasename } from './pathUtils.ts';
 function toModelSelection(
   backend: Extract<NonNullable<AgentSession['backend']>, { kind: 'model' }>,
 ) {
@@ -419,12 +420,7 @@ export function unitToSeconds(amount: number, unit: IntervalUnit): number | null
 
 export function workspaceLabel(path: string | null | undefined): string {
   if (!path) return '';
-  return (
-    path
-      .split(path.startsWith('/') ? '/' : /[\/]/)
-      .filter(Boolean)
-      .at(-1) ?? path
-  );
+  return pathBasename(path);
 }
 
 export function isFinishedStatus(status: Status): boolean {

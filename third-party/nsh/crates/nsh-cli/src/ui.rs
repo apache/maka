@@ -5,7 +5,8 @@
 //!   device did, `warn` / `error` problems; plain lines are the app's own
 //!   output (its `console.*`).
 //! - While a step runs ([`Step`]), a spinner line shows it, replaced by the
-//!   step's `✓` line. Only on a terminal: otherwise just the result lines.
+//!   step's `✓` line. Not on a terminal: the result lines, and a step still
+//!   running after [`ANNOUNCE_AFTER`] says so once in a plain line.
 //! - Colors on terminals, unless `NO_COLOR` is set.
 //! - The output of the tools the CLI runs (cargo, the hosts) is captured
 //!   ([`cargo`], [`capture`]) and printed under the `error` line only when
@@ -111,6 +112,11 @@ impl Drop for Stoppable {
     fn drop(&mut self) {
         STOPPABLE.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// How many [`Stoppable`]s are live.
+pub(crate) fn stoppables() -> usize {
+    STOPPABLE.load(Ordering::SeqCst)
 }
 
 /// Whether a signal asked the command to stop ([`Stoppable`]).
@@ -362,7 +368,14 @@ struct Spinner {
     label: String,
     status: String,
     start: Instant,
+    /// Not on a terminal: its plain line was printed ([`ANNOUNCE_AFTER`]).
+    announced: bool,
 }
+
+/// Not on a terminal, a step still running after this long gets a plain
+/// line saying what it does, once: a log (CI, a pipe) is not left silent
+/// through a slow step, and a fast one adds nothing but its result.
+const ANNOUNCE_AFTER: Duration = Duration::from_secs(2);
 
 static OUT: Mutex<Out> = Mutex::new(Out {
     spinners: Vec::new(),
@@ -418,6 +431,9 @@ impl Out {
         if self.log.is_some() {
             return;
         }
+        if !term().tty {
+            return self.announce(err);
+        }
         let Some(spinner) = self.spinners.last() else {
             return self.clear(err);
         };
@@ -433,7 +449,7 @@ impl Out {
         }
         // "⠋ label…" then the dim rest, cut to the terminal's width (a line
         // that wraps could not be cleared).
-        let label: String = format!("{}…", spinner.label)
+        let label: String = format!("{}…", sentence(&spinner.label))
             .chars()
             .take(columns.saturating_sub(2))
             .collect();
@@ -450,6 +466,21 @@ impl Out {
         let _ = err.flush();
         self.drawn = true;
         SPINNER_DRAWN.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Out {
+    /// Not on a terminal: a plain `Label…` line for each step running for
+    /// [`ANNOUNCE_AFTER`] that has not had one.
+    fn announce(&mut self, err: &mut impl std::io::Write) {
+        for spinner in &mut self.spinners {
+            if spinner.announced || spinner.start.elapsed() < ANNOUNCE_AFTER {
+                continue;
+            }
+            spinner.announced = true;
+            let _ = writeln!(err, "{}…", sentence(&spinner.label));
+        }
+        let _ = err.flush();
     }
 }
 
@@ -536,7 +567,22 @@ fn wrap(tag: &str, message: &str, room: Option<usize>) -> String {
 
 /// `✓ message`: a step finished.
 pub(crate) fn done(message: impl Display) {
-    print(&format!("{} {message}", green("✓")));
+    print(&format!(
+        "{} {}",
+        green("✓"),
+        sentence(&message.to_string())
+    ));
+}
+
+/// `message` with its first letter capitalized, as a line starts
+/// ("downloading nsh" → "Downloading nsh"); a line starting with a path,
+/// a code span or a number stays as it is.
+fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => message.to_owned(),
+    }
 }
 
 /// `→ message`: where to find something.
@@ -683,7 +729,7 @@ impl Step {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let start = Instant::now();
-        if term().tty && !verbose() && !LOGGING.load(Ordering::Acquire) {
+        if !verbose() && !LOGGING.load(Ordering::Acquire) {
             spin();
             let mut out = out();
             out.spinners.push(Spinner {
@@ -691,6 +737,7 @@ impl Step {
                 label: label.into(),
                 status: String::new(),
                 start,
+                announced: false,
             });
             out.draw(&mut std::io::stderr().lock());
         }
@@ -1058,5 +1105,19 @@ mod tests {
         assert_eq!(duration(Duration::from_millis(21)), "21ms");
         assert_eq!(duration(Duration::from_millis(12_640)), "12.6s");
         assert_eq!(duration(Duration::from_secs(63)), "1m 3s");
+    }
+}
+
+#[cfg(test)]
+mod sentence_tests {
+    #[test]
+    fn capitalizes_the_first_letter_only() {
+        assert_eq!(
+            super::sentence("downloading nsh 0.9.0"),
+            "Downloading nsh 0.9.0"
+        );
+        assert_eq!(super::sentence("Built app"), "Built app");
+        assert_eq!(super::sentence("`nsh` added"), "`nsh` added");
+        assert_eq!(super::sentence(""), "");
     }
 }

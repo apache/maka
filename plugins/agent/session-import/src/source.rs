@@ -39,6 +39,7 @@ pub enum Location {
     Codex { root: String },
     ClaudeCode { root: String },
     OpenCode { database: String },
+    Antigravity { root: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +89,9 @@ impl Source {
             return Err(Error::Invalid("invalid import source name"));
         }
         let path = match &self.location {
-            Location::Codex { root } | Location::ClaudeCode { root } => root,
+            Location::Codex { root }
+            | Location::ClaudeCode { root }
+            | Location::Antigravity { root } => root,
             Location::OpenCode { database } => database,
         };
         if path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
@@ -117,6 +120,14 @@ impl Source {
             }
             Location::OpenCode { database } => {
                 catalog::opencode(views, database.clone(), query).await
+            }
+            Location::Antigravity { root } => {
+                catalog::list(
+                    &directory(views, root.clone()).await?,
+                    catalog::Format::Antigravity,
+                    query,
+                )
+                .await
             }
         }
     }
@@ -147,9 +158,17 @@ impl Source {
             }
             Location::Codex { root } => (root, catalog::Format::Codex),
             Location::ClaudeCode { root } => (root, catalog::Format::ClaudeCode),
+            Location::Antigravity { root } => {
+                if !catalog::valid_antigravity_path(&selection.path, &selection.session_id) {
+                    return Err(Error::Invalid(
+                        "Antigravity path does not match the selected session",
+                    ));
+                }
+                (root, catalog::Format::Antigravity)
+            }
         };
-        let file = directory(views, root.clone())
-            .await?
+        let dir = directory(views, root.clone()).await?;
+        let file = dir
             .open_file(OpenFile {
                 path: selection.path.clone(),
                 symlinks: Symlinks::Reject,
@@ -160,7 +179,23 @@ impl Source {
                 crate::codex::read_exact(views, &file, &selection.session_id, sink).await
             }
             catalog::Format::ClaudeCode => {
-                crate::claude::read_exact(views, &file, &selection.session_id, sink).await
+                match crate::claude::read_exact(views, &file, &selection.session_id, sink).await {
+                    Ok(mut transcript) => {
+                        catalog::apply_claude_desktop_metadata(
+                            &dir,
+                            &selection.path,
+                            &selection.session_id,
+                            &mut transcript.title,
+                            &mut transcript.cwd,
+                        )
+                        .await;
+                        Ok(transcript)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            catalog::Format::Antigravity => {
+                crate::antigravity::read_exact(views, &file, &selection.session_id, sink).await
             }
         };
         match (result, file.close().await) {
@@ -192,9 +227,17 @@ impl Source {
             }
             Location::Codex { root } => (root, catalog::Format::Codex),
             Location::ClaudeCode { root } => (root, catalog::Format::ClaudeCode),
+            Location::Antigravity { root } => {
+                if !catalog::valid_antigravity_path(&selection.path, &selection.session_id) {
+                    return Err(Error::Invalid(
+                        "Antigravity path does not match the selected session",
+                    ));
+                }
+                (root, catalog::Format::Antigravity)
+            }
         };
-        let file = directory(views, root.clone())
-            .await?
+        let dir = directory(views, root.clone()).await?;
+        let file = dir
             .open_file(OpenFile {
                 path: selection.path.clone(),
                 symlinks: Symlinks::Reject,
@@ -202,7 +245,25 @@ impl Source {
             .await?;
         let result = match format {
             catalog::Format::Codex => crate::codex::read(&file, &selection.session_id).await,
-            catalog::Format::ClaudeCode => crate::claude::read(&file, &selection.session_id).await,
+            catalog::Format::ClaudeCode => {
+                match crate::claude::read(&file, &selection.session_id).await {
+                    Ok(mut transcript) => {
+                        catalog::apply_claude_desktop_metadata(
+                            &dir,
+                            &selection.path,
+                            &selection.session_id,
+                            &mut transcript.title,
+                            &mut transcript.cwd,
+                        )
+                        .await;
+                        Ok(transcript)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            catalog::Format::Antigravity => {
+                crate::antigravity::read(&file, &selection.session_id).await
+            }
         };
         file.close().await?;
         result

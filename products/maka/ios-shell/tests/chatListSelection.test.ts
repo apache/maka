@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   adjacentChat,
   beginBatch,
+  botReadTarget,
   planBatch,
   reconcile,
   selectableChats,
@@ -299,4 +300,34 @@ test('keyboard switching follows displayed order across hosts and wraps only wit
   assert.equal(adjacentChat(rows, a.key, 1), b);
   assert.equal(adjacentChat([a], a.key, 1), undefined);
   assert.equal(adjacentChat([b, c], a.key, -1), undefined);
+});
+
+test('Baka marks only unread cursors, including an outbox outside the loaded catalog', () => {
+  const host = { rootId: 'mac' };
+  const outbox = { sessionId: 'baka', through: 7, readThrough: 5 };
+  const bot = { host, generation: 2, outbox };
+  const session = { session: { hasUnread: true, tailMessageId: 'tail' } };
+  const caughtUp = { ...bot, outbox: { ...outbox, readThrough: 7 } };
+  assert.equal(botReadTarget(caughtUp), undefined);
+  assert.deepEqual(botReadTarget(bot), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: 7,
+    messageId: undefined,
+  });
+  assert.deepEqual(botReadTarget({ ...caughtUp, session }), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: undefined,
+    messageId: 'tail',
+  });
+  assert.deepEqual(botReadTarget({ ...bot, session }), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: 7,
+    messageId: 'tail',
+  });
 });

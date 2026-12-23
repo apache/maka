@@ -314,8 +314,8 @@ export function DiffScreen(props: {
                   compact
                   pill
                   minHeight={spacing.rowMinHeight}
-                  disabled={limitReached() || !lines().first}
-                  onPress={() => quoteAndReturn(selected() ?? lines().first)}
+                  disabled={limitReached() || !lines().defaultQuote}
+                  onPress={() => quoteAndReturn(selected() ?? lines().defaultQuote)}
                 />
               </View>
             </View>

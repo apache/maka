@@ -18,8 +18,8 @@ import java.nio.ByteBuffer;
 
 /**
  * The effects of a view style beyond `Decor`'s shapes (`encode.rs`
- * `effects`): filters, blend modes, the pointer, transitions and keyframe
- * animations.
+ * `effects`): filters, blend modes, the pointer, transitions, keyframe
+ * animations and the glass material.
  */
 final class Effects {
     /** Box shadows (px): dx, dy, blur, spread, inset (1) per layer. */
@@ -34,21 +34,49 @@ final class Effects {
     int outlineColor, outlineStyle;
     boolean hidden;
     int cursor;
-    /**
-     * Transition: property groups (0: none), ms (a spring's: the time it settles in), ms, and its
-     * curve: a cubic Bézier's control points, or with {@code transitionSpring} a spring's
-     * stiffness, damping and mass.
-     */
-    int transitionProps;
-    float transitionDuration, transitionDelay;
-    boolean transitionSpring;
-    final float[] transitionEasing = new float[4];
+    static final class Track {
+        final int properties;
+        final float duration, delay;
+        final TimeInterpolator easing;
+
+        Track(ByteBuffer b) {
+            properties = b.getInt();
+            duration = b.getFloat();
+            delay = b.getFloat();
+            boolean spring = b.getInt() == 1;
+            float x1 = b.getFloat(), y1 = b.getFloat(), x2 = b.getFloat(), y2 = b.getFloat();
+            easing = spring ? spring(x1, y1, x2, duration) : new PathInterpolator(x1, y1, x2, y2);
+        }
+
+        float progress(float ms) {
+            if (ms < delay) return 0;
+            if (ms >= delay + duration) return 1;
+            return easing.getInterpolation((ms - delay) / duration);
+        }
+    }
+
+    private static final Track[] NONE = {};
+    Track[] tracks;
+
+    Track track(int group) {
+        for (Track t : tracks) if ((t.properties & group) != 0) return t;
+        return null;
+    }
     /** Keyframes: 0 none, 1 spin, 2 ping, 3 pulse, 4 bounce. */
     int keyframes;
+    /** The highest rate the keyframes need, in Hz (`animationFrameRate`); 0: the screen's. */
+    float animationFrameRate;
     float animationDuration, animationDelay;
     final float[] animationEasing = new float[4];
     /** -1 repeats forever. */
     int iterations;
+    /** `glassEffect`: 0 none, 1 regular, 2 clear (`Glass`). */
+    int glass;
+    /** `glassTintColor`, when {@code hasGlassTint}. */
+    boolean hasGlassTint;
+    int glassTint;
+    /** `glassEffect`'s `interactive`: the glass reacts to presses. */
+    boolean glassInteractive;
 
     /** Color filters (one composed matrix), blur and a drop shadow. */
     static final class Filters {
@@ -136,22 +164,25 @@ final class Effects {
         e.filters = filters(b, density);
         e.backdrop = filters(b, density);
         e.blend = b.getInt();
-        e.outlineWidth = b.getFloat() * density;
+        e.outlineWidth = Decor.snapWidth(b.getFloat() * density);
         e.outlineColor = b.getInt();
         e.outlineStyle = b.getInt();
         e.outlineOffset = b.getFloat() * density;
         e.hidden = b.getInt() != 0;
         e.cursor = b.getInt();
-        e.transitionProps = b.getInt();
-        e.transitionDuration = b.getFloat();
-        e.transitionDelay = b.getFloat();
-        e.transitionSpring = b.getInt() == 1;
-        for (int i = 0; i < 4; i++) e.transitionEasing[i] = b.getFloat();
+        int count = b.getInt();
+        e.tracks = count == 0 ? NONE : new Track[count];
+        for (int i = 0; i < count; i++) e.tracks[i] = new Track(b);
         e.keyframes = b.getInt();
         e.animationDuration = b.getFloat();
         e.animationDelay = b.getFloat();
         for (int i = 0; i < 4; i++) e.animationEasing[i] = b.getFloat();
         e.iterations = b.getInt();
+        e.animationFrameRate = b.getFloat();
+        e.glass = b.getInt();
+        e.hasGlassTint = b.getInt() != 0;
+        e.glassTint = b.getInt();
+        e.glassInteractive = b.getInt() != 0;
         return e;
     }
 
@@ -174,15 +205,9 @@ final class Effects {
         return f;
     }
 
-    /**
-     * The transition's curve: its cubic Bézier (a {@code y} outside 0..1 overshoots), or its spring
-     * released at rest over the time it settles in, as `nsh_core`'s {@code Spring::progress}.
-     */
-    TimeInterpolator transitionInterpolator() {
-        float[] c = transitionEasing;
-        if (!transitionSpring) return new PathInterpolator(c[0], c[1], c[2], c[3]);
-        final double k = c[0], m = c[2], seconds = transitionDuration / 1000.0;
-        final double omega = Math.sqrt(k / m), zeta = c[1] / (2 * Math.sqrt(k * m));
+    private static TimeInterpolator spring(double k, double damping, double m, double duration) {
+        final double seconds = duration / 1000.0;
+        final double omega = Math.sqrt(k / m), zeta = damping / (2 * Math.sqrt(k * m));
         return t -> {
             if (t >= 1) return 1;
             double s = Math.max(t, 0) * seconds;

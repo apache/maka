@@ -184,6 +184,10 @@ Rust uses `RichEditor::on_content_size_change`, whose listener receives
 Scrolling uses the core's `watch_scroll` on the editor's vertical scroll view. `onScroll` reports its offset,
 scrollable content size, and viewport once laid out and whenever they change. The scrollable size includes the
 content box's padding and minimum viewport height.
+Selection reveal also reveals the target box in the scroll views around the editor: a hidden box the reveal
+places at the `scroll_target_rect` it reveals (`reveal_target`, next to the caret) is passed to the core's `Reveal` with nearest alignment
+and no animation, so an auto-height editor inside a scroll view keeps the caret in view as it grows; the editor's
+own scroll view keeps its `scroll_margin` behavior.
 
 `RichEditorApi` addresses one view even when multiple views show the same session. `set_scroll_offset` queues an offset
 and `scroll_to_position` queues a document position. Both use the same post-layout scheduling as caret reveal.
@@ -194,7 +198,14 @@ Selection reveal uses the preceding block's end, where a node selection's head c
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
-(`focusable(false)`), and a press in it focuses the sink. The keyboard is the sink's, so the editor's
+(`focusable(false)`), and a press in it focuses the sink. For screen readers the sink is the editor's text box and the
+content box is no element (`accessible(false)`): every platform makes a view that takes presses a button, which VoiceOver
+on iOS read before the text box, named by the text drawn in it. The drawn text (each textblock's text view, a list's
+markers, with the inline images, node views and mark views drawn in that text) is hidden from accessibility, since the
+sink's value reads it: an inline image as its `alt`, an inline node view as its node's `render_text` (what a node view's
+own elements would say is not read). What else the box holds is reached on its own: a task's checkbox, a `details`
+marker, a block image's `alt`, the app's block node views and `content_layer`. Without an `accessibility_label`, the `placeholder` names the
+sink, as a text box's names it on the web. The keyboard is the sink's, so the editor's
 `input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s, and so are `auto_correct` and `auto_capitalize` (`autoCorrect`, `autoCapitalize`; both off by default, as the sink was before the props): a word the keyboard corrects is a change that replaces sink text, replayed as below, and the text the sink holds before the caret on iOS, macOS and Android is what the keyboard reads to correct and to capitalize.
 Neither applies in a code block (a textblock whose spec is `code`): a memo over the selection, which it watches only
 while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
@@ -218,7 +229,10 @@ shorter end of it that is not empty (a held Delete in a sink of 128 bytes leaves
 further back): setting it again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
 `Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
 50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
-the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Since the sink holds text, a deletion in it can read the same on either side of the
+the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Android and GPUI report an edit's caret
+after its text (UIKit and AppKit before it), so an app that answers the edit with a transaction (a space put before an "@")
+may have the sink set to another text by then: that caret is the edit's (`Sink::edited_caret`), not a move in the new
+text, and is not followed. Since the sink holds text, a deletion in it can read the same on either side of the
 caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
 `shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather
 than read from the texts; one away from the caret (the platform's caret and the editor's parted) is made at the caret
@@ -266,7 +280,11 @@ first and the next press moves past it (`inline_node_beside`, prosemirror-view's
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
 a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
-stays bound for the plugins' own, a suggestion's). The keyboard's trackpad on iOS 17 and later (the space bar held, two
+stays bound for the plugins' own, a suggestion's). What follows the plugins is `key_default`. A key a JS plugin
+captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
+answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
+the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
+the hand-back is dropped then rather than act on a place the user has left. The keyboard's trackpad on iOS 17 and later (the space bar held, two
 fingers on an iPad's keyboard) moves the editor's caret, not the sink's: the sink listens to the internal
 `onFloatingCursor` (`EventKind::FloatingCursor`: `phase` `start`, `move` or `end`, and `position`, the trackpad's point
 in the sink), so UIKit's floating cursor, which walks the caret through the text the sink holds, does not run
@@ -287,7 +305,9 @@ view's box is the range box the text engine placed its attachment at);
 a caret the pointer places at the caret's own position (a press or tap on it) keeps the stored marks, as in
 prosemirror-view, which dispatches no equal selection (`updateSelection`); the position decides, since such a press
 may change the caret's affinity;
-a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step. Paste: HTML through `transform_pasted_html` and the
+a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
+a drag from a press that selected a node keeps the node selected, and moves nothing, until the pointer gets past the
+node (`at_pressed_node`), so a click whose pointer wobbles is still a click. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
 `data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),
 other HTML is fitted to the selection (`parse_with_context`); else text through `transform_pasted_text`,
@@ -401,6 +421,14 @@ regardless of reactive flush order between `doc_blocks` and `controls` / `active
 `line_selection`, `stretched`, and `table_vertical` all read `TableData` (falling back to `EditorState::table_map` for
 unmounted tables), and `Rv::selected_cells` memoizes the active `CellSelection`'s block ids so keystrokes outside a
 cell selection wake zero cells.
+
+Screen readers get the editor as its sink's text box (`render.rs` `DocText`, nsh#5292): the sink's accessibility value
+is the document as it shows, each leaf read as it is drawn (a one-character `leaf_text` such as a line break's, else
+the type's `render_text`, a mention's `@name`, else an inline image's `alt`, `read_leaf`) and each textblock, or block
+leaf with text, a line of its own
+(`Fragment::text_between_with` with a `"\n"` separator), with the selection as UTF-16 offsets of it
+(`DocText::offset`). The text is kept per top-level block and read again only for the blocks a change replaced; the
+break before a block depends on a block before it taking a line, so a block leaf without text (a rule) takes none.
 
 ## The JS API (`rich_editor/js/`)
 

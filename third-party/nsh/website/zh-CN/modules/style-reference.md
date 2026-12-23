@@ -122,7 +122,7 @@ card().style_when(selected, |s| s.border_color(rgb(0x2563eb)).border(px(2.0)))
 | `flexWrap` | `"wrap" \| "nowrap" \| "wrap-reverse"` | `.flex_wrap()` | 子元素是否换行。默认 `"nowrap"`。 |
 | `flex` | `number` | `.flex_1()`、`.flex_auto()`、`.flex_none()` | 单个数字，不是 CSS 简写：正数会把 `flexGrow` 设为该值，同时 `flexShrink: 1`、`flexBasis: 0`；`0` 让元素不伸缩；负数让元素可以收缩到最小尺寸。 |
 | `flexGrow` | `number` | `.flex_grow(f)` | 占用剩余空间的比例。默认 `0`。 |
-| `flexShrink` | `number` | `.flex_shrink(f)`、`.flex_shrink_0()` | 空间不足时的收缩比例。默认 `0`，而不是 CSS 的 `1`。 |
+| `flexShrink` | `number` | `.flex_shrink(f)`、`.flex_shrink_0()`、`.flex_shrink_1()` | 空间不足时的收缩比例。默认 `0`，而不是 CSS 的 `1`。 |
 | `flexBasis` | `DimensionValue` | `.basis(…)` | 分配剩余空间之前的主轴尺寸。 |
 | `justifyContent` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "center" \| "space-between" \| "space-around" \| "space-evenly" \| "stretch" \| "normal"` | `.justify_start()`、`.justify_center()`、`.justify_end()`、`.justify_between()`、`.justify_around()`、`.justify_evenly()` | 子元素沿主轴的分布。默认 `"normal"`：在 flex 容器中即 `"flex-start"`；在网格中，尺寸为 `auto` 的轨道会拉伸。 |
 | `alignItems` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "self-start" \| "self-end" \| "center" \| "stretch" \| "baseline" \| "normal"` | `.items_start()`、`.items_center()`、`.items_end()`、`.items_stretch()`、`.items_baseline()` | 子元素在交叉轴上的对齐。默认 `"stretch"`。 |
@@ -176,8 +176,8 @@ view()
 | `height` | `DimensionValue` | `.h(…)`、`.h_full()` | 高度。 |
 | `minWidth` | `LengthValue` | `.min_w(…)` | 最小宽度。 |
 | `minHeight` | `LengthValue` | `.min_h(…)` | 最小高度。 |
-| `maxWidth` | `LengthValue` | `.max_w(…)` | 最大宽度。 |
-| `maxHeight` | `LengthValue` | `.max_h(…)` | 最大高度。 |
+| `maxWidth` | `LengthValue` | `.max_w(…)`、`.max_w_full()` | 最大宽度。 |
+| `maxHeight` | `LengthValue` | `.max_h(…)`、`.max_h_full()` | 最大高度。 |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`、`.aspect_square()` | 宽高比（宽 ÷ 高），可以是数字（`1.5`）或 CSS 的比例（`"16 / 9"`），缺少的一边由另一边算出。`"auto"` 表示不设置。 |
 
 ### 外边距
@@ -363,7 +363,7 @@ const angle = createAnimatedValue(0);
 | `filter` | `string` | `.blur(r)`、`.brightness(…)`、`.contrast(…)`、`.grayscale(…)`、`.hue_rotate(…)`、`.invert(…)`、`.saturate(…)`、`.sepia(…)` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`。启用 `transitionProperty: "filter"`（`.transition_filter()`、`.transition()` 或 `"all"`）时，原生过渡引擎会在绘制阶段支持前景模糊的后端（Linux 和 Windows）上为单独的 `blur()` 半径播放动画（含往返 `"none"`），其余滤镜列表立即生效；Web 端透传 CSS `transition-property: filter` 交由浏览器插值。 |
 | `backdropFilter` | `string` | `.backdrop_blur(r)`、`.backdrop_brightness(…)` 等 | 作用于视图背后内容的 CSS 滤镜，例如毛玻璃效果 `"blur(10px)"`。 |
 | `maskImage` | `string` | `.mask_linear(angle, stops)`、`.mask_radial(stops)`、`.mask_none()` | 一个 CSS 渐变，它的 alpha 决定视图绘制多少：不透明处完全绘制，透明处完全不绘制：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`。遮罩视图绘制的一切，包括它的背景滤镜。 此时模糊不带系统材质的色调。过渡可以为它播放动画（`transitionProperty: "mask-image"`、`.transition_mask()`），在种类和色标数量都相同的渐变之间逐个色标变化；其他变化，以及变成 `"none"` 或从 `"none"` 变过来，都立即生效，与 CSS 一致。GPUI 上不绘制。 |
-| `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。加上 `interactive`（Rust 为 `GlassEffect::Regular.interactive()`）时，玻璃在 iOS 26、macOS 27 及更高版本上响应按压，并按玻璃形状裁剪内容。配合 `backdropFilter`，可在更早的 iOS 版本及其他平台上显示模糊效果。 |
+| `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass，在 Android 13 及更高版本绘制外观一致的玻璃材质。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。加上 `interactive`（Rust 为 `GlassEffect::Regular.interactive()`）时，玻璃在 iOS 26、macOS 27、Android 13 及更高版本上响应按压，并按玻璃形状裁剪内容；其他系统上与普通材质相同。配合 `backdropFilter`，可在更早的系统及其他平台上显示模糊效果。 |
 | `mixBlendMode` | `"normal" \| "multiply" \| "screen" \| "overlay" \| "darken" \| "lighten" \| "color-dodge" \| "color-burn" \| "hard-light" \| "soft-light" \| "difference" \| "exclusion" \| "hue" \| "saturation" \| "color" \| "luminosity" \| "plus-darker" \| "plus-lighter"` | `.mix_blend_mode(mode)` | 视图与背后内容的混合方式。 |
 
 > [!WARNING]
@@ -420,7 +420,7 @@ view()
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
 | `cursor` | `"auto" \| "default" \| "pointer" \| "text" \| "grab" \| "grabbing" \| "not-allowed" \| ...`（所有 CSS 光标关键字及 `"none"`） | `.cursor(Cursor)`、`.cursor_pointer()` | 指针悬停在视图上时的形状，适用于指针设备（iPad 触控板、Mac Catalyst、桌面）。每个 resize 关键字都保留 CSS 中的形状（`col-resize` 对应 `Cursor::ColResize`，`ew-resize` 对应 `Cursor::EwResize`，`n-resize` 对应 `Cursor::NResize`，以此类推）：`col-resize` / `row-resize` 是分隔条两侧带竖线的箭头，`ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` 是双向箭头，`n-resize` … `sw-resize` 是单向箭头。web、Linux 和 macOS 15+ 的 AppKit 显示各自形状（macOS 14 退回带竖线、单向或张开手形的光标）；GPUI 的斜向显示为双向箭头；Windows 和 Android 显示对应轴的双向箭头。iPad 和 Mac Catalyst 使用 UIKit 指针效果。 |
-| `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | 视图及其中的视图接收哪些触摸（`pointer-events-none`、`pointer-events-auto`）。`"none"`：都不接收，其中的视图也不接收，除非某个视图设置了 `"auto"`，与 CSS 一样会继承。`"box-none"`：视图本身不接收，其中的视图照常接收；`"box-only"`：视图本身接收，其中的视图都不接收（两者都来自 React Native，只作用于该视图）。默认为 `"auto"`。见 [触摸与手势](../docs/touch-and-gestures.md#pointerevents)。 |
+| `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | 视图及其中的视图接收哪些触摸（`pointer-events-none`、`pointer-events-auto`、`pointer-events-box-none`）。`"none"`：都不接收，其中的视图也不接收，除非某个视图设置了 `"auto"`，与 CSS 一样会继承。`"box-none"`：视图本身不接收，其中的视图照常接收；`"box-only"`：视图本身接收，其中的视图都不接收（两者都来自 React Native，只作用于该视图）。默认为 `"auto"`。见 [触摸与手势](../docs/touch-and-gestures.md#pointerevents)。 |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`、`.select_none()` | `<Text>` 能否被选择和复制：`"text"`（`select-text`）可以，`"none"`（`select-none`）不可以；设在视图上时，作用于其中未自行设置的文本。`"auto"`（`select-auto`）为默认值，交给外层视图决定，没有则由平台决定。见 [text](../elements/text.md)。 |
 
 ### SVG 绘制
@@ -477,7 +477,7 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 |---|---|---|---|
 | `textDecorationLine` | `"none" \| "underline" \| "line-through" \| "underline line-through"` | `.underline()`、`.line_through()`、`.no_underline()` | 与文字一起绘制的线。 |
 | `textDecorationColor` | `ColorValue` | `.text_decoration_color(c)` | 线的颜色（默认为文字颜色）。 |
-| `textDecorationStyle` | `"solid" \| "double" \| "dotted" \| "dashed" \| "wavy"` | `.text_decoration_solid()`、`_double()`、`_dotted()`、`_dashed()`、`_wavy()` | 线型。 |
+| `textDecorationStyle` | `"solid" \| "double" \| "dotted" \| "dashed" \| "wavy"` | `.text_decoration_solid()`、`_double()`、`_dotted()`、`_dashed()`、`_wavy()` | 线型。虚线两端都是完整的一段，段间距按线长均匀分配，与浏览器一致。 |
 | `textDecorationThickness` | `number \| "auto" \| "from-font"` | `.text_decoration_thickness(t)` | 线的粗细。 |
 | `textUnderlineOffset` | `number \| "auto"` | `.underline_offset(o)` | 下划线与基线的距离。 |
 
@@ -489,7 +489,7 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 |---|---|---|---|
 | `placeholderColor` | `ColorValue` | 输入框的 `.placeholder_color(c)` | `<Input>` 占位文字的颜色（`placeholder:text-*`）。 |
 | `textAlignVertical` | `"auto" \| "top" \| "center" \| "bottom"` | | 文字比盒子矮时的位置（设置了高度的 `<Text>`）。 |
-| `selectionColor` | `ColorValue` | 输入框或文本的 `.selection_color(c)` | `<Input>` 或可选 `<Text>` 的选区高亮和选择柄（`selection:bg-*`）；默认为平台的强调色。在 iOS 上也是输入框光标的颜色，除非设置了 `caretColor`（UIKit 用同一种颜色绘制两者）。 |
+| `selectionColor` | `ColorValue` | 输入框或文本的 `.selection_color(c)` | `<Input>` 或可选 `<Text>` 的选区高亮和选择柄（`selection:bg-*`）；默认为平台的强调色。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮（`selection:bg-primary/20`）。选择柄用去掉透明度后的不透明色；全透明的颜色连同高亮一起隐藏选择柄。iOS 上输入框和单段可选文本的高亮由 UIKit 从这个不透明色（视图的 tint）推导。在 iOS 上也是输入框光标的颜色，除非设置了 `caretColor`（UIKit 用同一种颜色绘制两者）。 |
 | `caretColor` | `ColorValue` | 输入框的 `.caret_color(c)` | `<Input>` 的光标（`caret-*`）；不设置时用平台默认。 |
 
 ### 文字阴影

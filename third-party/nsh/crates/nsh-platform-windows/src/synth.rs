@@ -130,6 +130,11 @@ pub(crate) fn type_text(surface: &Rc<Surface>, text: &str) {
         UI::WindowsAndMessaging::{PostMessageW, WM_CHAR},
     };
     let Some(hwnd) = focused_child(surface) else {
+        if crate::text_input::focused_in(surface, surface.input_root().id()).is_none()
+            && text.chars().any(|c| !c.is_control() && c != ' ')
+        {
+            crate::keyboard::focus_text_target(surface);
+        }
         crate::text_input::char_input(surface, text);
         return;
     };
@@ -179,6 +184,8 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
         return;
     }
     for down in [true, false] {
+        let window = surface.input_root().id();
+        let was_input = crate::text_input::focused_in(surface, window).is_some();
         let handled = crate::input::key(
             surface,
             KeyEvent {
@@ -193,9 +200,13 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
                 time: None,
             },
         );
-        // Unhandled printable keys type their character, as
-        // `TranslateMessage` would.
-        if down && !handled && !modifiers.ctrl && !modifiers.alt {
+        let moved_to_input = !was_input
+            && !matches!(vk, 0x09 | 0x0D | 0x20)
+            && crate::text_input::focused_in(surface, window).is_some();
+        // Unhandled printable keys, and typing keys that `captureKeys="text"`
+        // moved into an input, type their character as `TranslateMessage`
+        // would.
+        if down && (!handled || moved_to_input) && !modifiers.ctrl && !modifiers.alt {
             let ch = match vk {
                 0x20 => Some(' '),
                 0x0D => Some('\r'),

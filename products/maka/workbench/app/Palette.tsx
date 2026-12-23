@@ -18,7 +18,7 @@
  */
 
 import { tr } from './locale';
-import { cleanup, computed, effect, platform, signal, Text, View, List } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, untracked, View, List } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ListRef, ViewStyle } from 'nsh';
 import { keymap } from 'nsh';
@@ -58,6 +58,14 @@ export function Palette(props: {
       gap: 12,
       borderRadius: radius(8),
     }) satisfies ViewStyle;
+  const open = signal(true);
+  const dismiss = () => {
+    if (platform.idiom === 'terminal') {
+      props.close(props.instance);
+      return;
+    }
+    if (untracked(open)) open.set(false);
+  };
   const searchFocused = signal(false);
   effect(() => {
     if (!searchFocused()) return;
@@ -66,12 +74,12 @@ export function Palette(props: {
     cleanup(keymap.bind('enter', activate, { when: 'always' }));
     // One Escape closes the palette, as its close button says; a
     // text field alone would only lose the focus.
-    cleanup(keymap.bind('escape', () => props.close(props.instance), { when: 'always' }));
+    cleanup(keymap.bind('escape', dismiss, { when: 'always' }));
   });
   const matches = computed(() => {
     const needle = query().toLowerCase().trim();
     return props.commands.filter((entry) =>
-      `${entry.title} ${entry.detail ?? ''}`.toLowerCase().includes(needle),
+      `${entry.title} ${entry.detail ?? ''} /${entry.trigger ?? ''}`.toLowerCase().includes(needle),
     );
   });
   const index = () => Math.min(selected(), Math.max(0, matches().length - 1));
@@ -84,15 +92,18 @@ export function Palette(props: {
     list?.scrollToIndex({ index: next, animated: false, viewPosition: delta > 0 ? 1 : 0 });
   };
   const activate = () => {
+    if (!untracked(open)) return;
     const entry = matches()[index()];
     if (!entry) return;
     entry.run();
   };
   return (
     <ModalDialog
+      open={open()}
       size="form"
       launcher
-      onCancel={() => props.close(props.instance)}
+      onCancel={dismiss}
+      onClose={() => props.close(props.instance)}
       style={{ maxWidth: 640, flexShrink: 1, padding: 4, gap: 0 }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8 }}>

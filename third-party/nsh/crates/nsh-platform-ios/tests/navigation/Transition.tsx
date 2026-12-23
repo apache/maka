@@ -1,6 +1,7 @@
 // Page transition events on UIKit (`Transition.test.tsx`): a list page with
 // a 48×48 shared element and pages that open with each animation, logging
-// what they hear. The root page logs too: a pop must not reach it.
+// what they hear, `onDismiss` (a pop by the user) included. The root page
+// logs too: a pop must not reach it.
 import { mount, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
@@ -84,7 +85,8 @@ function App() {
                 endedAfter.set(Date.now() - started);
                 hear(detail, "end", e.closing);
               }}
-              onGestureCancel={(e) => hear(detail, "cancel", e.closing)}>
+              onGestureCancel={(e) => hear(detail, "cancel", e.closing)}
+              onDismiss={() => detail.update((l) => [...l, "dismiss"])}>
               <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
                 <View sharedElement={`photo-${route}`} sharedTransition={hero}
                   style={{ width: "100%", height: 320, backgroundColor: "#4f7cff" }} />

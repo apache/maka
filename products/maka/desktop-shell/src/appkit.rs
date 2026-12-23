@@ -30,7 +30,7 @@ use crate::{
     shell::{APP_ID, MIN_SIZE, Requests, SIZE, Shell, TITLE},
 };
 use maka_workbench::{
-    bindings::SystemPermissionWindow,
+    bindings::{StartupLinks, SystemPermissionWindow},
     reload::{Request, UiReload},
 };
 use nsh_engine::JsonValue;
@@ -81,13 +81,15 @@ fn run_deferred(
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
     let (quit, mut quitting) = watch::channel(false);
-    let (startup_config, startup_host, view_ready_rx) =
+    let (mut startup_config, startup_host, view_ready_rx) =
         crate::startup_progress::build_startup_config(
             &root_path,
             started,
             runtime.handle().clone(),
             shell.exit_sender(),
         );
+    crate::shell::enable_links(&mut startup_config);
+    let startup_links = StartupLinks::capture(&mut startup_config);
     let events = shell.events.clone();
     let flags_changed =
         block2::RcBlock::new(move |event: std::ptr::NonNull<objc2_app_kit::NSEvent>| {
@@ -173,7 +175,8 @@ fn run_deferred(
             epoch,
             config,
         } = first;
-        let config = shell.attach(config);
+        let mut config = shell.attach(config);
+        config.context = config.context.with(startup_links);
         let reload_config = config.clone();
         let permission_storage = permissions::ParentStorage::from(&config);
         with_running_view(move |view| {

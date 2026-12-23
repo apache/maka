@@ -77,18 +77,40 @@ impl Processes {
         )
         .await?;
         let workspace = captured.workspace;
-        let (command, source, pty) = tokio::task::spawn_blocking(move || match input.command {
-            Some(source) => captured
-                .executor
-                .command_pipes(&source)
-                .map(|command| (command, source, false)),
-            None => captured
-                .executor
-                .interactive_pty()
-                .map(|(source, command)| (command, source, true)),
-        })
-        .await
-        .map_err(failed)??;
+        let requested_cwd = input.cwd;
+        let (command, source, pty, launch_cwd) =
+            tokio::task::spawn_blocking(move || match input.command {
+                Some(source) => {
+                    let cwd = captured.executor.cwd().to_string_lossy().into_owned();
+                    captured
+                        .executor
+                        .command_pipes(&source)
+                        .map(|command| (command, source, false, cwd))
+                }
+                None => {
+                    let base = captured.executor.cwd().to_path_buf();
+                    let requested = requested_cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| resolve_requested_cwd(raw, &base));
+                    if let Some(candidate) = requested
+                        && let Ok((canonical, source, command)) =
+                            captured.executor.interactive_pty_in(&candidate)
+                    {
+                        let cwd_str = canonical.to_string_lossy().into_owned();
+                        Ok((command, source, true, cwd_str))
+                    } else {
+                        let cwd_str = base.to_string_lossy().into_owned();
+                        captured
+                            .executor
+                            .interactive_pty()
+                            .map(|(source, command)| (command, source, true, cwd_str))
+                    }
+                }
+            })
+            .await
+            .map_err(failed)??;
         let current = self
             .terminal_session(&input.session_id, true, context)
             .await?
@@ -127,7 +149,7 @@ impl Processes {
                 basis: configuration.permission_basis(),
                 sandbox,
             },
-            cwd: configuration.workspace.path,
+            cwd: launch_cwd,
             command: source,
             started_at: at,
             updated_at: at,
@@ -175,5 +197,57 @@ impl Processes {
             record
         };
         snapshot((*record).clone())
+    }
+}
+
+fn resolve_requested_cwd(raw: &str, base: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    let normalized = normalize_windows_shell_cwd(raw);
+    #[cfg(windows)]
+    let raw = normalized.as_deref().unwrap_or(raw);
+
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_shell_cwd(raw: &str) -> Option<String> {
+    // MSYS2 / Git Bash emits POSIX-style drive paths like `/c/Users/dev/repo` or `/c`
+    // in OSC 7. Translate them to native Windows drive paths when running on a Windows Host.
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && (bytes.len() == 2 || bytes[2] == b'/')
+    {
+        let drive = (bytes[1] as char).to_ascii_uppercase();
+        let rest = raw.get(3..).unwrap_or("");
+        let mut out = format!("{drive}:\\");
+        if !rest.is_empty() {
+            out.push_str(&rest.replace('/', "\\"));
+        }
+        return Some(out);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_msys_drive_paths_for_windows_hosts() {
+        assert_eq!(
+            normalize_windows_shell_cwd("/c/Users/dev/maka").as_deref(),
+            Some("C:\\Users\\dev\\maka")
+        );
+        assert_eq!(normalize_windows_shell_cwd("/d").as_deref(), Some("D:\\"));
+        assert_eq!(normalize_windows_shell_cwd("/d/").as_deref(), Some("D:\\"));
+        assert_eq!(normalize_windows_shell_cwd("/tmp/maka"), None);
+        assert_eq!(normalize_windows_shell_cwd("C:\\Users\\dev\\maka"), None);
     }
 }

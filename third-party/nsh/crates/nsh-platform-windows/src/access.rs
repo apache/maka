@@ -70,6 +70,37 @@ pub(crate) struct Applied {
     spec: Option<Box<Spec>>,
     /// The text a text view's name was taken from.
     text: Option<Arc<AttributedText>>,
+    /// The document, its UTF-16 length, and selection an editor's keyboard sink stood for.
+    editor: Option<(Arc<str>, u32, (u32, u32))>,
+}
+
+/// Whether `s` is an editor's keyboard sink ([`editor_text`]), without
+/// reading its text.
+pub(crate) fn is_editor_sink(s: &ViewState) -> bool {
+    s.props
+        .accessibility
+        .value
+        .as_ref()
+        .is_some_and(|v| v.text_selection.is_some())
+}
+
+/// The unclamped document text and selection (UTF-16 offsets) an editor's
+/// keyboard sink stands for, without scanning the string to count UTF-16 units.
+pub(crate) fn editor_raw_text(s: &ViewState) -> Option<(Arc<str>, (u32, u32))> {
+    let v = s.props.accessibility.value.as_ref()?;
+    let sel = v.text_selection?;
+    let text = v.text.clone().unwrap_or_else(|| Arc::from(""));
+    Some((text, sel))
+}
+
+/// The document text and selection (UTF-16 offsets) an editor's keyboard
+/// sink stands for (`AccessibilityValue::text_selection`, nsh#5292): the
+/// sink's own text is the keyboard's context, so UI Automation reads the
+/// document instead, through the sink's Text and Value patterns.
+pub(crate) fn editor_text(s: &ViewState) -> Option<(Arc<str>, (u32, u32))> {
+    let (text, (a, b)) = editor_raw_text(s)?;
+    let len = text.encode_utf16().count() as u32;
+    Some((text, (a.min(len), b.min(len))))
 }
 
 /// The text, the access and the kind of password of an input, for the
@@ -351,6 +382,24 @@ pub(crate) fn toggled(a: &Accessibility) -> Option<Checked> {
     a.state.checked.or(a.state.pressed)
 }
 
+/// The toggle state of an element of type `control`: none for a radio
+/// button, which UI Automation's RadioButton type reports through
+/// SelectionItem alone (its `checked` is [`is_selected`]).
+pub(crate) fn toggled_as(a: &Accessibility, control: Option<Control>) -> Option<Checked> {
+    if control == Some(Control::RadioButton) {
+        None
+    } else {
+        toggled(a)
+    }
+}
+
+/// Whether an element of type `control` is selected: its `selected`
+/// state, or a radio button's `checked`.
+pub(crate) fn is_selected(a: &Accessibility, control: Option<Control>) -> bool {
+    a.state.selected
+        || (control == Some(Control::RadioButton) && a.state.checked == Some(Checked::True))
+}
+
 /// How the view of `s` takes part in the tree (its own state only).
 pub(crate) fn part(s: &ViewState) -> Part {
     let a = &s.props.accessibility;
@@ -530,6 +579,8 @@ pub(crate) fn help_of(a: &Accessibility, control: Option<Control>) -> Option<Str
     let value_text = a
         .value
         .as_ref()
+        // An editor's document is its text, not help.
+        .filter(|v| v.text_selection.is_none())
         .and_then(|v| v.text.as_deref())
         .filter(|_| !ranged);
     match (value_text, a.hint.as_deref()) {
@@ -568,8 +619,8 @@ fn spec_of(s: &ViewState) -> Spec {
         help: help_of(a, control),
         description: a.description.clone(),
         disabled: a.state.disabled,
-        selected: a.state.selected,
-        checked: toggled(a),
+        selected: is_selected(a, control),
+        checked: toggled_as(a, control),
         expanded: a.state.expanded,
         busy: a.state.busy,
         invalid: a.state.invalid,
@@ -628,8 +679,8 @@ struct Pending {
 thread_local! {
     static PENDING: RefCell<Pending> = RefCell::default();
     /// The element given the accessibility focus (`AccessibilityFocus`,
-    /// UIA's `SetFocus`), by surface key.
-    static FOCUS: RefCell<FxHashMap<u64, NodeId>> = RefCell::default();
+    /// UIA's `SetFocus`), by `(surface key, window root id)`.
+    static FOCUS: RefCell<FxHashMap<(u64, NodeId), NodeId>> = RefCell::default();
 }
 
 /// True when an assistive technology listens to UIA events.
@@ -671,6 +722,7 @@ pub(crate) fn prepare(batch: &MountBatch) {
 
 /// A batch was applied: raises the events for what it changed.
 pub(crate) fn batch_applied(surface: &Rc<Surface>) {
+    uia::clear_sibling_cache();
     let (structure, mut dirty) = PENDING.with_borrow_mut(|p| {
         if !p.listening {
             return (false, Vec::new());
@@ -697,9 +749,29 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
 /// Compares what `view` exposes with what it exposed last and raises the
 /// changes; true when the tree's structure changed.
 fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
-    let (spec, old, text_changed, text) = {
+    let (editor, rest) = {
         let mut s = view.state_mut();
         let s = &mut *s;
+        let doc = editor_raw_text(s).map(|(text, (a, b))| {
+            let len = match &s.access.editor {
+                Some((was, was_len, _)) if Arc::ptr_eq(was, &text) => *was_len,
+                _ => text.encode_utf16().count() as u32,
+            };
+            (text, len, (a.min(len), b.min(len)))
+        });
+        let editor = match (&s.access.editor, &doc) {
+            (Some((was_text, _, was_sel)), Some((now_text, _, now_sel))) => {
+                let text_changed = !Arc::ptr_eq(was_text, now_text) && was_text != now_text;
+                let sel_changed = was_sel != now_sel;
+                if text_changed || sel_changed {
+                    Some(((now_text.clone(), *now_sel), text_changed, sel_changed))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        s.access.editor = doc;
         let spec = spec_of(s);
         let mut text_changed = false;
         let mut text = None;
@@ -714,10 +786,24 @@ fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
             }
         }
         if s.access.spec.as_deref() == Some(&spec) && !text_changed {
-            return false;
+            (editor, None)
+        } else {
+            let old = s.access.spec.replace(Box::new(spec.clone()));
+            (editor, Some((spec, old, text_changed, text)))
         }
-        let old = s.access.spec.replace(Box::new(spec.clone()));
-        (spec, old, text_changed, text)
+    };
+    // An editor's document or selection moved: the sink's Text pattern
+    // reads them, so it reports the change (the sink's own edits do not).
+    if let Some(((doc, _), text, selection)) = editor {
+        if text {
+            uia::field_text_changed(surface, view, &doc);
+        }
+        if selection || text {
+            uia::field_selection_changed(surface, view);
+        }
+    }
+    let Some((spec, old, text_changed, text)) = rest else {
+        return false;
     };
     let Some(old) = old else {
         return false;
@@ -869,16 +955,24 @@ pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView) {
         _ => return,
     };
     let id = element.id();
-    FOCUS.with_borrow_mut(|f| f.insert(surface.key(), id));
+    let window = crate::app_window::window_of(surface, &element);
+    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), id));
     if clients_listening() {
         uia::focus_changed(surface, &element);
     }
 }
 
-/// The keyboard focus moved to `view` (a text field): tells assistive
-/// technologies. Called by the modules that move it.
+/// Clears any explicit accessibility focus recorded for `window` without
+/// raising a UIA focus event (used when restoring focus in an inactive window).
+pub(crate) fn clear_focus(surface: &Surface, window: NodeId) {
+    FOCUS.with_borrow_mut(|f| f.remove(&(surface.key(), window)));
+}
+
+/// The keyboard focus moved to `view` (a text field or custom control): tells
+/// assistive technologies. Called by the modules that move it.
 pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
-    FOCUS.with_borrow_mut(|f| f.remove(&surface.key()));
+    let window = crate::app_window::window_of(surface, view);
+    FOCUS.with_borrow_mut(|f| f.remove(&(surface.key(), window)));
     if clients_listening()
         && let Ok(Some(element)) = exposed(view)
     {
@@ -886,22 +980,53 @@ pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// The element with the accessibility focus.
-pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
-    if let Some(field) = crate::text_input::focused(surface) {
+/// The element with the accessibility focus in `window` (`ROOT_ID` for the
+/// main window, or an app window's root id).
+pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
+    if let Some(field) = crate::text_input::focused_in(surface, window) {
         return Some(field);
     }
     // A focusable custom view with the keyboard focus is the focused
     // element too, in its own window.
+    if let Some(view) = crate::keyboard::focused_in(surface, window) {
+        return Some(view);
+    }
+    let id = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).copied())?;
+    let view = surface.view(id)?;
+    let element = match exposed(&view) {
+        Ok(Some(e)) => e,
+        _ => return None,
+    };
+    (crate::app_window::window_of(surface, &element) == window).then_some(element)
+}
+
+/// The element with the accessibility focus (the input window's first, else
+/// any window's).
+#[cfg(feature = "dev")]
+pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
+    if let Some(view) = focused_in(surface, surface.input_root().id()) {
+        return Some(view);
+    }
+    if let Some(field) = crate::text_input::focused(surface) {
+        return Some(field);
+    }
     if let Some(view) = crate::keyboard::focused_any(surface) {
         return Some(view);
     }
-    let id = FOCUS.with_borrow(|f| f.get(&surface.key()).copied())?;
-    let view = surface.view(id)?;
-    match exposed(&view) {
-        Ok(Some(e)) => Some(e),
-        _ => None,
+    let ids: Vec<NodeId> = FOCUS.with_borrow(|f| {
+        f.iter()
+            .filter(|((k, _), _)| *k == surface.key())
+            .map(|(_, &id)| id)
+            .collect()
+    });
+    for id in ids {
+        if let Some(view) = surface.view(id)
+            && let Ok(Some(element)) = exposed(&view)
+        {
+            return Some(element);
+        }
     }
+    None
 }
 
 /// Has assistive technologies read `text` (`announce`).
@@ -1331,6 +1456,57 @@ mod tests {
         assert_eq!(name_of(&find(&all, 4)).as_deref(), Some("Heading"));
         // Plain containers have no name.
         assert_eq!(name_of(&find(&all, 2)), None);
+    }
+
+    #[test]
+    fn editor_sink_reads_its_document() {
+        let sink = Accessibility {
+            role: Role::Textbox,
+            hint: Some("Notes".into()),
+            value: Some(AccessibilityValue {
+                text: Some("héllo world".into()),
+                text_selection: Some((6, 99)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // The document is the text, not help.
+        assert_eq!(
+            help_of(&sink, Some(Control::Edit)).as_deref(),
+            Some("Notes")
+        );
+        let view = view(1, ViewKind::Input, Accessibility::default());
+        assert_eq!(editor_text(&view.state()), None);
+        view.state_mut().props.accessibility = sink;
+        // The selection is clamped to the text (UTF-16 offsets).
+        assert_eq!(
+            editor_text(&view.state()),
+            Some((Arc::from("héllo world"), (6, 11)))
+        );
+    }
+
+    #[test]
+    fn editor_sink_exposes_unicode_document_without_help_text() {
+        let sink = Accessibility {
+            role: Role::Textbox,
+            hint: Some("Code".into()),
+            value: Some(AccessibilityValue {
+                text: Some("aé中😀z".into()),
+                text_selection: Some((2, 5)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(help_of(&sink, Some(Control::Edit)).as_deref(), Some("Code"));
+        let view = view(2, ViewKind::Input, Accessibility::default());
+        assert!(!is_editor_sink(&view.state()));
+        assert_eq!(editor_text(&view.state()), None);
+        view.state_mut().props.accessibility = sink;
+        assert!(is_editor_sink(&view.state()));
+        assert_eq!(
+            editor_text(&view.state()),
+            Some((Arc::from("aé中😀z"), (2, 5)))
+        );
     }
 
     #[test]

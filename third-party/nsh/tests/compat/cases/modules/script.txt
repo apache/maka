@@ -120,7 +120,11 @@ tap id:pick-files
 expect Files refused: rejected RangeError
 expect Size refused: rejected RangeError
 expect Files: pending
+tap id:pick-folder
+expect Folder refused: rejected ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
+expect Folder: rejected ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
 covers [nsh] Picker
+covers [nsh/desktop] FileDialog
 # mod-app-settings
 tap id:case-mod-app-settings
 # no settings page of the app's own there: AppSettings.available() resolves
@@ -158,6 +162,14 @@ expect Closed: undefined
 expect Refused: RangeError RangeError
 expect Shown: false false
 covers [nsh] Notifications
+# mod-media-session
+tap id:case-mod-media-session
+expect Initial: null none
+expect Session: idle
+tap id:session
+expect Session: Blue Train/John Coltrane/Blue Train playing | Naima/-/- paused | null none
+expect Refused: TypeError TypeError TypeError TypeError
+covers [nsh] MediaSession
 # mod-app-info
 tap id:case-mod-app-info
 # `nsh build --release` of an app whose nsh.json has a version and build:
@@ -193,11 +205,11 @@ expect Update: null
 expect Runtime update: null
 expect Check: null
 expect Download: rejected
-expect Restart: rejected
-expect Install on quit: rejected
+expect Restart: Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
+expect Install on quit: Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
 expect Prompt: resolved
 expect Download update: rejected
-expect Install and restart: rejected
+expect Install and restart: Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
 expect Extensions: 0
 expect Extension: null
 expect Download extension: rejected

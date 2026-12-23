@@ -19,7 +19,7 @@
 
 import { Text, View } from 'nsh';
 import type { JSX } from 'nsh';
-import { SkillInput } from './SkillInput';
+import { RichInput } from './RichInput';
 import { MarkdownBody } from './MarkdownBody';
 import { SourceText } from './SourceText';
 import type { Row } from './history';
@@ -74,7 +74,7 @@ export function SkillMessage(props: {
                 key={(group) => group.offset}
               >
                 {(group) => (
-                  <SkillInput
+                  <RichInput
                     accessibilityLabel={group().text}
                     value={group().text}
                     readonly

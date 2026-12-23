@@ -50,7 +50,7 @@ mod manifest;
 mod resolve;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -58,8 +58,9 @@ use std::{
 
 use anyhow::{Context as _, bail};
 pub(crate) use cargo_toml::relative;
-pub(crate) use dep::Added;
-use dep::{Dep, Origin};
+use dep::Dep;
+pub(crate) use dep::{Added, Origin, Ref};
+pub(crate) use fetch::{Candidate, Fetch, Net, Unpublished, git};
 use nsh_core::platform::Os;
 use resolve::{Lock, Locked, Resolved};
 
@@ -89,7 +90,7 @@ fn notice(verb: &str, what: impl std::fmt::Display) {
 }
 
 /// Where nshm are installed.
-fn root() -> anyhow::Result<PathBuf> {
+pub(crate) fn root() -> anyhow::Result<PathBuf> {
     nsh_bundler::nshm::installed_dir().context("no home directory to install nshm in: set NSH_HOME")
 }
 
@@ -191,6 +192,101 @@ pub(crate) fn left_out(entry: &Path, target: Option<Os>) -> anyhow::Result<Vec<S
         .filter(|p| p.module.is_some() && !linked.contains(&p.name))
         .map(|p| p.name.clone())
         .collect())
+}
+
+/// A Rust nshm the lock of an app pins ([`locked_rust`]), or one its
+/// crates link through Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockedRust {
+    /// Its package (crate) name.
+    pub name: String,
+    /// The version the lock pins.
+    pub version: String,
+    /// Where it comes from as the lock says (`crates.io`, `git+<url>`);
+    /// `None` for a local directory, or for an nshm the app's crates link
+    /// through Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`]).
+    pub source: Option<String>,
+    /// Its `#[native_module]` specifier; its submodules are under it.
+    pub module: String,
+    /// The directory of the crate the app builds against: its installed
+    /// copy, a local nshm's directory, or the crate Cargo resolved; `None`
+    /// when not known (an installed copy without a home to find it in).
+    pub dir: Option<PathBuf>,
+    /// The commit the lock pins of an nshm from Git.
+    pub commit: Option<String>,
+}
+
+/// The Rust nshm the lock of the app in `dir` pins, by name: what a
+/// package built from the app may call into. Nothing without an
+/// `nsh.json`.
+pub(crate) fn locked_rust(dir: &Path) -> anyhow::Result<Vec<LockedRust>> {
+    if nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+        .is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let installed = nsh_bundler::nshm::installed_dir();
+    Ok(Lock::read(dir)?
+        .packages
+        .into_iter()
+        .filter_map(|p| {
+            let source_dir = match (&p.path, &p.dir) {
+                (Some(path), _) => Some(dir.join(path)),
+                (None, Some(at)) => installed.as_ref().map(|root| root.join(at)),
+                (None, None) => None,
+            };
+            Some(LockedRust {
+                module: p.module?,
+                name: p.name,
+                version: p.version,
+                source: p.source,
+                dir: source_dir,
+                commit: p.commit,
+            })
+        })
+        .collect())
+}
+
+/// The version requirements the `nsh.json` of the app in `dir` puts on the
+/// nshm it lists, by name: those that have one (`"^1.2"`, not `"*"`).
+pub(crate) fn required_versions(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let Some(text) = nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let config: serde_json::Value = serde_json::from_str(&text).context("nsh.json is not JSON")?;
+    Ok(dep::read_all(&config)?
+        .into_iter()
+        .filter_map(|d| Some((d.name, d.req?)))
+        .collect())
+}
+
+/// The tag of the version of `n`, an nshm from Git, when the lock pins
+/// another commit than that tag's: hosts report both as the one version,
+/// so a package's requirement cannot tell them apart. Read from the
+/// repository's clone under `root` (`~/.nsh/nshms`), offline: `None` when
+/// it has no such tag, or no clone.
+pub(crate) fn untagged_commit(root: &Path, n: &LockedRust) -> Option<String> {
+    let Ok(Origin::Git { url, .. }) = Origin::from_lock(n.source.as_deref(), None) else {
+        return None;
+    };
+    let commit = n.commit.as_deref()?;
+    let repo = root.join(".git").join(fetch::repo_dir(&url));
+    if !repo.is_dir() {
+        return None;
+    }
+    for tag in [format!("v{}", n.version), n.version.clone()] {
+        let reference = format!("refs/tags/{tag}^{{commit}}");
+        if let Ok(tagged) = fetch::git(
+            Some(&repo),
+            &["rev-parse", "--verify", "--quiet", &reference],
+        ) {
+            return (tagged != commit).then_some(tag);
+        }
+    }
+    None
 }
 
 /// Refuses `"targets"` on an entry whose nshm has no Rust: its TSX is in
@@ -673,7 +769,8 @@ pub(crate) fn remove(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
 }
 
 /// `nsh update`: raises the app's own crates' requirements on nsh's crates
-/// to this nsh ([`raise_own_crates`], when no `names` are given), then the
+/// to this nsh and moves their Git pins to it ([`raise_own_crates`],
+/// [`pin_own_crates_to_this_nsh`], when no `names` are given), then the
 /// requirements in `nsh.json` of nsh's own
 /// nshm ([`rust_app::OWN_NSHM`], which come with nsh, so only this nsh's
 /// version can be taken) to this nsh's version (`"^0.8"` for nsh 0.8.x) when
@@ -681,14 +778,17 @@ pub(crate) fn remove(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
 /// empty). `nsh.json` is restored when that fails.
 pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     let app = App::open(cwd)?;
-    let crates_raised = if names.is_empty() {
-        raise_own_crates(&app)?
+    let (crates_raised, crates_pinned) = if names.is_empty() {
+        (raise_own_crates(&app)?, pin_own_crates_to_this_nsh(&app)?)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     // Written already, so said whatever the nshm do.
     for r in crates_raised {
         status("Raised", r);
+    }
+    for p in crates_pinned {
+        status("Pinned", p);
     }
     update_nshm(cwd, names)
 }
@@ -701,6 +801,145 @@ pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
 fn raise_own_crates(app: &App) -> anyhow::Result<Vec<String>> {
     let mut version = semver::Version::parse(rust_app::VERSION).context("nsh's own version")?;
     version.pre = semver::Prerelease::EMPTY;
+    let mut raised = Vec::new();
+    for manifest in own_manifests(app)? {
+        let text = fs::read_to_string(&manifest)?;
+        if let Some((new, changes)) =
+            cargo_toml::with_nsh_raised(&text, rust_app::NSH_CRATES, &version)
+        {
+            fs::write(&manifest, new)?;
+            let shown = shown_manifest(app, &manifest);
+            raised.extend(changes.into_iter().map(|c| format!("{c} ({shown})")));
+        }
+    }
+    Ok(raised)
+}
+
+/// `manifest` relative to the app's directory, for messages.
+fn shown_manifest(app: &App, manifest: &Path) -> String {
+    let base = dunce::canonicalize(&app.dir).unwrap_or(app.dir.clone());
+    manifest
+        .strip_prefix(&base)
+        .unwrap_or(manifest)
+        .display()
+        .to_string()
+}
+
+/// Points the app's own crates that take nsh's crates from Git at the
+/// revision this `nsh` was built from, the one it was released with
+/// (#6516): a stale `rev` or release tag in their `Cargo.toml` is rewritten
+/// ([`cargo_toml::with_nsh_rev`]), and the revision Cargo locked for a
+/// moving one (`tag = "nightly"`, a branch) is moved with
+/// `cargo update -p nsh-core --precise`, so upgrading nsh and running
+/// `nsh update` is all an app needs. What changed, as with
+/// [`raise_own_crates`]. Nothing for a build without a known revision.
+fn pin_own_crates_to_this_nsh(app: &App) -> anyhow::Result<Vec<String>> {
+    pin_own_crates_to(app, env!("NSH_GIT_SHA_FULL"))
+}
+
+/// [`pin_own_crates_to_this_nsh`] for the revision `built`, for tests.
+fn pin_own_crates_to(app: &App, built: &str) -> anyhow::Result<Vec<String>> {
+    if built == "unknown" || built.len() != 40 {
+        return Ok(Vec::new());
+    }
+    let mut version = semver::Version::parse(rust_app::VERSION).context("nsh's own version")?;
+    version.pre = semver::Prerelease::EMPTY;
+    let short = &built[..7];
+    let mut changed = Vec::new();
+    let manifests = own_manifests(app)?;
+    for manifest in &manifests {
+        let text = fs::read_to_string(manifest)?;
+        if let Some((new, changes)) =
+            cargo_toml::with_nsh_rev(&text, rust_app::NSH_CRATES, built, &version.to_string())
+        {
+            fs::write(manifest, new)?;
+            let shown = shown_manifest(app, manifest);
+            changed.extend(changes.into_iter().map(|c| format!("{c} ({shown})")));
+        }
+    }
+    // Each workspace's lock, once: a member's is its workspace root's.
+    let mut done: Vec<PathBuf> = Vec::new();
+    for manifest in &manifests {
+        let Some(dir) = manifest.parent() else {
+            continue;
+        };
+        let base = dunce::canonicalize(&app.dir).unwrap_or(app.dir.clone());
+        // Within the app: a lock above it is another project's.
+        let Some(lock) = dir
+            .ancestors()
+            .take_while(|d| d.starts_with(&base))
+            .map(|d| d.join("Cargo.lock"))
+            .find(|l| l.is_file())
+        else {
+            continue;
+        };
+        if done.contains(&lock) {
+            continue;
+        }
+        done.push(lock.clone());
+        let Some((locked, rev)) = locked_git_nsh_core(&fs::read_to_string(&lock)?) else {
+            continue;
+        };
+        if locked == built {
+            continue;
+        }
+        // A `rev` this left (a form it does not rewrite) Cargo will not move;
+        // nor a lock it cannot update (offline, a revision not pushed): the
+        // rest of the update goes on, and `nsh run` names the pin.
+        let shown = shown_manifest(app, &lock);
+        if rev.is_some_and(|rev| !built.starts_with(&rev)) {
+            crate::ui::warn(format!(
+                "{shown} pins nsh-core by `rev`; set it to `rev = \"{built}\"`"
+            ));
+            continue;
+        }
+        let output = Command::new(rust_app::cargo())
+            .args(["update", "-p", "nsh-core", "--precise", built])
+            .current_dir(dir)
+            .output()
+            .context("running cargo update")?;
+        if !output.status.success() {
+            crate::ui::warn(format!(
+                "could not move nsh-core in {shown} to this nsh's revision {short}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+            continue;
+        }
+        changed.push(format!(
+            "nsh {} -> {short} ({shown})",
+            locked.get(..7).unwrap_or(&locked)
+        ));
+    }
+    Ok(changed)
+}
+
+/// The commit `Cargo.lock` (its text `lock`) locks nsh-core at when it
+/// takes it from Git, and the `rev` the dependency pins, if any.
+fn locked_git_nsh_core(lock: &str) -> Option<(String, Option<String>)> {
+    lock.split("[[package]]").find_map(|package| {
+        let field = |key: &str| {
+            package.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix(key)
+                    .and_then(|v| v.trim_start().strip_prefix('='))
+                    .map(|v| v.trim().trim_matches('"').to_owned())
+            })
+        };
+        if field("name").as_deref() != Some("nsh-core") {
+            return None;
+        }
+        let source = field("source")?;
+        let (url, commit) = source.strip_prefix("git+")?.rsplit_once('#')?;
+        let rev = url
+            .split_once("?rev=")
+            .map(|(_, rev)| rev.split('&').next().unwrap_or(rev).to_owned());
+        Some((commit.to_owned(), rev))
+    })
+}
+
+/// The `Cargo.toml` of the app's own crates, and of the workspaces above
+/// them whose dependencies they may take (`nsh-core.workspace = true`).
+fn own_manifests(app: &App) -> anyhow::Result<Vec<PathBuf>> {
     let mut manifests: Vec<PathBuf> = Vec::new();
     let dirs: Vec<PathBuf> = app
         .own_crates()?
@@ -733,23 +972,7 @@ fn raise_own_crates(app: &App) -> anyhow::Result<Vec<String>> {
             manifests.push(root);
         }
     }
-    let mut raised = Vec::new();
-    for manifest in manifests {
-        let text = fs::read_to_string(&manifest)?;
-        if let Some((new, changes)) =
-            cargo_toml::with_nsh_raised(&text, rust_app::NSH_CRATES, &version)
-        {
-            fs::write(&manifest, new)?;
-            let base = dunce::canonicalize(&app.dir).unwrap_or(app.dir.clone());
-            let shown = manifest
-                .strip_prefix(&base)
-                .unwrap_or(&manifest)
-                .display()
-                .to_string();
-            raised.extend(changes.into_iter().map(|c| format!("{c} ({shown})")));
-        }
-    }
-    Ok(raised)
+    Ok(manifests)
 }
 
 /// The nshm part of [`update`].

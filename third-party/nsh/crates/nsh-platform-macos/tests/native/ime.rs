@@ -470,6 +470,7 @@ pub(super) fn run() {
     println!("ime: a composition is committed and reported when its input loses the focus");
     surface.stop();
     window.close();
+    content_size_after_composition(mtm);
     #[cfg(feature = "js")]
     reparenting_composing_multiline_commits_and_unfocuses(mtm);
 }
@@ -659,6 +660,159 @@ fn reparenting_composing_multiline_commits_and_unfocuses(mtm: MainThreadMarker) 
         !tv.isHidden(),
         "in-tree pad must stay unhidden after leaving the window"
     );
+    surface.stop();
+    window.close();
+}
+
+/// Auto-growing multiline inputs that report their content size, and when
+/// they compose: an app that keeps its height while candidates are chosen
+/// takes the size reported once the composition ended.
+#[component]
+fn Growing() -> impl IntoElement {
+    let field = |name: &'static str| {
+        input()
+            .test_id(name)
+            .multiline(true)
+            .w(px(100.0))
+            .on_change(move |text: &str| record(format!("{name} change {text}")))
+            .on_composition_change(move |c: &Composition| {
+                record(format!("{name} composition {} {}", c.composing, c.text));
+            })
+            .on_content_size_change(move |size: &Size<Points>| {
+                record(format!("{name} size {}", size.height.0));
+            })
+    };
+    view()
+        .flex_1()
+        .p(px(16.0))
+        .gap(px(8.0))
+        .child(field("same"))
+        .child(field("shrunk"))
+        .child(field("cancelled"))
+}
+
+/// The heights input `name` reported, in order, from the `from`th event.
+fn heights(name: &str, from: usize) -> Vec<f32> {
+    let prefix = format!("{name} size ");
+    EVENTS.lock().unwrap()[from..]
+        .iter()
+        .filter_map(|e| e.strip_prefix(&prefix).and_then(|h| h.parse().ok()))
+        .collect()
+}
+
+/// Waits for input `name` to end its composition, then for the content
+/// size it reports after that, once; returns its height.
+fn settled(name: &str) -> f32 {
+    let end = format!("{name} composition false ");
+    until(&format!("{name}'s composition end"), || {
+        EVENTS.lock().unwrap().contains(&end)
+    });
+    let after = EVENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|e| *e == end)
+        .unwrap()
+        + 1;
+    until(&format!("{name}'s size after its composition"), || {
+        !heights(name, after).is_empty()
+    });
+    // Nothing more comes.
+    pump(300);
+    let reported = heights(name, after);
+    assert_eq!(
+        reported.len(),
+        1,
+        "{name}: its committed size, once: {:?}",
+        EVENTS.lock().unwrap()
+    );
+    reported[0]
+}
+
+/// Composes pinyin that wraps a second line in input `name`, as typing it
+/// does; returns the height reported for it.
+fn compose_wrapping(window: &NSWindow, root: &NSView, name: &str) -> f32 {
+    let from = EVENTS.lock().unwrap().len();
+    let pinyin = "womenmingtianqunali";
+    for end in 1..=pinyin.len() {
+        let marked = NSString::from_str(&pinyin[..end]);
+        if end == 1 {
+            compose(window, root, name, &marked);
+        } else {
+            mark(window, &marked);
+        }
+    }
+    until(&format!("{name}'s wrapped composition"), || {
+        heights(name, from).len() >= 2
+    });
+    *heights(name, from).last().unwrap()
+}
+
+/// Commits and cancels in auto-growing inputs (#6135): the input is
+/// measured with the text committed, and the size it settles at is
+/// reported once the composition ended, even when a composition was
+/// reported at that size.
+// `AppOptions` is non-exhaustive: its fields are set after `default()`.
+#[allow(clippy::field_reassign_with_default)]
+fn content_size_after_composition(mtm: MainThreadMarker) {
+    EVENTS.lock().unwrap().clear();
+    // SAFETY: The window is created on the process main thread.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(700.0, 100.0), NSSize::new(300.0, 300.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: This scope retains the window until after it closes.
+    unsafe {
+        window.setReleasedWhenClosed(false);
+    }
+    let mut options = platform::AppOptions::default();
+    options.size = (300, 300);
+    let surface = platform::AppView::new(mtm, options);
+    window.setContentView(Some(&surface.view()));
+    surface.load(platform::App::Rust(platform::Root::of::<Growing>()));
+    window.makeKeyAndOrderFront(None);
+    let root = surface.view();
+    until("the inputs' sizes", || {
+        ["same", "shrunk", "cancelled"]
+            .iter()
+            .all(|name| !heights(name, 0).is_empty())
+    });
+    let line = heights("same", 0)[0];
+
+    // Committed as it was composed (as Return commits the letters): the
+    // same text, at the size reported while it was composed.
+    let two = compose_wrapping(&window, &root, "same");
+    assert!(two > line, "the pinyin wraps: {two} > {line}");
+    assert_eq!(
+        commit(&window, "womenmingtianqunali"),
+        "womenmingtianqunali"
+    );
+    assert_eq!(settled("same"), two);
+
+    // Committed as characters that take one line: measured as committed.
+    let wrapped = compose_wrapping(&window, &root, "shrunk");
+    assert_eq!(commit(&window, "我们"), "我们");
+    let shrunk = settled("shrunk");
+    assert!(shrunk < wrapped, "one line: {shrunk} < {wrapped}");
+
+    // Composed back to one line, then cancelled.
+    compose_wrapping(&window, &root, "cancelled");
+    let from = EVENTS.lock().unwrap().len();
+    mark(&window, &NSString::from_str("wo"));
+    until("the shorter composition", || {
+        heights("cancelled", from) == [line]
+    });
+    mark(&window, &NSString::from_str(""));
+    editor(&window).unmarkText();
+    assert_eq!(editor_text(&window), "");
+    assert_eq!(settled("cancelled"), line);
+
+    println!("ime: an auto-growing input reports its size once its composition ends");
     surface.stop();
     window.close();
 }

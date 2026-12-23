@@ -277,7 +277,7 @@ before any default, so a dead key or an input method composes there as if the in
 types characters (`å`, and the U.S. layout's dead keys such as Option+E), so it moves with them. Space, which activates
 the focused button, and other keys are not captured, and `defaultPrevented` is set on the moved key. A chat screen puts it on the view holding a
 `selectable` transcript and the message `Input`, rather than focusing the input from `onKeyDown`, which runs after
-the platform already handled the key. Linux and macOS implement it today; other platforms treat it as `"none"`
+the platform already handled the key. Linux, macOS and Windows implement it today; other platforms treat it as `"none"`
 until they do.
 Inside the top overlay that closes on Escape (a `Popover`, a `Sheet`), a focused view whose rule, or an enabled
 ancestor's within that overlay, captures `escape` takes Escape before the overlay does: an editor in a popover

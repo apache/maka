@@ -252,22 +252,28 @@ mod tests {
         assert_eq!(status_of(other, exe), LoginItemStatus::Disabled);
         // Nor one whose `Exec`, what the desktop runs, starts another
         // program or nothing, whatever its `TryExec` names.
-        let elsewhere = ours.replace("Exec=\"/opt/app/app\"", "Exec=\"/opt/other/app\" --x");
+        let elsewhere = ours.replacen("Exec=/opt/app/app", "Exec=\"/opt/other/app\" --x", 1);
         assert_ne!(elsewhere, ours);
         assert_eq!(status_of(&elsewhere, exe), LoginItemStatus::Disabled);
-        let without = ours.replace("Exec=\"/opt/app/app\"\n", "");
+        let without = ours.replacen("Exec=/opt/app/app\n", "", 1);
         assert_ne!(without, ours);
         assert_eq!(status_of(&without, exe), LoginItemStatus::Disabled);
         // Nor one whose quotes end inside a longer argument, which starts
         // `/opt/app/app-other`.
         for longer in ["Exec=\"/opt/app/app\"-other", "Exec=/opt/app/app\"-other\""] {
-            let text = ours.replace("Exec=\"/opt/app/app\"", longer);
+            let text = ours.replacen("Exec=/opt/app/app\n", &format!("{longer}\n"), 1);
+            assert_ne!(text, ours);
             assert_eq!(status_of(&text, exe), LoginItemStatus::Disabled, "{longer}");
         }
-        // Its arguments after the program, and a program written unquoted,
+        // Its arguments after the program, and a program written quoted,
         // are still this executable's.
-        let unquoted = ours.replace("Exec=\"/opt/app/app\"", "Exec=/opt/app/app --hidden");
-        assert_eq!(status_of(&unquoted, exe), LoginItemStatus::Enabled);
+        let quoted = ours.replacen("Exec=/opt/app/app\n", "Exec=\"/opt/app/app\" --hidden\n", 1);
+        assert_ne!(quoted, ours);
+        assert_eq!(
+            status_of(&quoted, exe),
+            LoginItemStatus::Enabled,
+            "{quoted}"
+        );
     }
 
     #[test]
