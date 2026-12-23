@@ -592,6 +592,16 @@ function escapeMarkdownInline(text: string, lineStart: boolean): string {
   return out;
 }
 
+function codeFence(text: string, marker: '`' | '~', minimum: number): string {
+  let length = minimum;
+  let run = 0;
+  for (const ch of text) {
+    run = ch === marker ? run + 1 : 0;
+    if (run >= length) length = run + 1;
+  }
+  return marker.repeat(length);
+}
+
 function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
   if (!Array.isArray(nodes)) return '';
   let out = '';
@@ -637,8 +647,14 @@ function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
     syncSpans(spans);
     const raw = node.text ?? '';
     if (isCode) {
-      const fence = raw.includes('`') ? '``' : '`';
-      out += `${fence}${raw}${fence}`;
+      const fence = codeFence(raw, '`', 1);
+      const pad =
+        raw.startsWith('`') ||
+        raw.endsWith('`') ||
+        (raw.startsWith(' ') && raw.endsWith(' ') && /[^ ]/.test(raw))
+          ? ' '
+          : '';
+      out += `${fence}${pad}${raw}${pad}${fence}`;
     } else {
       out += escapeMarkdownInline(raw, out.length === 0 || out.endsWith('\n'));
     }
@@ -675,7 +691,10 @@ function serializeBlock(node: RichDocNode, indent = '', inContainer = false): st
       return `${indent}${'#'.repeat(level)} ${serializeInline(node.content)}`;
     }
     case 'codeBlock': {
-      const lang = String(node.attrs?.language ?? '').trim();
+      const lang = String(node.attrs?.language ?? '')
+        .trim()
+        .split(/[\r\n]/, 1)[0]!
+        .trimEnd();
       const raw = nodeText(node);
       const indentLines = (text: string): string =>
         indent.length === 0
@@ -688,8 +707,10 @@ function serializeBlock(node: RichDocNode, indent = '', inContainer = false): st
         return `$$\n${raw.trim()}\n$$`;
       }
       const effectiveLang = lang === 'maka-math-dollar' ? 'math' : lang;
-      const fence = raw.includes('```') ? '````' : '```';
-      return `${indent}${fence}${effectiveLang}\n${indentLines(raw)}\n${indent}${fence}`;
+      const marker = effectiveLang.includes('`') ? '~' : '`';
+      const fence = codeFence(raw, marker, 3);
+      const gap = effectiveLang.startsWith(marker) ? ' ' : '';
+      return `${indent}${fence}${gap}${effectiveLang}\n${indentLines(raw)}\n${indent}${fence}`;
     }
     case 'blockquote': {
       const inner = (node.content ?? [])
