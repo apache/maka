@@ -20,11 +20,14 @@
 // The window around the workbench on a graphical desktop: the headers along
 // the top edge are its title bar, and the application menu holds the
 // workbench's commands. Terminals keep their own title and menus.
-import { cleanup, computed, effect, host, platform } from 'nsh';
+import { cleanup, computed, effect, host, platform, windowSize } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
 import { tr } from './locale';
+import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 
+export const sidebarShortcut = platform.os === 'macos' ? 'ctrl+cmd+s' : 'ctrl+alt+s';
+export const sidebarRowHeight = () => (windowSize().width < MOBILE_BREAKPOINT ? 44 : 36);
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
 /** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
@@ -48,7 +51,7 @@ export const windowTitleBarHeight = topChromeBar ? TOP_CHROME_HEIGHT : TITLE_BAR
 /** Minimum content size matching desktop-shell's `MIN_SIZE` (narrowest layout the sidebar folds for). */
 export const WINDOW_MIN_SIZE = { width: 640, height: 480 } as const;
 /** How far the desktop's content panel sits from the window's top, right and bottom edges. */
-export const PANEL_INSET = 8;
+export const PANEL_INSET = CARD_GAP;
 /** Default top offset for the floating Toaster, clear of the top chrome bar and panel header/tabs. */
 export const TOASTER_TOP = topChromeBar
   ? TOP_CHROME_HEIGHT + PANEL_HEADER_HEIGHT + 8
@@ -307,7 +310,7 @@ export function applicationMenu(actions: MenuActions) {
               ? tr('Collapse session browser')
               : tr('Expand session browser'),
             // macOS's Show Sidebar key (Finder, Mail, Notes).
-            shortcut: mac ? 'ctrl+cmd+s' : undefined,
+            shortcut: mac ? sidebarShortcut : undefined,
             onSelect: actions.toggleSidebar,
           },
           { type: 'separator' },

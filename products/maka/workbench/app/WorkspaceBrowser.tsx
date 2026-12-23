@@ -23,7 +23,6 @@ import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } 
 import {
   Button,
   radius,
-  SidebarTitleRow,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -35,7 +34,7 @@ import { InlineCallout, RegionEmptyError } from './Feedback';
 import { appUpdater } from './appUpdater';
 import { errorText, message, renderText } from './text';
 import { toast } from './toastStore';
-import { tr } from './locale';
+import { tr, isRtlLayout } from './locale';
 import {
   batch,
   cleanup,
@@ -167,7 +166,15 @@ import {
   type SessionActionTarget,
 } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
-import { inlineTitleBar, ownTitleBar, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
+import {
+  inlineTitleBar,
+  ownTitleBar,
+  sidebarRowHeight,
+  TITLE_BAR_HEIGHT,
+  topChromeBar,
+  windowDrag,
+} from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { WhatsNewSidebarCard } from './WhatsNew';
 import { ContextMenu, Menu, Popover, holdSidebarHover } from './Workbench';
@@ -268,7 +275,7 @@ const guideInset = 10;
 const nestInset = 16;
 // 16pt folderOpen icon + 8pt gap inside a project group row.
 const projectIndent = 24;
-const sidebarPadding = 12;
+const sidebarPadding = platform.idiom === 'terminal' ? 12 : 16;
 // The line runs on past a row, or bends into the last one of its family.
 function GuideLine(props: { last(): boolean; height(): number; offset?: () => number }) {
   return (
@@ -277,18 +284,18 @@ function GuideLine(props: { last(): boolean; height(): number; offset?: () => nu
         props.last()
           ? {
               position: 'absolute',
-              left: guideInset + (props.offset?.() ?? 0),
+              start: guideInset + (props.offset?.() ?? 0),
               top: 0,
               width: nestInset - guideInset,
               height: props.height() / 2,
-              borderLeftWidth: 1,
+              borderStartWidth: 1,
               borderBottomWidth: 1,
-              borderBottomLeftRadius: radius(6),
+              borderBottomStartRadius: radius(6),
               borderColor: C.muted,
             }
           : {
               position: 'absolute',
-              left: guideInset + (props.offset?.() ?? 0),
+              start: guideInset + (props.offset?.() ?? 0),
               top: 0,
               bottom: 0,
               width: 1,
@@ -408,8 +415,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     });
   };
   // Desktop rows hold one line; the terminal's also name the workspace.
-  const rowHeight = () => (compact() ? 32 : platform.idiom === 'terminal' ? 48 : 36);
-  const navigationRowHeight = () => (platform.idiom === 'terminal' && !compact() ? 40 : 32);
+  const rowHeight = () =>
+    platform.idiom === 'terminal' ? (compact() ? 32 : 48) : sidebarRowHeight();
+  const navigationRowHeight = () =>
+    platform.idiom === 'terminal' ? (compact() ? 32 : 40) : sidebarRowHeight();
   const browser = props.browsing;
   const host = useHost();
   const listDockHeight = signal<number | null>(null);
@@ -1639,11 +1648,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </View>
       </If>
       <If when={platform.idiom !== 'terminal' && titleBarRow()}>
-        <SidebarTitleRow
-          toggle={inputAction(props.collapse, props.selected())}
-          pin={props.pinSidebar}
-          hover={props.sidebarHover}
-        />
+        <View desktop={windowDrag} style={{ height: TITLE_BAR_HEIGHT, flexShrink: 0 }} />
       </If>
       <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
@@ -1680,7 +1685,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
             // its icon stays on the rows' lane.
             ...raisedControlStyle(),
-            borderRadius: radius(8),
+            borderRadius: radius(CONTROL_RADIUS),
             paddingHorizontal: 8,
             height: navigationRowHeight(),
             flexDirection: 'row',
@@ -1703,7 +1708,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           }
           disabledStyle={controlDisabledStyle}
         >
-          <Icon name="squarePen" color={C.secondary} />
+          <Icon name="squarePen" size={18} color={C.secondary} />
           <Text
             style={[
               { color: navText(), fontSize: fontSizes.body, flex: 1, minWidth: 0 },
@@ -1748,14 +1753,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             alignItems: 'center',
             paddingHorizontal: 8,
             gap: 8,
-            height: 32,
+            height: navigationRowHeight(),
             backgroundColor: platform.idiom === 'terminal' ? C.background : 'transparent',
-            borderRadius: radius(8),
+            borderRadius: radius(CONTROL_RADIUS),
           }}
           surface="subtle"
           focusStyle={platform.idiom === 'terminal' ? controlFocusStyle() : quietFocusStyle()}
         >
-          <Icon name="search" color={C.secondary} />
+          <Icon name="search" size={18} color={C.secondary} />
           <If
             when={platform.idiom === 'terminal'}
             else={
@@ -1782,6 +1787,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         <If when={showBotNav()}>
           <Button
             accessibilityLabel={tr('Baka')}
+            accessibilityState={{ current: botSelected() ? 'page' : undefined }}
             disabled={props.switching()}
             onPress={inputAction((origin: string | null) => openBotNav(origin), props.selected())}
             style={{
@@ -1796,7 +1802,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               paddingHorizontal: 8,
               paddingVertical: 8,
               alignItems: 'center',
-              borderRadius: radius(8),
+              borderRadius: radius(CONTROL_RADIUS),
             }}
             surface="subtle"
             focusStyle={
@@ -1804,7 +1810,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="baka" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
+            <Icon
+              name="baka"
+              size={18}
+              color={botSelected() ? C.text : C.secondary}
+              filled={botSelected()}
+            />
             <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Baka')}</Text>
             <If
               when={botOpenChoiceCount() > 0}
@@ -1849,7 +1860,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </Button>
           <Each of={shownBotWorkers()} key={(worker) => worker.key}>
             {(worker) => (
-              <View style={{ height: navigationRowHeight(), paddingLeft: nestInset }}>
+              <View style={{ height: navigationRowHeight(), paddingStart: nestInset }}>
                 <GuideLine
                   last={() =>
                     moreBotWorkers() === 0 && shownBotWorkers().at(-1)?.key === worker().key
@@ -1861,6 +1872,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     title: worker().title || tr('Untitled conversation'),
                   })}
                   selected={isBotWorkerSelected(worker())}
+                  accessibilityState={{
+                    current: isBotWorkerSelected(worker()) ? 'page' : undefined,
+                  }}
                   onPress={() => {
                     const current = worker();
                     if (
@@ -1883,7 +1897,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     alignItems: 'center',
                     gap: 6,
                     paddingHorizontal: 8,
-                    borderRadius: radius(8),
+                    borderRadius: radius(CONTROL_RADIUS),
                     ...(isBotWorkerSelected(worker())
                       ? selectedRowStyle()
                       : { backgroundColor: 'transparent' }),
@@ -1923,7 +1937,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             )}
           </Each>
           <If when={moreBotWorkers() > 0}>
-            <View style={{ height: navigationRowHeight(), paddingLeft: nestInset }}>
+            <View style={{ height: navigationRowHeight(), paddingStart: nestInset }}>
               <GuideLine last={() => true} height={navigationRowHeight} />
               <Button
                 accessibilityLabel={tr('{count} more in Baka', { count: moreBotWorkers() })}
@@ -1936,7 +1950,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   flex: 1,
                   justifyContent: 'center',
                   paddingHorizontal: 8,
-                  borderRadius: radius(8),
+                  borderRadius: radius(CONTROL_RADIUS),
                 }}
                 surface="subtle"
                 focusStyle={quietFocusStyle()}
@@ -1952,6 +1966,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           <Button
             accessibilityLabel={tr('Automations')}
             selected={automationsSelected()}
+            accessibilityState={{ current: automationsSelected() ? 'page' : undefined }}
             disabled={props.connectionLost()}
             onPress={openAutomationsNav}
             style={{
@@ -1966,7 +1981,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               paddingHorizontal: 8,
               paddingVertical: 8,
               alignItems: 'center',
-              borderRadius: radius(8),
+              borderRadius: radius(CONTROL_RADIUS),
             }}
             surface="subtle"
             focusStyle={
@@ -1976,6 +1991,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon
               name="activity"
+              size={18}
               color={automationsSelected() ? C.text : C.secondary}
               filled={automationsSelected()}
             />
@@ -1995,13 +2011,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               gap: 8,
               paddingHorizontal: 8,
               height: navigationRowHeight(),
-              borderRadius: radius(8),
+              borderRadius: radius(CONTROL_RADIUS),
             }}
             surface="subtle"
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="rooms" color={C.secondary} />
+            <Icon name="rooms" size={18} color={C.secondary} />
             <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
               {tr('Rooms')}
             </Text>
@@ -2023,13 +2039,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               gap: 8,
               paddingHorizontal: 8,
               height: navigationRowHeight(),
-              borderRadius: radius(8),
+              borderRadius: radius(CONTROL_RADIUS),
             }}
             selectedStyle={{ backgroundColor: C.raised }}
             focusStyle={controlFocusStyle()}
           >
             <Icon
               name="inbox"
+              size={18}
               color={browser.filter() === 'needs_you' ? C.text : C.secondary}
               filled={browser.filter() === 'needs_you'}
             />
@@ -2372,9 +2389,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           // sidebar padding so it runs there, clear of the rows' times and buttons,
           // and 2pt in from the edge, clear of the docked sidebar's resize handle.
           contentStyle={
-            platform.idiom === 'terminal' ? undefined : { paddingRight: sidebarPadding }
+            platform.idiom === 'terminal'
+              ? undefined
+              : isRtlLayout()
+                ? { paddingLeft: sidebarPadding }
+                : { paddingRight: sidebarPadding }
           }
-          scrollbarInset={platform.idiom === 'terminal' ? undefined : { right: 2 }}
+          scrollbarInset={
+            platform.idiom === 'terminal' ? undefined : isRtlLayout() ? { left: 2 } : { right: 2 }
+          }
           estimatedItemSize={rowHeight()}
           empty={() => (
             <View
@@ -2462,7 +2485,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           style={{
             flex: 1,
             minHeight: 32,
-            marginRight: platform.idiom === 'terminal' ? 0 : -sidebarPadding,
+            marginEnd: platform.idiom === 'terminal' ? 0 : -sidebarPadding,
           }}
           accessibilityLabel={choosingWorkspace() ? tr('Workspace scopes') : tr('Conversations')}
         >
@@ -2472,7 +2495,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 if (choosingWorkspace()) {
                   if (key() === 'action:add-project') {
                     return (
-                      <View style={{ flexDirection: 'row', height: 32 }}>
+                      <View style={{ flexDirection: 'row', height: navigationRowHeight() }}>
                         <Button
                           accessibilityLabel={tr('Add project')}
                           disabled={
@@ -2524,7 +2547,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           flex: 1,
                           paddingHorizontal: 8,
                           justifyContent: 'center',
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         surface="subtle"
                         focusStyle={quietFocusStyle()}
@@ -2574,15 +2597,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
-                        height: 28,
+                        height: navigationRowHeight(),
                         marginTop: key() === rowIds()[0] ? 0 : 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(CONTROL_RADIUS),
                         borderWidth: lineWidth(),
                         borderColor: unpinHovered() ? C.accent : 'transparent',
                         backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
                       }}
                     >
-                      <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
+                      <View style={{ flex: 1, minWidth: 0, paddingStart: 8 }}>
                         <Text
                           role="header"
                           style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
@@ -2603,11 +2626,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         }
                         onPress={props.addProject ? inputAction(props.addProject, null) : undefined}
                         style={{
-                          width: 32,
-                          height: 28,
+                          width: navigationRowHeight(),
+                          height: navigationRowHeight(),
                           alignItems: 'center',
                           justifyContent: 'center',
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         hoverStyle={{ backgroundColor: stateLayer('quiet') }}
                         activeStyle={{ backgroundColor: stateLayer('press') }}
@@ -2623,7 +2646,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 }
                 if (key() === 'empty:projects') {
                   return (
-                    <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+                    <View
+                      style={{
+                        height: navigationRowHeight(),
+                        justifyContent: 'center',
+                        paddingHorizontal: 8,
+                      }}
+                    >
                       <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
                         {tr('No projects yet.')}
                       </Text>
@@ -2642,15 +2671,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
-                        height: 28,
+                        height: navigationRowHeight(),
                         marginTop: key() === rowIds()[0] ? 0 : 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(CONTROL_RADIUS),
                         borderWidth: lineWidth(),
                         borderColor: unpinHovered() ? C.accent : 'transparent',
                         backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
                       }}
                     >
-                      <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
+                      <View style={{ flex: 1, minWidth: 0, paddingStart: 8 }}>
                         <Text
                           role="header"
                           style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
@@ -2666,11 +2695,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           groupDialog.set({ kind: 'create', targetRootId: createTargetRootId() })
                         }
                         style={{
-                          width: 32,
-                          height: 28,
+                          width: navigationRowHeight(),
+                          height: navigationRowHeight(),
                           alignItems: 'center',
                           justifyContent: 'center',
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         hoverStyle={{ backgroundColor: stateLayer('quiet') }}
                         activeStyle={{ backgroundColor: stateLayer('press') }}
@@ -2684,7 +2713,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 }
                 if (key() === 'empty:groups') {
                   return (
-                    <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+                    <View
+                      style={{
+                        height: navigationRowHeight(),
+                        justifyContent: 'center',
+                        paddingHorizontal: 8,
+                      }}
+                    >
                       <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
                         {tr('No groups yet.')}
                       </Text>
@@ -2705,7 +2740,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     );
                   };
                   return (
-                    <View style={{ flexDirection: 'row', height: 28 }}>
+                    <View style={{ flexDirection: 'row', height: navigationRowHeight() }}>
                       <Button
                         accessibilityLabel={tr(
                           open()
@@ -2719,12 +2754,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           flexDirection: 'row',
                           alignItems: 'center',
                           gap: 6,
-                          paddingLeft:
+                          paddingStart:
                             showProjectsSection() || groupKey.startsWith('custom:')
                               ? 8 + projectIndent
                               : 8,
-                          paddingRight: 8,
-                          borderRadius: radius(8),
+                          paddingEnd: 8,
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         surface="subtle"
                         focusStyle={quietFocusStyle()}
@@ -2753,11 +2788,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           { label: tr('Unpin'), priority: 10, clip: 'list' },
                         )}
                         style={{
-                          height: 28,
+                          height: navigationRowHeight(),
                           justifyContent: 'center',
                           paddingHorizontal: 8,
                           marginTop: key() === rowIds()[0] ? 0 : 8,
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                           borderWidth: lineWidth(),
                           borderColor: unpinHovered() ? C.accent : 'transparent',
                           backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
@@ -2787,9 +2822,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         style={{
                           flexDirection: 'row',
                           alignItems: 'center',
-                          height: 28,
+                          height: navigationRowHeight(),
                           marginTop: key() === rowIds()[0] ? 0 : 8,
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                           borderWidth: lineWidth(),
                           borderColor: ungroupedDropHovered() ? C.accent : 'transparent',
                           backgroundColor: ungroupedDropHovered()
@@ -2805,12 +2840,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           style={{
                             flex: 1,
                             minWidth: 0,
-                            height: 28,
+                            height: navigationRowHeight(),
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 6,
                             paddingHorizontal: 8,
-                            borderRadius: radius(8),
+                            borderRadius: radius(CONTROL_RADIUS),
                           }}
                           surface="subtle"
                           focusStyle={quietFocusStyle()}
@@ -2912,9 +2947,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         style={{
                           flexDirection: 'row',
                           alignItems: 'center',
-                          height: 32,
+                          height: navigationRowHeight(),
                           marginTop: key() === rowIds()[0] || afterGroupsSection() ? 0 : 8,
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                           borderWidth: lineWidth(),
                           borderColor: customDropHovered() ? C.accent : 'transparent',
                           backgroundColor: customDropHovered()
@@ -2930,19 +2965,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           style={{
                             flex: 1,
                             minWidth: 0,
-                            height: 32,
+                            height: navigationRowHeight(),
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 8,
                             paddingHorizontal: 8,
-                            borderRadius: radius(8),
+                            borderRadius: radius(CONTROL_RADIUS),
                           }}
                           surface="subtle"
                           focusStyle={quietFocusStyle()}
                         >
                           <Icon
                             name={open() ? 'folderOpen' : 'folder'}
-                            size={16}
+                            size={18}
                             color={C.secondary}
                           />
                           <Text
@@ -3030,7 +3065,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
                   const projectRow = () => !pinned && showProjectsSection();
                   const hasHeaderComputer = () => projectRow() && group().headerComputer !== null;
-                  const groupHeight = () => (pinned ? 28 : hasHeaderComputer() ? 46 : 32);
+                  const groupHeight = () => (hasHeaderComputer() ? 46 : navigationRowHeight());
                   const canCreate = () =>
                     browser.filter() === 'all' &&
                     (workspace() !== null || connectedCheckouts().length > 0);
@@ -3117,7 +3152,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         height: groupHeight(),
                         // Each workspace after the first starts its own block.
                         marginTop: key() === rowIds()[0] || afterProjectsSection() ? 0 : 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(CONTROL_RADIUS),
                         borderWidth: lineWidth(),
                         borderColor: groupDropHovered() ? C.accent : 'transparent',
                         backgroundColor: groupDropHovered()
@@ -3139,7 +3174,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           justifyContent: 'center',
                           gap: hasHeaderComputer() ? 1 : pinned ? 6 : 8,
                           paddingHorizontal: 8,
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         surface="subtle"
                         focusStyle={quietFocusStyle()}
@@ -3149,7 +3184,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           else={
                             <>
                               <If when={projectRow()}>
-                                <Icon name="folderOpen" size={16} color={C.secondary} />
+                                <Icon name="folderOpen" size={18} color={C.secondary} />
                               </If>
                               <Text
                                 role={pinned ? 'header' : undefined}
@@ -3186,7 +3221,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               gap: 8,
                             }}
                           >
-                            <Icon name="folderOpen" size={16} color={C.secondary} />
+                            <Icon name="folderOpen" size={18} color={C.secondary} />
                             <Text
                               style={[
                                 {
@@ -3212,7 +3247,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               flexDirection: 'row',
                               alignItems: 'center',
                               gap: 4,
-                              paddingLeft: 24,
+                              paddingStart: 24,
                             }}
                           >
                             <Icon
@@ -3269,17 +3304,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 }
                               }}
                               style={{
-                                width: 32,
-                                height: 32,
+                                width: navigationRowHeight(),
+                                height: navigationRowHeight(),
                                 alignItems: 'center',
                                 justifyContent: 'center',
-                                borderRadius: radius(8),
+                                borderRadius: radius(CONTROL_RADIUS),
                               }}
                               surface="subtle"
                               focusStyle={quietFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
-                              <Icon name="squarePen" color={C.muted} />
+                              <Icon name="squarePen" size={18} color={C.muted} />
                             </Button>
                           }
                         >
@@ -3298,17 +3333,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 )}
                                 disabled={props.switching()}
                                 style={{
-                                  width: 32,
-                                  height: 32,
+                                  width: navigationRowHeight(),
+                                  height: navigationRowHeight(),
                                   alignItems: 'center',
                                   justifyContent: 'center',
-                                  borderRadius: radius(8),
+                                  borderRadius: radius(CONTROL_RADIUS),
                                 }}
                                 surface="subtle"
                                 focusStyle={quietFocusStyle()}
                                 disabledStyle={controlDisabledStyle}
                               >
-                                <Icon name="squarePen" color={C.muted} />
+                                <Icon name="squarePen" size={18} color={C.muted} />
                               </Button>
                             }
                           >
@@ -3645,16 +3680,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 };
                 const isTwoLine = () =>
                   platform.idiom !== 'terminal' && !isBubble() && subtitleTokens().length > 0;
-                const itemHeight = () =>
-                  compact()
-                    ? isTwoLine()
-                      ? 46
-                      : 32
-                    : platform.idiom === 'terminal'
-                      ? 48
-                      : isTwoLine()
-                        ? 52
-                        : 36;
+                const itemHeight = () => (isTwoLine() ? (compact() ? 46 : 52) : rowHeight());
                 const canOpenMenu = () => (isRemote() ? canActRemote() : Boolean(session()));
                 const actionsShown = () =>
                   canOpenMenu() &&
@@ -3697,7 +3723,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       height: itemHeight(),
                       paddingVertical: compact() ? 0 : 2,
                       // Under the conversation that created it.
-                      paddingLeft: nested() ? nestInset + nestedOffset() : 0,
+                      paddingStart: nested() ? nestInset + nestedOffset() : 0,
                     }}
                   >
                     <If when={nested()}>
@@ -3716,7 +3742,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         flex: 1,
                         minWidth: 0,
                         flexDirection: 'row',
-                        borderRadius: radius(8),
+                        borderRadius: radius(CONTROL_RADIUS),
                         ...(platform.idiom === 'terminal'
                           ? {}
                           : current()
@@ -3765,6 +3791,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           })()}
                           disabled={!session()}
                           selected={highlightedId() === key()}
+                          accessibilityState={{
+                            current: highlightedId() === key() ? 'page' : undefined,
+                          }}
                           tooltip={
                             platform.idiom === 'terminal'
                               ? undefined
@@ -3790,8 +3819,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           style={{
                             flex: 1,
                             minWidth: 0,
-                            paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
-                            paddingRight:
+                            paddingStart: inProject() && !nested() ? 8 + projectIndent : 8,
+                            paddingEnd:
                               platform.idiom === 'terminal' || isBubble()
                                 ? 8
                                 : Math.max(48, Math.ceil(40 * fontScale()) + 8),
@@ -3979,7 +4008,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               style={[
                                 {
                                   position: 'absolute',
-                                  right: 8,
+                                  end: 8,
                                   top: 0,
                                   ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
                                   width: 16,
@@ -4064,7 +4093,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       }
                                     : {
                                         position: 'absolute',
-                                        right: 0,
+                                        end: 0,
                                         top: 0,
                                         width: 32,
                                         ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
@@ -4160,6 +4189,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           style={{
             ...controlStyle(),
             flex: 1,
+            minHeight: navigationRowHeight(),
             flexDirection: 'row',
             justifyContent: 'flex-start',
             alignItems: 'center',
@@ -4171,7 +4201,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
           }
         >
-          <Icon name="settings" color={C.secondary} />
+          <Icon name="settings" size={18} color={C.secondary} />
           <Text style={{ color: C.secondary }}>{tr('Settings')}</Text>
         </Button>
         <If when={platform.idiom !== 'terminal'}>
@@ -4189,7 +4219,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             )}
             style={{
               ...controlStyle(),
-              width: 32,
+              width: navigationRowHeight(),
+              height: navigationRowHeight(),
               paddingHorizontal: 0,
               alignItems: 'center',
               justifyContent: 'center',

@@ -30,6 +30,25 @@ export async function createHost(player) {
   const onHashChange = () => {
     player.hostEvent('hashChanged', { hash: location.hash || '' });
   };
+  const cycleMenu = (event) => {
+    if (event.key !== 'Tab' || !history.state?.sidebarMenu) return;
+    const trigger = document.querySelector('header [aria-expanded="true"]');
+    const menu =
+      event.target.closest('nav') ?? document.querySelector('nav:not([aria-hidden="true"])');
+    if (!trigger || !menu || (event.target !== trigger && !menu.contains(event.target))) return;
+    const last = Array.from(menu.querySelectorAll('[tabindex="0"], input, textarea')).findLast(
+      (node) =>
+        node.tabIndex >= 0 && !node.disabled && node.checkVisibility({ visibilityProperty: true }),
+    );
+    if (!last || (event.shiftKey ? event.target !== trigger : event.target !== last)) return;
+    event.preventDefault();
+    (event.shiftKey ? last : trigger).focus();
+  };
+  window.addEventListener('keydown', cycleMenu);
+  const onPopState = () => {
+    if (!history.state?.sidebarMenu) player.hostEvent('sidebarBack', {});
+  };
+  window.addEventListener('popstate', onPopState);
   const onOnline = () => {
     player.hostEvent('networkOnline', { at: Date.now() });
   };
@@ -117,6 +136,11 @@ export async function createHost(player) {
           return location.origin;
         case 'systemLocale':
           return navigator.language || 'en';
+        case 'sidebarMenu':
+          if (args.open && !history.state?.sidebarMenu)
+            history.pushState({ sidebarMenu: true }, '');
+          if (!args.open && history.state?.sidebarMenu) history.back();
+          return true;
         case 'hashGet':
           return location.hash || '';
         case 'hashSet': {
@@ -142,6 +166,8 @@ export async function createHost(player) {
     dispose() {
       window.removeEventListener('hashchange', onHashChange);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('keydown', cycleMenu);
       document.removeEventListener('visibilitychange', onVisibility);
     },
   };

@@ -23,11 +23,11 @@ import {
   computed,
   effect,
   host as nativeShell,
-  Image,
   keymap,
   platform,
   signal,
   Storage,
+  type ViewRef,
   Text,
   untracked,
   View,
@@ -82,18 +82,15 @@ import {
   type QuickTools,
 } from './QuickTools';
 import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
-import brandMark from './assets/tray-bold.svg';
 import {
   controlsLeft,
-  controlsRight,
   createTopChromeSidebar,
   inlineTitleBar,
   ownTitleBar,
   routeRootCreation,
   TITLE_BAR_HEIGHT,
-  TOP_CHROME_HEIGHT,
   topChromeBar,
-  topChromeEdgePadding,
+  sidebarShortcut,
   windowDrag,
   windowTitle,
 } from './chrome';
@@ -102,11 +99,10 @@ import {
   createSidebarHover,
   DEFAULT_SIDEBAR_WIDTH,
   Workbench,
-  canDockBrowser,
+  WorkbenchTitleBar,
+  workbenchLayout,
   canDockPreview,
-  isBrowserDocked,
   isCompactViewport,
-  sidePaneRoom,
   sidePaneVisible,
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
@@ -144,7 +140,8 @@ import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
-import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
+import { sidebarPreferences } from './sidebarPreferences';
+import { DialogClose, DialogHeader, ModalDialog, hasOpenModalSurface } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { RecallSearch, type RecallAnchor } from './RecallSearch';
 import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
@@ -211,7 +208,7 @@ type SavedRoot = {
   activeWslDistro?: string | null;
   targetRootId?: string;
   sideSessionIds?: string[];
-  sidebarExpanded: boolean;
+  terminalSidebar?: boolean;
   sidebarWidth?: number;
   settings: { model?: ModelSelection; page?: string; rootId?: string | null } | null;
 };
@@ -368,19 +365,45 @@ function App(
     const root = target();
     return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
   };
-  const sidebarExpanded = signal(
+  const terminal = platform.idiom === 'terminal';
+  const terminalSidebar = signal(
     isCompactViewport()
       ? selection().kind === 'agent' && selected() === null
-      : (saved?.sidebarExpanded ?? true),
+      : (saved?.terminalSidebar ?? true),
   );
-  const sidebarWidth = signal(saved?.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH);
-  let wasCompact = isCompactViewport();
+  const menuOpen = signal(false);
+  const sidebarWidth = signal(saved?.sidebarWidth ?? (terminal ? 256 : DEFAULT_SIDEBAR_WIDTH));
+  const sidebarExpanded = () =>
+    terminal
+      ? terminalSidebar()
+      : isCompactViewport()
+        ? menuOpen()
+        : sidebarPreferences.layout.expanded();
+  const setSidebarExpanded = (open: boolean) => {
+    if (terminal) terminalSidebar.set(open);
+    else if (isCompactViewport()) menuOpen.set(open);
+    else
+      void sidebarPreferences.layout
+        .set(open)
+        ?.catch((reason) => console.error('Saving sidebar preference', reason));
+  };
+  let sidebarButton: ViewRef | undefined;
   effect(() => {
-    const compactNow = isCompactViewport();
-    if (compactNow && !wasCompact && untracked(sidebarExpanded)) {
-      sidebarExpanded.set(false);
-    }
-    wasCompact = compactNow;
+    if (!isCompactViewport() && untracked(menuOpen)) menuOpen.set(false);
+  });
+  if (platform.os === 'web') {
+    cleanup(nativeShell.on('sidebarBack', () => menuOpen.set(false)));
+    effect(() => {
+      void nativeShell.call('sidebarMenu', { open: menuOpen() });
+    });
+  }
+  let hadMenu = false;
+  effect(() => {
+    const open = menuOpen();
+    if (hadMenu !== open) sidebarButton?.focus();
+    hadMenu = open;
+    if (open && !hasOpenModalSurface())
+      return keymap.bind('escape', () => menuOpen.set(false), { when: 'always' });
   });
   const workspaceMode = computed(() =>
     selection().kind === 'room' ? ('rooms' as const) : ('conversations' as const),
@@ -1177,16 +1200,18 @@ function App(
       settingsOpened() ||
       workspaceMode() !== 'conversations' ||
       (preview()?.modalSuppressed() ?? false),
-    focused: () => preview()?.focused() ?? false,
-    close: closePreview,
+    sideCount: () => (previewFullscreen() ? 0 : sides().length),
   });
-  const sideRoom = () =>
-    sidePaneRoom(
-      sidebarExpanded() && canDockBrowser(previewShown()),
-      previewShown() && canDockPreview(),
-    );
+  const conversationLayout = computed(() =>
+    workbenchLayout(
+      sidebarWidth(),
+      previewFullscreen() ? 0 : sides().length,
+      previewShown() && !previewFullscreen(),
+    ),
+  );
+  const sideRoom = () => conversationLayout().slots;
   const preferredSide = () => {
-    if (!previewShown() || !canDockPreview()) return -1;
+    if (!previewShown() || !canDockPreview(sides().length)) return -1;
     const id = preview()?.selectionConversation?.()?.sessionId;
     return id ? sides().findIndex((pane) => pane.id() === id) : -1;
   };
@@ -1458,8 +1483,6 @@ function App(
           sides.set(sides().filter((side) => side !== pane));
         } else {
           const room = sideRoom();
-          if (room === 0 && sidebarExpanded() && sidePaneRoom(true, false) === 0)
-            sidebarExpanded.set(false);
           const destination = Math.min(index, Math.max(0, room - 1));
           if (id !== original || index !== destination) {
             const next = sides().filter((side) => side !== pane);
@@ -1720,7 +1743,7 @@ function App(
     if (!targetRootId) return;
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
-    if (isCompactViewport()) sidebarExpanded.set(false);
+    if (isCompactViewport()) setSidebarExpanded(false);
     void (async () => {
       try {
         const opened = await selectBotOnRoot({
@@ -1754,7 +1777,7 @@ function App(
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
     if (!targetRootId) return;
-    if (isCompactViewport()) sidebarExpanded.set(false);
+    if (isCompactViewport()) setSidebarExpanded(false);
     const mountedSession = session();
     if (
       workspaceMode() === 'conversations' &&
@@ -2149,20 +2172,12 @@ function App(
     toast.dismiss(CONNECTION_TOAST_ID);
   });
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
-  const conversationSidebarDocked = () =>
-    isBrowserDocked({
-      expanded: sidebarExpanded(),
-      previewShown: previewShown(),
-      previewFullscreen: previewFullscreen(),
-    });
+  const conversationSidebarDocked = () => sidebarExpanded() && conversationLayout().canDock;
   const whatsNewMobileDrawerOpen = () =>
     !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
-      !sidebarExpanded() &&
-      canDockBrowser(previewShown()) &&
-      conversationPaneVisible() &&
-      !blocked(),
+      !sidebarExpanded() && conversationLayout().canDock && conversationPaneVisible() && !blocked(),
   );
   const roomDirectory: RoomDirectory = {
     rootId,
@@ -2227,6 +2242,7 @@ function App(
     return roots().find((r) => r.connected)?.rootId ?? null;
   };
   const openSettingsFor = (targetId: string | null, model?: ModelSelection, page?: string) => {
+    menuOpen.set(false);
     if (!alive || blocked()) return;
     const resolvedTarget = isLocalOnlySettingsPage(page) ? localRootId : targetId;
     if (
@@ -2363,16 +2379,17 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () => canDockBrowser(previewShown() && !previewFullscreen()),
+    sidebarDocked: () => conversationLayout().canDock,
     previewDocked: () =>
-      (previewShown() && canDockPreview()) || Math.min(sideRoom(), sides().length) > 0,
+      (previewShown() && canDockPreview(sides().length)) ||
+      Math.min(sideRoom(), sides().length) > 0,
     showSidebar() {
       if (blocked()) return;
       sidebarHover?.close();
-      sidebarExpanded.set(true);
+      setSidebarExpanded(true);
     },
     hideSidebar() {
-      if (!blocked()) sidebarExpanded.set(false);
+      if (!blocked()) setSidebarExpanded(false);
     },
     dismissRoute() {
       if (!settingsOpened() || blocked()) return false;
@@ -2493,18 +2510,28 @@ function App(
     conversations: () => session()?.sidebar ?? null,
 
     fallback: {
-      shown: conversationSidebarDocked,
+      shown: () => conversationSidebarDocked() || menuOpen(),
       toggle: () => {
         sidebarHover?.close();
-        sidebarExpanded.set(!sidebarExpanded());
+        setSidebarExpanded(!sidebarExpanded());
       },
       ...(sidebarHover && { hover: sidebarHover.hover }),
     },
+  });
+  const toggleSidebar = () => {
+    if (blocked() || hasOpenModalSurface()) return;
+    if (isCompactViewport()) menuOpen.set(!menuOpen());
+    else topChromeSidebar.toggle();
+  };
+  effect(() => {
+    if (terminal || settingsOpened() || hasOpenModalSurface()) return;
+    return keymap.bind(sidebarShortcut, toggleSidebar, { when: 'always', overFocused: true });
   });
   const switchWorkspace = (
     mode: 'conversations' | 'rooms',
     options?: { preserveStageOpen?: boolean },
   ) => {
+    menuOpen.set(false);
     if (mode === workspaceMode()) {
       resetSettingsClosedState();
       return Promise.resolve(true);
@@ -2605,7 +2632,7 @@ function App(
       previewDocked: () => {
         const index = sides().indexOf(pane);
         return (
-          (previewShown() && canDockPreview()) ||
+          (previewShown() && canDockPreview(sides().length)) ||
           (index >= 0 && index + 1 < Math.min(sideRoom(), sides().length))
         );
       },
@@ -2696,11 +2723,11 @@ function App(
   const toggleFallbackSidebar = () => {
     if (blocked()) return;
     sidebarHover?.close();
-    sidebarExpanded.set(!sidebarExpanded());
+    setSidebarExpanded(!sidebarExpanded());
   };
   const withFallbackHeader = (content: JSX.Element, title?: string) => (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <If when={!conversationSidebarDocked() && !topChromeBar}>
+      <If when={!conversationSidebarDocked() && (terminal || Boolean(title))}>
         <View
           style={{
             flexDirection: 'row',
@@ -2711,11 +2738,13 @@ function App(
             flexShrink: 0,
           }}
         >
-          <SidebarToggle
-            expanded={fallbackSidebarVisible()}
-            toggle={toggleFallbackSidebar}
-            hover={sidebarHover?.hover}
-          />
+          <If when={terminal}>
+            <SidebarToggle
+              expanded={fallbackSidebarVisible()}
+              toggle={toggleFallbackSidebar}
+              hover={sidebarHover?.hover}
+            />
+          </If>
           <If when={Boolean(title)}>
             <Text
               style={[
@@ -2776,15 +2805,15 @@ function App(
       if (next !== null) chooseTarget(next);
     },
     openSession: (ref) => {
-      if (isCompactViewport()) sidebarExpanded.set(false);
+      if (isCompactViewport()) setSidebarExpanded(false);
       void openScoped(ref);
     },
     newConversationOn: (targetId, nextCheckout) => {
-      if (isCompactViewport()) sidebarExpanded.set(false);
+      if (isCompactViewport()) setSidebarExpanded(false);
       newConversationOn(targetId, nextCheckout);
     },
     newConversationMulti: () => {
-      if (isCompactViewport()) sidebarExpanded.set(false);
+      if (isCompactViewport()) setSidebarExpanded(false);
       newConversationMulti();
     },
     activateWsl: (distro) => {
@@ -2801,7 +2830,7 @@ function App(
       );
     },
     openSettingsOn: (root, page) => {
-      if (isCompactViewport()) sidebarExpanded.set(false);
+      if (isCompactViewport()) setSidebarExpanded(false);
       openSettingsFor(root.rootId, undefined, page);
     },
     openRoomsOn: openRemoteRooms,
@@ -3077,7 +3106,7 @@ function App(
         activeWslDistro: activeWslDistro(),
         targetRootId: targetRootId(),
         sideSessionIds: besides(),
-        sidebarExpanded: sidebarExpanded(),
+        ...(terminal && { terminalSidebar: terminalSidebar() }),
         sidebarWidth: sidebarWidth(),
         settings: !settingsOpened()
           ? null
@@ -3095,41 +3124,16 @@ function App(
         backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
       }}
     >
-      <If when={topChromeBar}>
-        <View
-          testID="top-chrome-bar"
-          desktop={windowDrag}
-          style={{
-            height: TOP_CHROME_HEIGHT,
-            flexShrink: 0,
-            flexDirection: 'row',
-            alignItems: 'center',
-            // Align the 18 px brand mark center (19 + 9) with sidebar row icon centers (12 + 8 + 8).
-            paddingLeft: topChromeEdgePadding(controlsLeft(true), 19),
-            paddingRight: topChromeEdgePadding(controlsRight(true)),
-            gap: 8,
-            backgroundColor: C.chrome,
+      <If when={!terminal && (topChromeBar || !settingsOpened())}>
+        <WorkbenchTitleBar
+          showToggle={!settingsOpened()}
+          buttonRef={(node) => {
+            sidebarButton = node;
           }}
+          expanded={isCompactViewport() ? menuOpen() : topChromeSidebar.shown()}
+          toggle={toggleSidebar}
+          hover={sidebarHover ? topChromeSidebar.hover : undefined}
         >
-          <Image
-            accessibilityElementsHidden
-            src={brandMark}
-            style={{
-              width: 18,
-              height: 18,
-              objectFit: 'contain',
-              flexShrink: 0,
-              pointerEvents: 'none',
-              tintColor: C.text,
-            }}
-          />
-          <If when={!settingsOpened()}>
-            <SidebarToggle
-              expanded={topChromeSidebar.shown()}
-              toggle={topChromeSidebar.toggle}
-              hover={sidebarHover ? topChromeSidebar.hover : undefined}
-            />
-          </If>
           <If when={settingsOpened() && showSettingsComputerSwitcher()}>
             <SettingsComputerSwitcher
               roots={roots}
@@ -3140,8 +3144,7 @@ function App(
               onActivateWsl={activateWslForSettings}
             />
           </If>
-          <View style={{ flex: 1, minWidth: 0 }} />
-        </View>
+        </WorkbenchTitleBar>
       </If>
       <If when={ownTitleBar}>
         <QuickLauncher
@@ -3181,7 +3184,11 @@ function App(
           expanded={sidebarExpanded}
           sidebarWidth={sidebarWidth}
           setSidebarWidth={sidebarWidth.set}
-          closeDrawer={() => sidebarExpanded.set(false)}
+          visible={shell.visible}
+          closeDrawer={() => setSidebarExpanded(false)}
+          closeSide={(index) => {
+            void openSide(sides()[index]!, null);
+          }}
           previewShown={previewShown}
           previewFullscreen={previewFullscreen}
           togglePreviewFullscreen={() => {
@@ -3426,7 +3433,7 @@ function App(
                         visible: () => !settingsOpened() && workspaceMode() === 'rooms',
                         blocked,
                         sidebarExpanded,
-                        setSidebarExpanded: sidebarExpanded.set,
+                        setSidebarExpanded,
                         sidebarWidth,
                         setSidebarWidth: sidebarWidth.set,
                         openSession: (id) => void openSession(id),

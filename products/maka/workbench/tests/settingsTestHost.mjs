@@ -83,7 +83,7 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source:
-          'const api = globalThis.__makaTestNsh; export const { signal, computed, batch, Clipboard, cleanup, effect, untracked, openUrl, platform } = api;',
+          'const api = globalThis.__makaTestNsh; export const { signal, computed, batch, Clipboard, cleanup, effect, untracked, openUrl, platform, Storage } = api;',
       };
     }
     if (url === 'maka-test:///maka-host') {

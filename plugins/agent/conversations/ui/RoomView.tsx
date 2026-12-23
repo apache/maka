@@ -31,12 +31,11 @@ import { createRoomWorkspace } from '../../../../products/maka/workbench/app/Roo
 import { whenSessionScrollIdle } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import {
   Workbench,
-  canDockBrowser,
+  workbenchLayout,
   canDockPreview,
   createPreviewDialog,
   createSidebarHover,
   isCompactViewport,
-  sidePaneRoom,
 } from '../../../../products/maka/workbench/app/Workbench';
 import { HostProvider, type Host } from '../../../../products/maka/workbench/app/host';
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
@@ -134,7 +133,13 @@ export function RoomView(props: {
     directory: () => rooms.directory(),
     report: (reason) => rooms.report(reason),
   });
-  const navigationFits = () => canDockBrowser(resources.shown());
+  const layout = () =>
+    workbenchLayout(
+      input.sidebarWidth(),
+      resources.fullscreen() ? 0 : Number(sideAgentId() !== null),
+      resources.shown() && !resources.fullscreen(),
+    );
+  const navigationFits = () => layout().canDock;
   const navigationDocked = () => input.sidebarExpanded() && navigationFits();
   const floatingNavigation = signal(false);
   const sidebarHover = createSidebarHover(
@@ -159,7 +164,7 @@ export function RoomView(props: {
       floatingNavigation.set(!floatingNavigation());
     }
   };
-  const previewDocked = () => resources.shown() && canDockPreview();
+  const previewDocked = () => resources.shown() && canDockPreview(Number(sideAgentId() !== null));
   const preferredSide = () =>
     previewDocked() &&
     sideAgentId() &&
@@ -167,9 +172,7 @@ export function RoomView(props: {
       ? 0
       : -1;
   const canOpenSideAgent = () =>
-    Boolean(props.renderAgentSide) &&
-    platform.idiom !== 'terminal' &&
-    sidePaneRoom(navigationDocked(), previewDocked()) > 0;
+    Boolean(props.renderAgentSide) && platform.idiom !== 'terminal' && layout().slots > 0;
 
   // Hidden, Rooms only drops its floating navigation: the sidebar it shares with Conversations
   // is not its to collapse.
@@ -239,7 +242,10 @@ export function RoomView(props: {
     ),
     open: rooms.open,
     sidebar: {
-      shown: () => navigationDocked() || floatingNavigation(),
+      shown: () =>
+        navigationDocked() ||
+        floatingNavigation() ||
+        (isCompactViewport() && input.sidebarExpanded()),
       toggle: toggleNavigation,
       ...(sidebarHover && { hover: sidebarHover.hover }),
     },
@@ -319,8 +325,7 @@ export function RoomView(props: {
     shown: resources.shown,
     suppressed: () =>
       !input.visible() || resources.imageViewer() !== null || resources.overlays().length > 0,
-    focused: resources.focused,
-    close: closePreview,
+    sideCount: () => (previewFullscreen() ? 0 : Number(sideAgentId() !== null)),
   });
   return (
     <HostProvider value={props.host}>
@@ -329,7 +334,10 @@ export function RoomView(props: {
         expanded={input.sidebarExpanded}
         sidebarWidth={input.sidebarWidth}
         setSidebarWidth={input.setSidebarWidth}
+        navigationLabel={tr('Rooms')}
+        visible={input.visible}
         closeDrawer={closeNavigation}
+        closeSide={() => void setSideAgent(null)}
         previewShown={resources.shown}
         previewFullscreen={previewFullscreen}
         togglePreviewFullscreen={() => resources.setFullscreen(!resources.fullscreen())}
@@ -338,11 +346,7 @@ export function RoomView(props: {
         sides={sidePanes}
         preferredSide={preferredSide}
         navigation={(peek) =>
-          rooms.navigation(
-            input.modeSwitch(),
-            peek ? toggleNavigation : undefined,
-            sidebarHover?.hover,
-          )
+          rooms.navigation(input.modeSwitch(), peek ? toggleNavigation : undefined)
         }
         preview={(docked) => (
           <Each
@@ -377,6 +381,7 @@ export function RoomView(props: {
                   expanded: true,
                   hidden: false,
                   toggle: closeNavigation,
+                  close: closeNavigation,
                 }}
                 commands={() => {}}
               />

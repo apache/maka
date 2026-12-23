@@ -54,6 +54,25 @@ export function toggleSidebarFeature(
   return ALL_SIDEBAR_FEATURES.filter((item) => next.has(item));
 }
 
+export function createSidebarPreference(store: Pick<typeof Storage, 'getItem' | 'setItem'>) {
+  const expanded = signal(true);
+  let key: string;
+  return {
+    expanded: () => expanded(),
+    async load(account: string) {
+      const next = `workbench.sidebar.${account}`;
+      key = next;
+      const value = await store.getItem(next);
+      if (key === next) expanded.set(value !== 'folded');
+    },
+    set(value: boolean) {
+      if (value === expanded()) return;
+      expanded.set(value);
+      return store.setItem(key, value ? 'open' : 'folded');
+    },
+  };
+}
+
 const STORAGE_KEY = 'sidebar-preferences';
 type Field = 'pinnedFeatures' | 'sortMode';
 
@@ -93,6 +112,7 @@ function createSidebarPreferencesOwner() {
   };
 
   return {
+    layout: createSidebarPreference(Storage),
     pinnedFeatures: () => pinnedFeatures(),
     isPinned: (feature: SidebarFeature) => pinnedFeatures().includes(feature),
     sortMode: () => sortMode(),
