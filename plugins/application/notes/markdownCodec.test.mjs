@@ -338,6 +338,13 @@ test('serializeDocToMarkdown keeps link and image destinations whole', () => {
   assert.equal(link('C:\\My Docs\\'), '[docs](<C:\\\\My Docs\\\\>)\n');
   assert.equal(link('https://example.org/a_(b)'), '[docs](<https://example.org/a_(b)>)\n');
   assert.equal(link('https://example.org/a%29b'), '[docs](https://example.org/a%29b)\n');
+  assert.equal(link('C:\\docs\\'), '[docs](<C:\\\\docs\\\\>)\n');
+  assert.equal(link('guides\\#intro'), '[docs](<guides\\\\#intro>)\n');
+  assert.equal(link('\\\\server\\share\\doc.md'), '[docs](<\\\\\\\\server\\\\share\\\\doc.md>)\n');
+  assert.equal(link('a\rb\nc'), '[docs](a&#13;b&#10;c)\n');
+  assert.equal(link('a\u001fb\u007f'), '[docs](<a\u001fb\u007f>)\n');
+  assert.equal(link('/?a=1&b=2'), '[docs](/?a=1&b=2)\n');
+  assert.equal(link('a&#10;b&copy;'), '[docs](<a\\&#10;b\\&copy;>)\n');
   const image = (src) => ({ type: 'image', attrs: { src, alt: 'pic' } });
   assert.equal(
     serializeDocToMarkdown({
@@ -346,6 +353,10 @@ test('serializeDocToMarkdown keeps link and image destinations whole', () => {
     }),
     '![pic](<i)1.png>)\n\n![pic](<a b.png>)\n',
   );
+  assert.equal(
+    serializeDocToMarkdown({ type: 'doc', content: [image('a b\r\nc.png')] }),
+    '![pic](<a b&#13;&#10;c.png>)\n',
+  );
   const html = buildNoteExportHtml({
     title: 'Links',
     markdown: `${link('https://example.org/a)b')}${link('My Notes/Design.md')}${link('a<b>')}`,
@@ -353,6 +364,29 @@ test('serializeDocToMarkdown keeps link and image destinations whole', () => {
   assert.ok(html.includes('<a href="https://example.org/a)b">docs</a>'), html);
   assert.ok(html.includes('<a href="My Notes/Design.md">docs</a>'), html);
   assert.ok(html.includes('<a href="a&lt;b&gt;">docs</a>'), html);
+});
+
+test('HTML export keeps wrapped destinations separate from nearby links and code', () => {
+  const asset = 'note-asset://' + 'a'.repeat(64) + '.png';
+  const markdown = [
+    '![pic](<https://example.org/a)b.png>)',
+    '[one](<https://example.org/1)2>) [two](<My Notes/Design.md>)',
+    '[path](<guides\\\\#intro>) [literal](<a\\&#10;b\\&copy;>)',
+    '[line](a&#10;b) [blocked](<javascript:alert(1)>)',
+    '``[code](<a)b>) `literal``',
+    `![asset](<${asset}>)`,
+  ].join(' ');
+  const html = buildNoteExportHtml({ title: 'Links', markdown });
+  assert.ok(html.includes('<img src="https://example.org/a)b.png" alt="pic" />'), html);
+  assert.ok(
+    html.includes('<a href="https://example.org/1)2">one</a> <a href="My Notes/Design.md">two</a>'),
+    html,
+  );
+  assert.ok(html.includes('<a href="guides\\#intro">path</a>'), html);
+  assert.ok(html.includes('<a href="a&amp;#10;b&amp;copy;">literal</a>'), html);
+  assert.ok(!html.includes('>line</a>') && !html.includes('javascript:'), html);
+  assert.ok(html.includes('<code>[code](&lt;a)b&gt;) `literal</code>'), html);
+  assert.deepEqual(extractExportImageAssetUris(markdown), [asset]);
 });
 
 test('serializeDocToMarkdown escapes literal Markdown syntax while preserving [[WikiLinks]]', () => {

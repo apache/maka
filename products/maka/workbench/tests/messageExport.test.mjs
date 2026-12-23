@@ -225,6 +225,13 @@ test('markdownToPlainText strips syntax while preserving code blocks and readabl
   );
 });
 
+test('plain text keeps complete wrapped link and image destinations', () => {
+  assert.equal(
+    markdownToPlainText('[docs](<https://example.org/a)b>) ![](<https://example.org/c)d>)'),
+    'docs (https://example.org/a)b) https://example.org/c)d',
+  );
+});
+
 test('buildSuggestedExportTitle and sanitizeDownloadFilename handle edge cases safely', () => {
   assert.equal(
     buildSuggestedExportTitle([{ role: 'user', author: 'You', markdown: '# Hello' }], 'My Thread'),

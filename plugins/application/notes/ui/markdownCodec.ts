@@ -510,7 +510,11 @@ export function dehydrateLiveBlocks(doc: RichDocNode): RichDocNode {
 }
 
 function markdownDestination(url: string): string {
-  return /[\s()<>]/.test(url) ? `<${url.replace(/[\\<>]/g, '\\$&')}>` : url;
+  const escaped = url.replace(
+    /[\\<>\r\n]|&(?=(?:#[0-9]{1,7}|#[xX][\da-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,30});)/g,
+    (ch) => (ch === '\r' ? '&#13;' : ch === '\n' ? '&#10;' : `\\${ch}`),
+  );
+  return /[\s\u0000-\u001f\u007f()\\]/.test(escaped) ? `<${escaped}>` : escaped;
 }
 
 type SpanMark = { key: string; open: string; close: string };

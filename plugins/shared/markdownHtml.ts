@@ -104,10 +104,13 @@ export interface MarkdownHtmlOptions extends InlineMarkdownOptions {
   renderCodeBlock?: (lang: string, raw: string) => string;
 }
 
-function markdownDestination(raw: string): string {
+export function readMarkdownDestination(raw: string): string {
   const url = raw.trim();
-  const wrapped = /^<(.*)>$/.exec(url);
-  return wrapped ? wrapped[1]!.replace(/\\([\\<>])/g, '$1') : url;
+  const wrapped = url.startsWith('<') && url.endsWith('>');
+  const value = wrapped ? url.slice(1, -1) : url;
+  return value.replace(/\\([\\<>&])|&#(10|13);/g, (token, escaped, code) =>
+    escaped ? (wrapped ? escaped : token) : String.fromCharCode(Number(code)),
+  );
 }
 
 const EMPTY_ASSETS: ReadonlyMap<string, string> = new Map();
@@ -139,7 +142,7 @@ export function renderInlineMarkdown(
       out += `<code>${escHtml(code)}</code>`;
     } else if (match[2]) {
       const alt = match[3] ?? '';
-      const rawUrl = markdownDestination(match[4] ?? '');
+      const rawUrl = readMarkdownDestination(match[4] ?? '');
       if (rawUrl.startsWith('note-asset://')) options.onImageAssetUri?.(rawUrl);
       const resolved = assets.get(rawUrl) ?? rawUrl;
       const safeSrc = sanitizeExportImgSrc(resolved, {
@@ -153,7 +156,7 @@ export function renderInlineMarkdown(
       }
     } else if (match[5]) {
       const label = match[6] ?? '';
-      const rawUrl = markdownDestination(match[7] ?? '');
+      const rawUrl = readMarkdownDestination(match[7] ?? '');
       const safeHref = sanitizeExportHref(rawUrl);
       if (safeHref) {
         out += `<a href="${escHtml(safeHref)}">${formatTextEmphases(label)}</a>`;
