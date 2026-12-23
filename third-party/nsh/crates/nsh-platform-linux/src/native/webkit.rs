@@ -416,6 +416,10 @@ impl Settings {
     pub(crate) fn set_enable_back_forward_navigation_gestures(&self, on: bool) {
         glib::prelude::ObjectExt::set_property(self, "enable-back-forward-navigation-gestures", on);
     }
+
+    pub(crate) fn set_enable_developer_extras(&self, on: bool) {
+        glib::prelude::ObjectExt::set_property(self, "enable-developer-extras", on);
+    }
 }
 
 macro_rules! object {

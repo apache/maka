@@ -72,6 +72,10 @@ expect Ends: 0
 # end is not within the threshold's fifth of one (40 points); 10 points
 # from it is.
 scroll scroll:text:"Feed 0" 0 420
+# The press comes after the scroll, so the count it copies is the one the
+# scroll left, however late the engine draws it.
+tap id:snapshot
+expect Ends then: 0
 absent Ends: 1
 scroll scroll:text:"Feed 12" 0 590
 expect Ends: 1
@@ -245,6 +249,7 @@ prop id:paged decelerationRate 0.99
 prop id:paged bounces false
 prop id:paged contentInset top=8 bottom=16
 prop id:paged scrollbarInset top=4 bottom=40
+prop id:paged fadingEdgeLength start=12
 prop id:paged contentOffset y=40
 prop id:paged keyboardShouldPersistTaps handled
 prop id:paged disableIntervalMomentum true
@@ -264,6 +269,8 @@ prop id:sideways scrollbar true
 prop id:sideways bounces true
 prop id:sideways contentInset {}
 prop id:sideways scrollbarInset {}
+prop id:sideways fadingEdgeLength start=20 end=20
+prop id:throttled fadingEdgeLength {}
 noprop id:sideways contentOffset
 # The third reports a scroll at most every 3 seconds: the second scroll
 # shows only once that has passed.
@@ -288,6 +295,7 @@ covers [props] decelerationRate
 covers [props] bounces
 covers [props] contentInset
 covers [props] scrollbarInset
+covers [props] fadingEdgeLength
 covers [props] contentOffset
 covers [props] keyboardShouldPersistTaps
 covers [props] disableIntervalMomentum
@@ -478,6 +486,8 @@ tap id:case-props-view-touch
 # for each view's touch handling.
 style id:none pointerEvents none
 style id:box-none pointerEvents box-none
+style id:class-box-none pointerEvents box-none
+style id:class-box-none-child pointerEvents auto
 style id:plain pointerEvents auto
 prop id:slop hitSlop top=10 right=10 bottom=10 left=10
 prop id:slop-sides hitSlop top=4 left=2

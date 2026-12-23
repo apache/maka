@@ -246,6 +246,8 @@ pub enum DocxPreviewResult {
     Ready {
         #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
         version: String,
+        #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
+        range_version: String,
         #[schemars(range(max = 9_007_199_254_740_991u64))]
         bytes: u64,
         markdown: String,

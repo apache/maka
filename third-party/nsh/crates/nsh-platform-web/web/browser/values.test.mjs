@@ -233,3 +233,141 @@ test("signed wasm i32 handles and high-bit u32 IDs normalize to unsigned across 
   for (const h of [...reuse, objId]) values.release(h);
   assert.equal(values.retained, 0);
 });
+
+test("JSON FFI ops 53 and 54 round-trip values, enforce limits, and evaluate getters once", () => {
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  const values = new Values();
+  const { value } = values.imports(() => memory);
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  // Op 53: JSON.parse from Wasm memory (own "__proto__" key stays a data property)
+  const input = '{"a":1,"b":[true,null,"hi"],"__proto__":{"safe":true}}';
+  const inputBytes = enc.encode(input);
+  new Uint8Array(memory.buffer, 0, inputBytes.length).set(inputBytes);
+  const parsedId = value(53, 0, 0, inputBytes.length, 0);
+  const parsed = values.get(parsedId);
+  assert.equal(parsed.a, 1);
+  assert.deepEqual(parsed.b, [true, null, "hi"]);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(parsed, "__proto__").value, { safe: true });
+  values.release(parsedId);
+
+  // Op 54: bounded JSON serialization with buffer-growth retry and single getter eval
+  let getterCalls = 0;
+  const payload = {
+    keep: "hello",
+    num: 42,
+    badNum: NaN,
+    big: 123n,
+    skipUndef: undefined,
+    skipFn: () => {},
+    skipSym: Symbol("x"),
+    arr: [undefined, () => {}, Symbol("y"), Infinity, 7],
+    get computed() {
+      getterCalls++;
+      return "x".repeat(600);
+    },
+  };
+  const h = values.put(payload);
+  const first = value(54, h, 0, 64, 1 << 20);
+  assert.ok(first < 0, "expected negative required length when buffer is too small");
+  const len = -first;
+  const written = value(54, h, 0, len, 1 << 20);
+  assert.equal(written, len);
+  assert.equal(getterCalls, 1);
+  const out = JSON.parse(dec.decode(new Uint8Array(memory.buffer, 0, written)));
+  assert.deepEqual(out, {
+    keep: "hello",
+    num: 42,
+    badNum: null,
+    big: null,
+    arr: [null, null, null, null, 7],
+    computed: "x".repeat(600),
+  });
+  values.release(h);
+
+  // Depth limit (> 64) throws RangeError
+  let deep = 1;
+  for (let i = 0; i < 65; i++) deep = [deep];
+  const deepId = values.put(deep);
+  assert.equal(value(54, deepId, 0, 4096, 1 << 20), 0xffffffff);
+  assert.ok(values.error instanceof RangeError);
+  values.error = null;
+  values.hasError = false;
+  values.release(deepId);
+
+  // Entry limit throws RangeError
+  const bigArr = values.put([1, 2, 3, 4, 5]);
+  assert.equal(value(54, bigArr, 0, 4096, 4), 0xffffffff);
+  assert.ok(values.error instanceof RangeError);
+  values.error = null;
+  values.hasError = false;
+  values.release(bigArr);
+
+  assert.equal(values.retained, 0);
+});
+
+test("boundary calls leave weakened slots weak while retain and op 29 promote surgically", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const values = new Values();
+  const { value } = values.imports(() => memory);
+
+  const domParent = {}, domChild = {};
+  const sigPeer = () => {}, sigPayload = {};
+  const classPeerA = {}, cbA = () => 1;
+  const classPeerB = {}, cbB = () => 2;
+
+  values.nodes.set(2, new WeakRef(domParent));
+  values.accessors.set(values.accessorKey(10, 0), new WeakRef(sigPeer));
+  values.classPeers.set(1, new WeakRef(classPeerA));
+  values.classPeers.set(2, new WeakRef(classPeerB));
+  values.instances.set(classPeerA, 1);
+  values.instances.set(classPeerB, 2);
+
+  const domId = values.put(domChild);
+  const sigId = values.put(sigPayload);
+  const cbAId = values.put(cbA);
+  const cbBId = values.put(cbB);
+
+  values.collect(() => {
+    values.edges.push([2, 2, 0, domId]);
+    values.edges.push([1, 10, 0, sigId]);
+    values.edges.push([0, 1, 0, cbAId]);
+    values.edges.push([0, 2, 0, cbBId]);
+  });
+
+  // All four traced slots are weakened after accounting.
+  for (const id of [domId, sigId, cbAId, cbBId]) {
+    assert.equal(values.slot(id).value, undefined);
+    assert.ok(values.slot(id).weak);
+  }
+
+  // Unrelated boundary entries do not re-strengthen any weakened slots.
+  values.boundary(() => {}, () => {}, false);
+  values.boundary(() => {}, () => {}, true);
+  for (const id of [domId, sigId, cbAId, cbBId]) {
+    assert.equal(values.slot(id).value, undefined);
+    assert.ok(values.slot(id).weak);
+  }
+
+  // Retaining one value promotes only that slot.
+  values.retain(sigId);
+  assert.equal(values.slot(sigId).value, sigPayload);
+  assert.equal(values.slot(sigId).weak, undefined);
+  assert.equal(values.slot(domId).value, undefined);
+  assert.equal(values.slot(cbAId).value, undefined);
+  assert.equal(values.slot(cbBId).value, undefined);
+
+  // Looking up class instance A (op 29) promotes only A's traced callbacks.
+  const peerAHandle = values.put(classPeerA);
+  assert.equal(value(29, peerAHandle, 0, 0, 0), 1);
+  values.release(peerAHandle);
+  assert.equal(values.slot(cbAId).value, cbA);
+  assert.equal(values.slot(cbAId).weak, undefined);
+  assert.equal(values.slot(cbBId).value, undefined);
+  assert.equal(values.slot(domId).value, undefined);
+
+  values.release(sigId);
+  for (const id of [domId, sigId, cbAId, cbBId]) values.release(id);
+  values.dispose();
+});

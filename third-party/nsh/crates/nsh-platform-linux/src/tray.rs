@@ -317,11 +317,11 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         let Some(shown) = t.as_mut() else {
             return None;
         };
-        let click_kind_changed = (shown.click == 0) != desired_item_is_menu;
+        let previous_click = std::mem::replace(&mut shown.click, tray.click);
+        let click_kind_changed = (previous_click == 0) != desired_item_is_menu;
         shown.surface = std::rc::Rc::downgrade(surface);
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
-        shown.click = tray.click;
         shown.entries = entries.take().unwrap_or_default();
         shown.revision += 1;
         shown.generation = generation;
@@ -810,6 +810,12 @@ fn item_is_menu_changed_args(item_is_menu: bool) -> glib::Variant {
 
 // --- StatusNotifierItem -------------------------------------------------------------------
 
+#[cfg(test)]
+fn item_is_menu_changed(previous: u32, click: u32) -> Option<glib::Variant> {
+    let is_menu = click == 0;
+    ((previous == 0) != is_menu).then(|| item_is_menu_changed_args(is_menu))
+}
+
 fn item_property(name: &str) -> glib::Variant {
     TRAY.with(|t| {
         let t = t.borrow();
@@ -1112,6 +1118,23 @@ mod tests {
                 .as_str(),
             "s"
         );
+    }
+
+    #[test]
+    fn item_is_menu_only_changes_when_the_click_handler_appears_or_disappears() {
+        assert!(item_is_menu_changed(0, 0).is_none());
+        assert!(item_is_menu_changed(43, 44).is_none());
+        for (previous, click, expected) in [(0, 43, false), (43, 0, true)] {
+            let args = item_is_menu_changed(previous, click).unwrap();
+            assert_eq!(args.type_().as_str(), "(sa{sv}as)");
+            assert_eq!(args.child_value(0).str(), Some(ITEM_INTERFACE));
+            let changed = glib::VariantDict::new(Some(&args.child_value(1)));
+            assert_eq!(
+                changed.lookup::<bool>("ItemIsMenu").unwrap(),
+                Some(expected)
+            );
+            assert_eq!(args.child_value(2).n_children(), 0);
+        }
     }
 
     #[test]

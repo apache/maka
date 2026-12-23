@@ -39,7 +39,6 @@ import { formatCount, tr } from '../../locale';
 import {
   appendFileQuote,
   appendDraftQuotes,
-  formatFilePath,
   getDraft,
   quoteLimit,
   fetchGitWorkspaceDiff,
@@ -47,6 +46,7 @@ import {
   type ParsedDiffFile,
 } from '../../state/chat';
 import { fileQuote, selectFiles } from '../../state/fileQuotes';
+import { clipboardFilePath, formatFilePath } from '../../state/filePath';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { findScopedSession, listHostFiles, type ScopedSession } from '../../state/sessions';
@@ -301,8 +301,8 @@ export function ProjectFilesScreen(props: {
   function performFileAction(path: string, selectable: boolean, id: string) {
     if (!props.active() || !fileActions(path, selectable).some((action) => action.name === id))
       return;
-    if (id === 'path') void copy(path, tr('Copied'));
-    else if (id === 'name') void copy(path.split('/').at(-1)!, tr('Copied'));
+    if (id === 'path') void copy(clipboardFilePath(path), tr('Copied'));
+    else if (id === 'name') void copy(clipboardFilePath(path.split('/').at(-1)!), tr('Copied'));
     else toggle(path);
   }
 
@@ -507,7 +507,9 @@ export function ProjectFilesScreen(props: {
                   {(file, index) => {
                     const source = 'diff-row-' + nextDiffSource++;
                     const zoomSource = () =>
-                      Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()
+                      platform.os === 'ios' &&
+                      Number.parseInt(platform.version, 10) >= 18 &&
+                      !reduceMotion()
                         ? source
                         : undefined;
                     const selectable = () => file().status !== 'deleted';
@@ -525,6 +527,7 @@ export function ProjectFilesScreen(props: {
                             performFileAction(file().path, selectable(), actionName)
                           }
                           sharedElement={zoomSource()}
+                          first={index() === 0}
                           selected={checked(file().path)}
                           disabled={editing() && !selectable()}
                           leading={

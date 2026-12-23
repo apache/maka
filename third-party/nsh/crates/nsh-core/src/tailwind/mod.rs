@@ -619,7 +619,7 @@ pub struct ClassProps {
     /// `text-pretty`: lines wrap, and a last line of a word or two takes
     /// words from the lines above. Set with [`Self::no_wrap`].
     pub pretty: bool,
-    /// `pointerEvents` (`pointer-events-none` / `-auto`).
+    /// `pointerEvents` (`pointer-events-none` / `-auto` / `-box-none`).
     pub pointer_events: Option<PointerEvents>,
     /// `userSelect` (`select-none` / `select-text`; `auto`: none). A
     /// view's reach the texts in it that say none, as CSS's `user-select:
@@ -1754,9 +1754,14 @@ fn width_query(
                 .unwrap_or(arbitrary.len());
             let unit = BREAKPOINT_UNITS
                 .iter()
-                .position(|u| *u == &arbitrary[digits..])?;
+                .position(|u| u.eq_ignore_ascii_case(&arbitrary[digits..]))?;
             let value = crate::css::number(&arbitrary[..digits])?;
-            Some((crate::css::length(arbitrary)?, unit, value))
+            let width = if BREAKPOINT_UNITS[unit] == "rem" {
+                Some(value * theme.rem).filter(|w| w.is_finite() && *w >= 0.0)?
+            } else {
+                crate::css::length(arbitrary)?
+            };
+            Some((width, unit, value))
         }
         None => {
             let (width, rem) = named(name)?;

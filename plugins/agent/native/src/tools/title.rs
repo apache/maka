@@ -42,6 +42,7 @@ pub(crate) enum Kind {
     WriteNote,
     PatchNote,
     MoveNote,
+    AgentRole,
 }
 
 impl Kind {
@@ -107,6 +108,7 @@ impl Kind {
                 }
                 return self.render_target(&format!("{id} → {target_id}"), false);
             }
+            Self::AgentRole => return render_agent_role_title(input),
         };
         let continuation = match self {
             Self::Read => ReadInput::deserialize(input)
@@ -166,6 +168,7 @@ impl Kind {
                 Self::WriteNote => maka_agent_facts::i18n::tool_title::write_note(locale),
                 Self::PatchNote => maka_agent_facts::i18n::tool_title::patch_note(locale),
                 Self::MoveNote => maka_agent_facts::i18n::tool_title::move_note(locale),
+                Self::AgentRole => unreachable!("AgentRole renders via render_agent_role_title"),
             };
             if continuation {
                 maka_agent_facts::i18n::tool_title::with_target_continued(locale, action, &target)
@@ -174,6 +177,45 @@ impl Kind {
             }
         }))
     }
+}
+
+fn render_agent_role_title(input: &Value) -> Option<Text> {
+    let action = input["action"].as_str()?;
+    let slug = input["slug"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = input["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rename_from = input["renameFrom"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target = match action {
+        "list" => None,
+        "read" | "delete" => slug.map(str::to_owned),
+        "save" => match (rename_from, slug) {
+            (Some(from), Some(to)) if from != to => Some(format!("{from} → {to}")),
+            _ => name.or(slug).map(str::to_owned),
+        },
+        _ => return None,
+    };
+    let target = target.and_then(|t| Text::single_line(&t).map(|line| line.fallback));
+    Some(Text::for_locales(|locale| {
+        let verb = match action {
+            "list" => maka_agent_facts::i18n::tool_title::list_agent_roles(locale),
+            "read" => maka_agent_facts::i18n::tool_title::read_agent_role(locale),
+            "save" => maka_agent_facts::i18n::tool_title::save_agent_role(locale),
+            "delete" => maka_agent_facts::i18n::tool_title::delete_agent_role(locale),
+            _ => unreachable!("validated action"),
+        };
+        match target.as_deref() {
+            Some(target) => maka_agent_facts::i18n::tool_title::with_target(locale, verb, target),
+            None => verb.to_owned(),
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -220,6 +262,58 @@ mod tests {
                 .render(&json!({ "action": "move", "id": "drafts/a", "targetId": "specs/a" }))
                 .map(|t| t.fallback),
             Some("Move note · drafts/a → specs/a".to_owned()),
+        );
+    }
+
+    #[test]
+    fn agent_role_tool_titles_cover_all_actions_and_rename() {
+        assert_eq!(
+            Kind::AgentRole
+                .render(&json!({ "action": "list" }))
+                .map(|t| t.fallback),
+            Some("List agent roles".to_owned()),
+        );
+        assert_eq!(
+            Kind::AgentRole
+                .render(&json!({ "action": "read", "slug": "neon-reviewer" }))
+                .map(|t| t.fallback),
+            Some("Read agent role · neon-reviewer".to_owned()),
+        );
+        assert_eq!(
+            Kind::AgentRole
+                .render(
+                    &json!({ "action": "save", "slug": "neon-reviewer", "name": "Neon Reviewer" })
+                )
+                .map(|t| t.fallback),
+            Some("Save agent role · Neon Reviewer".to_owned()),
+        );
+        assert_eq!(
+            Kind::AgentRole
+                .render(&json!({ "action": "save", "slug": "neon-reviewer", "name": "   " }))
+                .map(|t| t.fallback),
+            Some("Save agent role · neon-reviewer".to_owned()),
+        );
+        assert_eq!(
+            Kind::AgentRole
+                .render(&json!({
+                    "action": "save",
+                    "renameFrom": "old-reviewer",
+                    "slug": "neon-reviewer",
+                    "name": "Neon Reviewer"
+                }))
+                .map(|t| t.fallback),
+            Some("Save agent role · old-reviewer → neon-reviewer".to_owned()),
+        );
+        assert_eq!(
+            Kind::AgentRole
+                .render(&json!({ "action": "delete", "slug": "old-reviewer" }))
+                .map(|t| t.fallback),
+            Some("Delete agent role · old-reviewer".to_owned()),
+        );
+        assert_eq!(Kind::AgentRole.render(&json!({})), None);
+        assert_eq!(
+            Kind::AgentRole.render(&json!({ "action": "unknown" })),
+            None
         );
     }
 }

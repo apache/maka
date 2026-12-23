@@ -21,14 +21,13 @@
 
 use nsh_platform_macos::{
     objc2::MainThreadOnly,
-    objc2_app_kit::{NSFloatingWindowLevel, NSRunningApplication, NSScreen, NSWindow},
+    objc2_app_kit::{NSRunningApplication, NSScreen, NSWindow},
     objc2_foundation::{NSPoint, NSRect, NSSize, NSString},
 };
 
 /// Only for a newly opened permission utility, never its parent workbench or a
 /// same-key focus: the user may have moved an existing utility deliberately.
 pub(crate) fn configure(window: &NSWindow, workbench: Option<&NSWindow>) {
-    window.setLevel(NSFloatingWindowLevel);
     let screen = workbench
         .and_then(NSWindow::screen)
         .or_else(|| NSScreen::mainScreen(window.mtm()))
@@ -45,43 +44,58 @@ pub(crate) fn configure(window: &NSWindow, workbench: Option<&NSWindow>) {
     }
 }
 
-/// Called only for the nonactivating Settings guide, while its lease is live.
-pub(crate) fn place_guide(window: &NSWindow, moved: bool) -> Option<bool> {
-    let mtm = window.mtm();
-    let screens = NSScreen::screens(mtm);
-    let primary = screens.firstObject()?;
-    let fallback = NSScreen::mainScreen(mtm)
-        .unwrap_or_else(|| primary.clone())
-        .visibleFrame();
-    let settings = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuidePlacement {
+    Missing,
+    Background,
+    Visible,
+}
+
+pub(crate) fn place_guide(window: &NSWindow, moved: bool) -> GuidePlacement {
+    use GuidePlacement::*;
+    let Some(app) = NSRunningApplication::runningApplicationsWithBundleIdentifier(
         &NSString::from_str("com.apple.systempreferences"),
     )
-    .firstObject()
-    .and_then(|app| {
-        // A sheet may be in front of the main window. Prefer the largest normal window.
-        crate::window_list::on_screen(Some(app.processIdentifier()))
-            .into_iter()
-            .map(|w| w.bounds)
-            .max_by(|a, b| area(*a).total_cmp(&area(*b)))
-    })
-    .map(|bounds| appkit_bounds(bounds, primary.frame().max().y));
-    let settings = settings?;
-    if moved {
-        return Some(true);
+    .firstObject() else {
+        return Missing;
+    };
+    if !app.isActive() {
+        return Background;
     }
+    // A sheet may be in front of the main window. Prefer the largest normal window.
+    let Some(bounds) = crate::window_list::on_screen(Some(app.processIdentifier()))
+        .into_iter()
+        .map(|w| w.bounds)
+        .max_by(|a, b| area(*a).total_cmp(&area(*b)))
+    else {
+        return Missing;
+    };
+    if moved {
+        return Visible;
+    }
+    let screens = NSScreen::screens(window.mtm());
+    let Some(primary) = screens.firstObject() else {
+        return Missing;
+    };
+    let settings = appkit_bounds(bounds, primary.frame().max().y);
     let frame = guide_frame(
         window.frame().size,
         settings,
         screens.iter().map(|s| (s.frame(), s.visibleFrame())),
-        fallback,
+        primary.visibleFrame(),
+        if window.level() == objc2_app_kit::NSNormalWindowLevel {
+            GuideSurface::Setup
+        } else {
+            GuideSurface::Panel
+        },
     );
     let Some(frame) = frame else {
-        return Some(false);
+        return Missing;
     };
     if window.frame() != frame {
         window.setFrame_display(frame, false);
     }
-    Some(true)
+    Visible
 }
 
 fn appkit_bounds(cg: NSRect, primary_top: f64) -> NSRect {
@@ -110,52 +124,131 @@ fn area(rect: NSRect) -> f64 {
     rect.size.width * rect.size.height
 }
 
+enum GuideSurface {
+    Setup,
+    Panel,
+}
+
 fn guide_frame(
     size: NSSize,
     settings: NSRect,
     screens: impl IntoIterator<Item = (NSRect, NSRect)>,
     fallback: NSRect,
+    surface: GuideSurface,
 ) -> Option<NSRect> {
-    let screens: Vec<_> = screens.into_iter().collect();
     let overlap = |frame: NSRect| {
         let width = frame.max().x.min(settings.max().x) - frame.min().x.max(settings.min().x);
         let height = frame.max().y.min(settings.max().y) - frame.min().y.max(settings.min().y);
         width.max(0.) * height.max(0.)
     };
     let Some((_, visible)) = screens
-        .iter()
+        .into_iter()
         .filter(|(f, _)| overlap(*f) > 0.)
         .max_by(|(a, _), (b, _)| overlap(*a).total_cmp(&overlap(*b)))
     else {
         return Some(corner(size, fallback));
     };
     const GAP: f64 = 8.;
-    for visible in
-        std::iter::once(visible).chain(screens.iter().map(|(_, v)| v).filter(|v| *v != visible))
-    {
-        if visible.size.width < size.width || visible.size.height < size.height {
-            continue;
-        }
-        let max_x = visible.max().x - size.width;
-        let max_y = visible.max().y - size.height;
-        let x = (settings.mid().x - size.width / 2.)
-            .round()
-            .clamp(visible.min().x, max_x);
-        let y = (settings.mid().y - size.height / 2.)
-            .round()
-            .clamp(visible.min().y, max_y);
-        for origin in [
-            NSPoint::new(x, (settings.min().y - GAP - size.height).min(max_y)),
-            NSPoint::new(x, (settings.max().y + GAP).max(visible.min().y)),
-            NSPoint::new((settings.max().x + GAP).max(visible.min().x), y),
-            NSPoint::new((settings.min().x - GAP - size.width).min(max_x), y),
-        ] {
-            if (visible.min().x..=max_x).contains(&origin.x)
-                && (visible.min().y..=max_y).contains(&origin.y)
-            {
-                return Some(NSRect::new(origin, size));
+    if visible.size.width < size.width || visible.size.height < size.height {
+        return None;
+    }
+    let max_x = visible.max().x - size.width;
+    let max_y = visible.max().y - size.height;
+    let sidebar = (settings.size.width - size.width).clamp(0., 220.);
+    let x = (settings.mid().x + (sidebar - size.width) / 2.)
+        .round()
+        .clamp(visible.min().x, max_x);
+    let y = (settings.mid().y - size.height / 2.)
+        .round()
+        .clamp(visible.min().y, max_y);
+    let origins = [
+        NSPoint::new(x, settings.min().y - GAP - size.height),
+        NSPoint::new((settings.max().x + GAP).max(visible.min().x), y),
+        NSPoint::new((settings.min().x - GAP - size.width).min(max_x), y),
+        NSPoint::new(x, settings.max().y + GAP),
+    ];
+    let origin = origins
+        .into_iter()
+        .find(|p| {
+            (visible.min().x..=max_x).contains(&p.x) && (visible.min().y..=max_y).contains(&p.y)
+        })
+        .unwrap_or_else(|| match surface {
+            GuideSurface::Setup => {
+                let left = settings.min().x - visible.min().x;
+                let right = visible.max().x - settings.max().x;
+                NSPoint::new(
+                    if left >= right {
+                        visible.min().x
+                    } else {
+                        max_x
+                    },
+                    y,
+                )
             }
+            GuideSurface::Panel => {
+                NSPoint::new(x, (settings.min().y + 64.).clamp(visible.min().y, max_y))
+            }
+        });
+    Some(NSRect::new(origin, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+    }
+
+    #[test]
+    fn guide_stays_on_the_settings_display_even_when_only_the_other_display_has_space() {
+        let right = rect(0., 0., 1440., 900.);
+        let left = rect(-1280., 0., 1280., 800.);
+        let visible = rect(-1280., 52., 1280., 720.);
+        let displays = [(right, right), (left, visible)];
+        let size = NSSize::new(420., 164.);
+        for settings in [
+            left,
+            rect(-1040., 100., 800., 600.),
+            rect(-480., 85., 800., 650.),
+        ] {
+            let guide = guide_frame(size, settings, displays, right, GuideSurface::Panel).unwrap();
+            assert!(guide.min().x >= visible.min().x && guide.max().x <= visible.max().x);
+            assert!(guide.min().y >= visible.min().y && guide.max().y <= visible.max().y);
         }
     }
-    None
+
+    #[test]
+    fn setup_exposes_the_drag_row_when_it_cannot_fit_beside_settings() {
+        let display = rect(0., 0., 1280., 800.);
+        for settings in [rect(300., 80., 680., 640.), rect(160., 80., 680., 640.)] {
+            let setup = guide_frame(
+                NSSize::new(500., 420.),
+                settings,
+                [(display, display)],
+                display,
+                GuideSurface::Setup,
+            )
+            .unwrap();
+            assert!(setup.min().x >= display.min().x && setup.max().x <= display.max().x);
+            let exposed = (settings.min().x - setup.min().x).max(setup.max().x - settings.max().x);
+            assert!(exposed >= 300.);
+        }
+    }
+
+    #[test]
+    fn guide_prefers_open_space_below_the_content_pane() {
+        let display = rect(0., 0., 1440., 900.);
+        let settings = rect(300., 230., 800., 600.);
+        let guide = guide_frame(
+            NSSize::new(420., 164.),
+            settings,
+            [(display, display)],
+            display,
+            GuideSurface::Panel,
+        )
+        .unwrap();
+        assert!(guide.max().y < settings.min().y);
+        assert!(guide.mid().x > settings.mid().x && guide.max().x <= settings.max().x);
+    }
 }

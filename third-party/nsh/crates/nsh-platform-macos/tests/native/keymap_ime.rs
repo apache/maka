@@ -133,7 +133,7 @@ fn Fixture() -> impl IntoElement {
         .child(view().test_id("host").focusable(true).h(px(50.0)).w_full())
 }
 
-fn pump(ms: u64) {
+pub(super) fn pump(ms: u64) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     let deadline = Instant::now() + Duration::from_millis(ms);
     // SAFETY: AppKit's immutable default run-loop mode.

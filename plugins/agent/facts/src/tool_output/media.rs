@@ -166,8 +166,11 @@ impl ToolSuccess {
         self.operation_binding_confirmed
     }
 
-    pub fn into_json(self) -> Result<Value, String> {
-        let output = match self.value {
+    pub fn into_code_value(self) -> Result<Value, String> {
+        self.into_output()?.into_code_value()
+    }
+    fn into_output(self) -> Result<ToolOutput, String> {
+        Ok(match self.value {
             ToolSuccessValue::Output(output)
             | ToolSuccessValue::Projected { output, .. }
             | ToolSuccessValue::Content { output, .. } => output,
@@ -176,8 +179,10 @@ impl ToolSuccess {
             | ToolSuccessValue::Video { .. } => {
                 return Err("media tool output requires a durable conversation Run".into());
             }
-        };
-        match output {
+        })
+    }
+    pub fn into_json(self) -> Result<Value, String> {
+        match self.into_output()? {
             ToolOutput::Json(value) => Ok(value),
             ToolOutput::Mcp(result) => {
                 serde_json::to_value(result).map_err(|error| error.to_string())

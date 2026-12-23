@@ -636,6 +636,63 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
     )
     .with_configure(maka_event_log::content::register_sql_functions)
     .with_data(migrate_v101::migrate),
+    maka_event_log::migration::Migration::sql(
+        102,
+        "room invitations and guest memberships",
+        include_str!("../migrations/0102_room_invites.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        103,
+        "room wake delivery and reply landmarks",
+        include_str!("../migrations/0103_room_wakes.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        104,
+        "rename default active bot session titles to Baka",
+        include_str!("../migrations/0104_rename_bot_session_title.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        105,
+        "project Recall transcript visibility for live messages",
+        include_str!("../migrations/0105_recall_transcript_visibility.sql"),
+    )
+    .with_data(recall::index::migrate_transcript_visibility),
+    maka_event_log::migration::Migration::sql(
+        106,
+        "index Recall conversations and words by message",
+        include_str!("../migrations/0106_recall_message_index.sql"),
+    )
+    .with_data(recall::backfill::initialize),
+    maka_event_log::migration::Migration::sql(
+        107,
+        "project Recall tool results and cut-consistent stage intervals",
+        include_str!("../migrations/0107_recall_tool_stages.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        108,
+        "schedule non-blocking repack of sparse Recall blocks",
+        include_str!("../migrations/0108_recall_repack_zombie_blocks.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        109,
+        "store per-room display name overrides for owner, local, and remote members",
+        include_str!("../migrations/0109_room_member_display_name.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        110,
+        "store content-addressed custom avatar references for Room participants",
+        include_str!("../migrations/0110_room_member_avatars.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        111,
+        "mount Room spaces and separate guest actors from membership",
+        include_str!("../migrations/0111_room_spaces.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        112,
+        "index Recall user origins for chat history",
+        include_str!("../migrations/0112_recall_user_origin.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(

@@ -18,7 +18,8 @@
  */
 
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import type { DataTableSelection } from 'nsh/base';
+import type { TextSelectionEndpoint } from 'nsh';
+import type { DataTableSelection, TextViewBlock, TextViewInline } from 'nsh/base';
 import { csvGridRow, type ParsedCsv } from './viewers/csvParser.ts';
 import type { SpreadsheetPreviewReady } from './viewers/SpreadsheetView';
 import type { WorkspaceFileTarget } from './workspaceFileState';
@@ -39,7 +40,7 @@ export type ExtractedFileSelection = {
   readonly endLine: number;
 };
 
-const MAX_QUOTE_UTF8_BYTES = 4000;
+export const MAX_QUOTE_UTF8_BYTES = 4000;
 
 function dedentBlock(raw: string): string {
   const lines = raw.split('\n');
@@ -149,7 +150,7 @@ export type TableRange = {
   address: string;
 };
 
-export function tableQuoteSource(
+export function selectionQuoteSource(
   { title, path }: Pick<WorkspaceFileTarget, 'title' | 'path'>,
   attachmentLabel: string,
 ): string {
@@ -193,8 +194,211 @@ type TableQuoteResult =
   | { kind: 'ready'; quote: QuoteRef; truncated: boolean }
   | { kind: 'missing' | 'tooLarge' };
 
-function tableString(value: string): string {
+function quoteString(value: string): string {
   return JSON.stringify(value).replaceAll('[', '\\u005b');
+}
+
+export function validExcerpt(text: string): boolean {
+  return (
+    text.length <= MAX_QUOTE_UTF8_BYTES &&
+    !!text.trim() &&
+    new TextEncoder().encode(text).length <= MAX_QUOTE_UTF8_BYTES
+  );
+}
+
+function excerptLabel(source: string, suffix: string): string {
+  const file = source.replace(/[\r\n]+/g, ' ');
+  const extension = file.match(/\.(?:docx|pdf)$/i)?.[0] ?? '';
+  const stem = file.slice(0, file.length - extension.length);
+  return (
+    clampUtf8(stem, 64 - extension.length - new TextEncoder().encode(suffix).length) +
+    extension +
+    suffix
+  );
+}
+
+export function buildDocxQuote(source: string, text: string): QuoteRef | null {
+  return validExcerpt(text) ? { label: excerptLabel(source, ''), text } : null;
+}
+
+export function buildPdfQuote(source: string, pageLabel: string, text: string): QuoteRef {
+  return { label: excerptLabel(source, ' · ' + pageLabel), text };
+}
+
+// NSH searchMatches counts inline code and other non-text runs but leaves them unmarked.
+function markable(run: TextViewInline): boolean {
+  return (
+    run.type === 'text' ||
+    run.type === 'break' ||
+    ('content' in run && run.type !== 'custom' && run.content.every(markable))
+  );
+}
+
+// NSH skips U+FFFC on copy. Web merges boundary breaks and can omit trailing spaces.
+const unreliableCopyOffset = /[\r\uFFFC]|^\n|\n$|[ \t](?:[\n\t]|$)/;
+
+export function docxTextMap(
+  title: string,
+  paragraphs: readonly string[],
+  blocks: readonly TextViewBlock[],
+  terminal = false,
+) {
+  const offset = title ? title.length + 2 : 0;
+  const parts = title ? [title, '\n\n'] : [];
+  const rows: {
+    index: number;
+    start: number;
+    end: number;
+    mapping: 'unknown' | 'copyOnly' | 'highlight';
+    table: boolean;
+  }[] = [];
+  let cursor = offset;
+  for (const [index, block] of blocks.entries()) {
+    if (cursor > offset) {
+      parts.push('\n\n');
+      cursor += 2;
+    }
+    const paragraph = paragraphs[index]!;
+    parts.push(paragraph);
+    const table = block.type === 'table';
+    // NSH terminal table borders can count as list markers in the copied prefix.
+    const markableBlock =
+      ((block.type === 'paragraph' || block.type === 'heading') && block.content.every(markable)) ||
+      (table &&
+        !terminal &&
+        block.head.length >= 2 &&
+        block.head.every((cell) => cell.content.every(markable)) &&
+        (block.rows ?? []).every((row) => row.every((cell) => cell.content.every(markable))) &&
+        paragraph.split('\n').every((line) => {
+          const cells = line.split('\t');
+          return cells.length === block.head.length && cells.every(Boolean);
+        }));
+    const end = cursor + paragraph.length;
+    // NSH terminal headings flatten inline styles, including search matches, to plain text.
+    const mapping =
+      !markableBlock || unreliableCopyOffset.test(paragraph)
+        ? 'unknown'
+        : terminal && block.type === 'heading'
+          ? 'copyOnly'
+          : 'highlight';
+    // NSH terminal lists skip rules, while searchMatches still counts their separators.
+    if (!terminal || block.type !== 'rule')
+      rows.push({ index, start: cursor, end, mapping, table });
+    cursor = end;
+  }
+  return {
+    plain: parts.join(''),
+    offset,
+    titleLength: title.length,
+    exactTitle: !unreliableCopyOffset.test(title),
+    rows,
+    count: blocks.length,
+  };
+}
+
+export type DocxSelection = {
+  text: string;
+  start?: number;
+  anchor?: TextSelectionEndpoint;
+  focus?: TextSelectionEndpoint;
+  firstBlock?: number | null;
+  lastBlock?: number | null;
+  webWindow?: 'stable' | 'recycled';
+};
+
+export function docxQuoteRanges(
+  map: ReturnType<typeof docxTextMap>,
+  { text, start, anchor, focus, firstBlock, lastBlock, webWindow }: DocxSelection,
+) {
+  const none = { title: [], body: [] };
+  const { plain, offset, titleLength, rows } = map;
+  // NSH gives the fixed title no row key. Only the body TextView recycles its blocks.
+  if (!anchor && !focus && start !== undefined && start < titleLength) {
+    const end = start + text.length;
+    if (end > titleLength) {
+      // Web Select All can join the fixed title to a body missing its first rows.
+      if (firstBlock !== 0) return null;
+    } else if (Number.isSafeInteger(start) && start >= 0 && plain.startsWith(text, start)) {
+      if (map.exactTitle) return { title: [{ start, end }], body: [] };
+      if (!unreliableCopyOffset.test(plain.slice(0, end))) return none;
+    }
+  }
+  if (webWindow === 'recycled') return null;
+  const entire = firstBlock === 0 && lastBlock === map.count - 1;
+  // NSH copies only one line break next to a multi-cell table row.
+  const lines = (s: string) => s.replaceAll('\n\n', '\n');
+  // NSH virtualizes TextView blocks. Copy offsets skip recycled rows and a
+  // Shift-selection can retain both endpoints while losing the text between.
+  const position = (end: TextSelectionEndpoint) => {
+    const row = rows[Number(end.key)];
+    return row && row.mapping !== 'unknown' && end.offset >= 0 && row.start + end.offset <= row.end
+      ? row.start + end.offset
+      : undefined;
+  };
+  let end: number;
+  if (anchor || focus) {
+    const visible = (endpoint?: TextSelectionEndpoint) => {
+      if (!endpoint) return firstBlock === 0;
+      const index = rows[Number(endpoint.key)]?.index;
+      return (
+        index !== undefined &&
+        firstBlock != null &&
+        lastBlock != null &&
+        firstBlock <= index &&
+        index <= lastBlock
+      );
+    };
+    const complete = entire || anchor?.key === focus?.key || (visible(anchor) && visible(focus));
+    const a = anchor ? position(anchor) : start;
+    const b = focus ? position(focus) : start;
+    if (
+      a === undefined ||
+      b === undefined ||
+      (!anchor && a >= titleLength) ||
+      (!focus && b >= titleLength)
+    ) {
+      return complete ? none : null;
+    }
+    start = Math.min(a, b);
+    end = Math.max(a, b);
+    if (plain.startsWith('\n\n', start)) start += 2;
+    if (plain.slice(end - 2, end) === '\n\n') end -= 2;
+    const expected = plain.slice(start, end);
+    if (expected !== text) {
+      return complete || lines(expected) === lines(text) ? none : null;
+    }
+  } else {
+    if (!entire && webWindow !== 'stable' && text.includes('\n')) {
+      if (firstBlock == null || lastBlock == null) return null;
+      const from = firstBlock === 0 ? 0 : rows[firstBlock]?.start;
+      const to = rows[lastBlock]?.end;
+      if (
+        from === undefined ||
+        to === undefined ||
+        !lines(plain.slice(from, to)).includes(lines(text))
+      )
+        return null;
+    }
+    if (firstBlock !== 0 || start === undefined || !Number.isSafeInteger(start) || start < 0)
+      return none;
+    let afterTable = false;
+    for (const row of rows) {
+      if (row.start > start + 1) break;
+      if (row.mapping === 'unknown') return none;
+      if (afterTable || (row.table && row.start > 0 && start >= plain.indexOf('\t', row.start)))
+        start++;
+      afterTable = row.table;
+    }
+    end = start + text.length;
+    if ((!rows.length && end > titleLength) || plain.slice(start, end) !== text) return none;
+  }
+  if (!map.exactTitle && (!anchor || !focus)) return none;
+  if (rows.some((row) => row.mapping !== 'highlight' && row.start < end && row.end > start))
+    return none;
+  return {
+    title: start < titleLength ? [{ start, end: Math.min(end, titleLength) }] : [],
+    body: end > offset ? [{ start: Math.max(start - offset, 0), end: end - offset }] : [],
+  };
 }
 
 type TableData =
@@ -231,6 +435,29 @@ function tableRowReader(table: TableData, columns: readonly number[]) {
   };
 }
 
+function tableSourceLabel(file: string, encoder: TextEncoder): string {
+  const bytes = encoder.encode(file);
+  if (bytes.length <= 64) return file;
+
+  let hash = 0x811c9dc5;
+  for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01000193);
+  const tag = ' · ' + (hash >>> 0).toString(16).padStart(8, '0');
+  const budget = 64 - encoder.encode(tag).length;
+  const parts = file.split(/\/|\\\\/);
+  let tail = '';
+  for (let i = parts.length - 1; i > 0; i--) {
+    const next = '/' + parts[i]! + tail;
+    if (ELLIPSIS_UTF8_BYTES + encoder.encode(next).length > budget) break;
+    tail = next;
+  }
+  if (tail) return '…' + tail + tag;
+
+  const name = parts.at(-1)!;
+  const extension = name.match(/\.(?:xlsx|xlsm|xls|xlsb|ods|csv|tsv)$/i)?.[0] ?? '';
+  const stem = name.slice(0, name.length - extension.length);
+  return clampUtf8(stem, budget - extension.length) + extension + tag;
+}
+
 export function buildTableQuote(
   range: TableRange,
   table: TableData,
@@ -243,10 +470,9 @@ export function buildTableQuote(
   const tooLarge = { kind: 'tooLarge' } as const;
   if (height * (3 * columns.length + 4) > MAX_QUOTE_UTF8_BYTES) return tooLarge;
   const encoder = new TextEncoder();
-  const file = tableString(source).slice(1, -1);
-  const sheet = 'active' in table ? [tableString(table.active.activeSheet).slice(1, -1)] : [];
+  const sheet = 'active' in table ? [quoteString(table.active.activeSheet).slice(1, -1)] : [];
   const separator = ' · ';
-  const header = [file, ...sheet, address, previewLabel].join(separator);
+  const header = [...sheet, address, previewLabel].join(separator);
   let remaining = MAX_QUOTE_UTF8_BYTES - encoder.encode(header).length;
   let warning = '';
   const lines = [header];
@@ -264,7 +490,7 @@ export function buildTableQuote(
       const value = row.values[c];
       if (value === undefined) return { kind: 'missing' } as const;
       if (value.length + 2 > remaining) return tooLarge;
-      const encoded = tableString(value);
+      const encoded = quoteString(value);
       remaining -= encoder.encode(encoded).length;
       if (remaining < 0) return tooLarge;
       values.push(encoded);
@@ -274,7 +500,7 @@ export function buildTableQuote(
   if ('headerRow' in table && firstRow > 0) {
     const headings = encodeRow(0, separator);
     if (typeof headings !== 'string') return headings;
-    lines[0] = [file, address + headings, previewLabel].join(separator);
+    lines[0] = [address + headings, previewLabel].join(separator);
   }
   for (let r = firstRow; r <= lastRow; r++) {
     const line = encodeRow(r, `\n${r + 1} `);
@@ -282,18 +508,13 @@ export function buildTableQuote(
     lines.push(line);
   }
   lines[0] += warning;
+  const file = quoteString(source).slice(1, -1);
   const label = [address, ...sheet, file].join(separator);
-  const compact = `${firstRow + 1}–${lastRow + 1} × ${columns.length}`;
   return {
     kind: 'ready',
     truncated: !!warning,
     quote: {
-      label:
-        encoder.encode(label).length <= 64
-          ? label
-          : encoder.encode(address).length <= 64
-            ? address
-            : compact,
+      label: encoder.encode(label).length <= 64 ? label : tableSourceLabel(file, encoder),
       text: lines.join(''),
     },
   };

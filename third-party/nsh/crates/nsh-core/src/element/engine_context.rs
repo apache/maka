@@ -64,7 +64,7 @@ impl fmt::Debug for EngineContext {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The context of the engine on this thread.
     static CURRENT: RefCell<Option<EngineContext>> = const { RefCell::new(None) };
 }

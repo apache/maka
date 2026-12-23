@@ -47,6 +47,10 @@ const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `nsh-icon`): an app locked to a version it matches is served.
 const NSH_ICON: &str = "^0.2";
 
+/// The version of `nsh-icon` the prebuilt host and release runner link:
+/// the workspace's, as `Cargo.lock` pins it.
+const NSH_ICON_LINKED: &str = "0.2.4";
+
 /// nsh-icon's icon sets (native-shell/nsh-icon `sets/`). Their icons reach TSX
 /// as TS constants drawn by `nsh-icon`'s `<Icon>`; their
 /// `#[native_module]` registers nothing and only makes the crate an nshm
@@ -72,8 +76,12 @@ const ICON_GATE: &str = "nsh_part_icon";
 /// the features the app turns on.
 static SERVED: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
 
+/// The specifier apps import `nsh-extra`'s modules from, its package's
+/// name.
+pub(crate) const EXTRA_SPECIFIER: &str = "nsh-extra";
+
 /// Each export of `nsh-extra` and the feature that makes it.
-const EXTRA_EXPORTS: &[(&str, &str)] = &[
+pub(crate) const EXTRA_EXPORTS: &[(&str, &str)] = &[
     ("Camera", "camera"),
     ("Location", "location"),
     ("Photos", "photos"),
@@ -163,6 +171,18 @@ pub(crate) fn serves(krate: &AppCrate) -> bool {
         }
         _ => false,
     }
+}
+
+/// The version of nshm `name` from `source` (as `nsh.lock` has them) that
+/// the prebuilt runner links when it serves an app locked to `version`
+/// ([`serves`]): `nsh-icon` from crates.io; `None` for nshm apps build.
+pub(crate) fn runner_links(
+    name: &str,
+    source: Option<&str>,
+    version: &str,
+) -> Option<&'static str> {
+    (name == "nsh-icon" && source == Some("crates.io") && icon_matches(version))
+        .then_some(NSH_ICON_LINKED)
 }
 
 fn icon_matches(version: &str) -> bool {
@@ -434,6 +454,56 @@ mod tests {
                 manifest.contains(&format!("\n{feature} = [")),
                 "nsh-extra has no feature {feature}"
             );
+        }
+    }
+
+    /// The runner links the workspace's `nsh-icon`, a version it serves.
+    #[test]
+    fn the_runner_links_the_workspace_nsh_icon() {
+        let lock =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+                .unwrap();
+        let locked = lock
+            .split("[[package]]")
+            .find(|p| p.contains("\nname = \"nsh-icon\"\n"))
+            .and_then(|p| p.lines().find_map(|l| l.strip_prefix("version = ")))
+            .map(|v| v.trim_matches('"'));
+        assert_eq!(locked, Some(NSH_ICON_LINKED));
+        assert!(icon_matches(NSH_ICON_LINKED));
+        assert_eq!(
+            runner_links("nsh-icon", Some("crates.io"), "0.2.9"),
+            Some(NSH_ICON_LINKED)
+        );
+        assert_eq!(runner_links("nsh-icon", Some("crates.io"), "0.3.0"), None);
+        assert_eq!(
+            runner_links("nsh-icon", Some("git+https://example.com/icon"), "0.2.9"),
+            None
+        );
+        assert_eq!(runner_links("nsh-extra", Some("crates.io"), "0.2.9"), None);
+    }
+
+    /// Each module of `nsh-extra` is the part `extra-<module>` a host
+    /// reports (`nsh_engine::HOST_PARTS`), linked by the runner's gate for
+    /// it, and every such part is a module.
+    #[test]
+    fn extra_modules_are_host_parts() {
+        let features: Vec<&str> = EXTRA_EXPORTS.iter().map(|(_, f)| *f).collect();
+        for feature in &features {
+            let part = format!("extra-{feature}");
+            assert!(
+                nsh_engine::HOST_PARTS.contains(&part.as_str()),
+                "a host does not report `{part}`"
+            );
+            let served = [("nsh-extra".to_owned(), vec![(*feature).to_owned()])];
+            assert_eq!(gates_of(&served), [crate::native_features::gate_of(&part)]);
+        }
+        for part in nsh_engine::HOST_PARTS {
+            if let Some(module) = part.strip_prefix("extra-") {
+                assert!(
+                    features.contains(&module),
+                    "nsh-extra has no module {module}"
+                );
+            }
         }
     }
 

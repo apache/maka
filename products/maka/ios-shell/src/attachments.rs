@@ -119,7 +119,7 @@ impl Drop for UploadAttempt {
 #[nsh_core::element::class]
 struct DocumentPreview {
     pages: Option<tokio::sync::mpsc::Sender<media::DocumentPage>>,
-    name: String,
+    item: media::PreviewItem,
     cancel: CancellationToken,
 }
 
@@ -131,10 +131,10 @@ impl Drop for DocumentPreview {
 
 #[nsh_core::element::class]
 impl DocumentPreview {
-    pub fn present(&self, blob: PickedBlob) -> Later<()> {
+    pub fn present(&self, blob: PickedBlob) -> Later<media::PreviewResult> {
         Later::new(media::preview_document(
             blob.0,
-            self.name.clone(),
+            self.item.clone(),
             self.cancel.clone(),
             None,
         ))
@@ -152,9 +152,9 @@ impl DocumentPreview {
         }
         let (send, pages) = tokio::sync::mpsc::channel(1);
         self.pages = Some(send);
-        Ok(Later::new(media::preview_document(
+        let preview = media::preview_document(
             blob.0,
-            self.name.clone(),
+            self.item.clone(),
             self.cancel.clone(),
             Some(media::DocumentGallery {
                 index,
@@ -162,7 +162,8 @@ impl DocumentPreview {
                 request,
                 pages,
             }),
-        )))
+        );
+        Ok(Later::new(async move { preview.await.map(|_| ()) }))
     }
 
     pub fn supply(
@@ -279,13 +280,40 @@ impl IosAttachments {
     ) -> Option<Instance<DocumentPreview>> {
         Some(Instance::new(DocumentPreview {
             pages: None,
-            name: media::document_name(&mime_type, &name)?,
+            item: match mime_type.as_str() {
+                "image/jpeg" => media::PreviewItem::Markup("Image.jpg"),
+                "image/png" => media::PreviewItem::Markup("Image.png"),
+                _ => media::PreviewItem::Document(media::document_name(&mime_type, &name)?),
+            },
             cancel: CancellationToken::new(),
         }))
     }
 
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
         Later::new(media::share(blob.0, name))
+    }
+
+    pub fn scan_text_available(&self, sys: System) -> Later<bool> {
+        if !sys.access.allows_picker() {
+            return Later::new(ready(Ok::<_, JsError>(false)));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Later::new(ready(Ok::<_, JsError>(false)))
+        }
+
+        #[cfg(target_os = "ios")]
+        Later::new(async {
+            nsh_core::element::run_on_main_thread(|| {
+                let view = objc2_ui_kit::UITextView::new(objc2::MainThreadMarker::new().unwrap());
+                // SAFETY: iOS 15 standard edit action, with no sender.
+                unsafe {
+                    view.canPerformAction_withSender(objc2::sel!(captureTextFromCamera:), None)
+                }
+            })
+            .await
+            .map_err(|err| JsError::Error(err.to_string()))
+        })
     }
 
     pub fn live_text(&self, image: nsh_core::element::NodeRef) {

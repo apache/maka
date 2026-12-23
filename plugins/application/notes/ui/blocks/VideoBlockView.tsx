@@ -40,7 +40,7 @@ import {
   radius,
   textTooltip,
 } from '../../../../../products/maka/workbench/app/ui';
-import { formatTimestamp, type VideoMarker } from '../markdownCodec';
+import { formatTimestamp, normalizeVideoSrcInput, type VideoMarker } from '../markdownCodec';
 
 export interface CapturedVideoFrame {
   readonly uri: string;
@@ -230,13 +230,11 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
     };
 
     const commitSrc = () => {
-      const trimmed = urlDraft().trim();
-      if (!trimmed) return;
+      const normalized = normalizeVideoSrcInput(urlDraft());
+      if (!normalized) return;
       loadError.set(null);
       captureError.set(null);
       capturedFrame.set(null);
-      const normalized =
-        trimmed.startsWith('/') && !trimmed.startsWith('file://') ? `file://${trimmed}` : trimmed;
       props.updateAttributes({ src: normalized });
       urlDraft.set('');
     };

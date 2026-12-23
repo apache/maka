@@ -18,6 +18,8 @@
  */
 
 import {
+  announce,
+  lifecycle,
   type AnimatedValue,
   cleanup,
   createAnimatedValue,
@@ -27,11 +29,11 @@ import {
   platform,
   reduceMotion,
   type Bounds,
+  type JSX,
   type ScrollRef,
   type Signal,
   keyboardFrame,
   keymap,
-  lifecycle,
   safeAreaInsets,
   Scroll,
   signal,
@@ -82,15 +84,19 @@ import {
   togglePinSession,
   filteredSessions,
   scopedBots,
+  scopedJoinedRooms,
+  type JoinedRoom,
   scopedCatalogComplete,
   scopedSessionLoad,
   openHostBot,
+  markHostBotRead,
   readRoom,
   type ScopedSession,
 } from '../../state/sessions';
-import { spacing, type } from '../../theme/tokens';
+import { motion, spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
+  BannerNotice,
   Button,
   EmptyState,
   glassSurfaceStyle,
@@ -110,7 +116,7 @@ import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
-import { selectableChats, type Selection } from './chatListSelection';
+import { botReadTarget, selectableChats, type Selection } from './chatListSelection';
 import {
   ChatListSelectionBar,
   type ChatSelection,
@@ -214,6 +220,7 @@ function ChatTabs(props: {
                 <Tab
                   testID={'chat-tab-' + tab().id}
                   selected={active()}
+                  class={`transition-colors duration-${motion.release} motion-reduce:transition-none`}
                   accessibilityActions={
                     active() && canLoadMoreSessions()
                       ? [{ name: 'nextPage', label: tr('Load more') }]
@@ -367,6 +374,7 @@ function SessionRow(props: {
 
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
+    if (unread(props.item)) return 'working' as const;
     return null;
   };
 
@@ -375,6 +383,7 @@ function SessionRow(props: {
       role="button"
       accessibilityLabel={[
         tr('Conversation: {title}', { title: s().title }),
+        unread(props.item) && tr('Unread'),
         selection.editing() && s().kind === 'room' && tr('Room'),
         selection.editing() && props.item.hostName,
         unavailable() &&
@@ -395,7 +404,7 @@ function SessionRow(props: {
       class={
         disabled()
           ? undefined
-          : 'active:bg-row-pressed transition-colors duration-150 motion-reduce:transition-none'
+          : `active:bg-row-pressed transition-colors duration-${motion.release} motion-reduce:transition-none`
       }
       style={{
         minHeight: 70,
@@ -416,7 +425,7 @@ function SessionRow(props: {
             else={<View style={{ width: 12, height: 2, backgroundColor: token('glass-muted') }} />}
           >
             <View
-              class="transition-colors duration-150 motion-reduce:transition-none"
+              class={`transition-colors duration-${motion.release} motion-reduce:transition-none`}
               style={{
                 width: 24,
                 height: 24,
@@ -541,6 +550,39 @@ function SessionRow(props: {
         <GroupDivider inset={16} />
       </If>
     </View>
+  );
+}
+
+function BotReadMenu(props: { bot: ReturnType<typeof scopedBots>[number]; children: JSX.Element }) {
+  const target = computed(() => botReadTarget(props.bot));
+  const busy = signal(false);
+  const markRead = async (id: string) => {
+    if (busy()) return;
+    const current = scopedBots().find(({ host }) => host.rootId === props.bot.host.rootId);
+    const read = current && botReadTarget(current);
+    // A native menu can outlive a reconnect, Bot replacement or either unread tail.
+    if (!read || id !== JSON.stringify(read)) return showToast(tr('Refresh and try again.'));
+    busy.set(true);
+    try {
+      await markHostBotRead(read);
+    } catch (cause) {
+      console.warn('Could not mark Baka as read', cause);
+      showToast(tr('Could not mark conversations as read.'));
+    } finally {
+      busy.set(false);
+    }
+  };
+  return (
+    <ContextMenu
+      disabled={!target() || busy()}
+      items={
+        target()
+          ? [{ id: JSON.stringify(target()), label: tr('Mark as read'), icon: 'envelope.open' }]
+          : []
+      }
+      onSelect={({ id }) => void markRead(id)}
+      trigger={props.children}
+    />
   );
 }
 
@@ -672,6 +714,7 @@ export function ChatListScreen(props: {
   covered: boolean;
   registerRows(rows: () => Iterable<ScopedSession>): () => void;
   onOpenMirror(rootId?: string): void;
+  onOpenJoinedRoom(room: JoinedRoom): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
   const insets = safeAreaInsets();
@@ -813,6 +856,17 @@ export function ChatListScreen(props: {
     selectionEpoch++;
     selection.reset();
   });
+  let announcedCount: number | null = null;
+  const selectedCount = computed(() => (selection.editing() ? selection.count() : null));
+  effect(() => {
+    const count = selectedCount();
+    if (count === announcedCount) return;
+    if (count !== null) {
+      if (!props.active() || lifecycle() !== 'active') return;
+      announce(tr('{count} selected', { count: formatCount(count) }));
+    }
+    announcedCount = count;
+  });
   const beginSelection = () => {
     if (selection.begin()) selectionEpoch++;
   };
@@ -843,7 +897,24 @@ export function ChatListScreen(props: {
     })),
   ];
 
+  const joinedRows = computed(() => {
+    if (
+      (category() !== 'room' && category() !== 'all') ||
+      projects.selected() ||
+      showingArchivedSessions()
+    )
+      return [];
+    const query = sessionSearchQuery().trim().toLowerCase();
+    return scopedJoinedRooms().flatMap((group) =>
+      'rooms' in group
+        ? group.rooms
+            .filter((room) => room.title.toLowerCase().includes(query))
+            .map((room) => ({ ...room, rootId: group.rootId, guestHostName: group.hostName }))
+        : [],
+    );
+  });
   const hasAnySessions = () =>
+    joinedRows().length > 0 ||
     sections().attention.length > 0 ||
     sections().working.length > 0 ||
     sections().pinned.length > 0 ||
@@ -1139,40 +1210,42 @@ export function ChatListScreen(props: {
                 >
                   <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
                     {(bot) => (
-                      <GroupRow
-                        title="Maka Bot"
-                        subtitle={bot().outbox?.preview || undefined}
-                        chevron
-                        leading={
-                          bot().session?.session.activity === 'working' ||
-                          bot().session?.session.activity === 'waiting' ? (
-                            <ThinkingMark
-                              size={18}
-                              surface="surface"
-                              state={() =>
-                                bot().session?.session.activity === 'waiting'
-                                  ? 'waiting'
-                                  : 'working'
-                              }
-                            />
-                          ) : (
-                            <Icon name="sparkles" color={token('primary')} size={16} />
-                          )
-                        }
-                        trailing={
-                          bot().session?.session.activity === 'working' ? (
-                            <ShimmerText
-                              text={tr('Running')}
-                              style={type.caption}
-                              surface="surface"
-                            />
-                          ) : (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
-                            bot().session?.session.hasUnread ? (
-                            <StatusDot kind="working" size={7} />
-                          ) : undefined
-                        }
-                        onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
-                      />
+                      <BotReadMenu bot={bot()}>
+                        <GroupRow
+                          title="Baka"
+                          subtitle={bot().outbox?.preview || undefined}
+                          chevron
+                          leading={
+                            bot().session?.session.activity === 'working' ||
+                            bot().session?.session.activity === 'waiting' ? (
+                              <ThinkingMark
+                                size={18}
+                                surface="surface"
+                                state={() =>
+                                  bot().session?.session.activity === 'waiting'
+                                    ? 'waiting'
+                                    : 'working'
+                                }
+                              />
+                            ) : (
+                              <Icon name="baka" color={token('primary')} size={16} />
+                            )
+                          }
+                          trailing={
+                            bot().session?.session.activity === 'working' ? (
+                              <ShimmerText
+                                text={tr('Running')}
+                                style={type.caption}
+                                surface="surface"
+                              />
+                            ) : (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
+                              bot().session?.session.hasUnread ? (
+                              <StatusDot kind="working" size={7} />
+                            ) : undefined
+                          }
+                          onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
+                        />
+                      </BotReadMenu>
                     )}
                   </Each>
                 </View>
@@ -1187,57 +1260,61 @@ export function ChatListScreen(props: {
                 <View style={{ flexDirection: 'row', gap: 8 }}>
                   <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
                     {(bot) => (
-                      <View
-                        role="button"
-                        accessibilityLabel={tr('{name} Bot', { name: bot().host.hostName })}
-                        onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
-                        class="active:bg-row-pressed"
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 7,
-                          minHeight: 38,
-                          maxWidth: 172,
-                          paddingHorizontal: 12,
-                          backgroundColor: token('surface'),
-                          borderRadius: 12,
-                          borderCurve: 'continuous',
-                        }}
-                      >
-                        <If
-                          when={
-                            bot().session?.session.activity === 'working' ||
-                            bot().session?.session.activity === 'waiting'
-                          }
-                          else={
-                            (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
-                            bot().session?.session.hasUnread ? (
-                              <StatusDot kind="working" size={7} />
-                            ) : (
-                              <Icon name="sparkles" color={token('muted-foreground')} size={14} />
-                            )
-                          }
-                        >
-                          <ThinkingMark
-                            size={14}
-                            surface="surface"
-                            state={() =>
-                              bot().session?.session.activity === 'waiting' ? 'waiting' : 'working'
-                            }
-                          />
-                        </If>
-                        <Text
+                      <BotReadMenu bot={bot()}>
+                        <View
+                          role="button"
+                          accessibilityLabel={tr('{name} Baka', { name: bot().host.hostName })}
+                          onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
+                          class="active:bg-row-pressed"
                           style={{
-                            ...type.footnote,
-                            color: token('foreground'),
-                            numberOfLines: 1,
-                            textOverflow: 'ellipsis',
-                            flexShrink: 1,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 7,
+                            minHeight: 38,
+                            maxWidth: 172,
+                            paddingHorizontal: 12,
+                            backgroundColor: token('surface'),
+                            borderRadius: 12,
+                            borderCurve: 'continuous',
                           }}
                         >
-                          {tr('{name} Bot', { name: bot().host.hostName })}
-                        </Text>
-                      </View>
+                          <If
+                            when={
+                              bot().session?.session.activity === 'working' ||
+                              bot().session?.session.activity === 'waiting'
+                            }
+                            else={
+                              (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
+                              bot().session?.session.hasUnread ? (
+                                <StatusDot kind="working" size={7} />
+                              ) : (
+                                <Icon name="baka" color={token('muted-foreground')} size={14} />
+                              )
+                            }
+                          >
+                            <ThinkingMark
+                              size={14}
+                              surface="surface"
+                              state={() =>
+                                bot().session?.session.activity === 'waiting'
+                                  ? 'waiting'
+                                  : 'working'
+                              }
+                            />
+                          </If>
+                          <Text
+                            style={{
+                              ...type.footnote,
+                              color: token('foreground'),
+                              numberOfLines: 1,
+                              textOverflow: 'ellipsis',
+                              flexShrink: 1,
+                            }}
+                          >
+                            {tr('{name} Baka', { name: bot().host.hostName })}
+                          </Text>
+                        </View>
+                      </BotReadMenu>
                     )}
                   </Each>
                 </View>
@@ -1313,6 +1390,39 @@ export function ChatListScreen(props: {
             onDelete={onDelete}
             onRequestRename={openRename}
           />
+          <Each of={scopedJoinedRooms()} key={(group) => group.rootId}>
+            {(group) => {
+              const problem = () => {
+                const current = group();
+                return 'error' in current ? current.error : undefined;
+              };
+              return (
+                <If when={problem()}>
+                  {(message) => (
+                    <BannerNotice tone="destructive" title={message()} source={group().hostName} />
+                  )}
+                </If>
+              );
+            }}
+          </Each>
+          <If when={joinedRows().length}>
+            <InsetGroup header={tr('Joined Rooms')}>
+              <Each of={joinedRows()} key={(room) => room.rootId + ':' + room.membershipId}>
+                {(room, i) => (
+                  <GroupRow
+                    title={room().title}
+                    subtitle={[room().hostName, scopedHosts().length > 1 && room().guestHostName]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    chevron
+                    divider={i() + 1 < joinedRows().length}
+                    disabled={selection.editing()}
+                    onPress={() => props.onOpenJoinedRoom(room())}
+                  />
+                )}
+              </Each>
+            </InsetGroup>
+          </If>
           <Each of={sections().projects} key={(section) => section.group.key}>
             {(section) => (
               <SessionSection

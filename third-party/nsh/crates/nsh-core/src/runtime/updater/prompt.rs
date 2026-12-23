@@ -165,8 +165,8 @@ impl UpdatePrompt {
 
 fn message(e: JsError) -> String {
     match e {
-        JsError::Error(m) | JsError::Type(m) => m,
-        other => format!("{other:?}"),
+        JsError::Error(m) | JsError::Type(m) | JsError::Range(m) => m,
+        JsError::Fields(fields) => fields.message,
     }
 }
 
@@ -220,13 +220,13 @@ enum Next {
     Ask,
 }
 
-fn next(preferences: &Preferences, version: &str, can_install: bool, quiet: bool) -> Next {
+fn next(preferences: &Preferences, version: &str, can_install_on_quit: bool, quiet: bool) -> Next {
     if !quiet {
         return Next::Ask;
     }
     if preferences.skipped.as_deref() == Some(version) {
         Next::Nothing
-    } else if preferences.automatic && can_install {
+    } else if preferences.automatic && can_install_on_quit {
         Next::InstallOnQuit
     } else {
         Next::Ask
@@ -282,7 +282,8 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         ..
     } = update;
     let preferences = Preferences::load(sys.data_dir.as_deref());
-    match next(&preferences, &version, can_install, quiet) {
+    let can_install_on_quit = can_install && crate::element::is_desktop();
+    match next(&preferences, &version, can_install_on_quit, quiet) {
         Next::Nothing => return,
         Next::InstallOnQuit => {
             let installed = async {

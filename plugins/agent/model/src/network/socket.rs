@@ -36,6 +36,7 @@ use tokio_tungstenite::tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 const FRAGMENT: usize = 16 * 1024;
+const DEFLATE_TRAILER_LEN: usize = 4;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -68,7 +69,7 @@ struct Read {
     pending: Option<Result<Option<Wire>, WireError>>,
 }
 pub(super) struct Connection {
-    messages: Mutex<()>,
+    messages: Mutex<Option<maka_network::DeflateCompressor>>,
     write: Mutex<Option<Writer>>,
     read: Mutex<Option<Read>>,
     cancelled: CancellationToken,
@@ -80,13 +81,16 @@ impl Connection {
         Self::with_keepalive(socket, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT)
     }
     fn with_keepalive(
-        socket: maka_network::Socket,
+        mut socket: maka_network::Socket,
         keepalive_interval: Duration,
         keepalive_timeout: Duration,
     ) -> Self {
+        let compressor = socket
+            .take_outbound_deflate()
+            .filter(maka_network::DeflateCompressor::can_compress);
         let (write, read) = socket.split();
         Self {
-            messages: Mutex::new(()),
+            messages: Mutex::new(compressor),
             write: Mutex::new(Some(write)),
             read: Mutex::new(Some(Read {
                 socket: read,
@@ -96,6 +100,22 @@ impl Connection {
             keepalive_interval,
             keepalive_timeout,
         }
+    }
+    async fn write_data_frame(
+        &self,
+        initial: Data,
+        payload: Bytes,
+        first: &mut bool,
+        compressed: bool,
+        fin: bool,
+    ) -> Result<(), Error> {
+        let opcode = if *first { initial } else { Data::Continue };
+        let mut frame = Fragment::message(payload, OpCode::Data(opcode), fin);
+        if *first && compressed {
+            frame.header_mut().rsv1 = true;
+        }
+        *first = false;
+        self.write(Wire::Frame(frame)).await
     }
     fn retire(&self) {
         self.cancelled.cancel();
@@ -231,7 +251,7 @@ impl Socket for Connection {
                 Ok(Bytes::from(text))
             }))),
             Frame::Binary(bytes) => Box::pin(async move {
-                let _order = tokio::select! {
+                let mut compressor = tokio::select! {
                     biased;
                     _ = self.cancelled.cancelled() => return Err(Error::Cancelled),
                     order = self.messages.lock() => order,
@@ -241,33 +261,61 @@ impl Socket for Connection {
                     complete: false,
                 };
                 let bytes = Bytes::from(bytes);
+                let mut first = true;
+                if bytes.len() >= maka_network::MIN_COMPRESS_BYTES
+                    && let Some(deflate) = compressor.as_mut()
+                {
+                    let mut compressed = BytesMut::new();
+                    let mut offset = 0;
+                    while offset < bytes.len() {
+                        let end = (offset + FRAGMENT).min(bytes.len());
+                        deflate
+                            .push(&bytes[offset..end], &mut compressed)
+                            .map_err(|cause| websocket_failure("send", cause))?;
+                        while compressed.len() >= FRAGMENT + DEFLATE_TRAILER_LEN {
+                            let chunk = compressed.split_to(FRAGMENT).freeze();
+                            self.write_data_frame(Data::Binary, chunk, &mut first, true, false)
+                                .await?;
+                        }
+                        offset = end;
+                    }
+                    deflate
+                        .finish(&mut compressed)
+                        .map_err(|cause| websocket_failure("send", cause))?;
+                    while compressed.len() > FRAGMENT {
+                        let chunk = compressed.split_to(FRAGMENT).freeze();
+                        self.write_data_frame(Data::Binary, chunk, &mut first, true, false)
+                            .await?;
+                    }
+                    self.write_data_frame(
+                        Data::Binary,
+                        compressed.freeze(),
+                        &mut first,
+                        true,
+                        true,
+                    )
+                    .await?;
+                    lease.complete = true;
+                    return Ok(());
+                }
                 let mut offset = 0;
                 while offset < bytes.len() {
                     let end = (offset + FRAGMENT).min(bytes.len());
-                    let kind = if offset == 0 {
-                        Data::Binary
-                    } else {
-                        Data::Continue
-                    };
-                    self.write(Wire::Frame(Fragment::message(
+                    let fin = end == bytes.len();
+                    self.write_data_frame(
+                        Data::Binary,
                         bytes.slice(offset..end),
-                        OpCode::Data(kind),
+                        &mut first,
                         false,
-                    )))
+                        fin,
+                    )
                     .await?;
                     offset = end;
                 }
-                let kind = if bytes.is_empty() {
-                    Data::Binary
-                } else {
-                    Data::Continue
-                };
-                self.write(Wire::Frame(Fragment::message(
-                    Bytes::new(),
-                    OpCode::Data(kind),
-                    true,
-                )))
-                .await?;
+                if first {
+                    self.write_data_frame(Data::Binary, Bytes::new(), &mut first, false, true)
+                        .await?;
+                }
                 lease.complete = true;
                 Ok(())
             }),
@@ -275,7 +323,7 @@ impl Socket for Connection {
     }
     fn send_text(&self, chunks: TextStream) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
-            let _order = tokio::select! {
+            let mut compressor = tokio::select! {
                 biased;
                 _ = self.cancelled.cancelled() => return Err(Error::Cancelled),
                 order = self.messages.lock() => order,
@@ -286,6 +334,78 @@ impl Socket for Connection {
             };
             let mut chunks = chunks;
             let mut first = true;
+
+            if let Some(deflate) = compressor.as_mut() {
+                let mut prefix = BytesMut::new();
+                let mut eof = false;
+                while prefix.len() < maka_network::MIN_COMPRESS_BYTES {
+                    let Some(bytes) = self.next_text(&mut chunks).await? else {
+                        eof = true;
+                        break;
+                    };
+                    if !bytes.is_empty() {
+                        prefix.extend_from_slice(&bytes);
+                    }
+                }
+                if eof && prefix.len() < maka_network::MIN_COMPRESS_BYTES {
+                    self.write_data_frame(Data::Text, prefix.freeze(), &mut first, false, true)
+                        .await?;
+                    lease.complete = true;
+                    return Ok(());
+                }
+
+                let mut compressed = BytesMut::new();
+                let mut push_compressed = |input: &[u8], out: &mut BytesMut| -> Result<(), Error> {
+                    deflate
+                        .push(input, out)
+                        .map_err(|cause| websocket_failure("send", cause))
+                };
+                let mut offset = 0;
+                while offset < prefix.len() {
+                    let end = (offset + FRAGMENT).min(prefix.len());
+                    push_compressed(&prefix[offset..end], &mut compressed)?;
+                    while compressed.len() >= FRAGMENT + DEFLATE_TRAILER_LEN {
+                        let chunk = compressed.split_to(FRAGMENT).freeze();
+                        self.write_data_frame(Data::Text, chunk, &mut first, true, false)
+                            .await?;
+                    }
+                    offset = end;
+                }
+                drop(prefix);
+
+                if !eof {
+                    while let Some(bytes) = self.next_text(&mut chunks).await? {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        let mut offset = 0;
+                        while offset < bytes.len() {
+                            let end = (offset + FRAGMENT).min(bytes.len());
+                            push_compressed(&bytes[offset..end], &mut compressed)?;
+                            while compressed.len() >= FRAGMENT + DEFLATE_TRAILER_LEN {
+                                let chunk = compressed.split_to(FRAGMENT).freeze();
+                                self.write_data_frame(Data::Text, chunk, &mut first, true, false)
+                                    .await?;
+                            }
+                            offset = end;
+                        }
+                    }
+                }
+
+                deflate
+                    .finish(&mut compressed)
+                    .map_err(|cause| websocket_failure("send", cause))?;
+                while compressed.len() > FRAGMENT {
+                    let chunk = compressed.split_to(FRAGMENT).freeze();
+                    self.write_data_frame(Data::Text, chunk, &mut first, true, false)
+                        .await?;
+                }
+                self.write_data_frame(Data::Text, compressed.freeze(), &mut first, true, true)
+                    .await?;
+                lease.complete = true;
+                return Ok(());
+            }
+
             let mut pending = BytesMut::new();
             let mut eof = false;
             loop {
@@ -300,14 +420,14 @@ impl Socket for Connection {
                         let mut offset = 0;
                         while bytes.len() - offset >= FRAGMENT {
                             let end = offset + FRAGMENT;
-                            let kind = if first { Data::Text } else { Data::Continue };
-                            self.write(Wire::Frame(Fragment::message(
+                            self.write_data_frame(
+                                Data::Text,
                                 bytes.slice(offset..end),
-                                OpCode::Data(kind),
+                                &mut first,
                                 false,
-                            )))
+                                false,
+                            )
                             .await?;
-                            first = false;
                             offset = end;
                         }
                         if offset < bytes.len() {
@@ -351,16 +471,10 @@ impl Socket for Connection {
                     }
                 }
                 if !pending.is_empty() {
-                    let kind = if first { Data::Text } else { Data::Continue };
                     let fin = eof && overflow.is_none();
                     let frame = pending.split().freeze();
-                    self.write(Wire::Frame(Fragment::message(
-                        frame,
-                        OpCode::Data(kind),
-                        fin,
-                    )))
-                    .await?;
-                    first = false;
+                    self.write_data_frame(Data::Text, frame, &mut first, false, fin)
+                        .await?;
                     if fin {
                         lease.complete = true;
                         return Ok(());
@@ -370,14 +484,14 @@ impl Socket for Connection {
                     let mut offset = 0;
                     while rest.len() - offset >= FRAGMENT {
                         let end = offset + FRAGMENT;
-                        let kind = if first { Data::Text } else { Data::Continue };
-                        self.write(Wire::Frame(Fragment::message(
+                        self.write_data_frame(
+                            Data::Text,
                             rest.slice(offset..end),
-                            OpCode::Data(kind),
+                            &mut first,
                             false,
-                        )))
+                            false,
+                        )
                         .await?;
-                        first = false;
                         offset = end;
                     }
                     if offset < rest.len() {
@@ -389,13 +503,8 @@ impl Socket for Connection {
                 }
             }
             // Empty stream or trailing full-size frame: terminate with an empty FIN frame.
-            let kind = if first { Data::Text } else { Data::Continue };
-            self.write(Wire::Frame(Fragment::message(
-                Bytes::new(),
-                OpCode::Data(kind),
-                true,
-            )))
-            .await?;
+            self.write_data_frame(Data::Text, Bytes::new(), &mut first, false, true)
+                .await?;
             lease.complete = true;
             Ok(())
         })
@@ -652,6 +761,357 @@ mod tests {
             pings.load(Ordering::SeqCst) >= 2,
             "expected active client pings during slow stream, got {}",
             pings.load(Ordering::SeqCst)
+        );
+        server.await.unwrap();
+    }
+    const TEST_TAIL: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
+
+    async fn raw_server_handshake(
+        stream: &mut tokio::net::TcpStream,
+        response_extensions: Option<&str>,
+    ) -> Option<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8(buf).unwrap();
+        let mut key = None;
+        let mut offered = None;
+        for line in text.split("\r\n").skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("sec-websocket-key") {
+                    key = Some(value.trim().to_string());
+                } else if name.eq_ignore_ascii_case("sec-websocket-extensions") {
+                    offered = Some(value.trim().to_string());
+                }
+            }
+        }
+        let accept = derive_accept_key(key.expect("missing Sec-WebSocket-Key").as_bytes());
+        let mut response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
+        );
+        if let Some(ext) = response_extensions {
+            response.push_str(&format!("Sec-WebSocket-Extensions: {ext}\r\n"));
+        }
+        response.push_str("\r\n");
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        offered
+    }
+
+    async fn read_raw_client_message(
+        stream: &mut tokio::net::TcpStream,
+        read_buf: &mut BytesMut,
+    ) -> Vec<Fragment> {
+        use std::io::Cursor;
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::protocol::frame::FrameHeader;
+
+        let mut frames = Vec::new();
+        loop {
+            let frame = loop {
+                let mut cursor = Cursor::new(read_buf.as_ref());
+                if let Some((header, payload_len)) = FrameHeader::parse(&mut cursor).unwrap() {
+                    let header_len = cursor.position() as usize;
+                    let payload_len = payload_len as usize;
+                    if read_buf.len() >= header_len + payload_len {
+                        let _ = read_buf.split_to(header_len);
+                        let mut payload = read_buf.split_to(payload_len);
+                        let mask = header.mask.expect("client frame must be masked");
+                        for (idx, byte) in payload.iter_mut().enumerate() {
+                            *byte ^= mask[idx % 4];
+                        }
+                        break Fragment::from_payload(header, payload.freeze());
+                    }
+                }
+                let mut tmp = [0u8; 8192];
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                read_buf.extend_from_slice(&tmp[..n]);
+            };
+            let is_final = frame.header().is_final;
+            frames.push(frame);
+            if is_final {
+                return frames;
+            }
+        }
+    }
+
+    fn test_inflate_fresh(compressed: &[u8]) -> Vec<u8> {
+        use flate2::{Decompress, FlushDecompress, Status};
+
+        let mut combined = Vec::with_capacity(compressed.len() + TEST_TAIL.len());
+        combined.extend_from_slice(compressed);
+        combined.extend_from_slice(&TEST_TAIL);
+        let mut inflate = Decompress::new_with_window_bits(false, 15);
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 8192];
+        let mut offset = 0;
+        loop {
+            let before_in = inflate.total_in();
+            let before_out = inflate.total_out();
+            let status = inflate
+                .decompress(&combined[offset..], &mut scratch, FlushDecompress::Sync)
+                .unwrap();
+            let consumed = (inflate.total_in() - before_in) as usize;
+            let written = (inflate.total_out() - before_out) as usize;
+            offset += consumed;
+            out.extend_from_slice(&scratch[..written]);
+            if matches!(status, Status::StreamEnd)
+                || (offset == combined.len() && written < scratch.len())
+                || (consumed == 0 && written == 0)
+            {
+                break;
+            }
+        }
+        assert_eq!(offset, combined.len());
+        out
+    }
+
+    fn test_deflate_fresh(input: &[u8]) -> Vec<u8> {
+        use flate2::{Compress, Compression, FlushCompress, Status};
+
+        let mut deflate = Compress::new_with_window_bits(Compression::default(), false, 15);
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 4096];
+        let mut offset = 0;
+        while offset < input.len() {
+            let before_in = deflate.total_in();
+            let before_out = deflate.total_out();
+            let status = deflate
+                .compress(&input[offset..], &mut scratch, FlushCompress::None)
+                .unwrap();
+            let consumed = (deflate.total_in() - before_in) as usize;
+            let written = (deflate.total_out() - before_out) as usize;
+            offset += consumed;
+            out.extend_from_slice(&scratch[..written]);
+            if matches!(status, Status::BufError) && consumed == 0 && written == 0 {
+                break;
+            }
+        }
+        loop {
+            let before_out = deflate.total_out();
+            let status = deflate
+                .compress(&[], &mut scratch, FlushCompress::Sync)
+                .unwrap();
+            let written = (deflate.total_out() - before_out) as usize;
+            out.extend_from_slice(&scratch[..written]);
+            if matches!(status, Status::Ok) && written < scratch.len()
+                || matches!(status, Status::BufError) && written == 0
+            {
+                break;
+            }
+        }
+        assert!(out.ends_with(&TEST_TAIL));
+        out.truncate(out.len() - TEST_TAIL.len());
+        out
+    }
+
+    #[tokio::test]
+    async fn connection_streams_compressed_fragments_skips_small_and_resets_context() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let large_json = format!(
+            r#"{{"type":"response.create","model":"gpt-5.4","input":[{}]}}"#,
+            (0..220)
+                .map(|i| format!(
+                    r#"{{"role":"user","content":"Streaming RFC 7692 permessage-deflate context entry {i} with repeated structured JSON schema fields and tool metadata."}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+
+        // Pseudo-random ASCII JSON that compresses to > 16 KiB so outbound
+        // streaming must emit multiple continuation frames with RSV1 only on frame 0.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut high_entropy = String::with_capacity(48 * 1024);
+        high_entropy.push_str(r#"{"type":"response.create","blob":""#);
+        for _ in 0..42_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let ch = b'a' + (state % 26) as u8;
+            high_entropy.push(ch as char);
+        }
+        high_entropy.push_str(r#""}"#);
+
+        let expected_large = large_json.clone();
+        let expected_multi = high_entropy.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let offered = raw_server_handshake(
+                &mut stream,
+                Some("permessage-deflate; client_no_context_takeover; server_no_context_takeover"),
+            )
+            .await;
+            assert_eq!(offered.as_deref(), Some(maka_network::OFFER_HEADER));
+            let mut read_buf = BytesMut::new();
+
+            // 1. Small message (< MIN_COMPRESS_BYTES) stays uncompressed.
+            let small_frames = read_raw_client_message(&mut stream, &mut read_buf).await;
+            assert_eq!(small_frames.len(), 1);
+            assert!(!small_frames[0].header().rsv1);
+            assert_eq!(small_frames[0].payload(), br#"{"type":"small"}"#);
+
+            // 2. Large structured JSON compresses >= 6x and inflates cleanly with fresh context.
+            let large_frames = read_raw_client_message(&mut stream, &mut read_buf).await;
+            assert!(large_frames[0].header().rsv1);
+            for cont in &large_frames[1..] {
+                assert!(!cont.header().rsv1, "continuation frames must clear RSV1");
+                assert_eq!(cont.header().opcode, OpCode::Data(Data::Continue));
+            }
+            let wire_bytes: Vec<u8> = large_frames
+                .iter()
+                .flat_map(|f| f.payload().iter().copied())
+                .collect();
+            assert!(
+                wire_bytes.len() * 6 < expected_large.len(),
+                "expected >=6x compression for large JSON, raw={}, wire={}",
+                expected_large.len(),
+                wire_bytes.len()
+            );
+            assert_eq!(test_inflate_fresh(&wire_bytes), expected_large.as_bytes());
+
+            // 3. Multi-fragment compressed outbound message: RSV1=1 only on frame 0.
+            let multi_frames = read_raw_client_message(&mut stream, &mut read_buf).await;
+            assert!(
+                multi_frames.len() >= 2,
+                "expected multiple compressed fragments, got {}",
+                multi_frames.len()
+            );
+            assert_eq!(multi_frames[0].header().opcode, OpCode::Data(Data::Text));
+            assert!(multi_frames[0].header().rsv1);
+            assert!(!multi_frames[0].header().is_final);
+            for cont in &multi_frames[1..multi_frames.len() - 1] {
+                assert_eq!(cont.header().opcode, OpCode::Data(Data::Continue));
+                assert!(!cont.header().rsv1);
+                assert!(!cont.header().is_final);
+            }
+            let last = multi_frames.last().unwrap();
+            assert_eq!(last.header().opcode, OpCode::Data(Data::Continue));
+            assert!(!last.header().rsv1);
+            assert!(last.header().is_final);
+            let multi_wire: Vec<u8> = multi_frames
+                .iter()
+                .flat_map(|f| f.payload().iter().copied())
+                .collect();
+            assert_eq!(test_inflate_fresh(&multi_wire), expected_multi.as_bytes());
+
+            // 4. Send compressed fragmented JSON reply back to client.
+            let reply_wire = test_deflate_fresh(expected_large.as_bytes());
+            let mid = reply_wire.len() / 2;
+            let mut f1 = Fragment::message(
+                Bytes::copy_from_slice(&reply_wire[..mid]),
+                OpCode::Data(Data::Text),
+                false,
+            );
+            f1.header_mut().rsv1 = true;
+            let f2 = Fragment::message(
+                Bytes::copy_from_slice(&reply_wire[mid..]),
+                OpCode::Data(Data::Continue),
+                true,
+            );
+            let mut raw = Vec::new();
+            f1.format(&mut raw).unwrap();
+            f2.format(&mut raw).unwrap();
+            stream.write_all(&raw).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let policy = maka_network::Policy::default();
+        let socket = maka_network::connect_websocket(
+            &policy,
+            policy.client_builder(),
+            &format!("http://{addr}/responses"),
+            HeaderMap::new(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let conn = Connection::new(socket);
+
+        conn.send_text(Box::pin(futures_util::stream::iter([
+            Ok(Bytes::from_static(br#"{"type""#)),
+            Ok(Bytes::from_static(br#":"small"}"#)),
+        ])))
+        .await
+        .unwrap();
+
+        let large_chunks: Vec<Result<Bytes, Error>> = large_json
+            .as_bytes()
+            .chunks(1024)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        conn.send_text(Box::pin(futures_util::stream::iter(large_chunks)))
+            .await
+            .unwrap();
+
+        let multi_chunks: Vec<Result<Bytes, Error>> = high_entropy
+            .as_bytes()
+            .chunks(4096)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        conn.send_text(Box::pin(futures_util::stream::iter(multi_chunks)))
+            .await
+            .unwrap();
+
+        let reply = conn.receive().await.unwrap().unwrap();
+        assert!(matches!(reply, Frame::Text(text) if text == large_json));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_rejects_oversized_zip_bomb_as_non_transient_error() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = raw_server_handshake(
+                &mut stream,
+                Some("permessage-deflate; client_no_context_takeover; server_no_context_takeover"),
+            )
+            .await;
+            let bomb = test_deflate_fresh(&vec![b'Z'; 512 * 1024]);
+            let mut frame = Fragment::message(bomb, OpCode::Data(Data::Text), true);
+            frame.header_mut().rsv1 = true;
+            let mut raw = Vec::new();
+            frame.format(&mut raw).unwrap();
+            stream.write_all(&raw).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let policy = maka_network::Policy::default();
+        let socket = maka_network::connect_websocket(
+            &policy,
+            policy.client_builder(),
+            &format!("http://{addr}/responses"),
+            HeaderMap::new(),
+            4096,
+        )
+        .await
+        .unwrap();
+        let conn = Connection::new(socket);
+        let Err(err) = conn.receive().await else {
+            panic!("zip bomb must be rejected");
+        };
+        assert!(
+            matches!(err, Error::Adapter(ref msg) if msg.contains("receive failed")),
+            "expected non-transient adapter error for zip bomb, got {err:?}"
         );
         server.await.unwrap();
     }

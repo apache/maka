@@ -26,7 +26,9 @@ mod preferences;
 mod settings;
 use crate::execution::SandboxMode;
 use crate::language::LanguagePreference;
-pub use codec::{decode_canonical_snapshot, normalize_mutation};
+pub use codec::{
+    decode_canonical_snapshot, normalize_dictation_optional_value, normalize_mutation,
+};
 pub use predictions::{MessagePredictionSettings, default_prediction_prompt};
 pub use preferences::*;
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,8 @@ pub struct RuntimePolicy {
     pub storage_lifecycle: StorageLifecyclePolicy,
     #[serde(default, skip_serializing_if = "RemoteModelSharingPolicy::is_default")]
     pub remote_model_sharing: RemoteModelSharingPolicy,
+    #[serde(default, skip_serializing_if = "DictationPolicy::is_default")]
+    pub dictation: DictationPolicy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +131,7 @@ impl Default for RuntimePolicy {
             image_generation: ImageGenerationPolicy::Auto,
             storage_lifecycle: StorageLifecyclePolicy::default(),
             remote_model_sharing: RemoteModelSharingPolicy::default(),
+            dictation: DictationPolicy::default(),
         }
     }
 }
@@ -159,6 +164,7 @@ pub enum RuntimePolicyMutation {
     SetImageGeneration { value: ImageGenerationPolicy },
     SetStorageLifecycle { value: StorageLifecyclePolicy },
     SetRemoteModelSharing { value: RemoteModelSharingPolicy },
+    SetDictation { value: DictationPolicy },
     PatchAgentSettings { value: AgentSettingsPatch },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

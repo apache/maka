@@ -154,9 +154,10 @@ widths) and picks a variant; a new kind of control is a new component.
 ## Typography
 
 The platform font (SF Pro, Segoe UI, Roboto; PingFang / Noto Sans SC for
-Chinese); `ui-monospace` / SF Mono for code. Base 15px. The home page's
-headings are in Figtree (`@fontsource-variable/figtree`), the banners' face,
-the site's one webfont.
+Chinese); `ui-monospace` / SF Mono for code. Base 15px for chrome, 16px (`1rem`)
+for article prose (`.doc-content`) and 14px (`0.875rem`) for fenced code blocks
+without nested `em` shrinkage. The home page's headings are in Figtree
+(`@fontsource-variable/figtree`), the banners' face, the site's one webfont.
 
 - Display: `clamp(2.3rem, 4.6vw, 3.75rem)`, weight 680, tracking −0.045em.
 - Section heading: `clamp(1.9rem, 3.4vw, 2.8rem)`, weight 660.

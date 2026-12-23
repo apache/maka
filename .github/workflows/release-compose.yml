@@ -161,21 +161,16 @@ jobs:
           set -euo pipefail
           cd "${RUNNER_TEMP}/source"
           shasum -a 512 --check "${ARCHIVE}.sha512"
-          mkdir -p "${RUNNER_TEMP}/candidate-source"
-          tar -xzf "${ARCHIVE}" --strip-components=1 -C "${RUNNER_TEMP}/candidate-source"
+          tar -xzf "${ARCHIVE}" --strip-components=1 -C "$GITHUB_WORKSPACE"
 
       - uses: actions/setup-node@v7
         with:
           node-version: "26"
           package-manager-cache: false
 
-      - name: Update Rust
-        run: |
-          rustup update stable --no-self-update
-          rustup target add wasm32-unknown-unknown
+      - uses: ./.github/actions/setup-forge
 
       - name: Install native dependencies and CI tools
-        working-directory: ${{ runner.temp }}/candidate-source
         env:
           GH_TOKEN: ${{ github.token }}
           MAKA_CI_DEPENDENCIES: headless
@@ -192,7 +187,6 @@ jobs:
           tool: just
 
       - name: Stage V8 and install locked JS dependencies
-        working-directory: ${{ runner.temp }}/candidate-source
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -201,7 +195,6 @@ jobs:
           just setup
 
       - name: Verify dependencies, notices, build, and website from extracted archive
-        working-directory: ${{ runner.temp }}/candidate-source
         run: |
           set -euo pipefail
           node scripts/rust/dependencies.mjs check

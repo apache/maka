@@ -681,7 +681,7 @@ impl Owner {
         let result = self
             .test_script_preview(
                 &input.session_id,
-                &session.configuration,
+                session.configuration,
                 &ceiling,
                 input.source,
                 cancel,

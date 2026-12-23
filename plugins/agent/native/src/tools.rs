@@ -60,25 +60,13 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AutomationOperation {
-    Read,
-    Write,
-    Edit,
-    ApplyPatch,
-    Shell,
-    WebFetch,
-    SessionList,
-    SessionRead,
-}
-
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectedTool {
     pub(crate) requests_memory_extraction: bool,
+    pub(crate) requires_turn: bool,
     selection: ServiceTool,
     binding: String,
     pub(crate) discovery_group: crate::contract::DiscoveryToolGroup,
-    automation_operation: Option<AutomationOperation>,
 }
 
 /// The tool selected by the Agent's configuration, resolved through its current
@@ -101,19 +89,6 @@ pub(crate) struct SelectionSnapshot {
 impl SelectedTool {
     pub(crate) fn name(&self) -> &str {
         &self.selection.name
-    }
-    pub(crate) fn matches_automation(
-        &self,
-        expected_name: &str,
-        operation: AutomationOperation,
-    ) -> bool {
-        self.selection.name == expected_name
-            && self.automation_operation == Some(operation)
-            && self.selection.confirmation == ToolConfirmation::Preapproved
-            && self.selection.nestable
-    }
-    pub(crate) fn target(&self) -> &ServiceTarget {
-        &self.selection.target
     }
     pub(crate) fn reads_session_content(&self) -> bool {
         use crate::contract::DiscoveryToolGroup;
@@ -276,10 +251,6 @@ impl Declarations {
         self.0.contains(name)
     }
 
-    pub fn definition(&self, name: &str) -> Option<&ToolDefinition> {
-        self.0.definition(name)
-    }
-
     pub fn definitions(&self) -> impl Iterator<Item = &ToolDefinition> {
         self.0.definitions()
     }
@@ -429,7 +400,45 @@ pub(crate) struct Catalog {
     pub editing: Vec<(String, EditingTools)>,
 }
 
+impl PreparedServiceTool {
+    fn bind<A>(&self, access: A, tool_names: ToolNames) -> Service<A> {
+        Service {
+            services: self.services.clone(),
+            access,
+            binding: self.selected.binding.clone(),
+            target: self.target.clone(),
+            tool_names,
+            selection: self.selected.selection.clone(),
+            computer: self.computer,
+            network_ceiling: self.network_ceiling,
+            file_ceiling: self.file_ceiling,
+            error_contract: self.error_contract,
+            input_projection: self.input_projection,
+            title_kind: self.title_kind,
+            presentation: self.presentation.clone(),
+            mode: self.mode,
+            web_basis: None,
+            shell: None,
+        }
+    }
+}
+
 impl PreparedCatalog {
+    pub(crate) fn services(
+        &self,
+        catalog: &ToolCatalog,
+    ) -> impl Iterator<Item = (&SelectedTool, Service<()>)> {
+        self.services
+            .iter()
+            .filter(|template| catalog.contains(template.selected.name()))
+            .map(|template| {
+                (
+                    &template.selected,
+                    template.bind((), self.tool_names.clone()),
+                )
+            })
+    }
+
     pub(crate) fn fixed_schema_tokens<'a>(
         &self,
         model: &crate::model::AcceptedModel,
@@ -474,24 +483,7 @@ impl PreparedCatalog {
         let mut read_bindings = Vec::new();
         let mut handlers = Vec::with_capacity(self.services.len());
         for template in &self.services {
-            let service = Service {
-                services: template.services.clone(),
-                access: access.clone(),
-                binding: template.selected.binding.clone(),
-                target: template.target.clone(),
-                tool_names: self.tool_names.clone(),
-                selection: template.selected.selection.clone(),
-                computer: template.computer,
-                network_ceiling: template.network_ceiling,
-                file_ceiling: template.file_ceiling,
-                error_contract: template.error_contract,
-                input_projection: template.input_projection,
-                title_kind: template.title_kind,
-                presentation: template.presentation.clone(),
-                mode: template.mode,
-                web_basis: None,
-                shell: None,
-            };
+            let service = template.bind(access.clone(), self.tool_names.clone());
             match template.selected.selection.input {
                 ToolInput::Skill => skill_bindings.push((
                     template.selected.selection.name.clone(),
@@ -633,69 +625,41 @@ pub(crate) fn catalog(
             // Tool aliases can change. The bound service and method supply both display meanings.
             use crate::contract::DiscoveryToolGroup as Group;
             use title::Kind;
-            let (title_kind, discovery_group, automation_operation) = if contract == &file_contract {
+            let (title_kind, discovery_group) = if contract == &file_contract {
                 match selection.method.as_str() {
-                    "read" => (
-                        Some(Kind::Read),
-                        Group::ReadFiles,
-                        Some(AutomationOperation::Read),
-                    ),
-                    "write" => (
-                        Some(Kind::Write),
-                        Group::ModifyFiles,
-                        Some(AutomationOperation::Write),
-                    ),
-                    "edit" => (
-                        Some(Kind::Edit),
-                        Group::ModifyFiles,
-                        Some(AutomationOperation::Edit),
-                    ),
-                    "applyPatch" => (
-                        Some(Kind::Patch),
-                        Group::ModifyFiles,
-                        Some(AutomationOperation::ApplyPatch),
-                    ),
-                    _ => (None, Group::Other, None),
+                    "read" => (Some(Kind::Read), Group::ReadFiles),
+                    "write" => (Some(Kind::Write), Group::ModifyFiles),
+                    "edit" => (Some(Kind::Edit), Group::ModifyFiles),
+                    "applyPatch" => (Some(Kind::Patch), Group::ModifyFiles),
+                    _ => (None, Group::Other),
                 }
             } else if contract == &web_contract {
                 match selection.method.as_str() {
-                    "fetch" => (
-                        Some(Kind::Fetch),
-                        Group::Web,
-                        Some(AutomationOperation::WebFetch),
-                    ),
-                    "search" => (Some(Kind::Search), Group::Web, None),
-                    _ => (None, Group::Other, None),
+                    "fetch" => (Some(Kind::Fetch), Group::Web),
+                    "search" => (Some(Kind::Search), Group::Web),
+                    _ => (None, Group::Other),
                 }
             } else if contract == agent_contract {
                 match selection.method.as_str() {
                     "create" | "sessionCreate" => {
-                        (Some(Kind::CreateSession), Group::Sessions, None)
+                        (Some(Kind::CreateSession), Group::Sessions)
                     }
-                    "fork" => (Some(Kind::ForkSession), Group::Sessions, None),
-                    "send" | "sessionSend" => (Some(Kind::SendSession), Group::Sessions, None),
-                    "sessionList" => (
-                        None,
-                        Group::History,
-                        Some(AutomationOperation::SessionList),
-                    ),
-                    "sessionRead" => (
-                        None,
-                        Group::History,
-                        Some(AutomationOperation::SessionRead),
-                    ),
+                    "fork" => (Some(Kind::ForkSession), Group::Sessions),
+                    "send" | "sessionSend" => (Some(Kind::SendSession), Group::Sessions),
+                    "sessionList" | "sessionRead" => (None, Group::History),
+                    "agentRole" => (Some(Kind::AgentRole), Group::Sessions),
                     "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
-                    | "saveRole" | "deleteRole" | "agentRole" => (None, Group::Sessions, None),
-                    _ => (None, Group::Other, None),
+                    | "saveRole" | "deleteRole" | "roomSpaceObserve" | "roomSpaceAct" => {
+                        (None, Group::Sessions)
+                    }
+                    _ => (None, Group::Other),
                 }
             } else if contract == &process_contract {
-                let operation = (selection.method == "execute")
-                    .then_some(AutomationOperation::Shell);
-                (None, Group::Commands, operation)
+                (None, Group::Commands)
             } else if contract == &computer_contract {
-                (None, Group::Desktop, None)
+                (None, Group::Desktop)
             } else if contract == &deployment_contract && method.mode == MethodMode::Mutation {
-                (None, Group::PluginManagement, None)
+                (None, Group::PluginManagement)
             } else if contract.name == "maka.notes.Notes" && contract.version == 1 {
                 let kind = match selection.method.as_str() {
                     "list" | "search" => Some(Kind::ListNotes),
@@ -704,9 +668,9 @@ pub(crate) fn catalog(
                     "applyPatch" => Some(Kind::PatchNote),
                     _ => None,
                 };
-                (kind, Group::Other, None)
+                (kind, Group::Other)
             } else {
-                (None, Group::Other, None)
+                (None, Group::Other)
             };
             if !method.resources.is_empty()
                 || (contract == &computer_contract && selection.result != ToolResult::Computer)
@@ -784,9 +748,12 @@ pub(crate) fn catalog(
                 (Projection::Direct, input_schema)
             };
             let selected = SelectedTool {
-                requests_memory_extraction: contract == agent_contract && selection.method == "requestMemoryExtraction",
+                requires_turn: contract == &questions_contract
+                    || (contract == agent_contract && matches!(selection.method.as_str(),
+                        "rememberConversation" | "requestMemoryExtraction")),
+                requests_memory_extraction: contract == agent_contract
+                    && selection.method == "requestMemoryExtraction",
                 discovery_group,
-                automation_operation,
                 selection: selection.clone(),
                 binding: binding.execution_basis().into(),
             };
@@ -932,12 +899,12 @@ impl ToolNames {
 }
 
 #[derive(Clone)]
-struct Service {
+pub(crate) struct Service<A = Arc<RunAccess>> {
     shell: Option<maka_agent_facts::configuration::policy::ShellPolicy>,
     web_basis: Option<maka_web_api::contract::Basis>,
     tool_names: ToolNames,
     services: NativeServices,
-    access: Arc<RunAccess>,
+    access: A,
     binding: String,
     target: String,
     selection: ServiceTool,
@@ -975,7 +942,6 @@ impl ToolPreparer for Service {
             })?;
             let selection = service.selection.clone();
             let default_title = service.title_kind;
-            let input_projection = service.input_projection;
             if name != selection.name {
                 return Err(ToolRejection::Unavailable);
             }
@@ -983,11 +949,7 @@ impl ToolPreparer for Service {
                 return Err(ToolRejection::Cancelled);
             }
             let confirmation_input = input.clone();
-            let input = input_projection.decode(input)?;
-            if selection.result == ToolResult::Computer {
-                maka_workspace_api::computer::validate(&name, &input)
-                    .map_err(|message| ToolRejection::InvalidInput { message })?;
-            }
+            let input = service.decode(input)?;
             let title = selection
                 .title
                 .clone()
@@ -1079,20 +1041,6 @@ impl Service {
         check_after_approval: bool,
         cancellation: CancellationToken,
     ) -> maka_agent_facts::tools::ToolFuture<ToolSuccess> {
-        let Self {
-            shell,
-            web_basis,
-            tool_names,
-            services,
-            binding,
-            selection,
-            mode,
-            computer,
-            network_ceiling,
-            file_ceiling,
-            error_contract,
-            ..
-        } = self;
         Box::pin(async move {
             if cancellation.is_cancelled() {
                 return Err(ToolError::Failed(
@@ -1102,63 +1050,35 @@ impl Service {
             if check_after_approval {
                 access.require_execution().await?;
             }
-            let configuration = access.check_tool(&context, &selection.name).await?;
-            let input = match selection.input {
-                ToolInput::Json => input,
-                ToolInput::Shell => {
-                    let mut input = input;
-                    if let Some(fields) = input.as_object_mut() {
-                        fields.remove("title");
-                        fields.insert(
-                            "shell".into(),
-                            serde_json::to_value(shell.ok_or_else(|| {
-                                ToolError::Failed("Shell tool has no request capture".into())
-                            })?)
-                            .map_err(|error| ToolError::Failed(error.to_string()))?,
-                        );
+            let configuration = access.check_tool(&context, &self.selection.name).await?;
+            let editing = if self.selection.input == ToolInput::Skill {
+                match &access.spec().backend {
+                    maka_agent_facts::durable::BackendSpec::Model { descriptor, .. } => {
+                        let owner_model: crate::model::AcceptedModel =
+                            serde_json::from_slice(&access.content(descriptor.clone()).await?)
+                                .map_err(|error| ToolError::Persistence(error.to_string()))?;
+                        owner_model.editing_tools
                     }
-                    input
+                    maka_agent_facts::durable::BackendSpec::Executor { .. } => None,
+                    maka_agent_facts::durable::BackendSpec::Historical {} => {
+                        return Err(ToolError::Failed(
+                            "historical runs cannot execute native tools".into(),
+                        ));
+                    }
                 }
-                ToolInput::Web => {
-                    let basis = web_basis.ok_or_else(|| {
-                        ToolError::Failed("Web tool has no request capture".into())
-                    })?;
-                    serde_json::json!({"input":input,"basis":basis})
-                }
-                ToolInput::Skill => {
-                    let editing = match &access.spec().backend {
-                        maka_agent_facts::durable::BackendSpec::Model { descriptor, .. } => {
-                            let owner_model: crate::model::AcceptedModel =
-                                serde_json::from_slice(&access.content(descriptor.clone()).await?)
-                                    .map_err(|error| ToolError::Persistence(error.to_string()))?;
-                            owner_model.editing_tools
-                        }
-                        maka_agent_facts::durable::BackendSpec::Executor { .. } => None,
-                        maka_agent_facts::durable::BackendSpec::Historical {} => {
-                            return Err(ToolError::Failed(
-                                "historical runs cannot execute native tools".into(),
-                            ));
-                        }
-                    };
-                    let names: Vec<_> = tool_names
-                        .iter()
-                        .filter(|(name, style)| {
-                            (editing.is_none() || style.is_none() || editing == *style)
-                                && configuration.tools.as_ref().is_none_or(|allowed| {
-                                    allowed.iter().any(|allowed| allowed.as_str() == *name)
-                                })
-                        })
-                        .map(|(name, _)| name)
-                        .collect();
-                    serde_json::json!({"input": input, "tools": names, "workspace":configuration.workspace})
-                }
+            } else {
+                None
             };
-            let operation = operation_uuid(&context.execution, &context.operation_id);
+            let input = self.project(input, &configuration, editing)?;
             let correlation = NativeToolCorrelation {
                 execution: context.execution.clone(),
                 operation_id: context.operation_id.clone(),
                 tool_use_id: context.tool_use_id(),
             };
+            let computer = self.computer;
+            let network_ceiling = self.network_ceiling;
+            let file_ceiling = self.file_ceiling;
+            let selection = &self.selection;
             let (base, approval) = if computer {
                 (access.workspace_sandbox_floor().await?, None)
             } else if file_ceiling {
@@ -1186,52 +1106,210 @@ impl Service {
                 // a PTY launched with a grant stays usable.
                 *network = access.network_approval_ceiling()?;
             }
-            let request = services
-                .request_with_work_and_context(
-                    Identity::Agent {
-                        execution: context.execution.clone(),
-                        operation_id: Some(context.operation_id.clone()),
-                    },
-                    cancellation.clone(),
-                    access.custody().clone(),
+            let result = self
+                .dispatch(
+                    input,
                     capsule,
+                    &floor,
+                    Some(correlation),
+                    access.spec().language,
+                    cancellation,
                 )
-                .map_err(ToolError::Failed)?
-                .with_sandbox_floor(&floor)
-                .map_err(ToolError::Failed)?;
-            // Keep original request custody even if a native descriptor panics.
-            let mut observation = None;
-            let result = {
-                let mut business = Box::pin(
-                    AssertUnwindSafe(async {
-                        match mode {
-                            MethodMode::Query => {
-                                let method = selection.method;
-                                let result = request
-                                    .call_target(
-                                        &selection.target,
-                                        method.clone(),
-                                        input,
-                                        Attachments::default(),
-                                    )
-                                    .map_err(ToolError::Failed)?
-                                    .await
-                                    .map_err(ToolError::Failed)?;
-                                let failed = error_contract.is_error(&method, &result);
-                                Ok(ToolSuccess::from(result).reporting_error(failed))
-                            }
-                            MethodMode::Mutation => {
-                                let language = access.spec().language;
-                                let resources =
-                                    maka_host_runtime::application::CallResources::default();
+                .await?;
+            Ok(match bound.tool_original_binding() {
+                Some(reference) => result.with_confirmed_operation_binding(reference),
+                None => result,
+            })
+        })
+    }
+}
+
+impl Service<()> {
+    pub(crate) fn selection(&self) -> &ServiceTool {
+        &self.selection
+    }
+    pub(crate) fn writes_files(&self) -> bool {
+        self.error_contract == ResultErrorContract::Files && self.mode == MethodMode::Mutation
+    }
+    pub(crate) fn is_shell(&self) -> bool {
+        self.error_contract == ResultErrorContract::Processes && self.selection.method == "execute"
+    }
+    pub(crate) fn bind_shell(
+        &mut self,
+        policy: maka_agent_facts::configuration::policy::ShellPolicy,
+    ) {
+        self.shell = Some(policy);
+    }
+    pub(crate) fn bind_web(&mut self, basis: maka_web_api::contract::Basis) {
+        self.web_basis = Some(basis);
+    }
+    pub(crate) async fn invoke(
+        mut self,
+        input: Value,
+        names: Arc<[String]>,
+        access: Arc<dyn maka_agent_authority::computer::NativeCallAccess>,
+        cancellation: CancellationToken,
+    ) -> Result<Value, ToolError> {
+        use maka_agent_authority::computer::NativeCallContext;
+        let failed = ToolError::Failed;
+        let configuration = access.current().await?;
+        let input = self.decode(input).map_err(|e| failed(e.to_string()))?;
+        if self.shell.as_ref().is_some_and(|policy| !policy.titles) && input.get("title").is_some()
+        {
+            return Err(failed("unexpected Shell property 'title'".into()));
+        }
+        self.tool_names = ToolNames::Ceiling(names);
+        let mut input = self.project(input, &configuration, None)?;
+        if self.is_shell() {
+            if input["run_in_background"] == true || input["pty"] == true {
+                return Ok(
+                    serde_json::json!({"kind":"failed","message":"Background processes and PTYs are unavailable in automation scripts"}),
+                );
+            }
+            if !input["additional_permissions"].is_null() {
+                return Ok(
+                    serde_json::json!({"kind":"failed","message":"Interactive permission escalation is unavailable in automation scripts"}),
+                );
+            }
+            input["timeout_ms"] = input["timeout_ms"]
+                .as_u64()
+                .unwrap_or(30_000)
+                .min(30_000)
+                .into();
+        }
+        let capsule = Arc::new(NativeCallContext::Agent(access));
+        let result = self
+            .dispatch(
+                input,
+                capsule.clone(),
+                capsule.access().permission_ceiling(),
+                None,
+                capsule.access().language(),
+                cancellation,
+            )
+            .await?;
+        result.into_code_value().map_err(failed)
+    }
+}
+
+impl<A> Service<A> {
+    fn decode(&self, input: Value) -> Result<Value, ToolRejection> {
+        let input = self.input_projection.decode(input)?;
+        if self.selection.result == ToolResult::Computer {
+            maka_workspace_api::computer::validate(&self.selection.name, &input)
+                .map_err(|message| ToolRejection::InvalidInput { message })?;
+        }
+        Ok(input)
+    }
+    fn project(
+        &self,
+        input: Value,
+        configuration: &maka_agent_api::session::ResolvedConfiguration,
+        editing: Option<EditingTools>,
+    ) -> Result<Value, ToolError> {
+        Ok(match self.selection.input {
+            ToolInput::Json => input,
+            ToolInput::Shell => {
+                let mut input = input;
+                if let Some(fields) = input.as_object_mut() {
+                    fields.remove("title");
+                    fields.insert(
+                        "shell".into(),
+                        serde_json::to_value(self.shell.as_ref().ok_or_else(|| {
+                            ToolError::Failed("Shell tool has no request capture".into())
+                        })?)
+                        .map_err(|error| ToolError::Failed(error.to_string()))?,
+                    );
+                }
+                input
+            }
+            ToolInput::Web => {
+                let basis = self
+                    .web_basis
+                    .as_ref()
+                    .ok_or_else(|| ToolError::Failed("Web tool has no request capture".into()))?;
+                serde_json::json!({"input":input,"basis":basis})
+            }
+            ToolInput::Skill => {
+                let names: Vec<_> = self
+                    .tool_names
+                    .iter()
+                    .filter(|(name, style)| {
+                        (editing.is_none() || style.is_none() || editing == *style)
+                            && configuration.tools.as_ref().is_none_or(|allowed| {
+                                allowed.iter().any(|allowed| allowed.as_str() == *name)
+                            })
+                    })
+                    .map(|(name, _)| name)
+                    .collect();
+                serde_json::json!({"input": input, "tools": names, "workspace":configuration.workspace})
+            }
+        })
+    }
+    async fn dispatch(
+        self,
+        input: Value,
+        capsule: Arc<maka_agent_authority::computer::NativeCallContext>,
+        floor: &maka_sandbox::Sandbox,
+        correlation: Option<NativeToolCorrelation>,
+        language: Language,
+        cancellation: CancellationToken,
+    ) -> Result<ToolSuccess, ToolError> {
+        let context = capsule.access().call();
+        let operation = operation_uuid(&context.execution, &context.operation_id);
+        let mode = self.mode;
+        let error_contract = self.error_contract;
+        let selection = self.selection;
+        let request = self
+            .services
+            .request_with_work_and_context(
+                Identity::Agent {
+                    execution: context.execution.clone(),
+                    operation_id: Some(context.operation_id.clone()),
+                },
+                cancellation.clone(),
+                context
+                    .custody
+                    .clone()
+                    .ok_or_else(|| ToolError::Failed("agent_work_custody_required".into()))?,
+                capsule,
+            )
+            .map_err(ToolError::Failed)?
+            .with_sandbox_floor(floor)
+            .map_err(ToolError::Failed)?;
+        // Keep original request custody even if a native descriptor panics.
+        let mut observation = None;
+        let result = {
+            let mut business = Box::pin(
+                AssertUnwindSafe(async {
+                    match mode {
+                        MethodMode::Query => {
+                            let method = selection.method;
+                            let result = request
+                                .call_target(
+                                    &selection.target,
+                                    method.clone(),
+                                    input,
+                                    Attachments::default(),
+                                )
+                                .map_err(ToolError::Failed)?
+                                .await
+                                .map_err(ToolError::Failed)?;
+                            let failed = error_contract.is_error(&method, &result);
+                            Ok(ToolSuccess::from(result).reporting_error(failed))
+                        }
+                        MethodMode::Mutation => {
+                            let resources =
+                                maka_host_runtime::application::CallResources::default();
+                            let recovery = if let Some(correlation) = correlation {
                                 let descriptors =
                                     resources.descriptors().map_err(ToolError::Failed)?;
-                                let recovery = serde_json::to_value(NativeToolRecovery {
+                                serde_json::to_value(NativeToolRecovery {
                                     kind: "agent_native_tool".into(),
                                     version: 1,
                                     correlation,
                                     selection: selection.clone(),
-                                    binding,
+                                    binding: self.binding,
                                     target: selection.target.clone(),
                                     method: selection.method.clone(),
                                     input: input.clone(),
@@ -1240,111 +1318,109 @@ impl Service {
                                         "reacquisition": {"kind": "none"},
                                     }),
                                 })
-                                .map_err(|error| ToolError::Failed(error.to_string()))?;
-                                let method = selection.method.clone();
-                                let observer = request
-                                    .begin_mutation_target(
-                                        &selection.target,
-                                        selection.method,
-                                        input,
-                                        operation,
-                                        recovery,
-                                        resources,
-                                    )
-                                    .map_err(ToolError::Failed)?;
-                                // This outer error is admission refusal, not an accepted
-                                // effect result. Scope.finish still must confirm cleanup;
-                                // accepted mutations retain their original completion channel.
-                                let mutation = observer.await.map_err(ToolError::Failed)?;
-                                let reference = mutation.reference.clone();
-                                let completion = mutation.completion().await;
-                                let reply = completion.reply;
-                                if reply.reference != reference {
-                                    return Err(ToolError::OutcomeUnknown(
-                                        "Host mutation completion differs from its original reference"
-                                            .into(),
-                                    ));
-                                }
-                                observation = Some(Box::new(reply.clone()));
-                                if let Err(message) = completion.cleanup {
-                                    return Err(ToolError::OperationCleanupUnconfirmed {
-                                        message,
-                                        observation: Box::new(reply),
-                                    });
-                                }
-                                if selection.result == ToolResult::Computer {
-                                    computer::project(reply, language)
-                                } else {
-                                    mutation_result(
-                                        reply,
-                                        |value| error_contract.is_error(&method, value),
-                                        language,
-                                    )
-                                }
-                            }
-                            MethodMode::Subscription => {
-                                image::read(
-                                    &request,
+                                .map_err(|error| ToolError::Failed(error.to_string()))?
+                            } else {
+                                Value::Null
+                            };
+                            let method = selection.method.clone();
+                            let observer = request
+                                .begin_mutation_target(
                                     &selection.target,
-                                    selection.method.clone(),
+                                    selection.method,
                                     input,
-                                    &cancellation,
+                                    operation,
+                                    recovery,
+                                    resources,
                                 )
-                                .await
+                                .map_err(ToolError::Failed)?;
+                            // This outer error is admission refusal, not an accepted
+                            // effect result. Scope.finish still must confirm cleanup;
+                            // accepted mutations retain their original completion channel.
+                            let mutation = observer.await.map_err(ToolError::Failed)?;
+                            let reference = mutation.reference.clone();
+                            let completion = mutation.completion().await;
+                            let reply = completion.reply;
+                            if reply.reference != reference {
+                                return Err(ToolError::OutcomeUnknown(
+                                    "Host mutation completion differs from its original reference"
+                                        .into(),
+                                ));
+                            }
+                            observation = Some(Box::new(reply.clone()));
+                            if let Err(message) = completion.cleanup {
+                                return Err(ToolError::OperationCleanupUnconfirmed {
+                                    message,
+                                    observation: Box::new(reply),
+                                });
+                            }
+                            if selection.result == ToolResult::Computer {
+                                computer::project(reply, language)
+                            } else {
+                                mutation_result(
+                                    reply,
+                                    |value| error_contract.is_error(&method, value),
+                                    language,
+                                )
                             }
                         }
-                    })
-                    .catch_unwind(),
-                );
-                tokio::select! {
-                    biased;
-                    result = &mut business => result,
-                    _ = request.scope().cancellation.cancelled() => {
-                        // Reach the original cleanup budget even when the native
-                        // callback has not returned. Dropping this observer never
-                        // drops the Host's actual admitted job or its fence.
-                        request.finish().await.map_err(ToolError::CleanupUnconfirmed)?;
-                        // A completed parent Ticket precedes the original Host
-                        // reply in the same owner turn. Keep that exact observer.
-                        business.await
+                        MethodMode::Subscription => {
+                            image::read(
+                                &request,
+                                &selection.target,
+                                selection.method.clone(),
+                                input,
+                                &cancellation,
+                            )
+                            .await
+                        }
                     }
+                })
+                .catch_unwind(),
+            );
+            tokio::select! {
+                biased;
+                result = &mut business => result,
+                _ = request.scope().cancellation.cancelled() => {
+                    // Reach the original cleanup budget even when the native
+                    // callback has not returned. Dropping this observer never
+                    // drops the Host's actual admitted job or its fence.
+                    request.finish().await.map_err(ToolError::CleanupUnconfirmed)?;
+                    // A completed parent Ticket precedes the original Host
+                    // reply in the same owner turn. Keep that exact observer.
+                    business.await
                 }
             }
-            .unwrap_or_else(|_| {
-                Err(ToolError::OutcomeUnknown(
-                    "native tool observation panicked".into(),
-                ))
+        }
+        .unwrap_or_else(|_| {
+            Err(ToolError::OutcomeUnknown(
+                "native tool observation panicked".into(),
+            ))
+        });
+        if let Err(message) = request.finish().await {
+            return Err(match observation {
+                Some(observation) => ToolError::OperationCleanupUnconfirmed {
+                    message,
+                    observation,
+                },
+                None => ToolError::CleanupUnconfirmed(message),
             });
-            if let Err(message) = request.finish().await {
-                return Err(match observation {
-                    Some(observation) => ToolError::OperationCleanupUnconfirmed {
-                        message,
-                        observation,
-                    },
-                    None => ToolError::CleanupUnconfirmed(message),
-                });
+        }
+        // finish() cancels the request itself; only the original
+        // Tool token can distinguish a stopped run at publication.
+        if mode == MethodMode::Subscription && result.is_ok() && cancellation.is_cancelled() {
+            return Err(ToolError::Failed(
+                "Tool subscription cancelled before publication".into(),
+            ));
+        }
+        match (result, observation) {
+            (Err(ToolError::CleanupUnconfirmed(message)), Some(observation)) => {
+                Err(ToolError::OperationCleanupUnconfirmed {
+                    message,
+                    observation,
+                })
             }
-            // finish() cancels the request itself; only the original
-            // Tool token can distinguish a stopped run at publication.
-            if mode == MethodMode::Subscription && result.is_ok() && cancellation.is_cancelled() {
-                return Err(ToolError::Failed(
-                    "Tool subscription cancelled before publication".into(),
-                ));
-            }
-            match (result, observation) {
-                (Err(ToolError::CleanupUnconfirmed(message)), Some(observation)) => {
-                    Err(ToolError::OperationCleanupUnconfirmed {
-                        message,
-                        observation,
-                    })
-                }
-                (Ok(result), _) => Ok(match bound.tool_original_binding() {
-                    Some(reference) => result.with_confirmed_operation_binding(reference),
-                    None => result,
-                }),
-                (result, _) => result,
-            }
-        })
+            (result, _) => result,
+        }
     }
 }
 
@@ -1418,7 +1494,7 @@ impl maka_tools::request::RequestBinding for SkillBinding {
     }
 }
 
-const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading.";
+const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading. When the user references local workspace paths or Stage selections, delegate reading or editing them to a worker via SessionCreate + SessionSend.";
 
 struct ReadResourceBinding {
     service: Service,

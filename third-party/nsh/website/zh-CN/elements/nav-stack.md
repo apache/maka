@@ -220,7 +220,7 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 | `headerTitleAlign` | `.header_title_align(..)` | `"left" \| "center"` | `"left"` | Android：标题在系统标题栏起始边，或在两侧按钮之间居中。iOS：系统导航栏总是居中，忽略此值。 |
 | `headerBackgroundOnScroll` | `.header_background_on_scroll(..)` | `boolean` | `false` | iOS 和 Android：配合 `headerTransparent`，内容停在顶端时系统标题栏是透明的，内容滚到标题栏下面后显示标题栏的背景。标题栏跟随从页面顶端开始、露出最多的那个可见滚动视图。其他平台忽略。 |
 | `hidesBottomBarWhenPushed` | `.hides_bottom_bar_when_pushed(..)` | `boolean` | `false` | iOS 和 Android：此页面位于顶部时系统标签栏离开，随转场移动并在页面弹出时回来。在 iOS 上动画跟随侧滑手势，标签栏不会被重建。 |
-| `contentBackground` | `.content_background(..)` | `boolean` | `true` | 桌面端（macOS、Windows、Linux、GPUI）和 Web：页面内容下面那层窗口颜色的不透明背景，用来遮住下面的页面。设为 `false` 则不画，导航栈下面的东西（窗口的玻璃或 `backdrop` 材质）会透过页面显示出来，转场时下面那一页也会透出来。 |
+| `contentBackground` | `.content_background(..)` | `boolean` | `true` | 桌面端（macOS、Windows、Linux、GPUI）和 Web：页面内容下面那层窗口颜色的不透明背景，用来遮住下面的页面。Linux 会在窗口底色上叠加主题的 `background` 颜色。设为 `false` 则不画，导航栈下面的东西（窗口的玻璃或 `backdrop` 材质）会透过页面显示出来，转场时下面那一页也会透出来。 |
 | `headerLargeTitle` | `.header_large_title(..)` | `boolean` | `false` | iOS：大标题，随内容滚动收进标题栏；内容在标题栏之下滚动。 |
 | `headerBackTitle` | `.header_back_title(..)` | `string` | 无 | iOS 和 Android：返回到这个页面的返回按钮的文字（在 Android 上是它给屏幕阅读器的描述）。 |
 | `headerBackVisible` | `.header_back_visible(..)` | `boolean` | `true` | iOS 和 Android：显示返回按钮。 |
@@ -231,7 +231,8 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 | `headerClass` | `.header_style_with(\|s\| ..)` | `string` | 无 | 以类表示的同样的颜色：`bg-*`，标题用 `text-*`，按钮用 `tint-*`（Rust 中为 `.bg(..)`、`.text_color(..)`、`.tint_color(..)`，主题颜色随外观切换）。`headerStyle` 优先于它们。 |
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | 返回按钮和侧滑返回会弹出页面。见[离开页面](#leaving-a-page)。 |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | 交互式返回手势会弹出页面：iOS 的侧滑返回、Android 跟随手指的预测性返回。返回按钮在任何情况下都会弹出页面。 |
-| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | 页面进入和离开的方式。`"shared"` 让页面中的共享元素从下层页面里带相同 `sharedElement` 键的视图展开，页面弹出时再缩回，页面其余部分淡入淡出。见[共享元素转场](#共享元素转场)。 |
+| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | 页面进入和离开的方式。在同一个事件处理函数里，先更新 `animation` 再调用 `pop()` 或 `popToRoot()`，页面就会按新动画退出。`"shared"` 让页面中的共享元素从下层页面里带相同 `sharedElement` 键的视图展开，页面弹出时再缩回，页面其余部分淡入淡出；在 Android 上它们跟随返回手势，在 iOS 上跟随侧滑返回。见[共享元素转场](#共享元素转场)。 |
+| `sharedScope` | `.shared_scope(..)` | `string` | 无 | 页面的共享元素和 `ios={{ zoomTransition }}` 的键在哪个作用域里查找下层页面的视图。参见[共享元素转场](#共享元素转场)。 |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | 无 | 页面通过一个 WGSL 着色器进入和离开，取代它的 `animation`：`shade(uv)` 以 `sample_from` 读取下面的页面、以 `sample_to` 读取这个页面，`nsh.progress` 在 `duration` 毫秒内（默认 350）从 0 走到 1，页面离开时从 1 回到 0。系统要求减少动态效果时，页面使用自己的 `animation`。见 [Shader](./shader.md)。 |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | 无 | iOS 和 Android：页面位于顶部时的状态栏。见[状态栏](../modules/nsh-base.md#status-bar)。 |
 | `ios={{ supportedOrientations }}`、`android={{ supportedOrientations }}` | `.supported_orientations(..)` | `("portrait" \| "portrait-upside-down" \| "landscape" \| "landscape-left" \| "landscape-right")[]` | 应用自身的 | 页面显示时屏幕可以采用的方向：例如应用保持竖屏，而某个查看器页面可以旋转，或者相反。在显示中的页面里，最近显示且设置了它的页面决定方向；它离开后，下面那个页面的设置重新生效。保留在未显示的标签页（`display: none`）中的页面不参与决定。iOS：由 `nsh package` 打包的应用的窗口根控制器（嵌入原生应用时为宿主的控制器，它在 `supportedInterfaceOrientations` 中返回 `NshAppView.supportedInterfaceOrientations`，见 [iOS](../docs/ios.md#nshappview)）。Android：Activity 请求的方向，没有页面设置时恢复为原来的值。在两个平台上，`landscape-left` 都是设备顺时针转动、主屏幕一侧在左边（UIKit 的 `landscapeLeft`）。 |
@@ -264,6 +265,25 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 ```rust
 nav_page()
     .animation(ScreenAnimation::Shared)
+    .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
+```
+
+在 Android 10 及以上，用户自己弹出页面时（返回手势、返回键或工具栏的返回箭头），这些视图同样缩回。预测性返回手势（Android 14 及以上）进行中，它们跟随手指移向下层的视图，页面同时随手指淡出；用户取消手势时它们回到页面上；用户松手或按下返回后，它们随页面自身的转场落地，使用该转场的时长和曲线，而不是 `sharedTransition`。它们落地时页面才收到 `onDismiss`，紧随 `onTransitionEnd` 之后，所以页面在它们移动期间保持挂载。由代码弹出（`pop()` 或移除路由）时，它们按 `sharedTransition` 缩回；设了 `transitionShader` 的页面无论怎样弹出，它们也都按 `sharedTransition` 缩回。
+
+在 iOS 上，用户自己弹出页面时（侧滑返回或返回按钮），这些视图同样缩回。侧滑进行中，它们在两个页面之上跟随手指移向下层的视图；用户取消侧滑时它们回到页面上；用户松手或按下返回按钮后，它们随 UIKit 自带的转场落地，使用该转场的时长和曲线，而不是 `sharedTransition`，其间 `sharedResize` 为 `"layout"` 的内容按比例缩放。下层对应的视图被滚出可见范围时，这个视图随页面一起离开；若它在另一个缩回的视图里，就随那个视图一起移动。转场完成、它们落地时页面收到 `onDismiss`。由代码弹出（`pop()` 或移除路由）时，它们按 `sharedTransition` 缩回。
+
+下层页面在不止一组里显示同一个键时（例如“最近”一行和“收藏”一行），给每组设一个 `sharedScope`，再给页面设上它所来自那一组的作用域：视图就从该作用域里同键的视图展开，并缩回到它。视图自身的 `sharedScope` 优先于页面的。参见[共享元素](../docs/animation.md#共享元素)。
+
+```tsx
+<NavPage animation="shared" sharedScope={from}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ width: "100%", aspectRatio: 1 }} />
+</NavPage>
+```
+
+```rust
+nav_page()
+    .animation(ScreenAnimation::Shared)
+    .shared_scope(Some(from.into()))
     .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
 ```
 

@@ -2,7 +2,7 @@
 //! look of its own (`gpui-base`'s `slider.rs`).
 
 use nsh_core::{
-    AccessibilityActionDef, AccessibilityValue,
+    AccessibilityActionDef, AccessibilityValue, KeyEvent,
     element::{JsHost, JsIn, JsOwned, JsValue, PropError, Renderer, Style, TsTypes, layout_rtl},
     geometry::{Along, Axis},
     prelude::*,
@@ -222,7 +222,9 @@ pub struct SliderProps {
     pub track_style: Prop<Style>,
     /// The Tailwind classes of the indicator, inside the track: the rail
     /// whose length the values map onto (`h-1.5 rounded-full bg-muted`);
-    /// the range and the thumbs are placed on it.
+    /// the range and the thumbs are placed on it. It fills the track until
+    /// these classes size it, so a rail drawn on the track alone still has
+    /// its thumbs centered on it.
     pub indicator_class: Prop<Option<SharedString>>,
     /// The style of the indicator, over `indicatorClass`.
     #[prop(default)]
@@ -372,6 +374,10 @@ struct Ctl {
     /// The indicator's frame in the track.
     rail: Stored<Bounds<Points>>,
     drag: Stored<Option<Drag>>,
+    /// The value a held key has moved the focused thumb to, reported as the
+    /// change's end when the key comes up: a key's auto-repeats are one
+    /// change, as a drag's moves are.
+    key_end: Stored<Option<SliderValue>>,
     /// The thumb a pointer's drag moves, from the press to the release
     /// (its `data-dragging`).
     dragging: Signal<Option<Thumb>>,
@@ -436,11 +442,19 @@ impl Ctl {
         }
     }
 
-    /// A key or a screen reader's step on `thumb`: a whole change, so it
-    /// reports its end too. Nothing when it changes nothing.
+    /// A screen reader's step on `thumb`: a whole change, so it reports its
+    /// end too. Nothing when it changes nothing.
     fn nudge(self, thumb: Thumb, nudge: Nudge) {
+        if let Some(next) = self.step(thumb, nudge) {
+            self.cx.emit(SliderEvent::ChangeEnd(next));
+        }
+    }
+
+    /// Moves `thumb` as `nudge` says and reports the change; the value it
+    /// set, none when it changes nothing.
+    fn step(self, thumb: Thumb, nudge: Nudge) -> Option<SliderValue> {
         if self.disabled.get_untracked() {
-            return;
+            return None;
         }
         let range = untracked(|| self.range());
         let now = self.current();
@@ -458,9 +472,17 @@ impl Ctl {
             Nudge::Max => range.max(),
         };
         let next = now.with(thumb, to);
-        if next != now {
+        (next != now).then(|| {
             self.request(next);
-            self.cx.emit(SliderEvent::ChangeEnd(next));
+            next
+        })
+    }
+
+    /// The end of a keyboard change (its key came up, the thumb lost the
+    /// focus, the slider was disabled): reports the value it left, once.
+    fn end_keys(self) {
+        if let Some(value) = self.key_end.replace(None) {
+            self.cx.emit(SliderEvent::ChangeEnd(value));
         }
     }
 
@@ -688,6 +710,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         mirrored: computed(move || rtl.is_some_and(|rtl| rtl.get().unwrap_or_else(layout_rtl))),
         rail: stored(Bounds::default()),
         drag: stored(None),
+        key_end: stored(None),
         dragging: signal(None),
         pending: signal(None),
         owner: Owner::current(),
@@ -707,9 +730,18 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         disabled,
     });
     let focused = signal(None::<Thumb>);
+    // A key's change ends when it comes up (its auto-repeats are one
+    // change); a terminal reports no release, so each key ends its own.
+    let releases = !is_terminal();
     let nudge = move |nudge| {
-        if let Some(thumb) = focused.get_untracked() {
-            ctl.nudge(thumb, nudge);
+        if let Some(thumb) = focused.get_untracked()
+            && let Some(next) = ctl.step(thumb, nudge)
+        {
+            if releases {
+                ctl.key_end.replace(Some(next));
+            } else {
+                ctl.cx.emit(SliderEvent::ChangeEnd(next));
+            }
         }
     };
     // Disabling cancels any active drag immediately and drops keyboard focus
@@ -718,6 +750,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         if disabled.get() {
             untracked(|| {
                 ctl.cancel_drag();
+                ctl.end_keys();
                 if let Some(which) = focused.get_untracked() {
                     focused.set(None);
                     match which {
@@ -820,7 +853,9 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
                 }
                 focused.set(Some(which));
             })
+            .on_key_up(move |_: &KeyEvent| ctl.end_keys())
             .on_blur(move || {
+                ctl.end_keys();
                 if focused.get_untracked() == Some(which) {
                     focused.set(None);
                 }
@@ -903,6 +938,10 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         .on_layout(move |frame: &Bounds<Points>| {
             ctl.rail.replace(*frame);
         })
+        // The track's box until `indicatorClass` sizes it: an app that draws
+        // the rail on the track alone keeps its thumbs centered on it, where
+        // an unsized indicator would hang them from the track's top edge.
+        .size_full()
         .app_class(props.indicator_class)
         .inline_style(props.indicator_style)
         .child(range)
