@@ -40,23 +40,22 @@ export function insetLayout(width: number, sidebarWidth: number, sides: number, 
   const page = width - 2 * CARD_GAP;
   const slot = SECOND_MIN + CARD_GAP;
   const capacity = Math.max(0, Math.floor((page - PAGE_MIN) / slot));
-  const previewDocked = preview && capacity > Number(sides > 0);
+  const previewDocked = preview && capacity > 0;
   const slots = capacity - Number(previewDocked);
-  const count = Math.min(slots, sides) + Number(previewDocked);
+  const dockedSides = Math.min(slots, sides);
   const room = width - CARD_GAP - PAGE_MIN;
-  const maxSidebar = Math.min(BROWSER_MAX, room - count * slot);
+  const maxSidebar = Math.min(BROWSER_MAX, room - (dockedSides + Number(previewDocked)) * slot);
   const navigationWidth = Math.min(sidebarWidth, Math.max(BROWSER_MIN, room));
+  const sideOverlay = sides > 0 && slots === 0;
   return {
     canDock:
-      !compact &&
-      maxSidebar >= navigationWidth &&
-      (sides === 0 || slots > 0) &&
-      (!preview || previewDocked),
+      !compact && maxSidebar >= navigationWidth && !sideOverlay && (!preview || previewDocked),
     maxSidebar,
     navigationWidth,
     previewDocked,
-    sideOverlay: sides > 0 && slots === 0,
-    slots: preview && sides === 0 ? slots : Math.max(1, slots),
+    sideOverlay,
+    slots,
+    sideLimit: compact ? 0 : Math.max(1, slots),
   };
 }
 

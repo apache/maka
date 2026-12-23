@@ -3579,7 +3579,13 @@ export function createConversationUi(
     },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
-    openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
+    openBeside: (sessionId) => {
+      const open = shell()?.openBeside;
+      if (!open) return;
+      const current = overlay();
+      if (current?.kind === 'sessions') closeOverlay(current.instance);
+      open(sessionId);
+    },
     unread: unreadSummary,
     rootUnread: rootUnreadSessions,
     unreadReady,

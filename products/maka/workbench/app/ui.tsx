@@ -38,15 +38,15 @@ import {
   windowSize,
 } from 'nsh';
 import { Icon } from './Icon';
-import { CONTROL_RADIUS, MOBILE_BREAKPOINT } from './sideCardLayout';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   controlsLeft,
   headerShowsSidebarToggle,
+  headerInsets,
   sidebarShortcut,
   sidebarRowHeight,
   inlineTitleBar,
   PANEL_HEADER_HEIGHT,
-  PANEL_INSET,
   TITLE_BAR_HEIGHT,
   topChromeBar,
   windowDrag,
@@ -1879,14 +1879,6 @@ export function Header(props: {
     );
   };
   const toggle = () => !desktop && headerShowsSidebarToggle(props.browser);
-  const paddingLeft = () =>
-    inlineTitleBar &&
-    !props.browser.navigationDocked &&
-    !props.browser.close &&
-    windowSize().width >= MOBILE_BREAKPOINT
-      ? Math.max(16, controlsLeft(true)) + 44 - PANEL_INSET
-      : 16;
-  const paddingRight = () => (desktop ? 8 : 16);
   return (
     <View
       accessibilityElementsHidden={props.browser.hidden}
@@ -1895,8 +1887,12 @@ export function Header(props: {
         opacity: props.browser.hidden ? 0 : 1,
         flexDirection: 'row',
         alignItems: 'center',
-        paddingLeft: paddingLeft(),
-        paddingRight: paddingRight(),
+        paddingLeft: 16,
+        paddingRight: desktop ? 8 : 16,
+        ...headerInsets(
+          !props.browser.navigationDocked && !props.browser.close,
+          !props.browser.previewDocked,
+        ),
         height: desktop
           ? narrow() || isTouchIdiom()
             ? 44

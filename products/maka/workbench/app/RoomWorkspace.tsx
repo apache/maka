@@ -112,7 +112,7 @@ import {
 import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   inlineTitleBar,
-  topChromeBar,
+  PANEL_INSET,
   sidebarRowHeight,
   TITLE_BAR_HEIGHT,
   windowDrag,
@@ -835,7 +835,7 @@ export function createRoomWorkspace(options: {
             minHeight: 0,
             backgroundColor: C.chrome,
             padding: platform.idiom === 'terminal' ? 12 : 16,
-            paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 16,
+            paddingTop: inlineTitleBar ? 0 : platform.idiom === 'terminal' ? 12 : PANEL_INSET,
             gap: 8,
           }}
         >
@@ -938,7 +938,7 @@ export function createRoomWorkspace(options: {
                 gap: 8,
                 paddingHorizontal: 8,
                 height: sidebarRowHeight(),
-                borderRadius: radius(8),
+                borderRadius: radius(CONTROL_RADIUS),
               }}
               surface="subtle"
               focusStyle={quietFocusStyle()}
@@ -1035,7 +1035,7 @@ export function createRoomWorkspace(options: {
                             style={{
                               width: 24,
                               height: 24,
-                              borderRadius: radius(CONTROL_RADIUS),
+                              borderRadius: radius(6),
                               alignItems: 'center',
                               justifyContent: 'center',
                               flexShrink: 0,

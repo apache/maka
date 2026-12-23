@@ -84,6 +84,7 @@ import {
 import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
   controlsLeft,
+  headerInsets,
   createTopChromeSidebar,
   inlineTitleBar,
   ownTitleBar,
@@ -385,7 +386,7 @@ function App(
     else
       void sidebarPreferences.layout
         .set(open)
-        ?.catch((reason) => console.error('Saving sidebar preference', reason));
+        .catch((reason) => console.error('Saving sidebar preference', reason));
   };
   let sidebarButton: ViewRef | undefined;
   effect(() => {
@@ -393,6 +394,9 @@ function App(
   });
   if (platform.os === 'web') {
     cleanup(nativeShell.on('sidebarBack', () => menuOpen.set(false)));
+    cleanup(() => {
+      if (untracked(menuOpen)) void nativeShell.call('sidebarMenu', { open: false });
+    });
     effect(() => {
       void nativeShell.call('sidebarMenu', { open: menuOpen() });
     });
@@ -1200,7 +1204,6 @@ function App(
       settingsOpened() ||
       workspaceMode() !== 'conversations' ||
       (preview()?.modalSuppressed() ?? false),
-    sideCount: () => (previewFullscreen() ? 0 : sides().length),
   });
   const conversationLayout = computed(() =>
     workbenchLayout(
@@ -1209,13 +1212,14 @@ function App(
       previewShown() && !previewFullscreen(),
     ),
   );
-  const sideRoom = () => conversationLayout().slots;
+  const sideRoom = () => conversationLayout().sideLimit;
+  const visibleSides = () => (conversationLayout().sideOverlay ? 1 : conversationLayout().slots);
   const preferredSide = () => {
-    if (!previewShown() || !canDockPreview(sides().length)) return -1;
+    if (!previewShown() || !canDockPreview()) return -1;
     const id = preview()?.selectionConversation?.()?.sessionId;
     return id ? sides().findIndex((pane) => pane.id() === id) : -1;
   };
-  const sideVisible = (index: number) => sidePaneVisible(index, sideRoom(), preferredSide());
+  const sideVisible = (index: number) => sidePaneVisible(index, visibleSides(), preferredSide());
   const launcherClosed = () =>
     batch(() => {
       assistant.set(null);
@@ -2171,7 +2175,8 @@ function App(
   cleanup(() => {
     toast.dismiss(CONNECTION_TOAST_ID);
   });
-  const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
+  const conversationPaneVisible = () =>
+    shell.visible() && !menuOpen() && !previewFullscreen() && !previewDialog();
   const conversationSidebarDocked = () => sidebarExpanded() && conversationLayout().canDock;
   const whatsNewMobileDrawerOpen = () =>
     !settingsOpened() && isCompactViewport() && sidebarExpanded();
@@ -2367,7 +2372,7 @@ function App(
     },
     sessionId: selected,
     visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
-    paneVisible: () => conversationPaneVisible() && (sideRoom() > 0 || preferredSide() < 0),
+    paneVisible: () => conversationPaneVisible() && !conversationLayout().sideOverlay,
     blocked,
     connectionLost: () =>
       !appUpdater.isInstalling() &&
@@ -2381,8 +2386,8 @@ function App(
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
     sidebarDocked: () => conversationLayout().canDock,
     previewDocked: () =>
-      (previewShown() && canDockPreview(sides().length)) ||
-      Math.min(sideRoom(), sides().length) > 0,
+      (previewShown() && canDockPreview()) ||
+      Math.min(conversationLayout().slots, sides().length) > 0,
     showSidebar() {
       if (blocked()) return;
       sidebarHover?.close();
@@ -2632,8 +2637,8 @@ function App(
       previewDocked: () => {
         const index = sides().indexOf(pane);
         return (
-          (previewShown() && canDockPreview(sides().length)) ||
-          (index >= 0 && index + 1 < Math.min(sideRoom(), sides().length))
+          (previewShown() && canDockPreview()) ||
+          (index >= 0 && index + 1 < Math.min(conversationLayout().slots, sides().length))
         );
       },
       showSidebar() {},
@@ -2734,7 +2739,9 @@ function App(
             alignItems: 'center',
             gap: 8,
             height: 44,
-            paddingHorizontal: 8,
+            paddingLeft: 8,
+            paddingRight: 8,
+            ...headerInsets(true, !shell.previewDocked(), 8),
             flexShrink: 0,
           }}
         >
@@ -3256,7 +3263,9 @@ function App(
                 return owner().runtime.renderView(configuration.preview, conversationPreviewView, {
                   shell: isLocalOwner ? localNavShell : shell,
                   surface: 'pane' as const,
-                  docked,
+                  get docked() {
+                    return docked();
+                  },
                   attach(handle) {
                     if (preview() !== handle) preview.set(handle);
                   },

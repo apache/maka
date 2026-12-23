@@ -56,17 +56,23 @@ export function toggleSidebarFeature(
 
 export function createSidebarPreference(store: Pick<typeof Storage, 'getItem' | 'setItem'>) {
   const expanded = signal(true);
-  let key: string;
+  let key = 'workbench.sidebar.desktop';
+  let revision = 0;
   return {
     expanded: () => expanded(),
     async load(account: string) {
-      const next = `workbench.sidebar.${account}`;
-      key = next;
-      const value = await store.getItem(next);
-      if (key === next) expanded.set(value !== 'folded');
+      const read = ++revision;
+      key = `workbench.sidebar.${account}`;
+      try {
+        const value = await store.getItem(key);
+        if (revision === read) expanded.set(value !== 'folded');
+      } catch (reason) {
+        console.error('Reading sidebar preference', reason);
+        if (revision === read) expanded.set(true);
+      }
     },
     set(value: boolean) {
-      if (value === expanded()) return;
+      ++revision;
       expanded.set(value);
       return store.setItem(key, value ? 'open' : 'folded');
     },

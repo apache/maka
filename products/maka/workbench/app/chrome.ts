@@ -23,7 +23,7 @@
 import { cleanup, computed, effect, host, platform, windowSize } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
-import { tr } from './locale';
+import { tr, isRtlLayout } from './locale';
 import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 
 export const sidebarShortcut = platform.os === 'macos' ? 'ctrl+cmd+s' : 'ctrl+alt+s';
@@ -53,9 +53,10 @@ export const WINDOW_MIN_SIZE = { width: 640, height: 480 } as const;
 /** How far the desktop's content panel sits from the window's top, right and bottom edges. */
 export const PANEL_INSET = CARD_GAP;
 /** Default top offset for the floating Toaster, clear of the top chrome bar and panel header/tabs. */
-export const TOASTER_TOP = topChromeBar
-  ? TOP_CHROME_HEIGHT + PANEL_HEADER_HEIGHT + 8
-  : PANEL_INSET + TITLE_BAR_HEIGHT + 8;
+export const TOASTER_TOP =
+  topChromeBar || platform.os === 'web'
+    ? TOP_CHROME_HEIGHT + PANEL_INSET + PANEL_HEADER_HEIGHT + 8
+    : PANEL_INSET + TITLE_BAR_HEIGHT + 8;
 
 /** Titles the window (Mission Control, the Dock's and the Window menu's
  * lists) with `title`, else the app's name. */
@@ -84,7 +85,19 @@ export const topChromeEdgePadding = (controlsInset: number, base = 12) =>
 export const dialogTop = (padding: number) =>
   ownTitleBar ? Math.max(padding, windowTitleBarHeight) : padding;
 /** Top padding for a full-window floating sidebar drawer `WindowDialog`. */
-export const floatingSidebarDialogTop = () => (topChromeBar ? dialogTop(0) : 0);
+export const floatingSidebarDialogTop = () => dialogTop(0);
+
+export const inlineToggleStart = () =>
+  Math.max(16, isRtlLayout() ? controlsRight(true) : controlsLeft(true));
+export function headerInsets(atStart: boolean, atEnd: boolean, inset = 16) {
+  if (!inlineTitleBar || windowSize().width < MOBILE_BREAKPOINT) return {};
+  const toggle = inlineToggleStart() + 36 + 8 - PANEL_INSET;
+  const lights = Math.max(inset, controlsLeft(true) - PANEL_INSET);
+  if (isRtlLayout()) {
+    return { ...(atStart && { paddingRight: toggle }), ...(atEnd && { paddingLeft: lights }) };
+  }
+  return atStart ? { paddingLeft: toggle } : {};
+}
 /** Makes a header move the window, as the system's title bar does. */
 export const windowDrag = ownTitleBar ? { windowDrag: true } : undefined;
 /** Whether a pane `Header` renders its own `SidebarToggle` button. */

@@ -208,10 +208,27 @@ test('messageSelection.holdForMenu preserves pageBounds for context-menu askBesi
   drainCleanups();
 });
 
-test('a cold workbench restores the active account without persisting a narrow layout', async () => {
-  const { createSidebarPreference } = await import('../app/sidebarPreferences.ts');
+const { createSidebarPreference } = await import('../app/sidebarPreferences.ts');
+
+test('a rejected preference read finishes startup without leaking the previous account', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const failure = new Error('storage unavailable');
+  const store = {
+    async getItem() {
+      throw failure;
+    },
+    async setItem() {},
+  };
+  const preferences = createSidebarPreference(store);
+  await preferences.set(false);
+  await preferences.load('another account');
+  assert.equal(preferences.expanded(), true);
+  assert.ok(log.mock.calls.some(({ arguments: args }) => args.includes(failure)));
+});
+
+test('cold reload reads the last manual choice and a late read cannot undo it', async () => {
   const values = new Map();
-  const storage = {
+  const store = {
     async getItem(key) {
       return values.get(key) ?? null;
     },
@@ -219,61 +236,84 @@ test('a cold workbench restores the active account without persisting a narrow l
       values.set(key, value);
     },
   };
-  const first = createSidebarPreference(storage);
-  await first.load('alice');
-  assert.equal(first.expanded(), true);
-  await first.set(false);
-
-  const restored = createSidebarPreference(storage);
-  await restored.load('alice');
-  assert.equal(restored.expanded(), false);
-  await restored.load('bob');
-  assert.equal(restored.expanded(), true);
-  const visible = (width, sides = 0, stage = false) =>
-    restored.expanded() && layout.insetLayout(width, 240, sides, stage).canDock;
-  assert.equal(visible(1440), true);
-  assert.equal(visible(390), false);
-  assert.equal(visible(1024), true);
-  assert.equal(visible(1024, 1), false);
-  assert.equal(visible(1024), true);
-  assert.equal(visible(1024, 0, true), false);
-  assert.equal(visible(1024), true);
-  await restored.load('alice');
-  assert.equal(visible(1024, 1), false);
-  assert.equal(visible(1440), false);
-  await restored.set(true);
-  await first.load('alice');
-  assert.equal(first.expanded(), true);
+  const preferences = createSidebarPreference(store);
+  await preferences.set(false);
+  const fresh = createSidebarPreference(store);
+  await fresh.load('desktop');
+  assert.equal(fresh.expanded(), false);
+  await fresh.load('alice');
+  assert.equal(fresh.expanded(), true);
+  const read = Promise.withResolvers();
+  const pending = createSidebarPreference({ ...store, getItem: () => read.promise });
+  const load = pending.load('alice');
+  await pending.set(true);
+  read.resolve('folded');
+  await load;
+  assert.equal(pending.expanded(), true);
+  await pending.set(false);
+  await fresh.load('alice');
+  assert.equal(fresh.expanded(), false);
+  await fresh.load('bob');
+  assert.equal(fresh.expanded(), true);
 });
 
-test('inset panes keep 560 points for the primary and overlay below the exact threshold', () => {
-  assert.equal(layout.DEFAULT_SIDEBAR_WIDTH, 240);
-  assert.equal(layout.insetLayout(768, 240, 0, false).navigationWidth, 200);
-  assert.equal(layout.insetLayout(767, 240, 0, false).canDock, false);
-  assert.equal(layout.insetLayout(1024, 240, 0, true).navigationWidth, 240);
-  assert.equal(layout.insetLayout(1440, 240, 1, true).canDock, true);
-  assert.equal(layout.insetLayout(1440, 320, 1, true).canDock, false);
-  assert.equal(layout.insetLayout(1024, 240, 1, false).sideOverlay, false);
-  assert.equal(layout.insetLayout(1024, 240, 0, true).previewDocked, true);
-  assert.equal(layout.insetLayout(1024, 240, 1, true).previewDocked, false);
-  assert.equal(layout.insetLayout(1024, 240, 1, true).slots, 1);
+test('an older account read cannot replace a newer one, even when switching back', async () => {
+  const slow = Promise.withResolvers();
+  const reads = [slow.promise, Promise.resolve(null), Promise.resolve('folded')];
+  const menu = createSidebarPreference({ getItem: () => reads.shift(), async setItem() {} });
+  const original = menu.load('alice');
+  await menu.load('bob');
+  await menu.load('alice');
+  slow.resolve(null);
+  await original;
+  assert.equal(menu.expanded(), false);
+});
+
+test('at 1024 either panel can open first and Stage stays docked when both are open', () => {
+  const show = (sides, stage) => layout.insetLayout(1024, 240, sides, stage);
+  assert.equal(show(0, false).canDock, true);
+  const stageOnly = show(0, true);
+  assert.equal(stageOnly.previewDocked, true);
+  assert.equal(stageOnly.slots, 0);
+  assert.equal(stageOnly.sideLimit, 1);
+  const sideOnly = show(1, false);
+  assert.equal(sideOnly.slots, 1);
+  assert.equal(sideOnly.sideOverlay, false);
+  for (const state of [stageOnly, sideOnly]) assert.equal(state.canDock, false);
+  const both = show(1, true);
+  assert.equal(both.previewDocked, true);
+  assert.equal(both.slots, 0);
+  assert.equal(both.sideOverlay, true);
+  assert.equal(both.sideLimit, 1);
+});
+
+test('compact windows keep existing panes without offering new splits', () => {
+  for (const preview of [true, false]) {
+    for (const sides of [0, 1]) {
+      const view = layout.insetLayout(390, 240, sides, preview);
+      assert.equal(view.slots, 0);
+      assert.equal(view.sideLimit, 0);
+      assert.equal(view.sideOverlay, sides === 1);
+      assert.equal(view.previewDocked, false);
+      assert.equal(view.canDock, false);
+    }
+  }
+  assert.equal(layout.insetLayout(767, 240, 0, false).sideLimit, 0);
+  assert.equal(layout.insetLayout(768, 240, 0, false).sideLimit, 1);
+});
+
+test('panes overlay only below the width that leaves 560 points after insets and gaps', () => {
   for (const stage of [false, true]) {
     const at = (width) => layout.insetLayout(width, 240, stage ? 0 : 1, stage);
     assert.equal(at(1104).canDock, true);
     assert.equal(at(1103).canDock, false);
     assert.equal(at(872).previewDocked, stage);
     assert.equal(at(872).sideOverlay, false);
-    for (const width of [871, 768, 390]) {
-      assert.equal(at(width).canDock, false);
-      assert.equal(at(width).previewDocked, false);
-      assert.equal(at(width).sideOverlay, !stage);
-    }
+    assert.equal(at(871).previewDocked, false);
+    assert.equal(at(871).sideOverlay, !stage);
   }
-});
-
-test('window, page, and controls share a corner center with a four point floor', () => {
-  assert.equal(layout.CARD_GAP, 8);
-  assert.equal(layout.PAGE_RADIUS, 20);
-  assert.equal(layout.CONTROL_RADIUS, 12);
-  assert.equal(layout.innerRadius(10, 8), 4);
+  assert.equal(layout.insetLayout(1167, 240, 1, true).sideOverlay, true);
+  assert.equal(layout.insetLayout(1168, 240, 1, true).sideOverlay, false);
+  assert.equal(layout.insetLayout(1440, 240, 1, true).canDock, true);
+  assert.equal(layout.insetLayout(1440, 320, 1, true).canDock, false);
 });

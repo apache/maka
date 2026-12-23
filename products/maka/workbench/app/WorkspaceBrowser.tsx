@@ -172,7 +172,7 @@ import {
   ownTitleBar,
   sidebarRowHeight,
   TITLE_BAR_HEIGHT,
-  topChromeBar,
+  PANEL_INSET,
   windowDrag,
 } from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
@@ -1625,7 +1625,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         backgroundColor: C.chrome,
         padding: sidebarPadding,
         // Docked, its top row is the window's title bar there (unless the top chrome bar owns it).
-        paddingTop: titleBarRow() ? 0 : topChromeBar ? 4 : sidebarPadding,
+        paddingTop: titleBarRow()
+          ? 0
+          : platform.idiom === 'terminal'
+            ? sidebarPadding
+            : PANEL_INSET,
         gap: 8,
       }}
     >
