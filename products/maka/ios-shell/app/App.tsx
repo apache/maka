@@ -19,7 +19,13 @@
 
 import { startLiveActivityStore } from './state/liveActivity';
 import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
-import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
+import {
+  registerNotificationActions,
+  hasAgentEndpoint,
+  hostQuery,
+  type AgentObservation,
+  type AgentSession,
+} from './bridge';
 import {
   cleanup,
   computed,
@@ -131,7 +137,7 @@ import {
   type SessionLink,
 } from './state/hostPool';
 import { notificationBinding } from './state/notificationPolicy';
-import { startNotifications, viewingSession } from './state/notifications';
+import { requestedReview, startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
@@ -162,7 +168,7 @@ type ChatsRoute =
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
-type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
+type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'notifications' }
   | { name: 'serverSettings' }
@@ -310,6 +316,26 @@ function MainTabShell() {
   };
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
   const inboxNav = createNavStack<InboxRoute>([{ name: 'list' }]);
+  effect(() => {
+    const review = requestedReview();
+    if (!review) return;
+    requestedReview.set(undefined);
+    untracked(() => {
+      closeCodeBlock();
+      if (isPairingModalOpen()) closeAddComputerFlow();
+      inboxNav.setRoutes([{ name: 'list' }, { name: 'review', ...review }]);
+      selectTab(1);
+    });
+  });
+  effect(() => {
+    const top = inboxNav.routes().at(-1);
+    if (
+      top?.name === 'review' &&
+      top.binding &&
+      notificationBinding(hostById(top.item.rootId)) !== top.binding
+    )
+      inboxNav.remove(top);
+  });
   effect(() => {
     const route =
       activeTab() === 0
@@ -739,6 +765,7 @@ function MainTabShell() {
           onBack={() => chatsNav.pop()}
           active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+          onBotRestarted={(item) => chatsNav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent')
@@ -1339,6 +1366,11 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  effect(() => {
+    void registerNotificationActions(tr('View request'), tr('Remind me in 10 minutes')).catch(
+      (cause) => console.warn('iOS notifications', cause),
+    );
+  });
   startLiveActivityStore();
   startNotifications();
 

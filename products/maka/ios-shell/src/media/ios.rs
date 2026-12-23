@@ -56,10 +56,9 @@ use tokio_util::sync::CancellationToken;
 #[link(name = "PhotosUI", kind = "framework")]
 unsafe extern "C" {}
 
-fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
+fn root_presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
     let app = UIApplication::sharedApplication(mtm);
-    let mut top = app
-        .connectedScenes()
+    app.connectedScenes()
         .iter()
         .find_map(|scene| {
             if scene.activationState() != UISceneActivationState::ForegroundActive {
@@ -70,7 +69,11 @@ fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsErro
                 .keyWindow()?
                 .rootViewController()
         })
-        .ok_or_else(|| error("No active window"))?;
+        .ok_or_else(|| error("No active window"))
+}
+
+fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
+    let mut top = root_presenter(mtm)?;
     while let Some(next) = top.presentedViewController() {
         if next.isBeingDismissed() {
             return Err(error("Presentation in transition"));
