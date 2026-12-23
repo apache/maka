@@ -26,11 +26,14 @@ import {
   fontScale,
   computed,
   effect,
+  nativeComponent,
   platform,
+  untracked,
   reduceMotion,
   type Bounds,
   type JSX,
   type ScrollRef,
+  type NativeComponentRef,
   type Signal,
   keyboardFrame,
   safeAreaInsets,
@@ -54,6 +57,7 @@ import {
   hostListStatus,
   hostStatusKind,
   hostStatusText,
+  isPairingModalOpen,
   joinedServer,
   openAddComputerFlow,
   savedHosts,
@@ -297,6 +301,7 @@ function SessionRow(props: {
   item: ScopedSession;
   divider: boolean;
   onOpen: (item: ScopedSession) => void;
+  onDelete: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
   const s = () => props.item.session;
@@ -358,7 +363,7 @@ function SessionRow(props: {
     if (selection.editing() || selection.busy()) return;
     if (id === 'pin') void togglePinSession(props.item);
     else if (id === 'rename') props.onRequestRename(props.item);
-    else if (id === actionId('delete')) void deleteSession(props.item, confirmDelete);
+    else if (id === actionId('delete')) props.onDelete(props.item);
     else if (id === archiveId()) void changeSessionArchive(props.item, generation());
     else showToast(tr('Refresh and try again.'));
   };
@@ -592,6 +597,7 @@ function SessionSection(props: {
   items: readonly ScopedSession[];
   project?: ProjectDisclosure;
   onOpen: (item: ScopedSession) => void;
+  onDelete: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
   const closed = computed(() => props.project?.collapsed() ?? false);
@@ -655,6 +661,7 @@ function SessionSection(props: {
                 item={item()}
                 divider={index() < visible().length - 1}
                 onOpen={props.onOpen}
+                onDelete={props.onDelete}
                 onRequestRename={props.onRequestRename}
               />
             )}
@@ -688,6 +695,28 @@ function SessionSection(props: {
   );
 }
 
+const CatalogSearch = nativeComponent<
+  { initialQuery: string; placeholder: string },
+  { query: { value: string } }
+>('MakaCatalogSearch', {
+  props: ['initialQuery', 'placeholder'],
+  events: ['query'],
+});
+
+function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefined) => void }) {
+  cleanup(() => props.onRef(undefined));
+  const initialQuery = untracked(sessionSearchQuery);
+  return (
+    <CatalogSearch
+      ref={props.onRef}
+      style={{ position: 'absolute', width: 0, height: 0 }}
+      initialQuery={initialQuery}
+      placeholder={tr('Search chats or projects')}
+      onQuery={({ value }) => setSessionSearchQuery(value)}
+    />
+  );
+}
+
 export function ChatListScreen(props: {
   active: () => boolean;
   bottomPadding: number;
@@ -698,6 +727,7 @@ export function ChatListScreen(props: {
 }) {
   const insets = safeAreaInsets();
   const newChatOpen = signal(false);
+  const confirmingDelete = signal(false);
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
   const renameValue = signal('');
@@ -708,6 +738,7 @@ export function ChatListScreen(props: {
   // Start below every sticky threshold with a value that stays finite in f32.
   const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
   let catalog: ScrollRef | undefined;
+  let catalogSearch: NativeComponentRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
   const listScope = computed(() =>
@@ -719,6 +750,14 @@ export function ChatListScreen(props: {
     ]),
   );
   const catalogScope = computed(() => JSON.stringify([listScope(), category()]));
+  const positionScope = computed(() =>
+    JSON.stringify([
+      selectedScopeRootId(),
+      showingArchivedSessions(),
+      projects.selectionKey(),
+      category(),
+    ]),
+  );
   const pagingScope = computed(() =>
     JSON.stringify([
       catalogScope(),
@@ -763,8 +802,19 @@ export function ChatListScreen(props: {
   const catalogEnd = signal(0);
   const barHeight = signal(spacing.rowMinHeight + 8);
   const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
+  const searchAvailable = () =>
+    platform.os === 'ios' &&
+    !selection.editing() &&
+    !newChatOpen() &&
+    !renamingItem() &&
+    !isPairingModalOpen() &&
+    !confirmingDelete();
   const bottomPadding = () =>
-    selection.editing() ? selectionBarBottom() + barHeight() + spacing.pageX : props.bottomPadding;
+    selection.editing()
+      ? selectionBarBottom() + barHeight() + spacing.pageX
+      : props.active() && searchAvailable()
+        ? Math.max(props.bottomPadding, keyboardFrame().height)
+        : props.bottomPadding;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -852,6 +902,8 @@ export function ChatListScreen(props: {
     announcedCount = count;
   });
   const beginSelection = () => {
+    if (!props.active() || !selection.canBegin()) return;
+    catalogSearch?.command('detach');
     if (selection.begin()) selectionEpoch++;
   };
   const title = () =>
@@ -950,7 +1002,27 @@ export function ChatListScreen(props: {
     });
   };
 
+  const addComputer = () => {
+    catalogSearch?.command('detach');
+    openAddComputerFlow();
+  };
+  const onDelete = (item: ScopedSession) => {
+    void deleteSession(item, async (title, computer) => {
+      catalogSearch?.command('detach');
+      confirmingDelete.set(true);
+      try {
+        return await confirmDelete(title, computer);
+      } finally {
+        confirmingDelete.set(false);
+      }
+    });
+  };
+  const openNewChat = () => {
+    catalogSearch?.command('detach');
+    newChatOpen.set(true);
+  };
   const openRename = (item: ScopedSession) => {
+    catalogSearch?.command('detach');
     renameValue.set(item.session.title);
     renamingItem.set(item);
   };
@@ -1012,8 +1084,8 @@ export function ChatListScreen(props: {
         symbol: 'square.and.pencil',
         label: tr('New Chat'),
         onPress: () => {
-          if (canCompose()) newChatOpen.set(true);
-          else openAddComputerFlow();
+          if (canCompose()) openNewChat();
+          else addComputer();
         },
       },
       {
@@ -1034,7 +1106,7 @@ export function ChatListScreen(props: {
           },
           {
             label: tr('Add Computer…'),
-            onSelect: openAddComputerFlow,
+            onSelect: addComputer,
           },
         ],
       },
@@ -1090,7 +1162,7 @@ export function ChatListScreen(props: {
                 <View
                   role="button"
                   accessibilityLabel={tr('New Chat')}
-                  onPress={() => newChatOpen.set(true)}
+                  onPress={openNewChat}
                   style={{
                     minHeight: 44,
                     minWidth: 44,
@@ -1107,9 +1179,13 @@ export function ChatListScreen(props: {
       }
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+        <If when={searchAvailable()}>
+          <CatalogSearchControl onRef={(ref) => (catalogSearch = ref)} />
+        </If>
         <Scroll
           ref={(ref) => (catalog = ref)}
           testID="chat-catalog"
+          keyboardDismissMode="interactive"
           scrollValue={catalogOffset}
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
@@ -1156,11 +1232,13 @@ export function ChatListScreen(props: {
             paddingBottom: bottomPadding(),
           }}
         >
-          <SearchField
-            value={sessionSearchQuery()}
-            placeholder={tr('Search chats or projects')}
-            onChange={setSessionSearchQuery}
-          />
+          <If when={platform.os !== 'ios'}>
+            <SearchField
+              value={sessionSearchQuery()}
+              placeholder={tr('Search chats or projects')}
+              onChange={setSessionSearchQuery}
+            />
+          </If>
 
           <ChatTabs
             scroll={catalogOffset}
@@ -1366,6 +1444,7 @@ export function ChatListScreen(props: {
             title={tr('Needs Attention')}
             items={sections().attention}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <SessionSection
@@ -1373,6 +1452,7 @@ export function ChatListScreen(props: {
             title={tr('Running')}
             items={sections().working}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <SessionSection
@@ -1380,6 +1460,7 @@ export function ChatListScreen(props: {
             title={tr('Pinned')}
             items={sections().pinned}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <Each of={scopedJoinedRooms()} key={(group) => group.rootId}>
@@ -1423,6 +1504,7 @@ export function ChatListScreen(props: {
                 items={section().items}
                 project={disclosure(section().group)}
                 onOpen={openRow}
+                onDelete={onDelete}
                 onRequestRename={openRename}
               />
             )}
@@ -1438,6 +1520,7 @@ export function ChatListScreen(props: {
             }
             items={sections().recent}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
 
@@ -1493,7 +1576,7 @@ export function ChatListScreen(props: {
                   projects.selected()
                     ? () => projects.choose(null)
                     : canCreateFromEmpty()
-                      ? () => newChatOpen.set(true)
+                      ? openNewChat
                       : undefined
                 }
               />
@@ -1521,7 +1604,7 @@ export function ChatListScreen(props: {
               />
             </View>
           </If>
-          <Each of={[catalogScope()]} key={(scope) => scope}>
+          <Each of={[positionScope()]} key={(scope) => scope}>
             {() => {
               let first = true;
               return (
