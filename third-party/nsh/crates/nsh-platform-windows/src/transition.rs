@@ -353,7 +353,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     }
     if matches!(
         view.kind(),
-        ViewKind::WebView | ViewKind::Video | ViewKind::Native
+        ViewKind::WebView | ViewKind::Video | ViewKind::Native | ViewKind::PluginSurface
     ) {
         // A hosted page or video follows the frame shown on each tick, not
         // the one it had when the layout animation started (#2517).

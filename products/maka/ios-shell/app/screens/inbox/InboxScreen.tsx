@@ -17,7 +17,20 @@
  * under the License.
  */
 
-import { computed, platform, Scroll, signal, View, token } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  lifecycle,
+  platform,
+  screenReaderEnabled,
+  Scroll,
+  setAccessibilityFocus,
+  signal,
+  View,
+  type ViewRef,
+  token,
+} from 'nsh';
 import { NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import {
@@ -91,13 +104,21 @@ export function InboxScreen(props: {
   const showCaughtUp = () =>
     allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && !anyHostUnhealthy());
 
-  const feedback = approvalFeedback<{ item: InboxItem; index: number; accepted: boolean }>();
+  type Receipt = { item: InboxItem; index: number; accepted: boolean };
+  const feedback = approvalFeedback<Receipt>();
+  const deferred = signal<Receipt | null>(null);
+  effect(() => {
+    const receipt = deferred();
+    if (!receipt || !props.active() || lifecycle() !== 'active') return;
+    deferred.set(null);
+    feedback.show(receipt);
+  });
   const respond = async (item: InboxItem, answer: Record<string, unknown>) => {
     const index = allInboxItems().findIndex(({ key }) => key === item.key);
     if (index < 0 || feedback.outcome()?.item.key === item.key) return;
     const result = await respondInboxItem(item, answer, props.active);
     const accepted = approvalOutcome(result?.outcome);
-    if (accepted !== null) feedback.show({ item, index, accepted });
+    if (accepted !== null) deferred.set({ item, index, accepted });
   };
 
   const visibleItems = () => {
@@ -113,6 +134,26 @@ export function InboxScreen(props: {
     }
     return list;
   };
+
+  let filters: ViewRef | undefined;
+  const headings = new Map<string, ViewRef>();
+  let previousReceipt: Receipt | null = null;
+  effect(() => {
+    const dismissed = previousReceipt;
+    previousReceipt = feedback.outcome();
+    if (
+      !dismissed ||
+      previousReceipt ||
+      !props.active() ||
+      lifecycle() !== 'active' ||
+      !screenReaderEnabled()
+    )
+      return;
+    const rows = visibleItems();
+    const next = rows[Math.min(dismissed.index, rows.length - 1)];
+    const target = (next && headings.get(next.key)) ?? filters;
+    if (target) setAccessibilityFocus(target);
+  });
 
   const categoryItems = (): ScopePillItem[] => {
     const all = allInboxItems();
@@ -158,6 +199,7 @@ export function InboxScreen(props: {
           >
             <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 12 }}>
               <SegmentedControl
+                ref={(node) => (filters = node)}
                 items={categoryItems().map((item) => ({ title: item.label }))}
                 selectedIndex={categoryItems().findIndex((item) => item.id === category())}
                 onChange={({ index }) => selectCategory(categoryItems()[index].id)}
@@ -210,6 +252,8 @@ export function InboxScreen(props: {
             <InsetGroup header={tr('Waiting for your response')}>
               <Each of={visibleItems()} key={(item) => item.key}>
                 {(item, index) => {
+                  const key = item().key;
+                  cleanup(() => headings.delete(key));
                   const detail = () =>
                     item().record ? approvalDetail(item().record!.request) : {};
                   const controls = () => approvalControls(item().record?.request);
@@ -225,6 +269,7 @@ export function InboxScreen(props: {
                       .join(' · ');
                   return (
                     <ApprovalCard
+                      headingRef={(node) => headings.set(key, node)}
                       focusOutcome={props.active}
                       badge={interactionBadge(item().summary.kind)}
                       sourceLine={source()}

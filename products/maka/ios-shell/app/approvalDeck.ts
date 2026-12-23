@@ -62,8 +62,8 @@ export function createApprovalDeck(
 
   const notify = () => publish({ requestId, index, locked: timer !== undefined });
 
-  function settle() {
-    handoff(requestId);
+  function settle(moveFocus: boolean) {
+    if (moveFocus) handoff(requestId);
     timer = undefined;
     notify();
   }
@@ -79,7 +79,7 @@ export function createApprovalDeck(
     const changed = id !== requestId;
     if (changed && (requestId !== null || timer !== undefined)) {
       clearTimeout(timer);
-      timer = setTimeout(settle, SETTLE_MS);
+      timer = setTimeout(() => settle(step === 0), SETTLE_MS);
     }
     requestId = id;
     index = next;

@@ -95,10 +95,9 @@ impl Owner {
             .durable
             .quiescence_guard(self.run_owner(), id.clone())
             .map_err(|error| error.to_string())?;
-        if !guard
-            .observe()
-            .await
-            .map_err(|error| error.to_string())?
+        if !self
+            .observe_quiescence_with_repair(&guard)
+            .await?
             .is_quiescent()
         {
             return Ok(rejected(Rejection::Busy));

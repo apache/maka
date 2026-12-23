@@ -78,6 +78,16 @@ test("a dialog's backdrop takes the pointer's presses but is no stop of Tab and 
   assert.deepEqual(escaped, ["cancel"]);
 });
 
+test("a controlled dialog receives the swipe reason even when native dismissal is disabled", () => {
+  const { nav, listeners } = fakeNavigation();
+  const attempts = [];
+  const dialog = nav.Dialog({ closeOnSwipe: false, onCancel: event => attempts.push(event.reason) });
+  dialog();
+  listeners.get("modal:onRequestClose")({ reason: "swipe" });
+  assert.deepEqual(attempts, ["swipe"]);
+  assert.ok(dialog());
+});
+
 test("a dialog is a dialog for assistive technologies unless the app gives it another role", () => {
   const { nav } = fakeNavigation();
   assert.equal(nav.Dialog({ open: true, accessibilityLabel: "Search", children: null })().props.role, "dialog");

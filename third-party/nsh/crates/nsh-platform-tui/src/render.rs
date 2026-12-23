@@ -1914,6 +1914,7 @@ fn stand_in(images: &crate::image::ImageStore, id: NodeId, view: &NshView) -> Op
     let what = match view.kind {
         ViewKind::Video => "Video",
         ViewKind::WebView => "Web page",
+        ViewKind::PluginSurface => "Plugin surface",
         ViewKind::Image => {
             if !images.hides(id) {
                 return None;

@@ -897,8 +897,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
         int from = uniformColor;
         uniform = one;
         uniformColor = to;
-        boolean covered = fx != null && (fx.transitionProps & 1) != 0
-                && fx.transitionDuration + fx.transitionDelay > 0
+        Effects.Track colors = fx != null ? fx.track(1) : null;
+        boolean covered = colors != null
                 // Reduced motion (no animator duration scale): at once.
                 && android.animation.ValueAnimator.areAnimatorsEnabled()
                 && isAttachedToWindow();
@@ -915,9 +915,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
         final int end = to;
         android.animation.ValueAnimator running = colorTransition;
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(0, 1);
-        a.setDuration((long) fx.transitionDuration);
-        a.setStartDelay((long) fx.transitionDelay);
-        a.setInterpolator(fx.transitionInterpolator());
+        a.setDuration((long) colors.duration);
+        a.setStartDelay((long) colors.delay);
+        a.setInterpolator(colors.easing);
         a.addUpdateListener(animation -> {
             if (colorTransition != animation) return;
             transitionColor = Mounter.lerpColor(start, end, (float) animation.getAnimatedValue());

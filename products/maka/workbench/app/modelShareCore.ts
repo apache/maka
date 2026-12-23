@@ -18,8 +18,8 @@
  */
 
 export type ModelShareScopeMode = 'none' | 'all' | 'selected';
-export type ModelShareStatus = 'pending' | 'active' | 'revoked' | 'expired';
-export type ModelShareSourceStatus = 'pending' | 'active' | 'revoked' | 'expired';
+export type ModelShareStatus = 'pending' | 'active' | 'revoked' | 'expired' | 'exhausted';
+export type ModelShareSourceStatus = ModelShareStatus;
 export type ModelShareConnectionStatus =
   | 'connecting'
   | 'online'
@@ -56,7 +56,12 @@ export interface ModelShareScopeSummary {
   externalCount: number;
 }
 
-export interface ModelShareSummary {
+export interface ShareUsage {
+  tokenLimit?: number | null;
+  tokensUsed: number;
+}
+
+export interface ModelShareSummary extends ShareUsage {
   shareId: string;
   status: ModelShareStatus;
   scope: ShareScope;
@@ -74,7 +79,7 @@ export interface ModelShareSummary {
   connected: boolean;
 }
 
-export interface ModelShareSourceSummary {
+export interface ModelShareSourceSummary extends ShareUsage {
   sourceId: string;
   shareId: string;
   providerRootId: string;
@@ -104,7 +109,7 @@ export interface ModelShareUriDelivery {
   directOnly: boolean;
 }
 
-export interface ModelSharePreview {
+export interface ModelSharePreview extends ShareUsage {
   shareId: string;
   providerName: string;
   providerRootId: string;
@@ -121,6 +126,9 @@ export interface ModelSharePreview {
 
 export type ExpiryPreset = 'never' | '24h' | '7d' | '30d' | 'keep';
 
+export const tokenPresets = ['10M', '100M', '500M', '1B'] as const;
+export type TokenPreset = 'unlimited' | (typeof tokenPresets)[number] | 'custom' | 'keep';
+
 export interface ShareDraft {
   mode: 'create' | 'edit';
   shareId: string | null;
@@ -132,6 +140,9 @@ export interface ShareDraft {
   note: string;
   expiryPreset: ExpiryPreset;
   existingGrantExpiresAtMs: number | null;
+  tokenPreset: TokenPreset;
+  customTokens: string;
+  existingTokenLimit: number | null;
 }
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -154,6 +165,9 @@ export function createShareDraft(
       note: '',
       expiryPreset: 'never',
       existingGrantExpiresAtMs: null,
+      tokenPreset: 'unlimited',
+      customTokens: '',
+      existingTokenLimit: null,
     };
   }
   return {
@@ -167,6 +181,9 @@ export function createShareDraft(
     note: '',
     expiryPreset: 'never',
     existingGrantExpiresAtMs: null,
+    tokenPreset: 'unlimited',
+    customTokens: '',
+    existingTokenLimit: null,
   };
 }
 
@@ -199,6 +216,9 @@ export function editShareDraft(share: ModelShareSummary): ShareDraft {
     note: share.note ?? '',
     expiryPreset: existingGrantExpiresAtMs === null ? 'never' : 'keep',
     existingGrantExpiresAtMs,
+    tokenPreset: share.tokenLimit == null ? 'unlimited' : 'keep',
+    customTokens: share.tokenLimit?.toString() ?? '',
+    existingTokenLimit: share.tokenLimit ?? null,
   };
 }
 
@@ -313,7 +333,42 @@ export function draftSharesExternalAgents(draft: ShareDraft): boolean {
   );
 }
 
+export function parseTokenLimit(raw: string): number | null {
+  const match = /^(\d+)(?:\.(\d+))?([kmb])?$/i.exec(raw.trim());
+  if (!match) return null;
+  const [, whole, fraction = '', suffix = ''] = match;
+  const places = ['', 'K', 'M', 'B'].indexOf(suffix.toUpperCase()) * 3;
+  const digits = fraction.replace(/0+$/, '');
+  if ((!suffix && fraction) || digits.length > places) return null;
+  const value = Number(whole + digits.padEnd(places, '0'));
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+export function resolveTokenLimit(draft: ShareDraft): number | null | undefined {
+  switch (draft.tokenPreset) {
+    case 'keep':
+      return undefined;
+    case 'unlimited':
+      return null;
+    case 'custom':
+      return parseTokenLimit(draft.customTokens);
+    default:
+      return parseTokenLimit(draft.tokenPreset);
+  }
+}
+
+export function formatTokenCount(count: number): string {
+  const units = ['', 'K', 'M', 'B'];
+  let unit = 0;
+  while (count >= 999.95 && unit < units.length - 1) {
+    count /= 1000;
+    unit++;
+  }
+  return String(Math.round(count * 10) / 10) + units[unit];
+}
+
 export function isShareDraftValid(draft: ShareDraft): boolean {
+  if (draft.tokenPreset === 'custom' && resolveTokenLimit(draft) === null) return false;
   const scope = buildShareScope(draft);
   return scope.models.mode !== 'none' || scope.externalAgents.mode !== 'none';
 }
@@ -381,6 +436,7 @@ export type SourceStatusKey =
   | 'connecting'
   | 'revoked'
   | 'expired'
+  | 'exhausted'
   | 'needs_new_link';
 
 export type StatusTone = 'success' | 'warning' | 'danger' | 'muted';
@@ -394,6 +450,7 @@ export function sourceStatusMeta(
   if (source.state === 'expired' || source.connectionStatus === 'expired') {
     return { key: 'expired', tone: 'danger' };
   }
+  if (source.state === 'exhausted') return { key: 'exhausted', tone: 'warning' };
   if (source.needsReconnectTicket || source.connectionStatus === 'routeExpired') {
     return { key: 'needs_new_link', tone: 'warning' };
   }

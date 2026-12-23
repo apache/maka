@@ -212,20 +212,28 @@ pub(super) fn encode_spec(spec: &KeySpec, app_cursor: bool) -> &'static str {
     }
 }
 
-pub(super) fn escape_shell_path(path: &str, windows: bool) -> String {
+pub(super) fn escape_shell_path(path: &str, powershell: bool) -> String {
     if path.is_empty() {
         return "''".to_owned();
     }
-    if windows {
-        // PowerShell single-quoted strings treat every character literally (preventing $, backtick,
-        // and subexpression expansion); only ' itself is escaped by doubling to ''.
+    if powershell {
         let safe = path
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || r"\/:._-+".contains(c));
         if safe {
             path.to_owned()
         } else {
-            format!("'{}'", path.replace('\'', "''"))
+            let mut quoted = String::with_capacity(path.len() + 2);
+            quoted.push('\'');
+            for c in path.chars() {
+                // PowerShell also treats U+2018 through U+201B as single-quote delimiters.
+                if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                    quoted.push(c);
+                }
+                quoted.push(c);
+            }
+            quoted.push('\'');
+            quoted
         }
     } else {
         let safe = path
@@ -239,8 +247,7 @@ pub(super) fn escape_shell_path(path: &str, windows: bool) -> String {
     }
 }
 
-pub(super) fn escape_file_uris(uris: &[String]) -> String {
-    let windows = cfg!(windows);
+pub(super) fn escape_file_uris(uris: &[String], powershell: bool) -> String {
     let mut out = Vec::new();
     for uri in uris {
         let path = if uri.to_ascii_lowercase().starts_with("file://") {
@@ -254,7 +261,7 @@ pub(super) fn escape_file_uris(uris: &[String]) -> String {
         if let Some(p) = path
             && !p.is_empty()
         {
-            out.push(escape_shell_path(&p, windows));
+            out.push(escape_shell_path(&p, powershell));
         }
     }
     out.join(" ")
@@ -316,6 +323,21 @@ mod tests {
             "'https://example.com/?a=1&b=$(id)'"
         );
         assert_eq!(escape_shell_path("/a/it's.txt", false), "'/a/it'\\''s.txt'");
+        assert_eq!(
+            escape_shell_path(r"C:\tmp\report.txt", false),
+            r"'C:\tmp\report.txt'"
+        );
+        assert_eq!(
+            escape_shell_path(r"C:\tmp\O'Brien.txt", false),
+            r"'C:\tmp\O'\''Brien.txt'"
+        );
+        for quote in ['\'', '‘', '’', '‚', '‛'] {
+            let path = format!(r"C:\tmp\O{quote}Brien.txt");
+            assert_eq!(
+                escape_shell_path(&path, true),
+                format!(r"'C:\tmp\O{quote}{quote}Brien.txt'")
+            );
+        }
         assert_eq!(
             escape_shell_path(r"C:\My Files\$env:PATH's.txt", true),
             r"'C:\My Files\$env:PATH''s.txt'"

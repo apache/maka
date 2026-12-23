@@ -135,6 +135,25 @@ pub fn registries() -> &'static [Registry] {
     })
 }
 
+/// The restricted runtime registries exposed inside a `<PluginSurface>`
+/// sandbox: UI/rendering primitives and audio only, physically excluding
+/// host bridges, desktop/mobile controls, filesystem, process, OS, network,
+/// clipboard, picker, storage, notifications, and web views.
+pub fn sandbox_registries() -> &'static [Registry] {
+    static SANDBOX_REGISTRIES: OnceLock<Vec<Registry>> = OnceLock::new();
+    SANDBOX_REGISTRIES.get_or_init(|| {
+        let mut nsh = Registry::runtime("nsh");
+        nsh.module::<crate::element::Keyboard>()
+            .module::<image::Image>()
+            .module::<fonts::Fonts>()
+            .module::<accessibility::Accessibility>()
+            .reexport(&["safeArea", "safeAreaInsets", "keyboardFrame"], &[]);
+        #[cfg(not(feature = "audio-gate"))]
+        nsh.class::<audio::Sound>().class::<audio::AudioPlayer>();
+        vec![nsh]
+    })
+}
+
 /// The `nsh` runtime's `Sound` and `AudioPlayer` classes as their own
 /// registry, installed by the web runtime's `nsh_feature_audio` gate when
 /// `audio-gate` leaves them out of [`registries`].

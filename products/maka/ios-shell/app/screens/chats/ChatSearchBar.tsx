@@ -90,10 +90,20 @@ export function ChatSearchBar(props: {
     previous = index;
   });
   const resultLabel = computed(() => matchLabel(props.hit, props.hasEarlier));
+  let announced: { query: string; result: string } | undefined;
   effect(() => {
-    if (!props.active || !normalized() || props.busy || lifecycle() !== 'active') return;
+    const query = normalized();
+    if (!query) {
+      announced = undefined;
+      return;
+    }
     const result = resultLabel();
-    const timer = setTimeout(() => announce(result), 350);
+    if (announced?.query === query && announced.result === result) return;
+    if (!props.active || props.busy || lifecycle() !== 'active') return;
+    const timer = setTimeout(() => {
+      announced = { query, result };
+      announce(result);
+    }, 350);
     cleanup(() => clearTimeout(timer));
   });
   const canMove = () => (props.hit?.total ?? 0) > 1;

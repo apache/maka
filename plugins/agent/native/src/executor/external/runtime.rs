@@ -20,6 +20,7 @@
 use super::*;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use maka_process::isolated::TaskOwner;
+use std::ffi::OsString;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
@@ -366,18 +367,29 @@ enum Candidate {
     Batch(PathBuf),
 }
 
-fn configured_search_path(config: &NativeCommand) -> Option<std::ffi::OsString> {
-    #[cfg(windows)]
-    let configured_path = config
-        .env
+fn configured_env(
+    config: &NativeCommand,
+    names: &[&str],
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> Option<OsString> {
+    names
         .iter()
-        .rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-        .map(|(_, value)| value);
-    #[cfg(not(windows))]
-    let configured_path = config.env.get("PATH");
-    configured_path
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"))
+        .find_map(|name| {
+            #[cfg(windows)]
+            let configured = config
+                .env
+                .iter()
+                .rfind(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value);
+            #[cfg(not(windows))]
+            let configured = config.env.get(*name);
+            configured.map(OsString::from)
+        })
+        .or_else(|| names.iter().find_map(|name| inherited(name)))
+}
+
+fn configured_search_path(config: &NativeCommand) -> Option<OsString> {
+    configured_env(config, &["PATH"], |name| std::env::var_os(name))
 }
 
 pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
@@ -594,11 +606,77 @@ pub(super) async fn command(
     Ok(resolve(config, cwd).await.require()?.command(cwd))
 }
 
+fn codex_no_proxy(mut exclusions: OsString) -> OsString {
+    if exclusions
+        .to_string_lossy()
+        .split(',')
+        .any(|entry| matches!(entry.trim(), "*" | "127.0.0.1"))
+    {
+        return exclusions;
+    }
+    if !exclusions.is_empty() {
+        exclusions.push(",");
+    }
+    exclusions.push("127.0.0.1");
+    exclusions
+}
+
+fn codex_proxy_env(
+    config: &NativeCommand,
+    inherited: impl Fn(&str) -> Option<OsString>,
+    system_bypass: Option<&str>,
+) -> Option<[(&'static str, OsString); 2]> {
+    let env = |names: &[&str]| configured_env(config, names, &inherited);
+    if system_bypass.is_none()
+        && ![
+            ["HTTP_PROXY", "http_proxy"],
+            ["HTTPS_PROXY", "https_proxy"],
+            ["ALL_PROXY", "all_proxy"],
+        ]
+        .iter()
+        .any(|names| env(names).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let exclusions = env(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+    // A nonempty NO_PROXY suppresses hyper-util's Windows ProxyOverride lookup.
+    let exclusions = if exclusions.is_empty() {
+        system_bypass
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.strip_prefix("*.").unwrap_or(entry))
+            .collect::<Vec<_>>()
+            .join(",")
+            .into()
+    } else {
+        exclusions
+    };
+    let value = codex_no_proxy(exclusions);
+    Some([("no_proxy", value.clone()), ("NO_PROXY", value)])
+}
+
 async fn foreground_codex(
     config: &NativeCommand,
     cwd: &str,
 ) -> Result<maka_process::Command, Error> {
     let mut command = command(config, cwd).await?;
+    #[cfg(windows)]
+    let system_bypass = maka_network::Policy::windows_proxy_bypass()
+        .await
+        .map_err(|e| Error::Provider(e.to_string()))?;
+    #[cfg(not(windows))]
+    let system_bypass: Option<String> = None;
+    if let Some(overrides) = codex_proxy_env(
+        config,
+        |name| std::env::var_os(name),
+        system_bypass.as_deref(),
+    ) {
+        for (name, value) in overrides {
+            command.env(name, value);
+        }
+    }
     command.args(["app-server", "--listen", "stdio://"]);
     Ok(command)
 }
@@ -1766,6 +1844,75 @@ pub(super) fn string<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, Err
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::Invalid(format!("Native response missing {pointer}")))
+}
+
+#[test]
+fn codex_preserves_proxy_exclusions_and_bypasses_host_mcp_idempotently() {
+    for (original, expected) in [
+        ("", "127.0.0.1"),
+        ("example.org,10.0.0.0/8", "example.org,10.0.0.0/8,127.0.0.1"),
+        ("127.0.0.10", "127.0.0.10,127.0.0.1"),
+        ("example.org, 127.0.0.1 ", "example.org, 127.0.0.1 "),
+        ("*", "*"),
+    ] {
+        let exclusions = codex_no_proxy(original.into());
+        assert_eq!(exclusions, expected);
+        assert_eq!(codex_no_proxy(exclusions), expected);
+    }
+}
+
+#[test]
+fn codex_proxy_exclusions_follow_command_precedence_and_sync_both_spellings() {
+    let mut config = NativeCommand {
+        executable: "codex".into(),
+        args: vec![],
+        env: Default::default(),
+    };
+    let inherited = |key: &str| match key {
+        "http_proxy" => Some("http://proxy.test".into()),
+        "NO_PROXY" => Some("host.test".into()),
+        _ => None,
+    };
+    let both = |value: &str| {
+        Some([
+            ("no_proxy", OsString::from(value)),
+            ("NO_PROXY", value.into()),
+        ])
+    };
+    assert_eq!(codex_proxy_env(&config, |_| None, None), None);
+    assert_eq!(
+        codex_proxy_env(&config, inherited, None),
+        both("host.test,127.0.0.1")
+    );
+    config.env.insert("no_proxy".into(), "command.test".into());
+    assert_eq!(
+        codex_proxy_env(&config, inherited, Some("system.test")),
+        both("command.test,127.0.0.1")
+    );
+    config.env.insert("no_proxy".into(), String::new());
+    assert_eq!(codex_proxy_env(&config, inherited, None), both("127.0.0.1"));
+    let bypass = " localhost; *.corp.internal ;127.*;10.*;192.168.*;;<local>";
+    assert_eq!(
+        codex_proxy_env(&config, inherited, Some(bypass)),
+        both("localhost,corp.internal,127.*,10.*,192.168.*,<local>,127.0.0.1")
+    );
+    config.env.clear();
+    assert_eq!(
+        codex_proxy_env(&config, |_| None, Some("")),
+        both("127.0.0.1")
+    );
+    assert_eq!(
+        codex_proxy_env(&config, |_| None, Some("localhost;*.corp.test")),
+        both("localhost,corp.test,127.0.0.1")
+    );
+    #[cfg(windows)]
+    {
+        config.env.insert("No_PrOxY".into(), "mixed.test".into());
+        assert_eq!(
+            codex_proxy_env(&config, inherited, None),
+            both("mixed.test,127.0.0.1")
+        );
+    }
 }
 
 #[cfg(all(test, windows))]

@@ -19,9 +19,9 @@
 
 import {
   cleanup,
+  effect,
   fontScale,
   lifecycle,
-  reduceMotion,
   screenReaderEnabled,
   setAccessibilityFocus,
   signal,
@@ -31,7 +31,7 @@ import {
   token,
   windowSize,
 } from 'nsh';
-import { spacing, type } from '../theme/tokens';
+import { motion, spacing, type } from '../theme/tokens';
 import { tr } from '../locale';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
@@ -75,12 +75,11 @@ export function ApprovalButton(props: {
         if (props.busy) return;
         props.onPress();
       }}
+      pressScale={props.floating ? 'none' : 'default'}
       class={
         props.floating
-          ? 'disabled:opacity-45'
-          : reduceMotion()
-            ? 'active:opacity-85 disabled:opacity-45'
-            : 'active:scale-[0.96] active:opacity-85 disabled:opacity-45 transition duration-150'
+          ? `transition-colors duration-${motion.release} motion-reduce:transition-none disabled:opacity-45`
+          : `active:opacity-85 transition-[opacity,transform] duration-${motion.release} motion-reduce:transition-none disabled:opacity-45`
       }
       activeStyle={
         props.floating
@@ -174,7 +173,13 @@ export function ApprovalOutcome(props: {
   focusOutcome?: () => boolean;
 }) {
   let label: ViewRef;
-  let mounted = false;
+  const laidOut = signal(false);
+  let focused = false;
+  effect(() => {
+    if (focused || !laidOut() || !props.focusOutcome?.() || lifecycle() !== 'active') return;
+    focused = true;
+    if (screenReaderEnabled()) setAccessibilityFocus(label);
+  });
   const color = () => token(props.accepted ? 'approval-accepted' : 'muted-foreground');
   return (
     <View
@@ -193,12 +198,7 @@ export function ApprovalOutcome(props: {
       <Icon name={props.accepted ? 'checkCircle' : 'xCircle'} size={14} color={color()} />
       <Text
         ref={(node) => (label = node)}
-        onLayout={() => {
-          if (mounted) return;
-          mounted = true;
-          if (props.focusOutcome?.() && lifecycle() === 'active' && screenReaderEnabled())
-            setAccessibilityFocus(label);
-        }}
+        onLayout={() => laidOut.set(true)}
         style={{ ...type.footnote, flexShrink: 1, color: color() }}
       >
         {props.title}

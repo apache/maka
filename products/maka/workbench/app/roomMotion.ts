@@ -25,7 +25,7 @@ import {
   reduceMotion,
   type AnimatedValue,
 } from 'nsh';
-import { durations, easeOut } from './ui';
+import { durations, easeOut, motion } from './ui';
 
 /** Single gate for all Room animations: strictly disabled under Reduce Motion or terminal idiom. */
 export const motionEnabled = () => !reduceMotion() && platform.idiom !== 'terminal';
@@ -35,21 +35,6 @@ export const ROOM_SPRING = {
   pillTilt: { stiffness: 380, damping: 16, mass: 0.8 },
   roomSwitch: { stiffness: 340, damping: 32 },
 } as const;
-
-/** Smooth subtle starting/ending classes for Popover & HoverCard; empty when motion is reduced. */
-export function popupMotionProps(direction: 'up' | 'down' = 'down') {
-  if (!motionEnabled()) return {};
-  return {
-    popupStartingClass:
-      direction === 'up'
-        ? 'opacity-0 translate-y-1 scale-[0.97]'
-        : 'opacity-0 -translate-y-1 scale-[0.97]',
-    popupEndingClass:
-      direction === 'up'
-        ? 'opacity-0 translate-y-0.5 scale-[0.98]'
-        : 'opacity-0 -translate-y-0.5 scale-[0.98]',
-  };
-}
 
 /** Gentle rise for live incoming messages only; never used on initial load or pagination. */
 export function useLiveMessageStyle(isLive: boolean) {
@@ -68,7 +53,7 @@ export function useBreathingStyle(slow = false) {
   if (!motionEnabled()) return undefined;
   const p = createAnimatedValue(0);
   void p.keyframes([0, 1, 0], {
-    duration: slow ? 3200 : 2200,
+    duration: slow ? 3200 : motion.pulse,
     easing: Easing.inOut(Easing.sin),
     iterations: 'infinite',
     frameRate: 30,

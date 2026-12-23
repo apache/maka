@@ -17,23 +17,13 @@
  * under the License.
  */
 
-import {
-  cleanup,
-  computed,
-  effect,
-  reduceMotion,
-  signal,
-  Text,
-  token,
-  View,
-  type ViewRef,
-} from 'nsh';
+import { cleanup, computed, effect, signal, Text, token, View, type ViewRef } from 'nsh';
 import { approvalControls, approvalDetail, interactionBadge, interactionTitle } from '../approval';
 import { createApprovalDeck, type DeckFocus } from '../approvalDeck';
 import type { AgentInteractionRecord } from '../bridge';
 import { formatCount, tr } from '../locale';
 import { hapticSelection } from '../state/preferences';
-import { spacing, type } from '../theme/tokens';
+import { motion, spacing, type } from '../theme/tokens';
 import { ApprovalCard, ApprovalFeedback } from './ApprovalCard';
 import { Button } from './Button';
 import { Icon } from './Icon';
@@ -41,7 +31,7 @@ import { GroupDivider } from './InsetGroup';
 import { questionDraft, QuestionForm } from './QuestionForm';
 
 function InlineInteractionCard(props: {
-  headingRef: (node: ViewRef) => void;
+  headings: Map<string, ViewRef>;
   record: AgentInteractionRecord;
   sourceLine: string;
   stacked: boolean;
@@ -51,12 +41,17 @@ function InlineInteractionCard(props: {
   accepted?: boolean;
   onRespond: (answer: Record<string, unknown>) => void;
 }) {
+  const id = props.record.requestId;
+  const headingRef = (node: ViewRef) => {
+    props.headings.set(id, node);
+  };
+  cleanup(() => props.headings.delete(id));
   const req = () => props.record.request;
   const request = req();
   if (request.kind === 'question') {
     return (
       <QuestionForm
-        headingRef={props.headingRef}
+        headingRef={headingRef}
         insetSubmit={props.stacked}
         draft={props.draft!}
         questions={request.questions}
@@ -68,7 +63,7 @@ function InlineInteractionCard(props: {
   if (request.kind === 'form' || request.kind === 'system_permission') {
     return (
       <Text
-        ref={props.headingRef}
+        ref={headingRef}
         style={{
           ...type.footnote,
           color: token('muted-foreground'),
@@ -97,7 +92,7 @@ function InlineInteractionCard(props: {
       }}
     >
       <ApprovalCard
-        headingRef={props.headingRef}
+        headingRef={headingRef}
         badge={badge()}
         inline
         accepted={props.accepted}
@@ -128,11 +123,8 @@ function DeckButton(props: { disabled: boolean; step: -1 | 1; move: (step: -1 | 
       accessibilityLabel={props.step === -1 ? tr('Previous request') : tr('Next request')}
       disabled={props.disabled}
       onPress={() => props.move(props.step)}
-      class={
-        reduceMotion()
-          ? 'active:opacity-70'
-          : 'active:opacity-70 active:scale-[0.96] transition duration-150'
-      }
+      pressScale="icon"
+      class={`active:opacity-70 transition-[opacity,transform] duration-${motion.release} motion-reduce:transition-none`}
       style={{
         width: spacing.rowMinHeight,
         height: spacing.rowMinHeight,
@@ -220,15 +212,15 @@ export function ApprovalDeck(props: {
   onRespond: (record: AgentInteractionRecord, answer: Record<string, unknown>) => void;
 }) {
   const focus = signal<DeckFocus>({ requestId: null, index: -1, locked: false });
-  let heading: { id: string; node: ViewRef } | undefined;
+  const headings = new Map<string, ViewRef>();
   const deck = createApprovalDeck(focus.set, (id) => {
     if (id === null) props.onHandoff(null);
-    else if (heading?.id === id) props.onHandoff(heading.node);
+    else if (!singleReceipt()) {
+      const heading = headings.get(id);
+      if (heading) props.onHandoff(heading);
+    }
   });
   cleanup(deck.dispose);
-  effect(() => {
-    deck.sync(props.pending);
-  });
 
   const move = (step: -1 | 1) => {
     if (props.disabled || props.submitting || props.pending.length < 2) return;
@@ -242,6 +234,9 @@ export function ApprovalDeck(props: {
   const rows = computed(() => {
     const receipt = singleReceipt();
     return receipt ? [receipt.record] : props.pending;
+  });
+  effect(() => {
+    deck.sync(rows());
   });
 
   return (
@@ -302,7 +297,7 @@ export function ApprovalDeck(props: {
                 return (
                   <If when={focus().requestId === id || receipt() !== null}>
                     <InlineInteractionCard
-                      headingRef={(node) => (heading = { id, node })}
+                      headings={headings}
                       record={record()}
                       draft={draft}
                       sourceLine={props.sourceLine}

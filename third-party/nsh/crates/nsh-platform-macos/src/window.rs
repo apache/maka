@@ -3186,6 +3186,7 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
+            crate::pointer_lock::unlock_all();
             let (key, id) = *self.ivars();
             let Some(surface) = Surface::with_key(key) else {
                 return;

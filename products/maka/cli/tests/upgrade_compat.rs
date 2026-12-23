@@ -182,6 +182,7 @@ async fn seed_model_shares_compat(settings: &ConfigurationStore) -> ModelShareCa
             note: "compat-capsule-share".into(),
             invite_expires_at_ms: i64::MAX as u64,
             grant_expires_at_ms: None,
+            token_limit: None,
             created_at_ms: 1_000,
         })
         .await
@@ -214,6 +215,8 @@ async fn seed_model_shares_compat(settings: &ConfigurationStore) -> ModelShareCa
             },
             scope_summary: summarize_scope(&scope),
             expires_at_ms: None,
+            token_limit: None,
+            tokens_used: 0,
             now_ms: 2_000,
         })
         .await
@@ -265,6 +268,7 @@ async fn verify_model_shares_compat(
             Some(cap.consumer_peer_id.as_str())
         );
         assert_eq!(share.note, "compat-capsule-share");
+        assert_eq!((share.token_limit, share.tokens_used), (None, 0));
         assert!(share.redeemed_at_ms.is_some());
         assert!(share.revoked_at_ms.is_none());
 
@@ -293,12 +297,20 @@ async fn verify_model_shares_compat(
                 }),
                 Some("compat-updated".into()),
                 None,
+                Some(Some(100)),
                 3_100,
             )
             .await
             .unwrap()
             .expect("share missing during update");
         assert_eq!(updated.note, "compat-updated");
+        assert_eq!(
+            settings
+                .record_model_share_tokens(cap.share_id.clone(), 110)
+                .await
+                .unwrap(),
+            (110, Some(100))
+        );
         assert!(
             settings
                 .revoke_model_share(cap.share_id.clone(), 3_200)
@@ -324,23 +336,32 @@ async fn verify_model_shares_compat(
         );
         assert_eq!(src.scope_summary, summarize_scope(&scope));
         assert_eq!(src.expires_at_ms, None);
+        assert_eq!((src.token_limit, src.tokens_used), (None, 0));
         let activated = settings
-            .activate_model_share_source(
+            .sync_model_share_source(
                 cap.source_id.clone(),
-                "CompatProvider".into(),
-                "compat-capsule-source".into(),
-                RoomRoutes {
+                maka_remote_pairing::model_share::ModelShareGrant {
+                    provider_name: "CompatProvider".into(),
+                    note: "compat-capsule-source".into(),
+                    scope_summary: summarize_scope(&scope),
+                    grant_expires_at_ms: None,
+                    token_limit: Some(100),
+                    tokens_used: 40,
+                },
+                Some(RoomRoutes {
                     relays: Vec::new(),
                     direct_addrs: vec!["127.0.0.1:4242".parse().unwrap()],
-                },
-                summarize_scope(&scope),
-                None,
+                }),
                 3_300,
             )
             .await
             .unwrap()
             .expect("pending source missing on activate");
         assert_eq!(activated.state, ModelShareSourceState::Active);
+        assert_eq!(
+            (activated.token_limit, activated.tokens_used),
+            (Some(100), 40)
+        );
         assert_eq!(
             settings
                 .remove_model_share_source(cap.source_id.clone())
@@ -363,6 +384,7 @@ async fn verify_model_shares_compat(
             note: "compat-share".into(),
             invite_expires_at_ms: i64::MAX as u64,
             grant_expires_at_ms: None,
+            token_limit: None,
             created_at_ms: 1_000,
         })
         .await
@@ -388,6 +410,8 @@ async fn verify_model_shares_compat(
             },
             scope_summary: summarize_scope(&scope),
             expires_at_ms: None,
+            token_limit: None,
+            tokens_used: 0,
             now_ms: 2_000,
         })
         .await
@@ -506,6 +530,25 @@ async fn continue_room_invite(
         .await
         .unwrap();
     let membership = rooms.membership(peer, &member).await.unwrap();
+    let core = rooms.core(room).await.unwrap();
+    assert_eq!(core.layout.primary.as_str(), "chat");
+    assert_eq!(core.layout.spaces.len(), 1);
+    let chat = &core.layout.spaces[0];
+    assert_eq!(chat.id, core.layout.primary);
+    assert_eq!(chat.package.as_str(), "maka.room.chat");
+    assert_eq!(chat.entry, "main");
+    assert_eq!(chat.config, json!({}));
+    assert_eq!(serde_json::to_value(&chat.authority).unwrap(), "home");
+    assert!(core.layout.bindings.is_empty());
+    let binding = rooms.self_agent(peer, &member).await.unwrap().unwrap();
+    assert_eq!(binding.title.as_deref(), Some("Worker"));
+    assert_eq!(binding.session_hint.as_deref(), Some("guest"));
+    let worker = core
+        .actors
+        .iter()
+        .find(|a| a.principal.member.as_str() == member && a.name == "Worker")
+        .unwrap();
+    assert_ne!(worker.principal.actor.as_str(), "human");
     let guest_post_id = "compat-guest-agent-post";
     let guest_wake_session = "compat-guest-wake-target";
     let guest_wake_turn = "compat-guest-wake-turn";
@@ -818,6 +861,318 @@ async fn continue_room_invite(
         );
         assert!(rooms.preview_invite(id.into(), hash).await.is_err());
         let membership = rooms.membership("compat-peer", &member).await.unwrap();
+        // Verify migration 0109 per-room display name overrides on upgraded capsule state.
+        let owner_renamed = data
+            .write(rooms.rename_member_statement(
+                room.into(),
+                None,
+                "human".into(),
+                "Compat Host".into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(owner_renamed.title, "Compat Host");
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .owner_display_name
+                .as_deref(),
+            Some("Compat Host")
+        );
+        let projected_owner = rooms
+            .project(
+                "compat-peer",
+                &member,
+                maka_agent_state::room::projection::RoomRequest::State,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            projected_owner
+                .members
+                .iter()
+                .find(|m| m.id == "human")
+                .unwrap()
+                .name,
+            "Compat Host"
+        );
+        data.write(rooms.rename_member_statement(room.into(), None, "human".into(), "   ".into()))
+            .await
+            .unwrap();
+        assert_eq!(rooms.state(room).await.unwrap().owner_display_name, None);
+
+        let compat_remote_root = "bb".repeat(32);
+        data.write(
+            rooms
+                .remote_member_statement(
+                    room.into(),
+                    compat_remote_root.clone(),
+                    "compat-remote-agent".into(),
+                    Some(UnixMillis(1005)),
+                )
+                .with_metadata(Some("Upstream Bot".into()), Some("Peer Host".into())),
+        )
+        .await
+        .unwrap();
+        data.write(rooms.rename_member_statement(
+            room.into(),
+            Some(compat_remote_root.clone()),
+            "compat-remote-agent".into(),
+            "Compat Remote Alias".into(),
+        ))
+        .await
+        .unwrap();
+        data.write(
+            rooms
+                .remote_member_statement(
+                    room.into(),
+                    compat_remote_root.clone(),
+                    "compat-remote-agent".into(),
+                    Some(UnixMillis(1006)),
+                )
+                .with_metadata(Some("Refreshed Upstream".into()), Some("Peer Host".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .find(|m| {
+                    m.root_id.as_deref() == Some(compat_remote_root.as_str())
+                        && m.session_id == "compat-remote-agent"
+                })
+                .unwrap()
+                .title,
+            "Compat Remote Alias"
+        );
+        data.write(rooms.rename_member_statement(
+            room.into(),
+            Some(compat_remote_root.clone()),
+            "compat-remote-agent".into(),
+            "".into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .find(|m| {
+                    m.root_id.as_deref() == Some(compat_remote_root.as_str())
+                        && m.session_id == "compat-remote-agent"
+                })
+                .unwrap()
+                .title,
+            "Refreshed Upstream"
+        );
+        data.write(rooms.remote_member_statement(
+            room.into(),
+            compat_remote_root,
+            "compat-remote-agent".into(),
+            None,
+        ))
+        .await
+        .unwrap();
+
+        let db_for_local = root.join("runtime-rust.sqlite");
+        let room_for_local = room.to_owned();
+        let (local_session_id, original_local_title): (String, String) =
+            tokio::task::spawn_blocking(move || {
+                let conn =
+                    Connection::open_with_flags(db_for_local, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .unwrap();
+                conn.query_row(
+                    "SELECT s.id, COALESCE(json_extract(s.configuration, '$.title'), s.id)
+                     FROM session_control s
+                     WHERE s.id != ?1
+                       AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.session = s.id)
+                       AND NOT EXISTS(
+                           SELECT 1 FROM session_retirements d
+                           WHERE d.session_id = s.id AND d.remove_session = 1
+                       )
+                     ORDER BY s.id ASC
+                     LIMIT 1",
+                    [room_for_local],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("upgraded capsule must contain at least one non-room local session")
+            })
+            .await
+            .unwrap();
+        let added_local = data
+            .write(rooms.add_members_statement(
+                room.into(),
+                vec![local_session_id.clone()],
+                UnixMillis(1007),
+            ))
+            .await
+            .unwrap();
+        data.write(rooms.rename_member_statement(
+            room.into(),
+            None,
+            local_session_id.clone(),
+            "Compat Local Alias".into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .find(|m| m.session_id == local_session_id && m.root_id.is_none())
+                .unwrap()
+                .title,
+            "Compat Local Alias"
+        );
+        let projected_local = rooms
+            .project(
+                "compat-peer",
+                &member,
+                maka_agent_state::room::projection::RoomRequest::State,
+            )
+            .await
+            .unwrap();
+        assert!(
+            projected_local
+                .members
+                .iter()
+                .any(|m| m.name == "Compat Local Alias"),
+            "Guest projection must reflect local member alias on upgraded capsule"
+        );
+        let db_check_title = root.join("runtime-rust.sqlite");
+        let sid_check = local_session_id.clone();
+        let persisted_title: String = tokio::task::spawn_blocking(move || {
+            let conn =
+                Connection::open_with_flags(db_check_title, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            conn.query_row(
+                "SELECT COALESCE(json_extract(configuration, '$.title'), id)
+                 FROM session_control WHERE id = ?1",
+                [sid_check],
+                |row| row.get(0),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            persisted_title, original_local_title,
+            "rename_member must not mutate underlying session_control.title on upgraded capsule"
+        );
+        data.write(rooms.rename_member_statement(
+            room.into(),
+            None,
+            local_session_id.clone(),
+            "   ".into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .find(|m| m.session_id == local_session_id && m.root_id.is_none())
+                .unwrap()
+                .title,
+            original_local_title
+        );
+        if !added_local.is_empty() {
+            data.write(rooms.remove_members_statement(room.into(), added_local))
+                .await
+                .unwrap();
+        }
+
+        let compat_avatar_bytes = b"compat-room-avatar-bytes".to_vec();
+        let compat_avatar_id = maka_agent_facts::room::room_avatar_id(&compat_avatar_bytes);
+        let compat_artifact = maka_agent_facts::artifact::Artifact {
+            id: maka_agent_facts::artifact::upload_artifact_id(room, &compat_avatar_id),
+            session_id: room.to_owned(),
+            turn_id: format!("upload_{compat_avatar_id}"),
+            created_at: 1005,
+            name: format!("{compat_avatar_id}.jpg"),
+            kind: maka_agent_facts::artifact::ArtifactKind::Image,
+            size_bytes: compat_avatar_bytes.len() as u64,
+            mime_type: Some("image/jpeg".into()),
+            summary: Some(maka_agent_facts::artifact::content_digest(
+                &compat_avatar_bytes,
+            )),
+            source: maka_agent_facts::artifact::ArtifactSource::UserUpload,
+        };
+        let compat_upload = maka_agent_state::artifacts::Upload::new(
+            maka_agent_state::artifacts::SessionScope {
+                owner: owner.clone(),
+                session: room.to_owned(),
+            },
+            compat_avatar_id.clone(),
+            compat_avatar_id.clone(),
+            compat_artifact,
+            compat_avatar_bytes.clone(),
+        )
+        .prepare_statement()
+        .unwrap();
+        let saved_owner_avatar = data
+            .write(rooms.set_home_avatar_statement(
+                room.to_owned(),
+                maka_agent_state::room::HomeAvatarTarget::Owner,
+                Some(compat_avatar_id.clone()),
+                Some(compat_upload.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_owner_avatar.as_deref(),
+            Some(compat_avatar_id.as_str())
+        );
+        let saved_guest_avatar = data
+            .write(rooms.set_guest_avatar_statement(
+                "compat-peer".into(),
+                member.clone(),
+                false,
+                Some(compat_avatar_id.clone()),
+                Some(compat_upload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_guest_avatar.as_deref(),
+            Some(compat_avatar_id.as_str())
+        );
+        let room_state = rooms.state(room).await.unwrap();
+        assert_eq!(
+            room_state.owner_avatar_id.as_deref(),
+            Some(compat_avatar_id.as_str())
+        );
+        assert!(room_state.members.iter().any(|m| {
+            m.session_id == format!("guest_human_{member}")
+                && m.avatar_id.as_deref() == Some(compat_avatar_id.as_str())
+        }));
+        let avatar_att = rooms
+            .project(
+                "compat-peer",
+                &member,
+                maka_agent_state::room::projection::RoomRequest::Attachment {
+                    message_id: String::new(),
+                    attachment_id: compat_avatar_id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(avatar_att.attachment.is_some());
         rooms.revoke_member(&member, None).await.unwrap();
         assert_eq!(
             membership.pending(&data).await.unwrap().unwrap().1,
@@ -1711,6 +2066,17 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&112) {
+                let partial: bool = conn
+                    .query_row(
+                        "SELECT partial FROM pragma_index_list('agent_recall_messages')
+                         WHERE name='agent_recall_user_origin'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(partial, "v112 Recall user origin index on {rel}");
+            }
             if has_runs > 0 && versions.contains(&106) {
                 let (pending, legacy): (bool, bool) = conn
                     .query_row(
@@ -6422,6 +6788,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&102));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,

@@ -129,11 +129,14 @@ impl Drop for ModelShareExecutionGuard {
 pub trait ModelShareLease: Send + Sync {
     fn share_id(&self) -> &str;
 
-    /// Current authoritative scope if the share is active and unexpired; None if revoked or expired.
-    fn current_scope(&self) -> Option<maka_agent_facts::configuration::policy::ShareScope>;
+    fn current_scope(
+        &self,
+    ) -> std::result::Result<maka_agent_facts::configuration::policy::ShareScope, &'static str>;
 
     /// Change counter watch driving catalog updates (never relied on for hard execution cancellation).
     fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64>;
+
+    fn record_tokens(&self, delta: u64) -> BoxFuture<'_, std::result::Result<(), String>>;
 
     /// Atomically verify admission against the live share state and register a cancellable execution.
     fn register_execution(

@@ -101,6 +101,8 @@ semver = "1.0.28"
 tar = { version = "0.4.46", default-features = false }
 maka-host-runtime.workspace = true
 maka-remote-pairing.workspace = true
+maka-room-media.workspace = true
+maka-room-runtime.workspace = true
 maka-remote-transport = { workspace = true, features = ["host", "relay-server"] }
 maka-server-web.workspace = true
 maka-event-log.workspace = true
@@ -139,6 +141,7 @@ maka-app-client.workspace = true
 maka-mock-ai.workspace = true
 maka-remote-client.workspace = true
 maka-workbench.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true, features = ["compat"] }
 hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }

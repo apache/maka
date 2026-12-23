@@ -105,6 +105,7 @@ test('navigation wraps in both directions and only the latest handoff may unlock
   assert.equal(deck.canRespond('a', rows, false), false);
   deck.tick(400);
   assert.equal(deck.canRespond('a', rows, false), true);
+  assert.deepEqual(deck.handoffs, []);
 });
 
 test('remote updates preserve identity, replace a removed middle card in place and clamp the tail', (t) => {

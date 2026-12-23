@@ -1107,8 +1107,8 @@ impl WebItem {
         let props_snapshot = self.props.borrow().clone();
         let env_snapshot = self.env.borrow().clone();
         if let (Some(props), Some(env)) = (props_snapshot.as_ref(), env_snapshot.as_ref()) {
-            *self.schemes.borrow_mut() =
-                super::web_scheme::serve(&webview, env, &props.url_schemes);
+            let schemes = nsh_core::web_resource::merged_url_schemes(&props.url_schemes);
+            *self.schemes.borrow_mut() = super::web_scheme::serve(&webview, env, &schemes);
         }
         self.listen_input(&composition, &controller);
         // Re-verify `closed`, `host`, and `portal` before publishing: any of
@@ -1936,11 +1936,14 @@ impl WebItem {
     pub(crate) fn set(self: &Rc<Self>, surface: &Rc<Surface>, view: &NshView, p: &WebProps) {
         self.background.set(view.state().style.background_color);
         let first = self.props.borrow_mut().replace(p.clone()).is_none();
-        if first && !p.url_schemes.is_empty() {
-            // Before any web view of this mount starts the environment,
-            // which registers the schemes once (`web_scheme`).
-            let folder = profile_folder(&surface.native.app_id.borrow());
-            super::web_scheme::want(&folder, &p.url_schemes);
+        if first {
+            let schemes = nsh_core::web_resource::merged_url_schemes(&p.url_schemes);
+            if !schemes.is_empty() {
+                // Before any web view of this mount starts the environment,
+                // which registers the schemes once (`web_scheme`).
+                let folder = profile_folder(&surface.native.app_id.borrow());
+                super::web_scheme::want(&folder, &schemes);
+            }
         }
         // The core keeps `incognito` and the URL schemes from changing once
         // it is made.

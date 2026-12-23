@@ -100,6 +100,15 @@ export function guestMember(id: string) {
   return /^(guest_human|guest_agent)_(.+)$/.exec(id);
 }
 
+export function isHumanRoomMember(member: Pick<AgentRoomMember, 'sessionId'>): boolean {
+  return member.sessionId === 'human' || guestMember(member.sessionId)?.[1] === 'guest_human';
+}
+
+export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
+  const trimmed = memberTitle?.trim();
+  return trimmed && trimmed !== 'Human' ? trimmed : fallback;
+}
+
 export function distinctGuestOwner(
   agentTitle: string,
   ownerName: string | null | undefined,
@@ -725,6 +734,46 @@ export function createSerialQueue() {
     );
     return next;
   };
+}
+
+export type RoomTimelineInitialSurface =
+  | { kind: 'none' }
+  | { kind: 'loading' }
+  | { kind: 'error'; message: string; reconnecting: boolean };
+
+export function resolveRoomTimelineInitialSurface(state: {
+  ready: boolean;
+  showLoading: boolean;
+  connecting: boolean;
+  error: string;
+  updatingApp: boolean;
+}): RoomTimelineInitialSurface {
+  if (state.ready) return { kind: 'none' };
+  const visibleError = state.updatingApp ? '' : state.error;
+  if (visibleError) {
+    return {
+      kind: 'error',
+      message: visibleError,
+      reconnecting: state.connecting,
+    };
+  }
+  return state.showLoading ? { kind: 'loading' } : { kind: 'none' };
+}
+
+export const MAX_ROOM_INVITE_USES = 1000;
+
+export type ParsedRoomInviteMaxUses =
+  | { ok: true; value: number }
+  | { ok: false; reason: 'empty' | 'invalid' | 'too_large' };
+
+export function parseRoomInviteMaxUses(raw: string): ParsedRoomInviteMaxUses {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: 'empty' };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, reason: 'invalid' };
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1) return { ok: false, reason: 'invalid' };
+  if (value > MAX_ROOM_INVITE_USES) return { ok: false, reason: 'too_large' };
+  return { ok: true, value };
 }
 
 export function roomResult<T>(reply: unknown): T {

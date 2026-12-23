@@ -1123,6 +1123,7 @@ impl<M: TextEngine> Core<M> {
             Kind::Input
                 | Kind::WebView
                 | Kind::Video
+                | Kind::PluginSurface
                 | Kind::Native
                 | Kind::Canvas
                 | Kind::Shader

@@ -89,17 +89,16 @@ impl RoomListener {
         transport: HostPeerTransport,
         share_gate: Option<Arc<maka_cli::model_share::TransportExecutionGate>>,
     ) -> Result<HostPeerTransport, HostError> {
-        let rooms_v2 = self.rooms.clone();
-        let rooms_v1 = self.rooms.clone();
-        let transport = transport
-            .with_alpn(maka_remote_transport::ROOM_ALPN_V2, move |connection| {
-                let rooms = rooms_v2.clone();
-                async move { rooms.home()?.serve(connection).await }
-            })?
-            .with_alpn(maka_remote_transport::ROOM_ALPN, move |connection| {
-                let rooms = rooms_v1.clone();
-                async move { rooms.home()?.serve(connection).await }
-            })?;
+        let transport = maka_cli::room_protocol::ROOM_ALPNS.into_iter().try_fold(
+            transport,
+            |transport, alpn| {
+                let rooms = self.rooms.clone();
+                transport.with_alpn(alpn, move |connection| {
+                    let rooms = rooms.clone();
+                    async move { rooms.home()?.serve(connection).await }
+                })
+            },
+        )?;
         match (&self.model_shares, share_gate) {
             (Some(shares), Some(gate)) => shares.attach_with_gate(transport, gate),
             (Some(shares), None) => shares.attach(transport),
@@ -1237,10 +1236,10 @@ async fn start_unmanaged(
     stop: &CancellationToken,
     public: &mut Public,
 ) -> (Directory, Option<String>) {
+    host.stop_remote_path(PathSource::ServerDefault);
     public.rooms.set_joined_server(None);
     public.rooms.set_server_relays(&[]);
     public.rooms.set_server_room_relays(None, false);
-    host.stop_remote_path(PathSource::ServerDefault);
     if let Err(error) = clear_server_peers(host, router).await {
         public.rooms.set_local_relay_secrets(&[]);
         host.remote_path_error(PathSource::ManualPublic, format!(
@@ -2022,11 +2021,8 @@ async fn sync_directory(
         }
     }
     drop(public);
-    rooms.set_joined_server(None);
-    rooms.set_server_relays(&[]);
-    rooms.set_server_room_relays(None, false);
-    host.clear_server_devices().await;
-    router.clear_hosts();
+    // Stop active peer transports before clearing server room relay mappings so live
+    // room v2 streams are never woken to broadcast an unmapped loopback relay URL.
     tokio::join!(
         async {
             for running in [transport, manual].into_iter().flatten() {
@@ -2041,6 +2037,11 @@ async fn sync_directory(
             }
         },
     );
+    rooms.set_joined_server(None);
+    rooms.set_server_relays(&[]);
+    rooms.set_server_room_relays(None, false);
+    host.clear_server_devices().await;
+    router.clear_hosts();
 }
 
 async fn roam_host_endpoint(
