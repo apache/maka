@@ -48,17 +48,9 @@ import {
   untracked,
 } from 'nsh';
 import { iosAttachments } from 'maka/host';
-import {
-  Input,
-  MenuButton,
-  NavPage,
-  Presence,
-  TextView,
-  type TextViewProps,
-  type MenuButtonItem,
-} from 'nsh/base';
+import { Input, MenuButton, NavPage, Presence, TextView, type MenuButtonItem } from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
-import { codeBlockOpen, ChatMarkdown } from '../../CodeBlockModal';
+import { codeBlockOpen } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
@@ -231,7 +223,7 @@ import {
   HistoryQuotes,
   QuoteReturnButton,
   MessageBody,
-  renderReplyImage,
+  ReplyMarkdown,
   createReplyActions,
   ReplyActions,
   type ReplyOutline,
@@ -2290,34 +2282,15 @@ export function ChatScreen(
     </If>
   );
   const reports = computed(() => attachmentReports(historyRows()));
-  const openReplyLink = (chunk: AgentHistoryChunk | undefined, url: string) => {
-    const source = replyAttachment(url, sessionId, chunk, reports);
-    if (source) openPreview({ location: { kind: 'remote', source } });
-    else onLink(url);
-  };
-  const replyImages = {
+  const imagesFor = (chunk: AgentHistoryChunk | undefined) => ({
+    artifact: (url: string) => replyAttachment(url, sessionId, chunk, reports),
     inlineImage: attachmentPreview.inlineImage,
     onPreviewImage: openPreview,
     imageActions(id: string, url: string) {
       const image = attachmentPreview.cachedReplyImage(id, url);
       if (image) return { name: image.name, draft: imageDraftAction(image) };
     },
-  };
-  const imagesFor = (
-    chunk: AgentHistoryChunk | undefined,
-    text: string,
-  ): TextViewProps['renderImage'] =>
-    text.includes('attachment:') ||
-    text.includes('maka://runtime/attachments/') ||
-    text.includes('maka://session/')
-      ? (image, context) =>
-          renderReplyImage(
-            image,
-            context,
-            () => replyAttachment(image.src, sessionId, chunk, reports),
-            replyImages,
-          )
-      : undefined;
+  });
   const AssistantBody = (props: {
     turn: DisplayTurn;
     row: HistoryRow;
@@ -2344,10 +2317,10 @@ export function ChatScreen(
             ? props.publishOutline
             : undefined
         }
-        onLink={(url) => openReplyLink(props.row.first, url)}
+        onLink={onLink}
         onShareFile={shareWorkspaceFile}
         row={props.row}
-        renderImage={imagesFor(props.row.first, props.row.text)}
+        media={imagesFor(props.row.first)}
         details={
           props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
             ? undefined
@@ -4204,8 +4177,8 @@ export function ChatScreen(
                     }}
                   />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
-                    <ChatMarkdown
-                      markdown={ctrl.livePreview().body}
+                    <ReplyMarkdown
+                      body={ctrl.livePreview().body}
                       options={{
                         streaming: isRunning(),
                         preserveLineBreaks: true,
@@ -4219,8 +4192,8 @@ export function ChatScreen(
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
                       }}
                       onShareFile={shareWorkspaceFile}
-                      renderImage={imagesFor(undefined, ctrl.livePreview().body)}
-                      onLinkPress={({ url }) => openReplyLink(undefined, url)}
+                      media={imagesFor(undefined)}
+                      onLink={onLink}
                     />
                   </If>
                 </View>
