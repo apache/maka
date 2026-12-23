@@ -72,6 +72,7 @@ import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } f
 import { formatFilePath } from '../../state/filePath';
 import {
   appendDraftQuotes,
+  appendCommentedQuote,
   appendSideLink,
   assembleHistoryRows,
   isCompleteHistoryRow,
@@ -229,6 +230,8 @@ import {
   type ReplyOutline,
 } from './ChatQuotes';
 import { ChatSheet, ConversationSheet } from './ChatSheet';
+import { QuoteNoteEditor } from './QuoteNoteEditor';
+import { findDraftQuote, updateQuoteNote } from '../../state/draftQuotes';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
@@ -788,6 +791,9 @@ export function ChatScreen(
   const awaySince = signal<number | null>(null);
   const queueExpanded = signal(false);
   const composerSheet = signal<'quotes' | 'pending' | 'attachments' | null>(null);
+  const quoteNote = signal<
+    { kind: 'new'; quote: Omit<DraftQuote, 'id'> } | { kind: 'edit'; quote: DraftQuote } | null
+  >(null);
   const openQueue = () => {
     queueExpanded.set(true);
     composerSheet.set('pending');
@@ -908,7 +914,8 @@ export function ChatScreen(
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
   const quoteLimitReached = () => quotes().length >= quoteLimit;
-  const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
+  const canComment = () => props.active() && mainDraft() && !ctrl.sending();
+  const canQuote = () => canComment() && !quoteLimitReached();
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
@@ -1376,6 +1383,13 @@ export function ChatScreen(
   };
   const appendQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) =>
     !ctrl.isRoom() && appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]);
+  const commentMessage = (row: HistoryRow, text: string) => {
+    if (!canComment()) return;
+    inputRef?.blur();
+    const quote = messageQuote(row, text);
+    const existing = findDraftQuote(getDraft(rootId, sessionId).quotes, quote);
+    quoteNote.set(existing ? { kind: 'edit', quote: existing } : { kind: 'new', quote });
+  };
   const quoteMessage = (...args: Parameters<typeof appendQuote>) => {
     if (!appendQuote(...args)) return false;
     hapticSelection();
@@ -2331,6 +2345,7 @@ export function ChatScreen(
         selecting={selection.active()}
         canQuote={canQuote()}
         onQuote={quoteMessage}
+        onComment={canComment() ? commentMessage : undefined}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
       <If when={detailsKey(props.turn, props.row) !== props.turn.key}>
@@ -2643,6 +2658,7 @@ export function ChatScreen(
                   onSelectMessages={props.onSelectMessages}
                   canQuote={canQuote()}
                   onQuote={quoteMessage}
+                  onComment={canComment() ? commentMessage : undefined}
                 />
               </UserMessageBody>
             )}
@@ -3677,6 +3693,16 @@ export function ChatScreen(
         requireQuote={pending?.request.source.kind === 'tray'}
         onClearQuotes={() =>
           sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
+        }
+        onEditQuote={
+          !ctrl.isRoom()
+            ? (quote) => {
+                const current = quotes().find((item) => item.id === quote.id);
+                if (!current) return;
+                composerSheet.set(null);
+                quoteNote.set({ kind: 'edit', quote: current });
+              }
+            : undefined
         }
         onRemoveQuote={(id) =>
           sideDraft
@@ -5238,6 +5264,26 @@ export function ChatScreen(
 
         <If when={goalOpen()}>
           <GoalSheet goal={ctrl.goal} onClose={() => goalOpen.set(false)} />
+        </If>
+
+        <If when={quoteNote()}>
+          {(editing) => (
+            <QuoteNoteEditor
+              reference={editing().quote.reference}
+              required={editing().kind === 'new'}
+              onCancel={() => quoteNote.set(null)}
+              onSave={(note) => {
+                const current = editing();
+                if (sideDraft && current.kind === 'edit') {
+                  sideDraft.quotes.update((items) =>
+                    updateQuoteNote(items, current.quote.id, note),
+                  );
+                } else if (!appendCommentedQuote(rootId, sessionId, current.quote, note)) return;
+                quoteNote.set(null);
+                composerSheet.set('quotes');
+              }}
+            />
+          )}
         </If>
 
         <If when={composerSheet() === 'quotes'}>
