@@ -448,3 +448,50 @@ test('predictions editor reloads models after deactivate and on snapshot restore
     drainCleanups();
   }
 });
+
+test('refresh and re-activation keep cached facts populated while reloading', async () => {
+  resetGlobals();
+  const deferredQueries = [];
+  const host = {
+    query(service, method) {
+      if (service === 'settings' && method === 'assistantPreferences') {
+        return new Promise((resolve) => deferredQueries.push(resolve));
+      }
+      throw new Error(`unexpected query ${service}.${method}`);
+    },
+    async subscribe() {
+      return makeStream();
+    },
+  };
+  try {
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    assert.equal(general.facts(), null);
+    deferredQueries.shift()(makePreferences({ revision: 1, displayName: 'Ada' }));
+    await flush();
+    assert.equal(general.facts()?.revision, 1);
+
+    // Foreground refresh must not wipe facts to null while the reload is in flight.
+    general.refresh();
+    assert.equal(general.loading(), true);
+    assert.equal(general.facts()?.revision, 1);
+    deferredQueries.shift()(makePreferences({ revision: 2, displayName: 'Grace' }));
+    await flush();
+    assert.equal(general.loading(), false);
+    assert.equal(general.facts()?.revision, 2);
+    assert.equal(general.facts()?.displayName, 'Grace');
+
+    // Switching away and back must also keep cached facts while re-activating.
+    general.deactivate();
+    assert.equal(general.facts()?.revision, 2);
+    general.activate();
+    assert.equal(general.loading(), true);
+    assert.equal(general.facts()?.revision, 2);
+    deferredQueries.shift()(makePreferences({ revision: 3, displayName: 'Linus' }));
+    await flush();
+    assert.equal(general.loading(), false);
+    assert.equal(general.facts()?.revision, 3);
+  } finally {
+    drainCleanups();
+  }
+});

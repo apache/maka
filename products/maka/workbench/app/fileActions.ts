@@ -19,12 +19,30 @@
 
 import type { TreeEntry } from 'nsh/base';
 import type { Host } from './host';
+import { pathBasename } from './pathUtils.ts';
 import type { FileReadPath } from './workspaceFileState';
 
 export type FileActions = {
   reveal?: () => Promise<void>;
   openInDefaultApp?: () => Promise<void>;
 };
+
+function currentOs(): string | undefined {
+  const platform = (globalThis as { process?: { platform?: string } }).process?.platform;
+  if (platform === 'darwin') return 'macos';
+  if (platform === 'win32') return 'windows';
+  return platform;
+}
+
+export function isMacOsAppBundlePath(path: string, os = currentOs()): boolean {
+  if (os !== 'macos') return false;
+  const trimmed = path.replace(/[\\/]+$/, '');
+  return /(?:^|[\\/])[^\\/]+\.app$/i.test(trimmed);
+}
+
+export function externalBasename(absolute: string): string {
+  return pathBasename(absolute);
+}
 
 export function localDesktop(host: Host, idiom: string) {
   return idiom === 'desktop' && host.localFolderPicker;

@@ -38,7 +38,7 @@ mod output;
 pub mod system;
 pub use output::{Captured as PipeResult, Outcome as ProcessOutcome, Termination};
 #[cfg(unix)]
-mod group;
+pub mod group;
 mod process;
 pub mod pty;
 mod shell;
@@ -236,6 +236,33 @@ impl ShellExecutor {
         Ok((source, self.capture(command)?))
     }
 
+    /// Capture an interactive login shell starting in an explicit working directory.
+    /// Binds both the canonical path and a fresh captured directory handle so Unix
+    /// `fchdir` and Windows ancestor pinning target the exact requested directory.
+    pub fn interactive_pty_in(
+        &self,
+        cwd: &Path,
+    ) -> Result<(PathBuf, String, pty::PtyCommand), ToolError> {
+        let canonical = std::fs::canonicalize(cwd).map_err(|e| failed(e.to_string()))?;
+        #[cfg(windows)]
+        let canonical = maka_sandbox::policy_path_from_resolved(&canonical)
+            .map_err(|error| failed(error.to_string()))?
+            .into_owned();
+        if !canonical.is_dir() || canonical.to_str().is_none() {
+            return Err(failed("Shell cwd must be a UTF-8 directory"));
+        }
+        let directory = if canonical == self.cwd {
+            self.directory.clone()
+        } else {
+            let file = open_directory_handle(&canonical).map_err(|e| failed(e.to_string()))?;
+            let captured = directory::Directory::capture(&canonical, file).map_err(failed)?;
+            Some(std::sync::Arc::new(captured))
+        };
+        let (source, command) = self.shell.interactive(&canonical);
+        let command = self.capture_with_directory(command, directory)?;
+        Ok((canonical, source, command))
+    }
+
     /// The selected dialect and quoting match pipes, but stdin is a terminal.
     /// Capturing a plan performs no native effect.
     pub fn command_pty(&self, command: &str) -> Result<pty::PtyCommand, ToolError> {
@@ -271,8 +298,16 @@ impl ShellExecutor {
         self.capture(self.shell.command(&self.cwd, source, terminal, self.login))
     }
 
-    fn capture(&self, mut command: Command) -> Result<Command, ToolError> {
-        command.directory = self.directory.clone();
+    fn capture(&self, command: Command) -> Result<Command, ToolError> {
+        self.capture_with_directory(command, self.directory.clone())
+    }
+
+    fn capture_with_directory(
+        &self,
+        mut command: Command,
+        directory: Option<std::sync::Arc<directory::Directory>>,
+    ) -> Result<Command, ToolError> {
+        command.directory = directory;
         #[cfg(target_os = "linux")]
         let command = match &self.network_helper {
             Some(helper) => command.with_network_helper(helper.clone()),
@@ -407,6 +442,22 @@ impl ToolExecutor for ShellExecutor {
     }
 }
 
+fn open_directory_handle(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+}
+
 fn failed(message: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(message.to_string())
 }
@@ -424,9 +475,7 @@ fn launch_error(error: std::io::Error) -> ToolError {
 
 pub fn validate_command(command: &str) -> Result<(), ToolError> {
     if command.trim().is_empty() || command.contains('\0') {
-        return Err(failed(
-            "Shell requires a nonempty command of at most 64 KiB without NUL",
-        ));
+        return Err(failed("Shell requires a nonempty command without NUL"));
     }
     Ok(())
 }
@@ -454,3 +503,72 @@ async fn timeout(ms: Option<u64>) {
 
 #[cfg(target_os = "macos")]
 mod stdio_exec;
+
+#[cfg(all(test, unix))]
+mod interactive_pty_in_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn interactive_pty_in_binds_subdirectory_fd_and_spawns_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let sub = root.join("nested").join("pkg");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root_fd = std::fs::File::open(&root).unwrap();
+        let executor =
+            ShellExecutor::from_directory(root.clone(), root_fd, maka_sandbox::Sandbox::Disabled)
+                .unwrap();
+
+        let (canonical, _, command) = executor.interactive_pty_in(&sub).unwrap();
+        assert_eq!(canonical, sub);
+        let dir_handle = command
+            .directory
+            .as_ref()
+            .expect("subdirectory capture must carry a directory handle");
+        let fd_meta = dir_handle.file.metadata().unwrap();
+        let sub_meta = std::fs::metadata(&sub).unwrap();
+        assert_eq!(
+            (fd_meta.dev(), fd_meta.ino()),
+            (sub_meta.dev(), sub_meta.ino()),
+            "captured directory fd must point to the subdirectory, not workspace root"
+        );
+
+        let (mut child, io) = pty::spawn(
+            command,
+            maka_plugin_core::terminal::TerminalSize::new(80, 24).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let _ = io.write(b"pwd; exit\r").await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(400), io.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&out).contains(sub.to_str().unwrap()) {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = io.write(b"pwd; exit\r").await;
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        drop(io);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(sub.to_str().unwrap()),
+            "interactive PTY did not start in subdirectory {}: got {:?}",
+            sub.display(),
+            text
+        );
+    }
+}

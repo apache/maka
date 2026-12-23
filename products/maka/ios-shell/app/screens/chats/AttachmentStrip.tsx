@@ -385,7 +385,7 @@ const chipStyle = {
 export function HistoryAttachments<T extends AttachmentInfo>(props: {
   items: readonly T[];
   source: (item: T, index: number) => AgentAttachmentImageSource | undefined;
-  onPreview: OnAttachmentPreview;
+  onPreview?: OnAttachmentPreview;
   sheet?: boolean;
 }) {
   return (
@@ -395,13 +395,13 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
           {(item, index) => {
             const source = () => props.source(item(), index());
             return (
-              <If when={source()} else={<AttachmentChip item={item()} />}>
+              <If when={props.onPreview && source()} else={<AttachmentChip item={item()} />}>
                 {(location) => (
                   <AttachmentChip
                     item={item()}
                     sheet={props.sheet}
-                    onPress={(source) => props.onPreview.open(item(), location(), source)}
-                    duration={() => props.onPreview.duration(location())}
+                    onPress={(source) => props.onPreview!.open(item(), location(), source)}
+                    duration={() => props.onPreview!.duration(location())}
                   />
                 )}
               </If>

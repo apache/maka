@@ -69,6 +69,12 @@ pub(crate) struct WindowsConfig {
     pub(crate) publisher: Option<String>,
     /// The publisher's name shown to users (default: the app's name).
     pub(crate) publisher_display_name: Option<String>,
+    /// What the installer's uninstaller deletes of the app's data directory
+    /// (`"removeOnUninstall": ["cache"]`): paths relative to it, a file or
+    /// a folder with all it holds. The rest of the data stays, as it does
+    /// without this (`windows.rs`, `installer`).
+    #[serde(default)]
+    pub(crate) remove_on_uninstall: Vec<String>,
 }
 
 /// The package's identity and what the manifest shows.

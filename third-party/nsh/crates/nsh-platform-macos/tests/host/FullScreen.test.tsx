@@ -62,3 +62,19 @@ test("hidden on its way into full screen, it leaves it and goes", async () => {
   await transition();
   expect(app.texts()).toContain("Mode: normal");
 });
+
+test("changing closable in full screen keeps the window in full screen", async () => {
+  const app = await open("./FullScreen.tsx");
+  await app.waitFor("Mode: normal");
+  await app.keyboard.press("f");
+  await app.waitFor("Mode: fullScreen", { timeout: 10000 });
+  await transition();
+  await app.keyboard.press("c");
+  await app.waitFor("Closable: false");
+  expect(app.texts()).toContain("Mode: fullScreen");
+  await app.keyboard.press("c");
+  await app.waitFor("Closable: true");
+  expect(app.texts()).toContain("Mode: fullScreen");
+  await app.keyboard.press("n");
+  await app.waitFor("Mode: normal", { timeout: 10000 });
+});

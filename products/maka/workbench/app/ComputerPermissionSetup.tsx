@@ -28,6 +28,7 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
+import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import type { SystemPermissionGrant } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import {
   createComputerPermissionSetup,
@@ -55,7 +56,7 @@ import {
 } from './ui';
 
 // The native factory owns the trusted application URL; no path crosses from the UI.
-export const PermissionApplication = nativeComponent<
+const PermissionApplication = nativeComponent<
   {},
   {
     dragError: { message: string };
@@ -77,6 +78,48 @@ export const systemPermissionName = (grant: SystemPermissionDisplayGrant) => {
       return tr('Screen & System Audio Recording');
   }
 };
+
+export function PermissionDragRow(props: {
+  application: string;
+  onError(): void;
+  onStart(): void;
+}) {
+  const instruction = tr('permissionGuide.drag', { application: props.application });
+  const toggle = tr('permissionGuide.listed');
+  return (
+    <View
+      class="flex-row items-center gap-2"
+      style={{
+        minHeight: 72,
+        paddingLeft: 68,
+        paddingRight: 12,
+        paddingVertical: 8,
+        backgroundColor: C.card,
+        borderRadius: radius(10),
+        borderWidth: lineWidth(),
+        borderColor: C.line,
+      }}
+      hoverStyle={{ borderColor: C.accent }}
+    >
+      <View class="flex-1 gap-1">
+        <Text style={{ ...inputTextStyle, color: C.text, fontWeight: fontWeights.semibold }}>
+          {instruction}
+        </Text>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggle}</Text>
+      </View>
+      <Text style={{ color: C.secondary, fontSize: 20 }}>⠿</Text>
+      <PermissionApplication
+        style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, cursor: 'grab' }}
+        accessibilityLabel={instruction + ' ' + toggle}
+        onDragStart={props.onStart}
+        onDragError={({ message }) => {
+          console.warn('Permission application drag failed:', message);
+          props.onError();
+        }}
+      />
+    </View>
+  );
+}
 
 /** The same task surface is hosted in a desktop utility window or inline on terminal/non-window clients. */
 export function ComputerPermissionSetup(props: {
@@ -116,6 +159,13 @@ export function ComputerPermissionSetup(props: {
   });
   const status = () => model().status;
   const inWindow = props.presentation === 'window';
+  if (inWindow && desktopAvailable) {
+    cleanup(
+      currentWindow().on('focusChange', ({ focused }) => {
+        if (focused) void controller.refresh();
+      }),
+    );
+  }
   const request = () => props.request;
   const canRequest = () => !props.remote && status()?.requestable === true;
   const settled = () => !!status()?.outcome;
@@ -125,21 +175,17 @@ export function ComputerPermissionSetup(props: {
     status()?.grants.some((entry) => entry.grant === grant && entry.effective) ?? false;
   const next = () => nextPermission(status());
   const busy = () => model().operation !== 'idle';
-  const showApplicationDrag = () => {
+  const awaitingSwitch = () => {
     const active = model().active;
     return (
-      props.nativeApplicationDrag === true &&
       canRequest() &&
       !settled() &&
       active !== null &&
-      model().attempted.includes(active) &&
-      !ready(active)
+      active === next() &&
+      model().attempted.includes(active)
     );
   };
-  const dragInstruction = () =>
-    tr('permissionSetup.drag', {
-      permission: systemPermissionName(model().active!),
-    });
+  const showApplicationDrag = () => props.nativeApplicationDrag === true && awaitingSwitch();
   const close = async () => {
     closeError.set(null);
     try {
@@ -156,6 +202,8 @@ export function ComputerPermissionSetup(props: {
     const target = canRequest() ? next() : null;
     if (target && target !== lastFocus && !busy()) {
       lastFocus = target;
+      dragFailed.set(false);
+      help.set(false);
       primary?.focus();
     }
   });
@@ -165,27 +213,21 @@ export function ComputerPermissionSetup(props: {
         <LoadingState label={tr('permissionSetup.loading')} />
       </If>
       <If when={status()}>
-        <If when={canRequest() && model().active && next()}>
+        <If when={awaitingSwitch() && !showApplicationDrag()}>
           <Text style={{ ...inputTextStyle, color: C.secondary }}>
             {tr('permissionSetup.turnOn', { application: request().application })}
           </Text>
         </If>
         <If when={showApplicationDrag()}>
           <View class="gap-2">
-            <View class="flex-row items-center gap-3">
-              <PermissionApplication
-                class="w-12 h-12 shrink-0"
-                accessibilityLabel={dragInstruction()}
-                onDragStart={() => dragFailed.set(false)}
-                onDragError={({ message }) => {
-                  console.warn('Permission application drag failed:', message);
-                  dragFailed.set(true);
-                }}
-              />
-              <Text style={{ ...inputTextStyle, color: C.secondary, flex: 1 }}>
-                {dragInstruction()}
-              </Text>
-            </View>
+            <PermissionDragRow
+              application={request().application}
+              onStart={() => dragFailed.set(false)}
+              onError={() => {
+                dragFailed.set(true);
+                help.set(true);
+              }}
+            />
             <If when={dragFailed()}>
               <Text role="alert" style={{ ...captionTextStyle, color: C.danger }}>
                 {tr('permissionSetup.dragFailed')}
@@ -238,7 +280,7 @@ export function ComputerPermissionSetup(props: {
               </Text>
             </View>
           </If>
-          <If when={canRequest() && model().active}>
+          <If when={awaitingSwitch()}>
             <View class="gap-2">
               <Disclosure
                 label={tr('permissionSetup.help')}
@@ -250,11 +292,7 @@ export function ComputerPermissionSetup(props: {
                 </Text>
               </Disclosure>
               <If when={help()}>
-                <If
-                  when={
-                    !props.nativeApplicationDrag && model().actions.includes('reveal_application')
-                  }
-                >
+                <If when={model().actions.includes('reveal_application')}>
                   <Text style={{ ...inputTextStyle, color: C.secondary }}>
                     {tr('permissionSetup.helpBody')}
                   </Text>

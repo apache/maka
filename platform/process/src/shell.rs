@@ -85,10 +85,9 @@ impl ShellPlan {
         let (source, mut command) = match self {
             #[cfg(unix)]
             Self::Posix { path, .. } => {
-                let source = "exec \"$SHELL\" -l";
                 let mut command = PtyCommand::new(path, cwd);
                 command.arg("-l").env("SHELL", path);
-                (source.into(), command)
+                (format!("\"{}\" -l", path.display()), command)
             }
             #[cfg(windows)]
             Self::GitBash(path) => {
@@ -107,7 +106,7 @@ impl ShellPlan {
             Self::Cmd(path) => {
                 let mut command = PtyCommand::new(path, cwd);
                 command.args(["/d", "/q"]);
-                ("%ComSpec% /d /q".into(), command)
+                (format!("\"{}\" /d /q", path.display()), command)
             }
         };
         command
@@ -340,5 +339,48 @@ Invoke-Expression $__makaCommandText
         quoted.extend(std::iter::repeat_n('\\', slashes * 2));
         quoted.push('"');
         quoted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_posix_reports_real_shell_path() {
+        for (path, kind) in [
+            ("/bin/bash", PosixShell::Bash),
+            ("/bin/zsh", PosixShell::Zsh),
+            ("/bin/sh", PosixShell::Sh),
+        ] {
+            let plan = ShellPlan::Posix {
+                path: PathBuf::from(path),
+                kind,
+            };
+            let (source, _) = plan.interactive(Path::new("/tmp"));
+            assert_eq!(source, format!("\"{path}\" -l"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interactive_windows_reports_real_shell_path() {
+        let cmd = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let (source, _) = ShellPlan::Cmd(cmd).interactive(Path::new(r"C:\"));
+        assert_eq!(source, r#""C:\Windows\System32\cmd.exe" /d /q"#);
+
+        let pwsh = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let (source, _) = ShellPlan::Pwsh(pwsh).interactive(Path::new(r"C:\"));
+        assert_eq!(
+            source,
+            r"& 'C:\Program Files\PowerShell\7\pwsh.exe' -NoLogo"
+        );
+
+        let bash = PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
+        let (source, _) = ShellPlan::GitBash(bash).interactive(Path::new(r"C:\"));
+        assert_eq!(source, r#""C:\Program Files\Git\bin\bash.exe" -l"#);
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: Performance report
 description: Measured numbers of NSH apps - commit and frame costs from NSH's baselines, start time, memory and size against a native AppKit window, engine benchmarks on macOS and Linux, the gallery's frame rate, CPU and memory page by page on Linux, macOS, Windows and iOS, and its frames, start time and memory on Android - with how to reproduce them.
-order: 62.5
+order: 60
 group: tools
 ---
 
@@ -836,7 +836,7 @@ thread (p95 2.2 and 2.0 ms), which is busy 4–6% of the time.
 
 Measured on a Pixel 10 Pro (Android 17, 1080 × 2410). Its display runs at up to 120 Hz, and the system lowers the rate
 to 60 Hz when little moves. The gallery is main of 2026-12-02 (a43442ad3), packaged for arm64 by
-`nsh package --target android` as a release build. Android has no `nsh test --fps`, so
+`nsh package --target android` as a release build, which the development host's `nsh test --fps` does not measure, so
 `examples/gallery/tools/android_perf.py` drives the gallery over `adb` and reads what Android records itself:
 `dumpsys gfxinfo` for frames, `am start -W` for the start time and `dumpsys meminfo` for memory.
 

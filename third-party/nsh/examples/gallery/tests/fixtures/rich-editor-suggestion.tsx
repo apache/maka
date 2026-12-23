@@ -15,7 +15,7 @@ function App() {
   const list = signal("none");
   const lastKey = signal("none");
   editor.on("transaction", () => {
-    paragraphs.set(editor.getJSON().content.length);
+    paragraphs.set(editor.getJSON().content?.length ?? 0);
     const s = editor.suggestion("mention");
     lastKey.set(s?.lastKey ?? "none");
     if (!s?.active) return list.set("none");

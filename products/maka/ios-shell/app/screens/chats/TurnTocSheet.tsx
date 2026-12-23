@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { List, Text, token, View } from 'nsh';
+import { List, safeArea, Text, token, View } from 'nsh';
 import { ConversationSheet } from './ChatSheet';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
@@ -39,7 +39,11 @@ export function TurnTocSheet(props: {
         keyExtractor={(entry) => entry.key}
         estimatedItemSize={68}
         style={{ flex: 1 }}
-        contentStyle={{ paddingHorizontal: spacing.pageX, gap: 4 }}
+        contentStyle={{
+          paddingBottom: safeArea().bottom,
+          paddingHorizontal: spacing.pageX,
+          gap: 4,
+        }}
         maintainVisibleContentPosition={{}}
         header={
           <If when={props.hasEarlier}>

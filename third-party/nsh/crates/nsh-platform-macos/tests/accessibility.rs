@@ -7,11 +7,26 @@
 #[path = "accessibility/actions.rs"]
 mod actions;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/editor.rs"]
+mod editor;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/initial_disabled.rs"]
+mod initial_disabled;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/input_confirm.rs"]
 mod input_confirm;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/leaf_frames.rs"]
 mod leaf_frames;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/other_thread.rs"]
+mod other_thread;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/overlap.rs"]
+mod overlap;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/rich_editor.rs"]
+mod rich_editor;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/sink_text.rs"]
 mod sink_text;
@@ -26,7 +41,12 @@ fn main() {
     input_confirm::run();
     actions::run();
     leaf_frames::run();
+    overlap::run();
     sink_text::run();
+    rich_editor::run();
+    editor::run();
+    other_thread::run();
+    initial_disabled::run();
 }
 
 #[cfg(not(target_os = "macos"))]

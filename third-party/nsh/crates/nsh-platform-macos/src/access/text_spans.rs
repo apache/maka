@@ -36,79 +36,99 @@ define_class!(
     impl TextSpan {
         #[unsafe(method_id(accessibilityParent))]
         fn parent(&self) -> Option<Retained<AnyObject>> {
-            self.ivars().view.load().and_then(|view| {
-                // SAFETY: the owner is an NSView implementing NSAccessibility.
-                unsafe { objc2_app_kit::NSAccessibilityUnignoredAncestor(&view) }
+            crate::access::on_main(|| {
+                self.ivars().view.load().and_then(|view| {
+                    // SAFETY: the owner is an NSView implementing NSAccessibility.
+                    unsafe { objc2_app_kit::NSAccessibilityUnignoredAncestor(&view) }
+                })
             })
         }
 
         #[unsafe(method_id(accessibilityLabel))]
         fn label(&self) -> Option<Retained<NSString>> {
-            self.resolve().and_then(|(_, snapshot, index)|
-                self.ivars().identity.0.map(|_| NSString::from_str(&snapshot.spans[index].1)))
+            crate::access::on_main(|| {
+                self.resolve().and_then(|(_, snapshot, index)|
+                    self.ivars().identity.0.map(|_| NSString::from_str(&snapshot.spans[index].1)))
+            })
         }
 
         #[unsafe(method_id(accessibilityValue))]
         fn value(&self) -> Option<Retained<AnyObject>> {
-            self.resolve().map(|(_, snapshot, index)| NSString::from_str(&snapshot.spans[index].1).into_super().into_super())
+            crate::access::on_main(|| {
+                self.resolve().map(|(_, snapshot, index)| NSString::from_str(&snapshot.spans[index].1).into_super().into_super())
+            })
         }
 
         #[unsafe(method(setAccessibilitySelectedTextRange:))]
         fn select_range(&self, selected: NSRange) {
-            let Some((view, snapshot, index)) = self.resolve() else { return; };
-            select(&view, snapshot.spans[index].0.clone(), selected);
+            crate::access::on_main(|| {
+                let Some((view, snapshot, index)) = self.resolve() else { return; };
+                select(&view, snapshot.spans[index].0.clone(), selected);
+            })
         }
 
         #[unsafe(method(accessibilitySelectedTextRange))]
         fn selected_range(&self) -> NSRange {
-            self.resolve().and_then(|(view, snapshot, index)| selection(&view, snapshot.spans[index].0.clone()))
-                .map_or(NSRange::new(objc2_foundation::NSNotFound as usize, 0), |(range, _)| range)
+            crate::access::on_main(|| {
+                self.resolve().and_then(|(view, snapshot, index)| selection(&view, snapshot.spans[index].0.clone()))
+                    .map_or(NSRange::new(objc2_foundation::NSNotFound as usize, 0), |(range, _)| range)
+            })
         }
 
         #[unsafe(method_id(accessibilitySelectedText))]
         fn selected_text(&self) -> Option<Retained<NSString>> {
-            self.resolve().and_then(|(view, snapshot, index)| selection(&view, snapshot.spans[index].0.clone()))
-                .map(|(_, text)| NSString::from_str(&text))
+            crate::access::on_main(|| {
+                self.resolve().and_then(|(view, snapshot, index)| selection(&view, snapshot.spans[index].0.clone()))
+                    .map(|(_, text)| NSString::from_str(&text))
+            })
         }
 
         #[unsafe(method(isAccessibilityEnabled))]
         fn enabled(&self) -> bool {
-            if self.ivars().identity.0.is_some() { self.press_events().is_some() } else { self.resolve().is_some() }
+            crate::access::on_main(|| {
+                if self.ivars().identity.0.is_some() { self.press_events().is_some() } else { self.resolve().is_some() }
+            })
         }
 
         #[unsafe(method(accessibilityFrame))]
         fn frame(&self) -> NSRect {
-            let Some((view, snapshot, index)) = self.resolve() else { return NSRect::ZERO; };
-            let range = &snapshot.spans[index].0;
-            let rects = crate::text::range_rects(&view.state(), range.start, range.end);
-            let Some(first) = rects.first() else { return NSRect::ZERO; };
-            let (mut left, mut top) = (first.origin.x, first.origin.y);
-            let (mut right, mut bottom) = (left + first.size.width, top + first.size.height);
-            for rect in &rects[1..] {
-                left = left.min(rect.origin.x); top = top.min(rect.origin.y);
-                right = right.max(rect.origin.x + rect.size.width);
-                bottom = bottom.max(rect.origin.y + rect.size.height);
-            }
-            let rect = NSRect::new(objc2_foundation::NSPoint::new(left, top), objc2_foundation::NSSize::new(right-left, bottom-top));
-            super::frame_of(view.ns(), rect).unwrap_or(NSRect::ZERO)
+            crate::access::on_main(|| {
+                let Some((view, snapshot, index)) = self.resolve() else { return NSRect::ZERO; };
+                let range = &snapshot.spans[index].0;
+                let rects = crate::text::range_rects(&view.state(), range.start, range.end);
+                let Some(first) = rects.first() else { return NSRect::ZERO; };
+                let (mut left, mut top) = (first.origin.x, first.origin.y);
+                let (mut right, mut bottom) = (left + first.size.width, top + first.size.height);
+                for rect in &rects[1..] {
+                    left = left.min(rect.origin.x); top = top.min(rect.origin.y);
+                    right = right.max(rect.origin.x + rect.size.width);
+                    bottom = bottom.max(rect.origin.y + rect.size.height);
+                }
+                let rect = NSRect::new(objc2_foundation::NSPoint::new(left, top), objc2_foundation::NSSize::new(right-left, bottom-top));
+                super::frame_of(view.ns(), rect).unwrap_or(NSRect::ZERO)
+            })
         }
 
         #[unsafe(method(accessibilityPerformPress))]
         fn press(&self) -> bool {
-            self.ivars().identity.0.zip(self.resolve()).is_some_and(|(node, (view, _, _))|
-                view.surface().is_some_and(|surface| crate::input::accessibility_span_press(&surface, &view, node)))
+            crate::access::on_main(|| {
+                self.ivars().identity.0.zip(self.resolve()).is_some_and(|(node, (view, _, _))|
+                    view.surface().is_some_and(|surface| crate::input::accessibility_span_press(&surface, &view, node)))
+            })
         }
 
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn allowed(&self, selector: Sel) -> bool {
-            if selector == sel!(accessibilityPerformPress) {
-                self.press_events().is_some()
-            } else if selection_selector(selector) {
-                self.resolve().is_some_and(|(view, _, _)| selectable(&view))
-            } else {
-                // SAFETY: NSAccessibilityElement's own answer.
-                unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-            }
+            crate::access::on_main(|| {
+                if selector == sel!(accessibilityPerformPress) {
+                    self.press_events().is_some()
+                } else if selection_selector(selector) {
+                    self.resolve().is_some_and(|(view, _, _)| selectable(&view))
+                } else {
+                    // SAFETY: NSAccessibilityElement's own answer.
+                    unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+                }
+            })
         }
     }
 );

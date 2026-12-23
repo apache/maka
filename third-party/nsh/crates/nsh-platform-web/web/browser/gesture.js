@@ -6,7 +6,7 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
   const responderNames = ["onResponderGrant","onResponderReject","onResponderStart","onResponderMove","onResponderEnd","onResponderRelease","onResponderTerminate","onResponderTerminationRequest"];
   const names = new Set([...raw,...raw.map(n=>n+"Capture"),...questions,...questions.map(n=>n+"Capture"),...responderNames]);
   const handlers=new WeakMap(),owners=new WeakMap(),gated=new WeakSet(),paths=new Map();
-  let responder=null,blocks=false,nextState=0;
+  let responder=null,grants=0,nextState=0;
   const call=(op,args)=>{if(!live())throw new Error("the app was disposed");const result=invoke(op,args);wake();return result;};
   const finalizer=new FinalizationRegistry(id=>{if(live())call(702,[id]);});
   const newGesture=()=>{const holder={id:call(700,[])};finalizer.register(holder,holder.id);return holder;};
@@ -16,14 +16,14 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
   const handler=(id,name)=>handlers.get(node(id))?.get(name);
   const run=(id,name,...args)=>{const fn=handler(id,name);if(fn)return reactive.runWithOwner(owners.get(node(id)),()=>reactive.protect(()=>fn(...args)));};
   const command=(id,name,value)=>call(314,[id,name,value]);
-  const release=()=>{responder=null;if(blocks){blocks=false;command(1,"clearJsResponder");}};
+  const release=()=>{if(responder!==null){responder=null;command(1,"clearJsResponder");}};
   const takeOver=(id,event)=>{
     if(responder!==null){
       if(run(responder,"onResponderTerminationRequest",event)===false){run(id,"onResponderReject",event);return;}
       run(responder,"onResponderTerminate",event);
     }
-    responder=id;const block=run(id,"onResponderGrant",event)===true;
-    if(block)command(id,"setJsResponder",true);else if(blocks)command(1,"clearJsResponder");blocks=block;
+    responder=id;const grant=++grants;const block=run(id,"onResponderGrant",event)===true;
+    if(responder===id&&grants===grant)command(id,"setJsResponder",block);
   };
   const negotiate=(kind,path,event)=>{
     let from=0;
@@ -41,6 +41,7 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
     const event={...point(changed[0]),touches:down.map(point),changedTouches:changed.map(point),stopped:false,stopPropagation(){this.stopped=true;}};event.nativeEvent=event;
     const path=paths.get(changed[0].identifier)??[];
     if(touch.phase==="start"||touch.phase==="move")negotiation=update(gesture,event,touch.phase==="start"&&touch.points.length===1);
+    const grant=grants;
     try{
       const name={start:"onTouchStart",move:"onTouchMove",end:"onTouchEnd",cancel:"onTouchCancel"}[touch.phase];
       for(const [ids,prop]of[[path.slice().reverse(),name+"Capture"],[path,name]])for(const id of ids){if(event.stopped)break;run(id,prop,event);}
@@ -52,7 +53,11 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
         if(touch.phase==="cancel"){run(id,"onResponderTerminate",event);release();}
         else{run(id,{start:"onResponderStart",move:"onResponderMove",end:"onResponderEnd"}[touch.phase],event);if(touch.phase==="end"&&!down.length){release();run(id,"onResponderRelease",event);}}
       }
-    }finally{if(lifted)for(const p of changed)paths.delete(p.identifier);}
+    }finally{
+      if(lifted)for(const p of changed)paths.delete(p.identifier);
+      // A throwing terminal callback must not leave its responder pressed.
+      if(grants===grant&&(touch.phase==="cancel"||(touch.phase==="end"&&!down.length)))release();
+    }
   }));
   const PanResponder={create(config={}){
     const holder=newGesture(),state={stateID:++nextState,moveX:0,moveY:0,x0:0,y0:0,dx:0,dy:0,vx:0,vy:0,numberActiveTouches:0};

@@ -44,6 +44,10 @@ const FRAME: Duration = Duration::from_millis(16);
 /// commit (three frames at 60 Hz): a picture taken at once was of the
 /// frame before it.
 const PRESENT: Duration = Duration::from_millis(50);
+/// How long a screenshot waits for the images it shows at most.
+const IMAGES: Duration = Duration::from_secs(5);
+/// How often a screenshot looks again at images still loading.
+const IMAGE_POLL: Duration = Duration::from_millis(10);
 /// How far one gesture event scrolls at most, in points.
 const GESTURE_STEP: f64 = 20.0;
 /// How far a press may land from the last one, in points, and still count
@@ -141,15 +145,86 @@ impl MacNative {
             let Some(surface) = Surface::with_key(key) else {
                 return;
             };
-            let window = match which {
-                Which::Main => surface.root.ns().window(),
-                Which::Target(id) => crate::window::window_of(&surface, id),
-                Which::Key => crate::window::key_window(&surface),
-            };
-            let Some(window) = window else {
+            let Some(window) = window(&surface, which) else {
                 return;
             };
             *slot = Some(f(&surface, &window));
+        });
+        out
+    }
+
+    /// A picture of the window `find` names, once the window server shows
+    /// what changed so far and the images it shows are in it: while one
+    /// is still loading ([`crate::image::loading`]: read, decoded, handed
+    /// to its view, faded in), checked again once the last commit shows,
+    /// the picture waits, [`IMAGES`] at most; then it is taken as it is,
+    /// the images it lacks logged. The main thread goes on meanwhile.
+    fn shot(
+        &self,
+        find: impl Fn(&Rc<Surface>) -> Result<Retained<NSWindow>, String> + Send + Copy,
+    ) -> Result<Vec<u8>, String> {
+        enum Shot {
+            Loading,
+            Taken(Result<Vec<u8>, String>),
+        }
+        let deadline = Instant::now() + IMAGES;
+        let missing = |surface: &Rc<Surface>, window: &NSWindow| {
+            let mut windows = Vec::new();
+            synth::front_to_back(window, &mut windows);
+            crate::image::loading(surface, &windows)
+        };
+        loop {
+            let last = Instant::now() >= deadline;
+            let loading = self
+                .on_surface(move |surface| -> Result<bool, String> {
+                    let window = find(surface)?;
+                    Ok(!last && !missing(surface, &window).is_empty())
+                })
+                .unwrap_or_else(|| Err("the window is gone".into()))?;
+            if loading {
+                std::thread::sleep(IMAGE_POLL);
+                continue;
+            }
+            // The window server shows a commit a frame or two after it is
+            // made: let it show the last one before taking its picture.
+            self.on_surface(|_| objc2_quartz_core::CATransaction::flush());
+            std::thread::sleep(PRESENT);
+            let shot = self
+                .on_surface(move |surface| -> Result<Shot, String> {
+                    let window = find(surface)?;
+                    // The frame may have started loads of its own (a view
+                    // laid out larger).
+                    let loading = missing(surface, &window);
+                    if !loading.is_empty() && !last {
+                        return Ok(Shot::Loading);
+                    }
+                    if !loading.is_empty() {
+                        log::warn!(
+                            "screenshot taken without the images still loading after {} s: {}",
+                            IMAGES.as_secs(),
+                            loading.join(", ")
+                        );
+                    }
+                    Ok(Shot::Taken(synth::shot(&window)))
+                })
+                .unwrap_or_else(|| Err("the window is gone".into()))?;
+            match shot {
+                Shot::Loading => std::thread::sleep(IMAGE_POLL),
+                Shot::Taken(shot) => return shot,
+            }
+        }
+    }
+
+    /// `f` with the surface, on the main queue, waited for; `None` once
+    /// it is gone.
+    fn on_surface<R: Send>(&self, f: impl FnOnce(&Rc<Surface>) -> R + Send) -> Option<R> {
+        let key = self.key;
+        let mut out = None;
+        let slot = &mut out;
+        DispatchQueue::main().exec_sync(move || {
+            if let Some(surface) = Surface::with_key(key) {
+                *slot = Some(f(&surface));
+            }
         });
         out
     }
@@ -281,6 +356,15 @@ enum Which {
     Target(NodeId),
     /// The window that has the keyboard.
     Key,
+}
+
+/// The window `which` names.
+fn window(surface: &Rc<Surface>, which: Which) -> Option<Retained<NSWindow>> {
+    match which {
+        Which::Main => surface.root.ns().window(),
+        Which::Target(id) => crate::window::window_of(surface, id),
+        Which::Key => crate::window::key_window(surface),
+    }
 }
 
 /// The window the app shows that a call about the app's window acts in
@@ -731,12 +815,8 @@ impl Native for MacNative {
     }
 
     fn screenshot(&self) -> Result<Vec<u8>, String> {
-        // The window server shows a commit a frame or two after it is
-        // made: let it show the last one before taking its picture.
-        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
-        std::thread::sleep(PRESENT);
-        self.on_window(shown(self.target()), |_, window| synth::shot(window))
-            .unwrap_or_else(|| Err("the window is gone".into()))
+        let which = shown(self.target());
+        self.shot(move |surface| window(surface, which).ok_or_else(|| "the window is gone".into()))
     }
 
     fn resize(&self, width: Points, height: Points) -> Result<(), String> {
@@ -789,16 +869,9 @@ impl Native for MacNative {
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
-        // As with the main window: the window server shows a commit a
-        // frame or two after it is made.
-        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
-        std::thread::sleep(PRESENT);
-        self.on_main(move |surface, _| {
-            let window =
-                crate::window::window_of(surface, window).ok_or("no such window is open")?;
-            synth::shot(&window)
+        self.shot(move |surface| {
+            crate::window::window_of(surface, window).ok_or_else(|| "no such window is open".into())
         })
-        .unwrap_or_else(|| Err("the window is gone".into()))
     }
 
     fn target_window(&self, window: NodeId) -> Result<(), String> {

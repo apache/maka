@@ -931,6 +931,25 @@ pub(crate) fn buffer_source(cx: Ctx, v: Raw) -> Option<Vec<u8>> {
     unsafe { bytes_of(cx, v) }.map(<[u8]>::to_vec)
 }
 
+/// Copies the bytes of a BufferSource only if its byte length does not exceed
+/// `max_bytes`, avoiding allocation/copy for oversized buffers.
+///
+/// Returns `None` if `v` is not a BufferSource, `Some(Err(len))` if `len > max_bytes`,
+/// and `Some(Ok(bytes))` otherwise.
+pub(crate) fn buffer_source_bounded(
+    cx: Ctx,
+    v: Raw,
+    max_bytes: usize,
+) -> Option<Result<Vec<u8>, usize>> {
+    // SAFETY: slice is inspected and copied before any JS runs.
+    let slice = unsafe { bytes_of(cx, v) }?;
+    if slice.len() > max_bytes {
+        Some(Err(slice.len()))
+    } else {
+        Some(Ok(slice.to_vec()))
+    }
+}
+
 /// An ArrayBufferView's buffer, byte offset and length; its element size
 /// and typed array kind (`None` for a DataView).
 pub(crate) struct View {

@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 /// `grapheme` as it may be drawn into terminal Cells: a control character
 /// has no shape of its own, and the terminal would act on it instead of
@@ -11,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 /// intentional is split into rows before it is drawn.
 pub(crate) fn cell_text(grapheme: &str) -> Cow<'_, str> {
     if grapheme.chars().any(char::is_control) {
-        Cow::Owned(" ".repeat(grapheme.width()))
+        Cow::Owned(" ".repeat(crate::grapheme_width(grapheme)))
     } else {
         Cow::Borrowed(grapheme)
     }

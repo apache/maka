@@ -548,6 +548,7 @@ async fn prepare_roles<'a>(
         let row = &connections[&target.connection_slug];
         let thinking_level = decode_string::<ThinkingLevel>(&preset.thinking_level)?;
         let backend = RoleBackend::Model {
+            host_root_id: None,
             connection: target.connection_slug.clone(),
             model_id: target.model_id.clone(),
             service_tier: target.service_tier.clone(),

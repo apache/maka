@@ -14,6 +14,10 @@ each device expects:
 - On the desktops and in desktop browsers, a popup at the trigger; opening it puts the keyboard on the days.
 - On phones and tablets, a sheet at the bottom of the screen over a backdrop.
 
+`presentation` picks one of the two on any device, for a host whose conventions differ from the device's:
+`"popover"` anchors the calendar at the trigger on phones and tablets too (a mobile web page that follows the web's
+drop-down lists), `"sheet"` opens it as a sheet on the desktops too. `"auto"`, the default, is the way above.
+
 The picker owns the behavior: the value (the app's, or its own), the open state, the calendar, the time, the presets,
 the keyboard and what screen readers hear. The look is the app's: it draws the trigger (with the value, a
 placeholder, an icon) and styles the popup, the calendar's parts, the presets and the time field.
@@ -137,9 +141,9 @@ change with `onChange({ value })`; the app sets `value` to follow it. Left out, 
   that you set stays, so the popup opens on it again and the next press ends the range, as in a [calendar that keeps its
   start](./calendar.md#value).
 - With `timePrecision` (a single date only), a time field shows under the calendar and every edit of the time is
-  reported. On the desktops, picking a day keeps the popup open for the time and reports the date with its time; a
-  press on the selected day again closes the popup. On phones and tablets, a tap on a day picks it at its time and
-  closes the sheet, as a single date does; the sheet opens again for the time. An app that keeps the sheet open on a
+  reported. In a popup (the desktops by default), picking a day keeps it open for the time and reports the date with
+  its time; a press on the selected day again closes the popup. In a sheet (phones and tablets by default), a tap on a
+  day picks it at its time and closes the sheet, as a single date does; the sheet opens again for the time. An app that keeps the sheet open on a
   pick (see [Apply and Cancel](#apply-and-cancel)) has the time set in the same sheet. A day picked before any time
   gets `defaultTime` (default `00:00`). `hourCycle` is how the field counts the hours, as
   [TimeField](./time-field.md)'s, the user's included.
@@ -288,7 +292,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call it. |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes it (its error or help line), read on the trigger after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
 | `dateFormat` | `.date_format(..)` | `string` | `"%Y/%m/%d"` and the time | How screen readers hear the value, in `chrono`'s format. |
-| `timePrecision` | `.time_precision(..)` | `"minute" \| "second"` | none | Edit the time of day too, down to this; on touch screens a tap on a day closes the sheet. |
+| `timePrecision` | `.time_precision(..)` | `"minute" \| "second"` | none | Edit the time of day too, down to this; in a sheet a tap on a day closes it. |
 | `hourCycle` | `.hour_cycle(..)` | `"h23" \| "h12"` | `"h23"` | How the time field counts the hours. |
 | `defaultTime` | `.default_time(..)` | `string` | `"00:00"` | The time a date gets before the user sets one. |
 | `defaultMonth` | `.default_month(..)` | `string` | today's month | The month the calendar opens on while there is no value, as an ISO date in it (`"2026-12-01"`). |
@@ -296,10 +300,12 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `presets` | `.presets(..)` | `DateRangePreset[]` | `[]` | Buttons in the popup that set the value. |
 | `numberOfMonths`, `firstDayOfWeek`, `disabledMatcher`, `yearRange` | as `Calendar`'s | as `Calendar`'s | as `Calendar`'s | The calendar's months, weeks, disabled dates and years. |
 | `previousAccessibilityLabel`, `nextAccessibilityLabel` | as `Calendar`'s | `string` | none | What screen readers say for the calendar's Previous and Next. |
-| `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | Desktops: where the popup goes against the trigger. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the calendar presents itself: `"auto"` a popup on the desktops and a sheet on phones and tablets, `"popover"` always a popup at the trigger, `"sheet"` always a sheet at the bottom over a backdrop, as [Menu](./menu.md)'s. A change while it is open applies at its next opening. |
+| `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | As a popup: where the popup goes against the trigger. |
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup (desktops) or the sheet (touch screens). |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look in its first frame, over its own: its transitions run from it. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look once closed, over its own: it stays while its transitions run. |
+| `popupMacos`, `popupWindows` | `.popup_macos(..)`, `.popup_windows(..)` | `MacOSProps`, `WindowsProps` | none | The view props of that platform for the popup (or the sheet), as a view's `macos` / `windows` take: `backdrop` gives it the system's material, `{ material: "menu", blending: "behindWindow" }` on macOS, `{ material: "blur" }` on Windows 11. Give the popup a translucent background, or none, for it to show. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The backdrop behind the sheet. |
 | `contentClass`, `contentStyle` | `.content_class(..)`, `.content_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup's content: the presets beside the calendar and the time. |
 | `presetsClass`, `presetsStyle` | `.presets_class(..)`, `.presets_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The presets' column. |

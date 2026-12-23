@@ -40,7 +40,7 @@ function traySystemLabel(id: TraySystemActionId): string {
     case 'quick-launcher':
       return tr('Quick launcher');
     case 'maka-bot':
-      return 'Maka Bot';
+      return tr('Baka');
     case 'settings':
       return `${tr('Settings')}…`;
     case 'customize-menu':

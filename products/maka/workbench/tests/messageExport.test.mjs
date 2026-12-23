@@ -93,10 +93,19 @@ test('adapters map history rows, bot messages, and room messages into ExportMess
       text: 'Scheduled check finished.',
       at: SAMPLE_TS,
     },
-    { botLabel: 'Maka', conversationTitle: 'Daily Digest' },
+    { botLabel: 'Baka', conversationTitle: 'Daily Digest' },
   );
   assert.equal(fromBot.role, 'bot');
-  assert.equal(fromBot.author, 'Maka');
+  assert.equal(fromBot.author, 'Baka');
+  assert.equal(
+    exportMessageFromBotMessage({
+      sequence: 8,
+      messageId: 'bot-8',
+      text: 'Fallback label check.',
+      at: SAMPLE_TS,
+    }).author,
+    'Baka',
+  );
   assert.equal(fromBot.timestamp, SAMPLE_TS);
   assert.equal(fromBot.conversationTitle, 'Daily Digest');
 
@@ -192,6 +201,17 @@ test('formatMessagesAsMarkdown and formatMessagesAsPlainText handle single and m
   assert.equal(formatMessagesAsPlainText([]), '');
 });
 
+test('exports preserve spaced asterisks alongside emphasis', () => {
+  const text = 'Volume: 2 * 3 * 4 = *24*';
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  assert.ok(formatMessagesAsPlainText(messages).includes('Volume: 2 * 3 * 4 = 24'));
+  assert.ok(buildMessageExportHtml(messages).includes('Volume: 2 * 3 * 4 = <em>24</em>'));
+});
+
+test('markdownToPlainText keeps a line-leading code span and the next heading', () => {
+  assert.equal(markdownToPlainText('```a``b```\n# Real'), 'a``b\nReal');
+});
+
 test('markdownToPlainText strips syntax while preserving code blocks and readable structure', () => {
   const input = [
     '# Heading',
@@ -206,6 +226,13 @@ test('markdownToPlainText strips syntax while preserving code blocks and readabl
   assert.equal(
     plain,
     ['Heading', '', 'Quoted text with inline()', '', 'const x = 1 ** 2;'].join('\n'),
+  );
+});
+
+test('plain text keeps complete wrapped link and image destinations', () => {
+  assert.equal(
+    markdownToPlainText('[docs](<https://example.org/a)b>) ![](<https://example.org/c)d>)'),
+    'docs (https://example.org/a)b) https://example.org/c)d',
   );
 });
 

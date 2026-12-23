@@ -133,8 +133,8 @@ export function candidateSources(rootId: string, sessionId: string) {
         if (bot && bot !== sessionId)
           rows.push({
             kind: 'insert',
-            title: 'Maka Bot',
-            text: sessionInvocation({ kind: 'agent', title: 'Maka Bot', id: bot, isBot: true }),
+            title: 'Baka',
+            text: sessionInvocation({ kind: 'agent', title: 'Baka', id: bot, isBot: true }),
           });
         for (const { session } of hostSessions(rootId)) {
           if (session.id !== sessionId && session.id !== bot && !session.archived)
@@ -166,7 +166,7 @@ export function candidateSources(rootId: string, sessionId: string) {
             detail: kind === 'agent' ? tr('Chat') : tr('Room'),
           }));
         if (kind === 'agent' && bot && bot !== sessionId && matchesBotMentionQuery(query)) {
-          const title = 'Maka Bot';
+          const title = 'Baka';
           rows.unshift({
             kind: 'insert',
             title,

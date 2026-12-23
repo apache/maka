@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { ErrorBoundary, View, type JSX } from 'nsh';
-import { RegionEmptyError } from '../Feedback';
+import { ErrorBoundary, signal, untracked, View, type JSX, type Signal } from 'nsh';
+import { RegionEmptyError, type RegionFeedbackAction } from '../Feedback';
 import { PaneSkeleton } from '../Loading';
+import { tr } from '../locale';
 import { errorText, renderText, UiError } from '../text';
 import type { Contribution, Plugins } from './registry';
 import type {
@@ -79,12 +80,95 @@ type ViewProps = {
   options?: UiViewRenderOptions<JSX.Element>;
 };
 
-function PluginError(props: { reason: unknown; retry(): void }) {
+export interface PluginErrorEscapeHatch {
+  readonly isRemote?: () => boolean;
+  readonly switchToLocal?: () => void;
+  readonly canOpenSettings?: () => boolean;
+  readonly openSettings?: () => void;
+}
+
+export interface PluginErrorProps {
+  readonly reason: unknown;
+  readonly retry: () => void;
+  readonly isRemote?: boolean | (() => boolean);
+  readonly switchToLocal?: () => void;
+  readonly openSettings?: () => void;
+  readonly compact?: boolean;
+}
+
+// Bootstrap and App are built into separate JS bundles in one QuickJS isolate;
+// share the shell recovery handle via Symbol.for so both local and remote
+// RuntimeView instances expose active escape hatches.
+const RECOVERY_STATE_KEY = Symbol.for('maka.workbench.pluginErrorRecovery');
+
+type GlobalWithRecovery = typeof globalThis & {
+  [RECOVERY_STATE_KEY]?: Signal<PluginErrorEscapeHatch | null>;
+};
+
+function recoverySignal(): Signal<PluginErrorEscapeHatch | null> {
+  const host = globalThis as GlobalWithRecovery;
+  let state = host[RECOVERY_STATE_KEY];
+  if (!state) {
+    state = signal<PluginErrorEscapeHatch | null>(null);
+    host[RECOVERY_STATE_KEY] = state;
+  }
+  return state;
+}
+
+export function registerPluginErrorRecovery(recovery: PluginErrorEscapeHatch): () => void {
+  const state = recoverySignal();
+  state.set(recovery);
+  return () => {
+    if (untracked(state) === recovery) state.set(null);
+  };
+}
+
+export function PluginError(props: PluginErrorProps) {
+  const actions = (): RegionFeedbackAction[] => {
+    const items: RegionFeedbackAction[] = [
+      { label: tr('Retry'), onPress: props.retry, primary: true },
+    ];
+    const remote =
+      typeof props.isRemote === 'function' ? props.isRemote() : Boolean(props.isRemote);
+    if (remote && props.switchToLocal) {
+      items.push({
+        label: tr('Switch to this computer'),
+        onPress: props.switchToLocal,
+      });
+    }
+    if (props.openSettings) {
+      items.push({
+        label: tr('Open settings'),
+        onPress: props.openSettings,
+      });
+    }
+    return items;
+  };
   return (
     <RegionEmptyError
       tone="danger"
+      compact={props.compact}
       title={renderText(errorText(props.reason, 'Could not load this panel.'))}
+      actions={actions()}
+    />
+  );
+}
+
+function ShellPluginError(props: { reason: unknown; retry(): void }) {
+  const recovery = () => recoverySignal()();
+  const openSettings = () => {
+    const active = recovery();
+    if (!active?.openSettings) return undefined;
+    if (active.canOpenSettings && !active.canOpenSettings()) return undefined;
+    return active.openSettings;
+  };
+  return (
+    <PluginError
+      reason={props.reason}
       retry={props.retry}
+      isRemote={() => Boolean(recovery()?.isRemote?.())}
+      switchToLocal={recovery()?.switchToLocal}
+      openSettings={openSettings()}
     />
   );
 }
@@ -100,9 +184,9 @@ function RuntimeView(props: ViewProps) {
     load();
   };
   return (
-    <ErrorBoundary fallback={(reason, reset) => <PluginError reason={reason} retry={reset} />}>
+    <ErrorBoundary fallback={(reason, reset) => <ShellPluginError reason={reason} retry={reset} />}>
       <If when={entry.state().kind === 'failed'}>
-        <PluginError
+        <ShellPluginError
           reason={(() => {
             const state = entry.state();
             return state.kind === 'failed' ? state.reason : '';
@@ -231,7 +315,7 @@ function ContributionView(props: {
   options?: UiViewRenderOptions<JSX.Element>;
 }) {
   return (
-    <ErrorBoundary fallback={(reason, reset) => <PluginError reason={reason} retry={reset} />}>
+    <ErrorBoundary fallback={(reason, reset) => <ShellPluginError reason={reason} retry={reset} />}>
       <Each
         of={(() => {
           const contribution = props.contribution();

@@ -158,7 +158,10 @@ The editor works as code editors do:
   the word under the finger, and handles at the ends of that selection move each end as a finger drags them (the
   text around them still scrolls).
 - **Clipboard.** Copy and cut with no selection take the whole lines of the carets, and those paste back as whole
-  lines above the caret's line.
+  lines above the caret's line. `onPaste` reports every user paste (`{ text, html, files, tooLarge, uris }`, matching
+  [`Input`](./input.md)) before any text is inserted. Set `pasteBehavior="report"` to inspect or rewrite pasted content
+  and insert it yourself with `insert(...)`. On native platforms, local `file:` URLs delivered to `onPaste` gain
+  read-only `fs/promises` access at those exact paths.
 
 `readOnly` keeps the text as it is while it is still selected, searched and copied.
 
@@ -341,13 +344,13 @@ const range = (line: number, start: number, end: number) => ({ start: { line, co
 
 ### Fonts
 
-A decoration's `fontFamily` and `fontSize` set the font of its text, so a Markdown notes app built on `Editor` shows
-inline code and code blocks in a monospaced font and its headings larger. The editor measures the text in that font:
+A decoration's `fontFamily`, `fontSize` and `fontWeight` set the font of its text, so a Markdown notes app built on `Editor` shows
+inline code and code blocks in a monospaced font and its headings larger and bolder. The editor measures the text in that font:
 carets, selections, presses and soft wrap follow it. A row is as tall as its largest text needs, the editor's
 `lineHeight` grown in proportion to the size (a 26 point heading in a 13 point editor with 20 point rows takes a row of
-40), and never shorter than `lineHeight`. Where decorations with fonts overlap, the innermost one's family and size
-win, each on its own (an inner `fontFamily` keeps an outer `fontSize`). Set the font here rather than with `class` or
-`style`, which the editor does not measure. In a terminal the text keeps its Cells.
+40), and never shorter than `lineHeight`. Where decorations with fonts overlap, the innermost one's family, size and weight
+win, each on its own (an inner `fontFamily` keeps an outer `fontSize` and `fontWeight`). Set the font and weight here rather than with `class` or
+`style`, which the editor does not measure (a bold weight in `class` makes proportional glyphs draw wider than their measured advance, shifting carets and selections). In a terminal the text keeps its Cells.
 
 ```tsx
 <Editor
@@ -357,7 +360,7 @@ win, each on its own (an inner `fontFamily` keeps an outer `fontSize`). Set the 
   fontSize={15}
   lineHeight={24}
   decorations={[
-    { range: range(0, 0, 14), fontSize: 22, class: "font-semibold" },
+    { range: range(0, 0, 14), fontSize: 22, fontWeight: 600 },
     { range: range(2, 8, 20), fontFamily: "Menlo", class: "bg-zinc-500/10" },
   ]}
   class="flex-1"
@@ -421,7 +424,7 @@ const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "titl
 A decoration's `label` shows a text in place of its range's: a date written as `⏰ 2026-11-25 09:00` shown as a
 "Tomorrow 09:00" chip, a link's source shown as its title. `labelClass` and `labelStyle` style the label's box (a
 background, rounded corners, padding), which sits in the row centered on the text and as wide as it is laid out. Its
-text is in the font a decoration's `fontFamily` / `fontSize` sets around it (a date in a heading is the heading's size),
+text is in the font a decoration's `fontFamily` / `fontSize` / `fontWeight` sets around it (a date in a heading is the heading's size and weight),
 unless `labelClass` sets another. While
 the editor has the focus and a caret or a selection touches the range (inside it or at either end), the range's text
 shows instead, so the caret moves through it and edits it as any text; when the caret leaves, the label comes back.
@@ -963,6 +966,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `completion` | `.completion(..)` | `boolean` | `false` | The editor asks for suggestions and shows them as a list ([Completion](#completion)). |
 | `completionTriggerCharacters` | `.completion_trigger_characters(..)` | `string[]` | `[]` | What else asks for completions as it is typed. |
 | `inlineCompletionDelay` | `.inline_completion_delay(..)` | `number` | `300` | Milliseconds typing pauses before an inline completion is asked for. |
+| `pasteBehavior` | `.paste_behavior(PasteBehavior::Report)` | `"insert" \| "report"` | `"insert"` | What a paste does: `"insert"` inserts the pasted text after reporting `onPaste`; `"report"` inserts nothing, so the app handles what `onPaste` reports. Images and files are never inserted. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | | The editor's box. |
 
 ## Events
@@ -986,11 +990,14 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | The editor asks for a definition: `{ id, position, offset, range, trigger }` ([Go to definition](#go-to-definition-and-code-actions)). |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | The user asked for code actions: `{ range, position, bounds? }`. |
 | `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | The text scrolled, or it or the viewport changed size: `{ offset, contentSize, size }`, as a `Scroll`'s (`EditorEvent::Scroll(offset, content_size, size)` in Rust). It fires once the editor is laid out and again when one of them changes ([Size and scrolling](#size-and-scrolling)). |
+| `onPaste` | `.on_paste(\|e: &PasteEvent\| ..)` | The user pasted: `{ text, html, files, tooLarge, uris }`, the same payload as [`Input`](./input.md)'s `onPaste` (`files` as `File`s, local files' `file:` URLs). Fires before the `onChange` of any text inserted. |
 
 ## Accessibility
 
 Screen readers call the editor by its `accessibilityLabel`; its focus is a text input's, so the platform's text
-services (input methods, dictation, soft keyboards) work in it.
+services (input methods, dictation, soft keyboards) work in it. The platform also receives the whole document as the
+editor's text value, with the primary selection's range and bounds, so screen readers can read the text and where the
+selection is.
 
 ## Related
 

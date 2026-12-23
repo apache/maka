@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { QuoteRef, UiTarget } from './generated/runtime.js';
+import type { QuoteRef, UiTarget, WorkspacePath } from './generated/runtime.js';
 import type { UiContext, UiHost, UiRuntime } from './workbench.js';
 
 export interface StageOpenOptions {
@@ -40,6 +40,7 @@ export interface StageFileRouteParams {
 
 export interface StageTabMeta {
   readonly title: string;
+  readonly workspaceFile?: { readonly sessionId: string; readonly path: WorkspacePath };
   readonly icon?: string;
   readonly dirty?: boolean;
   readonly badge?: string;
@@ -90,6 +91,7 @@ export interface StageViewProps<Params = unknown, Element = unknown> {
   readonly runtime: UiRuntime<Element>;
   readonly sessionId: string | null;
   readonly workspaceDirectory: () => string | undefined;
+  readonly workspaceAvailable?: () => boolean;
   readonly tabKey: string;
   readonly params: () => Params;
   readonly active: () => boolean;
@@ -101,6 +103,7 @@ export interface StageViewProps<Params = unknown, Element = unknown> {
 export interface StageSearchContext {
   readonly sessionId: string | null;
   readonly workspaceDirectory?: string;
+  readonly workspaceAvailable?: boolean;
 }
 
 export interface UiStageImplementation<Params = unknown, Element = unknown> {

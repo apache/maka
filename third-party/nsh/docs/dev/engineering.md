@@ -196,6 +196,11 @@ This page is loaded on demand, not imported as an agent instruction file.
   The CLI prints through `nsh-cli`'s `ui.rs` (steps, captured tools, `error` reports), xtask through `term.rs`.
 - Dependencies are declared once in the root `Cargo.toml` `[workspace.dependencies]` (the GPUI backend's in `crates/gpui/Cargo.toml`); crates only write `.workspace = true`.
 - Every `unsafe` block has a `// SAFETY:` comment.
+- Thread-locals in the crates an Android app links (nsh-core, nsh-base, nsh-js, nsh-engine, nsh-extra,
+  nsh-platform-android) are declared with `nsh_core::pooled_thread_local!`, not std's `thread_local!`: Android has no
+  native thread-locals for Rust, so each std static takes one of the process's 128 `pthread` keys, and std aborts the
+  app when none is left. The macro is std's elsewhere; on Android its statics share one key (`nsh_core::pooled_tls`).
+  Test code may use std's. Enforced: nsh-core's `pooled_tls` test `android_crates_pool_their_thread_locals`.
 - A crate's integration tests are one test binary (`tests/<name>/main.rs` with a module per area, as
   `nsh-engine/tests/engine/`), never a new `tests/*.rs`: each binary links its own copy of the bundler, QuickJS and
   the core (about 1 GiB of debug objects apiece).
