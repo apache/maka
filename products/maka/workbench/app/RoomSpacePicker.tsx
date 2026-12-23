@@ -43,6 +43,7 @@ import { Checkbox } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import type { SpaceMediaCommand } from '../../../../packages/plugin-sdk/src/rtc.js';
 import type { Host } from './host';
+import { installCommunityRoomPlugin } from './installCommunityRoomPlugin';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
@@ -59,7 +60,6 @@ import {
   decodeBase64Bytes,
   encodeBase64Bytes,
   hasChatSpace,
-  installCommunityRoomPlugin,
   mountSpaceInLayout,
   normalizeRoomLayout,
   switchPrimarySpace,

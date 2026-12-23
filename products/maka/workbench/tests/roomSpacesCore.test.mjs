@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import './settingsTestHost.mjs';
 
+const { installCommunityRoomPlugin } = await import('../app/installCommunityRoomPlugin.ts');
 const {
   CHAT_PACKAGE,
   CHAT_SPACE_ID,
@@ -32,7 +33,6 @@ const {
   encodeBase64Bytes,
   flattenInstalledRoomSpaces,
   hasChatSpace,
-  installCommunityRoomPlugin,
   isChatPrimary,
   isLocalSpaceMessage,
   isRoomModelShareRequest,
