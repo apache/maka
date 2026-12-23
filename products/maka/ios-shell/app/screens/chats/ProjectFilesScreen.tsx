@@ -121,14 +121,8 @@ export function ProjectFilesScreen(props: {
   const dirLoading = signal(false);
   const dirError = signal<string | null>(null);
 
-  const available = computed(
-    () =>
-      canQuote &&
-      props.active() &&
-      current() &&
-      !draft().sending &&
-      !(segment() === 1 && dirError()),
-  );
+  const canSelect = computed(() => canQuote && props.active() && current() && !draft().sending);
+  const available = computed(() => canSelect() && !(segment() === 1 && dirError()));
   const limitReached = () => draft().quotes.length >= quoteLimit;
   const hasFiles = computed(() =>
     segment() === 0
@@ -177,7 +171,7 @@ export function ProjectFilesScreen(props: {
 
   effect(() => {
     segment();
-    available();
+    canSelect();
     cancel();
   });
 
@@ -260,11 +254,10 @@ export function ProjectFilesScreen(props: {
 
   const enterDir = (entry: ReturnType<typeof dirEntries>[number]) => {
     if (stroke.suppressPress() || !props.active()) return;
-    if (editing() && entry.kind !== 'directory') {
-      if (entry.kind === 'file') toggle(entry.displayPath);
-      return;
+    if (entry.kind === 'file') {
+      return editing() ? toggle(entry.displayPath) : quoteFile(entry.displayPath);
     }
-    if (entry.kind !== 'directory') return quoteFile(entry.displayPath);
+    if (entry.kind !== 'directory') return;
     hapticSelection();
     dirStack.update((s) => [...s, currentDir()]);
     currentDir.set(entry.path);
@@ -693,9 +686,9 @@ export function ProjectFilesScreen(props: {
                           divider={index() < dirEntries().length - 1}
                           onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
                           disabled={
-                            editing()
-                              ? isFile() && entry().kind !== 'file'
-                              : isFile() && canQuote && (!available() || limitReached())
+                            isFile() &&
+                            (entry().kind !== 'file' ||
+                              (!editing() && canQuote && (!available() || limitReached())))
                           }
                         />
                       </FileRow>
