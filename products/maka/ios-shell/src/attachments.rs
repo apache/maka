@@ -196,6 +196,42 @@ impl IosAttachments {
         }))
     }
 
+    pub fn copy_png(&self, sys: System, blob: PickedBlob) -> Result<Later<()>, JsError> {
+        if !sys.access.allows_clipboard() {
+            return Err(JsError::access_denied(
+                "Clipboard access is not granted",
+                "clipboard",
+                "",
+            ));
+        }
+        if sys.clipboard_images == Some(false) {
+            return Err(JsError::Error("Clipboard images are unavailable".into())
+                .with_code(nsh_core::element::codes::UNAVAILABLE));
+        }
+        if !blob.as_ref().starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(JsError::Type("Expected a PNG image".into()));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Err(JsError::Error("Copying a PNG requires iOS".into()))
+        }
+
+        #[cfg(target_os = "ios")]
+        Ok(Later::new(async move {
+            use objc2_foundation::{NSData, NSString};
+            use objc2_ui_kit::UIPasteboard;
+
+            nsh_core::element::run_on_main_thread(move || {
+                UIPasteboard::generalPasteboard().setData_forPasteboardType(
+                    &NSData::with_bytes(blob.as_ref()),
+                    &NSString::from_str("public.png"),
+                );
+            })
+            .await
+            .map_err(|err| JsError::Error(err.to_string()))
+        }))
+    }
+
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
         Later::new(media::share(blob.0, name))
     }

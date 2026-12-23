@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import { cleanup, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
@@ -34,10 +34,10 @@ export function ReplyImagePreview(props: {
   zoomSource: string;
   close(): void;
 }) {
-  const image = signal<{ url: string; png: Blob; aspect: number; accessible: string } | null>(null);
+  const image = signal<{ url: string; aspect: number; accessible: string } | null>(null);
   const width = signal(0);
   const zoomed = signal(false);
-  const phase = signal<'loading' | 'ready' | 'copying' | 'sharing' | 'shareFailed'>('loading');
+  const phase = signal<'idle' | 'copying' | 'sharing' | 'shareFailed'>('idle');
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -65,7 +65,7 @@ export function ReplyImagePreview(props: {
       if (!alive) return;
       if (!result) return finish(tr('No text to share.'));
       const { png, width, height, accessible } = result;
-      image.set({ png, url: URL.createObjectURL(png), aspect: height / width, accessible });
+      image.set({ url: URL.createObjectURL(png), aspect: height / width, accessible });
     } catch (error) {
       finish(
         error instanceof ImageTooLarge
@@ -76,14 +76,15 @@ export function ReplyImagePreview(props: {
   };
   void render();
 
-  const ready = () => alive && (phase() === 'ready' || phase() === 'shareFailed');
+  const ready = () =>
+    alive && image() !== null && (phase() === 'idle' || phase() === 'shareFailed');
   const share = async () => {
     const current = image();
     if (!current || !ready()) return;
     phase.set('sharing');
     try {
       await iosAttachments.share(current.url, 'reply.png');
-      if (alive) phase.set('ready');
+      if (alive) phase.set('idle');
     } catch {
       if (alive) phase.set('shareFailed');
     }
@@ -94,9 +95,7 @@ export function ReplyImagePreview(props: {
     if (!current || !ready()) return;
     phase.set('copying');
     try {
-      const bytes = await current.png.arrayBuffer();
-      if (!alive) return;
-      await Clipboard.writeImage('data:image/png;base64,' + Buffer.from(bytes).toString('base64'));
+      await iosAttachments.copyPng(current.url);
       finish(tr('Copied'));
     } catch {
       finish(tr('Could not copy to the clipboard.'));
@@ -156,9 +155,6 @@ export function ReplyImagePreview(props: {
                     width: Math.min(width(), replyImageWidth),
                     height: Math.min(width(), replyImageWidth) * preview().aspect,
                     objectFit: 'contain',
-                  }}
-                  onLoad={() => {
-                    if (phase() === 'loading') phase.set('ready');
                   }}
                   onError={() => finish(tr('Could not load image'))}
                 />
