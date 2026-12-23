@@ -292,7 +292,8 @@ async fn serve_hub_space(
     }
 }
 
-async fn resolve_guest_agent_seat(
+async fn join_guest_agent_seat(
+    instance: &maka_agent_native::room_space::SpaceInstance,
     rooms: &RoomStore,
     peer: &str,
     open: &OpenLane,
@@ -302,13 +303,23 @@ async fn resolve_guest_agent_seat(
         .guest_agent_actor(peer, open.member.as_str(), session_id)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(SpaceSeatDescriptor {
+    let seat = SpaceSeatDescriptor {
         seat_id: format!("{}:{}", principal.member.as_str(), principal.actor.as_str()),
         actor_id: principal.actor.as_str().to_owned(),
         member_id: principal.member.as_str().to_owned(),
         display_name: title,
         kind: "agent".into(),
-    })
+    };
+    instance
+        .ensure_agent_joined(
+            &seat,
+            maka_agent_state::room::core::AgentTarget::Guest {
+                peer: peer.into(),
+                session: session_id.into(),
+            },
+        )
+        .await?;
+    Ok(seat)
 }
 
 async fn handle_guest_agent_observe(
@@ -318,13 +329,10 @@ async fn handle_guest_agent_observe(
     instance: &Arc<maka_agent_native::room_space::SpaceInstance>,
     session_id: &str,
 ) -> Value {
-    let seat = match resolve_guest_agent_seat(rooms, peer, open, session_id).await {
+    let seat = match join_guest_agent_seat(instance, rooms, peer, open, session_id).await {
         Ok(seat) => seat,
         Err(err) => return json!({ "type": "agent_observe_result", "ok": false, "error": err }),
     };
-    if let Err(err) = instance.ensure_seat_joined(&seat).await {
-        return json!({ "type": "agent_observe_result", "ok": false, "error": err });
-    }
     let snapshot = match instance.observe_raw(&seat.seat_id).await {
         Ok(Some(snap)) => snap,
         Ok(None) => {
@@ -360,13 +368,10 @@ async fn handle_guest_agent_act(
     params: Value,
     turn: Option<String>,
 ) -> Value {
-    let seat = match resolve_guest_agent_seat(rooms, peer, open, session_id).await {
+    let seat = match join_guest_agent_seat(instance, rooms, peer, open, session_id).await {
         Ok(seat) => seat,
         Err(err) => return json!({ "type": "agent_act_result", "ok": false, "error": err }),
     };
-    if let Err(err) = instance.ensure_seat_joined(&seat).await {
-        return json!({ "type": "agent_act_result", "ok": false, "error": err });
-    }
     let reply = match instance.act_raw(&seat, None, action, params, turn).await {
         Ok(reply) => reply,
         Err(err) => return json!({ "type": "agent_act_result", "ok": false, "error": err }),

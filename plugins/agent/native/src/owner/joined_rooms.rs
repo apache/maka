@@ -45,6 +45,7 @@ const _: () = assert!(
 use maka_capabilities::call::{Attachments, Scope, immutable_bytes};
 use maka_event_log::{
     StoreError,
+    connection::Query,
     writeback::{Prepared, Statement},
 };
 use serde_json::json;
@@ -186,12 +187,18 @@ pub trait RoomNetwork: std::marker::Send + Sync {
 }
 
 #[derive(Clone)]
-pub struct RoomReceiver(pub(super) Weak<Owner>);
+pub struct RoomReceiver(pub(crate) Weak<Owner>);
+
+#[derive(Clone)]
+pub(crate) enum WakeSource {
+    Chat { member: String, op: Uuid },
+    GuestSpace { member: String },
+    Local,
+}
 
 pub(crate) enum Ingress {
     Wake {
-        member: String,
-        op: Uuid,
+        source: WakeSource,
         origin: MessageOrigin,
     },
     Post {
@@ -202,6 +209,28 @@ pub(crate) enum Ingress {
         attachments: Vec<CrossRootAttachment>,
         bundle: Attachments,
     },
+}
+
+struct GuestSpaceRoom {
+    membership: String,
+    session: String,
+}
+
+impl Query for GuestSpaceRoom {
+    type Output = Option<String>;
+
+    fn execute(self, db: &rusqlite::Connection) -> Result<Self::Output, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(db.query_row(
+            "SELECT r.home_root_id, r.room_id FROM agent_joined_remote_rooms r
+             JOIN agent_joined_room_actors a ON a.join_id=r.join_id
+             WHERE r.membership_id=? AND a.local_session_id=? AND r.state='active' AND r.mode='collaborate'",
+            rusqlite::params![self.membership, self.session],
+            |row| Ok(maka_agent_state::room::guest::room_uri(
+                &row.get::<_, String>(0)?, &row.get::<_, String>(1)?,
+            )),
+        ).optional()?)
+    }
 }
 
 impl RoomReceiver {
@@ -233,7 +262,10 @@ impl RoomReceiver {
         seat: crate::room_space::SpaceSeatDescriptor,
     ) -> Result<crate::room_space::SpaceSeatConnection, String> {
         let owner = self.owner()?;
-        let instance = owner.room_spaces.ensure_instance(room_id, binding).await?;
+        let instance = owner
+            .room_spaces
+            .ensure_instance_monitored(room_id, binding, Some(owner.rooms()?))
+            .await?;
         instance.connect_seat(seat).await
     }
 
@@ -348,6 +380,63 @@ impl RoomReceiver {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn guest_space_wake(
+        &self,
+        id: &str,
+        wake: crate::room_space::SpaceWake,
+    ) -> Result<(), String> {
+        let owner = self.owner()?;
+        let room = owner
+            .store
+            .data_writer()
+            .map_err(|e| e.to_string())?
+            .query(GuestSpaceRoom {
+                membership: id.into(),
+                session: wake.session.clone(),
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Space wake target is not bound to this membership")?;
+        self.wake_space(room, WakeSource::GuestSpace { member: id.into() }, wake)
+            .await
+    }
+
+    pub(crate) async fn wake_space(
+        &self,
+        room_id: String,
+        source: WakeSource,
+        wake: crate::room_space::SpaceWake,
+    ) -> Result<(), String> {
+        let owner = self.owner()?;
+        let args = json!({"roomId": room_id, "spaceId": wake.space_id});
+        let mut message = format!(
+            "Room Space requested your attention. Call RoomSpaceObserve({args}) to read your events and legal actions. Use RoomSpaceAct with the current turn if needed."
+        );
+        if let Some(event) = wake.event {
+            message.push_str(&format!(" Recent event kind (untrusted data) {event:?}."));
+        }
+        let origin = MessageOrigin::RoomSpace {
+            room_id,
+            space_id: wake.space_id,
+            seat_id: wake.seat_id,
+        };
+        let result = owner
+            .native_mutation(
+                "send",
+                json!({"sessionId":wake.session, "message":message, "delivery":"steer"}),
+                Uuid::new_v4(),
+                Attachments::new(),
+                &owner.stop,
+                Some(Ingress::Wake { source, origin }),
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        if result["kind"] != "queued" {
+            return Err(format!("Space wake rejected: {result}"));
+        }
+        Ok(())
+    }
+
     pub async fn wake(
         &self,
         id: &str,
@@ -425,8 +514,10 @@ impl RoomReceiver {
                 Attachments::new(),
                 &owner.stop,
                 Some(Ingress::Wake {
-                    member: id.into(),
-                    op,
+                    source: WakeSource::Chat {
+                        member: id.into(),
+                        op,
+                    },
                     origin,
                 }),
             )
@@ -692,14 +783,15 @@ impl Owner {
                 )
                 .await
             }
-            Ingress::Wake { member, op, origin } => {
+            Ingress::Wake { source, origin } => {
                 let key = self.send_key(operation, &input.session_id);
                 let message = input.message.clone().into();
                 let prepared = self
-                    .prepare_agent_send(
-                        input,
+                    .prepare_room_wake(
+                        &input.session_id,
+                        &input,
                         message,
-                        Some(origin.clone()),
+                        origin,
                         &key,
                         operation,
                         scope,
@@ -711,8 +803,7 @@ impl Owner {
                             .message_writer(scope)?
                             .prepare_result(|_| {
                                 Ok(Enqueue {
-                                    member: member.clone(),
-                                    op: *op,
+                                    source: source.clone(),
                                     statement,
                                     value,
                                 })
@@ -728,8 +819,7 @@ impl Owner {
 }
 
 struct Enqueue {
-    member: String,
-    op: Uuid,
+    source: WakeSource,
     statement: Box<PreparedAgentSend>,
     value: QueuedSend,
 }
@@ -740,12 +830,19 @@ impl Statement for Enqueue {
         self.statement.retain()
     }
     fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<SendResult>, StoreError> {
-        let inserted = db.execute(
-            "INSERT INTO agent_room_guest_wakes(membership_id,op_id,message)
-            SELECT membership_id,?,? FROM agent_joined_chat_rooms WHERE membership_id=? AND local_session_id=? AND state='active' AND mode='collaborate'",
-            rusqlite::params![self.op.to_string(), self.value.message_id, self.member, self.value.session_id],
-        )?;
-        if inserted == 0 {
+        let bound = match &self.source {
+            WakeSource::Local => true,
+            WakeSource::GuestSpace { member } => GuestSpaceRoom {
+                membership: member.clone(),
+                session: self.value.session_id.clone(),
+            }.execute(db)?.is_some(),
+            WakeSource::Chat { member, op } => db.execute(
+                "INSERT INTO agent_room_guest_wakes(membership_id,op_id,message)
+                 SELECT membership_id,?,? FROM agent_joined_chat_rooms WHERE membership_id=? AND local_session_id=? AND state='active' AND mode='collaborate'",
+                rusqlite::params![op.to_string(), self.value.message_id, member, self.value.session_id],
+            )? != 0,
+        };
+        if !bound {
             return Err(StoreError::SessionNotFound);
         }
         let queued = self.statement.execute_for_room(db)?;

@@ -19,7 +19,7 @@
 
 use crate::owner::{
     Owner,
-    joined_rooms::{SpaceBridgeCommand, SpaceBridgeTx},
+    joined_rooms::{RoomReceiver, SpaceBridgeCommand, SpaceBridgeTx, WakeSource},
 };
 use crate::seat::AgentSeat;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -312,7 +312,24 @@ impl Drop for AudienceCounter {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpaceWake {
+    pub space_id: String,
+    pub seat_id: String,
+    pub session: String,
+    pub event: Option<String>,
+}
+
+#[derive(Clone)]
+struct AgentRouteBinding {
+    principal: Principal,
+    target: AgentTarget,
+}
+
 pub struct SpaceInstance {
+    room_id: String,
+    hub: Weak<RoomSpaceHub>,
+    rooms: Option<RoomStore>,
     pub media: Option<maka_room_media::MediaHub>,
     audience: Mutex<Option<u64>>,
     binding: SpaceBinding,
@@ -326,7 +343,7 @@ pub struct SpaceInstance {
     call_lock: AsyncMutex<()>,
     next_sub_id: AtomicU64,
     subscribers: Mutex<Vec<Subscriber>>,
-    seated_ids: Mutex<HashSet<String>>,
+    seats: Mutex<HashMap<String, Option<AgentRouteBinding>>>,
     pending_events: Mutex<HashMap<String, Vec<SeatEvent>>>,
 }
 
@@ -375,6 +392,8 @@ impl SpaceInstance {
         room_id: &str,
         binding: SpaceBinding,
         assets: Arc<ResolvedSpaceAssets>,
+        hub: Weak<RoomSpaceHub>,
+        rooms: Option<RoomStore>,
     ) -> Result<Arc<Self>, String> {
         let vm = Vm::pure(Limits::default()).map_err(|e| format!("space VM failed: {e}"))?;
         let module_name = format!("{}:{}.js", binding.package.as_str(), binding.entry);
@@ -458,7 +477,10 @@ impl SpaceInstance {
             audience: Mutex::new(None),
             next_sub_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
-            seated_ids: Mutex::new(HashSet::new()),
+            room_id: room_id.to_owned(),
+            hub,
+            rooms,
+            seats: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(HashMap::new()),
         }))
     }
@@ -555,7 +577,79 @@ impl SpaceInstance {
         });
     }
 
-    fn fan_out_envelope(&self, envelope: &Value) {
+    async fn fan_out_envelope(&self, envelope: &Value, acting: Option<&str>) {
+        self.publish_updates(envelope);
+        let Some(wake) = envelope
+            .get("wake")
+            .and_then(Value::as_array)
+            .filter(|ids| !ids.is_empty())
+        else {
+            return;
+        };
+        let (Some(rooms), Some(hub)) = (&self.rooms, self.hub.upgrade()) else {
+            return;
+        };
+        let targets = {
+            let seats = self.seats.lock().unwrap();
+            let mut seen = HashSet::new();
+            wake.iter()
+                .filter_map(Value::as_str)
+                .filter(|id| Some(*id) != acting && seen.insert(*id))
+                .filter_map(|id| Some((id, seats.get(id)?.clone()?)))
+                .collect::<Vec<_>>()
+        };
+        futures_util::future::join_all(targets.into_iter().map(|(id, route)| {
+            let hub = &hub;
+            async move {
+                let binding = rooms
+                    .seat_target(
+                        &self.room_id,
+                        &self.binding.id,
+                        &route.principal,
+                        &route.target,
+                    )
+                    .await;
+                match binding {
+                    Ok(current) if current == self.binding && !self.is_retired() => {}
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::warn!(%error, seat = id, "Space wake target unavailable");
+                        return;
+                    }
+                }
+                let event = envelope
+                    .get("events")
+                    .and_then(|events| events.get(id))
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.last())
+                    .and_then(|item| item.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let wake = |session| SpaceWake {
+                    space_id: self.binding.id.as_str().to_owned(),
+                    seat_id: id.to_owned(),
+                    session,
+                    event,
+                };
+                let result = match route.target {
+                    AgentTarget::Local { session } => {
+                        hub.receiver
+                            .wake_space(self.room_id.clone(), WakeSource::Local, wake(session))
+                            .await
+                    }
+                    AgentTarget::Guest { session, .. } => {
+                        hub.wake_guest(route.principal.member.as_str(), wake(session))
+                    }
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error, seat = id, "Space wake delivery failed");
+                }
+            }
+        }))
+        .await;
+    }
+
+    fn publish_updates(&self, envelope: &Value) {
         let mut subs = self.subscribers.lock().unwrap();
         if let Some(snapshots) = envelope.get("snapshots").and_then(Value::as_object) {
             let count = self.audience_count();
@@ -731,22 +825,37 @@ impl SpaceInstance {
     }
 
     pub async fn ensure_seat_joined(&self, seat: &SpaceSeatDescriptor) -> Result<(), String> {
-        let guard = self.call_lock.lock().await;
-        let was_seated = !self.seated_ids.lock().unwrap().insert(seat.seat_id.clone());
-        let envelope = match self
-            .host_call_locked(&guard, "join", json!({ "seat": seat }))
-            .await
-        {
-            Ok(env) => env,
-            Err(err) => {
-                if !was_seated {
-                    self.seated_ids.lock().unwrap().remove(&seat.seat_id);
-                }
-                return Err(err);
-            }
+        self.join_seat(seat, None).await
+    }
+
+    pub async fn ensure_agent_joined(
+        &self,
+        seat: &SpaceSeatDescriptor,
+        target: AgentTarget,
+    ) -> Result<(), String> {
+        let principal = Principal {
+            member: maka_room_runtime::MemberId::new(&seat.member_id)?,
+            actor: maka_room_runtime::ActorId::new(&seat.actor_id)?,
         };
+        self.join_seat(seat, Some(AgentRouteBinding { principal, target }))
+            .await
+    }
+
+    async fn join_seat(
+        &self,
+        seat: &SpaceSeatDescriptor,
+        route: Option<AgentRouteBinding>,
+    ) -> Result<(), String> {
+        let guard = self.call_lock.lock().await;
+        let envelope = self
+            .host_call_locked(&guard, "join", json!({ "seat": seat }))
+            .await?;
+        self.seats
+            .lock()
+            .unwrap()
+            .insert(seat.seat_id.clone(), route);
         drop(guard);
-        self.fan_out_envelope(&envelope);
+        self.fan_out_envelope(&envelope, None).await;
         Ok(())
     }
 
@@ -770,7 +879,7 @@ impl SpaceInstance {
     }
 
     pub fn seated_ids(&self) -> Vec<String> {
-        self.seated_ids.lock().unwrap().iter().cloned().collect()
+        self.seats.lock().unwrap().keys().cloned().collect()
     }
 
     pub async fn act_raw(
@@ -793,7 +902,7 @@ impl SpaceInstance {
                 }),
             )
             .await?;
-        self.fan_out_envelope(&res);
+        self.fan_out_envelope(&res, Some(&seat.seat_id)).await;
         Ok(res.get("reply").cloned().unwrap_or_else(|| {
             json!({
                 "type": "action_result",
@@ -804,7 +913,7 @@ impl SpaceInstance {
     }
 
     pub async fn leave_raw(&self, seat_id: &str) -> Result<(), String> {
-        self.seated_ids.lock().unwrap().remove(seat_id);
+        self.seats.lock().unwrap().remove(seat_id);
         self.pending_events.lock().unwrap().remove(seat_id);
         if self.is_retired() {
             return Ok(());
@@ -812,7 +921,7 @@ impl SpaceInstance {
         let envelope = self
             .host_call("leave", json!({ "seatId": seat_id }))
             .await?;
-        self.fan_out_envelope(&envelope);
+        self.fan_out_envelope(&envelope, None).await;
         Ok(())
     }
 
@@ -824,13 +933,13 @@ impl SpaceInstance {
         if self.is_retired() || self.has_owning_subscriber(seat_id) {
             return Ok(());
         }
-        self.seated_ids.lock().unwrap().remove(seat_id);
+        self.seats.lock().unwrap().remove(seat_id);
         self.pending_events.lock().unwrap().remove(seat_id);
         let envelope = self
             .host_call_locked(&guard, "leave", json!({ "seatId": seat_id }))
             .await?;
         drop(guard);
-        self.fan_out_envelope(&envelope);
+        self.fan_out_envelope(&envelope, None).await;
         Ok(())
     }
 
@@ -843,16 +952,16 @@ impl SpaceInstance {
             return;
         }
         let stale: Vec<String> = {
-            let seated = self.seated_ids.lock().unwrap();
+            let seated = self.seats.lock().unwrap();
             seated
-                .iter()
+                .keys()
                 .filter(|id| !active_seats.contains(*id))
                 .cloned()
                 .collect()
         };
         let mut envelopes = Vec::with_capacity(stale.len());
         for seat_id in stale {
-            self.seated_ids.lock().unwrap().remove(&seat_id);
+            self.seats.lock().unwrap().remove(&seat_id);
             self.pending_events.lock().unwrap().remove(&seat_id);
             if let Ok(envelope) = self
                 .host_call_locked(&guard, "leave", json!({ "seatId": seat_id }))
@@ -863,7 +972,7 @@ impl SpaceInstance {
         }
         drop(guard);
         for envelope in envelopes {
-            self.fan_out_envelope(&envelope);
+            self.fan_out_envelope(&envelope, None).await;
         }
     }
 
@@ -1049,7 +1158,28 @@ impl Drop for BridgeLease<'_> {
 
 type ResolvedCacheKey = (String, String, String);
 
+pub struct GuestWakes {
+    hub: Arc<RoomSpaceHub>,
+    membership: String,
+    pub rx: mpsc::UnboundedReceiver<SpaceWake>,
+}
+
+impl Drop for GuestWakes {
+    fn drop(&mut self) {
+        self.rx.close();
+        let mut guests = self.hub.guest_wakes.lock().unwrap();
+        if guests
+            .get(&self.membership)
+            .is_some_and(|tx| tx.is_closed())
+        {
+            guests.remove(&self.membership);
+        }
+    }
+}
+
 pub struct RoomSpaceHub {
+    receiver: RoomReceiver,
+    guest_wakes: Mutex<HashMap<String, mpsc::UnboundedSender<SpaceWake>>>,
     store: Arc<RootStore>,
     deployment: Uuid,
     override_packages: RwLock<Vec<Package>>,
@@ -1060,7 +1190,17 @@ pub struct RoomSpaceHub {
 
 impl RoomSpaceHub {
     pub fn new(store: Arc<RootStore>, deployment: Uuid) -> Self {
+        Self::with_receiver(store, deployment, RoomReceiver(Weak::new()))
+    }
+
+    pub(crate) fn with_receiver(
+        store: Arc<RootStore>,
+        deployment: Uuid,
+        receiver: RoomReceiver,
+    ) -> Self {
         Self {
+            receiver,
+            guest_wakes: Mutex::new(HashMap::new()),
             store,
             deployment,
             override_packages: RwLock::new(Vec::new()),
@@ -1068,6 +1208,29 @@ impl RoomSpaceHub {
             instances: Mutex::new(HashMap::new()),
             bridges: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn subscribe_wakes(self: &Arc<Self>, membership: &str) -> GuestWakes {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.guest_wakes
+            .lock()
+            .unwrap()
+            .insert(membership.to_owned(), tx);
+        GuestWakes {
+            hub: self.clone(),
+            membership: membership.to_owned(),
+            rx,
+        }
+    }
+
+    fn wake_guest(&self, membership: &str, wake: SpaceWake) -> Result<(), String> {
+        self.guest_wakes
+            .lock()
+            .unwrap()
+            .get(membership)
+            .ok_or("Guest is offline")?
+            .send(wake)
+            .map_err(|e| e.to_string())
     }
 
     pub fn register_package(&self, package: Package) {
@@ -1383,7 +1546,15 @@ impl RoomSpaceHub {
             None
         };
 
-        let started = match SpaceInstance::start(room_id, binding.clone(), assets).await {
+        let started = match SpaceInstance::start(
+            room_id,
+            binding.clone(),
+            assets,
+            Arc::downgrade(self),
+            armed_watcher.as_ref().map(|(rooms, ..)| rooms.clone()),
+        )
+        .await
+        {
             Ok(inst) => inst,
             Err(err) => {
                 self.remove_empty_slot(room_id, binding.id.as_str(), &slot, &guard);
@@ -1559,6 +1730,7 @@ impl CapabilityLease for ScopedSeatLease {
 }
 
 struct HubSeatSession {
+    target: AgentTarget,
     instance: Arc<SpaceInstance>,
     seat: SpaceSeatDescriptor,
 }
@@ -1567,7 +1739,9 @@ impl SeatSession for HubSeatSession {
     type Error = String;
 
     async fn observe(&mut self) -> Result<Observation, Self::Error> {
-        self.instance.ensure_seat_joined(&self.seat).await?;
+        self.instance
+            .ensure_agent_joined(&self.seat, self.target.clone())
+            .await?;
         let snapshot = self
             .instance
             .observe_raw(&self.seat.seat_id)
@@ -1588,7 +1762,9 @@ impl SeatSession for HubSeatSession {
         action: SeatAction,
         turn: Option<String>,
     ) -> Result<ActionResult, Self::Error> {
-        self.instance.ensure_seat_joined(&self.seat).await?;
+        self.instance
+            .ensure_agent_joined(&self.seat, self.target.clone())
+            .await?;
         let reply = self
             .instance
             .act_raw(&self.seat, None, action.name, action.input, turn)
@@ -1607,6 +1783,7 @@ impl SeatSession for HubSeatSession {
 }
 
 struct SingleInstanceAuthority {
+    target: AgentTarget,
     instance: Arc<SpaceInstance>,
     seat: SpaceSeatDescriptor,
 }
@@ -1628,6 +1805,7 @@ impl Authority for SingleInstanceAuthority {
             return Err("Seat access denied".into());
         }
         Ok(HubSeatSession {
+            target: self.target.clone(),
             instance: self.instance.clone(),
             seat: self.seat.clone(),
         })
@@ -1727,16 +1905,18 @@ impl Owner {
             .ensure_instance_monitored(room_id, &binding, Some(rooms.clone()))
             .await?;
         let lease = ScopedSeatLease::new(principal, binding.id.clone());
+        let target = AgentTarget::Local {
+            session: caller_session.to_owned(),
+        };
         let mut authority = SingleInstanceAuthority {
+            target: target.clone(),
             instance,
             seat: seat_desc,
         };
         AgentSeat::open(
             rooms,
             room_id.to_owned(),
-            AgentTarget::Local {
-                session: caller_session.to_owned(),
-            },
+            target,
             lease,
             seat_id,
             &mut authority,
@@ -2254,7 +2434,7 @@ mod tests {
             "#
             .into(),
         };
-        let host = SpaceInstance::start("room", binding, Arc::new(assets))
+        let host = SpaceInstance::start("room", binding, Arc::new(assets), Weak::new(), None)
             .await
             .unwrap();
         let seat = SpaceSeatDescriptor {

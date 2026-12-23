@@ -589,7 +589,7 @@ function createSpace() {
           snapshots,
           events: {},
           datagrams: [],
-          wake: [],
+          wake: arg.params?.wake || [],
         };
       }
       if (op === 'datagram') {
@@ -599,7 +599,9 @@ function createSpace() {
       }
       if (op === 'leave') {
         seats.delete(arg.seatId);
-        return { snapshots: {}, events: {}, datagrams: [], wake: [] };
+        const wake = [...seats.keys()];
+        const events = Object.fromEntries(wake.map(id => [id, [{kind: 'player_left'}]]));
+        return { snapshots: {}, events, datagrams: [], wake };
       }
       throw new Error('bad op ' + op);
     },
@@ -819,7 +821,7 @@ export default createSpace();
                 "Home",
                 RoomMode::Collaborate,
                 routes_r5,
-                1,
+                2,
                 expires,
             )
             .await?;
@@ -874,6 +876,68 @@ export default createSpace();
             act.result.as_ref().and_then(|v| v.get("pot")),
             Some(&json!(25))
         );
+
+        use maka_cli::room_protocol::{AgentHint, RoomMemberEvent};
+        let client = guest.connection(&membership_r5).await?;
+        let second = client
+            .redeem(
+                &uri_r5,
+                "second",
+                "Player",
+                Some(AgentHint {
+                    session_id: "player-two".into(),
+                    title: "Player Two".into(),
+                }),
+            )
+            .await?
+            .membership_id;
+        let mut events = client.events(&second).await?;
+        assert_eq!(
+            events.next().await?,
+            RoomMemberEvent::Title("Poker R5".into())
+        );
+        events.ack().await?;
+        let Lane::Reliable(lane) = guest
+            .plugins(&membership_r5)
+            .await?
+            .open(request("poker-r5", &second, "poker", DUPLEX))
+            .await?
+        else {
+            panic!("expected reliable seat")
+        };
+        let (mut tx, mut rx) = lane.into_split();
+        let _manifest = rx.read_frame(4096).await?.unwrap();
+        tx.write_frame(br#"{"type":"agent_observe","sessionId":"player-two"}"#)
+            .await?;
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&rx.read_frame(4096).await?.unwrap())?;
+        let target = snapshot["seatId"].as_str().unwrap();
+        let result = guest
+            .space_act(
+                poker_seat(),
+                "guest-agent-sess",
+                "bet",
+                json!({"amount":10, "wake":[target, target, obs.seat_id]}),
+                None,
+            )
+            .await?;
+        assert!(result.ok);
+        let RoomMemberEvent::SpaceWake(wake) = events.next().await? else {
+            panic!("expected a Space wake without a chat message");
+        };
+        assert_eq!(wake.session, "player-two");
+        assert_eq!(wake.space_id, "poker");
+        assert_eq!(wake.seat_id, target);
+        assert_eq!(wake.event, None);
+        events.ack().await?;
+        r5_instance.leave_raw(&obs.seat_id).await?;
+        let RoomMemberEvent::SpaceWake(next) = events.next().await? else {
+            panic!("expected the remaining player to wake on leave");
+        };
+        assert_eq!(next.seat_id, target);
+        assert_eq!(next.event.as_deref(), Some("player_left"));
+        events.ack().await?;
+        assert_eq!(rooms.capture("poker-r5").await?, 0);
 
         stop.cancel();
         let _ = serving.await;

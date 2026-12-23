@@ -1733,6 +1733,12 @@ impl Guest {
                 (mut events, event) = &mut next_event => {
                     let event = event?;
                     match event {
+                        RoomMemberEvent::SpaceWake(wake) => {
+                            if let Err(error) = self.receiver()?.guest_space_wake(id, wake).await {
+                                log::warn!("Guest Space wake failed: {error}");
+                            }
+                            events.ack().await?;
+                        }
                         RoomMemberEvent::Wake {
                             op_id,
                             message_id,

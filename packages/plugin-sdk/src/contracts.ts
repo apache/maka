@@ -22588,6 +22588,26 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'room_space',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      spaceId: {
+                        type: 'string',
+                      },
+                      seatId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId', 'spaceId', 'seatId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'automation',
                       },
                       automationId: {
@@ -24924,6 +24944,26 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId', 'author'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_space',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      spaceId: {
+                        type: 'string',
+                      },
+                      seatId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId', 'spaceId', 'seatId'],
                   },
                   {
                     type: 'object',
@@ -33923,6 +33963,26 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'room_space',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      spaceId: {
+                        type: 'string',
+                      },
+                      seatId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId', 'spaceId', 'seatId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'automation',
                       },
                       automationId: {
@@ -35258,6 +35318,26 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId', 'author'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_space',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      spaceId: {
+                        type: 'string',
+                      },
+                      seatId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId', 'spaceId', 'seatId'],
                   },
                   {
                     type: 'object',
@@ -43757,6 +43837,26 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId', 'author'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_space',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      spaceId: {
+                        type: 'string',
+                      },
+                      seatId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId', 'spaceId', 'seatId'],
                   },
                   {
                     type: 'object',
@@ -73082,6 +73182,26 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'room_space',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      spaceId: {
+                        type: 'string',
+                      },
+                      seatId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId', 'spaceId', 'seatId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'automation',
                       },
                       automationId: {
@@ -75521,6 +75641,26 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId', 'author'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_space',
+                      },
+                      roomId: {
+                        type: 'string',
+                      },
+                      spaceId: {
+                        type: 'string',
+                      },
+                      seatId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'roomId', 'spaceId', 'seatId'],
                   },
                   {
                     type: 'object',

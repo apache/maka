@@ -129,6 +129,32 @@ const bob = {
   kind: 'agent',
 };
 
+test('wakeupOn only wakes seats in the emitted event audience', () => {
+  const space = defineSpace({
+    initialState: () => ({}),
+    projectForSeat: () => ({ view: {}, legalActions: [{ action: 'pass' }], turn: '1' }),
+    actions: {
+      pass: {
+        description: 'Pass to Bob',
+        schema: {},
+        handle(_state, _seat, _input, ctx) {
+          ctx.emit('turn_changed', { round: 2 }, [bob.seatId]);
+          ctx.emit('score_changed', { score: 4 });
+        },
+      },
+    },
+    agent: { wakeupOn: ['turn_changed'] },
+  });
+  const call = space.__makaHostCall;
+  call('init', { roomId: 'room', spaceId: 'table' });
+  call('join', { seat: { ...alice, kind: 'agent' } });
+  call('join', { seat: bob });
+  call('join', { seat: { ...bob, seatId: 'seat-carol', actorId: 'carol' } });
+  const result = call('act', { seatId: alice.seatId, action: 'pass' });
+  assert.deepEqual(result.wake, ['seat-bob']);
+  assert.deepEqual(result.events['seat-bob'][0].payload, { round: 2 });
+});
+
 test('projectForSeat isolates private hole cards and never leaks opponent cards', () => {
   const runtime = createPokerSpace().createRuntime({
     roomId: 'room-1',
