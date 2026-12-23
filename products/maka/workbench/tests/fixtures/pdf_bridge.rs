@@ -21,14 +21,17 @@ use std::time::Duration;
 
 use nsh_core::{Command, EventKind, EventPayload, PayloadValue, ViewKind};
 
-pub fn post(app: &mut nsh_testing::Headless, data: serde_json::Value) {
-    let id = app
-        .screen()
+pub fn viewer_id(app: &nsh_testing::Headless) -> nsh_core::NodeId {
+    app.screen()
         .layout_nodes()
         .into_iter()
         .find(|node| node.kind == ViewKind::WebView)
         .unwrap()
-        .id;
+        .id
+}
+
+pub fn post(app: &mut nsh_testing::Headless, data: serde_json::Value) {
+    let id = viewer_id(app);
     app.engine().control().dispatch_event(
         id,
         EventKind::Message,

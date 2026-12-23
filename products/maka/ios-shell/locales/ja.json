@@ -356,6 +356,8 @@
   "Name": "名前",
   "Name this room": "ルーム名を入力",
   "Needs Attention": "要確認",
+  "View request": "リクエストを表示",
+  "Remind me in 10 minutes": "10 分後に再通知",
   "Needs approval": "要承認",
   "Network Proxy": "ネットワークプロキシ",
   "Network: all destinations": "ネットワーク：すべての接続先",

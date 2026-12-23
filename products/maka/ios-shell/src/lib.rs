@@ -27,6 +27,8 @@ mod identity;
 #[cfg(target_os = "ios")]
 mod launch;
 mod media;
+#[cfg(target_os = "ios")]
+mod notification_actions;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
 
@@ -132,6 +134,7 @@ pub fn run() {
                 .expect("iOS Application Support")
                 .join("Maka")
         });
+    notification_actions::install();
     let host = HostChannel::new();
     bridge::refresh::install(host.clone(), support_dir.clone(), runtime.handle().clone());
     nsh_platform_ios::set_components(|components| {

@@ -22,6 +22,7 @@ fn main() {
         let source = "src/attachments/document_scan.m";
         println!("cargo:rerun-if-changed=src/refresh.m");
         println!("cargo:rerun-if-changed=src/catalog_search.m");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=BackgroundTasks");
         println!("cargo:rerun-if-changed={source}");
         println!("cargo:rerun-if-changed=src/live_activity.m");
