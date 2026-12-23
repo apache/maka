@@ -37,20 +37,19 @@ import {
 } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
-import { hasLiquidGlass } from 'nsh/mobile';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
 import { documentCandidate, documentResult, documentRoute } from '../../state/documentPreview';
 import { spacing, type } from '../../theme/tokens';
 import { PreviewSession } from '../../state/previewSession';
-import { ActionButton, Button, glassSurfaceStyle, Icon } from '../../ui';
+import { ActionButton, Button, glassSurfaceStyle, Icon, useLiquidGlass } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 import { ChatSheet } from './ChatSheet';
 import { PreviewImage } from './PreviewImage';
 
 function previewGlass(interactive = false) {
-  if (hasLiquidGlass) return glassSurfaceStyle(22, { interactive });
+  if (useLiquidGlass()) return glassSurfaceStyle(22, { interactive });
   return {
     ...glassSurfaceStyle(22, { interactive }),
     backgroundColor: token('image-viewer-glass'),
@@ -292,7 +291,7 @@ function PreviewBody(
               accessibilityLabel={tr('Retry')}
               onPress={props.preview.retry}
               activeStyle={
-                hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }
+                useLiquidGlass() ? undefined : { backgroundColor: token('image-viewer-pressed') }
               }
               style={{
                 ...previewGlass(true),
@@ -347,7 +346,7 @@ function PreviewBody(
                           }
                           onPress={inputAction(quickLook, file())}
                           activeStyle={
-                            hasLiquidGlass
+                            useLiquidGlass()
                               ? undefined
                               : { backgroundColor: token('image-viewer-pressed') }
                           }
@@ -579,7 +578,9 @@ function PreviewAction(props: {
       disabled={props.disabled}
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      activeStyle={hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }}
+      activeStyle={
+        useLiquidGlass() ? undefined : { backgroundColor: token('image-viewer-pressed') }
+      }
       style={{
         ...previewGlass(true),
         minHeight: spacing.rowMinHeight,
@@ -635,7 +636,9 @@ function PreviewButton(props: { name: 'close' | 'trash'; label: string; onPress:
     <Button
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      activeStyle={hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }}
+      activeStyle={
+        useLiquidGlass() ? undefined : { backgroundColor: token('image-viewer-pressed') }
+      }
       style={{
         ...previewGlass(true),
         width: spacing.rowMinHeight,

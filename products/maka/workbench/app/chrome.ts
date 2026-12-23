@@ -20,11 +20,14 @@
 // The window around the workbench on a graphical desktop: the headers along
 // the top edge are its title bar, and the application menu holds the
 // workbench's commands. Terminals keep their own title and menus.
-import { cleanup, computed, effect, host, platform } from 'nsh';
+import { cleanup, computed, effect, host, platform, windowSize } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
-import { tr } from './locale';
+import { tr, isRtlLayout } from './locale';
+import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 
+export const sidebarShortcut = platform.os === 'macos' ? 'ctrl+cmd+s' : 'ctrl+alt+s';
+export const sidebarRowHeight = () => (windowSize().width < MOBILE_BREAKPOINT ? 44 : 36);
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
 /** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
@@ -48,11 +51,12 @@ export const windowTitleBarHeight = topChromeBar ? TOP_CHROME_HEIGHT : TITLE_BAR
 /** Minimum content size matching desktop-shell's `MIN_SIZE` (narrowest layout the sidebar folds for). */
 export const WINDOW_MIN_SIZE = { width: 640, height: 480 } as const;
 /** How far the desktop's content panel sits from the window's top, right and bottom edges. */
-export const PANEL_INSET = 8;
+export const PANEL_INSET = CARD_GAP;
 /** Default top offset for the floating Toaster, clear of the top chrome bar and panel header/tabs. */
-export const TOASTER_TOP = topChromeBar
-  ? TOP_CHROME_HEIGHT + PANEL_HEADER_HEIGHT + 8
-  : PANEL_INSET + TITLE_BAR_HEIGHT + 8;
+export const TOASTER_TOP =
+  topChromeBar || platform.os === 'web'
+    ? TOP_CHROME_HEIGHT + PANEL_INSET + PANEL_HEADER_HEIGHT + 8
+    : PANEL_INSET + TITLE_BAR_HEIGHT + 8;
 
 /** Titles the window (Mission Control, the Dock's and the Window menu's
  * lists) with `title`, else the app's name. */
@@ -81,7 +85,22 @@ export const topChromeEdgePadding = (controlsInset: number, base = 12) =>
 export const dialogTop = (padding: number) =>
   ownTitleBar ? Math.max(padding, windowTitleBarHeight) : padding;
 /** Top padding for a full-window floating sidebar drawer `WindowDialog`. */
-export const floatingSidebarDialogTop = () => (topChromeBar ? dialogTop(0) : 0);
+export const floatingSidebarDialogTop = () => dialogTop(0);
+
+export const inlineToggleStart = () =>
+  Math.max(16, isRtlLayout() ? controlsRight(true) : controlsLeft(true));
+export function headerInsets(atStart: boolean, atEnd: boolean, left = 16, right = 8) {
+  if (!inlineTitleBar || windowSize().width < MOBILE_BREAKPOINT) return {};
+  // NSH's layout transition interpolates the header frame, not its padding.
+  const toggle = inlineToggleStart() + 36 + 8 - PANEL_INSET;
+  if (isRtlLayout()) {
+    return {
+      marginRight: atStart ? toggle - right : 0,
+      paddingLeft: atEnd ? Math.max(left, controlsLeft(true) - PANEL_INSET) : left,
+    };
+  }
+  return { marginLeft: atStart ? toggle - left : 0 };
+}
 /** Makes a header move the window, as the system's title bar does. */
 export const windowDrag = ownTitleBar ? { windowDrag: true } : undefined;
 /** Whether a pane `Header` renders its own `SidebarToggle` button. */
@@ -307,7 +326,7 @@ export function applicationMenu(actions: MenuActions) {
               ? tr('Collapse session browser')
               : tr('Expand session browser'),
             // macOS's Show Sidebar key (Finder, Mail, Notes).
-            shortcut: mac ? 'ctrl+cmd+s' : undefined,
+            shortcut: mac ? sidebarShortcut : undefined,
             onSelect: actions.toggleSidebar,
           },
           { type: 'separator' },

@@ -35,6 +35,21 @@ export interface SearchHit {
   total: number;
 }
 
+export function chatSearchKeyScope(options: {
+  unobstructed: boolean;
+  covered?: boolean;
+  room?: { pluginSpaceActive: boolean; spacesOpen: boolean };
+  focused: boolean;
+}): 'always' | 'notEditing' | undefined {
+  if (!options.unobstructed || options.covered) return;
+  if (options.room?.pluginSpaceActive || options.room?.spacesOpen) return;
+  return options.focused ? 'always' : 'notEditing';
+}
+
+export function canMoveSearch(total: number) {
+  return total > 1;
+}
+
 export function transcriptInsets(options: {
   safeTop: number;
   contextHeight: number;

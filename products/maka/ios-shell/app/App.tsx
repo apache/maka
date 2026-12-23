@@ -18,8 +18,14 @@
  */
 
 import { startLiveActivityStore } from './state/liveActivity';
-import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
-import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
+import { closeCodeBlock, codeBlockOpen, CodeBlockModal } from './CodeBlockModal';
+import {
+  registerNotificationActions,
+  hasAgentEndpoint,
+  hostQuery,
+  type AgentObservation,
+  type AgentSession,
+} from './bridge';
 import {
   cleanup,
   computed,
@@ -131,7 +137,7 @@ import {
   type SessionLink,
 } from './state/hostPool';
 import { notificationBinding } from './state/notificationPolicy';
-import { startNotifications, viewingSession } from './state/notifications';
+import { requestedReview, startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
@@ -160,9 +166,9 @@ type ChatsRoute =
   | MirrorDetail
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
   | { name: 'sideDraft'; request: SideDraftRequest }
-  | { name: 'files'; item: ScopedSession }
+  | { name: 'files'; item: ScopedSession; fileDragScope: () => string | undefined }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
-type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
+type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'notifications' }
   | { name: 'serverSettings' }
@@ -300,6 +306,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 function MainTabShell() {
   const activeTab = signal(0);
   const runningOpen = signal(false);
+  const choosingLinkHost = signal(0);
   const chatSelection = signal<Selection | null>(null);
   const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
@@ -310,6 +317,26 @@ function MainTabShell() {
   };
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
   const inboxNav = createNavStack<InboxRoute>([{ name: 'list' }]);
+  effect(() => {
+    const review = requestedReview();
+    if (!review) return;
+    requestedReview.set(undefined);
+    untracked(() => {
+      closeCodeBlock();
+      if (isPairingModalOpen()) closeAddComputerFlow();
+      inboxNav.setRoutes([{ name: 'list' }, { name: 'review', ...review }]);
+      selectTab(1);
+    });
+  });
+  effect(() => {
+    const top = inboxNav.routes().at(-1);
+    if (
+      top?.name === 'review' &&
+      top.binding &&
+      notificationBinding(hostById(top.item.rootId)) !== top.binding
+    )
+      inboxNav.remove(top);
+  });
   effect(() => {
     const route =
       activeTab() === 0
@@ -527,6 +554,7 @@ function MainTabShell() {
     const implicit = !link.rootId && hosts.length === 1;
     const selected = signal(implicit ? paired[0]!.rootId : link.rootId);
     if (!selected()) {
+      choosingLinkHost.update((count) => count + 1);
       void AlertDialog.show({
         title: tr('Open Conversation'),
         presentation: 'actionSheet',
@@ -537,11 +565,19 @@ function MainTabShell() {
           })),
           { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
         ],
-      }).then(({ action }) => {
-        if (currentDeepLink() !== link) return;
-        if (action && action !== 'cancel') selected.set(action);
-        else clearDeepLink();
-      }, fail);
+      }).then(
+        ({ action }) => {
+          choosingLinkHost.update((count) => count - 1);
+          if (currentDeepLink() !== link) return;
+          if (action && action !== 'cancel') selected.set(action);
+          else clearDeepLink();
+        },
+        (cause) => {
+          choosingLinkHost.update((count) => count - 1);
+          fail();
+          console.warn('Could not choose a computer', cause);
+        },
+      );
     }
     let openingGeneration: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -731,7 +767,7 @@ function MainTabShell() {
     if (route.name === 'chat') {
       return (
         <ChatScreen
-          covered={runningOpen()}
+          covered={runningOpen() || Boolean(choosingLinkHost())}
           item={route.item}
           backToChat={chatsNav.routes().indexOf(route) > 1}
           mainChat={route.main}
@@ -739,6 +775,7 @@ function MainTabShell() {
           onBack={() => chatsNav.pop()}
           active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+          onBotRestarted={(item) => chatsNav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent')
@@ -753,13 +790,16 @@ function MainTabShell() {
           onOpenSideQuestion={(main, session, zoomSource) =>
             chatsNav.push(wireSide(main, session, zoomSource))
           }
-          onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
+          onOpenProjectFiles={(item, fileDragScope) =>
+            chatsNav.push({ name: 'files', item, fileDragScope })
+          }
         />
       );
     }
     if (route.name === 'files') {
       return (
         <ProjectFilesScreen
+          fileDragScope={route.fileDragScope}
           item={route.item}
           onBack={() => chatsNav.pop()}
           onOpenDiff={(file, zoomSource) =>
@@ -786,6 +826,9 @@ function MainTabShell() {
     return (
       <ChatListScreen
         active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+        shortcutsActive={() =>
+          !isPairingModalOpen() && !runningOpen() && !choosingLinkHost() && !codeBlockOpen()
+        }
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
         onOpenJoinedRoom={(room) => chatsNav.push({ name: 'joinedRoom', room })}
@@ -1343,6 +1386,11 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  effect(() => {
+    void registerNotificationActions(tr('View request'), tr('Remind me in 10 minutes')).catch(
+      (cause) => console.warn('iOS notifications', cause),
+    );
+  });
   startLiveActivityStore();
   startNotifications();
 

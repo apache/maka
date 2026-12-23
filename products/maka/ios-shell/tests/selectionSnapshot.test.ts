@@ -30,16 +30,38 @@ test('evicted, ineligible and changed selections are removed without replacing s
     ['b', b],
     ['c', c],
   ]);
+  const rows = [
+    { id: 'new', text: 'other' },
+    { id: 'b', text: 'updated' },
+    { id: 'a', text: 'one' },
+  ];
   const retained = retainAvailable(
     picked,
-    [
-      { id: 'a', text: 'one' },
-      { id: 'b', text: 'updated' },
-      { id: 'new', text: 'other' },
-    ],
+    (key) => rows.find((row) => row.id === key),
     (old, current) => old.text === current.text,
   );
   assert.deepEqual([...retained.keys()], ['a']);
   assert.equal(retained.get('a'), a);
   assert.equal(picked.size, 3);
+});
+
+test('selection follows IDs when inserting or reordering rows, but not lost eligibility', () => {
+  const a = { id: 'a', quotable: true };
+  const b = { id: 'b', quotable: true };
+  const picked = new Map([
+    ['b', b],
+    ['a', a],
+  ]);
+  const current = new Map([
+    ['a', { ...a }],
+    ['c', { id: 'c', quotable: true }],
+    ['b', { ...b, quotable: false }],
+  ]);
+  const retained = retainAvailable(
+    picked,
+    (id) => current.get(id),
+    (old, next) => !old.quotable || next.quotable,
+  );
+  assert.deepEqual([...retained.keys()], ['a']);
+  assert.equal(retained.get('a'), a);
 });
