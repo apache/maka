@@ -90,6 +90,15 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     openLink: resources.openLink,
     attachOpener: resources.attachOpener,
   };
+  const renderStage = () => (
+    <HostProvider value={host}>
+      <ResourcePane
+        resources={resources}
+        docked={input()?.docked ?? true}
+        fileDropTarget={(sessionId) => input()?.fileDropTarget?.(sessionId) ?? null}
+      />
+    </HostProvider>
+  );
   return {
     exports: {
       workspace: {
@@ -106,7 +115,13 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   of={resources.shown() && resources.scope() !== null ? [resources.instance()] : []}
                   key={(instance) => instance}
                 >
-                  {() => <ResourcePane resources={resources} docked={next.docked} />}
+                  {() => (
+                    <ResourcePane
+                      resources={resources}
+                      docked={next.docked}
+                      fileDropTarget={next.fileDropTarget}
+                    />
+                  )}
                 </Each>
               </HostProvider>
             );
@@ -135,38 +150,10 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
           );
         },
       },
-      terminals: {
-        kind: 'stage',
-        render: () => (
-          <HostProvider value={host}>
-            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
-          </HostProvider>
-        ),
-      },
-      'agent-terminals': {
-        kind: 'stage',
-        render: () => (
-          <HostProvider value={host}>
-            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
-          </HostProvider>
-        ),
-      },
-      changes: {
-        kind: 'stage',
-        render: () => (
-          <HostProvider value={host}>
-            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
-          </HostProvider>
-        ),
-      },
-      files: {
-        kind: 'stage',
-        render: () => (
-          <HostProvider value={host}>
-            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
-          </HostProvider>
-        ),
-      },
+      terminals: { kind: 'stage', render: renderStage },
+      'agent-terminals': { kind: 'stage', render: renderStage },
+      changes: { kind: 'stage', render: renderStage },
+      files: { kind: 'stage', render: renderStage },
       'show-changes': {
         kind: 'command',
         enabled(cmdCtx: UiCommandContext) {

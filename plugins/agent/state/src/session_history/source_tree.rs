@@ -35,8 +35,8 @@ use maka_agent_facts::{
 #[cfg(test)]
 pub(crate) use queries::{
     BOT_RUN_SLEPT_INDEXED_SQL, BOT_RUN_SLEPT_LEGACY_SQL, BOT_TURN_ASSISTANT_PHASE_SQL,
-    COMPLETED_WORK_AGGREGATE_SQL, FINAL_ATTEMPT_AT_SQL, LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL,
-    LIVE_POSITIONS_CHAT_SQL, TERMINATED_AT_SQL, TRANSCRIPT_CELL_SQL,
+    COMPLETED_WORK_AGGREGATE_SQL, FINAL_ATTEMPT_AT_SQL, ROOM_USER_SQL, TERMINATED_AT_SQL,
+    TRANSCRIPT_CELL_SQL, live_positions_sql, unsealed_room_runs_sql,
 };
 use queries::{HasRunToolUpdate, Latest, LivePositions, LiveToolPositions, RequestAt};
 use rusqlite::{OptionalExtension, params};
@@ -75,7 +75,7 @@ pub enum TranscriptFilter {
     BotChat { send_user_turns: Arc<[String]> },
 }
 #[derive(Clone)]
-enum PositionFilter {
+pub(crate) enum PositionFilter {
     All,
     Transcript {
         run: Option<RunRows>,

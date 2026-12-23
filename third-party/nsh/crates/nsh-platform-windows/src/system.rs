@@ -418,11 +418,11 @@ pub(crate) fn lifecycle_changed(surface: &Surface) {
 /// minimized, not cloaked on another virtual desktop) and the session/display
 /// can be seen.
 pub(crate) fn is_shown(surface: &Surface) -> bool {
-    let hwnd = surface.hwnd();
+    let hwnd = surface.display_hwnd();
     if hwnd.is_invalid() {
         return false;
     }
-    let shown = window_shown(hwnd)
+    let shown = (surface.placed() && window_shown(hwnd))
         || crate::app_window::hwnds(surface)
             .into_iter()
             .any(window_shown);

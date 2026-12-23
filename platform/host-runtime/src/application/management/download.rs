@@ -22,7 +22,7 @@
 use super::*;
 use maka_plugin_core::deployment::management::PackageUrlInstall;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::error::Error as _;
 use tokio_util::sync::CancellationToken;
 
 fn url(value: &str) -> Result<reqwest::Url> {
@@ -37,8 +37,19 @@ fn url(value: &str) -> Result<reqwest::Url> {
     }
     Ok(url)
 }
-/// Complete download for an explicitly requested bundle. Uses the operator's
-/// HTTP(S)/ALL_PROXY and NO_PROXY environment, like native CLI package fetching.
+
+fn download_error(context: &str, error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut message = format!("{context}: {error}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
 pub async fn download_bundle(
     address: &str,
     digest: Option<&str>,
@@ -50,8 +61,10 @@ pub async fn download_bundle(
     }) {
         return Err("bundle SHA-256 must contain 64 hexadecimal characters".into());
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
+    let client = maka_network::Policy::from_environment_and_system()
+        .await
+        .map_err(|error| format!("package proxy configuration failed: {error}"))?
+        .client_builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt
                 .previous()
@@ -70,15 +83,17 @@ pub async fn download_bundle(
             }
         }))
         .build()
-        .map_err(|_| "package HTTP client unavailable")?;
+        .map_err(|error| download_error("package HTTP client unavailable", error))?;
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err("package download cancelled".into()),
         result = async {
-            let mut response = client.get(address).send().await.map_err(|_| "package download failed")?;
+            let mut response = client.get(address).send().await
+                .map_err(|error| download_error("package download failed", error))?;
             if !response.status().is_success() { return Err(format!("package server returned HTTP {}", response.status().as_u16())); }
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| "package download interrupted")? {
+            while let Some(chunk) = response.chunk().await
+                .map_err(|error| download_error("package download interrupted", error))? {
                 bytes.try_reserve(chunk.len()).map_err(|_| "package download allocation failed")?;
                 bytes.extend_from_slice(&chunk);
             }

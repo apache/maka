@@ -54,6 +54,7 @@ import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageS
 import { createMessageSelection } from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
 import { quickQaSelection } from './quickQaSelection';
+import { RoomAvatar } from './RoomAvatar';
 import { RoomDeliveryStrip, roomAuthorName } from './RoomPanels';
 import {
   defaultDoubleClickReaction,
@@ -68,8 +69,6 @@ import {
   formatRoomPreviewText,
   isOwnRoomMessage,
   roomAuthorMember,
-  roomAvatarColor,
-  roomAvatarInitial,
   roomInlineSegments,
 } from './roomMessage';
 import { createJumpHighlightValue, runJumpHighlight, useLiveMessageStyle } from './roomMotion';
@@ -80,6 +79,7 @@ import {
   captionTextStyle,
   controlFocusStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   inputTextStyle,
   isTouchIdiom,
@@ -89,7 +89,6 @@ import {
   radius,
   raisedShadow,
   readingTextStyle,
-  sheetStyle,
   stateLayer,
   textTooltip,
   fontSizes,
@@ -116,6 +115,7 @@ export function RoomMessageRow(props: {
   inspecting(): string | null;
   repliedMessage(): AgentRoomMessage | undefined;
   name(id: string): string;
+  avatarId?(id: string): string | undefined;
   burstFor(emoji: string): number;
   onBurstDone?(emoji: string): void;
   onRowLayout?(messageId: string, y: number): void;
@@ -196,8 +196,9 @@ export function RoomMessageRow(props: {
   );
   const authorId = () => roomAuthorMember(props.message(), Boolean(props.guest));
   const authorName = () => roomAuthorName(props.message(), props.name, Boolean(props.guest));
-  const reactionName = (key: string) =>
-    props.name(key.replace(/^(guest_agent|guest_human):/, '$1_'));
+  const normalizeReactionKey = (key: string) => key.replace(/^(guest_agent|guest_human):/, '$1_');
+  const reactionName = (key: string) => props.name(normalizeReactionKey(key));
+  const reactionAvatarId = (key: string) => props.avatarId?.(normalizeReactionKey(key));
   const openAuthor = () => {
     const id = authorId();
     if (id) props.onOpenAgent(id);
@@ -269,6 +270,7 @@ export function RoomMessageRow(props: {
     <ContextMenu
       offset={4}
       margin={8}
+      {...dropdownMotionProps()}
       popupStyle={floatingStyle()}
       disabled={props.sending}
       onOpenChange={({ open }) => selection.holdForMenu(open)}
@@ -651,6 +653,7 @@ export function RoomMessageRow(props: {
           <ContextMenu
             offset={4}
             margin={8}
+            {...dropdownMotionProps()}
             popupStyle={floatingStyle()}
             disabled={props.sending || props.isEditing()}
             onOpenChange={({ open }) => selection.holdForMenu(open)}
@@ -723,29 +726,28 @@ export function RoomMessageRow(props: {
                           disabled={!authorId()}
                           onPress={openAuthor}
                           style={{
-                            width: 30,
-                            height: 30,
                             borderRadius: 15,
-                            backgroundColor: roomAvatarColor(authorId() ?? authorName()),
-                            borderWidth: isInspected() ? 2 : 0,
-                            borderColor: isInspected() ? C.accent : 'transparent',
-                            alignItems: 'center',
-                            justifyContent: 'center',
+                            overflow: 'hidden',
                             marginTop: 1,
                           }}
                           hoverStyle={{ opacity: 0.9 }}
                           activeStyle={{ opacity: 0.78 }}
                           focusStyle={controlFocusStyle()}
                         >
-                          <Text
-                            style={{
-                              fontSize: fontSizes.small,
-                              fontWeight: fontWeights.medium,
-                              color: '#FFFFFF',
+                          <RoomAvatar
+                            id={() => authorId() ?? authorName()}
+                            name={authorName}
+                            size={30}
+                            fontSize={fontSizes.small}
+                            fontWeight={fontWeights.medium}
+                            borderWidth={isInspected() ? 2 : 0}
+                            borderColor={isInspected() ? C.accent : 'transparent'}
+                            sessionId={props.sessionId}
+                            avatarId={() => {
+                              const id = authorId();
+                              return id ? props.avatarId?.(id) : undefined;
                             }}
-                          >
-                            {roomAvatarInitial(authorName())}
-                          </Text>
+                          />
                         </Button>
                       </If>
 
@@ -776,6 +778,28 @@ export function RoomMessageRow(props: {
                                 {authorName()}
                               </Text>
                             </Button>
+                            <If when={!isHuman()}>
+                              <View
+                                style={{
+                                  paddingHorizontal: 5,
+                                  paddingVertical: 1,
+                                  borderRadius: radius(4),
+                                  backgroundColor: C.surface,
+                                  borderWidth: lineWidth(),
+                                  borderColor: C.lineSoft,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: fontSizes.caption,
+                                    fontWeight: fontWeights.medium,
+                                    color: C.secondary,
+                                  }}
+                                >
+                                  {tr('Agent')}
+                                </Text>
+                              </View>
+                            </If>
                             <Text
                               tooltip={textTooltip(() => messageDateTime(props.message().at))}
                               style={{ fontSize: fontSizes.caption, color: C.muted }}
@@ -802,6 +826,7 @@ export function RoomMessageRow(props: {
                             <Menu
                               offset={4}
                               margin={8}
+                              {...dropdownMotionProps()}
                               popupStyle={floatingStyle()}
                               trigger={
                                 <Button
@@ -845,6 +870,8 @@ export function RoomMessageRow(props: {
 
                         <If when={!props.guest && !isDeleted()}>
                           <RoomReactionStrip
+                            sessionId={props.sessionId}
+                            avatarId={props.avatarId ? reactionAvatarId : undefined}
                             reactions={() => props.message().reactions ?? []}
                             burstFor={props.burstFor}
                             onBurstDone={props.onBurstDone}
@@ -897,19 +924,24 @@ export function RoomMessageRow(props: {
                               ? 16
                               : 4
                             : 15,
-                          paddingVertical: props.isEditing() ? 12 : 10,
+                          paddingVertical: props.isEditing() ? 12 : 9,
                           ...(platform.idiom === 'terminal'
-                            ? { borderRadius: radius(18), ...raisedShadow() }
-                            : sheetStyle(18, true)),
+                            ? { borderRadius: radius(12) }
+                            : {
+                                borderRadius: radius(12),
+                                borderWidth: lineWidth(),
+                                borderColor: C.lineSoft,
+                                ...raisedShadow(),
+                              }),
                           ...(props.isEditing() && !isDeleted()
                             ? { borderWidth: lineWidth(), borderColor: C.accent }
                             : {}),
-                          borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
+                          borderTopRightRadius: props.isContinuation() ? radius(6) : radius(12),
                           backgroundColor: isDeleted()
                             ? C.surface
                             : platform.idiom === 'terminal'
                               ? C.card
-                              : C.sheet,
+                              : C.surface,
                           gap: 6,
                         }}
                       >
@@ -957,6 +989,7 @@ export function RoomMessageRow(props: {
                             <Menu
                               offset={4}
                               margin={8}
+                              {...dropdownMotionProps()}
                               popupStyle={floatingStyle()}
                               trigger={
                                 <Button
@@ -987,6 +1020,8 @@ export function RoomMessageRow(props: {
 
                     <If when={!props.guest && !isDeleted()}>
                       <RoomReactionStrip
+                        sessionId={props.sessionId}
+                        avatarId={props.avatarId ? reactionAvatarId : undefined}
                         reactions={() => props.message().reactions ?? []}
                         burstFor={props.burstFor}
                         onBurstDone={props.onBurstDone}

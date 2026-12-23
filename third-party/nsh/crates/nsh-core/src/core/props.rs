@@ -2184,6 +2184,10 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::PointerLock(locked) => {
+                self.commands
+                    .push((id, crate::Command::SetPointerLock(locked)));
+            }
             Prop::KeyCapture(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.key_capture != value {

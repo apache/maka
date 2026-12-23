@@ -50,6 +50,7 @@ pub(in crate::session_history) mod navigation;
 pub use archive::ExportedSnapshot;
 pub use imported::{IMPORT_TAPE_MAGIC, ImportedCaptureRequest, ImportedSessions};
 pub(crate) use imported::{ImportedSessionIds, LatestImportedSessionsBySource};
+pub(crate) use install::project_discovery;
 pub use install::{AdoptSnapshot, Adoption};
 pub(crate) use navigation::{IndexedRead, IndexedReadError, run_with_snapshot_rebuild};
 mod positions;

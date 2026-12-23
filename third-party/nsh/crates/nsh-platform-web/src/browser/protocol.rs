@@ -143,6 +143,8 @@ pub(crate) fn decode_command<'js>(name: &str, arg: Value<'js>) -> compat::Result
     Ok(Some(match name {
         "focus" => Command::Focus,
         "blur" => Command::Blur,
+        "requestPointerLock" => Command::SetPointerLock(true),
+        "exitPointerLock" => Command::SetPointerLock(false),
         "clearSelection" => Command::ClearSelection,
         "selectAll" => Command::SelectAll,
         "reload" => Command::Reload,
