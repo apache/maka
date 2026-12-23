@@ -29,8 +29,8 @@ pub(in crate::maka_server) fn whoami(
 ) -> DbResult<(CallerRole, Option<ServerPeerId>, Option<String>)> {
     match authenticate(db, token)? {
         Principal::Admin => Ok((CallerRole::Admin, None, None)),
-        Principal::Host => Err(Error::Forbidden),
-        Principal::Device(role) => {
+        Principal::Host(_) => Err(Error::Forbidden),
+        Principal::Device(role, _) => {
             let (peer, display_name) = db.query_row(
                 "SELECT peer_id, display_name FROM devices WHERE token_hash = ?1",
                 [token.bytes()],
@@ -52,8 +52,8 @@ pub(in crate::maka_server) fn authorize(
 ) -> DbResult<(WebPrincipal, bool)> {
     let principal = match authenticate(db, token)? {
         Principal::Admin => WebPrincipal::Admin,
-        Principal::Host => return Err(Error::Forbidden),
-        Principal::Device(_) => WebPrincipal::Device {
+        Principal::Host(_) => return Err(Error::Forbidden),
+        Principal::Device(..) => WebPrincipal::Device {
             peer_id: db.query_row(
                 "SELECT peer_id FROM devices WHERE token_hash = ?1",
                 [token.bytes()],

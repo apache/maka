@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, signal, Text, View, windowSize, type JSX } from 'nsh';
+import { cleanup, effect, reduceMotion, signal, Text, View, windowSize, type JSX } from 'nsh';
 import { Input } from 'nsh/base';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
@@ -29,6 +29,7 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import {
+  animateDisclosure,
   Button,
   bodyTextStyle,
   C,
@@ -36,6 +37,7 @@ import {
   controlStyle,
   floatingElevation,
   lineWidth,
+  motion,
   PILL,
   quietActiveStyle,
   quietHoverStyle,
@@ -154,6 +156,7 @@ export function StageFloatingComposer(props: {
             minimized() ? tr('Expand conversation') : tr('Collapse conversation'),
           )}
           onPress={() => {
+            animateDisclosure();
             if (expanded()) expanded.set(false);
             else minimized.set(!minimized());
           }}
@@ -173,6 +176,7 @@ export function StageFloatingComposer(props: {
         <Button
           accessibilityLabel={expanded() ? tr('Collapse conversation') : tr('Expand conversation')}
           onPress={() => {
+            animateDisclosure();
             minimized.set(false);
             expanded.set(!expanded());
           }}
@@ -210,7 +214,16 @@ export function StageFloatingComposer(props: {
           >
             {props.title() || tr('Untitled conversation')}
           </Text>
-          <Icon name={expanded() ? 'down' : 'up'} size={12} color={C.muted} />
+          <View
+            style={{
+              rotate: expanded() ? '180deg' : '0deg',
+              ...(reduceMotion()
+                ? {}
+                : { transition: `transform ${motion.collapse}ms ${motion.ease}` }),
+            }}
+          >
+            <Icon name="up" size={12} color={C.muted} />
+          </View>
         </Button>
 
         <Button

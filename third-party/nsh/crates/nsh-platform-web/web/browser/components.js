@@ -17,6 +17,12 @@ export function createComponents(invoke, values, reactive, dom) {
     const state = { node, props, owner, renders: new Map(), lazy: reactive.signal(false) };
     states.set(node, state);
     if (spec.events.length || spec.lazy || spec.props.some(p => p.kind === "renderer")) invoke(305, [node, "onNativeEvent", true]);
+    // The core's presence record (`Scope::has_listeners`) must see TSX
+    // handlers too, as the native JS host reports them.
+    if (spec.events.some(name => handler(name) in props)) {
+      invoke(316, [node, true]);
+      reactive.cleanup(() => invoke(316, [node, false]));
+    }
     const disposeRender = entry => { invoke(306, [node, entry.holder]); entry.dispose(); };
     reactive.cleanup(() => { for (const entries of state.renders.values()) for (const entry of entries.values()) disposeRender(entry); state.renders.clear(); });
     let anchor = null;

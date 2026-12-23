@@ -1,6 +1,24 @@
 use super::run;
 
 #[test]
+fn buffer_utf16be_labels_use_big_endian_code_units() {
+    let out = run(r#"
+        import { Buffer } from 'buffer';
+        globalThis.out = ['utf16be', 'UTF-16BE'].map(label => {
+            const text = 'A中🌍';
+            const bytes = Buffer.from(text, label);
+            const target = Buffer.alloc(10, 'A', label);
+            const written = target.write(text, 1, 8, label);
+            return [Buffer.isEncoding(label), Buffer.byteLength(text, label),
+                bytes.toString('hex'), written, target.toString(label, 1, 9),
+                Buffer.from('utf16be').toString()];
+        });
+    "#);
+    let expected = r#"[true,8,"00414e2dd83cdf0d",8,"A中🌍","utf16be"]"#;
+    assert_eq!(out, format!("[{expected},{expected}]"));
+}
+
+#[test]
 fn buffers_round_trip_cjk_and_binary_without_losing_zero_bytes() {
     let out = run(r#"
         import { Buffer } from 'buffer';

@@ -949,6 +949,7 @@ impl Nav {
                 pointer_events,
                 ..
             } => {
+                crate::native::detach_plugins_in_subtree(surface, &view);
                 view.unparent();
                 view.state_mut().props_mut().pointer_events = pointer_events;
                 view.state_mut().modal_exiting = false;
@@ -1347,6 +1348,7 @@ impl Nav {
         set_fade(&view, 1.0);
         if live_fade {
             view.state_mut().modal_exiting = true;
+            crate::native::detach_plugins_in_subtree(surface, &view);
             // It has left the input scope, even while AppKit composites
             // its glass and backdrop. Restore this prop if it is reused.
             let pointer_events = std::mem::replace(
@@ -1573,7 +1575,7 @@ pub(crate) fn focus_scope_of(
 /// Whether `view` is in the focus scope of the window it is in.
 pub(crate) fn in_focus_scope(surface: &Surface, view: &NSView) -> bool {
     view.window()
-        .is_some_and(|window| view.isDescendantOf(&focus_scope_of(surface, &window)))
+        .is_some_and(|window| crate::view::is_descendant(view, &focus_scope_of(surface, &window)))
 }
 
 /// Goes back (the newest modal, the innermost stack or the app's

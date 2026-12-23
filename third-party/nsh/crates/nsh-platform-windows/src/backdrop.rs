@@ -13,21 +13,31 @@
 
 use std::cell::RefCell;
 
+use nsh_core::{CornerRadii, Points};
 use windows::{
+    Graphics::{IGeometrySource2D, IGeometrySource2D_Impl},
     System::DispatcherQueueController,
     UI::Composition::{
-        CompositionBackdropBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
+        CompositionBackdropBrush, CompositionGeometricClip, CompositionPath,
+        CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
         Desktop::DesktopWindowTarget, InsetClip, SpriteVisual,
     },
     Win32::{
         Foundation::HWND,
-        Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute},
+        Graphics::{
+            Direct2D::{
+                D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1CreateFactory, ID2D1Factory, ID2D1Geometry,
+            },
+            Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute},
+        },
         System::WinRT::{
-            Composition::ICompositorDesktopInterop, CreateDispatcherQueueController,
-            DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
+            Composition::ICompositorDesktopInterop,
+            CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+            Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl},
         },
     },
-    core::{BOOL, Interface, Result},
+    core::{BOOL, Interface, Ref, Result, implement},
 };
 use windows_numerics::{Matrix4x4, Vector2};
 
@@ -91,6 +101,36 @@ pub(crate) struct Backdrops {
     sprites: Vec<Sprite>,
 }
 
+/// Composition can request its own factory. Only pass the shape across
+/// threads, never the render thread's single-threaded Direct2D objects.
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct Outline {
+    size: (i32, i32),
+    radii: CornerRadii,
+}
+
+impl IGeometrySource2D_Impl for Outline_Impl {}
+
+impl IGeometrySource2DInterop_Impl for Outline_Impl {
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
+        // SAFETY: a new factory with default options.
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)? };
+        self.geometry(&factory)
+    }
+
+    fn TryGetGeometryUsingFactory(&self, factory: Ref<'_, ID2D1Factory>) -> Result<ID2D1Geometry> {
+        self.geometry(factory.ok()?)
+    }
+}
+
+impl Outline {
+    fn geometry(&self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
+        let rect = crate::geom::rect(0.0, 0.0, self.size.0 as f32, self.size.1 as f32);
+        crate::decor::rounded_path(factory, rect, self.radii)
+    }
+}
+
 /// One view's blur: an outer visual clipped to what the view's ancestors
 /// leave visible, holding the brush's sprite with the view's transform and
 /// rounded corners.
@@ -98,9 +138,37 @@ struct Sprite {
     outer: ContainerVisual,
     clip: InsetClip,
     sprite: SpriteVisual,
+    mask: CompositionGeometricClip,
     corners: CompositionRoundedRectangleGeometry,
     /// What was applied last.
     applied: Option<Placement>,
+}
+
+impl Sprite {
+    /// Moving a view keeps its geometry. Only a new outline needs a path.
+    fn update_clip(&self, compositor: &Compositor, p: &Placement, size: Vector2) -> Result<()> {
+        if self.applied.is_some_and(|old| {
+            old.size == p.size && old.radii == p.radii && old.continuous == p.continuous
+        }) {
+            return Ok(());
+        }
+        let radii = CornerRadii {
+            continuous: p.continuous,
+            ..CornerRadii::circular(p.radii.map(Points).into())
+        };
+        if let Some(r) = crate::decor::uniform_radius(radii) {
+            self.corners.SetSize(size)?;
+            self.corners.SetCornerRadius(Vector2 { X: r, Y: r })?;
+            return self.mask.SetGeometry(&self.corners);
+        }
+        let source: IGeometrySource2D = Outline {
+            size: p.size,
+            radii,
+        }
+        .into();
+        let path = compositor.CreatePathGeometryWithPath(&CompositionPath::Create(&source)?)?;
+        self.mask.SetGeometry(&path)
+    }
 }
 
 impl Backdrops {
@@ -154,13 +222,15 @@ impl Backdrops {
             let sprite = c.CreateSpriteVisual()?;
             sprite.SetBrush(&self.brush)?;
             let corners = c.CreateRoundedRectangleGeometry()?;
-            sprite.SetClip(&c.CreateGeometricClipWithGeometry(&corners)?)?;
+            let mask = c.CreateGeometricClip()?;
+            sprite.SetClip(&mask)?;
             outer.Children()?.InsertAtTop(&sprite)?;
             self.root.Children()?.InsertAtTop(&outer)?;
             self.sprites.push(Sprite {
                 outer,
                 clip,
                 sprite,
+                mask,
                 corners,
                 applied: None,
             });
@@ -169,7 +239,7 @@ impl Backdrops {
             if s.applied == Some(*p) {
                 continue;
             }
-            s.applied = None;
+
             // The ancestors' clip, window pixels: the outer visual spans
             // from the window's corner to the clip's far corner.
             s.outer.SetSize(Vector2 {
@@ -203,11 +273,7 @@ impl Backdrops {
                 Y: p.size.1 as f32,
             };
             s.sprite.SetSize(size)?;
-            s.corners.SetSize(size)?;
-            // The geometry has one radius: the largest, so that the blur
-            // never shows past a rounder corner of the view.
-            let r = p.radii.into_iter().fold(0.0, f32::max);
-            s.corners.SetCornerRadius(Vector2 { X: r, Y: r })?;
+            s.update_clip(&self.compositor, p, size)?;
             s.applied = Some(*p);
         }
         Ok(())

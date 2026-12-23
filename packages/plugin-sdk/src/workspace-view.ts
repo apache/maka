@@ -21,7 +21,9 @@ import type {
   AgentAttachmentImageRead,
   AgentToolImageRead,
   QuoteRef,
+  WorkspacePath,
 } from './generated/runtime.js';
+import type { ComposerDropBounds } from './composer-view.js';
 import type { StageActiveContext } from './stage.js';
 import { defineUiViewContract } from './workbench.js';
 
@@ -108,12 +110,21 @@ export interface WorkspaceViewHandle extends WorkspaceActions {
 
 export type SelectionAskMode = 'send' | 'draft' | 'roomDraft' | 'needsModel' | 'unavailable';
 
+export interface WorkspaceFileDropTarget {
+  measure(): Promise<ComposerDropBounds | null>;
+  highlight(label: string | null): void;
+  insert(path: WorkspacePath): void;
+}
+
 export interface WorkspaceViewInput {
+  fileDropTarget?(sessionId: string): WorkspaceFileDropTarget | null;
   selectionAskMode?(sessionId: string): SelectionAskMode;
   /** Mounted conversation identities; each resource request carries its own source. */
   sessions(): readonly string[];
   blocked(): boolean;
   directory(sessionId: string): string | undefined;
+  /** When true for a session (e.g. Baka), hide workspace/files/changes/terminals tools in StageLaunchpad. */
+  hideWorkspaceTools?(sessionId: string): boolean;
   prompt?(
     sessionId: string,
     input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' },

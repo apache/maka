@@ -471,6 +471,18 @@ impl Search {
         let doc = state.doc();
         let (from, to) = range.unwrap_or((0, doc.content().size()));
         let matches = query.find_all(doc, from, to);
+        self.state_of(query, range, matches, state)
+    }
+
+    /// The state with `matches` (already found) and their decorations.
+    fn state_of(
+        &self,
+        query: SearchQuery,
+        range: Option<(usize, usize)>,
+        matches: Vec<SearchResult>,
+        state: &EditorState,
+    ) -> SearchState {
+        let doc = state.doc();
         let selection = state.selection();
         let (sel_from, sel_to) = (selection.from(), selection.to());
         let class = |key: &str| {
@@ -506,6 +518,97 @@ impl Search {
             deco: DecorationSet::create(doc, decorations),
         }
     }
+
+    /// The state after a change to the document: the previous matches
+    /// mapped through `tr`, and the textblocks the change touched searched
+    /// again. A match never leaves its textblock, so this finds what
+    /// searching the whole document would.
+    fn update(
+        &self,
+        previous: &SearchState,
+        range: Option<(usize, usize)>,
+        tr: &Transaction,
+        state: &EditorState,
+    ) -> SearchState {
+        let doc = state.doc();
+        let size = doc.content().size();
+        let (from, to) = range.unwrap_or((0, size));
+        let blocks = touched_textblocks(tr, doc);
+        let inside = |pos: usize, end: usize| {
+            blocks
+                .iter()
+                .any(|&(start, stop)| pos <= stop && end >= start)
+        };
+        let mut matches: Vec<SearchResult> = previous
+            .matches
+            .iter()
+            .filter_map(|m| {
+                let start = tr.mapping.map_result(m.from, 1);
+                let end = tr.mapping.map_result(m.to, -1);
+                if start.deleted_after || end.deleted_before || start.pos > end.pos {
+                    return None;
+                }
+                let (start, end) = (start.pos, end.pos);
+                if end - start != m.to - m.from || inside(start, end) {
+                    return None;
+                }
+                (start >= from && end <= to).then(|| SearchResult {
+                    from: start,
+                    to: end,
+                    groups: m.groups.clone(),
+                })
+            })
+            .collect();
+        for &(start, stop) in &blocks {
+            let (start, stop) = (start.max(from), stop.min(to));
+            if start <= stop {
+                matches.extend(previous.query.find_all(doc, start, stop));
+            }
+        }
+        matches.sort_by_key(|m| (m.from, m.to));
+        matches.dedup_by_key(|m| (m.from, m.to));
+        self.state_of(previous.query.clone(), range, matches, state)
+    }
+}
+
+/// The content ranges (`start..=end`) of the textblocks of `doc` (the
+/// document after `tr`) that the ranges `tr` changed touch, in order and
+/// without overlaps.
+fn touched_textblocks(tr: &Transaction, doc: &Node) -> Vec<(usize, usize)> {
+    let size = doc.content().size();
+    let maps = &tr.mapping.maps;
+    let mut changed = Vec::new();
+    for (i, map) in maps.iter().enumerate() {
+        map.for_each(|_, _, new_start, new_end| {
+            let rest = tr.mapping.slice_from_ref(i + 1);
+            changed.push((rest.map(new_start, -1), rest.map(new_end, 1)));
+        });
+    }
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in changed {
+        // A change right at a block's edge (a split, a join) touches the
+        // blocks on both sides.
+        let (start, end) = (start.saturating_sub(1), (end + 1).min(size));
+        doc.nodes_between(start, end, &mut |node, pos, _, _| {
+            if !node.is_textblock() {
+                return true;
+            }
+            blocks.push((pos + 1, pos + 1 + node.content().size()));
+            false
+        });
+    }
+    blocks.sort_unstable();
+    blocks.dedup();
+    blocks
+}
+
+/// The match `selection` covers exactly, by its index in `matches`.
+fn active_index(matches: &[SearchResult], from: usize, to: usize) -> Option<usize> {
+    let i = matches.partition_point(|m| (m.from, m.to) < (from, to));
+    (matches
+        .get(i)
+        .is_some_and(|m| m.from == from && m.to == to && m.from < m.to))
+    .then_some(i)
 }
 
 /// The query and range a transaction's meta sets.
@@ -538,7 +641,7 @@ impl PluginSpec for Search {
         &self,
         tr: &Transaction,
         value: &PluginState,
-        _: &EditorState,
+        old: &EditorState,
         new: &EditorState,
     ) -> PluginState {
         if let Some((query, range)) = meta_query(tr) {
@@ -547,11 +650,27 @@ impl PluginSpec for Search {
         let Some(previous) = value.downcast_ref::<SearchState>() else {
             return value.clone();
         };
-        if tr.doc_changed() || tr.selection_set() {
+        if tr.doc_changed() {
             let range = previous
                 .range
                 .map(|(from, to)| (tr.mapping.map(from, -1), tr.mapping.map(to, 1)));
-            return Arc::new(self.build(previous.query.clone(), range, new));
+            return Arc::new(self.update(previous, range, tr, new));
+        }
+        if tr.selection_set() {
+            // Only the active match can change: keep the state when it
+            // does not, else redraw the matches without searching.
+            let (before, after) = (old.selection(), new.selection());
+            let was = active_index(&previous.matches, before.from(), before.to());
+            let is = active_index(&previous.matches, after.from(), after.to());
+            if was == is {
+                return value.clone();
+            }
+            return Arc::new(self.state_of(
+                previous.query.clone(),
+                previous.range,
+                previous.matches.clone(),
+                new,
+            ));
         }
         value.clone()
     }
@@ -1102,5 +1221,145 @@ mod tests {
                 .make("setSearchState", &json!({"query": 1}), &schema)
                 .is_err()
         );
+    }
+
+    /// The incremental state equals a fresh full search of the same doc.
+    fn assert_same_as_full_search(state: &EditorState) {
+        let search = get_search_state(state).unwrap();
+        let doc = state.doc();
+        let (from, to) = search.range.unwrap_or((0, doc.content().size()));
+        let full = search.query.find_all(doc, from, to);
+        assert_eq!(search.matches, full, "doc {:?}", text(state));
+        let fresh = Search {
+            options: SearchOptions::default(),
+        }
+        .build(search.query.clone(), search.range, state);
+        assert_eq!(search.deco, fresh.deco);
+    }
+
+    fn edit(state: &mut EditorState, f: impl FnOnce(&mut Transaction)) {
+        let mut tr = state.tr();
+        f(&mut tr);
+        *state = state.apply(tr).unwrap();
+        assert_same_as_full_search(state);
+    }
+
+    #[test]
+    fn edits_find_what_a_full_search_finds() {
+        for query in [
+            SearchQuery::new("ab"),
+            SearchQuery::new("^a").regexp(true),
+            SearchQuery::new("ab").whole_word(true),
+        ] {
+            let mut s = state(&["xab abab", "ab", "cab ab"], SearchOptions::default());
+            set(&mut s, query, None);
+            assert_same_as_full_search(&s);
+            // Typing inside, before and after matches, and making one.
+            edit(&mut s, |tr| {
+                tr.insert_text("a", Some(3), None);
+            });
+            edit(&mut s, |tr| {
+                tr.insert_text("b", Some(2), None);
+            });
+            edit(&mut s, |tr| {
+                tr.insert_text("ab ", Some(1), None);
+            });
+            // Deleting across a block boundary joins the blocks.
+            let end = s.doc().child(0).node_size();
+            edit(&mut s, |tr| {
+                tr.delete(end - 2, end + 2).unwrap();
+            });
+            // Splitting a block in the middle of a match.
+            edit(&mut s, |tr| {
+                tr.split(3, 1, None).unwrap();
+            });
+            // Two steps in one transaction.
+            edit(&mut s, |tr| {
+                tr.insert_text("ab", Some(1), None);
+                let size = tr.doc().content().size();
+                tr.insert_text("zab", Some(size - 1), None);
+            });
+        }
+    }
+
+    #[test]
+    fn replace_all_and_undo_find_what_a_full_search_finds() {
+        let mut s = state(&["ab ab", "x ab", "abab"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("ab").replace("a"), None);
+        assert!(run(&mut s, &*replace_all()));
+        assert_same_as_full_search(&s);
+        set(&mut s, SearchQuery::new("a").replace("abc"), None);
+        assert!(run(&mut s, &*replace_all()));
+        assert_same_as_full_search(&s);
+        assert!(run(&mut s, &undo));
+        assert_same_as_full_search(&s);
+    }
+
+    #[test]
+    fn a_range_follows_edits() {
+        let mut s = state(&["ab ab ab", "ab"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("ab"), Some((3, 7)));
+        edit(&mut s, |tr| {
+            tr.insert_text("ab", Some(4), None);
+        });
+        edit(&mut s, |tr| {
+            tr.insert_text("x", Some(1), None);
+        });
+    }
+
+    #[test]
+    fn a_caret_move_keeps_the_state_unless_the_active_match_changes() {
+        let mut s = state(&["ab ab ab"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("ab"), None);
+        let before = get_search_state(&s).unwrap();
+        select(&mut s, 3);
+        assert!(Arc::ptr_eq(&before, &get_search_state(&s).unwrap()));
+        assert!(run(&mut s, &*find_next()));
+        assert_same_as_full_search(&s);
+        assert!(!Arc::ptr_eq(&before, &get_search_state(&s).unwrap()));
+        assert!(run(&mut s, &*find_next()));
+        assert_same_as_full_search(&s);
+        select(&mut s, 1);
+        assert_same_as_full_search(&s);
+    }
+
+    #[test]
+    fn random_edits_find_what_a_full_search_finds() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for query in [
+            SearchQuery::new("ab"),
+            SearchQuery::new("a+b?").regexp(true),
+        ] {
+            let mut s = state(&["ab xab", "b a", "abab"], SearchOptions::default());
+            set(&mut s, query, None);
+            for _ in 0..300 {
+                let size = s.doc().content().size();
+                let pos = 1 + next(size - 1);
+                let kind = next(4);
+                let mut tr = s.tr();
+                let ok = match kind {
+                    0 | 1 => {
+                        let text = ["a", "b", "ab", " "][next(4)];
+                        tr.insert_text(text, Some(pos), None);
+                        true
+                    }
+                    2 => tr.delete(pos, (pos + 1 + next(3)).min(size - 1)).is_ok(),
+                    _ => tr.split(pos, 1, None).is_ok(),
+                };
+                if ok
+                    && tr.doc().content().size() > 2
+                    && let Ok(next_state) = s.apply(tr)
+                {
+                    s = next_state;
+                    assert_same_as_full_search(&s);
+                }
+            }
+        }
     }
 }

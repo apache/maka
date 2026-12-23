@@ -12,6 +12,9 @@ export const REPO_URL = 'https://github.com/longbridge/nsh';
 export const X_HANDLE = '@native_shell';
 export const X_URL = 'https://x.com/native_shell';
 
+/** The community Discord server (a non-expiring invite). */
+export const DISCORD_URL = 'https://discord.gg/TZ6pvjYaR';
+
 /** The App Stories catalog, where apps are submitted. */
 export const SHOWCASES_URL = 'https://github.com/longbridge/nsh-showcases';
 

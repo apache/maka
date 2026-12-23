@@ -23,7 +23,7 @@ use crate::{EventPayload, JsonValue};
 /// goes.
 pub const MAX_PENDING: usize = 16;
 
-/// A later launch of the app (TS: `Application.on("secondInstance", ...)`,
+/// A desktop launch (first: [`crate::element::desktop::launch`]; later: TS: `Application.on("secondInstance", ...)`,
 /// Rust: [`next_second_instance`](crate::element::next_second_instance)).
 /// Anyone can start the app with any arguments: they are untrusted input.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -85,7 +85,10 @@ impl SecondInstance {
     /// working directory.
     pub fn current() -> Self {
         Self::new(
-            std::env::args().skip(1).collect(),
+            std::env::args_os()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
             std::env::current_dir()
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .unwrap_or_default(),

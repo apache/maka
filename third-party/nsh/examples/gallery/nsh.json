@@ -72,6 +72,7 @@
     },
     "picker": true,
     "notifications": true,
+    "mediaSession": true,
     "audio": true,
     "windows": {
       "kinds": [

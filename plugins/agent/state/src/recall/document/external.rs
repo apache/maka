@@ -190,6 +190,7 @@ impl Body {
         &mut self,
         raw: &RawValue,
         output: Option<&RawValue>,
+        unwrap_operations: bool,
         resolve_content: &mut dyn FnMut(
             &maka_agent_facts::durable::ContentRef,
         ) -> Result<Vec<u8>, StoreError>,
@@ -200,7 +201,31 @@ impl Body {
         if equals(kind, "text")? {
             self.string(required(string)?)?;
         } else if equals(kind, "json")? {
-            self.json(required(value)?, start)?;
+            let value = required(value)?;
+            let mut unwrapped = false;
+            if unwrap_operations
+                && value.get().starts_with('{')
+                && let Some(output) = output
+            {
+                let [format, reply] = fields(output, ["format", "value"])?;
+                if equals(required(format)?, "operation")? {
+                    let [reference, receipt] = fields(value, ["reference", "receipt"])?;
+                    if reference.is_some() && receipt.is_some() {
+                        let value = serde_json::from_str(value.get())?;
+                        let reply = serde_json::from_str(required(reply)?.get())?;
+                        if maka_agent_facts::tool_output::OperationProjection::is_receipt_value(
+                            &reply, &value,
+                        )? {
+                            self.bytes
+                                .extend_from_slice(super::operation_search_text(&reply).as_bytes());
+                            unwrapped = true;
+                        }
+                    }
+                }
+            }
+            if !unwrapped {
+                self.json(value, start)?;
+            }
         } else if equals(kind, "from_output")? {
             let [format, value] = fields(required(output)?, ["format", "value"])?;
             let format = required(format)?;
@@ -255,7 +280,10 @@ impl Body {
                     }
                     first = false;
                     self.string(required(string)?)?;
-                } else if !equals(kind, "artifact")? && !equals(kind, "audio")? {
+                } else if !equals(kind, "artifact")?
+                    && !equals(kind, "audio")?
+                    && !equals(kind, "video")?
+                {
                     return Err(invalid("unsupported original projection part"));
                 }
                 Ok(())
@@ -308,6 +336,7 @@ pub(in crate::recall) fn prepared(
 pub(in crate::recall) fn returned(
     bytes: &[u8],
     message: &mut Message,
+    unwrap_operations: bool,
     resolve_content: &mut dyn FnMut(
         &maka_agent_facts::durable::ContentRef,
     ) -> Result<Vec<u8>, StoreError>,
@@ -325,7 +354,12 @@ pub(in crate::recall) fn returned(
     let mut body = Body::default();
     let mut completed_cell = None;
     if equals(kind, "output")? {
-        body.projection(required(projection)?, output, resolve_content)?;
+        body.projection(
+            required(projection)?,
+            output,
+            unwrap_operations,
+            resolve_content,
+        )?;
         if let Some(output) = output {
             let [format, value] = fields(output, ["format", "value"])?;
             if let (Some(format), Some(value)) = (format, value)

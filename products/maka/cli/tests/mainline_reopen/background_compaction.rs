@@ -540,22 +540,22 @@ async fn verify_cross_run_cut(
     );
 }
 
-async fn remove_source_pin(sandbox: &Sandbox, session: &str, message: &Value) {
+async fn set_source_pin(sandbox: &Sandbox, session: &str, message: &Value, pinned: bool) {
     let path = sandbox.root.join("runtime-rust.sqlite");
     let message = message.as_str().unwrap().to_owned();
     let session_id = session.to_owned();
     tokio::task::spawn_blocking(move || {
         let db = rusqlite::Connection::open(path).unwrap();
-        let removed = db
-            .execute(
-                "DELETE FROM agent_queue_content_pins WHERE (session,request,content_id) IN (
-             SELECT q.session,q.request,b.id FROM agent_queue_items q JOIN contents b
-             ON b.content_sha256=q.entry_json->>'$.request.source.digest'
-             WHERE q.session=? AND q.message=?)",
-                rusqlite::params![session_id, message],
-            )
-            .unwrap();
-        assert_eq!(removed, 1);
+        let source = "SELECT q.session,q.request,b.id FROM agent_queue_items q JOIN contents b
+                      ON b.content_sha256=q.entry_json->>'$.request.source.digest'
+                      WHERE q.session=? AND q.message=?";
+        let sql = if pinned {
+            format!("INSERT INTO agent_queue_content_pins(session,request,content_id) {source}")
+        } else {
+            format!("DELETE FROM agent_queue_content_pins WHERE (session,request,content_id) IN ({source})")
+        };
+        let changed = db.execute(&sql, rusqlite::params![session_id, message]).unwrap();
+        assert_eq!(changed, 1);
     })
     .await
     .unwrap();
@@ -822,15 +822,6 @@ async fn exercise(scenario: Scenario) {
                 );
                 tokio::time::timeout(Duration::from_secs(15), async {
                     loop {
-                        if let Ok(output) = tokio::fs::read_to_string(&effect).await {
-                            assert_eq!(output, "during-summary\n");
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                }).await.expect("the real Shell call must run before the Summary response");
-                tokio::time::timeout(Duration::from_secs(15), async {
-                    loop {
                         let observed = call(&client, "agent", "observe", json!({"sessionId":session}), Attachments::new()).await;
                         if observed["compacting"].is_object() {
                             break;
@@ -838,8 +829,9 @@ async fn exercise(scenario: Scenario) {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }).await.expect("the hard threshold must expose a wait for the unfinished Summary");
+                assert_eq!(tokio::fs::read_to_string(&effect).await.unwrap(), "during-summary\n");
                 if source_gap {
-                    remove_source_pin(&sandbox, session, &sent["messageId"]).await;
+                    set_source_pin(&sandbox, session, &sent["messageId"], false).await;
                 }
                 if matches!(scenario, Scenario::DatabaseFailure(DatabaseFault::BeforeClaim)) {
                     finish_summary_with_index_fault(&sandbox, session, summary).await;
@@ -964,6 +956,9 @@ async fn exercise(scenario: Scenario) {
         if matches!(scenario, Scenario::WithinRun { image: false }) {
             verify_offline_opt_out(&client, &sandbox, connection).await;
             verify_memory_sections(&client, &sandbox.workspace, session, connection, &mut requests).await;
+        }
+        if source_gap {
+            set_source_pin(&sandbox, session, &sent["messageId"], true).await;
         }
         let history = call(&client, "agent", "history", history_tail, Attachments::new()).await;
         assert_eq!(history["kind"], "ready", "{history}");

@@ -88,6 +88,13 @@ export async function createDeviceEnrollmentProof(inviteToken: string): Promise<
 }
 
 export function buildServerInviteLink(params: {
+  controlPeerId?: string | null;
+  controlRelays?: Array<{
+    url: string;
+    quicPort?: number | null;
+    certSha256?: string | null;
+  }>;
+  relayGrants?: Record<string, string>;
   serverUrl: string;
   serverUrls?: string[];
   token: string;
@@ -95,6 +102,13 @@ export function buildServerInviteLink(params: {
   role?: 'host' | 'device' | 'any';
 }): string {
   const query = new URLSearchParams();
+  if (params.controlPeerId && params.controlRelays && params.controlRelays.length > 0) {
+    query.set('controlPeerId', params.controlPeerId);
+    query.set('controlRelays', JSON.stringify(params.controlRelays));
+    if (params.relayGrants && Object.keys(params.relayGrants).length > 0) {
+      query.set('relayGrants', JSON.stringify(params.relayGrants));
+    }
+  }
   query.set('url', params.serverUrl);
   for (const alt of params.serverUrls ?? []) {
     if (alt && alt !== params.serverUrl) query.append('alt', alt);

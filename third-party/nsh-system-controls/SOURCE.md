@@ -17,7 +17,7 @@
   under the License.
 -->
 
-# nsh-system-controls (NSH 0.9 dependency patch)
+# nsh-system-controls (NSH 0.10 dependency patch)
 
 Source and unmodified Apache-2.0 license come from the published
 `nsh-system-controls` 0.2.0 crate (revision
@@ -25,9 +25,9 @@ Source and unmodified Apache-2.0 license come from the published
 `upstream.json` records original file hashes before the local manifest patch.
 
 Only `Cargo.toml` is modified: NSH dependency requirements are bumped from
-`0.8` to `0.9` so `[patch.crates-io]` binds `nsh-system-controls` to Maka's
-vendored NSH 0.9.0 crates instead of pulling duplicate 0.8.x crates from
-crates.io. The prebuilt Android JAR (`android/nsh-system-controls.jar") is
+`0.8` to `0.10` so `[patch.crates-io]` binds `nsh-system-controls` to Maka's
+vendored NSH 0.10.0 crates instead of pulling duplicate 0.8.x crates from
+crates.io. The prebuilt Android JAR (`android/nsh-system-controls.jar`) is
 omitted from this source checkout (Maka links `nsh-system-controls` only on
 the host build and iOS). Drop this vendored patch once an official
-`nsh-system-controls` release targeting NSH 0.9 is published on crates.io.
+`nsh-system-controls` release targeting NSH 0.10 is published on crates.io.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The falling-notes bench on an Android device: frames, CPU and memory per mode.
 
-Android has no `nsh test --fps` monitor, so this reads what Android records:
+This reads what Android records for the packaged release build (`nsh test
+--target android --fps` measures the development host):
 for each mode (glow on/off × simple/dense) it resets the window's frame
 statistics (`dumpsys gfxinfo <pkg> reset`), plays the mode for `--seconds`, and
 reads back the frames drawn, the janky ones and the frame-time percentiles;

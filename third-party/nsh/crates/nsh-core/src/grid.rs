@@ -282,19 +282,19 @@ pub(crate) fn equal_tracks(n: u16) -> Template {
     (vec![GridTemplateComponent::Repeat(repeat)], Vec::new())
 }
 
-/// `grid-auto-flow`.
+/// `grid-auto-flow`: `[ row | column ] || dense`.
 pub(crate) fn auto_flow(s: &str) -> Option<GridAutoFlow> {
-    let w = words(s);
-    let dense = w.contains(&"dense");
-    let column = w.contains(&"column");
-    if w.iter().any(|x| !matches!(*x, "dense" | "column" | "row")) {
+    let mut parts = s.split_whitespace();
+    let pair = (parts.next()?, parts.next());
+    if parts.next().is_some() {
         return None;
     }
-    Some(match (column, dense) {
-        (false, false) => GridAutoFlow::Row,
-        (true, false) => GridAutoFlow::Column,
-        (false, true) => GridAutoFlow::RowDense,
-        (true, true) => GridAutoFlow::ColumnDense,
+    Some(match pair {
+        ("row", None) => GridAutoFlow::Row,
+        ("column", None) => GridAutoFlow::Column,
+        ("dense", None) | ("row", Some("dense")) | ("dense", Some("row")) => GridAutoFlow::RowDense,
+        ("column", Some("dense")) | ("dense", Some("column")) => GridAutoFlow::ColumnDense,
+        _ => return None,
     })
 }
 
@@ -402,5 +402,47 @@ mod tests {
         assert!(placement("span -1 col").is_none());
         assert!(placement("span").is_none());
         assert!(placement("1 2").is_none());
+    }
+
+    #[test]
+    fn auto_flow_syntax() {
+        for (input, expected) in [
+            ("row", GridAutoFlow::Row),
+            ("column", GridAutoFlow::Column),
+            ("dense", GridAutoFlow::RowDense),
+            ("row dense", GridAutoFlow::RowDense),
+            ("dense row", GridAutoFlow::RowDense),
+            ("column dense", GridAutoFlow::ColumnDense),
+            ("dense column", GridAutoFlow::ColumnDense),
+            ("  row  ", GridAutoFlow::Row),
+            ("\tdense\n  column ", GridAutoFlow::ColumnDense),
+        ] {
+            assert_eq!(auto_flow(input), Some(expected), "{input:?}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "\t\n",
+            "row column",
+            "column row",
+            "row row",
+            "column column",
+            "dense dense",
+            "row dense column",
+            "column dense row",
+            "row row dense",
+            "dense dense row",
+            "row dense extra",
+            "auto",
+            "row foo",
+            "ROW",
+            "row DENSE",
+            "row, dense",
+            "row )",
+            ")row",
+        ] {
+            assert_eq!(auto_flow(invalid), None, "{invalid:?}");
+        }
     }
 }

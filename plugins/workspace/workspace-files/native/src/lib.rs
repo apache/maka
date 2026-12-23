@@ -413,6 +413,24 @@ async fn execute(
             cancelled(cancellation)?;
             let address = match address {
                 ResourceAddress::RootSession(address) if address.root_id() != root_id => {
+                    if let Some(file) = access.read_joined_room(&address, context).await? {
+                        let stop = cancellation.clone();
+                        return tokio::task::spawn_blocking(move || {
+                            let kind = maka_agent_facts::artifact::ArtifactKind::from_mime(
+                                &file.mime_type,
+                            );
+                            attachments::decode(
+                                kind,
+                                Some(&file.mime_type),
+                                file.bytes.len() as u64,
+                                &mut file.bytes.as_slice(),
+                                &request,
+                                &stop,
+                            )
+                        })
+                        .await
+                        .map_err(failed)?;
+                    }
                     return resource::routed_read(router, address.root_id(), read, cancellation)
                         .await;
                 }

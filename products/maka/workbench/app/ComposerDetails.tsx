@@ -28,6 +28,13 @@ import {
   View,
   windowSize,
 } from 'nsh';
+import {
+  deriveBotChoiceViewportStrip,
+  resolveBotChoiceStripStepTarget,
+  type BotChoiceViewportStripState,
+  type BotChoiceVisibilitySnapshot,
+  type BotOpenChoiceLike,
+} from './botChoicesCore';
 import type {
   ComposerSession,
   ComposerShelfStatus,
@@ -40,7 +47,23 @@ import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { Button, C, captionTextStyle, controlStyle, stateLayer, textTooltip } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  controlDisabledStyle,
+  controlStyle,
+  fontWeights,
+  isTouchIdiom,
+  lineWidth,
+  PILL,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  stateLayer,
+  textTooltip,
+} from './ui';
 
 // The composer card's corner radius on the desktop. The strip sits on the
 // card's straight top edge, inside its rounded corners.
@@ -67,7 +90,7 @@ export function ComposerDetails(props: {
   const goal = () => session.goal?.view()?.current;
   const goalPendingBusy = delayed(() => !!goal()?.pending, LOADING_DELAY_MS);
   const sendsBusy = delayed(() => session.sends().some((item) => item.busy), LOADING_DELAY_MS);
-  const renderGoal = session.goal ? createGoalContent({ goal: session.goal }) : null;
+  const renderGoal = session.goal ? createGoalContent({ goal: session.goal }).render : null;
   const todo = createChecklist(session.checklist, height, session.sessionId);
   const messages = createMessagesDock(session, height);
 
@@ -380,6 +403,152 @@ export function ComposerDetails(props: {
           {platform.idiom === 'terminal' ? detail() : null}
         </If>
       </ComposerShelf>
+    </If>
+  );
+}
+
+export interface BotChoiceViewportStripProps {
+  openChoices(): readonly BotOpenChoiceLike[];
+  visibility(): BotChoiceVisibilitySnapshot | null;
+  lastFocusedKey?(): string | null;
+  onJumpChoice(choice: BotOpenChoiceLike): void;
+  strip?(): BotChoiceViewportStripState;
+}
+
+export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
+  const strip = computed(() => {
+    if (props.strip) return props.strip();
+    const snapshot = props.visibility();
+    if (!snapshot) {
+      return deriveBotChoiceViewportStrip([], {
+        inChatView: true,
+        loadedEntryKeys: new Set(),
+        visibleRowKeys: new Set(),
+      });
+    }
+    return deriveBotChoiceViewportStrip(
+      props.openChoices(),
+      snapshot,
+      props.lastFocusedKey?.() ?? null,
+    );
+  });
+
+  const isTerminal = () => platform.idiom === 'terminal';
+  const isTouch = () => !isTerminal() && isTouchIdiom();
+  const canStep = () => strip().openCount > 1;
+  const controlSize = () => (isTerminal() ? 16 : 22);
+  const arrowWidth = () => (isTerminal() ? 16 : isTouch() ? 36 : 22);
+  const pillLabel = () => tr('botChoice.pillCount', { count: strip().openCount });
+  const pendingCountLabel = () => tr('botChoice.pendingCount', { count: strip().openCount });
+  const jumpActive = () => {
+    const target = strip().activeChoice;
+    if (target) props.onJumpChoice(target);
+  };
+  const stepChoice = (direction: -1 | 1) => {
+    if (!canStep()) return;
+    const target = resolveBotChoiceStripStepTarget(
+      strip(),
+      props.openChoices(),
+      props.lastFocusedKey?.() ?? null,
+      direction,
+    );
+    if (target) props.onJumpChoice(target);
+  };
+
+  return (
+    <If when={strip().visible}>
+      <View
+        accessibilityLabel={pillLabel()}
+        style={{
+          height: isTerminal() ? undefined : isTouch() ? 36 : 28,
+          paddingHorizontal: isTerminal() ? 4 : isTouch() ? 0 : 2,
+          paddingVertical: isTerminal() ? 2 : 0,
+          borderRadius: radius(isTerminal() ? 6 : PILL),
+          backgroundColor: C.card,
+          borderWidth: lineWidth(),
+          borderColor: isTerminal() ? C.line : C.lineSoft,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: isTerminal() ? 2 : isTouch() ? 0 : 1,
+          flexShrink: 0,
+        }}
+      >
+        <Button
+          disabled={!canStep()}
+          accessibilityLabel={tr('Previous pending choice')}
+          tooltip={
+            isTerminal() || !canStep()
+              ? undefined
+              : textTooltip(() => tr('Previous pending choice'))
+          }
+          onPress={() => stepChoice(-1)}
+          style={{
+            width: arrowWidth(),
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
+            borderRadius: radius(isTerminal() ? 4 : PILL),
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: canStep() ? 'pointer' : 'default',
+          }}
+          hoverStyle={canStep() ? quietHoverStyle() : undefined}
+          activeStyle={canStep() ? quietActiveStyle() : undefined}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="send" size={12} color={C.secondary} />
+        </Button>
+        <Button
+          accessibilityLabel={pendingCountLabel()}
+          tooltip={isTerminal() ? undefined : textTooltip(() => tr('Jump to pending choice'))}
+          onPress={jumpActive}
+          style={{
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
+            paddingHorizontal: isTerminal() ? 4 : isTouch() ? 8 : 4,
+            borderRadius: radius(isTerminal() ? 4 : PILL),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: 'pointer',
+          }}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+          focusStyle={quietFocusStyle()}
+        >
+          <Text
+            style={{
+              ...captionTextStyle,
+              fontWeight: fontWeights.medium,
+              color: C.text,
+              fontVariant: ['tabular-nums'],
+              flexShrink: 0,
+            }}
+          >
+            {pillLabel()}
+          </Text>
+        </Button>
+        <Button
+          disabled={!canStep()}
+          accessibilityLabel={tr('Next pending choice')}
+          tooltip={
+            isTerminal() || !canStep() ? undefined : textTooltip(() => tr('Next pending choice'))
+          }
+          onPress={() => stepChoice(1)}
+          style={{
+            width: arrowWidth(),
+            ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
+            borderRadius: radius(isTerminal() ? 4 : PILL),
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: canStep() ? 'pointer' : 'default',
+          }}
+          hoverStyle={canStep() ? quietHoverStyle() : undefined}
+          activeStyle={canStep() ? quietActiveStyle() : undefined}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="latest" size={12} color={C.secondary} />
+        </Button>
+      </View>
     </If>
   );
 }

@@ -32,6 +32,7 @@ import {
   captionTextStyle,
   controlStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   lineWidth,
   menuDetailTextStyle,
@@ -41,6 +42,7 @@ import {
   stateLayer,
 } from './ui';
 import {
+  effectiveHostRootId,
   isValidRoleSlug,
   slugFromRoleName,
   type RoleSettingsOwner,
@@ -87,6 +89,7 @@ export function formatRoleMeta(row: RoleSummary): string {
   if (row.backendDisplay) {
     const label = [
       row.backendDisplay.label,
+      row.backendDisplay.hostName,
       row.backendDisplay.sourceName,
       row.backendDisplay.thinkingLevel,
     ]
@@ -398,9 +401,19 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
   const caption = () => {
     const backend = owner.editor()!.values.backend;
     if (!backend) return tr('Follow default');
-    if (selected()) return `${selected()!.label} · ${selected()!.sourceName}`;
-    const display = owner.editor()?.original?.summary.backendDisplay;
-    if (display) return `${display.label} · ${display.sourceName}`;
+    const chosen = selected();
+    if (chosen) {
+      return [chosen.label, chosen.hostName, chosen.sourceName].filter(Boolean).join(' · ');
+    }
+    const original = owner.editor()?.original?.summary;
+    const display =
+      original?.backendDisplay &&
+      JSON.stringify(original.backend ?? null) === JSON.stringify(backend)
+        ? original.backendDisplay
+        : null;
+    if (display) {
+      return [display.label, display.hostName, display.sourceName].filter(Boolean).join(' · ');
+    }
     return backend.kind === 'model'
       ? `${backend.modelId} · ${backend.connection}`
       : (backend.selection.settings.model ??
@@ -409,11 +422,14 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
   };
 
   const isChoiceSelected = (choice: {
+    hostRootId?: string | null;
     selection: {
       kind: string;
+      hostRootId?: string | null;
       connectionId?: string;
       modelId?: string;
       selection?: {
+        hostRootId?: string | null;
         executor: string;
         settings?: { runtime?: string | null; model?: string | null };
       };
@@ -423,13 +439,28 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
     if (!backend) return false;
     const sel = choice.selection;
     if (backend.kind === 'model' && sel.kind === 'model') {
+      const expectedHost = effectiveHostRootId(backend.hostRootId, owner.localRootId);
+      const choiceHost = effectiveHostRootId(
+        sel.hostRootId ?? choice.hostRootId,
+        owner.localRootId,
+      );
+      if (choiceHost !== expectedHost) return false;
+      const originalBackend = owner.editor()?.original?.summary.backend;
       const resolvedConn = owner.editor()?.original?.summary.backendDisplay?.backend;
       const expectedConn =
-        resolvedConn?.kind === 'model' ? resolvedConn.connectionId : backend.connection;
+        originalBackend?.kind === 'model' &&
+        effectiveHostRootId(originalBackend.hostRootId, owner.localRootId) === expectedHost &&
+        originalBackend.connection === backend.connection &&
+        resolvedConn?.kind === 'model' &&
+        effectiveHostRootId(resolvedConn.hostRootId, owner.localRootId) === expectedHost
+          ? resolvedConn.connectionId
+          : backend.connection;
       return sel.connectionId === expectedConn && sel.modelId === backend.modelId;
     }
     if (backend.kind === 'executor' && sel.kind === 'executor' && sel.selection) {
       return (
+        effectiveHostRootId(sel.selection.hostRootId ?? choice.hostRootId, owner.localRootId) ===
+          effectiveHostRootId(backend.selection.hostRootId, owner.localRootId) &&
         sel.selection.executor === backend.selection.executor &&
         (sel.selection.settings?.runtime ?? null) ===
           (backend.selection.settings.runtime ?? null) &&
@@ -443,12 +474,15 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
     <Popover
       open={open() && !props.disabled}
       onOpenChange={({ open: next }) => {
-        if (!props.disabled) open.set(next);
+        if (props.disabled) return;
+        open.set(next);
+        if (next) owner.reloadModels();
       }}
       placement="bottom"
       align="start"
       offset={4}
       margin={8}
+      {...dropdownMotionProps('bottom', 'start')}
       popupStyle={{
         ...floatingStyle(),
         width: Math.min(420, Math.max(0, windowSize().width - 16)),
@@ -495,7 +529,9 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
             {(row) => (
               <SettingsRow
                 label={row().label}
-                description={row().sourceName}
+                description={
+                  row().hostName ? `${row().hostName} · ${row().sourceName}` : row().sourceName
+                }
                 leading={<ModelSourceIcon choice={row()} />}
                 selected={isChoiceSelected(row())}
                 trailing={<ChoiceIndicator kind="radio" checked={isChoiceSelected(row())} />}
@@ -578,6 +614,7 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
             align="end"
             offset={4}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{
               ...floatingStyle(),
               width: Math.min(420, Math.max(0, windowSize().width - 16)),
