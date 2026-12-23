@@ -9,7 +9,7 @@ use std::{
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, geometry::px};
 use nsh_engine::{
     Bundle, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead,
-    HttpRequest, MountSink, Network,
+    HttpRequest, LocalEngine, MountSink, Network,
 };
 
 struct Sink(mpsc::Sender<MountBatch>);
@@ -171,6 +171,27 @@ fn fetch_round_trips_through_the_platform_network() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*cancelled.lock().unwrap(), ["https://example.com/slow"]);
+}
+
+#[test]
+fn dropping_a_local_engine_cancels_in_flight_fetches() {
+    let network = Arc::new(EchoNetwork::default());
+    let app = r#"fetch("https://a.example/slow"); fetch("https://b.example/slow");"#;
+    let config = EngineConfig {
+        network: Some(network.clone()),
+        ..EngineConfig::new(Bundle::source(app.into()))
+    };
+    let (tx, _rx) = mpsc::channel();
+    let engine = LocalEngine::start(config, ApproxTextEngine, Sink(tx)).unwrap();
+    assert_eq!(network.follows.lock().unwrap().len(), 2);
+    assert!(network.cancelled.lock().unwrap().is_empty());
+    drop(engine);
+    let mut cancelled = network.cancelled.lock().unwrap();
+    cancelled.sort();
+    assert_eq!(
+        *cancelled,
+        ["https://a.example/slow", "https://b.example/slow"]
+    );
 }
 
 /// Redirects `/hop/<url>` to `<url>`; answers everything else.

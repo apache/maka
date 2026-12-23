@@ -344,7 +344,7 @@ mount(() => {
   const side = {
     floatingComposer: () => (
       <StageFloatingComposer
-        hidden={active().tableQuestion?.editing()}
+        hidden={active().selectionQuestion?.editing()}
         attachFocus={(focus) => {
           focusStageDraft = focus;
         }}

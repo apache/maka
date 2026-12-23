@@ -74,3 +74,18 @@ fn a_drag_releases_at_its_frames_speed_on_either_clock() {
         );
     }
 }
+
+#[test]
+fn drag_and_drop_props_drop_refuse_cancel_and_scroll_a_list() {
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag-and-drop/App.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 4);
+    for result in results {
+        assert_eq!(
+            result.failure, None,
+            "{}: {:?}",
+            result.name, result.failure
+        );
+    }
+}

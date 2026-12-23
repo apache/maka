@@ -20,7 +20,7 @@ fn url_module_keeps_native_url_brands_without_replacing_native_web_types() {
     "#);
     assert_eq!(
         out,
-        r#"[true,true,true,true,"file:///%E4%BD%A0%E5%A5%BD/a%20b%23%25.txt","/%E4%BD%A0%E5%A5%BD/a%20b%23%25.txt",true,true]"#
+        r#"[true,true,true,true,"file:///%E4%BD%A0%E5%A5%BD/a%20b%23%25.txt","/你好/a b#%.txt",true,true]"#
     );
 }
 

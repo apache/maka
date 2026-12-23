@@ -897,14 +897,18 @@ async fn websocket_and_native_principals_are_isolated_and_ingress_eof_keeps_othe
 #[tokio::test]
 async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_revoked() {
     use maka_host_runtime::application::host::PeerAccessSync;
+    use maka_host_runtime::application::host::remote_access::PathSource;
     use maka_remote_pairing::{DeviceIdentity, RelayEndpoint, SignedPairingTicket};
 
     let (dir, host, configuration, store) = logs_host_with_store().await;
-    host.set_native_relays(vec![RelayEndpoint {
-        url: "http://127.0.0.1:3340".into(),
-        quic_port: None,
-        cert_sha256: None,
-    }])
+    host.set_native_relays(
+        PathSource::ManualPublic,
+        vec![RelayEndpoint {
+            url: "http://127.0.0.1:3340".into(),
+            quic_port: None,
+            cert_sha256: None,
+        }],
+    )
     .unwrap();
     let host_peer_id = host.device_identity().public_key().to_string();
     let peer = PeerId::new(DeviceIdentity::generate().unwrap().public_key().to_string()).unwrap();
@@ -1354,7 +1358,9 @@ async fn status_queries_wait_for_remote_access_bootstrap_without_blocking_host_s
         "remote_access_status returned before remote-access bootstrap finished"
     );
 
-    host.remote_access_reset(true, true);
+    host.start_remote_path(
+        maka_host_runtime::application::host::remote_access::PathSource::ServerDefault,
+    );
     host.set_external_server_status(Some(ExternalServerStatus {
         server_url: "https://maka.example".into(),
         cert_sha256: None,

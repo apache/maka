@@ -21,7 +21,7 @@ import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/inde
 import { UiError, errorText, renderText } from './text';
 import { tr } from './locale';
 import { toast } from './toastStore';
-import { cleanup, computed, inputAction, signal } from 'nsh';
+import { cleanup, computed, effect, inputAction, signal, untracked } from 'nsh';
 import { Clipboard } from 'nsh';
 import { useHost } from './host';
 import { messageBytes, sameHistoryRow, type Row } from './history';
@@ -142,6 +142,14 @@ export function MessageCopy(props: {
     // do not replace the original copy target while another turn streams.
     { equals: sameMessage },
   );
+  effect(() => {
+    void target();
+    if (resetTimer !== null) {
+      clearTimeout(resetTimer);
+      resetTimer = null;
+    }
+    if (untracked(copied)) copied.set(false);
+  });
   const owns = (original: OriginalMessage) => alive && sameMessage(target(), original);
   const copy = async (original: OriginalMessage | null) => {
     if (original === null || !owns(original) || busy()) return;

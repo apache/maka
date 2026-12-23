@@ -510,6 +510,29 @@ mod tests {
         }
     }
 
+    struct SamplePricing {
+        config: Arc<ConfigurationStore>,
+        quoted: tokio::sync::Notify,
+    }
+
+    impl maka_agent_engine::pricing::Pricing for SamplePricing {
+        fn quote<'a>(
+            &'a self,
+            provider: &'a str,
+            model: &'a str,
+        ) -> BoxFuture<'a, Result<maka_agent_facts::pricing::Quote, RunError>> {
+            Box::pin(async move {
+                let quote = self
+                    .config
+                    .quote_model(provider.to_owned(), model.to_owned())
+                    .await
+                    .unwrap();
+                self.quoted.notify_waiters();
+                Ok(quote)
+            })
+        }
+    }
+
     #[tokio::test]
     async fn sample_streams_progress_records_usage_and_cleans_up_on_cancel() {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -646,7 +669,10 @@ mod tests {
                     .unwrap(),
                 CatalogMutationResult::Committed { .. }
             ));
-            drop(config);
+            let pricing = Arc::new(SamplePricing {
+                config,
+                quoted: tokio::sync::Notify::new(),
+            });
 
             let mut migrations = ROOT_MIGRATIONS.to_vec();
             migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
@@ -659,13 +685,14 @@ mod tests {
             .unwrap();
 
             let mut native = NativeRegistry::default();
-            crate::provide(
+            crate::provide_with_pricing(
                 &mut native,
                 Arc::new(maka_providers::catalog::Catalog::new(
                     maka_providers::catalog::Snapshot::bundled().unwrap(),
                 )),
                 state,
                 std::env::current_exe().unwrap(),
+                pricing.clone(),
             )
             .unwrap();
             native
@@ -997,12 +1024,13 @@ mod tests {
                 fenced_call.receive().await.unwrap(),
                 Reply::Prepared { .. }
             ));
-            let mut confirm_fut = Box::pin(fenced_call.confirm(Value::Null));
+            let quoted = pricing.quoted.notified();
+            tokio::pin!(quoted);
+            quoted.as_mut().enable();
             tokio::select! {
-                reply = &mut confirm_fut => panic!("expected fenced sample to wait on fence, got {reply:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                reply = fenced_call.confirm(Value::Null) => panic!("expected fenced sample to wait on fence, got {reply:?}"),
+                _ = quoted => {}
             }
-            drop(confirm_fut);
             let fenced_cancel_start = Instant::now();
             let fenced_reply = fenced_call.cancel().await.unwrap();
             assert!(

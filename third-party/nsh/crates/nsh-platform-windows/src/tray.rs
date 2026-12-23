@@ -42,9 +42,10 @@ use windows::{
         UI::{
             HiDpi::GetSystemMetricsForDpi,
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-                NIM_SETVERSION, NIN_SELECT, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
-                NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
+                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE,
+                NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NIS_HIDDEN, NOTIFY_ICON_MESSAGE,
+                NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+                Shell_NotifyIconGetRect, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, GA_ROOT, GetAncestor, GetWindowTextW, HICON,
@@ -250,6 +251,11 @@ impl Item {
         let mut data = self.data();
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = WM_NSH_TRAY;
+        if crate::headless::is_enabled() {
+            data.uFlags |= NIF_STATE;
+            data.dwState = NIS_HIDDEN;
+            data.dwStateMask = NIS_HIDDEN;
+        }
         data.hIcon = self.icon.handle;
         let tip = if self.tray.tooltip.is_empty() {
             app_name(self.hwnd)
@@ -357,16 +363,30 @@ pub(crate) fn readd(hwnd: HWND) {
 }
 
 /// The window moved to a screen of another DPI, or the taskbar's colors
-/// changed: the icon is made again.
+/// changed: the icon is made again (reloading an SVG or smaller source when
+/// the target pixel size changed).
 pub(crate) fn refresh(hwnd: HWND) {
-    ITEM.with(|item| {
-        if let Some(item) = item.borrow_mut().as_mut()
-            && item.hwnd == hwnd
+    let reload = ITEM.with(|item| {
+        let mut item = item.borrow_mut();
+        let item = item.as_mut().filter(|i| i.hwnd == hwnd)?;
+        let (side, _) = icon_size(hwnd);
+        let needs_reload = item.loaded.as_ref().is_some_and(|loaded| {
+            let (w, h) = loaded.frame.size();
+            let current = w.max(h);
+            (loaded.template && current != side) || current < side
+        });
+        if needs_reload
+            && let Some(Some(source)) = item.source.clone()
+            && let Some(surface) = item.surface.upgrade()
         {
-            let (side, _) = icon_size(hwnd);
-            item.repaint(side);
+            return Some((surface, source));
         }
+        item.repaint(side);
+        None
     });
+    if let Some((surface, source)) = reload {
+        load_icon(&surface, hwnd, Some(source));
+    }
 }
 
 /// `hwnd` is being destroyed: its icon goes.

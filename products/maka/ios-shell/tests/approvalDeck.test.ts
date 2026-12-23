@@ -36,10 +36,19 @@ const c = { requestId: 'c', execution };
 function mount(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let focus: DeckFocus = { requestId: null, index: -1, locked: false };
-  const deck = createApprovalDeck((next) => {
-    focus = next;
-  });
-  return { ...deck, focus: () => focus, tick: (ms: number) => t.mock.timers.tick(ms) };
+  const handoffs: (string | null)[] = [];
+  const deck = createApprovalDeck(
+    (next) => {
+      focus = next;
+    },
+    (id) => handoffs.push(id),
+  );
+  return {
+    ...deck,
+    handoffs,
+    focus: () => focus,
+    tick: (ms: number) => t.mock.timers.tick(ms),
+  };
 }
 
 test('empty and single queues do not cycle; the first request is immediately actionable', (t) => {
@@ -57,6 +66,30 @@ test('empty and single queues do not cycle; the first request is immediately act
   assert.deepEqual(deck.focus(), { requestId: 'a', index: 0, locked: false });
 });
 
+test('handoff targets only the settled replacement or the composer, never a stale card', (t) => {
+  const deck = mount(t);
+  deck.sync([a, b]);
+  deck.sync([b, a]);
+  deck.tick(500);
+  assert.deepEqual(deck.handoffs, []);
+  deck.sync([b]);
+  deck.tick(300);
+  deck.sync([]);
+  deck.sync([c]);
+  deck.tick(449);
+  assert.deepEqual(deck.handoffs, []);
+  deck.tick(1);
+  assert.deepEqual(deck.handoffs, ['c']);
+  deck.sync([]);
+  deck.tick(450);
+  assert.deepEqual(deck.handoffs, ['c', null]);
+  deck.sync([a, b]);
+  deck.sync([a, b], 1);
+  deck.dispose();
+  deck.tick(500);
+  assert.deepEqual(deck.handoffs, ['c', null]);
+});
+
 test('navigation wraps in both directions and only the latest handoff may unlock', (t) => {
   const deck = mount(t);
   const rows = [a, b, c];
@@ -72,6 +105,7 @@ test('navigation wraps in both directions and only the latest handoff may unlock
   assert.equal(deck.canRespond('a', rows, false), false);
   deck.tick(400);
   assert.equal(deck.canRespond('a', rows, false), true);
+  assert.deepEqual(deck.handoffs, []);
 });
 
 test('remote updates preserve identity, replace a removed middle card in place and clamp the tail', (t) => {

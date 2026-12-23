@@ -40,7 +40,6 @@ final class SystemUi {
      * The status bar while {@code window} is on top: the activity's, or an
      * open dialog's own window (which the bar follows while it is up).
      */
-    @SuppressWarnings("deprecation")
     static void statusBar(Window window, int style, boolean hidden, boolean night) {
         if (window == null) return;
         boolean darkIcons = style == 2 || (style == 0 && !night);
@@ -56,11 +55,7 @@ final class SystemUi {
                 c.show(WindowInsets.Type.statusBars());
             }
         } else {
-            View decor = window.getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            flags = darkIcons ? flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            flags = hidden ? flags | View.SYSTEM_UI_FLAG_FULLSCREEN : flags & ~View.SYSTEM_UI_FLAG_FULLSCREEN;
-            decor.setSystemUiVisibility(flags);
+            LegacySystemBars.statusBar(window.getDecorView(), darkIcons, hidden);
         }
     }
 
@@ -69,7 +64,6 @@ final class SystemUi {
      * ({@code element.requestFullscreen()} in a web view); a swipe from the edge shows them for a moment, as in a
      * browser's full screen. Returns what {@link #restoreBars} puts back (null: nothing was changed).
      */
-    @SuppressWarnings("deprecation")
     static int[] hideBars(View root) {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = root.getWindowInsetsController();
@@ -88,14 +82,10 @@ final class SystemUi {
             c.hide(bars);
             return before;
         }
-        int flags = root.getSystemUiVisibility();
-        root.setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-        return new int[] {flags};
+        return new int[] {LegacySystemBars.hideBars(root)};
     }
 
     /** Shows the bars {@link #hideBars} hid on {@code root}'s window again, as they were. */
-    @SuppressWarnings("deprecation")
     static void restoreBars(View root, int[] before) {
         if (before == null) return;
         if (Build.VERSION.SDK_INT >= 30) {
@@ -105,7 +95,7 @@ final class SystemUi {
             if (before[1] != 0) c.show(before[1]);
             return;
         }
-        root.setSystemUiVisibility(before[0]);
+        LegacySystemBars.restoreBars(root, before[0]);
     }
 
     /**

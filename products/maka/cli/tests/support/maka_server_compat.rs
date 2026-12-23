@@ -824,6 +824,10 @@ pub(super) async fn verify_live(
     let root: RegisteredRootId = fixture.root_id.parse().unwrap();
     tokio::time::timeout(Duration::from_secs(45), async {
         let expected = format!("Pre-upgrade turn complete {}.", manifest.nonce);
+        let filter = MirrorSessionFilter {
+            root_id: Some(root.clone()),
+            ..Default::default()
+        };
         loop {
             let search = client
                 .mirror_search(ADMIN, &manifest.room_pre_message, None)
@@ -852,31 +856,21 @@ pub(super) async fn verify_live(
                         .iter()
                         .any(|message| message.body_text == manifest.room_pre_message)
                 );
-                let sessions = client
-                    .mirror_sessions(
-                        ADMIN,
-                        &MirrorSessionFilter {
-                            root_id: Some(root),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                if let Some(side) = &manifest.side_session_id {
-                    assert!(
-                        sessions
-                            .sessions
-                            .iter()
-                            .any(|entry| entry.session.session_id == *side)
-                    );
+                let sessions = client.mirror_sessions(ADMIN, &filter).await.unwrap();
+                if manifest.side_session_id.as_ref().is_none_or(|side| {
+                    sessions
+                        .sessions
+                        .iter()
+                        .any(|entry| entry.session.session_id == *side)
+                }) {
+                    break;
                 }
-                break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("reopened Host did not mirror historical Room and Agent text");
+    .expect("reopened Host did not mirror historical Room, Agent text and expected side session");
 }
 
 pub(super) async fn verify_continuation(

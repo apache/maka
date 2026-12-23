@@ -681,6 +681,22 @@ impl FrameTarget {
             .or_else(|| self.previous.as_ref().and_then(|s| s.shown()))
     }
 
+    /// Shows the frame just submitted into `destination` at once (the
+    /// render thread shows it itself): `Some` with its surface when it went
+    /// to one; a read-back frame is collected as before.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn present(
+        &mut self,
+        destination: Destination,
+    ) -> Option<objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>> {
+        let Destination::Surface(i) = destination else {
+            return None;
+        };
+        let surface = self.surfaces.as_mut()?.present(i);
+        self.previous = None;
+        Some(surface)
+    }
+
     /// The texture of the frame shown on a surface (or the one of the size
     /// before, while the new size has none).
     #[cfg(any(target_vendor = "apple", windows))]

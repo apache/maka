@@ -102,7 +102,7 @@ jobs:
       # archives it); bindgen needs libclang for the host build of the nsh CLI.
       - name: Install clang and LLVM
         if: runner.environment == 'github-hosted'
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

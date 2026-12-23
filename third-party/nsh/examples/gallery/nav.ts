@@ -18,6 +18,10 @@ export type Route = { name: "home" } | { name: "demo"; demo: DemoEntry } | { nam
 
 export const nav = createNavStack<Route>([{ name: "home" }]);
 
+/** The desktop layout's selected demo. App.tsx sets the first demo when it
+ * loads, before anything reads it. */
+export const selected = signal<DemoEntry>(undefined as unknown as DemoEntry);
+
 /** The demo shown (the desktop layout's selection, the phone's pushed demo):
  * its page reads the name and what it shows for its header. */
-export const shownDemo = signal<DemoEntry | null>(null);
+export const shownDemo = (desktop: boolean) => (desktop ? selected() : (nav.routes().find((r) => r.name === "demo")?.demo ?? null));

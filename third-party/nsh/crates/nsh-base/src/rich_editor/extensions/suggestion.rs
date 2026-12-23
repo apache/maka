@@ -106,7 +106,7 @@ fn is_space(c: char) -> bool {
 /// Triggers are few and fixed per editor, so their compiled expressions are
 /// kept per thread; this runs on every transaction (keystroke, caret move).
 fn cached_regex(pattern: &str) -> Option<Regex> {
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static CACHE: std::cell::RefCell<HashMap<String, Option<Regex>>> =
             std::cell::RefCell::new(HashMap::new());
     }

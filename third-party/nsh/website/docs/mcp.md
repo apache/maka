@@ -1,7 +1,7 @@
 ---
 title: NSH MCP Server
 description: The Native Shell MCP server at https://mcp.nsh.dev gives Claude, ChatGPT and coding agents the NSH docs of a release and renders the UI they write as a live, interactive NSH app in the chat, ready to download as an nsh project.
-order: 59.5
+order: 40
 group: tools
 ---
 

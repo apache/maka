@@ -122,6 +122,7 @@ tap id:case-launch-at-login
 # A run that cannot launch at login (headless, as a view embedded in another
 # app and `nsh run`): reading it is false, turning it on rejects, and so does
 # a wrong use, with a TypeError.
+expect First launch: [] in ""
 expect Launch at login: boolean false
 tap id:enable
 expect Set: true ERR_FEATURE_UNAVAILABLE_ON_PLATFORM

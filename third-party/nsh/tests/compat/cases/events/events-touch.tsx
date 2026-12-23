@@ -35,6 +35,7 @@ function App() {
       >
         <View
           testID="pad"
+          class="group bg-[#292d35] active:bg-[#a8c7fa]"
           style={{ height: 60 }}
           onTouchStart={(e) =>
             note(
@@ -58,7 +59,9 @@ function App() {
           onResponderMove={(e) => note(a, `rmove ${e.locationX}`)}
           onResponderEnd={(e) => note(a, `rend ${e.locationX}`)}
           onResponderRelease={() => note(a, "release")}
-        />
+        >
+          <View testID="grip" class="w-1 h-10 bg-[#292d35] group-active:bg-[#a8c7fa]" />
+        </View>
       </View>
       <Text>{"A: " + a().join(" | ")}</Text>
       <View
@@ -86,17 +89,22 @@ function App() {
       <Text>{"B: " + b().join(" | ")}</Text>
       <View
         testID="c-parent"
+        class="bg-[#292d35] active:bg-[#a8c7fa]"
         onMoveShouldSetResponder={(_, g) => {
           note(c, `want ${g.dx},${g.dy} at ${g.moveX},${g.moveY} of ${g.numberActiveTouches}`);
           return true;
         }}
-        onResponderGrant={() => note(c, "parent grant")}
+        onResponderGrant={() => {
+          note(c, "parent grant");
+          return false;
+        }}
         onResponderTerminate={() => note(c, "parent terminate")}
         onTouchCancelCapture={() => note(c, "capcancel")}
         onTouchCancel={() => note(c, "cancel")}
       >
         <View
           testID="yielder"
+          class="bg-[#292d35] active:bg-[#a8c7fa]"
           style={{ height: 40 }}
           onStartShouldSetResponder={() => true}
           onResponderGrant={() => note(c, "yielder grant")}

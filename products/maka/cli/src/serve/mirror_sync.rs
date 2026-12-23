@@ -65,7 +65,7 @@ const SESSION_RETRY_BASE: Duration = Duration::from_secs(20);
 const SESSION_RETRY_MAX: Duration = Duration::from_secs(300);
 const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const CHECKPOINT_FILE: &str = "mirror-sync-checkpoint.json";
-const CHECKPOINT_VERSION: u32 = 2;
+const CHECKPOINT_VERSION: u32 = 3;
 const ENDPOINT: &str = maka_agent_api::EXPORT;
 
 #[derive(Default, PartialEq, Eq, Deserialize)]

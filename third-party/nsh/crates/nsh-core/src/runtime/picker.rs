@@ -3,10 +3,10 @@
 //! desktops, `<input type=file>` in a browser) and for files of any type
 //! (iOS `UIDocumentPickerViewController`, Android's `ACTION_OPEN_DOCUMENT`,
 //! the same panel and input). What is picked reaches JS as `File`s whose
-//! bytes stay native ([`crate::picker`]). Needs the
-//! `picker` capability when the app declares capabilities: without it a
-//! pick rejects with `ERR_ACCESS_DENIED` (checked here, in the call; the
-//! core also refuses the picks of Rust components, which then get none).
+//! bytes stay native ([`crate::picker`]). Needs the `picker` capability
+//! when the app declares capabilities: without it a pick rejects with
+//! `ERR_ACCESS_DENIED` (checked here, in the call; the core also refuses
+//! the picks of Rust components, which then get none).
 
 use crate::{
     element::{

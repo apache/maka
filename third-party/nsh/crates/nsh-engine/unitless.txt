@@ -2,6 +2,7 @@
 # "Typed API"): one item path per line, then the reason.
 
 EnvironmentPins.font_scale                                       # a font scale factor
+EnvironmentPins.ui_scale                                         # a UI scale factor
 EngineControl::zoom(scale)                                       # a zoom scale factor
 perf::PerfSnapshot.commits                                       # a rate (commits per second)
 perf::PerfSnapshot.dropped                                       # a share of frames, 0..1

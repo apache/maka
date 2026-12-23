@@ -38,6 +38,12 @@ pub(crate) struct Requests {
     pub(crate) font_weights: tokio::sync::mpsc::UnboundedReceiver<i16>,
 }
 
+pub(crate) fn enable_links(config: &mut EngineConfig) {
+    if let nsh_engine::App::Js(bundle) = &mut config.app {
+        bundle.links.set_schemes(["maka"]);
+    }
+}
+
 pub(crate) fn parse_font_weight_offset(data: &JsonValue) -> Option<i16> {
     data["offset"]
         .as_i64()
@@ -110,6 +116,7 @@ impl Shell {
     }
 
     pub(crate) fn attach(&self, mut config: EngineConfig) -> EngineConfig {
+        enable_links(&mut config);
         config.context = config
             .context
             .with(maka_workbench::Foreground(self.foreground.clone()));

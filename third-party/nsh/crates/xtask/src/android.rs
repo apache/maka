@@ -7,9 +7,9 @@ use std::{
     process::Command,
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 
-use crate::term;
+use crate::{runtime::RuntimeCrate, term};
 
 /// ABIs built by default: phones' 64-bit and 32-bit processes, and the
 /// emulators of x86-64 hosts.
@@ -134,8 +134,11 @@ pub(crate) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Builds `libnsh.so` for `abis` and `classes.dex` into
-/// `target/android/<profile>[-dev]`, returning that directory.
+/// Builds `libnsh.so` for `abis` (unless `dex_only`, for an app that
+/// builds its own library) and `classes.dex` into
+/// `target/android/<profile>[-dev]`, returning that directory. With
+/// `runtime`, `libnsh.so` is that crate's library, and the directory is in
+/// its target directory: `nsh/android/<profile>[-dev]`.
 ///
 /// Release libraries go into `lib/<abi>` without their symbol tables and
 /// debug info (a quarter of each library),
@@ -143,42 +146,55 @@ pub(crate) fn root() -> PathBuf {
 /// table for the names in crash reports; `symbols/<abi>` keeps them whole,
 /// for `ndk-stack`, debuggers, Play Console and the AAR (Gradle strips what
 /// it packages and keeps the symbols itself).
-pub(crate) fn build(release: bool, dev: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
+pub(crate) fn build(
+    release: bool,
+    dev: bool,
+    abis: &[String],
+    dex_only: bool,
+    runtime: Option<&RuntimeCrate>,
+) -> anyhow::Result<PathBuf> {
     let sdk = Sdk::find()?;
     let profile = if release { "release" } else { "debug" };
-    // The checkout's `target/`, wherever Cargo builds: a checkout's `nsh`
-    // looks for it next to its own profile directory there.
-    let out = root().join("target/android").join(if dev {
+    let variant = if dev {
         format!("{profile}-dev")
     } else {
         profile.to_owned()
-    });
-    for abi in abis {
-        let triple = triple(abi)?;
-        let so = cargo_lib(&sdk, triple, abi, release, dev)?;
-        check_elf(&sdk, &so)?;
-        let dest = out.join("lib").join(abi);
-        fs::create_dir_all(&dest)?;
-        // Unchanged files keep their times: `nsh run` rebuilds and
-        // reinstalls the development host when they change.
-        let dest = dest.join("libnsh.so");
-        let symbols = out.join("symbols").join(abi).join("libnsh.so");
-        if up_to_date(&dest, std::slice::from_ref(&so)) && symbols.exists() {
-            continue;
+    };
+    let out = match runtime {
+        Some(runtime) => runtime.target_dir.join("nsh/android").join(variant),
+        // The checkout's `target/`, wherever Cargo builds: a checkout's `nsh`
+        // looks for it next to its own profile directory there.
+        None => root().join("target/android").join(variant),
+    };
+    if !dex_only {
+        for abi in abis {
+            let triple = triple(abi)?;
+            let so = cargo_lib(&sdk, triple, abi, release, dev, runtime)?;
+            check_elf(&sdk, &so)?;
+            check_exports(&sdk, &so, runtime.is_some())?;
+            let dest = out.join("lib").join(abi);
+            fs::create_dir_all(&dest)?;
+            // Unchanged files keep their times: `nsh run` rebuilds and
+            // reinstalls the development host when they change.
+            let dest = dest.join("libnsh.so");
+            let symbols = out.join("symbols").join(abi).join("libnsh.so");
+            if up_to_date(&dest, std::slice::from_ref(&so)) && symbols.exists() {
+                continue;
+            }
+            fs::create_dir_all(symbols.parent().context("symbols directory")?)?;
+            fs::copy(&so, &symbols)?;
+            strip(
+                &sdk,
+                if release {
+                    "--strip-unneeded"
+                } else {
+                    "--strip-debug"
+                },
+                &so,
+                &dest,
+            )?;
+            check_elf(&sdk, &dest)?;
         }
-        fs::create_dir_all(symbols.parent().context("symbols directory")?)?;
-        fs::copy(&so, &symbols)?;
-        strip(
-            &sdk,
-            if release {
-                "--strip-unneeded"
-            } else {
-                "--strip-debug"
-            },
-            &so,
-            &dest,
-        )?;
-        check_elf(&sdk, &dest)?;
     }
     let java_dir = root().join("crates/nsh-platform-android/java");
     let mut sources = Vec::new();
@@ -276,6 +292,63 @@ fn check_load_alignment(headers: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Checks that `library` exports what loading it needs: `JNI_OnLoad`, which
+/// sets up the runtime, and a runtime crate's (`app_sets`) UI sets
+/// (`ui_sets!`), which `nsh-platform-android` looks up by name.
+fn check_exports(sdk: &Sdk, library: &Path, app_sets: bool) -> anyhow::Result<()> {
+    let output = Command::new(sdk.toolchain().join("bin/llvm-nm"))
+        .args(["-D", "--defined-only"])
+        .arg(library)
+        .output()
+        .with_context(|| format!("list the dynamic symbols of {}", library.display()))?;
+    ensure!(
+        output.status.success(),
+        "llvm-nm failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let symbols = String::from_utf8(output.stdout)?;
+    missing_exports(&symbols, app_sets).with_context(|| format!("{}", library.display()))
+}
+
+/// The symbols of [`check_exports`] that `nm` (`llvm-nm -D` output) lacks.
+fn missing_exports(nm: &str, app_sets: bool) -> anyhow::Result<()> {
+    let exported: Vec<&str> = nm
+        .lines()
+        .filter_map(|line| line.split_whitespace().next_back())
+        .collect();
+    let mut needed = vec!["JNI_OnLoad"];
+    if app_sets {
+        needed.push("nsh_app_ui_sets");
+    }
+    let missing: Vec<_> = needed
+        .into_iter()
+        .filter(|name| !exported.contains(name))
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "it does not export {}{}",
+        missing.join(", "),
+        if app_sets && missing.contains(&"JNI_OnLoad") {
+            " (rustc links no dependency a crate never names: the runtime crate calls `nsh::ui_sets!`)"
+        } else if missing.contains(&"nsh_app_ui_sets") {
+            " (a runtime crate calls `nsh::ui_sets!`, the `ui_sets!` of nsh-platform-android)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+/// What a runtime crate's library is linked with, as `nsh-platform-android`'s
+/// `build.rs` links the official one (`cargo:rustc-link-arg-cdylib`, which
+/// applies to that package's own library only): LOAD segments and RELRO
+/// for 16 KB pages, packed relocations.
+const LINK_ARGS: [&str; 3] = [
+    "-Wl,-z,max-page-size=16384",
+    "-Wl,-z,common-page-size=16384",
+    "-Wl,--pack-dyn-relocs=android",
+];
 
 /// The NDK's name of `triple` in its compilers' names: ARMv7's is
 /// `armv7a-linux-androideabi`, the others are Rust's.
@@ -394,7 +467,32 @@ fn cargo_lib(
     abi: &str,
     release: bool,
     dev: bool,
+    runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
+    let profile = if release { "release" } else { "debug" };
+    if let Some(runtime) = runtime {
+        // Its library, whatever crate types it lists, as a cdylib; the
+        // APK and the AAR name it `libnsh.so`.
+        let mut cmd = ndk_cargo(sdk, triple, "rustc");
+        runtime.apply(&mut cmd);
+        cmd.args(["--lib", "--crate-type", "cdylib", "--target", triple]);
+        if release {
+            cmd.arg("--release");
+        }
+        if dev {
+            cmd.arg("--features").arg(runtime.features(&["dev"]));
+        }
+        cmd.arg("--");
+        for arg in LINK_ARGS {
+            cmd.arg("-C").arg(format!("link-arg={arg}"));
+        }
+        term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
+        return Ok(runtime
+            .target_dir
+            .join(triple)
+            .join(profile)
+            .join(format!("lib{}.so", runtime.lib)));
+    }
     let mut cmd = ndk_cargo(sdk, triple, "build");
     cmd.args(["-p", "nsh-platform-android", "--target", triple]);
     if release {
@@ -404,7 +502,6 @@ fn cargo_lib(
         cmd.args(["--features", "dev"]);
     }
     term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
-    let profile = if release { "release" } else { "debug" };
     Ok(crate::cargo::target_dir()?
         .join(triple)
         .join(profile)
@@ -530,11 +627,20 @@ pub(crate) struct EmbedOptions {
     /// ABIs to build (default: arm64-v8a, armeabi-v7a and x86_64).
     #[arg(long)]
     pub(crate) abi: Vec<String>,
+    /// Build this crate (its directory or `Cargo.toml`) as `libnsh.so`
+    /// instead of `nsh-platform-android`: an embedding app's runtime with UI
+    /// sets of its own. It depends on this checkout's `nsh-platform-android`
+    /// (a path, or a git dependency on its commit) and calls `nsh::ui_sets!`
+    /// with `nsh/base` and its sets; its library, of any name, is built as a
+    /// cdylib. The archives go to `<its target directory>/nsh/embed/android`.
+    #[arg(long, value_name = "CRATE")]
+    pub(crate) runtime: Option<PathBuf>,
 }
 
 /// `cargo xtask android-embed`: the Android libraries into
-/// `dist/nsh/embed/android`. Release only: the archive carries
-/// `symbols/<abi>/libnsh.so`.
+/// `dist/nsh/embed/android`, or a runtime crate's into
+/// `<its target directory>/nsh/embed/android`. Release only: the archive
+/// carries `symbols/<abi>/libnsh.so`.
 pub(crate) fn embed(options: EmbedOptions) -> anyhow::Result<PathBuf> {
     let abis = if options.abi.is_empty() {
         ABIS.iter().map(|abi| (*abi).to_string()).collect()
@@ -542,14 +648,26 @@ pub(crate) fn embed(options: EmbedOptions) -> anyhow::Result<PathBuf> {
         options.abi
     };
     let root = root();
-    let out = root.join("dist/nsh/embed/android");
+    let runtime = match &options.runtime {
+        Some(path) => Some(RuntimeCrate::resolve(
+            path,
+            "nsh-platform-android",
+            triple(&abis[0])?,
+            &["crates/nsh-platform-android/java"],
+        )?),
+        None => None,
+    };
+    let out = match &runtime {
+        Some(runtime) => runtime.target_dir.join("nsh/embed/android"),
+        None => root.join("dist/nsh/embed/android"),
+    };
     let variants: &[(bool, &str)] = if options.no_dev {
         &[(false, "nsh.aar")]
     } else {
         &[(false, "nsh.aar"), (true, "nsh-dev.aar")]
     };
     for &(dev, name) in variants {
-        let built = build(true, dev, &abis)?;
+        let built = build(true, dev, &abis, false, runtime.as_ref())?;
         let aar = out.join(name);
         make_aar(&built, &abis, dev, &aar)?;
         term::done(format!(
@@ -676,7 +794,39 @@ fn zip_dir(dir: &Path, archive: &Path) -> anyhow::Result<()> {
 mod tests {
     use std::{fs, io::Read as _};
 
-    use super::{AAR_KEEP_RULES, check_load_alignment, check_packed_relocations, make_aar};
+    use super::{
+        AAR_KEEP_RULES, LINK_ARGS, check_load_alignment, check_packed_relocations, make_aar,
+        missing_exports,
+    };
+
+    /// A runtime crate's library is linked as the official one.
+    #[test]
+    fn runtime_crates_link_as_the_platform_crate() {
+        let build_rs =
+            fs::read_to_string(super::root().join("crates/nsh-platform-android/build.rs")).unwrap();
+        let official: Vec<&str> = build_rs
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("println!(\"cargo:rustc-link-arg-cdylib=")
+            })
+            .map(|rest| rest.trim_end_matches("\");").trim_end_matches('"'))
+            .collect();
+        assert_eq!(official, LINK_ARGS);
+    }
+
+    #[test]
+    fn a_runtime_exports_what_loading_it_needs() {
+        let nm = "000000000123 T JNI_OnLoad\n000000000456 T Java_com_longbridge_nsh_Native_run\n";
+        missing_exports(nm, false).unwrap();
+        let error = missing_exports(nm, true).unwrap_err().to_string();
+        assert!(error.contains("nsh_app_ui_sets"), "{error}");
+        missing_exports(&format!("{nm}000000000789 T nsh_app_ui_sets\n"), true).unwrap();
+        let error = missing_exports("000000000456 T nsh_app_ui_sets\n", true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("JNI_OnLoad"), "{error}");
+    }
 
     #[test]
     fn load_segments_support_16_kb_pages() {

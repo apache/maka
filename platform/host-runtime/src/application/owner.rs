@@ -2310,14 +2310,14 @@ impl Owner {
                                         };
                                     }
                                 if let Some(Err(error)) = &state_commit {
-                                    let diagnostic = operation_failure("operation_state_commit", error, claim.reference(), execution.id());
                                     handler = if super::completion::state_rejected(error) {
                                         let diagnostic = match error.underlying() {
                                             maka_event_log::StoreError::StatementRejected { diagnostic, .. } => diagnostic.clone(),
-                                            _ => diagnostic,
+                                            _ => error.to_string(),
                                         };
                                         HandlerOutcome::Returned(Err(diagnostic))
                                     } else {
+                                        let diagnostic = operation_failure("operation_state_commit", error, claim.reference(), execution.id());
                                         HandlerOutcome::Unknown(diagnostic)
                                     };
                                 }

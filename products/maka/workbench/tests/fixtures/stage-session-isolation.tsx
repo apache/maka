@@ -94,6 +94,7 @@ let releaseCheck: (() => void) | undefined;
 let hold = false;
 const host = createHost({
   state: () => 'connected',
+  pdfViewerUrl: async () => 'http://127.0.0.1:1/v/test-token/index.html',
   assetUri: (uri: string) => uri,
   markdownLink: (target: string) => {
     if (target.startsWith('attachment:')) {
@@ -107,6 +108,19 @@ const host = createHost({
   pathLabel: (p: unknown) => (typeof p === 'string' ? p : 'file'),
   async query(_endpoint: string, method: string, input: Record<string, unknown>) {
     if (method === 'readFileRange') {
+      if ((input.path as { absolute?: string }).absolute === '/tmp/shared.pdf') {
+        if (input.sessionId !== 'session-a') return { kind: 'absent' };
+        return {
+          kind: 'ready',
+          version: 'shared',
+          totalBytes: 8,
+          offset: 0,
+          bytesRead: input.limit === 1 ? 1 : 8,
+          eof: input.limit !== 1,
+          dataBase64: input.limit === 1 ? 'JQ==' : 'JVBERi0xLjc=',
+          mimeType: 'application/pdf',
+        };
+      }
       if (hold)
         await new Promise<void>((resolve) => {
           releaseCheck = resolve;
@@ -155,11 +169,27 @@ const host = createHost({
       return null;
     }
     if (method === 'readDocxPreview') {
+      if (
+        (input.path as { absolute?: string }).absolute === '/tmp/shared.docx' &&
+        input.sessionId === 'session-a'
+      ) {
+        return {
+          kind: 'ready',
+          version: 'shared',
+          rangeVersion: 'shared-range',
+          bytes: 1024,
+          paragraphCount: 1,
+          wordCount: 2,
+          truncated: false,
+          markdown: 'Payment terms',
+        };
+      }
       const path = input.path as { attachment?: { id?: string } } | undefined;
       if (path?.attachment?.id === DOC_ATTACHMENT_ID) {
         return {
           kind: 'ready',
           version: 'sha256:' + 'a'.repeat(64),
+          rangeVersion: 'sha256:' + 'a'.repeat(64),
           bytes: 2048,
           title: 'Attachment Spec',
           author: 'Maka',
@@ -304,7 +334,7 @@ function App() {
       >
         <Text>{`state:${summary()}`}</Text>
         <Text>{`handoff:${handoffSummary()}`}</Text>
-        <If when={activeFileModel()?.tableQuestion}>
+        <If when={activeFileModel()?.selectionQuestion}>
           <Button
             onPress={async () => {
               let latest = false;
@@ -370,7 +400,42 @@ function App() {
             Switch to B
           </Button>
         </If>
-        <Button onPress={openWorkbook}>Open Workbook</Button>
+        <View style={{ flexDirection: 'row' }}>
+          <Button onPress={openWorkbook}>Open Workbook</Button>
+          <Button
+            onPress={() => {
+              inWorkbench.set(true);
+              resources.openFileRaw({
+                sessionId: 'session-a',
+                path: { absolute: '/tmp/shared.pdf' },
+                title: 'shared.pdf',
+                parent: null,
+              });
+            }}
+          >
+            Open PDF in Workbench
+          </Button>
+          <Each of={['docx', 'pdf']}>
+            {(extension) => (
+              <Button
+                onPress={() =>
+                  resources.openFileRaw(
+                    {
+                      sessionId: 'session-a',
+                      path: { absolute: '/tmp/shared.' + extension() },
+                      title: 'shared.' + extension(),
+                      parent: null,
+                    },
+                    undefined,
+                    'session-b',
+                  )
+                }
+              >
+                {'Shared ' + extension().toUpperCase()}
+              </Button>
+            )}
+          </Each>
+        </View>
         <Button
           onPress={() => {
             withCard.set(true);
@@ -555,24 +620,27 @@ function App() {
         >
           Open Encrypted Docx Attachment Link
         </Button>
-        <Each of={activeFileModel() ? [activeFileModel()!] : []} key={(m) => m.target.title}>
-          {(m) => (
-            <View style={{ flex: 1, minHeight: 160 }}>
-              <CurrentFile
-                model={m()}
-                openImageViewer={() => {}}
-                selectionAsk={{
-                  mode: () => 'send',
-                  deliver: (quote, text, mode) =>
-                    resources.deliverPrompt('session-a', { quotes: [quote], text }, mode),
-                }}
-                canAsk={() => true}
-                onAsk={(quote) =>
-                  resources.deliverPrompt('session-b', { quotes: [quote] }, 'insert')
-                }
-              />
-            </View>
-          )}
+        <Each of={activeFileModel() ? [activeFileModel()!] : []} key={(m) => m}>
+          {(m) => {
+            const tab = resources.activeTab()!;
+            return (
+              <View style={{ flex: 1, minHeight: 160 }}>
+                <CurrentFile
+                  model={m()}
+                  openImageViewer={() => {}}
+                  selectionAsk={{
+                    mode: () => 'send',
+                    deliver: (quote, text, mode) =>
+                      resources.deliverPrompt(tab.sessionId!, { quotes: [quote], text }, mode),
+                  }}
+                  canAsk={() => true}
+                  onAsk={(quote) =>
+                    resources.deliverPrompt('session-b', { quotes: [quote] }, 'insert')
+                  }
+                />
+              </View>
+            );
+          }}
         </Each>
       </View>
       <StageOverlays resources={resources} visible={visible} />
@@ -598,6 +666,7 @@ function App() {
           preview={(docked) => (
             <View style={{ flex: 1 }}>
               <Text>{docked ? 'Docked workbook' : 'Workbook dialog'}</Text>
+              <Text>{delivered()}</Text>
               <If when={docked} else={<Button onPress={closePreview}>Close preview</Button>}>
                 <Button onPress={() => resources.setFullscreen(!resources.fullscreen())}>
                   {resources.fullscreen() ? 'Restore workbook' : 'Fullscreen workbook'}
@@ -607,6 +676,7 @@ function App() {
                 model={activeFileModel()!}
                 openImageViewer={() => {}}
                 selectionAsk={{
+                  insideDialog: !docked,
                   mode: () => 'send',
                   deliver: (quote, text, mode) =>
                     resources.deliverPrompt('session-a', { quotes: [quote], text }, mode),

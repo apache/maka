@@ -18,6 +18,7 @@
  */
 
 import { Canvas, computed, Text, token, View } from 'nsh';
+import { hasLiquidGlass } from 'nsh/mobile';
 import { Progress } from 'nsh/base';
 import { remainingPercent, shortUsagePeriod } from '../../../../workbench/app/composerUsageSummary';
 import {
@@ -30,7 +31,7 @@ import type { ChatUsage } from './chatUsage';
 import type { AgentSessionMetrics } from '../../bridge';
 import { currentLocale, tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
-import { Button, GroupRow, InsetGroup } from '../../ui';
+import { glassSurfaceStyle, GroupRow, InsetGroup } from '../../ui';
 
 export function contextRatio(metrics: AgentSessionMetrics) {
   const { contextTokens, contextWindow } = metrics;
@@ -113,6 +114,13 @@ function windowText(limit: UsageWindow) {
     .join(' ');
 }
 
+// Leave room for a localized “12h 100 %” plus both insets.
+const usageLabelWidth = 64;
+const usagePadding = 8;
+export function usagePillWidth(scale: number) {
+  return usagePadding * 2 + Math.ceil(usageLabelWidth * Math.max(1, Math.min(1.5, scale)));
+}
+
 export function UsageButton(props: {
   width: number;
   limit: UsageWindow | null;
@@ -133,16 +141,20 @@ export function UsageButton(props: {
     return [tr('Usage & Details'), ...value].filter(Boolean).join(', ');
   };
   return (
-    <Button
+    <View
+      role="button"
+      hitSlop={{ top: 4, bottom: 4 }}
+      activeStyle={hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }}
       testID="chat-keyboard-usage"
       accessibilityLabel={label()}
       onPress={props.onPress}
       style={{
         width: props.width,
-        height: 44,
+        ...glassSurfaceStyle(18, { interactive: true }),
+        minHeight: 36,
+        paddingHorizontal: usagePadding,
         alignItems: 'center',
         justifyContent: 'center',
-        borderRadius: 12,
         flexShrink: 0,
       }}
     >
@@ -156,6 +168,7 @@ export function UsageButton(props: {
       >
         {(limit) => (
           <Text
+            maxFontSizeMultiplier={(props.width - 2 * usagePadding) / usageLabelWidth}
             style={{
               ...type.caption,
               color: quotaColor(limit()) ?? token('glass-foreground'),
@@ -167,7 +180,7 @@ export function UsageButton(props: {
           </Text>
         )}
       </If>
-    </Button>
+    </View>
   );
 }
 
@@ -189,8 +202,16 @@ function limitValue(limit: UsageLimit) {
       }).format(limit.resetsAt * 1000);
       return remaining + ' · ' + tr('Resets {time}', { time });
     }
-    case 'balance':
-      return tr('Remaining') + ' ' + formatUsageBalance(limit.amount, limit.unit);
+    case 'balance': {
+      const format = new Intl.NumberFormat(currentLocale(), {
+        maximumFractionDigits: 2,
+      });
+      return (
+        tr('Remaining') +
+        ' ' +
+        formatUsageBalance(limit.amount, limit.unit, (value) => format.format(value))
+      );
+    }
     case 'disabled':
       return tr('Disabled');
     case 'unlimited':

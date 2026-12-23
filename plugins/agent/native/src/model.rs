@@ -643,6 +643,13 @@ impl Source {
                 ProviderAuth::RequestHeaders(headers)
             }
         };
+        let mut request_headers = material.request_headers;
+        if self.accepted.provider.package_id == maka_providers::api::ID {
+            maka_providers::api::strip_managed_request_headers(
+                &self.accepted.provider.name,
+                &mut request_headers,
+            );
+        }
         Ok(PreparedModel {
             provider_id: self.accepted.provider.name.clone(),
             provider: ProviderConfig {
@@ -660,7 +667,7 @@ impl Source {
                 model: self.accepted.binding.model.clone(),
                 base_url: model.base_url,
                 auth,
-                headers: material.request_headers,
+                headers: request_headers,
                 network,
                 body_overlay: self
                     .accepted
@@ -1151,5 +1158,254 @@ pub(crate) fn inference_outcome(
         ModelError::Adapter(_) | ModelError::TimedOut | ModelError::CleanupUnconfirmed => {
             Outcome::Unknown
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::composition::SourceKind;
+    use maka_agent_facts::configuration::{
+        CatalogMutationResult,
+        headers::{RequestHeadersQueryResult, RequestHeadersReplace, RequestHeadersReplaceResult},
+    };
+    use maka_agent_facts::provider::Credential;
+    use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+    use maka_mock_ai::{MockAiBuilder, TurnPlan};
+    use maka_model::{ModelExecutor, ModelRequest};
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+    use uuid::Uuid;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commandcode_legacy_saved_session_id_is_replaced_with_distinct_per_conversation_ids() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let server = MockAiBuilder::new()
+                .handler_fn(|_, _| TurnPlan::text("ok"))
+                .start()
+                .await
+                .unwrap();
+            let base = server.base_url();
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = Arc::new(
+                RootOwner::create(
+                    &dir.path().join("root"),
+                    &RootNamespaces {
+                        ownership: dir.path().join("ownership"),
+                        control: dir.path().join("control"),
+                    },
+                )
+                .unwrap(),
+            );
+            let config = Arc::new(ConfigurationStore::for_root(root).await.unwrap());
+            let provider = json!({
+                "packageId": maka_providers::api::ID,
+                "entryId": maka_providers::api::ID,
+                "scope": "profile",
+                "name": "commandcode",
+            });
+            let CatalogMutationResult::Committed {
+                connection: Some(connection),
+                ..
+            } = config
+                .create_connection(
+                    serde_json::from_value(json!({
+                        "expectedCatalogRevision": 0,
+                        "connection": {
+                            "slug": "commandcode-legacy",
+                            "name": "Command Code Legacy",
+                            "provider": provider,
+                            "configuration": {"baseUrl": base},
+                            "enabled": true,
+                            "enabledModelIds": ["openai/gpt-5"],
+                            "modelOverrides": {
+                                "openai/gpt-5": {"contextWindow": 128000}
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("create connection")
+            };
+
+            let LoginPreparation::Ready(login) = config
+                .prepare_oauth_login(
+                    serde_json::from_value(json!({
+                        "expectedCredential": null,
+                        "attemptId": Uuid::new_v4(),
+                        "target": {
+                            "kind": "existing",
+                            "expected": {
+                                "connectionId": connection.connection_id,
+                                "revision": connection.revision,
+                                "provider": provider,
+                                "slug": "commandcode-legacy",
+                                "configuration": {"baseUrl": base}
+                            },
+                            "configuration": {"baseUrl": base}
+                        },
+                        "authentication": {"method": "api-key", "input": {"apiKey": "sk-cc-test"}}
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("prepare credential")
+            };
+            assert!(login.claim().await.unwrap());
+            assert!(matches!(
+                login
+                    .complete(
+                        Credential {
+                            secret: "sk-cc-test".into(),
+                            refresh_at: None,
+                        },
+                        1,
+                    )
+                    .await
+                    .unwrap(),
+                LoginCompletion::Committed(_)
+            ));
+
+            // Save a legacy custom CommandCode-Session-Id alongside an unrelated custom header.
+            let RequestHeadersQueryResult::Found { basis, .. } = config
+                .request_headers(connection.connection_id.clone())
+                .await
+                .unwrap()
+            else {
+                panic!("query request headers")
+            };
+            let replace: RequestHeadersReplace = serde_json::from_value(json!({
+                "expected": basis,
+                "headers": [
+                    {"name": "CommandCode-Session-Id", "value": "legacy-static-session"},
+                    {"name": "X-Custom-Header", "value": "keep-me"}
+                ]
+            }))
+            .unwrap();
+            assert!(matches!(
+                config.replace_request_headers(replace, 2).await.unwrap(),
+                RequestHeadersReplaceResult::Committed { .. }
+            ));
+
+            let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().unwrap(),
+            ));
+            let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+            let workers = TaskTracker::new();
+            let stop = CancellationToken::new();
+            let credentials = Credentials {
+                executor: executor.clone(),
+                refresh: Arc::new(oauth::Authority::new(workers.clone(), stop.clone())),
+                inventory: Arc::new(codex_inventory::Authority::new(
+                    workers.clone(),
+                    stop.clone(),
+                )),
+                router: None,
+                observation: None,
+            };
+            let revision = SourceRevision {
+                package_id: maka_providers::api::ID.into(),
+                entry_id: maka_providers::api::ID.into(),
+                kind: SourceKind::ModelAdapter,
+                name: "commandcode".into(),
+                activation: "1".into(),
+                revision: "1".into(),
+            };
+            let selection = ModelSelection {
+                host_root_id: None,
+                connection_id: connection.connection_id.clone(),
+                model_id: "openai/gpt-5".into(),
+                service_tier: None,
+            };
+
+            let send_turn = |session_id: String| {
+                let config = config.clone();
+                let catalog = catalog.clone();
+                let credentials = credentials.clone();
+                let selection = selection.clone();
+                let revision = revision.clone();
+                let executor = executor.clone();
+                async move {
+                    let source = Source::select(
+                        config,
+                        catalog,
+                        credentials,
+                        selection,
+                        None,
+                        session_id,
+                        revision,
+                    )
+                    .await
+                    .unwrap();
+                    let prepared = source.capture().await.unwrap();
+                    let request = ModelRequest {
+                        operation: maka_agent_facts::context::ModelOperation::Inference,
+                        language: maka_agent_facts::language::Language::EN,
+                        provider: prepared.provider,
+                        prompt: vec![maka_model::prompt::Message::user("hello")].into(),
+                        tools: vec![],
+                        tool_choice: Default::default(),
+                        provider_options: prepared.options,
+                        max_output_tokens: Some(32),
+                    };
+                    let mut stream = executor
+                        .stream(request, CancellationToken::new())
+                        .await
+                        .unwrap();
+                    while let Some(event) = stream.next().await {
+                        event.unwrap();
+                    }
+                    stream.cancel_and_wait().await.unwrap();
+                }
+            };
+
+            let conv_a = format!("ma_{}_conv_a", "a".repeat(32));
+            let conv_b = format!("ma_{}_conv_b", "b".repeat(32));
+            send_turn(conv_a.clone()).await;
+            send_turn(conv_a.clone()).await;
+            send_turn(conv_b.clone()).await;
+
+            let recorded = server.recorded_requests();
+            assert_eq!(recorded.len(), 3);
+            let header = |idx: usize, name: &str| {
+                recorded[idx]
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+            };
+
+            assert_eq!(header(0, "commandcode-session-id"), Some(conv_a.as_str()));
+            assert_eq!(header(1, "commandcode-session-id"), Some(conv_a.as_str()));
+            assert_eq!(header(2, "commandcode-session-id"), Some(conv_b.as_str()));
+            assert_ne!(
+                header(0, "commandcode-session-id"),
+                header(2, "commandcode-session-id")
+            );
+            for i in 0..3 {
+                assert_ne!(
+                    header(i, "commandcode-session-id"),
+                    Some("legacy-static-session")
+                );
+                assert_eq!(header(i, "authorization"), Some("Bearer sk-cc-test"));
+                assert_eq!(header(i, "x-custom-header"), Some("keep-me"));
+            }
+
+            stop.cancel();
+            workers.close();
+            workers.wait().await;
+            server.shutdown().await;
+        })
+        .await
+        .unwrap();
     }
 }

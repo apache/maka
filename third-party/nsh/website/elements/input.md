@@ -118,10 +118,10 @@ methods in Rust (UIKit tints the caret and the selection with one color, the car
 |---|---|---|---|
 | `placeholderColor` | `.placeholder_color(..)` | `placeholder:text-*` | The placeholder's color. |
 | `caretColor` | `.caret_color(..)` | `caret-*` | The caret's color. |
-| `selectionColor` | `.selection_color(..)` | `selection:text-*` | The selection highlight's color. |
+| `selectionColor` | `.selection_color(..)` | `selection:bg-*` | The selection highlight's color: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written. On Windows the highlight is blended over the color behind the field (its background, or the nearest one around it); on iOS UIKit draws it from this color, as the field's tint. |
 
 ```tsx tabs
-<Input placeholder="Search" class="text-zinc-900 placeholder:text-zinc-400 selection:text-blue-600" />
+<Input placeholder="Search" class="text-zinc-900 placeholder:text-zinc-400 selection:bg-blue-600" />
 <Input placeholder="Search" style={{ placeholderColor: "#9ca3af", caretColor: "#2563eb", selectionColor: "#93c5fd" }} />
 ```
 

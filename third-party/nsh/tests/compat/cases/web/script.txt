@@ -134,6 +134,7 @@ expect dec.labels=[utf-8,utf-8,utf-8,utf-16le,utf-16be,windows-1252,windows-1252
 expect dec.unknownLabel=threw RangeError
 expect dec.utf16le=hi
 expect dec.utf16be=hi
+expect buffer.utf16be=[A中,A中]
 expect dec.windows1252=41 20ac e9
 expect dec.roundTrip=true
 expect btoa.hello=aGVsbG8=
