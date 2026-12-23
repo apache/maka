@@ -19,9 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import './settingsTestHost.mjs';
-
-const {
+import {
   CHAT_PACKAGE,
   CHAT_SPACE_ID,
   buildInitialRoomLayout,
@@ -40,7 +38,7 @@ const {
   switchPrimarySpace,
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
-} = await import('../app/roomSpacesCore.ts');
+} from '../app/roomSpacesCore.ts';
 
 test('poker → arena → poker only accepts events and send failures from the mounted view', async () => {
   let token = 'poker-1';
@@ -278,6 +276,7 @@ test('base64 binary helpers round-trip arbitrary non-UTF8 bytes cleanly', () => 
   assert.deepEqual(Array.from(decodeBase64Bytes('')), []);
 });
 
+await import('./settingsTestHost.mjs');
 const { dispatchRoomModelShare } = await import('../app/roomModelShare.ts');
 const { createSpaceClient } = await import('../../../../packages/plugin-sdk/src/space.ts');
 
