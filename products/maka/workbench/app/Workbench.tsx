@@ -49,7 +49,7 @@ import {
   ResizablePanelGroup,
 } from 'nsh/base';
 import brandMark from './assets/tray-bold.svg';
-import { C, dropdownMotionProps, motion, radius, SidebarToggle } from './ui';
+import { C, dropdownMotionProps, lineWidth, motion, radius, SidebarToggle } from './ui';
 import { tr, isRtlLayout } from './locale';
 import {
   dialogTop,
@@ -405,7 +405,7 @@ export function Workbench(props: {
   card?(): { render(): JSX.Element; anchorTop?: number | null } | null;
   children: JSX.Element;
 }) {
-  const preferredPreviewWidth = signal(terminal ? 48 * CELL : SECOND_WIDTH);
+  const preferredPreviewWidth = signal(terminal ? 48 * CELL : 62 * CELL);
   const fullscreen = () => props.previewFullscreen?.() ?? false;
   const card = () => props.card?.() ?? null;
   const layout = computed(() =>
@@ -491,6 +491,8 @@ export function Workbench(props: {
           minHeight: 0,
           direction: contentDirection(),
           borderRadius: radius(PAGE_RADIUS),
+          borderWidth: lineWidth(),
+          borderColor: C.lineSoft,
           overflow: 'hidden' as const,
           backgroundColor: C.panel,
         };
@@ -630,7 +632,6 @@ export function Workbench(props: {
             )
           }
           minSize={terminal ? CENTER_MIN : sideOverlay() ? 0 : SECOND_MIN}
-          size={terminal ? undefined : SECOND_WIDTH}
           style={
             sideOverlay()
               ? {
@@ -638,11 +639,12 @@ export function Workbench(props: {
                   position: 'absolute',
                   top: 0,
                   bottom: 0,
-                  [rtl() ? 'right' : 'left']: Math.max(0, paneWidth() - overlayWidth()),
+                  [rtl() ? 'right' : 'left']: Math.max(
+                    0,
+                    paneWidth() + 2 * lineWidth() - overlayWidth(),
+                  ),
                   width: overlayWidth(),
                   zIndex: 10,
-                  borderStartWidth: 1,
-                  borderStartColor: C.lineSoft,
                 }
               : cardStyle()
           }

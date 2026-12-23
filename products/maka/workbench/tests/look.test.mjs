@@ -52,6 +52,17 @@ const withTheme = (look, theme) => ({
   cssVars: { ...look.cssVars, theme: { ...look.cssVars.theme, ...theme } },
 });
 
+test('dark sidebars are lighter than the panel and below sheets', () => {
+  for (const id of lookIds) {
+    if (id === 'contrast') continue;
+    const look = presetLooks[id];
+    const { background, sidebar, surface } = lookTokens(look.cssVars.dark, look);
+    assert.ok(contrast(background, sidebar) >= 1.05, id);
+    assert.ok(contrast(sidebar, '#000000') > contrast(background, '#000000'), id);
+    assert.ok(contrast(surface, '#000000') > contrast(sidebar, '#000000'), id);
+  }
+});
+
 test('high contrast strengthens the lines and secondary text a preset picks', () => {
   for (const id of lookIds) {
     const look = withTheme(presetLooks[id], { contrast: 'high' });

@@ -46,22 +46,12 @@ import {
   putAttachment,
   snapshot,
 } from './attachmentPolicy';
+import { isPreviewableImage, isVideo } from './documentPreview';
 import { showToast } from './hostPool';
 
 export const attachmentLimit = 4;
 const maxBytes = 16 * 1024 * 1024;
-// Raster formats shared by the iOS decoder and agent.attachmentImage.
-const previewImageMimeTypes = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/webp',
-  'image/avif',
-]);
-
-export const isPreviewableImage = (mimeType: string) => previewImageMimeTypes.has(mimeType);
-
-export const isVideo = (mimeType: string) => mimeType.startsWith('video/');
+export { isPreviewableImage, isVideo };
 
 export type AttachmentInfo = Pick<AgentAttachment, 'name' | 'mimeType' | 'bytes'>;
 export type ReadyAttachment = AttachmentInfo & { id: string };
