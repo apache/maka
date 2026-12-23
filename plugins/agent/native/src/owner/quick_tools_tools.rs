@@ -687,21 +687,9 @@ impl ToolPreparer for QuickToolsSettingsTools {
             })?;
             match name.as_str() {
                 GET => {
-                    let parsed: GetInput = serde_json::from_value(input).map_err(|error| {
-                        ToolRejection::InvalidInput {
-                            message: format!("Invalid QuickToolsSettingsGet arguments: {error}"),
-                        }
-                    })?;
-                    if let Some(id) = &parsed.client_id
-                        && !is_valid_client_id(id)
-                    {
-                        return Err(ToolRejection::InvalidInput {
-                            message: "Invalid QuickToolsSettingsGet arguments: invalid clientId"
-                                .into(),
-                        });
-                    }
+                    let client_id = parse_get(input)?;
                     Ok(PreparedEffect::new(move |cancel| {
-                        Box::pin(execute_get(owner, parsed.client_id, cancel))
+                        Box::pin(execute_get(owner, client_id, cancel))
                     }))
                 }
                 UPDATE => {
@@ -729,7 +717,21 @@ impl ToolPreparer for QuickToolsSettingsTools {
     }
 }
 
-async fn execute_get(
+pub(in crate::owner) fn parse_get(input: Value) -> Result<Option<String>, ToolRejection> {
+    let parsed: GetInput =
+        serde_json::from_value(input).map_err(|error| ToolRejection::InvalidInput {
+            message: format!("Invalid QuickToolsSettingsGet arguments: {error}"),
+        })?;
+    if let Some(id) = &parsed.client_id
+        && !is_valid_client_id(id)
+    {
+        return Err(ToolRejection::InvalidInput {
+            message: "Invalid QuickToolsSettingsGet arguments: invalid clientId".into(),
+        });
+    }
+    Ok(parsed.client_id)
+}
+pub(in crate::owner) async fn execute_get(
     owner: Arc<Owner>,
     client_id: Option<String>,
     cancellation: CancellationToken,
