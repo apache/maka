@@ -18,6 +18,7 @@
  */
 
 import {
+  announce,
   batch,
   cleanup,
   computed,
@@ -30,6 +31,8 @@ import {
   network,
   reduceMotion,
   safeAreaInsets,
+  screenReaderEnabled,
+  setAccessibilityFocus,
   Scroll,
   signal,
   Text,
@@ -851,6 +854,15 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
+  let reconnecting = false;
+  effect(() => {
+    if (!props.active() || lifecycle() !== 'active') return;
+    const retrying = hostConnectionProgress(rootId) === 'reconnecting';
+    if (retrying === reconnecting) return;
+    if (retrying) announce(tr('Reconnecting…'));
+    else if (hostOnline()) announce(tr('Connected'));
+    reconnecting = retrying;
+  });
   const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
@@ -1202,17 +1214,30 @@ export function ChatScreen(
     attachments?.remove(key);
   };
   const attachmentCount = () => attachments?.items().length ?? 0;
-  const attachmentFailed = () =>
-    attachments
-      ?.items()
-      .some(
-        (item) =>
-          item.kind === 'failed' || item.kind === 'encodeFailed' || item.kind === 'captureFailed',
-      ) ?? false;
+  const failedAttachments = computed(() => {
+    const keys: number[] = [];
+    for (const item of attachments?.items() ?? []) {
+      if (item.kind === 'failed' || item.kind === 'encodeFailed' || item.kind === 'captureFailed')
+        keys.push(item.key);
+    }
+    return keys;
+  });
+  const attachmentFailed = () => failedAttachments().length > 0;
   const attachmentLabel = () =>
     tr(attachmentFailed() ? 'Attachments ({count}) · Upload failed' : 'Attachments ({count})', {
       count: attachmentCount(),
     });
+  let previousFailures = failedAttachments();
+  effect(() => {
+    const failed = failedAttachments();
+    if (
+      failed.some((key) => !previousFailures.includes(key)) &&
+      props.active() &&
+      lifecycle() === 'active'
+    )
+      announce(attachmentLabel());
+    previousFailures = failed;
+  });
   const canBranch = computed(
     () =>
       !sideDraft && generation() != null && session().kind === 'agent' && !ctrl.isRoom() && !side(),
@@ -1617,6 +1642,7 @@ export function ChatScreen(
     !thinkingOpen() &&
     !composerSheet() &&
     moving() === null;
+  const deckAvailable = () => inlineAvailable() && !computer() && !queueEditor();
   const previewRun = () =>
     inlineAvailable() &&
     !hasInteractions() &&
@@ -1788,6 +1814,17 @@ export function ChatScreen(
     hasMoreBefore,
     expanded: (key) => expandedUserMessages().has(key),
     compact: () => windowSize().width < 600,
+  });
+  let announcedCount: number | null = null;
+  const selectedCount = computed(() => (selection.active() ? selection.count() : null));
+  effect(() => {
+    const count = selectedCount();
+    if (count === announcedCount) return;
+    if (count !== null) {
+      if (!props.active() || lifecycle() !== 'active') return;
+      announce(tr('{count} selected', { count: formatCount(count) }));
+    }
+    announcedCount = count;
   });
   const drop = attachments?.dropTarget(
     () =>
@@ -3841,20 +3878,23 @@ export function ChatScreen(
                 receipts={feedback.outcomes()}
                 sourceLine={savedHosts().length > 1 ? hostName() + ' · ' + session().title : ''}
                 sessionTitle={session().title}
-                disabled={
-                  !inlineAvailable() || !!computer() || !!queueEditor() || !ctrl.interactionsReady()
-                }
+                disabled={!deckAvailable() || !ctrl.interactionsReady()}
                 submitting={ctrl.responding() !== null}
+                onHandoff={(heading) => {
+                  const target = heading ?? inputRef;
+                  if (target && screenReaderEnabled() && deckAvailable())
+                    setAccessibilityFocus(target);
+                }}
                 onRespond={async (record, answer) => {
                   const connection = generation();
                   const inline = inlineInteractions().length === 1 && !feedback.outcome();
                   const accepted = await ctrl.respondInteraction(record, answer);
-                  if (accepted !== null && props.active() && generation() === connection)
-                    feedback.show({
-                      record,
-                      accepted,
-                      inline: inline && !inlineInteractions().length,
-                    });
+                  if (accepted !== null && props.active() && generation() === connection) {
+                    const showInline = inline && !inlineInteractions().length;
+                    feedback.show({ record, accepted, inline: showInline });
+                    if (showInline && deckAvailable())
+                      announce(accepted ? tr('Allowed') : tr('Denied'));
+                  }
                 }}
               />
             </View>
@@ -3980,6 +4020,7 @@ export function ChatScreen(
             }}
           >
             <ChatSearchBar
+              active={props.active()}
               rows={transcript()}
               hasEarlier={hasMoreBefore()}
               busy={ctrl.loadingEarlier() || ctrl.loading() || ctrl.jumping()}
