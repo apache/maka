@@ -106,15 +106,15 @@ pub(super) struct DocumentOrigin {
     document: crate::BrowserDocument,
     identity: DocumentIdentity,
     origin: crate::BrowserAttachmentOrigin,
-    context: String,
+    context: Option<String>,
 }
 impl DocumentOrigin {
-    pub(super) fn execution_context(&self) -> &str {
-        &self.context
-    }
-
     pub(super) fn document_identity(&self) -> &DocumentIdentity {
         &self.identity
+    }
+
+    pub(super) fn is_chrome_error(&self) -> bool {
+        is_chrome_error_url(self.identity.url())
     }
 
     pub(super) fn access(&self) -> crate::BrowserAccess {
@@ -171,6 +171,20 @@ fn serialized_origin(value: &Value) -> Result<crate::BrowserAttachmentOrigin, To
     Ok(crate::BrowserAttachmentOrigin::Site(raw.to_owned()))
 }
 
+fn is_chrome_error_url(url: &str) -> bool {
+    url.starts_with("chrome-error://")
+}
+
+fn strip_empty_fragment(url: &str) -> &str {
+    url.strip_suffix('#')
+        .filter(|prefix| !prefix.contains('#'))
+        .unwrap_or(url)
+}
+
+fn urls_match_document(frame_url: &str, tab_url: &str) -> bool {
+    strip_empty_fragment(frame_url) == strip_empty_fragment(tab_url)
+}
+
 /// Resolve the same fixed origin getter using an existing owned CDP route.
 /// The caller admits metadata first and supplies freshly observed tab metadata;
 /// this function grants no authority and cannot run caller-provided expressions.
@@ -180,14 +194,27 @@ pub(super) async fn resolve_document_origin(
     previous: Option<&DocumentOrigin>,
 ) -> Result<DocumentOrigin, ToolError> {
     let before = document_identity(cdp).await?;
-    if before.url() != document.url {
-        return Err(failed(
-            "browser tab metadata and current document differ; retry the operation",
-        ));
+    if is_chrome_error_url(before.url()) {
+        // Chrome keeps the failed navigation URL in chrome.tabs while the frame
+        // commits an opaque chrome-error:// document. Admit it as Opaque so the
+        // agent can observe the error page or navigate away without deadlocking.
+        return Ok(DocumentOrigin {
+            document,
+            identity: before,
+            origin: crate::BrowserAttachmentOrigin::Opaque,
+            context: None,
+        });
+    }
+    if !urls_match_document(before.url(), &document.url) {
+        return Err(failed(format!(
+            "browser tab metadata ({}) and current document ({}) differ; retry the operation",
+            document.url,
+            before.url()
+        )));
     }
     let reusable = previous
         .filter(|proof| proof.document == document && proof.identity == before)
-        .map(|proof| proof.context.clone());
+        .and_then(|proof| proof.context.clone());
     let context = match reusable {
         Some(context) => context,
         None => {
@@ -260,7 +287,7 @@ pub(super) async fn resolve_document_origin(
         document,
         identity: before,
         origin: serialized_origin(&result)?,
-        context,
+        context: Some(context),
     };
     Ok(proof)
 }
@@ -307,78 +334,14 @@ impl Tab {
         Ok(proof)
     }
 
-    /// Obtain transport for the fixed effective-origin observation. Adapters
-    /// whose attachment also prepares a session require that separate bounded
-    /// Host purpose before dispatch; Metadata alone never admits those effects.
     pub(super) async fn prepare_origin_transport(
         &mut self,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
-        intent: super::extension::ClaimIntent,
     ) -> Result<(), ToolError> {
-        self.prepare_origin_transport_with_budget(
-            invocation,
-            cancellation,
-            language,
-            intent,
-            &mut None,
-        )
-        .await
-    }
-
-    pub(super) async fn prepare_origin_transport_with_budget(
-        &mut self,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-        intent: super::extension::ClaimIntent,
-        budget: &mut Option<super::ReadBudget>,
-    ) -> Result<(), ToolError> {
-        match self.provider.extension() {
-            Some(extension) => {
-                let capabilities = extension
-                    .capabilities()
-                    .map_err(super::provider::extension_error)?;
-                match capabilities.attachment_preparation {
-                    cua_driver_core::browser::ExtensionAttachmentPreparation::FullPreparation => {
-                        // ChatGPT numeric CDP can re-enter fixed preparation on
-                        // an existing claim too. A prior admission is not current
-                        // authority for a later turn/replacement document.
-                        super::read_step_for(
-                            budget,
-                            cancellation,
-                            super::ReadEffect::ExtensionPreparation,
-                            self.prepare_extension_session(
-                                invocation,
-                                cancellation,
-                                language,
-                                intent,
-                            ),
-                        )
-                        .await
-                    }
-                    cua_driver_core::browser::ExtensionAttachmentPreparation::MetadataOnly => {
-                        self.prepare_metadata_with_budget(
-                            invocation,
-                            cancellation,
-                            language,
-                            budget,
-                        )
-                        .await
-                    }
-                    cua_driver_core::browser::ExtensionAttachmentPreparation::Unknown => {
-                        Err(failed(
-                            "selected extension adapter has not classified its attachment preparation",
-                        ))
-                    }
-                }
-            }
-            None => {
-                self.prepare_metadata_with_budget(invocation, cancellation, language, budget)
-                    .await
-            }
-        }
+        self.prepare_metadata(invocation, cancellation, language)
+            .await
     }
 
     /// Open only the existing transport and fixed metadata path. Content hooks,
@@ -393,7 +356,7 @@ impl Tab {
             .await
     }
 
-    async fn prepare_metadata_with_budget(
+    pub(super) async fn prepare_metadata_with_budget(
         &mut self,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &tokio_util::sync::CancellationToken,
@@ -425,16 +388,214 @@ impl Tab {
             return Err(failed("document changed during browser metadata admission"));
         }
         check_input(cancellation)?;
-        if self.provider.extension().is_some() {
-            super::read_step_for(
-                budget,
-                cancellation,
-                super::ReadEffect::ExtensionPreparation,
-                self.attach_extension_metadata(invocation, cancellation),
-            )
-            .await?;
-        }
         super::read_step(budget, cancellation, self.connect_metadata()).await?;
         check_input(cancellation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_error_url_is_recognized_separately_from_regular_urls() {
+        assert!(is_chrome_error_url("chrome-error://chromewebdata/"));
+        assert!(!is_chrome_error_url("https://releases.apache.org/auth"));
+        assert!(!is_chrome_error_url("about:blank"));
+    }
+
+    #[test]
+    fn url_match_ignores_trailing_empty_fragment_only() {
+        assert!(urls_match_document(
+            "https://example.com/page",
+            "https://example.com/page#"
+        ));
+        assert!(urls_match_document(
+            "https://example.com/page#",
+            "https://example.com/page"
+        ));
+        assert!(!urls_match_document(
+            "https://example.com/page#a#",
+            "https://example.com/page#a"
+        ));
+        assert!(!urls_match_document(
+            "https://example.com/page#a",
+            "https://example.com/page#b"
+        ));
+        assert!(!urls_match_document(
+            "https://example.com/a",
+            "https://example.com/b"
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_document_origin_handles_chrome_error_recovery_and_url_mismatch() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct MockFrame {
+            loader: &'static str,
+            url: &'static str,
+            origin: &'static str,
+        }
+
+        async fn serve_frame(
+            state: Arc<Mutex<MockFrame>>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let (loader, url, origin) = {
+                        let s = state.lock().unwrap();
+                        (s.loader, s.url, s.origin)
+                    };
+                    match method {
+                        "Page.getFrameTree" => {
+                            let reply = json!({
+                                "id": id,
+                                "result": {
+                                    "frameTree": {
+                                        "frame": {
+                                            "id": "main",
+                                            "loaderId": loader,
+                                            "url": url
+                                        }
+                                    }
+                                }
+                            });
+                            ws.send(Message::Text(reply.to_string().into()))
+                                .await
+                                .unwrap();
+                        }
+                        "Runtime.enable" => {
+                            ws.send(Message::Text(
+                                json!({"id": id, "result": {}}).to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "Page.createIsolatedWorld" => {
+                            let world_name = req["params"]["worldName"].as_str().unwrap();
+                            let event = json!({
+                                "method": "Runtime.executionContextCreated",
+                                "params": {
+                                    "context": {
+                                        "id": 42,
+                                        "uniqueId": "realm-live",
+                                        "name": world_name,
+                                        "auxData": { "frameId": "main", "isDefault": false }
+                                    }
+                                }
+                            });
+                            ws.send(Message::Text(event.to_string().into()))
+                                .await
+                                .unwrap();
+                            ws.send(Message::Text(
+                                json!({"id": id, "result": {"executionContextId": 42}})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "Runtime.evaluate" => {
+                            assert_eq!(req["params"]["uniqueContextId"], "realm-live");
+                            let reply = json!({
+                                "id": id,
+                                "result": { "result": { "type": "string", "value": origin } }
+                            });
+                            ws.send(Message::Text(reply.to_string().into()))
+                                .await
+                                .unwrap();
+                        }
+                        other => panic!("unexpected CDP method: {other}"),
+                    }
+                }
+            });
+            (format!("ws://{addr}"), handle)
+        }
+
+        let doc = |url: &str| crate::BrowserDocument {
+            browser_id: "chrome".into(),
+            generation: "gen-1".into(),
+            tab_id: "tab-1".into(),
+            url: url.into(),
+        };
+
+        async fn connect_cdp(ws_url: &str) -> super::super::Cdp {
+            let conn = cua_driver_core::browser::cdp_ws::CdpConnection::connect_bounded(
+                ws_url,
+                usize::MAX,
+            )
+            .await
+            .unwrap();
+            super::super::Cdp {
+                connection: std::sync::Arc::new(conn),
+                dialogs: None,
+            }
+        }
+
+        let state = Arc::new(Mutex::new(MockFrame {
+            loader: "loader-err",
+            url: "chrome-error://chromewebdata/",
+            origin: "null",
+        }));
+        let (ws_url, server) = serve_frame(Arc::clone(&state)).await;
+        let cdp = connect_cdp(&ws_url).await;
+        let target_doc = doc("https://releases.apache.org/auth?state=abc&code=xyz");
+
+        // 1. Chrome error page is admitted as Opaque while tab metadata retains failed URL.
+        let error_proof = resolve_document_origin(&cdp, target_doc.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(error_proof.origin(), crate::BrowserAttachmentOrigin::Opaque);
+        assert!(error_proof.is_chrome_error());
+
+        // 2. Once the tab recovers to the real site at the same URL, the old Opaque proof
+        //    is rejected and fresh resolution binds the real HTTPS site origin.
+        {
+            let mut s = state.lock().unwrap();
+            s.loader = "loader-live";
+            s.url = "https://releases.apache.org/auth?state=abc&code=xyz";
+            s.origin = "https://releases.apache.org";
+        }
+        assert!(
+            error_proof
+                .check_cdp_current(&cdp, &target_doc)
+                .await
+                .is_err()
+        );
+        let live_proof = resolve_document_origin(&cdp, target_doc.clone(), Some(&error_proof))
+            .await
+            .unwrap();
+        assert!(!live_proof.is_chrome_error());
+        assert_eq!(
+            live_proof.origin(),
+            crate::BrowserAttachmentOrigin::Site("https://releases.apache.org".into())
+        );
+
+        // 3. Genuine mismatch between tab metadata and frame URL reports both URLs.
+        {
+            let mut s = state.lock().unwrap();
+            s.loader = "loader-other";
+            s.url = "https://other.example/next";
+        }
+        let err = resolve_document_origin(&cdp, doc("https://releases.apache.org/auth"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("https://releases.apache.org/auth"), "{err}");
+        assert!(err.contains("https://other.example/next"), "{err}");
+
+        drop(cdp);
+        server.abort();
     }
 }

@@ -18,84 +18,11 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-const cleanupHandlers = [];
-globalThis.__makaTestNsh = {
-  signal(initial) {
-    let value = initial;
-    const read = () => value;
-    read.set = (next) => {
-      value = next;
-    };
-    read.update = (fn) => {
-      value = fn(value);
-    };
-    return read;
-  },
-  batch(fn) {
-    return fn();
-  },
-  cleanup(fn) {
-    cleanupHandlers.push(fn);
-  },
-  effect(fn) {
-    fn();
-  },
-  untracked(fn) {
-    return fn();
-  },
-  openUrl() {
-    return Promise.resolve();
-  },
-};
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === 'nsh') return { url: 'maka-test:///nsh', shortCircuit: true };
-    if (specifier === 'maka/host') return { url: 'maka-test:///maka-host', shortCircuit: true };
-    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
-      try {
-        return nextResolve(specifier, context);
-      } catch {
-        const base = new URL(specifier, context.parentURL);
-        const tsPath = specifier.endsWith('.js')
-          ? fileURLToPath(base).replace(/\.js$/, '.ts')
-          : `${fileURLToPath(base)}.ts`;
-        if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === 'maka-test:///nsh') {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source:
-          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl } = api;',
-      };
-    }
-    if (url === 'maka-test:///maka-host') {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: 'export const host = { systemLocale: "en" };',
-      };
-    }
-    return nextLoad(url, context);
-  },
-});
+import { drainCleanups } from './settingsTestHost.mjs';
 
 const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
 const { createDecisionModelSettings } = await import('../app/decisionModelSettingsState.ts');
-
-function drainCleanups() {
-  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
-}
 
 function resetGlobals() {
   const localeState = globalThis[Symbol.for('maka.workbench.i18n')];
@@ -130,7 +57,7 @@ function makePreferences(overrides = {}) {
     defaultCompactionPrompt: 'Default compaction',
     defaultSandboxMode: 'workspace_write',
     shell: { preference: 'auto', executable: '', titles: true },
-    decisions: { recommendTools: true, recommendSkills: true },
+    decisions: { recommendTools: true, recommendSkills: true, computerRisk: false },
     promptTemplates: [],
     imageGeneration: { mode: 'auto' },
     imageGenerationChoices: [],
@@ -239,7 +166,7 @@ test('watch hot-syncs preferences, ignores stale revisions, and preserves open e
         revision: 3,
         language: 'ja',
         resolvedLanguage: 'ja',
-        decisions: { recommendTools: false, recommendSkills: true },
+        decisions: { recommendTools: false, recommendSkills: true, computerRisk: false },
       }),
     );
     await flush();
@@ -517,6 +444,53 @@ test('predictions editor reloads models after deactivate and on snapshot restore
     await flush();
     assert.equal(restored.predictionModelsLoading(), false);
     assert.deepEqual(restored.predictionModels(), [modelChoice]);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('refresh and re-activation keep cached facts populated while reloading', async () => {
+  resetGlobals();
+  const deferredQueries = [];
+  const host = {
+    query(service, method) {
+      if (service === 'settings' && method === 'assistantPreferences') {
+        return new Promise((resolve) => deferredQueries.push(resolve));
+      }
+      throw new Error(`unexpected query ${service}.${method}`);
+    },
+    async subscribe() {
+      return makeStream();
+    },
+  };
+  try {
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    assert.equal(general.facts(), null);
+    deferredQueries.shift()(makePreferences({ revision: 1, displayName: 'Ada' }));
+    await flush();
+    assert.equal(general.facts()?.revision, 1);
+
+    // Foreground refresh must not wipe facts to null while the reload is in flight.
+    general.refresh();
+    assert.equal(general.loading(), true);
+    assert.equal(general.facts()?.revision, 1);
+    deferredQueries.shift()(makePreferences({ revision: 2, displayName: 'Grace' }));
+    await flush();
+    assert.equal(general.loading(), false);
+    assert.equal(general.facts()?.revision, 2);
+    assert.equal(general.facts()?.displayName, 'Grace');
+
+    // Switching away and back must also keep cached facts while re-activating.
+    general.deactivate();
+    assert.equal(general.facts()?.revision, 2);
+    general.activate();
+    assert.equal(general.loading(), true);
+    assert.equal(general.facts()?.revision, 2);
+    deferredQueries.shift()(makePreferences({ revision: 3, displayName: 'Linus' }));
+    await flush();
+    assert.equal(general.loading(), false);
+    assert.equal(general.facts()?.revision, 3);
   } finally {
     drainCleanups();
   }

@@ -27,17 +27,21 @@
 //!   and every block before it ends before it. A blank line inside a list,
 //!   a quote, fenced code, a formula, an HTML block or indented code is no
 //!   boundary: the block around it is still open;
-//! - the block before it is a paragraph. `markdown-rs` carries state from
-//!   line to line that a blank line does not always clear, and a block
-//!   read after it is then not read as the first block of a text is: a
-//!   list item, and a quote whose paragraph went on without its `>`, are
-//!   closed only by the first line that does not go on with them, which is
+//! - `markdown-rs` is back in its clean start-of-document state after the
+//!   blocks before it and the blank line (`clean_boundaries`): `markdown-rs`
+//!   carries state from line to line that a blank line does not always clear,
+//!   and a block read after it is then not read as the first block of a text
+//!   is: a list item, and a quote whose paragraph went on without its `>`,
+//!   are closed only by the first line that does not go on with them, which is
 //!   then read as a line that might have (`lazy`: it starts no table and
 //!   underlines no heading, an HTML block ends at another line, what may
 //!   interrupt its paragraph differs); a row of cells cut short by a quote
 //!   (`| a |` then `>`) leaves the quote open across the code, headings and
-//!   rules after it. A paragraph of the top level is where this ends: its
-//!   first line closes what is open, the blank line after it ends it;
+//!   rules after it. A top-level paragraph always clears this state; a
+//!   heading, closed fenced code block, table, thematic break, display math
+//!   block or frontmatter block is also a clean boundary whenever no prior
+//!   blockquote (or container holding one) in the tail has left container
+//!   state dirty;
 //! - no HTML element is open across it: an opening tag on lines of its own
 //!   (`<details>`) takes the blocks up to its closing tag as its content
 //!   when that arrives, so nothing after a tag waiting for one is final.
@@ -110,7 +114,7 @@ use super::{
 use crate::text_view::{
     Parser,
     common::Slugger,
-    document::{Block, ColumnAlign, Document, Footnote, Table, TableCell},
+    document::{Block, ColumnAlign, Document, Footnote, ListItem, Table, TableCell},
     extension::ConversionId,
 };
 
@@ -121,8 +125,13 @@ use crate::text_view::{
 pub(crate) struct SharedBlock(Arc<Block>);
 
 impl SharedBlock {
-    fn new(block: Block) -> Self {
+    pub(crate) fn new(block: Block) -> Self {
         Self(Arc::new(block))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
     }
 }
 
@@ -412,6 +421,8 @@ struct Prefix {
     code: Option<CodePrefix>,
     /// A cached fenced block proved not to be the strict tail block.
     code_failed: bool,
+    /// Items of the open tight list that a later item closed.
+    list: Option<ListPrefix>,
 }
 
 impl Incremental {
@@ -832,6 +843,277 @@ impl TablePrefix {
             rows,
         })
     }
+}
+
+/// The items of a tight list that is the whole tail, closed by the start
+/// of a later item, so that a list growing at its end is parsed from its
+/// last item on and not from its first.
+///
+/// An item ends where a line at column 0 starts the next item of the same
+/// list: that line closes all that is open in the item before it (code,
+/// HTML, a nested list, a quote: what they hold is indented, and the line
+/// is not), it interrupts the item's paragraph, and no later line reaches
+/// back into it. What ties the items of a list together is what the strict
+/// shape below excludes:
+///
+/// - a blank line anywhere makes the list loose, every item of it: a list
+///   with one is read whole;
+/// - a line that is not indented to the item's content and does not start
+///   an item (a lazy line, or the end of the list) is read whole, as are
+///   tabs before the text of a line (columns);
+/// - a heading in an item takes an anchor that depends on the headings
+///   before it;
+/// - a definition anywhere has the whole text read already (`may_define`);
+/// - `$`, the private markers and entities of them, as for tables.
+///
+/// The parser still decides what each line is: the items before the last
+/// item's line are kept only when the parse of the text from the list's
+/// start or from the last kept item gives one list with an item for every
+/// such line. Only lines the streaming repair left as written are kept.
+struct ListPrefix {
+    /// The list's text up to the start of the line of its last item.
+    source: String,
+    marker: ListMarker,
+    ordered: bool,
+    start: u32,
+    /// The items before that line.
+    items: Vec<ListItem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMarker {
+    /// `-`, `*` or `+`.
+    Bullet(u8),
+    /// `.` or `)` after the number.
+    Ordered(u8),
+}
+
+impl ListMarker {
+    /// The marker of the item `line` starts at column 0, and where the
+    /// item's content starts: one space after the marker, then text that is
+    /// not a rule.
+    fn read(line: &str) -> Option<(Self, usize)> {
+        let bytes = line.as_bytes();
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (marker, width) = match (digits, bytes.first()?) {
+            (0, &c @ (b'-' | b'*' | b'+')) => (Self::Bullet(c), 1),
+            (1..=9, _) => match bytes.get(digits)? {
+                &c @ (b'.' | b')') => (Self::Ordered(c), digits + 1),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let content = line.get(width + 1..)?;
+        if bytes.get(width) != Some(&b' ')
+            || content.starts_with([' ', '\t'])
+            || is_blank_line(content)
+            || content
+                .bytes()
+                .all(|b| matches!(b, b'-' | b'*' | b'_' | b' ' | b'\t' | b'\n'))
+        {
+            return None;
+        }
+        Some((marker, width + 1))
+    }
+}
+
+impl ListPrefix {
+    /// `source` read as one tight list, with its items before the line of
+    /// the last one kept. `None` when the general parser must read it.
+    fn parse(
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        unchanged: usize,
+    ) -> Option<(Block, Self)> {
+        let first = source.split_inclusive('\n').next()?;
+        let (marker, _) = ListMarker::read(first)?;
+        let starts = Self::shape(source, marker)?;
+        let last = *starts.last()?;
+        if last > unchanged {
+            return None;
+        }
+        let (ordered, start, loose, items) =
+            Self::parse_items(parser, conversion, source, &starts)?;
+        let kept = starts.len() - 1;
+        let cache = Self {
+            source: source[..last].to_owned(),
+            marker,
+            ordered,
+            start,
+            items: items[..kept].to_vec(),
+        };
+        let list = Block::List {
+            ordered,
+            start,
+            loose,
+            items,
+        };
+        Some((list, cache))
+    }
+
+    /// The list grown to `source`, its kept items reused: the text from the
+    /// last kept item's line on is parsed alone.
+    fn append(
+        &mut self,
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        unchanged: usize,
+    ) -> Option<Block> {
+        if self.source.len() > unchanged {
+            return None;
+        }
+        let suffix = source.strip_prefix(self.source.as_str())?;
+        let starts = Self::shape(suffix, self.marker)?;
+        let (ordered, _, loose, parsed) = Self::parse_items(parser, conversion, suffix, &starts)?;
+        if ordered != self.ordered {
+            return None;
+        }
+        let last = *starts.last()?;
+        let kept = starts.len() - 1;
+        let mut items = Vec::with_capacity(self.items.len() + parsed.len());
+        items.extend_from_slice(&self.items);
+        items.extend_from_slice(&parsed);
+        if kept > 0 && self.source.len() + last <= unchanged {
+            self.items.extend(parsed.into_iter().take(kept));
+            self.source.push_str(&suffix[..last]);
+        }
+        Some(Block::List {
+            ordered,
+            start: self.start,
+            loose,
+            items,
+        })
+    }
+
+    /// Where the lines of `source` that start an item with `marker` start,
+    /// from its first line, which must be one, to its last line that has
+    /// ended; `None` when a line that has ended is outside the shape (the
+    /// type's documentation). The line that has not ended is the parser's.
+    fn shape(source: &str, marker: ListMarker) -> Option<Vec<usize>> {
+        if !TablePrefix::local(source) {
+            return None;
+        }
+        let mut starts = Vec::new();
+        let mut content = 0;
+        let mut at = 0;
+        for line in source.split_inclusive('\n') {
+            let here = at;
+            at += line.len();
+            if !line.ends_with('\n') {
+                break;
+            }
+            let rest = match ListMarker::read(line) {
+                Some((m, width)) if m == marker => {
+                    starts.push(here);
+                    content = width;
+                    &line[width..]
+                }
+                Some(_) => return None,
+                None => {
+                    let indent = line.bytes().take_while(|&b| b == b' ').count();
+                    if starts.is_empty() || indent < content || is_blank_line(line) {
+                        return None;
+                    }
+                    &line[indent..]
+                }
+            };
+            if Self::heading(rest) {
+                return None;
+            }
+        }
+        (!starts.is_empty()).then_some(starts)
+    }
+
+    /// Whether `line`, the content of an item's line, may hold a heading
+    /// (inside the quotes and items it starts), or a tab before its text.
+    fn heading(line: &str) -> bool {
+        let mut rest = line;
+        loop {
+            if rest.starts_with('\t') {
+                return true;
+            }
+            let trimmed = rest.trim_start_matches(' ');
+            if trimmed.starts_with('\t') {
+                return true;
+            }
+            if let Some(quoted) = trimmed.strip_prefix('>') {
+                rest = quoted;
+            } else if let Some(marked) = list_marker(trimmed) {
+                rest = marked;
+            } else {
+                return trimmed.starts_with('#');
+            }
+        }
+    }
+
+    /// `source` parsed as one list with an item for each line of `starts`
+    /// (and perhaps one for the line that has not ended).
+    fn parse_items(
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        starts: &[usize],
+    ) -> Option<(bool, u32, bool, Vec<ListItem>)> {
+        let tree = tree(parser, super::Source::original(source), false);
+        let nodes = tree.root.children()?.as_slice();
+        let [Node::List(list)] = nodes else {
+            return None;
+        };
+        // Every line found to start an item starts one, at its first
+        // column. Lines, not offsets: the parse may insert private markers.
+        let (mut line, mut from) = (1, 0);
+        let numbers = starts.iter().map(|&at| {
+            line += source[from..at].bytes().filter(|&b| b == b'\n').count();
+            from = at;
+            line
+        });
+        let lines = list
+            .children
+            .iter()
+            .map(|item| item.position().map(|p| (p.start.line, p.start.column)))
+            .collect::<Option<Vec<_>>>()?;
+        if lines.len() < starts.len() || !numbers.zip(&lines).all(|(n, &l)| l == (n, 1)) {
+            return None;
+        }
+        let mut converter = Converter::new(
+            parser,
+            &tree.source,
+            std::slice::from_ref(&tree),
+            false,
+            conversion,
+        );
+        let mut blocks = Vec::new();
+        converter.blocks_into(nodes, &mut blocks);
+        match blocks.pop() {
+            Some(Block::List {
+                ordered,
+                start,
+                loose: false,
+                items,
+            }) if blocks.is_empty()
+                && items.len() == lines.len()
+                && !items.iter().any(|item| has_heading(&item.children)) =>
+            {
+                Some((ordered, start, false, items))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether `blocks` hold a heading at any depth, however it was written
+/// (`#`, an underline, HTML): its anchor depends on the headings before it.
+fn has_heading(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Heading { .. } => true,
+        Block::List { items, .. } => items.iter().any(|item| has_heading(&item.children)),
+        Block::Blockquote { children, .. } | Block::Details { children, .. } => {
+            has_heading(children)
+        }
+        _ => false,
+    })
 }
 
 /// The opening line of a fenced code block, read with the strict shape the
@@ -1316,21 +1598,27 @@ impl Prefix {
         };
         // The repair changes the last block alone: the text before its
         // first change is as written.
-        let unchanged = tail
-            .bytes()
-            .zip(repaired.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let unchanged = if &*repaired == tail {
+            tail.len()
+        } else {
+            tail.bytes()
+                .zip(repaired.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
         // Nothing rewritten anywhere: what a strict-shape failure means
         // here cannot be undone by a later repair, so it may be latched.
         let repair_clean = unchanged == tail.len() && repaired.len() == tail.len();
         // The same for the rewrite's scan, with where each is in what it
         // wrote.
-        let mut written = Vec::new();
-        let source = if parser.options.math {
-            latex::rewrite_blanks(repaired, &mut |at, to| written.push((at, to)))
+        let (source, written) = if parser.options.math {
+            let mut offsets = Vec::new();
+            match latex::rewrite_blanks(&repaired, &mut |at, to| offsets.push((at, to))) {
+                Some(source) => (source, Some(offsets)),
+                None => (repaired, None),
+            }
         } else {
-            repaired
+            (repaired, None)
         };
 
         // The repair can make one (`[docs][: /guide`, its open `[` removed).
@@ -1416,6 +1704,21 @@ impl Prefix {
                 self.table = Some(cache);
                 return Some(Read::Open(vec![Block::Table(table)], Vec::new()));
             }
+            if open {
+                let mut cached_list = self.list.take();
+                if let Some(cache) = &mut cached_list
+                    && let Some(list) = cache.append(parser, conversion, &source, unchanged)
+                {
+                    self.list = cached_list;
+                    return Some(Read::Open(vec![list], Vec::new()));
+                }
+                if let Some((list, cache)) =
+                    ListPrefix::parse(parser, conversion, &source, unchanged)
+                {
+                    self.list = Some(cache);
+                    return Some(Read::Open(vec![list], Vec::new()));
+                }
+            }
         }
         let mut tree = tree(parser, source, first);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
@@ -1474,7 +1777,7 @@ impl Prefix {
         let boundary = if frontmatter {
             None
         } else {
-            boundary(parser, tail, unchanged, &blanks, &written, &tree)
+            boundary(parser, tail, unchanged, &blanks, written.as_deref(), &tree)
         };
         let (at, to, count) = boundary.unwrap_or((0, 0, 0));
         let lines = tree.source[..to].bytes().filter(|&b| b == b'\n').count();
@@ -1567,6 +1870,9 @@ struct Edit {
     /// how many there are.
     definitions: String,
     defined: usize,
+    /// Whether every definition in `definitions` is a link reference
+    /// definition (no footnote definitions, which are containers).
+    only_link_defs: bool,
     /// The texts of its headings and the identifiers of the footnotes its
     /// blocks refer to, in order (`super::Trace`).
     headings: Vec<String>,
@@ -1587,7 +1893,7 @@ struct Span {
     blocks: usize,
     headings: usize,
     notes: usize,
-    paragraph: bool,
+    clean_after: bool,
     defines: bool,
 }
 
@@ -1608,6 +1914,7 @@ impl Edit {
         }
         let mut definitions = String::new();
         let mut defined = 0;
+        let mut only_link_defs = true;
         let mut positions = Vec::with_capacity(nodes.len());
         for node in nodes {
             let p = node.position()?;
@@ -1615,6 +1922,9 @@ impl Edit {
             match node {
                 Node::Html(_) => return None,
                 Node::Definition(_) | Node::FootnoteDefinition(_) => {
+                    if matches!(node, Node::FootnoteDefinition(_)) {
+                        only_link_defs = false;
+                    }
                     let p = node.position()?;
                     definitions.push_str(source.get(p.start.offset..p.end.offset)?);
                     definitions.push_str("\n\n");
@@ -1625,9 +1935,10 @@ impl Edit {
             }
         }
         converter.trace = Some(super::Trace::default());
+        let clean = clean_boundaries(nodes, source);
         let mut blocks = Vec::new();
         let mut spans = Vec::with_capacity(nodes.len());
-        for (node, &(start, end)) in nodes.iter().zip(&positions) {
+        for (i, (node, &(start, end))) in nodes.iter().zip(&positions).enumerate() {
             converter.blocks_into(std::slice::from_ref(node), &mut blocks);
             let (headings, notes) = traced(converter);
             spans.push(Span {
@@ -1636,7 +1947,7 @@ impl Edit {
                 blocks: blocks.len(),
                 headings,
                 notes,
-                paragraph: matches!(node, Node::Paragraph(_)),
+                clean_after: clean[i + 1],
                 defines: matches!(node, Node::Definition(_) | Node::FootnoteDefinition(_)),
             });
         }
@@ -1661,6 +1972,7 @@ impl Edit {
             footnotes: footnotes.clone(),
             definitions,
             defined,
+            only_link_defs,
             headings: trace.headings,
             notes: trace.notes.into_iter().map(str::to_owned).collect(),
             order,
@@ -1700,13 +2012,13 @@ impl Edit {
         let changed = old.len() - after;
         let spans = &self.spans;
 
-        // The region starts at the line of a node after a paragraph and a
+        // The region starts at the line of a node after a clean block and a
         // blank line (or at the start), at or before the first change; it
-        // ends at the line of a node after a paragraph and a blank line (or
+        // ends at the line of a node after a clean block and a blank line (or
         // at the end), past the last change.
         let starts = |i: usize| {
             i == 0
-                || spans[i - 1].paragraph
+                || spans[i - 1].clean_after
                     && blank_gap(&old[spans[i - 1].end..line_start(old, spans[i].start)])
         };
         let mut first = spans
@@ -1737,38 +2049,72 @@ impl Edit {
             return None;
         }
 
-        // The region read with the document's definitions after it.
-        let mut region = new[at..new_end].to_owned();
-        if last == spans.len() && !region.ends_with("\n\n") {
-            region.push_str(if region.ends_with('\n') { "\n" } else { "\n\n" });
-        }
-        let defined_at = region.len();
-        region.push_str(&self.definitions);
+        // The region read with the document's definitions. When appending at
+        // the end of a document whose definitions are link references only
+        // (never container footnote definitions), placing them before the tail
+        // keeps an unclosed fenced code block at EOF from swallowing them.
+        let prepend_defs = self.only_link_defs && last == spans.len() && at > 0;
+        let (region, prefix_len, defined_at) = if prepend_defs {
+            let prefix_len = self.definitions.len();
+            let mut region = String::with_capacity(prefix_len + (new_end - at));
+            region.push_str(&self.definitions);
+            region.push_str(&new[at..new_end]);
+            (region, prefix_len, 0)
+        } else {
+            let mut region = new[at..new_end].to_owned();
+            if last == spans.len() && !region.ends_with("\n\n") {
+                region.push_str(if region.ends_with('\n') { "\n" } else { "\n\n" });
+            }
+            let defined_at = region.len();
+            region.push_str(&self.definitions);
+            (region, 0, defined_at)
+        };
         let tree = tree(parser, super::Source::original(&region), at == 0);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
-        let count = nodes
-            .iter()
-            .take_while(|n| n.position().is_some_and(|p| p.start.offset < defined_at))
-            .count();
-        let (inside, defined) = nodes.split_at(count);
-        if defined.len() != self.defined
-            || !defined
-                .iter()
-                .all(|n| matches!(n, Node::Definition(_) | Node::FootnoteDefinition(_)))
-            || inside.iter().any(|n| {
+        let (inside, defined) = if prepend_defs {
+            if nodes.len() < self.defined {
+                return None;
+            }
+            let (defined, inside) = nodes.split_at(self.defined);
+            if !defined.iter().all(|n| {
+                matches!(n, Node::Definition(_))
+                    && n.position().is_some_and(|p| p.end.offset <= prefix_len)
+            }) || inside.iter().any(|n| {
                 matches!(n, Node::Html(_))
                     || defines(n)
-                    || n.position().is_none_or(|p| p.end.offset > defined_at)
-            })
-        {
-            return None;
-        }
-        // Before the blocks kept after it, the region ends in a paragraph
+                    || n.position().is_none_or(|p| p.start.offset < prefix_len)
+            }) {
+                return None;
+            }
+            (inside, defined)
+        } else {
+            let count = nodes
+                .iter()
+                .take_while(|n| n.position().is_some_and(|p| p.start.offset < defined_at))
+                .count();
+            let (inside, defined) = nodes.split_at(count);
+            if defined.len() != self.defined
+                || !defined
+                    .iter()
+                    .all(|n| matches!(n, Node::Definition(_) | Node::FootnoteDefinition(_)))
+                || inside.iter().any(|n| {
+                    matches!(n, Node::Html(_))
+                        || defines(n)
+                        || n.position().is_none_or(|p| p.end.offset > defined_at)
+                })
+            {
+                return None;
+            }
+            (inside, defined)
+        };
+        let _ = defined;
+        let inside_clean = clean_boundaries(inside, &region);
+        // Before the blocks kept after it, the region ends in a clean block
         // and a blank line, as the text it replaces did.
         if last < spans.len() {
             let end = inside.last()?;
             let gap = &region[end.position()?.end.offset..defined_at];
-            if !matches!(end, Node::Paragraph(_)) || !blank_gap(gap) {
+            if !inside_clean[inside.len()] || !blank_gap(gap) {
                 return None;
             }
         }
@@ -1796,17 +2142,17 @@ impl Edit {
         converter.trace = Some(super::Trace::default());
         let mut read = Vec::new();
         let mut region_spans = Vec::with_capacity(inside.len());
-        for node in inside {
+        for (i, node) in inside.iter().enumerate() {
             converter.blocks_into(std::slice::from_ref(node), &mut read);
             let (h, n) = traced(&converter);
             let p = node.position()?;
             region_spans.push(Span {
-                start: at + p.start.offset,
-                end: at + p.end.offset,
+                start: at + p.start.offset - prefix_len,
+                end: at + p.end.offset - prefix_len,
                 blocks: blocks.start + read.len(),
                 headings: headings.start + h,
                 notes: notes.start + n,
-                paragraph: matches!(node, Node::Paragraph(_)),
+                clean_after: inside_clean[i + 1],
                 defines: false,
             });
         }
@@ -1860,6 +2206,7 @@ impl Edit {
             footnotes: self.footnotes.clone(),
             definitions: self.definitions.clone(),
             defined: self.defined,
+            only_link_defs: self.only_link_defs,
             headings: next_headings,
             notes: self.notes.clone(),
             order: self.order.clone(),
@@ -1887,6 +2234,79 @@ fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
+/// Whether `node` (a `Node::Code`) starts with a backtick or tilde fence
+/// (0..=3 leading spaces), as opposed to an indented code block.
+fn is_fenced_code(node: &Node, source: &str) -> bool {
+    let Some(pos) = node.position() else {
+        return false;
+    };
+    let Some(slice) = source.get(pos.start.offset..pos.end.offset) else {
+        return false;
+    };
+    FenceOpen::read(slice).is_some()
+}
+
+/// Whether `node` contains a `Blockquote` at any depth.
+fn has_blockquote(node: &Node) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if matches!(n, Node::Blockquote(_)) {
+            return true;
+        }
+        stack.extend(n.children().into_iter().flatten());
+    }
+    false
+}
+
+/// For each block count `0..=nodes.len()`, whether `markdown-rs` is back in
+/// its clean start-of-document state after `nodes[..count]` and a blank line.
+///
+/// A `Blockquote` (or container holding one) can leave `markdown-rs` carrying
+/// lazy-container state across later headings, fenced code, and rules until a
+/// top-level `Paragraph` closes it and ends at a blank line. A `List` leaves
+/// only the line immediately closing it lazy, so the boundary cannot sit right
+/// after the list itself, while a clean non-container block (heading, closed
+/// fenced code, table, rule, display math, frontmatter) after it restores a
+/// valid split point once no blockquote state is dirty.
+fn clean_boundaries(nodes: &[Node], source: &str) -> Vec<bool> {
+    let mut clean = vec![false; nodes.len() + 1];
+    clean[0] = true;
+    let mut quote_dirty = false;
+    for (i, node) in nodes.iter().enumerate() {
+        match node {
+            Node::Paragraph(_) => {
+                quote_dirty = false;
+                clean[i + 1] = true;
+            }
+            Node::Heading(_)
+            | Node::ThematicBreak(_)
+            | Node::Math(_)
+            | Node::Table(_)
+            | Node::Yaml(_)
+            | Node::Toml(_) => {
+                clean[i + 1] = !quote_dirty;
+            }
+            Node::Code(_) => {
+                clean[i + 1] = !quote_dirty && is_fenced_code(node, source);
+            }
+            Node::Blockquote(_) | Node::FootnoteDefinition(_) => {
+                quote_dirty = true;
+                clean[i + 1] = false;
+            }
+            Node::List(_) => {
+                if has_blockquote(node) {
+                    quote_dirty = true;
+                }
+                clean[i + 1] = false;
+            }
+            _ => {
+                clean[i + 1] = false;
+            }
+        }
+    }
+    clean
+}
+
 /// The last line of `tail` a boundary can move to (the module's
 /// documentation): its offset in `tail` and in the tail as parsed, and how
 /// many of the tree's blocks are before it.
@@ -1895,11 +2315,12 @@ fn boundary(
     tail: &str,
     unchanged: usize,
     blanks: &[usize],
-    written: &[(usize, usize)],
+    written: Option<&[(usize, usize)]>,
     tree: &Tree,
 ) -> Option<(usize, usize, usize)> {
     let nodes = tree.root.children()?;
     let splits = splits(parser, nodes);
+    let clean = clean_boundaries(nodes, &tree.source);
     blanks.iter().rev().find_map(|&at| {
         // The line before is blank as written, not only a quote's or an
         // item's marker (which the scans read as blank).
@@ -1918,23 +2339,20 @@ fn boundary(
             return None;
         }
         // Where the line is in the text as parsed.
-        let to = if parser.options.math {
-            let i = written.binary_search_by_key(&at, |&(at, _)| at).ok()?;
-            written[i].1
-        } else {
-            at
+        let to = match written {
+            Some(written) => {
+                let i = written.binary_search_by_key(&at, |&(at, _)| at).ok()?;
+                written[i].1
+            }
+            None => at,
         };
         // A block starts on the line, the blocks before it ended.
         let count = nodes.partition_point(|n| n.position().is_some_and(|p| p.start.offset < to));
         let start = nodes.get(count)?.position()?.start.offset;
-        // The block before is a paragraph (or there is none): where the
-        // parser is back in the state it starts a text in (the module's
-        // documentation).
+        // The parser is back in the state it starts a text in after
+        // `nodes[..count]` and the blank line (`clean_boundaries`).
         let ended = match count.checked_sub(1) {
-            Some(last) => {
-                nodes[last].position()?.end.offset <= to
-                    && matches!(nodes[last], Node::Paragraph(_))
-            }
+            Some(last) => nodes[last].position()?.end.offset <= to && clean[count],
             None => true,
         };
         let on_line = !tree.source.get(to..start)?.contains('\n');
@@ -2427,6 +2845,120 @@ mod tests {
             }
         }
         source
+    }
+
+    /// Lists that a stream grows item by item: every prefix, in steps that
+    /// cut lines and markers anywhere, read as one parse reads it.
+    #[test]
+    fn growing_lists_match_whole_parses() {
+        let items = |n: usize, item: &dyn Fn(usize) -> String| {
+            let mut text = String::from("Intro.\n\n");
+            for i in 0..n {
+                text.push_str(&item(i));
+            }
+            text
+        };
+        let sources = [
+            items(40, &|i| {
+                format!("- `item_{i}`: calls `foo()` then **bar**\n")
+            }),
+            items(30, &|i| format!("{}. step {i} with *emphasis\n", i + 3)),
+            items(30, &|i| format!("{}) step {i}\n", i + 1)),
+            items(20, &|i| {
+                format!("* a {i}\n  continued line {i}\n  - nested {i}\n    - deeper\n")
+            }),
+            items(20, &|i| {
+                format!("+ [{}] task {i}\n", if i % 2 == 0 { " " } else { "x" })
+            }),
+            items(12, &|i| {
+                format!("- code {i}\n  ```rust\n  let a = {i};\n  ```\n")
+            }),
+            items(12, &|i| {
+                format!("- quote {i}\n  > quoted\n  > # head {i}\n")
+            }),
+            items(12, &|i| format!("- lazy {i}\ncontinues here\n")),
+            items(12, &|i| format!("- spaced {i}\n\n")),
+            items(12, &|i| {
+                format!("- {i} https://example.com/{i} and www.example.org\n")
+            }),
+            items(12, &|i| format!("- 中文 **重点：**{i}，下一句\n")),
+            items(12, &|i| format!("- a {i}\n* b {i}\n")),
+            items(12, &|i| format!("- a {i}\n- - -\n- ---\n")),
+            items(12, &|i| format!("- <div>html {i}\n  </div>\n- `open {i}\n")),
+            items(12, &|i| format!("- a {i}\n-\n- b\n")),
+            items(12, &|i| format!("- # heading {i}\n- text\n")),
+            items(12, &|i| format!("- a\n  ---\n- a {i}\n  ===\n")),
+            items(12, &|i| format!("- <h2>a</h2>\n- b {i}\n  > a\n  > ---\n")),
+            String::from("# a\n\n") + &items(12, &|i| format!("- a\n  ---\n- b {i}\n")),
+            items(12, &|i| format!("- $x_{i}$ math\n")),
+            items(12, &|i| format!("- a {i}\n\tb\n")),
+            items(12, &|i| format!("- [link {i}][r]\n")) + "\n[r]: /x\n",
+            items(12, &|i| format!("- item {i}\n")) + "\nAfter the list.\n\n- again\n",
+            items(12, &|i| format!("- item {i}\n")) + "```\ncode\n```\n",
+            items(12, &|i| format!("- item {i}\n")) + "# Heading\n",
+        ];
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            for source in &sources {
+                for step in [1, 5, 23] {
+                    grow_whole(&p, source, step);
+                }
+            }
+        }
+    }
+
+    /// The parse of a 400-item list streamed 24 bytes at a time, its own
+    /// cost alone: the mean of the first and the last tenth of the updates.
+    /// `cargo test --release -p nsh-base --lib bench_list_stream_parse --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_list_stream_parse() {
+        let p = parser(true);
+        let mut source = String::from("Intro.\n\n");
+        for n in 0..400 {
+            source.push_str(&format!("- `item_{n}`: calls `foo()` then `bar()`\n"));
+        }
+        let mut read = Incremental::default();
+        let mut times = Vec::new();
+        let mut end = 0;
+        while end < source.len() {
+            end = (end + 24).min(source.len());
+            let text = shared(&source[..end]);
+            let start = std::time::Instant::now();
+            std::hint::black_box(read.parse(&p, &text));
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let tenth = times.len() / 10;
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        println!(
+            "{} updates, total {:.1} ms, mean first/last tenth {:.3} / {:.3} ms",
+            times.len(),
+            times.iter().sum::<f64>(),
+            mean(&times[..tenth]),
+            mean(&times[times.len() - tenth..])
+        );
+    }
+
+    /// A long tight list keeps the items a later item closed.
+    #[test]
+    fn growing_lists_keep_closed_items() {
+        let p = parser(true);
+        let shapes: [&dyn Fn(usize) -> String; 4] = [
+            &|i| format!("- `item_{i}`: calls `foo()`\n"),
+            &|i| format!("{}. step {i} at https://example.com/{i}\n", i + 1),
+            &|i| format!("* a {i}\n  more\n  - nested {i}\n"),
+            &|i| format!("- code {i}\n  ```\n  x\n  ```\n"),
+        ];
+        for item in shapes {
+            let mut source = String::from("Intro.\n\n");
+            for i in 0..50 {
+                source.push_str(&item(i));
+            }
+            let read = grow_whole(&p, &source, 7);
+            let kept = read.prefix.list.as_ref().map_or(0, |l| l.items.len());
+            assert_eq!(kept, 49, "{source}");
+        }
     }
 
     #[test]
@@ -3097,7 +3629,7 @@ mod tests {
         at
     }
 
-    const HEADINGS: &str = "# Intro\n\nSome text with **bold** and `code`.\n\n## Usage\n\nFirst.\n\n## Usage\n\nSecond, same name.\n\n### Usage\n\nThird.\n\nSetext\n======\n\nMore\n----\n\n## Intro\n\n#hashtag is text, # alone is a heading\n\npara\n#\n\npara\n#tag\n\n## Usage\n\nThe end.\n";
+    const HEADINGS: &str = "# Intro\n\nSome text with **bold** and `code`.\n\n## Usage\n\nFirst.\n\n## Usage\n\nSecond, same name.\n\n### Usage\n\nThird.\n\nSetext\n======\n\nMore\n----\n\n## Intro\n\n#hashtag is text, # alone is a heading\n\npara\n#\n\npara\n#tag\n\n```\ncode\n```\n### After a fence\n\n## Usage\n\nThe end.\n";
 
     const LISTS: &str = "Tight:\n\n- one\n- two with *emphasis*\n- three\n\nLoose once a blank line comes:\n\n- one\n- two\n\n- three\n\nNested:\n\n1. first\n   - inner a\n   - inner b\n\n     a paragraph of inner b\n2. second\n\n   ```rust\n   let x = 1;\n\n   let y = 2;\n   ```\n3. third\n\nTasks:\n\n- [ ] open\n- [x] done\n\n* another list\n+ and another\n\n10. ten\n11. eleven\n\nAfter the lists.\n";
 
@@ -3123,8 +3655,8 @@ mod tests {
 
     #[test]
     fn headings() {
-        // The last block after a paragraph whose first line ended.
-        assert_eq!(grows(HEADINGS), HEADINGS.rfind("## Usage").unwrap());
+        // The last block after a clean boundary whose first line ended.
+        assert_eq!(grows(HEADINGS), HEADINGS.rfind("The end.").unwrap());
     }
 
     #[test]
@@ -3143,7 +3675,7 @@ mod tests {
 
     #[test]
     fn tables() {
-        assert_eq!(grows(TABLES), TABLES.find("| x |").unwrap());
+        assert_eq!(grows(TABLES), TABLES.find("Done.").unwrap());
     }
 
     #[test]
@@ -3154,10 +3686,10 @@ mod tests {
 
     #[test]
     fn math() {
-        // The last block after a paragraph. (After it comes a fence the
-        // rewrite's scan sees open, as it reads no `$$`: no boundary there
-        // either.)
-        assert_eq!(grows(MATH), MATH.find("```math").unwrap());
+        // Advances past the closed fenced math block; after it comes a fence
+        // inside `$$` that the rewrite's scan sees open, so no boundary past
+        // that block.
+        assert_eq!(grows(MATH), MATH.find("$$\n```\n$$").unwrap());
     }
 
     #[test]
@@ -3169,12 +3701,12 @@ mod tests {
 
     #[test]
     fn cjk() {
-        assert_eq!(grows(CJK), CJK.rfind("## 标题").unwrap());
+        assert_eq!(grows(CJK), CJK.rfind("公式").unwrap());
     }
 
     #[test]
     fn inline() {
-        assert_eq!(grows(INLINE), INLINE.find("- \n\ntext").unwrap());
+        assert_eq!(grows(INLINE), INLINE.find("* * *").unwrap());
     }
 
     #[test]
@@ -3413,8 +3945,9 @@ mod tests {
         // Never closed: a rule and text, which a closing line would change.
         let open = "---\ntitle: A\n\nauthor: B\n\n# Title\n\nText.\n";
         assert_eq!(grows_with(with, open), 0);
-        // Without the option the same lines are a rule and text for good.
-        assert_eq!(grows(open), open.find("# Title").unwrap());
+        // Without the option the same lines are a rule and text for good,
+        // and the boundary advances past the heading to the last paragraph.
+        assert_eq!(grows(open), open.find("Text.").unwrap());
     }
 
     #[test]
@@ -3554,10 +4087,7 @@ mod tests {
         // Two headings of one name: the second's anchor counts the first.
         let text = "# One\n\nFirst.\n\n# One\n\nSecond.\n\nThird";
         let second = text.find("Second.").unwrap();
-        assert_eq!(
-            read(&mut incremental, &parser, text),
-            text.rfind("# One").unwrap()
-        );
+        assert_eq!(read(&mut incremental, &parser, text), second);
         // Shrinks.
         assert_eq!(
             read(&mut incremental, &parser, &text[..second]),
@@ -3565,16 +4095,13 @@ mod tests {
         );
         assert_eq!(read(&mut incremental, &parser, "# One"), 0);
         // Grows again, from the shorter text.
-        assert_eq!(
-            read(&mut incremental, &parser, text),
-            text.rfind("# One").unwrap()
-        );
+        assert_eq!(read(&mut incremental, &parser, text), second);
         // Replaced by a text of the same length, then one that only shares
         // its start.
         let other = text.replacen("One", "Two", 1);
         assert_eq!(
             read(&mut incremental, &parser, &other),
-            other.rfind("# One").unwrap()
+            other.find("Second.").unwrap()
         );
         let edited = "# Two\n\nFirst!\n\n# One\n\nSecond, and more.\n\nEnd.\n\nEnd";
         assert_eq!(
@@ -3689,7 +4216,7 @@ mod tests {
         assert_eq!(steps(&typical), typical.rfind("1. first").unwrap());
         // Steps that end inside a character go on to the end of its line.
         let cjk = format!("{CJK}\n{CJK}\n{CJK}");
-        assert_eq!(steps(&cjk), cjk.rfind("## 标题").unwrap());
+        assert_eq!(steps(&cjk), cjk.rfind("公式").unwrap());
         // A definition anywhere has the text read whole, in one parse.
         assert_eq!(steps(&format!("{TYPICAL}\n\n{DEFINITIONS}")), 0);
     }
@@ -3830,8 +4357,11 @@ mod tests {
         }
     }
 
-    /// Once a closed code block is followed by text, the tail is mixed for
-    /// good: later appends neither resurrect nor reuse a code checkpoint.
+    /// Once a closed code block is followed directly by text (without a blank
+    /// line that can settle the closed code block), the tail is mixed for good:
+    /// later appends neither resurrect nor reuse a code checkpoint. Once a
+    /// blank line and completed line follow, the closed code block settles and
+    /// advances the boundary.
     #[test]
     fn mixed_tail_after_closed_code_stays_off_the_checkpoint() {
         let bare = |lines: usize| {
@@ -3842,10 +4372,13 @@ mod tests {
             text.push_str("```\n");
             text
         };
-        let mut source = bare(80);
-        source.push_str("\nAfter the code.\n");
+        let mut no_blank = bare(80);
+        no_blank.push_str("After the code.\n");
+        let mut with_blank = bare(80);
+        with_blank.push_str("\nAfter the code.\n");
         for streaming in [false, true] {
             let parser = parser(streaming);
+            // Without a blank line, the boundary cannot advance past the fence.
             let mut read = Incremental::default();
             let strict = bare(80);
             assert_eq!(
@@ -3854,8 +4387,8 @@ mod tests {
                 "streaming {streaming}: strict prefix"
             );
             assert!(read.prefix.code.is_some(), "streaming {streaming}");
-            for end in [source.len() - 5, source.len()] {
-                let text = &source[..end];
+            for end in [no_blank.len() - 5, no_blank.len()] {
+                let text = &no_blank[..end];
                 assert_eq!(
                     read.parse(&parser, &shared(text)).document(),
                     parse_whole(&parser, text),
@@ -3864,6 +4397,21 @@ mod tests {
                 assert!(read.prefix.code.is_none(), "streaming {streaming}");
                 assert!(read.prefix.code_failed, "streaming {streaming}");
             }
+            // With a blank line and completed line, the closed code block settles.
+            let mut settled = Incremental::default();
+            assert_eq!(
+                settled.parse(&parser, &shared(&strict)).document(),
+                parse_whole(&parser, &strict)
+            );
+            assert_eq!(
+                settled.parse(&parser, &shared(&with_blank)).document(),
+                parse_whole(&parser, &with_blank)
+            );
+            assert_eq!(
+                settled.boundary(),
+                with_blank.find("After the code.").unwrap(),
+                "streaming {streaming}"
+            );
         }
     }
 
@@ -5125,6 +5673,238 @@ mod tests {
                 cells[0],
                 cells[1]
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_streaming_non_paragraph() {
+        use std::{hint::black_box, time::Instant};
+
+        let parser = parser(true);
+        let heading_code = {
+            let sec = "## Section\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n";
+            sec.repeat(40_000 / sec.len() + 1)[..40_000].to_owned()
+        };
+        let heading_list = {
+            let sec =
+                "## Section\n\n- item one with `code`\n- item two with **bold**\n- item three\n\n";
+            sec.repeat(40_000 / sec.len() + 1)[..40_000].to_owned()
+        };
+        let heading_then_code = {
+            let mut s = String::from("## Implementation\n\n```rust\n");
+            for n in 0..400 {
+                s.push_str(&format!(
+                    "    let value_{n} = compute(&items[{n}], Some(\"x\"))?;\n"
+                ));
+            }
+            s.push_str("```\n");
+            s
+        };
+        let heading_then_list = {
+            let mut s = String::from("## Checklist\n\n");
+            for n in 0..400 {
+                s.push_str(&format!("- `item_{n}`: calls `foo()` then `bar()`\n"));
+            }
+            s
+        };
+        let heading_then_table = {
+            let mut s = String::from("## Fields\n\n| Name | Type | Notes |\n|---|---|---|\n");
+            for n in 0..400 {
+                s.push_str(&format!("| `field_{n}` | `Option<u32>` | see `docs` |\n"));
+            }
+            s
+        };
+        let def_heading_code = format!("[docs]: https://example.com/guide\n\n{heading_code}");
+
+        println!("non-paragraph streaming (24-byte chunks): total ms / avg last 10 updates ms");
+        for (name, source) in [
+            ("heading+code 40 KB", heading_code),
+            ("heading+list 40 KB", heading_list),
+            ("heading -> 400-line code", heading_then_code),
+            ("heading -> 400-item list", heading_then_list),
+            ("heading -> 400-row table", heading_then_table),
+            ("def + heading+code 40 KB", def_heading_code),
+        ] {
+            let mut cuts: Vec<usize> = (24..source.len()).step_by(24).collect();
+            cuts.push(source.len());
+            let mut updates = Updates::default();
+            let mut incremental = Incremental::default();
+            let mut document = Parsed::default();
+            for &cut in &cuts {
+                let text = shared(&source[..cut]);
+                let start = Instant::now();
+                let read = incremental.parse(&parser, &text);
+                black_box(&read);
+                updates.add(start);
+                document = read;
+            }
+            assert_eq!(document.document(), parser.markdown(&source));
+            println!(
+                "{name:<26} {:>6} updates | {} ms | boundary={}",
+                cuts.len(),
+                updates.cell(),
+                incremental.boundary()
+            );
+        }
+    }
+
+    #[test]
+    fn non_paragraph_blocks_advance_boundary_and_activate_tail_checkpoints() {
+        // Alternating headings and fenced code blocks settle continuously.
+        let heading_code =
+            "## One\n\n```rust\nfn a() {}\n```\n\n## Two\n\n```rust\nfn b() {}\n```\n\n## Three\n";
+        assert_eq!(grows(heading_code), heading_code.find("## Three").unwrap());
+
+        // Alternating headings and lists settle once the next heading closes the list.
+        let heading_list = "## One\n\n- a\n- b\n\n## Two\n\n- c\n- d\n";
+        assert_eq!(grows(heading_list), heading_list.find("- c").unwrap());
+
+        // A heading before a long fenced code block, list, or table settles so
+        // the strict tail checkpoint activates.
+        let p = parser(true);
+        let mut inc_code = Incremental::default();
+        let code_src = "## Code\n\n```rust\nlet x = 1;\nlet y = 2;\n";
+        assert_eq!(
+            inc_code.parse(&p, &shared(code_src)).document(),
+            parse_whole(&p, code_src)
+        );
+        assert_eq!(inc_code.boundary(), code_src.find("```rust").unwrap());
+        let code_more = format!("{code_src}let z = 3;\n");
+        assert_eq!(
+            inc_code.parse(&p, &shared(&code_more)).document(),
+            parse_whole(&p, &code_more)
+        );
+        assert!(inc_code.prefix.code.is_some());
+
+        let mut inc_list = Incremental::default();
+        let list_src = "## Items\n\n- first\n- second\n";
+        assert_eq!(
+            inc_list.parse(&p, &shared(list_src)).document(),
+            parse_whole(&p, list_src)
+        );
+        assert_eq!(inc_list.boundary(), list_src.find("- first").unwrap());
+        let list_more = format!("{list_src}- third\n");
+        assert_eq!(
+            inc_list.parse(&p, &shared(&list_more)).document(),
+            parse_whole(&p, &list_more)
+        );
+        assert!(inc_list.prefix.list.is_some());
+
+        let mut inc_table = Incremental::default();
+        let table_src = "## Table\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
+        assert_eq!(
+            inc_table.parse(&p, &shared(table_src)).document(),
+            parse_whole(&p, table_src)
+        );
+        assert_eq!(inc_table.boundary(), table_src.find("| A |").unwrap());
+        let table_more = format!("{table_src}| 3 | 4 |\n");
+        assert_eq!(
+            inc_table.parse(&p, &shared(&table_more)).document(),
+            parse_whole(&p, &table_more)
+        );
+        assert!(inc_table.prefix.table.is_some());
+    }
+
+    #[test]
+    fn definition_doc_with_headings_and_code_edits_incrementally() {
+        use super::super::LONGEST_PARSE;
+
+        let sec = "## Section\n\n```rust\nfn main() {}\n```\n\n";
+        let body = sec.repeat(200);
+        let source =
+            format!("[docs]: https://example.com/guide\n\n{body}## Tail\n\n```rust\nlet a = 1;\n");
+        let more = format!("{source}let b = 2;\n```\n");
+        for streaming in [false, true] {
+            let p = parser(streaming);
+            let mut inc = Incremental::default();
+            assert_eq!(
+                inc.parse(&p, &shared(&source)).document(),
+                p.markdown(&source)
+            );
+            LONGEST_PARSE.with(|longest| longest.set(0));
+            let doc = inc.parse(&p, &shared(&more)).document();
+            let longest = LONGEST_PARSE.with(|longest| longest.get());
+            assert_eq!(doc, p.markdown(&more));
+            assert!(
+                longest < 400,
+                "streaming {streaming}: parsed {longest} of {} bytes",
+                more.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn random_non_definition_documents_at_length() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut hook = Some(std::panic::take_hook());
+        std::panic::set_hook(Box::new(|_| {}));
+        let non_def: Vec<&str> = FRAGMENTS
+            .iter()
+            .copied()
+            .filter(|f| !f.contains("]:"))
+            .collect();
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let parsers = [parser(true), parser(false)];
+        let (mut reads, mut moved, mut panicked) = (0usize, 0usize, 0usize);
+        for _ in 0..50_000 {
+            let count = 4 + rng.below(36);
+            let mut source = String::new();
+            for _ in 0..count {
+                source.push_str(non_def[rng.below(non_def.len())]);
+            }
+            let parser = &parsers[rng.below(parsers.len())];
+            let mut incremental = Incremental::default();
+            let mut advanced = false;
+            let mut end = 0;
+            let longest = 1 + rng.below(24);
+            while end < source.len() {
+                end = (end + 1 + rng.below(longest)).min(source.len());
+                while !source.is_char_boundary(end) {
+                    end += 1;
+                }
+                let text = &source[..end];
+                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(text))) else {
+                    panicked += 1;
+                    break;
+                };
+                let read = incremental.parse(parser, &shared(text)).document();
+                if read != whole {
+                    if let Some(h) = hook.take() {
+                        std::panic::set_hook(h);
+                    }
+                    assert_eq!(read, whole, "{:?}: {text:?} of {source:?}", parser.options);
+                }
+                reads += 1;
+                advanced |= incremental.boundary() > 0;
+            }
+            moved += usize::from(advanced);
+        }
+        if let Some(h) = hook.take() {
+            std::panic::set_hook(h);
+        }
+        println!(
+            "50,000 non-def random docs: {reads} reads, boundary moved in {moved} docs, parser panicked on {panicked}"
+        );
+    }
+
+    #[test]
+    fn math_streaming_without_tex_delimiters_matches_whole_parse() {
+        let prose = "Intro paragraph.\n\nSecond paragraph with **bold** and `code`.\n\n```rust\nlet x = 1;\n```\n\nFinal paragraph.\n";
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            let read = grow_whole(&p, prose, 5);
+            assert_eq!(read.boundary(), prose.rfind("Final paragraph.").unwrap());
+        }
+
+        // A fence inside `$$` is seen as open by `latex::rewrite_lines`, so
+        // even before `\(` arrives the boundary must not move past `$$`.
+        let fenced_math = "Intro.\n\n$$\n```\n$$\n\nAfter.\n\n\\(x\\)\n";
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            let read = grow_whole(&p, fenced_math, 3);
+            assert_eq!(read.boundary(), fenced_math.find("$$\n```\n$$").unwrap());
         }
     }
 }

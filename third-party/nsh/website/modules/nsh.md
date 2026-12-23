@@ -6,10 +6,10 @@ order: 2
 
 # nsh
 
-`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
+`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), the [media session](#mediasession), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
 
 ```ts
-import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 ```
 
@@ -79,6 +79,24 @@ full(); // "Ada Lovelace"
 ```
 
 Use `computed` when a derivation is expensive or read in several places. For a cheap expression, a plain function (`const full = () => first() + " " + last()`) is just as reactive.
+
+```ts
+function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
+```
+
+An `async` function makes a [resource](../docs/reactivity.md#resource) instead: what it reads before its first `await` is its source, a new run aborts the previous one (`info.signal`), and the result has `loading`, `error`, `state`, `refetch` and `mutate`. Only `async` functions are detected; a plain function returning a promise stays a memo. When you give the value's type, give the info's too: `computed<User>(async (info: ResourceInfo) => …)`. Rust: `async_computed(f) -> Resource<T, E>` ([Async computed](../docs/reactivity.md#async-computed)).
+
+## linkedSignal
+
+```ts
+function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>;
+```
+
+A signal whose value is `fn()`, computed again when what `fn` reads changes, that can also be set. A value set holds until `fn`'s sources change, then `fn`'s value replaces it. Use it in place of an effect writing a signal, such as a selection that resets when its options change. Rust: `linked_signal(f) -> LinkedSignal<T>` ([linkedSignal](../docs/reactivity.md#linkedsignal)).
+
+```ts
+const selected = linkedSignal(() => options()[0]);
+```
 
 ## effect
 
@@ -266,6 +284,23 @@ function Feed() {
 }
 ```
 
+## Loading
+
+```ts
+function Loading(props: {
+  fallback?: JSX.Element | (() => JSX.Element);
+  children?: JSX.Element;
+}): JSX.Element;
+```
+
+Renders `fallback` while a resource made under its children has its first load running, then the children. The children are built at once, hidden, so their loads start; once shown they stay shown when a resource loads again. A resource with an initial value does not count, a boundary with no loads shows at once, and a resource counts for the nearest `<Loading>` above it. Rust: `loading(view, fallback)` ([Loading boundaries](../docs/reactivity.md#loading-boundaries)).
+
+```tsx
+<Loading fallback={<Text>Loading…</Text>}>
+  <Posts />
+</Loading>
+```
+
 ## token
 
 ```ts
@@ -296,6 +331,15 @@ interface Theme {
     light?: Record<string, string | number>;
     dark?: Record<string, string | number>;
   };
+}
+
+// Each section may also hold `syntax`, the colors of code (see Theme tokens):
+// { comment?: SyntaxStyle; keyword?: SyntaxStyle; string?: SyntaxStyle; number?: SyntaxStyle;
+//   title?: SyntaxStyle; attribute?: SyntaxStyle; type?: SyntaxStyle; operator?: SyntaxStyle }
+interface SyntaxStyle {
+  color?: string;
+  font_style?: "italic" | "normal";
+  font_weight?: number;
 }
 ```
 
@@ -998,13 +1042,13 @@ view()
 The device API tells the app about the device and its environment. Rust code calls the functions of `nsh_core::prelude` (`window()`, `dark()`, `font_scale()`, `locale()`, `locale_settings()`, `lifecycle()`, `os()`, `idiom()`, `pixel_ratio()`, `set_color_scheme()`, ...); TSX imports them from `nsh`. The window size, the color scheme, the font scale, the pixel ratio, the locale, the locale settings and the app state are reactive: read them in a binding (a closure passed to an element in Rust, JSX in TSX), `computed` or `effect`, and what reads them updates when the platform reports a change (rotation, a window resize, switching to dark mode, changing the text size, the language or the region's settings, moving to another time zone, moving to a screen of another density, leaving the app and coming back).
 
 ```tsx tabs
-import { colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, windowSize } from "nsh";
+import { accentColor, colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, setFontScale, windowSize } from "nsh";
 ```
 
 ```rust tabs
 use nsh_core::{
     platform::{Appearance, HourCycle, Idiom, Lifecycle, LocaleSettings, MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday},
-    prelude::*, // window, dark, font_scale, locale, locale_settings, lifecycle, os, idiom, pixel_ratio, set_color_scheme, ...
+    prelude::*, // window, dark, font_scale, locale, locale_settings, lifecycle, os, idiom, pixel_ratio, set_color_scheme, set_font_scale, ...
 };
 ```
 
@@ -1066,13 +1110,38 @@ const dark = () => colorScheme() === "dark";
 view().flex_1().bg(move || if dark() { black() } else { white() })
 ```
 
+### accentColor
+
+```ts
+const accentColor: Accessor<string | null>;
+```
+
+The accent color the user chose in the system's settings, as `#RRGGBB` in the shade of the appearance shown (it changes with [`colorScheme`](#colorscheme)), or `null` where the system has none. Reactive: it follows the setting live. Rust: `accent_color() -> Option<AdaptiveColor>`, a shade for each appearance, which styles take as they take theme colors.
+
+- macOS: the accent color of System Settings > Appearance, as AppKit draws it in each appearance (`NSColor.controlAccentColor`).
+- Windows: the accent color of Settings > Personalization > Colors, in the shades Windows 11's own accent buttons use on light and dark backgrounds.
+- Linux: the desktop's `accent-color` through the settings portal (GNOME 47 and later, KDE Plasma), the same in both appearances; `null` without a portal.
+- Android: the dynamic colors' primary (Android 12 and later); `null` before.
+- Web: the browser's `AccentColor` system color, `null` in browsers without it. A browser may give a color of its own instead of the user's.
+- iOS and the terminal have no accent setting: `null`. GPUI reports `null` too.
+
+An app that follows the system's accent keeps its own color for when there is none:
+
+```tsx tabs
+<View style={{ borderWidth: 2, borderColor: accentColor() ?? "#2563eb" }} />
+```
+
+```rust tabs
+view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::rgb(0x2563eb, 0x60a5fa)))
+```
+
 ### fontScale
 
 ```ts
 const fontScale: Accessor<number>;
 ```
 
-The user's preferred text size relative to the default (`1` is the default size; Dynamic Type on iOS, font size on Android), or the text size the embedding app sets in its place. Reactive. Rust: `font_scale() -> f32`. Text already scales with it unless `allowFontScaling={false}`; read it when other sizes should follow, such as icons next to text.
+The user's preferred text size relative to the default (`1` is the default size; Dynamic Type on iOS, font size on Android), or the text size the embedding app sets in its place, or the app's own while it sets one ([`setFontScale`](#setfontscale)). Reactive. Rust: `font_scale() -> f32`. Text already scales with it unless `allowFontScaling={false}`; read it when other sizes should follow, such as icons next to text.
 
 ### locale
 
@@ -1091,6 +1160,7 @@ interface LocaleSettings {
   readonly languages: readonly string[];
   readonly timeZone: string;
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  readonly shortDatePattern: string;
   readonly firstDayOfWeek: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   readonly measurementSystem: "metric" | "us" | "uk";
   readonly temperatureUnit: "celsius" | "fahrenheit";
@@ -1100,7 +1170,7 @@ interface LocaleSettings {
 The user's locale settings beside the locale: what the systems keep with the language and region and change
 together. Reactive: it changes when any of them does; read one of them in a `computed` to follow it alone. Rust:
 `locale_settings() -> LocaleSettings`, with the same fields in snake case (`languages`, `time_zone`, `hour_cycle`,
-`first_day_of_week`, `measurement_system`, `temperature_unit`). The names and values are `Intl`'s, so they pass into its
+`short_date_pattern`, `first_day_of_week`, `measurement_system`, `temperature_unit`). The names and values are `Intl`'s, so they pass into its
 options as they are ([Device and environment](../docs/device-and-environment.md#locale-settings)):
 
 - `languages`: the preferred languages as BCP 47 tags, most preferred first (`["de-DE", "en-US"]`): the system's list,
@@ -1117,6 +1187,11 @@ options as they are ([Device and environment](../docs/device-and-environment.md#
   locale's own hour cycle: pass it as its `hourCycle` option to write them as the user reads them. `TimeField`'s and
   `DatePicker`'s `hourCycle` is `"h12"` for `"h11"` and `"h12"`, `"h23"` for the others. Rust: `HourCycle`
   (`twelve_hour()` for AM and PM).
+- `shortDatePattern`: how the user writes a short date, as an ICU / CLDR date pattern (Unicode TR 35's field letters:
+  `"M/d/yy"`, `"dd.MM.y"`, `"y-MM-dd"`; text in single quotes is literal). The system's short date format with the
+  user's change to it on macOS, iOS, Windows and Android; elsewhere the region's (CLDR's for common languages, else
+  `"y-MM-dd"`). `Intl`'s `dateStyle: "short"` writes the locale's own: read this to write dates in the order and form
+  the user set. Rust: `DatePattern` (`as_str()` is the pattern).
 - `firstDayOfWeek`: the day weeks start on, as ISO 8601 numbers days (and `Intl.Locale`'s `firstDay`): 1 for Monday to
   7 for Sunday. A calendar's first column. The system's setting, else the region's (7 in the US, 1 in Germany, 6 in
   Egypt). `Calendar`'s and `DatePicker`'s `firstDayOfWeek` count from 0 for Sunday: pass `firstDayOfWeek % 7`. Rust:
@@ -1208,6 +1283,14 @@ function setColorScheme(scheme: "light" | "dark" | "system"): void;
 
 Shows the app in `scheme` whatever the system's appearance, at once: `colorScheme()`, `dark:` classes, the components' theme and the platform's controls (alerts, the status bar's default style) follow it; `"system"` follows the system again. `nsh.json` `"appearance"` sets it from the start. Rust: `set_color_scheme(Appearance::Dark)` (`Appearance::Light`, `Appearance::System`).
 
+### setFontScale
+
+```ts
+function setFontScale(scale: number | "system"): void;
+```
+
+Shows the app's text at `scale` times its size whatever the user's text size, at once: `fontScale()` reads it and every text that allows font scaling is laid out again, as when the user changes the setting; lengths and `rem` stay as they are. It holds when the system's setting changes and over an embedding app's text size; `"system"` follows them again. A desktop app gives its users a text size of its own with it (on macOS `fontScale()` is otherwise 1). A scale that is not a finite number above 0 throws a `TypeError`. Rust: `set_font_scale(Some(1.3))` (`None` for the system's).
+
 ### fpsEnabled and setFpsEnabled
 
 ```ts
@@ -1215,7 +1298,7 @@ const fpsEnabled: Accessor<boolean>;
 function setFpsEnabled(enabled: boolean): void;
 ```
 
-`setFpsEnabled(true)` turns on the performance monitor, `false` turns it off: on macOS a panel at the top right of the app ([macOS](../docs/macos.md#performance-monitor)), on iOS, Windows, Linux and GPUI one `nsh::perf` log line a second, on the terminal a status line ([Performance](../docs/performance.md#on-screen---fps)). `fpsEnabled()` is whether it measures, as the platform reports it (reactive), so a switch shows what the platform did; it is also on when the app was started with `--fps` or with the environment variable `NSH_FPS=1`. Where the platform has no monitor (Android, the web) `fpsEnabled()` stays `false`. Rust: `set_fps_enabled(true)`, `fps_enabled() -> bool`.
+`setFpsEnabled(true)` turns on the performance monitor, `false` turns it off: on macOS a panel at the top right of the app ([macOS](../docs/macos.md#performance-monitor)), on iOS, Android, Windows, Linux and GPUI one `nsh::fps` log line a second, on the terminal a status line ([Performance](../docs/performance.md#on-screen---fps)). `fpsEnabled()` is whether it measures, as the platform reports it (reactive), so a switch shows what the platform did; it is also on when the app was started with `--fps` or with the environment variable `NSH_FPS=1`. Where the platform has no monitor (the web) `fpsEnabled()` stays `false`. Rust: `set_fps_enabled(true)`, `fps_enabled() -> bool`.
 
 ```tsx
 <Switch checked={fpsEnabled()} onChange={({ checked }) => setFpsEnabled(checked)} />
@@ -1256,7 +1339,7 @@ What the monitor measured over the last second, read once a second while it meas
 const inputModality: Accessor<"keyboard" | "pointer" | null>;
 ```
 
-What the user last gave the app input with: `"keyboard"` after a key press (a modifier alone does not count), `"pointer"` after a mouse button, a pen or a finger went down, and `null` before any input. It is the input [`focus-visible:`](../docs/tailwind.md) follows. Each input is reported before it acts, so an event handler reads the input that caused its event: a press reads `"pointer"`, the Return or Space that pressed a focused control reads `"keyboard"`. Reactive; it changes when the user switches between the two. Rust: `input_modality() -> Option<InputModality>`.
+What the user last gave the app input with: `"keyboard"` after a key press (a modifier alone does not count, nor does a shortcut held with Command, Control or Alt, as browsers decide `:focus-visible`: Cmd+C after selecting with the mouse leaves `"pointer"`), `"pointer"` after a mouse button, a pen or a finger went down, and `null` before any input. It is the input [`focus-visible:`](../docs/tailwind.md) follows. Each input is reported before it acts, so an event handler reads the input that caused its event: a press reads `"pointer"`, the Return or Space that pressed a focused control reads `"keyboard"`. Reactive; it changes when the user switches between the two. Rust: `input_modality() -> Option<InputModality>`.
 
 On phones and tablets a finger is `"pointer"` and a hardware keyboard's keys are `"keyboard"`. Whether an on-screen keyboard's keys count is the platform's (the web counts every `keydown`), so let the choices that depend on it come from presses and keys rather than typing there.
 
@@ -1584,7 +1667,7 @@ type PanHandler<R = void> = (e: GestureResponderEvent, gestureState: PanResponde
 | `onPanResponderRelease` | `.on_responder_release(…)` | | The last finger lifted: the gesture ended. |
 | `onPanResponderTerminate` | `.on_responder_terminate(…)` | | Another view (or a native gesture, like a scroll view) took the touches. |
 | `onPanResponderTerminationRequest` | `.keep_touches(true)` keeps them | `boolean` | Another view wants the touches: return `false` to keep them (default `true`). |
-| `onShouldBlockNativeResponder` | `TouchClaim::block_native(…)` | `boolean` | Whether to keep native scroll views from taking the touches while responding (default `true`). |
+| `onShouldBlockNativeResponder` | `TouchClaim::block_native(…)` | `boolean` | Whether to keep native scroll views and the pans around it from taking the touches while responding (default `true`). |
 
 ### PanResponderGestureState
 
@@ -1616,7 +1699,7 @@ Rust: `PanGesture`, with points as `Point<Points>`.
 
 ### Inside scroll views
 
-While a pan responder is the responder, native scroll views around it do not scroll (`onShouldBlockNativeResponder` defaults to `true`). To let a horizontal swipe coexist with vertical scrolling, become the responder only on horizontal moves:
+While a pan responder is the responder, native scroll views around it do not scroll and the pans around it (a sheet's swipe to close) do not start (`onShouldBlockNativeResponder` defaults to `true`). To let a horizontal swipe coexist with vertical scrolling, become the responder only on horizontal moves:
 
 ```tsx tabs
 const swipe = PanResponder.create({
@@ -2052,6 +2135,8 @@ interface PickedImage {
 | `maxSize` | `.max_size(10 << 20)` |
 | `picked.status`, `.size` | `file.status` (`PickedStatus::TooLarge`), `file.len` |
 
+For desktop native open/save file and folder dialogs that return local paths (to use with `fs/promises`), see [`FileDialog`](./nsh-desktop.md#filedialog) in `nsh/desktop`.
+
 ### Picker.pickImages
 
 ```ts
@@ -2202,12 +2287,12 @@ An app that embeds NSH and has a picker of its own (one with the app's own album
 Rust, a `PickerBackend` (`nsh_core::picker`) given to the engine (`EngineConfig::picker`, or `AppView::set_picker` in
 GPUI and GPUI Kit apps) receives every pick's `PickRequest` and returns the files, and the system's picker is not
 shown. The files it returns are completed as the platform's are: cut to the request's limit, their sizes, types and
-extensions read from their bytes. `pick_files` answers `pickFiles` the same way; a backend that does not implement it
-cancels those picks, and the system's picker is still not shown.
+extensions read from their bytes. `pick_files` answers `pickFiles` the same way; a backend that does not implement it cancels those picks, and the
+system's picker is still not shown.
 
 ### Tests
 
-`nsh test` answers picks in headless runs: `app.onPick(handler)` returns the files the user picks (`{ name, type, data }`),
+`nsh test` answers picks headless and on every `--target` without opening a system picker: `app.onPick(handler)` returns the files the user picks (`{ name, type, data }`),
 and without a handler a pick is cancelled. See [Testing](../docs/testing-and-trace.md).
 
 > [!NOTE]
@@ -2313,6 +2398,74 @@ Hidden windows stay hidden, and the app still receives `press` when there is no 
 platforms `requestPermission()` resolves with the permission the system's settings hold once it has asked: `"denied"` for
 an app the user turned notifications off for.
 
+## MediaSession
+
+`MediaSession` publishes what the app plays and connects transport actions from the lock screen, Control Center, the
+notification shade and hardware or Bluetooth headset media keys, with the shape of the W3C's `navigator.mediaSession`:
+
+```tsx
+import { AudioPlayer, MediaSession } from "nsh";
+
+const player = new AudioPlayer("https://cdn.example.com/episode-12.mp3");
+
+MediaSession.metadata = {
+  title: "Episode 12: Layout Engines",
+  artist: "Native Shell",
+  album: "Field Notes",
+};
+MediaSession.playbackState = "playing";
+
+MediaSession.setActionHandler("play", () => {
+  void player.play();
+  MediaSession.playbackState = "playing";
+});
+MediaSession.setActionHandler("pause", () => {
+  player.pause();
+  MediaSession.playbackState = "paused";
+});
+MediaSession.setActionHandler("stop", () => {
+  player.pause();
+  void player.seek(0);
+  MediaSession.playbackState = "none";
+  MediaSession.metadata = null;
+});
+```
+
+Rust code calls `media_metadata`, `set_media_metadata`, `media_playback_state`, `set_media_playback_state`,
+`set_media_action_handler` and `clear_media_action_handler` of `nsh_core::prelude` (types `MediaMetadata`,
+`MediaSessionPlaybackState` and `MediaSessionAction`).
+
+An app that declares `"capabilities"` in `nsh.json` grants `"mediaSession": true`
+([Sandbox and capabilities](../docs/sandbox-and-capabilities.md#mediasession)). Embedded views (`AppView`, `NshAppView`,
+`NshView`, embedded `createPlayer`) leave their host app's media session alone; standalone apps and top-level web pages
+publish to the system. On the web, `MediaSession`'s binding and encoder are split out of the main Wasm module when the
+app does not import it.
+
+| Platform | Integration |
+| --- | --- |
+| macOS, iOS | `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` (`MediaPlayer.framework`, loaded on first use); on iOS, promotes an ambient `AVAudioSession` to `.playback` while active |
+| Android | `android.media.session.MediaSession` and a silent `Notification.MediaStyle` notification (no foreground service) |
+| Windows | `SystemMediaTransportControls` (`ISystemMediaTransportControlsInterop`) attached to the app's top-level window |
+| Linux | MPRIS v2.2 (`org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player`) on the session D-Bus |
+| Web | `navigator.mediaSession` |
+| Terminal, GPUI | Clean no-op (`metadata` and `playbackState` still read back in-process) |
+
+### MediaSession.metadata
+
+`MediaSession.metadata` holds `{ title: string; artist?: string; album?: string }` or `null`. Assigning `null` clears
+the published track metadata.
+
+### MediaSession.playbackState
+
+`MediaSession.playbackState` is `"playing"`, `"paused"` or `"none"` (`"none"` at start). Set it alongside your audio or
+video player so system transport controls show the matching play or pause button and route toggle keys accurately.
+
+### MediaSession.setActionHandler
+
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
+`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
+`metadata = null` and `playbackState = "none"` releases the platform media session.
+
 ## UrlScheme
 
 `UrlScheme` reports the links that open the app: URLs of the schemes the app claims in `nsh.json`, such as
@@ -2373,7 +2526,7 @@ files and the system's apps (`http`, `https`, `file`, `mailto`, `tel`, `sms`, ..
 | macOS | `CFBundleURLTypes` in the app's `Info.plist`; the system opens the app, or hands the link to the one that runs |
 | iOS, Mac Catalyst | `CFBundleURLTypes` in the app's `Info.plist`; the link that launched the app and those that come while it runs |
 | Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; the activity runs as `singleTask`, so a link reaches the running app |
-| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; a second launch hands its URL to the running app |
+| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.protocol`). A second launch hands its URL to the running app |
 | Linux | The app: its desktop entry in `~/.local/share/applications` (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, written when it starts. An entry an installer put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
 
 ### Web links
@@ -2418,7 +2571,7 @@ Until it does, the system opens the links in the browser.
 | Platform | How the app claims its links |
 | --- | --- |
 | iOS | `applinks:<host>` in the `com.apple.developer.associated-domains` entitlement `nsh package` signs the app with, after those `ios.entitlements` lists; a device build's provisioning profile must grant Associated Domains. The link that launched the app and those that come while it runs |
-| macOS | The same entitlement, which macOS honors only under a provisioning profile: `nsh package`'s ad hoc signed app leaves it out, so list it in `macos.entitlements` and sign the app with a profile that grants it. The app then takes the links |
+| macOS | The same entitlement, which macOS honors only under a provisioning profile: an unsigned or ad hoc signed app (`nsh package` without `--sign`, or `--sign -`) leaves it out, so list it in `macos.entitlements` and sign the app with a profile that grants it. The app then takes the links |
 | Android | An `ACTION_VIEW` intent filter with `android:autoVerify="true"` for each link, with its host as an `https` host and each path as an `android:path` (or `android:pathPrefix` for one ending in `*`), which Android verifies as the app installs; the activity runs as `singleTask`, so a link reaches the running app |
 | Web | The page is the link: `nsh package` leaves `links` out, with a warning |
 | Windows, Linux | No app links: the browser opens them, and `nsh package` leaves `links` out, with a warning |
@@ -2745,7 +2898,9 @@ Each app has a storage of its own, up to 5 MB of keys and values. Calls run in t
 | Linux | `$XDG_DATA_HOME/<app id>/storage.json` (`~/.local/share/…`) |
 | Web | The browser's `localStorage`, under keys named after the app id (`nsh:com.example.todo:…`) |
 
-A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it, and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced.
+Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it and when the app quits. Back up or move both together.
+
+A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced.
 
 On the web, the app's other tabs share its storage: what one of them sets, removes or clears, the others read from then on, and hear as [`change`](#storageon). Windows of a desktop app share it the same way. A value the browser refuses to keep (its own quota, or site data the user blocked) is refused as one past 5 MB is.
 
@@ -3113,6 +3268,7 @@ const keymap: {
   bind(keystroke: string, handler: (e: { keystroke: string }) => void, options?: KeyBindingOptions): () => void;
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
   label(keystroke: string): string;
+  keystrokesFor(name: string): string[];
   bind(keystroke: string, action: string | null, options?: { context?: string }): void;
   load(table: string | KeymapSection[]): void;
   onAction(name: string, handler: (e: ActionEvent) => void): () => void;
@@ -3155,6 +3311,7 @@ keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
 
 keymap.bind("mod+p", "workspace::Search");  // rebind
 keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
+keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // show an action's key, e.g. "⌘P"
 ```
 
 | TS | Rust (`nsh_core::actions`) |
@@ -3162,11 +3319,13 @@ keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
 | `keymap.load(table)` | `ActionKeymap::load_json(json)` |
 | `keymap.bind(keystroke, action \| null, { context })` | `ActionKeymap::bind(keystroke, Some(Action::new(name)?) / None, context)` |
 | `keymap.onAction(name, handler)` | — (handlers on components come with the component migration) |
+| `keymap.keystrokesFor(name)` | `ActionKeymap::keystrokes_for(name, &[])` |
 
 - **Defaults per platform.** The keymap starts with the platform's table (macOS, Windows, Linux; iOS follows macOS, Android follows Linux, a browser follows the OS it runs on). Redo, for example, is `cmd+shift+z` on macOS, `ctrl+y` on Windows (which also accepts `ctrl+shift+z`) and `ctrl+shift+z` on Linux. `ActionKeymap::defaults(os, apple_keyboard)` gives it in Rust. [`defaults.matrix`](https://github.com/longbridge/nsh/blob/main/crates/nsh-core/src/actions/defaults.matrix) lists every default action with its keys on the three platforms side by side.
 - **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
 - **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
 - **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
+- **Reading keys.** `keymap.keystrokesFor(name)` returns the keystrokes that run the action at the root, in the order they were bound (the defaults, the tables loaded and `bind` calls), written as `ActionEvent.keystroke` writes them (`"cmd+shift+k"`), or an empty array; pass one to `keymap.label` to show it in a menu or hint.
 - **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.
 
 > [!NOTE]
@@ -3587,6 +3746,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 > [!NOTE]
 > Props, events and command arguments cross to the native side as JSON. Registered components and functions are the host app's own code: NSH's [sandbox limits and capabilities](../docs/sandbox-and-capabilities.md) do not apply to what they do.
 
+## MediaSurface
+
+```tsx
+import { MediaSurface } from "nsh/rtc";
+
+<MediaSurface trackId={cameraId} fit="cover" mirror style={{ width: 320, height: 180 }} />
+```
+
+`MediaSurface` displays a native video track without passing pixels through JS. The default `fit="contain"` shows the whole frame with transparent margins. `"cover"` crops the center to fill the view. `mirror` flips the video horizontally. Children stay above the video and keep their orientation.
+
+The host registers `nsh_gpu::media_renderer` under `nsh_core::gpu::MEDIA_SURFACE`. On macOS a parent can give a `PluginSurface` a `mediaScope` that its Rust `PluginMediaResolver` resolves to a renderer for that instance. An unavailable track or renderer leaves the view transparent.
+
 ## gpuView
 
 `gpuView` gives you a component whose box your own Rust code draws with [wgpu](https://wgpu.rs), on every frame it needs one: a drawing of hundreds of thousands of lines, a 3D model, a simulation, at the display's rate. The renderer runs on a render thread, never in JS and never on the main thread, and its frames are shown under the view's children like a background, clipped to its rounded corners, scrolled and overlapped like any view.
@@ -3662,7 +3833,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
 
-The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Linux, macOS and iOS today; the other platforms show their style and children while their support lands.
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
 
 ## Accessibility
 
@@ -3683,6 +3854,8 @@ const screenReaderEnabled: Accessor<boolean>;
 ```
 
 Whether a screen reader (VoiceOver, TalkBack) is running. Reactive: what reads it updates when the user turns the screen reader on or off. Rust: `screen_reader() -> bool`, reactive in the same way.
+
+On Windows it follows the system's screen reader flag (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set. An assistive tool that only reads UI Automation without setting that flag is not counted: whether any UI Automation client listens is not a sign of a screen reader, since input methods, the touch keyboard and automation tools listen too.
 
 ```tsx tabs
 <If when={!screenReaderEnabled()} else={<Text onPress={next}>Next photo</Text>}>
@@ -3792,7 +3965,7 @@ fn Saved() -> impl IntoElement {
 | `ViewProps`, `TextProps`, `ImageProps`, `ScrollProps`, `CommonProps`, `TouchProps` | Props of host elements |
 | `ViewStyle`, `TextStyle`, `InputStyle`, `ImageStyle`, `LayoutStyle`, `StyleProp<T>` | Style objects; see the [style reference](./style-reference.md) |
 | `ColorValue`, `DimensionValue`, `LengthValue`, `TransformStep` | Values inside styles |
-| `GestureResponderEvent`, `MouseEvent`, `MouseButton`, `ContextMenuEvent`, `PressEvent`, `ScrollEvent`, `PanEvent`, `TouchPoint` | Event payloads |
+| `GestureResponderEvent`, `MouseEvent`, `MouseButton`, `AuxClickEvent`, `ContextMenuEvent`, `PressEvent`, `ScrollEvent`, `PanEvent`, `TouchPoint` | Event payloads |
 | `Point`, `Size`, `Bounds`, `Edges`, `Modifiers` | The shapes payloads and props are made of, with GPUI's fields (`nsh_core::geometry`) |
 | `PixelSize` | An image's or a video's own size in pixels (`onLoad`, `Image.getSize`, the clipboard's and the picker's images), where `Size` is points |
 | `ImageAsset` | What importing an image file gives (`{ url, size: Size, scales? }`; `scales` lists its [pixel-density variants](../docs/images-and-assets.md#pixel-densities)) |

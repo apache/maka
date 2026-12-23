@@ -190,14 +190,19 @@ pub enum Request {
         invite_id: Option<String>,
     },
     UpdateRemoteAccess(super::remote_access::RemoteAccessUpdate),
+    UpdateRemoteAccessWithReceipt(super::remote_access::RemoteAccessUpdate),
     JoinServer(super::remote_access::JoinServer),
     LeaveServer,
+    LeaveServerWithReceipt,
     BuiltinServerStatus,
     UpdateBuiltinServer(super::remote_access::BuiltinServerConfig),
     BuiltinServerInvite(super::remote_access::BuiltinServerInviteRequest),
     PreparePeerPairing(super::PeerPairingOptions),
     ListPeerPairings,
     ListPeerAccess,
+    HostUpdate {
+        request: super::update::Request,
+    },
     RevokePeerAccess {
         peer_id: String,
     },
@@ -220,6 +225,10 @@ pub enum Request {
         root_id: String,
         name: String,
         initiator: bool,
+    },
+    /// Authenticated peer Root opens a bidirectional channel registered by a native plugin.
+    OpenRootStream {
+        channel: String,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -249,11 +258,14 @@ pub enum Response {
     Pairing(Result<super::Pairing>),
     Revoked(Result<bool>),
     ServerDeviceAccessSet(Result<()>),
+    HostUpdate(Result<super::update::Status>),
     ComputerPermissionRequested(Result<()>),
     RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),
+    RemoteAccessUpdatedReceipt(Result<super::remote_access::RemoteAccessUpdateReceipt>),
     ServerJoined(Result<super::remote_access::JoinedServer>),
     ServerLeft(Result<()>),
+    ServerLeftReceipt(Result<super::remote_access::LeftServer>),
     BuiltinServerStatus(Result<super::remote_access::BuiltinServerStatus>),
     BuiltinServerUpdated(Result<super::remote_access::BuiltinServerStatus>),
     BuiltinServerInvited(Result<super::remote_access::BuiltinServerInvite>),
@@ -263,6 +275,7 @@ pub enum Response {
     PeerPairingReceipt(Result<super::PeerPairingReceipt>),
     Finalized(Result<()>),
     LocalPeerAttached,
+    RootStream(Result<String>),
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -282,6 +295,8 @@ pub enum SessionControl {
 #[serde(deny_unknown_fields)]
 pub struct Connected {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_supported: bool,
     pub epoch: Uuid,
     pub session: Uuid,
     pub source: DeploymentRef,
@@ -319,4 +334,99 @@ pub struct Status {
 pub enum LifecycleMode {
     Service,
     Ephemeral,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::host::remote_access::{
+        CliOverrides, LeftServer, RemoteAccessConfig, RemoteAccessUpdateReceipt,
+    };
+
+    #[test]
+    fn legacy_remote_access_and_leave_wire_shapes_remain_unchanged() {
+        let legacy_left = Response::ServerLeft(Ok(()));
+        let left_value = serde_json::to_value(&legacy_left).unwrap();
+        assert_eq!(
+            left_value,
+            serde_json::json!({"kind": "server_left", "value": {"Ok": null}})
+        );
+        let decoded_left: Response =
+            serde_json::from_str(r#"{"kind":"server_left","value":{"Ok":null}}"#).unwrap();
+        assert!(matches!(decoded_left, Response::ServerLeft(Ok(()))));
+
+        let legacy_updated = Response::RemoteAccessUpdated(Ok(RemoteAccessConfig {
+            enabled: true,
+            relay_only: false,
+            relays: Vec::new(),
+        }));
+        let value = serde_json::to_value(&legacy_updated).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "remote_access_updated",
+                "value": {
+                    "Ok": {
+                        "enabled": true,
+                        "relayOnly": false,
+                        "relays": []
+                    }
+                }
+            })
+        );
+        let decoded_updated: Response = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            decoded_updated,
+            Response::RemoteAccessUpdated(Ok(RemoteAccessConfig {
+                enabled: true,
+                relay_only: false,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn receipt_variants_round_trip_without_colliding_with_legacy_variants() {
+        let req_leave: Request =
+            serde_json::from_str(&serde_json::to_string(&Request::LeaveServerWithReceipt).unwrap())
+                .unwrap();
+        assert!(matches!(req_leave, Request::LeaveServerWithReceipt));
+
+        let resp_leave = Response::ServerLeftReceipt(Ok(LeftServer {
+            left: true,
+            server_url: Some("https://server.example".into()),
+        }));
+        let decoded_leave: Response =
+            serde_json::from_str(&serde_json::to_string(&resp_leave).unwrap()).unwrap();
+        assert!(matches!(
+            decoded_leave,
+            Response::ServerLeftReceipt(Ok(LeftServer { left: true, .. }))
+        ));
+
+        let resp_update = Response::RemoteAccessUpdatedReceipt(Ok(RemoteAccessUpdateReceipt {
+            config: RemoteAccessConfig {
+                enabled: true,
+                relay_only: true,
+                relays: Vec::new(),
+            },
+            applied_live: false,
+            cli_overrides: Some(CliOverrides {
+                relays: true,
+                relay_only: false,
+            }),
+        }));
+        let decoded_update: Response =
+            serde_json::from_str(&serde_json::to_string(&resp_update).unwrap()).unwrap();
+        assert!(matches!(
+            decoded_update,
+            Response::RemoteAccessUpdatedReceipt(Ok(RemoteAccessUpdateReceipt {
+                applied_live: false,
+                cli_overrides: Some(CliOverrides {
+                    relays: true,
+                    relay_only: false,
+                }),
+                ..
+            }))
+        ));
+    }
 }

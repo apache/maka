@@ -378,6 +378,28 @@ export function recommended<
 
 export const isFrequent = (used: Used) => used.uses >= FREQUENT_USES;
 
+export function entryRecommendedAt(entry: {
+  readonly unread?: boolean | undefined;
+  readonly recommendedAt?: number | undefined;
+}): number | undefined {
+  if (typeof entry.recommendedAt === 'number' && Number.isFinite(entry.recommendedAt)) {
+    return entry.recommendedAt;
+  }
+  return entry.unread === true ? 0 : undefined;
+}
+
+export function entryTrailing(options: {
+  readonly unread?: boolean | undefined;
+  readonly trailing?: string | undefined;
+  readonly shortcutLabel?: string | undefined;
+  readonly commandLabel: string;
+}): string {
+  if (options.unread && options.trailing) return options.trailing;
+  return options.shortcutLabel
+    ? `${options.shortcutLabel}   ${options.commandLabel}`
+    : (options.trailing ?? options.commandLabel);
+}
+
 export const STARTER_COMMANDS: readonly string[] = [
   'maka.quick-chat/bot',
   'maka.applications/search',
@@ -502,4 +524,24 @@ export function selectedRowIndex(rows: readonly { key: string }[], selection: Ro
   if (rows[selection.index]?.key === selection.key) return selection.index;
   const current = rows.findIndex((row) => row.key === selection.key);
   return current >= 0 ? current : Math.min(selection.index, rows.length - 1);
+}
+
+/**
+ * Reconciles row selection immediately after an item action executes (for example deleting or
+ * reordering an item via Pin/Unpin). Returns `undefined` when the previously selected item stayed
+ * at the same index so existing selection state remains untouched.
+ */
+export function selectionAfterAction(
+  rows: readonly { key: string }[],
+  previousKey: string | undefined,
+  previousIndex: number,
+): RowSelection | undefined {
+  if (!rows.length) return null;
+  if (previousKey === undefined) return undefined;
+  const currentIndex = rows.findIndex((row) => row.key === previousKey);
+  if (currentIndex >= 0) {
+    return currentIndex === previousIndex ? undefined : { key: previousKey, index: currentIndex };
+  }
+  const nextIndex = Math.min(Math.max(previousIndex, 0), rows.length - 1);
+  return { key: rows[nextIndex]!.key, index: nextIndex };
 }

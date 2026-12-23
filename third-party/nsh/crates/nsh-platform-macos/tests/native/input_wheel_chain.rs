@@ -15,7 +15,7 @@ use std::{
 };
 
 use nsh_base::input;
-use nsh_core::prelude::*;
+use nsh_core::{element::desktop::window, geometry::size, prelude::*};
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, rc::Retained},
@@ -29,6 +29,7 @@ use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
 
 /// The page's content offset (`f32` bits), as its `on_scroll` last told.
 static PAGE: AtomicU32 = AtomicU32::new(0);
+static OTHER: AtomicU32 = AtomicU32::new(0);
 
 /// The window's content size.
 const SIZE: (f64, f64) = (400.0, 600.0);
@@ -41,13 +42,29 @@ const CHANGES: usize = 8;
 
 #[component]
 fn Page() -> impl IntoElement {
+    view().flex_1().child(scroll_page(&PAGE)).child(
+        window()
+            .id("other")
+            .title("Other editor")
+            .default_size(size(px(SIZE.0 as f32), px(SIZE.1 as f32)))
+            .attributes({
+                let mut attrs = nsh_core::desktop::WindowAttributes::default();
+                attrs.activate = Some(false);
+                attrs.focusable = Some(false);
+                attrs
+            })
+            .content(|| scroll_page(&OTHER)),
+    )
+}
+
+fn scroll_page(offset: &'static AtomicU32) -> impl IntoElement {
     let long = (1..=59)
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
     scroll()
         .flex_1()
-        .on_scroll(|e: &ScrollEvent| PAGE.store(e.offset.y.0.to_bits(), Ordering::SeqCst))
+        .on_scroll(move |e: &ScrollEvent| offset.store(e.offset.y.0.to_bits(), Ordering::SeqCst))
         .child(view().h(px(180.0)))
         .child(
             input()
@@ -148,6 +165,16 @@ pub(super) fn run() {
     window.orderFrontRegardless();
     pump(1500);
 
+    let text = text_view(&surface.view()).expect("the input's text view");
+    let t = platform::objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+    // A pause with fingers down does not end the text's gesture.
+    for (dy, phase, dt) in [(0, 1, 0.), (12, 2, 0.016), (12, 2, 0.25), (0, 4, 0.266)] {
+        text.scrollWheel(&wheel(&window, dy, phase, t + dt));
+        pump(16);
+    }
+    pump(300);
+    assert_eq!(f32::from_bits(PAGE.load(Ordering::SeqCst)), 0.0);
+
     // Down over text (about 1000 points in a 200-point box) that can take it.
     let page = gesture(&window, 15);
     println!("input wheel chain: text at its start, page {page}");
@@ -155,7 +182,6 @@ pub(super) fn run() {
         page.abs() < 0.5,
         "a gesture the text can take stays on the text (page moved {page})"
     );
-    let text = text_view(&surface.view()).expect("the input's text view");
     // SAFETY: NSResponder's action, on the main thread, with no sender.
     unsafe { text.scrollToEndOfDocument(None) };
     pump(100);
@@ -173,6 +199,31 @@ pub(super) fn run() {
     assert!(
         (page - before).abs() < 0.5,
         "a gesture the text can take stays on the text (page {before} -> {page})"
+    );
+    let other = app
+        .windows()
+        .iter()
+        .find(|w| w.title().to_string() == "Other editor")
+        .expect("second window");
+    let second = text_view(&other.contentView().unwrap()).expect("second editor");
+    // SAFETY: NSResponder actions on the main thread, with no sender.
+    unsafe {
+        text.scrollToEndOfDocument(None);
+        second.scrollToEndOfDocument(None);
+    }
+    pump(100);
+    let t = platform::objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+    // Direct delivery leaves the first window as the last input root.
+    text.scrollWheel(&wheel(&window, 8, 0, t));
+    pump(200);
+    let first = f32::from_bits(PAGE.load(Ordering::SeqCst));
+    assert!(first > page, "the first step must establish a latch");
+    second.scrollWheel(&wheel(&other, 8, 0, t + 0.016));
+    pump(200);
+    assert_eq!(f32::from_bits(PAGE.load(Ordering::SeqCst)), first);
+    assert!(
+        f32::from_bits(OTHER.load(Ordering::SeqCst)) > 1.0,
+        "the second window scrolls its own page"
     );
     surface.stop();
     window.close();

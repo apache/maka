@@ -102,7 +102,7 @@ jobs:
       # archives it); bindgen needs libclang for the host build of the nsh CLI.
       - name: Install clang and LLVM
         if: runner.environment == 'github-hosted'
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -165,6 +165,9 @@ jobs:
 
       - name: Test svg() currentColor in a browser
         run: node --test crates/nsh-platform-web/web/svg-browser.test.mjs
+
+      - name: Test alert and action sheet button contrast in a browser
+        run: node --test crates/nsh-platform-web/web/dialog-contrast-browser.test.mjs
 
       - name: Test the reading order of scroll content in a browser
         run: node --test --test-name-pattern "reading order" crates/nsh-platform-web/web/scroll-browser.test.mjs

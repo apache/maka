@@ -820,6 +820,7 @@ async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
             ch["status"] == json!("connected")
                 && ch["credentialConfigured"] == json!(true)
                 && ch["generation"] == json!(1)
+                && stub.getupdates_cursors.lock().unwrap().iter().any(|c| c == "cur-1")
                 && ch["pairings"]
                     .as_array()
                     .is_some_and(|p| p.iter().any(|row| row["senderId"] == json!("wx-sender-1") && row["decision"] == json!("pending")))
@@ -831,14 +832,6 @@ async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
             stub.max_concurrent_getupdates.load(Ordering::SeqCst),
             1,
             "single generation must never spawn concurrent duplicate getupdates long-polls"
-        );
-        assert!(
-            stub.getupdates_cursors
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| c == "cur-1"),
-            "cursor must advance to cur-1 after skipping malformed poison-pill entry"
         );
 
         // 5. Approve sender pairing (keeps generation = 1) and release approved 64-bit integer message.
@@ -889,7 +882,7 @@ async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
                     inbox.sequence,
                     1,
                     "deliver-ok reply".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );
@@ -902,7 +895,7 @@ async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
                     inbox.sequence,
                     2,
                     "force-terminal reply".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );

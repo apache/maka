@@ -143,7 +143,11 @@ pub(crate) fn listens(surface: &Surface, view: &NshView) -> bool {
 pub(crate) fn native_owns(view: &NshView) -> bool {
     matches!(
         view.state().kind,
-        ViewKind::Input | ViewKind::WebView | ViewKind::Native | ViewKind::Video
+        ViewKind::Input
+            | ViewKind::WebView
+            | ViewKind::Native
+            | ViewKind::Video
+            | ViewKind::PluginSurface
     )
 }
 
@@ -334,7 +338,9 @@ pub(crate) fn released(
     let Some(view) = view else {
         return;
     };
-    if !listens(surface, view) || native_owns(view) {
+    if !listens(surface, view)
+        || (native_owns(view) && !crate::key_focus::field_passes(view, keyval, state))
+    {
         return;
     }
     // The view focused now hears the release, even when the press went to

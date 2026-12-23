@@ -35,6 +35,8 @@ pub(super) enum Policy {
     #[default]
     Manual,
     Nightly,
+    #[value(skip)]
+    SignedNightly,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +46,54 @@ pub(super) struct Record {
     pub policy: Policy,
     pub next_check_ms: i64,
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intent: Option<Intent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(super) enum Intent {
+    Requested {
+        update: maka_updater::AvailableUpdate,
+        when_idle: bool,
+    },
+    Waiting {
+        version: String,
+        sha256: String,
+    },
+}
+
+impl Intent {
+    pub fn version(&self) -> &str {
+        match self {
+            Self::Requested { update, .. } => &update.version,
+            Self::Waiting { version, .. } => version,
+        }
+    }
+}
+
+impl Record {
+    pub fn enabled(&self) -> bool {
+        self.policy != Policy::Manual || self.intent.is_some()
+    }
+
+    pub fn change(&self, policy: Policy, intent: Option<Intent>) -> Result<Self, HostError> {
+        Ok(Self {
+            revision: self
+                .revision
+                .checked_add(1)
+                .filter(|value| *value <= 9_007_199_254_740_991)
+                .ok_or("update policy revision is exhausted")?,
+            policy,
+            intent,
+            ..Self::default()
+        })
+    }
 }
 
 #[derive(Args)]
@@ -107,21 +157,16 @@ impl Configure {
                 );
             }
         }
-        let mut next = previous.clone();
-        if previous.policy != policy {
-            next.revision = previous
-                .revision
-                .checked_add(1)
-                .filter(|value| *value <= 9_007_199_254_740_991)
-                .ok_or("update policy revision is exhausted")?;
-            next.policy = policy;
-            next.next_check_ms = 0;
-            next.last_error = None;
+        let next = if previous.policy != policy {
+            let next = previous.change(policy, previous.intent.clone())?;
             write(&directory, lease.clone(), &current, &previous, &next).await?;
-        }
+            next
+        } else {
+            previous
+        };
         // Authority is already committed. A failed projection is repairable by
         // repeating the same policy request; it must never be called a rollback.
-        let projection = service::schedule(current, policy != Policy::Manual, lease).await;
+        let projection = service::schedule(current, next.enabled(), lease).await;
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Result {
@@ -139,12 +184,12 @@ impl Configure {
     }
 }
 
-pub(super) async fn require_revision(directory: &Path, revision: u64) -> Result<(), HostError> {
+pub(super) async fn require_revision(directory: &Path, revision: u64) -> Result<Record, HostError> {
     let record = read(directory).await?;
-    if record.revision != revision || record.policy == Policy::Manual {
+    if record.revision != revision || !record.enabled() {
         return Err("automatic update policy changed".into());
     }
-    Ok(())
+    Ok(record)
 }
 
 pub(super) fn now_ms() -> Result<i64, HostError> {

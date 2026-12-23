@@ -6,9 +6,12 @@
 //! Positions: in `paragraphs(&["ab", "cd"])` the first paragraph's text
 //! is 1..3, the second's 5..7, the document's size 8.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use nsh_base::rich_editor::state::Transaction;
+use nsh_base::rich_editor::{
+    state::{Affinity, EditorState, EditorStateConfig, TextSelection, Transaction},
+    view::{EditorSession, NodeViews},
+};
 use nsh_testing::DragOptions;
 
 use super::*;
@@ -219,6 +222,10 @@ fn up_and_down_select_a_block_atom() {
     see(&mut app, "Sel 4-5");
     keys(&mut app, &["down"]);
     see(&mut app, "Sel 6-6");
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 4-5");
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 3-3");
 }
 
 #[test]
@@ -339,4 +346,364 @@ fn a_press_selects_with_the_pointer_meta_and_a_key_without() {
     keys(&mut app, &["right"]);
     see(&mut app, "Sel 6-6");
     assert_eq!(noted.lock().unwrap().last(), Some(&false));
+}
+
+#[test]
+fn line_edge_from_non_text_selections_moves_to_line_edge() {
+    let mut app = start(json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "before"}]},
+        {"type": "stock", "attrs": {"symbol": "AAPL"}},
+        {"type": "paragraph", "content": [{"type": "text", "text": "after"}]}
+    ]}));
+    app.type_text("id:editor", "").unwrap();
+
+    // 1. AllSelection (Ctrl/Cmd+A): Home goes to start of first line, End to end of last line.
+    keys(&mut app, &["mod+a"]);
+    see(&mut app, "Sel 0-16");
+    keys(&mut app, &["home"]);
+    see(&mut app, "Sel 1-1");
+    keys(&mut app, &["mod+a"]);
+    see(&mut app, "Sel 0-16");
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 15-15");
+
+    // 2. Block NodeSelection on `stock` (8..9): Home moves to preceding line start,
+    //    End moves to following line end.
+    keys(&mut app, &["home", "left"]);
+    see(&mut app, "Sel 8-9");
+    keys(&mut app, &["home"]);
+    see(&mut app, "Sel 1-1");
+
+    keys(&mut app, &["end", "right"]);
+    see(&mut app, "Sel 8-9");
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 15-15");
+}
+
+#[test]
+fn vertical_moves_collapse_to_the_travel_edge() {
+    let mut app = start(paragraphs(&["zero", "two", "three", "four", "five"]));
+    focus_start(&mut app);
+    let forward = |app: &mut Headless| {
+        keys(app, &["ctrl+home", "down", "shift+down", "shift+down"]);
+        see(app, "Sel 7-19");
+    };
+    let backward = |app: &mut Headless| {
+        keys(app, &["ctrl+home", "down", "down", "down"]);
+        keys(app, &["shift+up", "shift+up"]);
+        see(app, "Sel 7-19");
+    };
+
+    forward(&mut app);
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 1-1");
+
+    forward(&mut app);
+    keys(&mut app, &["down"]);
+    see(&mut app, "Sel 25-25");
+
+    backward(&mut app);
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 1-1");
+
+    backward(&mut app);
+    keys(&mut app, &["down"]);
+    see(&mut app, "Sel 25-25");
+}
+
+#[test]
+fn vertical_moves_use_the_collapsed_edges_x() {
+    let mut app = start(paragraphs(&["0123456789", "0123456789", "0123456789"]));
+    focus_start(&mut app);
+    let forward = |app: &mut Headless| {
+        keys(app, &["ctrl+home", "down", "right", "right"]);
+        for _ in 0..4 {
+            keys(app, &["shift+right"]);
+        }
+        see(app, "Sel 15-19");
+    };
+    let backward = |app: &mut Headless| {
+        keys(app, &["ctrl+home", "down"]);
+        for _ in 0..6 {
+            keys(app, &["right"]);
+        }
+        for _ in 0..4 {
+            keys(app, &["shift+left"]);
+        }
+        see(app, "Sel 15-19");
+    };
+
+    forward(&mut app);
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 3-3");
+
+    backward(&mut app);
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 3-3");
+
+    forward(&mut app);
+    keys(&mut app, &["down"]);
+    see(&mut app, "Sel 31-31");
+
+    backward(&mut app);
+    keys(&mut app, &["down"]);
+    see(&mut app, "Sel 31-31");
+}
+
+#[test]
+fn page_moves_collapse_to_the_travel_edge() {
+    let texts: Vec<String> = (0..30).map(|i| format!("p{i:02}")).collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let mut app = start(paragraphs(&refs));
+    focus_start(&mut app);
+    let forward = |app: &mut Headless| {
+        keys(app, &["ctrl+home"]);
+        for _ in 0..5 {
+            keys(app, &["down"]);
+        }
+        for _ in 0..20 {
+            keys(app, &["shift+down"]);
+        }
+        see(app, "Sel 26-126");
+    };
+    let backward = |app: &mut Headless| {
+        keys(app, &["ctrl+home"]);
+        for _ in 0..25 {
+            keys(app, &["down"]);
+        }
+        for _ in 0..20 {
+            keys(app, &["shift+up"]);
+        }
+        see(app, "Sel 26-126");
+    };
+
+    forward(&mut app);
+    keys(&mut app, &["pageup"]);
+    see(&mut app, "Sel 1-1");
+
+    forward(&mut app);
+    keys(&mut app, &["pagedown"]);
+    see(&mut app, "Sel 146-146");
+
+    backward(&mut app);
+    keys(&mut app, &["pageup"]);
+    see(&mut app, "Sel 1-1");
+
+    backward(&mut app);
+    keys(&mut app, &["pagedown"]);
+    see(&mut app, "Sel 146-146");
+}
+
+#[test]
+fn vertical_moves_at_the_first_or_last_line_collapse_to_the_edge() {
+    let mut app = start(paragraphs(&["one", "two", "three"]));
+    focus_start(&mut app);
+    let select = |app: &mut Headless| {
+        keys(app, &["ctrl+home", "right"]);
+        keys(app, &["shift+down", "shift+down", "shift+right"]);
+        see(app, "Sel 2-13");
+    };
+
+    select(&mut app);
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 2-2");
+
+    select(&mut app);
+    keys(&mut app, &["down"]);
+    see(&mut app, "Sel 13-13");
+}
+
+#[test]
+fn shift_vertical_moves_keep_extending_from_the_head() {
+    let mut app = start(paragraphs(&["zero", "two", "three", "four", "five"]));
+    focus_start(&mut app);
+    keys(&mut app, &["down", "shift+down", "shift+down"]);
+    see(&mut app, "Sel 7-19");
+    keys(&mut app, &["shift+up"]);
+    see(&mut app, "Sel 7-12");
+
+    keys(&mut app, &["ctrl+home", "down", "down", "down"]);
+    keys(&mut app, &["shift+up", "shift+up"]);
+    see(&mut app, "Sel 7-19");
+    keys(&mut app, &["shift+down"]);
+    see(&mut app, "Sel 12-19");
+}
+
+#[test]
+fn mod_a_vertical_and_page_moves_collapse_to_text_edges() {
+    let mut app = start(paragraphs(&["one", "two", "three"]));
+    focus_start(&mut app);
+
+    keys(&mut app, &["mod+a"]);
+    see(&mut app, "Sel 0-17");
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 1-1");
+
+    keys(&mut app, &["mod+a"]);
+    see(&mut app, "Sel 0-17");
+    keys(&mut app, &["down"]);
+    see(&mut app, "Sel 16-16");
+
+    keys(&mut app, &["mod+a"]);
+    see(&mut app, "Sel 0-17");
+    keys(&mut app, &["pageup"]);
+    see(&mut app, "Sel 1-1");
+
+    keys(&mut app, &["mod+a"]);
+    see(&mut app, "Sel 0-17");
+    keys(&mut app, &["pagedown"]);
+    see(&mut app, "Sel 16-16");
+}
+
+#[test]
+fn page_moves_skip_block_atoms_at_document_edges() {
+    let mut app = start_bare(json!({"type": "doc", "content": [
+        {"type": "horizontalRule"},
+        {"type": "paragraph", "content": [{"type": "text", "text": "one"}]},
+        {"type": "horizontalRule"}
+    ]}));
+    app.type_text("id:editor", "").unwrap();
+
+    keys(&mut app, &["mod+a", "pageup"]);
+    see(&mut app, "Sel 2-2");
+    keys(&mut app, &["shift+pagedown"]);
+    see(&mut app, "Sel 2-5");
+
+    keys(&mut app, &["mod+a", "pagedown"]);
+    see(&mut app, "Sel 5-5");
+    keys(&mut app, &["shift+pageup"]);
+    see(&mut app, "Sel 2-5");
+}
+
+fn start_bare(doc: Value) -> Headless {
+    start_session(
+        move || {
+            let schema = schema();
+            let doc = schema.node_from_json(&doc).unwrap();
+            let state = EditorState::create(EditorStateConfig::new(schema).doc(doc)).unwrap();
+            EditorSession::new(state, NodeViews::new())
+        },
+        Os::Linux,
+        false,
+        Idiom::Desktop,
+    )
+}
+
+struct WrapEngine;
+
+struct WrapPrepared(String);
+
+impl WrapEngine {
+    fn lines(text: &str, max_width: Option<Points>) -> Vec<nsh_core::TextLine> {
+        let limit = max_width.map_or(f32::INFINITY, |w| w.0);
+        let mut lines = Vec::new();
+        let (mut start, mut end) = (0u32, 0u32);
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        for ch in text.chars() {
+            if x > 0.0 && x + 10.0 > limit {
+                lines.push(nsh_core::TextLine {
+                    start,
+                    end,
+                    width: px(x),
+                    y: px(y),
+                    height: px(20.0),
+                    ascender: px(16.0),
+                    descender: px(4.0),
+                    ..Default::default()
+                });
+                start = end;
+                (x, y) = (0.0, y + 20.0);
+            }
+            end += ch.len_utf16() as u32;
+            x += 10.0;
+        }
+        lines.push(nsh_core::TextLine {
+            start,
+            end,
+            width: px(x),
+            y: px(y),
+            height: px(20.0),
+            ascender: px(16.0),
+            descender: px(4.0),
+            ..Default::default()
+        });
+        lines
+    }
+}
+
+impl nsh_core::TextEngine for WrapEngine {
+    type Prepared = WrapPrepared;
+
+    fn prepare(&self, text: &nsh_core::AttributedText) -> Self::Prepared {
+        WrapPrepared(text.text.clone())
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        let lines = Self::lines(&prepared.0, max_width);
+        let width = lines.iter().map(|line| line.width.0).fold(0.0, f32::max);
+        Size::new(px(width), px(lines.len() as f32 * 20.0))
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> nsh_core::TextLayout {
+        nsh_core::TextLayout(Arc::new(Self::lines(&prepared.0, Some(size.width))))
+    }
+
+    fn lines(&self, layout: &nsh_core::TextLayout) -> Vec<nsh_core::TextLine> {
+        layout
+            .downcast::<Vec<nsh_core::TextLine>>()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn start_wrapping(doc: Value) -> (Headless, EditorSession) {
+    let session = session(doc);
+    let captured = session.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            HarnessProps {
+                session: Some(session.clone()),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app =
+        Headless::start_with_text_engine(config, || WrapEngine).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    (app, captured)
+}
+
+#[test]
+fn collapsing_a_selection_does_not_reuse_the_heads_affinity() {
+    let text = "a".repeat(160);
+    let (mut app, session) = start_wrapping(paragraphs(&[text.as_str()]));
+    focus_start(&mut app);
+
+    keys(&mut app, &["end"]);
+    let wrap = session.state().selection().head();
+    assert_eq!(session.state().selection().affinity(), Affinity::Upstream);
+
+    keys(&mut app, &["down"]);
+    let end = session.state().selection().head();
+    assert_ne!(end, wrap);
+    assert_eq!(session.state().selection().affinity(), Affinity::Upstream);
+
+    let doc = session.state().doc().clone();
+    let selection = TextSelection::with_affinity(
+        doc.resolve(wrap).unwrap(),
+        doc.resolve(end).unwrap(),
+        Affinity::Upstream,
+    );
+    let mut tr = session.state().tr();
+    tr.set_selection(selection.into());
+    session.dispatch(tr).unwrap();
+    see(&mut app, &format!("Sel {wrap}-{end}"));
+    assert_eq!(session.state().selection().affinity(), Affinity::Upstream);
+
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 1-1");
 }

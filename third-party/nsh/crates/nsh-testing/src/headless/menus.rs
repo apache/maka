@@ -6,11 +6,14 @@
 
 use nsh_core::{
     ContextMenuEvent, EditAction, EventKind, EventPayload, MouseButton, MouseEvent, PasteEvent,
-    PayloadValue, PointerType, ROOT_ID, element::PropEnum, geometry::point, platform::Os,
+    PayloadValue, PointerType, ROOT_ID,
+    element::PropEnum,
+    geometry::point,
+    platform::{Idiom, Os},
 };
 
 use super::Headless;
-use crate::{menu, selector::Selector};
+use crate::{menu, screen::RightClick, selector::Selector};
 
 impl Headless {
     /// The step `rightClick(<selector>)`: the mouse's secondary button over
@@ -18,6 +21,17 @@ impl Headless {
     /// `platform`): the view, or the nearest around it listening, hears
     /// `onContextMenu`; its handler shows a menu (`Menu.popup`) or its own
     /// UI. A phone has no mouse: there it fails.
+    ///
+    /// While an overlay watching presses is shown (an open menu), the click
+    /// goes where the platform sends it. On macOS, Windows and Linux one
+    /// outside the overlays shown in its window only closes them, wherever
+    /// it lands: the window's root hears it, whether it listens or not
+    /// (`Screen::right_click_target`). The web and a terminal send it to
+    /// the nearest view listening, as any other right click, and the core
+    /// skips that view's `onContextMenu` when the click closes an overlay
+    /// the view is outside of. Where no view listens there, the click
+    /// reaches none: on the web a secondary button's press is no press
+    /// (`nsh.js`'s `pointerDown`).
     pub fn right_click(&mut self, selector: &str) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
         self.step(format!("rightClick({selector})"));
@@ -36,7 +50,18 @@ impl Headless {
             .ok_or_else(|| format!("`{selector}` is not on screen"))?
             .center();
         self.activate_window_of(target);
-        if let Some(id) = self.screen.context_menu_target(target) {
+        let to = if self.right_clicks_as_desktops() {
+            self.screen.right_click_target(target)
+        } else {
+            self.screen
+                .context_menu_listener(target)
+                .map(RightClick::Listener)
+        };
+        let consumed = to.is_some()
+            || (self.environment.idiom != Idiom::Terminal
+                && self.screen.native_context_menu_consumes(target));
+        if let Some(to) = to {
+            let (RightClick::Listener(id) | RightClick::Dismiss(id)) = to;
             let origin = self
                 .screen
                 .bounds_in_root(id)
@@ -44,10 +69,21 @@ impl Headless {
             let event = ContextMenuEvent::new(
                 point(at.x - origin.x, at.y - origin.y),
                 at,
-                Default::default(),
+                self.held,
                 Some(PointerType::Mouse),
             );
-            self.send(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+            let payload = EventPayload::ContextMenu(event);
+            match to {
+                RightClick::Listener(id) => self.send(id, EventKind::ContextMenu, payload),
+                // The root hears it whether it listens or not, as the
+                // desktops report it: the core hands out the overlays'
+                // `onPressOutside` in its place.
+                RightClick::Dismiss(root) => {
+                    self.engine
+                        .control()
+                        .dispatch_event(root, EventKind::ContextMenu, payload);
+                }
+            }
         }
         // A click releases its button, as the desktop hosts report it.
         for id in self.screen.mouse_up_targets(target) {
@@ -58,12 +94,141 @@ impl Headless {
             let event = MouseEvent::released(
                 point(at.x - origin.x, at.y - origin.y),
                 at,
-                Default::default(),
+                self.held,
                 MouseButton::Right,
             );
             self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
         }
+        if !consumed && self.screen.bounds_in_root(target).is_some() {
+            let sequence = nsh_core::input::next_aux_sequence();
+            for id in self.screen.aux_click_targets(target) {
+                let origin = self
+                    .screen
+                    .bounds_in_root(id)
+                    .map_or(Default::default(), |b| b.origin);
+                let event = nsh_core::AuxClickEvent::new(
+                    point(at.x - origin.x, at.y - origin.y),
+                    at,
+                    self.held,
+                    nsh_core::AuxClickButton::Right,
+                )
+                .with_press_target(sequence, target);
+                self.send(id, EventKind::AuxClick, EventPayload::AuxClick(event));
+            }
+        }
         self.done()
+    }
+
+    /// The step `press(<selector>, { button })`: the mouse's middle, back
+    /// or forward `button` pressed and released over what `selector` names
+    /// (at `at` in it, else its middle), on a desktop or the web. As the
+    /// hosts report it, the view and every view around it listening hear
+    /// `onMouseUp` with that `button` followed by `onAuxClick` unless back
+    /// navigation consumed it, and nothing hears a press; the back button goes
+    /// back as well, as browsers do. A terminal reports the middle button
+    /// alone.
+    pub fn press_button(
+        &mut self,
+        selector: &str,
+        at: Option<nsh_core::geometry::Point<nsh_core::geometry::Points>>,
+        button: MouseButton,
+    ) -> Result<(), String> {
+        let parsed = Selector::parse(selector)?;
+        self.step(match at {
+            Some(at) => format!(
+                "press({selector}, {}, {}, {})",
+                at.x.0,
+                at.y.0,
+                button.name()
+            ),
+            None => format!("press({selector}, {})", button.name()),
+        });
+        self.input_with(nsh_core::platform::InputModality::Pointer);
+        if !self.environment.desktop() {
+            return Err(format!(
+                "a phone has no mouse to press its {} button: open the app as a desktop \
+                 (`platform`)",
+                button.name()
+            ));
+        }
+        if self.environment.idiom == Idiom::Terminal && button != MouseButton::Middle {
+            return Err(format!(
+                "a terminal reports no {} button: only the middle one",
+                button.name()
+            ));
+        }
+        let pick = self.screen.view(&parsed);
+        let target = self.picked(pick, selector, "view")?;
+        let bounds = self
+            .screen
+            .bounds_in_root(target)
+            .ok_or_else(|| format!("`{selector}` is not on screen"))?;
+        let page = match at {
+            Some(at) => self
+                .screen
+                .point_in_root(target, at)
+                .unwrap_or(bounds.origin + at),
+            // The part of the view that is visible, as a press lands.
+            None => match self.screen.visible_bounds_in_root(target) {
+                Some(visible) if !visible.contains(&bounds.center()) => visible.center(),
+                _ => bounds.center(),
+            },
+        };
+        self.activate_window_of(target);
+        // The back button goes back, as browsers do: on the desktops' hosts
+        // as it goes down, on the web the page's history when it has one.
+        let consumed = if button == MouseButton::Back {
+            if self.environment.os == Os::Web && self.history.is_some() {
+                self.browser().back().is_ok()
+            } else {
+                self.go_back(true)
+            }
+        } else {
+            false
+        };
+        for id in self.screen.mouse_up_targets(target) {
+            let origin = self
+                .screen
+                .bounds_in_root(id)
+                .map_or(Default::default(), |b| b.origin);
+            let event = MouseEvent::released(
+                point(page.x - origin.x, page.y - origin.y),
+                page,
+                self.held,
+                button,
+            );
+            self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
+        }
+        if !consumed
+            && self.screen.bounds_in_root(target).is_some()
+            && let Some(aux) = nsh_core::AuxClickButton::from_mouse_button(button)
+        {
+            let sequence = nsh_core::input::next_aux_sequence();
+            for id in self.screen.aux_click_targets(target) {
+                let origin = self
+                    .screen
+                    .bounds_in_root(id)
+                    .map_or(Default::default(), |b| b.origin);
+                let event = nsh_core::AuxClickEvent::new(
+                    point(page.x - origin.x, page.y - origin.y),
+                    page,
+                    self.held,
+                    aux,
+                )
+                .with_press_target(sequence, target);
+                self.send(id, EventKind::AuxClick, EventPayload::AuxClick(event));
+            }
+        }
+        self.done()
+    }
+
+    /// Whether a right click goes where macOS, Windows and Linux send it
+    /// ([`crate::screen::Screen::right_click_target`]): outside an open menu
+    /// it only closes it. The web and a terminal send it to the nearest
+    /// view listening.
+    fn right_clicks_as_desktops(&self) -> bool {
+        matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux)
+            && self.environment.idiom != Idiom::Terminal
     }
 
     /// The actions of the context menu the app shows (`Menu.popup`), `None`
@@ -241,9 +406,8 @@ impl Headless {
         let Some(at) = self
             .screen
             .match_inside(&parsed, target)
-            .and_then(|inner| self.screen.bounds_in_root(inner))
-            .or_else(|| self.screen.bounds_in_root(target))
-            .map(|b| b.center())
+            .and_then(|inner| self.screen.drawn_center(inner))
+            .or_else(|| self.screen.drawn_center(target))
         else {
             return Err(format!("`{selector}` has no frame to drop on"));
         };

@@ -26,6 +26,7 @@ import type {
 } from './generated/runtime.js';
 import { defineUiViewContract } from './workbench.js';
 import type { ComposerViewInput } from './composer-view.js';
+import type { SelectionConversation } from './workspace-view.js';
 
 export type * from './composer-view.js';
 export * from './workspace-view.js';
@@ -93,6 +94,8 @@ export interface ConversationShell {
 export interface SideQuestionRequest {
   /** The passages it asks about. */
   readonly quotes: readonly QuoteRef[];
+  /** Optional vertical page coordinate (px) where the side chat was triggered. */
+  readonly anchorTop?: number;
   /** Creates the side question's conversation and returns its id. */
   ask(question: string): Promise<string>;
   /** Discards a side question that `ask` created after its card had closed. */
@@ -112,8 +115,11 @@ export interface SidebarControl {
 export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
-  leave(): Promise<boolean>;
-  /** Finds or creates the Maka Bot conversation and returns its id. */
+  revealConversation?(): void;
+  searchConversations?(): void;
+  leave(current?: () => boolean): Promise<boolean>;
+  activeBotSessionId?(): string | null;
+  /** Finds or creates the Baka conversation and returns its id. */
   openBot(): Promise<string>;
   /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */
   openAutomations?(sessionFilter?: string | null): void;
@@ -131,12 +137,14 @@ export interface ConversationSessionHandle {
   removeSessionReference?(sessionId: string): void;
   /** Flushes any unsaved draft in this pane without leaving its current conversation. */
   flushDraft?(): Promise<boolean>;
+  hasUnsavedDraft?(): boolean;
   /** Refreshes this pane if it currently displays `sessionId`. */
   refreshSession?(sessionId: string): Promise<void>;
 }
 
 export type QuickIcon =
   | 'app'
+  | 'baka'
   | 'calculator'
   | 'camera'
   | 'clipboard'
@@ -152,33 +160,48 @@ export interface QuickAction {
     | QuickIcon
     | 'folder'
     | 'copy'
+    | 'edit'
     | 'minus'
     | 'refresh'
     | 'close'
     | 'stop'
+    | 'trash'
     | 'settings'
-    | 'command';
+    | 'command'
+    | 'pin'
+    | 'bot';
   startsGroup?: boolean;
+  /** Styles the action with a destructive tone without requiring a confirmation prompt. */
+  destructive?: boolean | undefined;
+  /** Optional keymap binding shown in the actions menu and active when provided synchronously. */
+  shortcut?: string | undefined;
   title: string;
   confirm?: string;
   run(): void;
 }
 /** A result the launcher ranks among every tool's results and draws itself. */
 export interface QuickItem {
-  /** Additional actions are resolved for the selected instance when the menu opens. */
-  actions?(): Promise<readonly QuickAction[]>;
+  /**
+   * Additional actions for the selected item: either a static array (available immediately
+   * for shortcuts and the menu) or an async resolver called when the menu opens.
+   */
+  readonly actions?: readonly QuickAction[] | (() => Promise<readonly QuickAction[]>) | undefined;
   /** Stable across runs when `remembered`, and unique within the tool. */
   readonly id: string;
   readonly title: string;
   readonly detail?: string | undefined;
   readonly badge?: string | undefined;
+  /** Optional section header when rendered inside an entered tool scope. */
+  readonly section?: string | undefined;
+  /** Draws a native pin indicator on the row. */
+  readonly pinned?: boolean | undefined;
   readonly icon: QuickIcon | 'maka';
   /** Replaces `icon` once it returns a picture. Read only for rows on screen, so it may load. */
   readonly image?: (() => string | undefined) | undefined;
   /** The kind of result, shown beside it. */
   readonly source: string;
-  /** What Return does, named in the launcher's footer. */
-  readonly action: string;
+  /** What Return does, named in the launcher's footer. Omit for non-actionable status rows. */
+  readonly action?: string | undefined;
   /** How well it matches the query, lower being better. */
   readonly match: number;
   /** A fresh result to put ahead of usage-based recommendations, newest first. */
@@ -187,7 +210,7 @@ export interface QuickItem {
   readonly remembered?: boolean | undefined;
   /** Omit the submitted query from launcher input history. */
   readonly privateQuery?: boolean | undefined;
-  run(): void;
+  run?(): void;
 }
 
 /** A tool's own line on the launcher's home page. */
@@ -200,6 +223,8 @@ export interface QuickEntry {
   readonly image?: (() => string | undefined) | undefined;
   readonly detail?: string | undefined;
   readonly unread?: boolean | undefined;
+  /** A fresh event (such as an unread message) to put ahead of usage-based recommendations, newest first. */
+  readonly recommendedAt?: number | undefined;
   readonly trailing?: string | undefined;
   /** Searched; the first is shown beside the entry. */
   readonly keywords: readonly string[];
@@ -285,6 +310,16 @@ export interface QuickOpenSessionOptions {
   readonly preserveDraft?: boolean | undefined;
 }
 
+export type QuickBotDraftInput =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'files'; readonly paths: readonly string[] }
+  | {
+      readonly kind: 'binary';
+      readonly name: string;
+      readonly mime: string;
+      readonly data: Uint8Array;
+    };
+
 export interface QuickPanelInput {
   readonly params?: unknown;
   back(): void;
@@ -307,6 +342,11 @@ export interface QuickToolInput {
   openPanel(viewId: string, options?: QuickPanelOptions): boolean | Promise<boolean> | void;
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /**
+   * Stage text, files, or binary attachments into Baka's composer draft and open
+   * Baka in the launcher without auto-sending.
+   */
+  stageBotDraft?(draft: QuickBotDraftInput): Promise<boolean>;
   /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri(uri: string): Promise<boolean>;
   /** The conversation session currently active in the main window, if any. */
@@ -326,6 +366,8 @@ export interface QuickToolInput {
 
 export interface ConversationPreviewHandle {
   shown(): boolean;
+  confirmLeaveSession?(sessionId: string, current?: () => boolean): Promise<boolean>;
+  selectionConversation?(): SelectionConversation | null;
   fullscreen?(): boolean;
   setFullscreen?(value: boolean): void;
   leaveAutomations?(beforeConfirm?: () => void): Promise<boolean>;
@@ -396,9 +438,10 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
 
 export interface RoomWorkspaceHandle {
   title(): string;
+  overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
-  leave?(): Promise<boolean>;
+  leave?(current?: () => boolean): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
   /** Agent conversation currently inspected beside the room, if any. */
@@ -422,7 +465,7 @@ export interface RoomWorkspaceInput<Element = unknown> {
   sidebarWidth(): number;
   setSidebarWidth(width: number): void;
   openSession(sessionId: string): void;
-  openSettings(): void;
+  openSettings(model?: ModelSelection, page?: string): void;
   modeSwitch(): Element;
   attach(handle: RoomWorkspaceHandle): void;
   flushSessionDraft?(sessionId: string): Promise<boolean>;
@@ -457,6 +500,8 @@ export interface SettingsViewInput {
   close(): void;
   /** Close Settings if needed and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri?(uri: string): boolean;
+  /** Close Settings and open an Agent conversation on the active Settings computer. */
+  openSession?(sessionId: string): Promise<boolean>;
   /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
   topChrome?(): boolean;
   /** False when configuring a remote/WSL computer rather than the local desktop host. */
@@ -504,6 +549,8 @@ export interface SettingsPageNavigation<Element = unknown> {
   ownsError?(): boolean;
   /** The page's one command, drawn beside its title. */
   action?(): SettingsPageAction | null;
+  /** Optional quiet secondary command drawn beside `action`. */
+  secondaryAction?(): SettingsPageAction | null;
 }
 
 export interface SettingsPageInput<Element = unknown> {

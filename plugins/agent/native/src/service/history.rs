@@ -48,12 +48,15 @@ pub(crate) use media::{
 pub(super) use media::{attachment_descriptor, attachment_image, attachment_is_image, tool_image};
 pub(crate) use source::snapshot_source;
 
-pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {
-    owner.scoped_session(scope, session).await?;
+pub(super) fn check_cancelled(scope: &Scope) -> Result<(), String> {
     if scope.cancellation.is_cancelled() {
         return Err("agent_observation_cancelled".into());
     }
     Ok(())
+}
+pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {
+    owner.scoped_session(scope, session).await?;
+    check_cancelled(scope)
 }
 pub(super) async fn open(
     owner: &Owner,
@@ -91,10 +94,23 @@ async fn cut(history: &SessionHistory, through: Option<u64>) -> Result<HistoryCu
     .map_err(|e| e.to_string())
 }
 
+fn room_position(position: wire::Position) -> Result<maka_agent_facts::room::RoomPosition, String> {
+    use maka_agent_facts::room::RoomPosition;
+    Ok(match position {
+        wire::Position::Start => RoomPosition::Start,
+        wire::Position::Tail => RoomPosition::Tail,
+        wire::Position::Message { message_id } => RoomPosition::Message { message_id },
+        wire::Position::BeforeMessage { message_id } => RoomPosition::Before { message_id },
+        wire::Position::AfterMessage { message_id } => RoomPosition::After { message_id },
+        wire::Position::AroundMessage { message_id } => RoomPosition::Around { message_id },
+        _ => return Err("agent_cursor_invalid".into()),
+    })
+}
+
 pub(crate) async fn read(
     owner: &Owner,
     scope: &Scope,
-    mut input: ui::History,
+    input: ui::History,
 ) -> Result<ui::HistoryPage, String> {
     wire::Read {
         session_id: input.session_id.clone(),
@@ -112,37 +128,68 @@ pub(crate) async fn read(
             .validate(input.through, input.include_thinking)
             .map_err(|e| e.to_string())?;
     }
+    if let Some(work_through) = input.work_through {
+        const MAX: u64 = 9_007_199_254_740_991;
+        if work_through > MAX || input.through.is_some_and(|through| work_through > through) {
+            return Err("invalid execution request: invalid history read".into());
+        }
+    }
+    if input.session_id.starts_with("maka://root/") {
+        let member = owner.joined_room(&input.session_id, scope).await?;
+        let page = owner
+            .joined_history(member, room_position(input.position)?, input.through)
+            .await?;
+        check_cancelled(scope)?;
+        return Ok(ui::HistoryPage::Room { page });
+    }
     authorize(owner, scope, &input.session_id).await?;
-    let rooms = scoped_state(owner, scope)?.rooms(owner.run_owner());
+    let state = scoped_state(owner, scope)?;
+    let rooms = state.rooms(owner.run_owner());
     if rooms
         .exists(&input.session_id)
         .await
         .map_err(|error| error.to_string())?
     {
-        use maka_agent_facts::room::RoomPosition;
-        let position = match input.position {
-            wire::Position::Start => RoomPosition::Start,
-            wire::Position::Tail => RoomPosition::Tail,
-            wire::Position::Message { message_id } => RoomPosition::Message { message_id },
-            wire::Position::BeforeMessage { message_id } => RoomPosition::Before { message_id },
-            wire::Position::AfterMessage { message_id } => RoomPosition::After { message_id },
-            wire::Position::AroundMessage { message_id } => RoomPosition::Around { message_id },
-            _ => return Err("agent_cursor_invalid".into()),
-        };
+        let position = room_position(input.position)?;
         let page = rooms
             .page(input.session_id.clone(), input.through, position, 48)
             .await
             .map_err(|error| error.to_string())?;
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryPage::Room { page: page.into() });
     }
-    let history = open(owner, scope, &input.session_id).await?;
-    if input.view == wire::HistoryView::Chat && owner.has_bot_history(&input.session_id).await? {
-        input.view = wire::HistoryView::Conversation;
-    }
+    let history = state.session_history(owner.run_owner(), input.session_id.clone());
+    let (bot_history, transcript_filter) = if input.view == wire::HistoryView::Chat {
+        let bot_history = owner.has_bot_history(&input.session_id).await?;
+        let filter = match owner
+            .bot_chat_send_user_turns(&input.session_id, &scope.cancellation)
+            .await?
+        {
+            Some(send_user_turns) => {
+                maka_agent_state::session_history::source_tree::TranscriptFilter::BotChat {
+                    send_user_turns,
+                }
+            }
+            None => maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+        };
+        (bot_history, filter)
+    } else {
+        (
+            false,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::All,
+        )
+    };
     let cut = cut(&history, input.through).await?;
-    let page = window(scope, &history, &cut, &input).await?;
-    authorize(owner, scope, &input.session_id).await?;
+    let page = window(
+        scope,
+        &history,
+        &cut,
+        &input,
+        bot_history,
+        transcript_filter,
+    )
+    .await?;
+    check_cancelled(scope)?;
     Ok(page.into())
 }
 
@@ -163,7 +210,7 @@ pub(super) async fn images(
         .await
         .map_err(|error| error.to_string())?;
     let SourceItem::Canonical(item) = item else {
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryImages {
             tools: Vec::new(),
             next: None,
@@ -202,7 +249,7 @@ pub(super) async fn images(
             tools.push(tool);
         }
     }
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryImages { tools, next })
 }
 
@@ -221,25 +268,18 @@ pub(super) async fn requests(
     let tree = SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
-    let item = tree
-        .item(&input.position)
+    let (item, order) = tree
+        .item_with_order(&input.position)
         .await
         .map_err(|error| error.to_string())?;
     let SourceItem::Canonical(item) = item else {
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryRequests {
             requests: Vec::new(),
             next: None,
             run_terminated: false,
         });
     };
-    let qualified = tree
-        .positions(Some(input.position.clone()), false, true, 1)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|row| row.address == input.position)
-        .ok_or("agent_history_source_missing")?;
     let data = tree
         .source_for_path(input.position.path(), source::snapshot_id(&input.position))
         .await
@@ -253,7 +293,7 @@ pub(super) async fn requests(
         )
         .await
         .map_err(|error| error.to_string())?;
-    let mut path = qualified.order.path;
+    let mut path = order.path;
     let leaf = path
         .len()
         .checked_sub(1)
@@ -312,7 +352,7 @@ pub(super) async fn requests(
             },
         });
     }
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryRequests {
         requests: result,
         next: if more { last } else { None },
@@ -325,17 +365,22 @@ async fn window(
     history: &SessionHistory,
     cut: &HistoryCut,
     input: &ui::History,
+    bot_history: bool,
+    transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
 ) -> Result<wire::Page, String> {
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
         .await
         .map_err(|error| error.to_string())?;
-    tree_window(
+    tree_window_inner(
         &tree,
         Some(cut.through_sequence),
         input.position.clone(),
         input.thought.as_ref(),
+        input.work_through,
         input.include_thinking,
         input.view,
+        bot_history,
+        transcript_filter,
         &scope.cancellation,
     )
     .await
@@ -366,396 +411,631 @@ pub async fn snapshot_page(
     let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
         .await
         .map_err(|error| error.to_string())?;
-    tree_window(&tree, through, position, None, include_thinking, view, stop).await
+    tree_window(
+        &tree,
+        through,
+        position,
+        None,
+        None,
+        include_thinking,
+        view,
+        stop,
+    )
+    .await
 }
+
+pub async fn stream_snapshot_text_chunks<E: From<String>>(
+    snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
+    include_thinking: bool,
+    stop: &tokio_util::sync::CancellationToken,
+    mut on_chunk: impl AsyncFnMut(wire::Chunk) -> Result<(), E>,
+) -> Result<(), E> {
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
+        .await
+        .map_err(|error| E::from(error.to_string()))?;
+    let mut cache = source::Cache::default();
+    let mut after_position: Option<wire::HistoryRowAddress> = None;
+    loop {
+        if stop.is_cancelled() {
+            return Err(E::from("agent_observation_cancelled".into()));
+        }
+        let rows = source::window(
+            &tree,
+            after_position.clone(),
+            false,
+            include_thinking,
+            64,
+            &mut cache,
+            None,
+            source::Shape::Rows,
+            stop,
+        )
+        .await
+        .map_err(E::from)?;
+        let mut advanced = false;
+        for row in rows {
+            let Some(mut selected) = row.into_selected() else {
+                continue;
+            };
+            if after_position.as_ref() == Some(&selected.row.chunk.position) {
+                continue;
+            }
+            if stop.is_cancelled() {
+                return Err(E::from("agent_observation_cancelled".into()));
+            }
+            advanced = true;
+            after_position = Some(selected.row.chunk.position.clone());
+            source::pair(&tree, &mut selected, &mut cache, stop)
+                .await
+                .map_err(E::from)?;
+            let base_chunk = selected.row.chunk.clone();
+            let mut emit_error: Option<E> = None;
+            let stream_res = source::stream_text_display(
+                &selected,
+                32 * 1024,
+                stop,
+                async |offset: u64, total: u64, text: String| {
+                    if emit_error.is_some() {
+                        return Ok(());
+                    }
+                    let mut pos = 0usize;
+                    loop {
+                        let mut end = text.len();
+                        let chunk = loop {
+                            let mut chunk = base_chunk.clone();
+                            chunk.offset = offset + pos as u64;
+                            chunk.total_bytes = total;
+                            chunk.text = text[pos..end].to_owned();
+                            fragment_metadata(&mut chunk);
+                            if encoded_bytes(&chunk)? <= 60 * 1024 {
+                                break chunk;
+                            }
+                            if end == pos {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            let next_end = text.floor_char_boundary(pos + (end - pos) / 2);
+                            if next_end == pos {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            end = next_end;
+                        };
+                        if let Err(err) = on_chunk(chunk).await {
+                            emit_error = Some(err);
+                            return Err("agent_history_sink_stopped".into());
+                        }
+                        pos = end;
+                        if pos >= text.len() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            if let Some(err) = emit_error {
+                return Err(err);
+            }
+            stream_res.map_err(E::from)?;
+        }
+        if !advanced {
+            break;
+        }
+    }
+    Ok(())
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, and cancellation"
+)]
 async fn tree_window(
     tree: &maka_agent_state::session_history::source_tree::SourceTree,
     through: Option<u64>,
     position: wire::Position,
     thought: Option<&wire::Cursor>,
+    work_through: Option<u64>,
     include_thinking: bool,
     view: wire::HistoryView,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<wire::Page, String> {
-    use maka_agent_state::session_history::source_tree::RunRows;
-    use wire::{Position, SourcePosition};
-    let after_event = matches!(position, Position::AfterEvent { .. });
-    if matches!(
+    let transcript_filter = if view == wire::HistoryView::Chat {
+        maka_agent_state::session_history::source_tree::TranscriptFilter::Chat
+    } else {
+        maka_agent_state::session_history::source_tree::TranscriptFilter::All
+    };
+    tree_window_inner(
+        tree,
+        through,
         position,
-        Position::Message { .. } | Position::BeforeMessage { .. } | Position::AfterMessage { .. }
-    ) || (after_event
-        && !matches!(
-            view,
-            wire::HistoryView::Text | wire::HistoryView::Conversation
-        ))
-    {
-        return Err("agent_cursor_invalid".into());
-    }
-    let page_chunks = if view == wire::HistoryView::Steps {
-        64
-    } else {
-        8
-    };
-    let mut reverse = matches!(
-        &position,
-        Position::Tail | Position::Before { .. } | Position::RowEnd { .. }
-    );
-    let mut anchor = match &position {
-        Position::Row { position, field } | Position::RowEnd { position, field } => {
-            Some(wire::Cursor {
-                position: position.clone(),
-                field: *field,
-                offset: 0,
-            })
-        }
-        Position::After { cursor } | Position::Before { cursor } => Some(cursor.clone()),
-        Position::Event { sequence } | Position::AfterEvent { sequence } => {
-            let row = if after_event {
-                tree.position_after_event(*sequence, include_thinking).await
-            } else {
-                tree.event_position(*sequence, include_thinking).await
-            }
-            .map_err(|error| error.to_string())?;
-            let Some(row) = row else {
-                return Ok(wire::Page::Ready {
-                    through,
-                    chunks: Vec::new(),
-                    before: None,
-                    after: None,
-                    tail_thought: None,
-                    resolved_anchor: None,
-                });
-            };
-            Some(wire::Cursor {
-                position: row.address,
-                field: wire::HistoryField::Body,
-                offset: 0,
-            })
-        }
-        _ => None,
-    };
-    let mut cache = source::Cache::default();
-    cache.chat = view == wire::HistoryView::Chat;
-    let mut turn = None;
-    if matches!(view, wire::HistoryView::Turn | wire::HistoryView::Steps) && anchor.is_none() {
-        return Err("agent_history_turn_requires_anchor".into());
-    }
-    let mut shape = match view {
-        wire::HistoryView::Chat | wire::HistoryView::Turn => source::Shape::Groups {
-            cursor: matches!(position, Position::Before { .. } | Position::After { .. }),
-        },
-        wire::HistoryView::Steps => source::Shape::Steps,
-        wire::HistoryView::Text | wire::HistoryView::Conversation => source::Shape::Rows,
-    };
-    let probe = if shape == source::Shape::Steps {
-        shape
-    } else {
-        source::Shape::Rows
-    };
-    let mut tail_thought_candidate = None;
-    let mut resolved_anchor = None;
-    if !after_event && let Some(anchor) = &mut anchor {
-        let selected = source::unpaired(tree, &anchor.position, None, &mut cache, stop).await?;
-        if view == wire::HistoryView::Turn {
-            use maka_agent_state::session_history::source_tree::SourceItem;
-            let (wire::HistoryRowAddress::Live { .. }, SourceItem::Canonical(item)) =
-                (&anchor.position, &selected.item)
-            else {
-                return Err("agent_history_turn_requires_live_run".into());
-            };
-            turn = Some((item.recorded.run, item.admission_sequence));
-        }
-        if !matches!(&position, Position::Event { .. })
-            && (selected.row.chunk.field != anchor.field
-                || (!include_thinking && anchor.field == wire::HistoryField::Thinking))
+        thought,
+        work_through,
+        include_thinking,
+        view,
+        false,
+        transcript_filter,
+        stop,
+    )
+    .await
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, bot metadata flag, transcript filter, and cancellation"
+)]
+fn tree_window_inner<'a>(
+    tree: &'a maka_agent_state::session_history::source_tree::SourceTree,
+    through: Option<u64>,
+    position: wire::Position,
+    thought: Option<&'a wire::Cursor>,
+    work_through: Option<u64>,
+    include_thinking: bool,
+    view: wire::HistoryView,
+    bot_history: bool,
+    transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
+    stop: &'a tokio_util::sync::CancellationToken,
+) -> futures_util::future::BoxFuture<'a, Result<wire::Page, String>> {
+    Box::pin(async move {
+        use maka_agent_state::session_history::source_tree::RunRows;
+        use wire::{Position, SourcePosition};
+        let after_event = matches!(position, Position::AfterEvent { .. });
+        if matches!(
+            position,
+            Position::Message { .. }
+                | Position::BeforeMessage { .. }
+                | Position::AfterMessage { .. }
+        ) || (after_event
+            && !matches!(
+                view,
+                wire::HistoryView::Text | wire::HistoryView::Conversation
+            ))
         {
             return Err("agent_cursor_invalid".into());
         }
-        if matches!(&position, Position::Row { .. }) {
-            use maka_agent_facts::executor::Output;
-            use maka_agent_state::session_history::source_tree::SourceItem;
-            if let Some(first) = selected.row.continuation {
-                anchor.position = first.clone();
-                resolved_anchor = Some(first);
-            } else if selected.row.visible
-                && matches!(
-                    &selected.item,
-                    SourceItem::Canonical(item)
-                        if matches!(
-                            item.recorded.fact,
-                            Fact::ExternalTaskObserved {
-                                output: Output::OutputDelta { .. },
-                                ..
-                            }
-                        )
-                )
-            {
-                resolved_anchor = Some(selected.row.chunk.position.clone());
-            } else if !selected.row.visible {
-                reverse = true;
+        let page_chunks = if view == wire::HistoryView::Steps {
+            64
+        } else {
+            8
+        };
+        let mut reverse = matches!(
+            &position,
+            Position::Tail | Position::Before { .. } | Position::RowEnd { .. }
+        );
+        let mut anchor = match &position {
+            Position::Row { position, field } | Position::RowEnd { position, field } => {
+                Some(wire::Cursor {
+                    position: position.clone(),
+                    field: *field,
+                    offset: 0,
+                })
             }
-        } else if matches!(&position, Position::RowEnd { .. } | Position::Event { .. })
-            && !selected.row.visible
-        {
-            reverse = true;
+            Position::After { cursor } | Position::Before { cursor } => Some(cursor.clone()),
+            Position::Event { sequence } | Position::AfterEvent { sequence } => {
+                let row = if after_event {
+                    tree.position_after_event(*sequence, include_thinking).await
+                } else {
+                    tree.event_position(*sequence, include_thinking).await
+                }
+                .map_err(|error| error.to_string())?;
+                let Some(row) = row else {
+                    return Ok(wire::Page::Ready {
+                        through,
+                        chunks: Vec::new(),
+                        before: None,
+                        after: None,
+                        tail_thought: None,
+                        resolved_anchor: None,
+                    });
+                };
+                Some(wire::Cursor {
+                    position: row.address,
+                    field: wire::HistoryField::Body,
+                    offset: 0,
+                })
+            }
+            _ => None,
+        };
+        let mut cache = source::Cache::new(
+            view == wire::HistoryView::Chat,
+            bot_history,
+            include_thinking,
+            transcript_filter,
+        );
+        let mut turn = None;
+        if matches!(view, wire::HistoryView::Turn | wire::HistoryView::Steps) && anchor.is_none() {
+            return Err("agent_history_turn_requires_anchor".into());
         }
-        if view == wire::HistoryView::Chat
-            && matches!(&position, Position::After { .. })
-            && let wire::HistoryRowAddress::Live {
-                sequence: anchor_sequence,
-                ..
-            } = selected.row.chunk.position
-            && selected
-                .row
-                .chunk
-                .timing
-                .as_ref()
-                .is_some_and(|timing| timing.finished.is_none())
-        {
-            let mut resummarize = false;
-            if selected.row.chunk.tool.is_none()
-                && selected.row.chunk.field == wire::HistoryField::Thinking
-                && let projection::Body::Text(body) = &selected.row.body
+        let mut shape = match view {
+            wire::HistoryView::Chat | wire::HistoryView::Turn => source::Shape::Groups {
+                cursor: matches!(position, Position::Before { .. } | Position::After { .. }),
+            },
+            wire::HistoryView::Steps => source::Shape::Steps,
+            wire::HistoryView::Text | wire::HistoryView::Conversation => source::Shape::Rows,
+        };
+        let probe = if shape == source::Shape::Steps {
+            shape
+        } else {
+            source::Shape::Rows
+        };
+        let mut tail_thought_candidate = None;
+        let mut resolved_anchor = None;
+        if !after_event && let Some(anchor) = &mut anchor {
+            let selected =
+                source::unpaired_without_media(tree, &anchor.position, None, &mut cache, stop)
+                    .await?;
+            if view == wire::HistoryView::Turn {
+                use maka_agent_state::session_history::source_tree::SourceItem;
+                let (wire::HistoryRowAddress::Live { .. }, SourceItem::Canonical(item)) =
+                    (&anchor.position, &selected.item)
+                else {
+                    return Err("agent_history_turn_requires_live_run".into());
+                };
+                turn = Some((item.recorded.run, item.admission_sequence));
+            }
+            if !matches!(&position, Position::Event { .. })
+                && (selected.row.chunk.field != anchor.field
+                    || (!include_thinking && anchor.field == wire::HistoryField::Thinking))
             {
-                let total = body.len_bytes() as u64;
-                if total > anchor.offset
-                    && source::thought_tail(body).is_some()
-                    && usize::try_from(anchor.offset)
-                        .ok()
-                        .and_then(|end| body.slice(0..end))
-                        .is_some_and(|prefix| prefix.chunks().all(|chunk| chunk.trim().is_empty()))
+                return Err("agent_cursor_invalid".into());
+            }
+            match &position {
+                Position::Row { .. } => {
+                    use maka_agent_facts::executor::Output;
+                    use maka_agent_state::session_history::source_tree::SourceItem;
+                    if let Some(first) = selected.row.continuation.clone() {
+                        anchor.position = first.clone();
+                        resolved_anchor = Some(first);
+                    } else if !selected.row.visible {
+                        reverse = true;
+                    } else if let Some(superseded) =
+                        source::resolve_superseded_anchor(tree, &selected, &mut cache, stop).await?
+                    {
+                        if shape == source::Shape::Rows
+                            || source::same_work_group(
+                                tree,
+                                &selected,
+                                &superseded.winner,
+                                include_thinking,
+                                &mut cache,
+                                stop,
+                            )
+                            .await?
+                        {
+                            anchor.position = superseded.winner.0.clone();
+                            resolved_anchor = Some(superseded.winner.0);
+                        } else if let Some(call) = superseded.call
+                            && source::same_work_group(
+                                tree,
+                                &selected,
+                                &call,
+                                include_thinking,
+                                &mut cache,
+                                stop,
+                            )
+                            .await?
+                        {
+                            anchor.position = call.0.clone();
+                            resolved_anchor = Some(call.0);
+                        } else {
+                            reverse = true;
+                        }
+                    } else if matches!(
+                        &selected.item,
+                        SourceItem::Canonical(item)
+                            if matches!(
+                                item.recorded.fact,
+                                Fact::ExternalTaskObserved {
+                                    output: Output::OutputDelta { .. },
+                                    ..
+                                }
+                            )
+                    ) {
+                        resolved_anchor = Some(selected.row.chunk.position.clone());
+                    }
+                }
+                Position::Event { .. } => {
+                    if !selected.row.visible
+                        || source::resolve_superseded_anchor(tree, &selected, &mut cache, stop)
+                            .await?
+                            .is_some()
+                    {
+                        reverse = true;
+                    }
+                }
+                _ => {}
+            }
+            if view == wire::HistoryView::Chat
+                && matches!(&position, Position::After { .. })
+                && let wire::HistoryRowAddress::Live {
+                    sequence: anchor_sequence,
+                    ..
+                } = selected.row.chunk.position
+                && selected
+                    .row
+                    .chunk
+                    .timing
+                    .as_ref()
+                    .is_some_and(|timing| timing.finished.is_none())
+            {
+                let mut resummarize = false;
+                if let Some(work_through) = work_through
+                    && let Some(cut_sequence) = through
+                    && work_through < cut_sequence
+                    && let maka_agent_state::session_history::source_tree::SourceItem::Canonical(
+                        item,
+                    ) = &selected.item
+                    && !cache.is_executor_run(item.recorded.run)
+                    && tree
+                        .has_run_tool_update(item.recorded.run, work_through, cut_sequence)
+                        .await
+                        .map_err(|error| error.to_string())?
                 {
-                    // Thought crossed from empty/whitespace into visible text; re-summarize the
-                    // group once so `work.last` and `work.thoughts` include it too.
+                    // Tool metadata or admission updated in (work_through, cut_sequence] without adding
+                    // a visible row after `work.end`; re-summarize the unfinished tail WorkGroup.
                     shape = source::Shape::Groups { cursor: false };
                     resummarize = true;
-                }
-            }
-            if !resummarize {
-                let target = thought.filter(|cursor| {
-                    matches!(
-                        cursor.position,
-                        wire::HistoryRowAddress::Live { sequence, .. }
-                            if sequence <= anchor_sequence
-                    )
-                });
-                let candidate = if let Some(target) = target {
-                    let body = if target.position == selected.row.chunk.position {
-                        match &selected.row.body {
-                            projection::Body::Text(body) => Some(body),
-                            _ => None,
-                        }
-                    } else {
-                        cache.executor_thinking(&target.position)
-                    };
-                    body.map(|body| (target.position.clone(), target.offset, body))
                 } else if selected.row.chunk.tool.is_none()
                     && selected.row.chunk.field == wire::HistoryField::Thinking
                     && let projection::Body::Text(body) = &selected.row.body
                 {
-                    Some((selected.row.chunk.position.clone(), anchor.offset, body))
-                } else {
-                    None
-                };
-                if let Some((position, offset, body)) = candidate {
                     let total = body.len_bytes() as u64;
-                    if total > offset
-                        && let Some(text) = source::thought_tail(body)
+                    if total > anchor.offset
+                        && source::thought_tail(body).is_some()
+                        && usize::try_from(anchor.offset)
+                            .ok()
+                            .and_then(|end| body.slice(0..end))
+                            .is_some_and(|prefix| {
+                                prefix.chunks().all(|chunk| chunk.trim().is_empty())
+                            })
                     {
-                        tail_thought_candidate = Some(Box::new(wire::WorkThought {
-                            position,
-                            offset: total,
-                            text,
-                        }));
+                        // Thought crossed from empty/whitespace into visible text; re-summarize the
+                        // group once so `work.last` and `work.thoughts` include it too.
+                        shape = source::Shape::Groups { cursor: false };
+                        resummarize = true;
+                    }
+                }
+                if !resummarize {
+                    let target = thought.filter(|cursor| {
+                        matches!(
+                            cursor.position,
+                            wire::HistoryRowAddress::Live { sequence, .. }
+                                if sequence <= anchor_sequence
+                        )
+                    });
+                    let candidate = if let Some(target) = target {
+                        let body = if target.position == selected.row.chunk.position {
+                            match &selected.row.body {
+                                projection::Body::Text(body) => Some(body),
+                                _ => None,
+                            }
+                        } else {
+                            cache.executor_thinking(&target.position)
+                        };
+                        body.map(|body| (target.position.clone(), target.offset, body))
+                    } else if selected.row.chunk.tool.is_none()
+                        && selected.row.chunk.field == wire::HistoryField::Thinking
+                        && let projection::Body::Text(body) = &selected.row.body
+                    {
+                        Some((selected.row.chunk.position.clone(), anchor.offset, body))
+                    } else {
+                        None
+                    };
+                    if let Some((position, offset, body)) = candidate {
+                        let total = body.len_bytes() as u64;
+                        if total > offset
+                            && let Some(text) = source::thought_tail(body)
+                        {
+                            tail_thought_candidate = Some(Box::new(wire::WorkThought {
+                                position,
+                                offset: total,
+                                text,
+                            }));
+                        }
                     }
                 }
             }
         }
-    }
-    let scoped = turn.map(|(run, _)| RunRows::Only { run, start: None });
-    let rows = source::window(
-        tree,
-        anchor.as_ref().map(|cursor| cursor.position.clone()),
-        reverse,
-        include_thinking,
-        // One additional source row covers the inclusive boundary cursor.
-        page_chunks + 1,
-        &mut cache,
-        turn.map(|(run, admission)| RunRows::Only {
-            run,
-            start: matches!(position, Position::Row { .. }).then_some(admission),
-        }),
-        shape,
-        stop,
-    )
-    .await?;
-    let mut chunks = Vec::new();
-    let mut remaining = 32 * 1024;
-    'rows: for mut selected in rows {
-        if stop.is_cancelled() {
-            return Err("agent_observation_cancelled".into());
-        }
-        if selected.row.chunk.work.is_some() {
-            if page_bytes(through, &chunks, &selected.row.chunk, reverse)? > 60 * 1024 {
-                if chunks.is_empty() {
-                    return Err("agent_history_metadata_exceeds_page".into());
-                }
-                break;
+        let scoped = turn.map(|(run, _)| RunRows::Only { run, start: None });
+        let rows = source::window(
+            tree,
+            anchor.as_ref().map(|cursor| cursor.position.clone()),
+            reverse,
+            include_thinking,
+            // One additional source row covers the inclusive boundary cursor.
+            page_chunks + 1,
+            &mut cache,
+            turn.map(|(run, admission)| RunRows::Only {
+                run,
+                start: matches!(position, Position::Row { .. }).then_some(admission),
+            }),
+            shape,
+            stop,
+        )
+        .await?;
+        let mut chunks = Vec::new();
+        let mut remaining = 32 * 1024;
+        'rows: for entry in rows {
+            if stop.is_cancelled() {
+                return Err("agent_observation_cancelled".into());
             }
-            chunks.push(selected.row.chunk);
-            if chunks.len() == page_chunks {
-                break;
-            }
-            continue;
-        }
-        let anchored = anchor
-            .as_ref()
-            .filter(|cursor| cursor.position == selected.row.chunk.position);
-        let source_position = match (&position, anchored) {
-            (Position::Before { .. }, Some(cursor)) => {
-                if cursor.offset == 0 {
+            let mut selected = match entry {
+                source::WindowRow::Work(chunk) => {
+                    if page_bytes(through, &chunks, &chunk, reverse)? > 60 * 1024 {
+                        if chunks.is_empty() {
+                            return Err("agent_history_metadata_exceeds_page".into());
+                        }
+                        break;
+                    }
+                    chunks.push(chunk);
+                    if chunks.len() == page_chunks {
+                        break;
+                    }
                     continue;
                 }
-                SourcePosition::Before {
-                    offset: cursor.offset,
+                source::WindowRow::Selected(selected) => {
+                    if selected.row.chunk.work.is_some() {
+                        if page_bytes(through, &chunks, &selected.row.chunk, reverse)? > 60 * 1024 {
+                            if chunks.is_empty() {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            break;
+                        }
+                        chunks.push(selected.row.chunk);
+                        if chunks.len() == page_chunks {
+                            break;
+                        }
+                        continue;
+                    }
+                    selected
                 }
+            };
+            let anchored = anchor
+                .as_ref()
+                .filter(|cursor| cursor.position == selected.row.chunk.position);
+            let source_position = match (&position, anchored) {
+                (Position::Before { .. }, Some(cursor)) => {
+                    if cursor.offset == 0 {
+                        continue;
+                    }
+                    SourcePosition::Before {
+                        offset: cursor.offset,
+                    }
+                }
+                (Position::After { .. }, Some(cursor)) => SourcePosition::After {
+                    offset: cursor.offset,
+                },
+                _ if reverse => SourcePosition::Tail,
+                _ => SourcePosition::Start,
+            };
+            source::pair(tree, &mut selected, &mut cache, stop).await?;
+            let source::RenderedExcerpt {
+                offset,
+                total,
+                text,
+                ..
+            } = source::display(&selected, view, source_position, remaining, stop).await?;
+            if matches!(&position, Position::After { .. }) && anchored.is_some() && offset == total
+            {
+                continue;
             }
-            (Position::After { .. }, Some(cursor)) => SourcePosition::After {
-                offset: cursor.offset,
-            },
-            _ if reverse => SourcePosition::Tail,
-            _ => SourcePosition::Start,
-        };
-        source::pair(tree, &mut selected, &mut cache, stop).await?;
-        let source::RenderedExcerpt {
-            offset,
-            total,
-            text,
-            ..
-        } = source::display(&selected, view, source_position, remaining, stop).await?;
-        if matches!(&position, Position::After { .. }) && anchored.is_some() && offset == total {
-            continue;
-        }
-        if total > 0 && text.is_empty() {
-            break;
-        }
-        let mut chunk = selected.row.chunk;
-        chunk.offset = offset;
-        chunk.total_bytes = total;
-        chunk.text = text;
-        fragment_metadata(&mut chunk);
-        loop {
-            if page_bytes(through, &chunks, &chunk, reverse)? <= 60 * 1024 {
+            if total > 0 && text.is_empty() {
                 break;
             }
-            if chunk.text.is_empty() {
-                if chunks.is_empty() {
-                    return Err("agent_history_metadata_exceeds_page".into());
-                }
-                break 'rows;
-            }
-            let take = chunk.text.len() / 2;
-            if reverse {
-                let mut remove = chunk.text.len() - take;
-                while !chunk.text.is_char_boundary(remove) {
-                    remove += 1;
-                }
-                chunk.offset += remove as u64;
-                chunk.text = chunk.text.split_off(remove);
-            } else {
-                let mut end = take;
-                while !chunk.text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                chunk.text.truncate(end);
-            }
+            let mut chunk = selected.row.chunk;
+            chunk.offset = offset;
+            chunk.total_bytes = total;
+            chunk.text = text;
             fragment_metadata(&mut chunk);
-            if total > 0 && chunk.text.is_empty() {
-                if chunks.is_empty() {
-                    return Err("agent_history_metadata_exceeds_page".into());
+            loop {
+                if page_bytes(through, &chunks, &chunk, reverse)? <= 60 * 1024 {
+                    break;
                 }
-                break 'rows;
+                if chunk.text.is_empty() {
+                    if chunks.is_empty() {
+                        return Err("agent_history_metadata_exceeds_page".into());
+                    }
+                    break 'rows;
+                }
+                let take = chunk.text.len() / 2;
+                if reverse {
+                    let mut remove = chunk.text.len() - take;
+                    while !chunk.text.is_char_boundary(remove) {
+                        remove += 1;
+                    }
+                    chunk.offset += remove as u64;
+                    chunk.text = chunk.text.split_off(remove);
+                } else {
+                    let mut end = take;
+                    while !chunk.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    chunk.text.truncate(end);
+                }
+                fragment_metadata(&mut chunk);
+                if total > 0 && chunk.text.is_empty() {
+                    if chunks.is_empty() {
+                        return Err("agent_history_metadata_exceeds_page".into());
+                    }
+                    break 'rows;
+                }
+            }
+            remaining -= chunk.text.len();
+            let partial = if reverse {
+                chunk.offset > 0
+            } else {
+                chunk.offset + (chunk.text.len() as u64) < chunk.total_bytes
+            };
+            chunks.push(chunk);
+            if remaining == 0 || chunks.len() == page_chunks || partial {
+                break;
             }
         }
-        remaining -= chunk.text.len();
-        let partial = if reverse {
-            chunk.offset > 0
-        } else {
-            chunk.offset + (chunk.text.len() as u64) < chunk.total_bytes
-        };
-        chunks.push(chunk);
-        if remaining == 0 || chunks.len() == page_chunks || partial {
-            break;
+        if reverse {
+            chunks.reverse();
         }
-    }
-    if reverse {
-        chunks.reverse();
-    }
-    let mut before = chunks.first().map(|chunk| wire::Cursor {
-        position: chunk.position.clone(),
-        field: chunk.field,
-        offset: chunk.offset,
-    });
-    let mut after = chunks.last().map(|chunk| match &chunk.work {
-        Some(work) => work.end.clone(),
-        None => wire::Cursor {
+        let mut before = chunks.first().map(|chunk| wire::Cursor {
             position: chunk.position.clone(),
             field: chunk.field,
-            offset: chunk.offset + chunk.text.len() as u64,
-        },
-    });
-    if let Some(first) = chunks.first()
-        && first.offset == 0
-        && source::window(
-            tree,
-            Some(first.position.clone()),
-            true,
-            include_thinking,
-            2,
-            &mut cache,
-            scoped,
-            probe,
-            stop,
-        )
-        .await?
-        .len()
-            <= 1
-    {
-        before = None;
-    }
-    if let Some(last) = &after
-        && chunks.last().is_some_and(|chunk| {
-            chunk.work.is_some() || chunk.offset + chunk.text.len() as u64 == chunk.total_bytes
+            offset: chunk.offset,
+        });
+        let mut after = chunks.last().map(|chunk| match &chunk.work {
+            Some(work) => work.end.clone(),
+            None => wire::Cursor {
+                position: chunk.position.clone(),
+                field: chunk.field,
+                offset: chunk.offset + chunk.text.len() as u64,
+            },
+        });
+        if let Some(first) = chunks.first()
+            && first.offset == 0
+            && !source::window(
+                tree,
+                Some(first.position.clone()),
+                true,
+                include_thinking,
+                2,
+                &mut cache,
+                scoped,
+                probe,
+                stop,
+            )
+            .await?
+            .iter()
+            .any(|row| row.position() != &first.position)
+        {
+            before = None;
+        }
+        if let Some(last) = &after
+            && chunks.last().is_some_and(|chunk| {
+                chunk.work.is_some() || chunk.offset + chunk.text.len() as u64 == chunk.total_bytes
+            })
+            && !source::window(
+                tree,
+                Some(last.position.clone()),
+                false,
+                include_thinking,
+                2,
+                &mut cache,
+                scoped,
+                probe,
+                stop,
+            )
+            .await?
+            .iter()
+            .any(|row| row.position() != &last.position)
+        {
+            after = None;
+        }
+        let tail_thought = if chunks.is_empty() {
+            tail_thought_candidate
+        } else {
+            None
+        };
+        Ok(wire::Page::Ready {
+            through,
+            chunks,
+            before,
+            after,
+            tail_thought,
+            resolved_anchor,
         })
-        && source::window(
-            tree,
-            Some(last.position.clone()),
-            false,
-            include_thinking,
-            2,
-            &mut cache,
-            scoped,
-            probe,
-            stop,
-        )
-        .await?
-        .len()
-            <= 1
-    {
-        after = None;
-    }
-    let tail_thought = if chunks.is_empty() {
-        tail_thought_candidate
-    } else {
-        None
-    };
-    Ok(wire::Page::Ready {
-        through,
-        chunks,
-        before,
-        after,
-        tail_thought,
-        resolved_anchor,
     })
 }
 fn fragment_metadata(chunk: &mut wire::Chunk) {
@@ -843,7 +1123,8 @@ pub(super) async fn observation(
     input: ui::SessionRead,
 ) -> Result<ui::Observation, String> {
     authorize(owner, scope, &input.session_id).await?;
-    let rooms = scoped_state(owner, scope)?.rooms(owner.run_owner());
+    let state = scoped_state(owner, scope)?;
+    let rooms = state.rooms(owner.run_owner());
     if rooms
         .exists(&input.session_id)
         .await
@@ -856,7 +1137,7 @@ pub(super) async fn observation(
         let session = owner
             .session_summary(&input.session_id, &scope.cancellation)
             .await?;
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::Observation {
             session,
             latest_run_id: None,
@@ -870,7 +1151,7 @@ pub(super) async fn observation(
             metrics: None,
         });
     }
-    let history = open(owner, scope, &input.session_id).await?;
+    let history = state.session_history(owner.run_owner(), input.session_id.clone());
     let observed = history
         .live_observation()
         .await
@@ -882,7 +1163,14 @@ pub(super) async fn observation(
     let mut last_completed_turn_id = None;
     let mut compacting = None;
     let mut tool_seeds = Vec::new();
-    if let Some(latest) = observed.latest {
+    if let Some(latest) = &observed.latest
+        && let Some(terminal) = &latest.model_terminal
+    {
+        latest_run_id = Some(latest.source.run);
+        if *terminal == Terminal::Completed {
+            last_completed_turn_id = Some(latest.source.spec.turn_id.clone());
+        }
+    } else if let Some(latest) = observed.latest {
         let pending_interactions = latest.pending_interactions;
         let latest = latest.source;
         let view = history
@@ -999,6 +1287,7 @@ pub(super) async fn observation(
                 } else {
                     ui::RunState::Running
                 },
+                recovery: run_recovery(&view),
             });
             let mut active_tools: Vec<_> = view
                 .tools
@@ -1067,7 +1356,7 @@ pub(super) async fn observation(
                 ),
             })
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::Observation {
         session,
         last_completed_turn_id,
@@ -1080,6 +1369,58 @@ pub(super) async fn observation(
         parts: Vec::new(),
         tool_seeds,
     })
+}
+
+fn run_recovery(view: &maka_agent_state::fold::RunView) -> Option<ui::RunRecovery> {
+    use maka_agent_facts::model::retry_transport::RetryTransportPhase;
+    use maka_agent_state::fold::RetryStreak;
+    if view.stopped {
+        return None;
+    }
+    if view.retry_pending.is_none()
+        && view
+            .current_attempt
+            .and_then(|id| view.attempts.get(&id))
+            .is_some_and(|attempt| attempt.observed > 0)
+    {
+        return None;
+    }
+    let initial_fallback = view.retry_phase == RetryTransportPhase::Fallback
+        && match view.retry_streak {
+            RetryStreak::FallbackTransitionPending { .. } => true,
+            RetryStreak::AfterFallbackTransition { charged: 0 } => view
+                .retry_pending
+                .and_then(|id| view.attempts.get(&id))
+                .is_none_or(|attempt| attempt.retry.is_some()),
+            _ => false,
+        };
+    if initial_fallback {
+        return Some(ui::RunRecovery::TransportFallback);
+    }
+    if let Some(pending) = view.retry_pending {
+        return view
+            .attempts
+            .get(&pending)
+            .is_some_and(|attempt| attempt.interrupted.is_some())
+            .then_some(ui::RunRecovery::Interrupted);
+    }
+    if matches!(
+        view.retry_streak,
+        RetryStreak::Regular { charged } | RetryStreak::AfterFallbackTransition { charged }
+            if charged > 0
+    ) {
+        let latest_charged = view
+            .attempts
+            .iter()
+            .filter(|(id, _)| Some(**id) != view.proactive_summary)
+            .filter_map(|(_, attempt)| attempt.retry.as_ref().map(|retry| (retry.due_at, attempt)))
+            .max_by_key(|(due_at, _)| *due_at)
+            .map(|(_, attempt)| attempt);
+        if latest_charged.is_some_and(|attempt| attempt.interrupted.is_some()) {
+            return Some(ui::RunRecovery::Interrupted);
+        }
+    }
+    None
 }
 
 pub(crate) struct ReadableContextTail {
@@ -1105,14 +1446,6 @@ async fn open_context_tree(
             .map_err(|error| error.to_string())?;
     }
     Ok(tree)
-}
-
-fn is_context_entry(selected: &source::Selected) -> bool {
-    use maka_agent_state::session_history::source_tree::SourceItem;
-    !matches!(
-        &selected.item,
-        SourceItem::Canonical(item) if matches!(item.recorded.fact, Fact::Cell { .. })
-    ) && selected.row.chunk.field != wire::HistoryField::Thinking
 }
 
 async fn format_context_entry_header(
@@ -1204,6 +1537,7 @@ pub(crate) async fn readable_context_into(
         if page.is_empty() {
             break;
         }
+        let mut batch = Vec::with_capacity(page.len());
         let mut advanced = false;
         for qualified in page {
             if anchor.as_ref() == Some(&qualified.address) {
@@ -1211,11 +1545,12 @@ pub(crate) async fn readable_context_into(
             }
             anchor = Some(qualified.address.clone());
             advanced = true;
-            let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
-            if !is_context_entry(&selected) {
-                continue;
-            }
-            let source::Selected { data, item, row } = selected;
+            batch.push(qualified);
+        }
+        for selected in source::load_context_page(&tree, batch, &mut cache, stop).await? {
+            let source::Selected {
+                data, item, row, ..
+            } = selected;
             let header = format_context_entry_header(&data, &item, &row).await?;
             stream::write_bytes(writer, header.as_bytes(), stop).await?;
             write_context_entry_body(&data, &item, row, writer, stop).await?;
@@ -1251,6 +1586,7 @@ pub(crate) async fn readable_context_tail(
         if page.is_empty() {
             break;
         }
+        let mut batch = Vec::with_capacity(page.len());
         let mut advanced = false;
         for qualified in page {
             if anchor.as_ref() == Some(&qualified.address) {
@@ -1258,15 +1594,16 @@ pub(crate) async fn readable_context_tail(
             }
             anchor = Some(qualified.address.clone());
             advanced = true;
-            let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
-            if !is_context_entry(&selected) {
-                continue;
-            }
+            batch.push(qualified);
+        }
+        for selected in source::load_context_page(&tree, batch, &mut cache, stop).await? {
             if !entries.is_empty() && used_bytes >= max_bytes {
                 truncated = true;
                 break 'pages;
             }
-            let source::Selected { data, item, row } = selected;
+            let source::Selected {
+                data, item, row, ..
+            } = selected;
             let header = format_context_entry_header(&data, &item, &row).await?;
             let remaining = max_bytes.saturating_sub(used_bytes);
             if !entries.is_empty() && header.len() > remaining {
@@ -1382,6 +1719,7 @@ fn public_context_field(field: wire::SourceField) -> bool {
         wire::SourceField::Thinking
             | wire::SourceField::ProviderMetadata
             | wire::SourceField::Original
+            | wire::SourceField::Receipt
     )
 }
 
@@ -1429,13 +1767,19 @@ mod readable_context_tail_tests {
         language::Language,
         message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
     };
-    use maka_agent_state::{Admission, ContentBlob, DriverDomain, Store};
+    use maka_agent_state::{
+        Admission, Change, ContentBlob, DriverClaim, DriverDomain, Head, Store,
+        session_history::source_tree::SourceTree,
+    };
     use maka_event_log::{
         ROOT_MIGRATIONS, RootStore,
         root::{RootNamespaces, RootOwner},
     };
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
+
+    use serde_json::json;
+    use wire::{HistoryField::Body, HistoryRowAddress as Address, HistoryView as V, Position as P};
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -1481,6 +1825,15 @@ mod readable_context_tail_tests {
         }
 
         async fn admit_message(&mut self, text: &str, origin: Option<MessageOrigin>) -> RunId {
+            self.admit_run(text, origin, None).await.0
+        }
+
+        async fn admit_run(
+            &mut self,
+            text: &str,
+            origin: Option<MessageOrigin>,
+            executor: Option<maka_agent_facts::executor::Selection>,
+        ) -> (RunId, Head) {
             let content = MessageInput::from(text);
             let msg_id = format!("msg-{}", self.ts);
             let source_msg = RootSourceMessage {
@@ -1526,15 +1879,23 @@ mod readable_context_tail_tests {
                     sandbox: maka_sandbox::Sandbox::Disabled,
                     approval: maka_sandbox::Approval::Never,
                 },
+                host_capabilities: Default::default(),
                 network_approval_ceiling: None,
                 filesystem_approval_ceiling: None,
-                backend: BackendSpec::Model {
-                    binding: ModelBinding {
-                        connection_id: "c1".into(),
-                        connection_slug: "test".into(),
-                        model: "test".into(),
+                backend: match executor {
+                    Some(selection) => BackendSpec::Executor {
+                        selection,
+                        descriptor: dummy_ref.clone(),
                     },
-                    descriptor: dummy_ref.clone(),
+                    None => BackendSpec::Model {
+                        binding: ModelBinding {
+                            host_root_id: None,
+                            connection_id: "c1".into(),
+                            connection_slug: "test".into(),
+                            model: "test".into(),
+                        },
+                        descriptor: dummy_ref.clone(),
+                    },
                 },
                 collaboration: CollaborationMode::Agent,
                 language: Language::EN,
@@ -1557,7 +1918,8 @@ mod readable_context_tail_tests {
             };
             let run = RunId::new();
             self.ts += 10;
-            self.store
+            let head = self
+                .store
                 .admit(Admission::with_identity(
                     run,
                     spec,
@@ -1565,8 +1927,103 @@ mod readable_context_tail_tests {
                     vec![self.dummy.clone(), input],
                 ))
                 .await
-                .unwrap();
-            run
+                .unwrap()
+                .head;
+            (run, head)
+        }
+
+        fn step_request(&self, step: StepId, model: &str) -> (ContentBlob, ContentBlob) {
+            use maka_agent_facts::{
+                accounting::ModelEvidence,
+                composition::{CompositionSurface, RequestComposition},
+            };
+            let surface = ContentBlob::json(&CompositionSurface {
+                system_prompt: None,
+                tools: Vec::new(),
+                sources: Vec::new(),
+            })
+            .unwrap();
+            let dummy = self.dummy.reference();
+            let request = ContentBlob::json(&RequestSpec {
+                schema_version: SCHEMA_VERSION,
+                step,
+                composition: RequestComposition {
+                    surface: surface.reference().clone(),
+                    dynamic_context: Vec::new(),
+                    tool_catalog_digest: dummy.digest.clone(),
+                    provider_options: None,
+                    max_output_tokens: None,
+                },
+                summary_repair_of: None,
+                compaction_recovery: None,
+                source_capture: dummy.clone(),
+                source_digest: dummy.digest.clone(),
+                effective_source_digest: dummy.digest.clone(),
+                provenance: dummy.clone(),
+                tool_contracts: None,
+                projection: None,
+                adjudications: Vec::new(),
+                steering: Vec::new(),
+                request: dummy.clone(),
+                protocol: "maka.agent.native.model/v1".into(),
+                protocol_version: 1,
+                recovery_contract: dummy.clone(),
+                request_contents: vec![dummy.clone()],
+                accounting: ModelEvidence {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: "c1".into(),
+                        connection_slug: "test".into(),
+                        model: model.into(),
+                    },
+                    model_id: model.into(),
+                    purpose: ModelPurpose::Main,
+                    quote: None,
+                },
+            })
+            .unwrap();
+            (surface, request)
+        }
+
+        async fn snapshot(
+            &self,
+            cut: HistoryCut,
+        ) -> maka_agent_state::session_history::snapshot::Snapshot {
+            self.history
+                .capture_snapshot(
+                    maka_agent_state::session_history::snapshot::CaptureRequest {
+                        id: maka_agent_facts::history_snapshot::SnapshotId::new(),
+                        cut,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn append(
+            &self,
+            claim: &DriverClaim,
+            head: Head,
+            facts: Vec<Fact>,
+            blobs: Vec<ContentBlob>,
+        ) -> Head {
+            let changes = facts
+                .into_iter()
+                .map(|fact| Change::new(fact, UnixMillis(1000)))
+                .collect();
+            self.store
+                .append(claim, head, changes, blobs)
+                .await
+                .unwrap()
+                .head
+        }
+
+        async fn admit_message_with_head(&mut self, text: &str) -> (RunId, maka_agent_state::Head) {
+            let run = self.admit_message(text, None).await;
+            let cut = self.history.capture().await.unwrap();
+            let view = self.history.view_at(&cut, run).await.unwrap();
+            (run, maka_agent_state::Head::from(&view))
         }
     }
 
@@ -1685,5 +2142,3313 @@ mod readable_context_tail_tests {
         assert!(tail2.text.starts_with(&header));
         assert!(tail2.text.ends_with(ENTRY_BODY_TRUNCATED_SUFFIX));
         assert!(tail2.text.len() <= budget);
+    }
+
+    #[tokio::test]
+    async fn chat_workgroup_populates_last_tool_use_id_for_direct_and_code_mode_calls() {
+        use crate::service::delivery;
+        use maka_agent_facts::{
+            accounting::Outcome,
+            cells::{CellEvent, CellId, CellOwner},
+            durable::{
+                AgentStepLink, Fact, ModelAttemptId, StepId, ToolDecision, ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+        // Case 1: direct Shell call admitted in a folded Chat WorkGroup.
+        let (run1, head1) = fx.admit_message_with_head("run tests").await;
+        let step1 = StepId::new();
+        let attempt1 = ModelAttemptId::new();
+        let shell_key = ToolKey {
+            attempt: attempt1,
+            call: "call-shell".into(),
+        };
+        let (surface, req1) = fx.step_request(step1, "test");
+        let claim1 = fx.store.claim(run1).await.unwrap();
+        fx.store
+            .append(
+                &claim1,
+                head1,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step1,
+                            request: req1.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(100),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt1,
+                            step: step1,
+                        },
+                        UnixMillis(101),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt1,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(102),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt1,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: shell_key.call.clone(),
+                                    name: "Shell".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "command": "git status" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(103),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt1,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(104),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: shell_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: Some("Check git status".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(105),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: shell_key.clone(),
+                        },
+                        UnixMillis(106),
+                    ),
+                ],
+                vec![surface, req1],
+            )
+            .await
+            .unwrap();
+
+        let cut1 = fx.history.capture().await.unwrap();
+        let tree1 = SourceTree::live(&fx.history, &cut1).await.unwrap();
+        let page1 = tree_window(
+            &tree1,
+            Some(cut1.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let expected_shell_id = delivery::tool_id(run1, &shell_key);
+        let wire::Page::Ready {
+            chunks: chunks1, ..
+        } = page1;
+        let work1 = chunks1
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("direct Shell WorkGroup");
+        assert_eq!(
+            work1.first_tool_use_id.as_deref(),
+            Some(expected_shell_id.as_str())
+        );
+        assert_eq!(
+            work1.last_tool_use_id.as_deref(),
+            Some(expected_shell_id.as_str())
+        );
+        let last_call1 = work1.last_call.as_ref().expect("direct Shell last_call");
+        assert!(last_call1.dispatched);
+        assert_eq!(
+            last_call1.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Check git status"))
+        );
+
+        // Case 2: Code Mode exec invoking nested Shell child inside a folded Chat WorkGroup.
+        let (run2, head2) = fx.admit_message_with_head("run via exec").await;
+        let step2 = StepId::new();
+        let attempt2 = ModelAttemptId::new();
+        let exec_key = ToolKey {
+            attempt: attempt2,
+            call: "call-exec".into(),
+        };
+        let link = AgentStepLink {
+            run: run2,
+            step: step2,
+            attempt: attempt2,
+        };
+        let cell = CellId::for_agent(link, &exec_key.call);
+        let child_op = uuid::Uuid::new_v4();
+        let (surface, req2) = fx.step_request(step2, "test");
+        let claim2 = fx.store.claim(run2).await.unwrap();
+        fx.store
+            .append(
+                &claim2,
+                head2,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step2,
+                            request: req2.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(200),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt2,
+                            step: step2,
+                        },
+                        UnixMillis(201),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt2,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(202),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt2,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: exec_key.call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "code": "await tools.Shell({ command: 'ls' })" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(203),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt2,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(204),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: exec_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: None,
+                                    presentation: None,
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(205),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: exec_key.clone(),
+                        },
+                        UnixMillis(206),
+                    ),
+                    Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(207),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: CellOwner::Agent {
+                                    link,
+                                    call: exec_key.call.clone(),
+                                },
+                                source: fx.dummy.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(208),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_op,
+                                display: ToolDisplay {
+                                    title: Some("List workspace".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(209),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(210),
+                    ),
+                ],
+                vec![surface, req2],
+            )
+            .await
+            .unwrap();
+
+        let cut2 = fx.history.capture().await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let page2 = tree_window(
+            &tree2,
+            Some(cut2.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let expected_exec_id = delivery::tool_id(run2, &exec_key);
+        let expected_child_id =
+            maka_agent_facts::tool_call::tool_use_id(run2, &format!("cell:{cell}:{child_op}"));
+        let wire::Page::Ready {
+            chunks: chunks2, ..
+        } = page2;
+        let work2 = chunks2
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Code Mode WorkGroup");
+        assert_eq!(
+            work2.first_tool_use_id.as_deref(),
+            Some(expected_exec_id.as_str())
+        );
+        assert_eq!(
+            work2.last_tool_use_id.as_deref(),
+            Some(expected_child_id.as_str())
+        );
+        let last_call2 = work2.last_call.as_ref().expect("nested Shell last_call");
+        assert_eq!(last_call2.origin, wire::ToolCallOrigin::CodeMode);
+        assert_eq!(last_call2.ancestor_tool_use_ids, vec![expected_exec_id]);
+        assert!(last_call2.dispatched);
+        assert_eq!(
+            last_call2.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("List workspace"))
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_after_resummarizes_workgroup_across_split_child_display_and_admission_commits() {
+        use crate::service::delivery;
+        use maka_agent_facts::{
+            accounting::Outcome,
+            cells::{CellEvent, CellId, CellOwner},
+            durable::{
+                AgentStepLink, Fact, ModelAttemptId, SCHEMA_VERSION, StepId, ToolDecision,
+                ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, Head, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+        let dummy = fx.dummy.reference().clone();
+        let (run, head0) = fx.admit_message_with_head("run split child").await;
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let exec_key = ToolKey {
+            attempt,
+            call: "call-exec-split".into(),
+        };
+        let link = AgentStepLink { run, step, attempt };
+        let cell = CellId::for_agent(link, &exec_key.call);
+        let child_op = uuid::Uuid::new_v4();
+        let (surface, req) = fx.step_request(step, "test");
+        let claim = fx.store.claim(run).await.unwrap();
+
+        // Transaction 1: exec admitted + ChildPrepared only (no display or admission yet).
+        fx.store
+            .append(
+                &claim,
+                head0,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step,
+                            request: req.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(300),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared { attempt, step },
+                        UnixMillis(301),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(302),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: exec_key.call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "code": "await tools.Shell({})" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(303),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(304),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: exec_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: Some("Run script".into()),
+                                    presentation: None,
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(305),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: exec_key.clone(),
+                        },
+                        UnixMillis(306),
+                    ),
+                    Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(307),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: CellOwner::Agent {
+                                    link,
+                                    call: exec_key.call.clone(),
+                                },
+                                source: dummy.clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(308),
+                    ),
+                ],
+                vec![surface, req],
+            )
+            .await
+            .unwrap();
+
+        async fn chat_chunks(
+            history: &SessionHistory,
+            cut: &HistoryCut,
+            position: wire::Position,
+            work_through: Option<u64>,
+            stop: &CancellationToken,
+        ) -> Vec<wire::Chunk> {
+            let tree = SourceTree::live(history, cut).await.unwrap();
+            let wire::Page::Ready { chunks, .. } = Box::pin(tree_window(
+                &tree,
+                Some(cut.through_sequence),
+                position,
+                None,
+                work_through,
+                true,
+                wire::HistoryView::Chat,
+                stop,
+            ))
+            .await
+            .unwrap();
+            chunks
+        }
+
+        let cut1 = fx.history.capture().await.unwrap();
+        let chunks1 = chat_chunks(&fx.history, &cut1, wire::Position::Tail, None, &stop).await;
+        let work1 = chunks1
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("initial WorkGroup at ChildPrepared");
+        assert_eq!(work1.end.offset, 0);
+        assert_eq!(work1.last_call.as_ref().unwrap().title, None);
+        assert!(!work1.last_call.as_ref().unwrap().dispatched);
+
+        // Transaction 2: ChildDisplayRecorded + ChildAdmitted arrive separately.
+        let view1 = fx.history.view_at(&cut1, run).await.unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view1),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_op,
+                                display: ToolDisplay {
+                                    title: Some("Run cargo test".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(309),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(310),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Incremental Chat -> After follow from work1.end must re-summarize with the new title
+        // while keeping work.end.offset == 0 (UTF-8 byte offset invariant).
+        let cut2 = fx.history.capture().await.unwrap();
+        let chunks2 = chat_chunks(
+            &fx.history,
+            &cut2,
+            wire::Position::After {
+                cursor: work1.end.clone(),
+            },
+            Some(cut1.through_sequence),
+            &stop,
+        )
+        .await;
+        let work2 = chunks2
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Chat After must re-summarize WorkGroup on ChildDisplayRecorded/ChildAdmitted");
+        assert_eq!(work2.end.offset, 0);
+        let expected_child_id =
+            maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_op}"));
+        assert_eq!(
+            work2.last_tool_use_id.as_deref(),
+            Some(expected_child_id.as_str())
+        );
+        let last_call2 = work2.last_call.as_ref().expect("updated nested Shell call");
+        assert!(last_call2.dispatched);
+        assert_eq!(
+            last_call2.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Run cargo test"))
+        );
+
+        // Following again at the same cut (work_through == cut2) is idempotent and returns empty.
+        let chunks3 = chat_chunks(
+            &fx.history,
+            &cut2,
+            wire::Position::After {
+                cursor: work2.end.clone(),
+            },
+            Some(cut2.through_sequence),
+            &stop,
+        )
+        .await;
+        assert!(chunks3.is_empty());
+
+        // Also verify delivery::dispatched_tool uses the O(1) projected fast path at cut1 and
+        // stays cut-consistent via indexed tool_page when the Run advances past cut1.
+        let expected_dispatched = Some((
+            "exec".into(),
+            Some(maka_agent_facts::display::Text::plain("Run script")),
+        ));
+        assert_eq!(
+            delivery::dispatched_tool(&fx.history, &cut1, run, &exec_key)
+                .await
+                .unwrap(),
+            expected_dispatched
+        );
+        assert!(
+            fx.history
+                .projected_tool_at(&cut1, run, exec_key.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "run advanced past cut1 so projected_tool_at must fall back to tool_page"
+        );
+        assert_eq!(
+            delivery::dispatched_tool(&fx.history, &cut2, run, &exec_key)
+                .await
+                .unwrap(),
+            expected_dispatched
+        );
+        assert!(
+            fx.history
+                .projected_tool_at(&cut2, run, exec_key)
+                .await
+                .unwrap()
+                .is_some(),
+            "at latest cut2 projected_tool_at hits the O(1) fast path"
+        );
+
+        // Parallel non-tail update: child B prepared (no title) -> sibling A returns (taking
+        // work.end onto A's tool_result row) -> child B gets ChildDisplayRecorded + ChildAdmitted.
+        let child_b = uuid::Uuid::new_v4();
+        let view2 = fx.history.view_at(&cut2, run).await.unwrap();
+        let child_return = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: maka_agent_facts::cells::StoredCellReturn::Inline(
+                maka_agent_facts::cells::CellReturnedResult {
+                    output: maka_agent_facts::tool_output::ToolOutput::Text("ok".into()),
+                    projection: Some(maka_agent_facts::tool_output::DurableToolProjection::Text {
+                        text: "ok".into(),
+                    }),
+                    is_error: false,
+                },
+            ),
+        })
+        .unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view2),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_b,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(311),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::LocalChildReturned {
+                                cell,
+                                operation: child_op,
+                                result: child_return.reference().clone(),
+                                is_error: false,
+                                settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+                            },
+                        },
+                        UnixMillis(312),
+                    ),
+                ],
+                vec![child_return],
+            )
+            .await
+            .unwrap();
+
+        let cut3 = fx.history.capture().await.unwrap();
+        let chunks_before_b = chat_chunks(
+            &fx.history,
+            &cut3,
+            wire::Position::After {
+                cursor: work2.end.clone(),
+            },
+            Some(cut2.through_sequence),
+            &stop,
+        )
+        .await;
+        let work3 = chunks_before_b
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("WorkGroup after B prepared and A returned");
+        assert_eq!(work3.end.offset, 0);
+        let expected_child_b_id =
+            maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_b}"));
+        assert_eq!(
+            work3.last_tool_use_id.as_deref(),
+            Some(expected_child_b_id.as_str())
+        );
+        assert_eq!(work3.last_call.as_ref().unwrap().title, None);
+        assert!(!work3.last_call.as_ref().unwrap().dispatched);
+
+        // Now B receives display + admission while work3.end sits on A's tool_result row.
+        let view3 = fx.history.view_at(&cut3, run).await.unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view3),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_b,
+                                display: ToolDisplay {
+                                    title: Some("Build bundle".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(313),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_b,
+                            },
+                        },
+                        UnixMillis(314),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let cut4 = fx.history.capture().await.unwrap();
+        let chunks_after_b = chat_chunks(
+            &fx.history,
+            &cut4,
+            wire::Position::After {
+                cursor: work3.end.clone(),
+            },
+            Some(cut3.through_sequence),
+            &stop,
+        )
+        .await;
+        let work4 = chunks_after_b
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Chat After must re-summarize non-tail child B when work.end is A's result");
+        assert_eq!(work4.end.offset, 0);
+        assert_eq!(
+            work4.last_tool_use_id.as_deref(),
+            Some(expected_child_b_id.as_str())
+        );
+        let last_call4 = work4.last_call.as_ref().expect("updated child B call");
+        assert!(last_call4.dispatched);
+        assert!(last_call4.pending);
+        assert_eq!(
+            last_call4.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Build bundle"))
+        );
+
+        // Same-cut follow is idempotent and yields no duplicate chunk.
+        let chunks_idempotent = chat_chunks(
+            &fx.history,
+            &cut4,
+            wire::Position::After {
+                cursor: work4.end.clone(),
+            },
+            Some(cut4.through_sequence),
+            &stop,
+        )
+        .await;
+        assert!(chunks_idempotent.is_empty());
+    }
+
+    async fn history_page(
+        history: &SessionHistory,
+        position: P,
+        view: V,
+    ) -> (Option<Address>, Vec<wire::Chunk>) {
+        let cut = history.capture().await.unwrap();
+        history_page_at(history, &cut, position, view).await
+    }
+
+    async fn history_page_at(
+        history: &SessionHistory,
+        cut: &HistoryCut,
+        position: P,
+        view: V,
+    ) -> (Option<Address>, Vec<wire::Chunk>) {
+        let tree = SourceTree::live(history, cut).await.unwrap();
+        let wire::Page::Ready {
+            resolved_anchor,
+            chunks,
+            ..
+        } = Box::pin(tree_window(
+            &tree,
+            Some(cut.through_sequence),
+            position,
+            None,
+            None,
+            true,
+            view,
+            &CancellationToken::new(),
+        ))
+        .await
+        .unwrap();
+        (resolved_anchor, chunks)
+    }
+
+    #[tokio::test]
+    async fn cross_group_history_preserves_cursor_order_and_redirects_rows() {
+        assert_tool_result_history(false, false).await;
+        assert_tool_result_history(true, false).await;
+        assert_tool_result_history(true, true).await;
+        assert_tool_result_history(false, true).await;
+    }
+
+    async fn assert_tool_result_history(same_group: bool, split_call: bool) {
+        use maka_agent_facts::{
+            model::{ModelToolCall, ToolInput},
+            operation::{RecordedOperationReply, RecordedOperationResult},
+            tools::ToolSemantics,
+        };
+        use maka_plugin_core::operation::{
+            OperationCleanup, OperationOutcome, Receipt, RecoveryRef,
+        };
+        let mut fx = Fixture::open().await;
+        let (run, head) = fx.admit_run("dedup", None, None).await;
+        let claim = fx.store.claim(run).await.unwrap();
+        let (step, attempt) = (StepId::new(), ModelAttemptId::new());
+        let (surface, request) = fx.step_request(step, "m");
+        let dummy = fx.dummy.reference();
+        let digest = format!("sha256-{}", "a".repeat(64));
+        let reference: RecoveryRef = serde_json::from_value(json!({
+            "source": {"stateDomain":"a".repeat(64),"deployment":uuid::Uuid::from_u128(1),"revision":1},
+            "namespace":[uuid::Uuid::from_u128(2)], "export":"t", "method":"m",
+            "operation":uuid::Uuid::new_v4(), "fingerprint":digest, "recovery":"journal_v1",
+            "contract":{"name":"c","version":1,"transport":"local","digest":digest}
+        })).unwrap();
+
+        let tool = ToolKey {
+            attempt,
+            call: "c".into(),
+        };
+        let reply = RecordedOperationReply {
+            reference: reference.clone(),
+            receipt: Receipt::Recorded {
+                outcome: OperationOutcome::Returned {
+                    result: RecordedOperationResult::Success {
+                        value: json!("observed"),
+                    },
+                },
+                cleanup: OperationCleanup::Confirmed,
+            },
+        };
+        let model_text = |index, text_kind, text: &str| Fact::ModelObserved {
+            attempt,
+            index,
+            continuation: None,
+            part: ModelPart::Text {
+                text_kind,
+                text: text.into(),
+                provider_options: None,
+            },
+        };
+        let mut facts = vec![
+            Fact::StepPrepared {
+                step,
+                request: request.reference().clone(),
+                adjudications: vec![],
+            },
+            Fact::ModelAttemptPrepared { step, attempt },
+            Fact::ModelAttemptAdmitted {
+                attempt,
+                upstream: json!({}),
+            },
+            Fact::ModelObserved {
+                attempt,
+                index: 0,
+                continuation: None,
+                part: ModelPart::ToolCall {
+                    call: ModelToolCall {
+                        id: tool.call.clone(),
+                        name: "t".into(),
+                        input: ToolInput::Json(json!({})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                },
+            },
+            Fact::ToolDecided {
+                tool: tool.clone(),
+                decision: ToolDecision::Approved {
+                    input: dummy.clone(),
+                    resources: vec![],
+                    approval: None,
+                    display: ToolDisplay::default(),
+                    semantics: ToolSemantics::Parallel,
+                },
+            },
+            Fact::ToolAdmitted { tool: tool.clone() },
+            Fact::ToolOriginalBound {
+                tool: tool.clone(),
+                reference: reference.clone(),
+            },
+            Fact::OperationObserved {
+                tool: tool.clone(),
+                reply,
+            },
+        ];
+        if split_call {
+            facts.insert(
+                facts.len() - 1,
+                model_text(1, TextKind::Text, "before loser"),
+            );
+        }
+        let head = fx.append(&claim, head, facts, vec![surface, request]).await;
+        let page = |position| history_page(&fx.history, position, V::Text);
+        let (_, before) = page(P::Tail).await;
+        let loser = &before
+            .iter()
+            .find(|row| row.role == wire::Role::ToolResult)
+            .unwrap()
+            .position;
+        let returned = tool_return_blob("winner");
+        let mid_kind = if same_group {
+            TextKind::Thinking
+        } else {
+            TextKind::Text
+        };
+        let facts = vec![
+            model_text(1 + u64::from(split_call), mid_kind, "mid"),
+            Fact::HostToolResultRecorded {
+                tool,
+                result: returned.reference().clone(),
+                reference,
+                is_error: false,
+            },
+        ];
+        fx.append(&claim, head, facts, vec![returned]).await;
+        let (_, rows) = page(P::Start).await;
+        let winner = only_tool_result(&rows, "winner");
+        assert_ne!(&winner.position, loser);
+        let mid = &rows.iter().find(|row| row.text == "mid").unwrap().position;
+        let row_end = || P::RowEnd {
+            position: loser.clone(),
+            field: Body,
+        };
+        let call = &rows
+            .iter()
+            .find(|row| row.role == wire::Role::ToolCall)
+            .unwrap()
+            .position;
+        if split_call {
+            let (anchor, chunks) = history_page(&fx.history, row_end(), V::Chat).await;
+            assert!(anchor.is_none());
+            let work = chunks
+                .iter()
+                .filter_map(|row| row.work.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(work.len(), if same_group { 2 } else { 1 });
+            if same_group {
+                assert_eq!(work[1].tools, 0);
+                assert_eq!(work[1].end.position, winner.position);
+                assert_eq!(&work[1].last_thought.as_ref().unwrap().position, mid);
+            }
+            assert_eq!(work[0].tools, 1);
+            assert_eq!(&work[0].end.position, call);
+            return;
+        }
+        for view in [V::Text, V::Steps, V::Chat] {
+            let (anchor, chunks) = history_page(
+                &fx.history,
+                P::Row {
+                    position: loser.clone(),
+                    field: Body,
+                },
+                view,
+            )
+            .await;
+            assert_eq!(
+                anchor.as_ref(),
+                Some(if view == V::Text || same_group {
+                    &winner.position
+                } else {
+                    call
+                })
+            );
+            assert!(!chunks.is_empty());
+            let (anchor, chunks) = history_page(&fx.history, row_end(), view).await;
+            assert!(anchor.is_none());
+            assert!(!chunks.is_empty());
+            assert!(chunks.iter().all(|row| &row.position != loser
+                && row.position != winner.position
+                && &row.position != mid));
+            if view == V::Chat {
+                let work = chunks.iter().find_map(|row| row.work.as_ref()).unwrap();
+                assert_eq!(work.tools, 1);
+                assert_eq!(
+                    &work.end.position,
+                    if same_group { &winner.position } else { call }
+                );
+            } else {
+                assert!(chunks.iter().any(|row| &row.position == call));
+            }
+        }
+        let seq = |address: &Address| match address {
+            Address::Live { sequence, .. } => *sequence,
+            _ => panic!("expected live row"),
+        };
+        let cursor = wire::Cursor {
+            position: loser.clone(),
+            field: Body,
+            offset: 1,
+        };
+        let sequence = seq(loser);
+        for position in [
+            P::Event { sequence },
+            P::Before {
+                cursor: cursor.clone(),
+            },
+            P::After { cursor },
+        ] {
+            let after = matches!(position, P::After { .. });
+            let (anchor, rows) = page(position).await;
+            assert!(anchor.is_none());
+            assert!(!rows.is_empty());
+            assert_eq!(
+                rows.iter().any(|row| row.position == winner.position),
+                after
+            );
+            assert!(rows.iter().all(|row| if after {
+                seq(&row.position) > sequence
+            } else {
+                seq(&row.position) < sequence
+            }));
+        }
+        let cut = fx.history.capture().await.unwrap();
+        let context = readable_context_tail(
+            &fx.history,
+            &cut,
+            None,
+            64 * 1024,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .text;
+        assert_eq!(context.matches("[tool result]").count(), 1);
+        assert!(context.contains("winner"));
+        assert!(!context.contains("Receipt:") && !context.contains("journal_v1"));
+
+        let snap = fx.snapshot(cut).await;
+        let wire::Page::Ready { chunks, .. } =
+            snapshot_page(&snap, P::Start, false, V::Text, &CancellationToken::new())
+                .await
+                .unwrap();
+        only_tool_result(&chunks, "winner");
+    }
+
+    fn tool_return_blob(text: &str) -> ContentBlob {
+        ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: vec![],
+            body: json!({
+                "output":{"format":"text","value":text},
+                "projection":{"kind":"text","text":text},
+                "is_error":false,"loaded_tools":[]
+            }),
+        })
+        .unwrap()
+    }
+
+    fn only_tool_result<'a>(rows: &'a [wire::Chunk], expected: &str) -> &'a wire::Chunk {
+        let results: Vec<_> = rows
+            .iter()
+            .filter(|row| row.role == wire::Role::ToolResult)
+            .collect();
+        let [result] = results.try_into().expect("one tool result");
+        assert_eq!(result.text, expected);
+        result
+    }
+
+    async fn append_executor_outputs(
+        fx: &mut Fixture,
+        prompt: &str,
+        outputs: impl IntoIterator<Item = Value>,
+    ) -> (DriverClaim, Head, ExternalTaskId, u64) {
+        let selection = serde_json::from_value(json!({
+            "executor": "external", "settings": {"runtime":"antigravity"}
+        }))
+        .unwrap();
+        let (run, head) = fx.admit_run(prompt, None, Some(selection)).await;
+        let task = ExternalTaskId::new();
+        let descriptor = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external", "package_id": "maka.agent.agent", "entry_id": "external",
+                "activation": uuid::Uuid::new_v4().to_string()
+            },
+            "payload": {}
+        }))
+        .unwrap();
+        let mut facts = vec![
+            Fact::ExternalTaskPrepared {
+                task,
+                descriptor: descriptor.reference().clone(),
+                live_workspace: true,
+            },
+            Fact::ExternalTaskAdmitted { task },
+        ];
+        facts.extend(outputs.into_iter().enumerate().map(|(index, output)| {
+            Fact::ExternalTaskObserved {
+                task,
+                index: index as _,
+                output: serde_json::from_value(output).unwrap(),
+                model_time_ms: None,
+            }
+        }));
+        let claim = fx.store.claim(run).await.unwrap();
+        let index = (facts.len() - 2) as u64;
+        let head = fx.append(&claim, head, facts, vec![descriptor]).await;
+        (claim, head, task, index)
+    }
+
+    #[tokio::test]
+    async fn executor_history_uses_inclusive_input_for_cache_ratio() {
+        let mut fx = Fixture::open().await;
+        append_executor_outputs(
+            &mut fx,
+            "cache ratio",
+            [json!({"type": "turn_usage", "usage": {"tokens": {
+                "input_tokens": 80, "cache_read_tokens": 50, "cache_write_tokens": 20
+            }}})],
+        )
+        .await;
+        let (_, rows) = history_page(&fx.history, P::Start, V::Chat).await;
+        let timing = rows.iter().find_map(|row| row.timing.as_ref()).unwrap();
+        let cache = timing.prompt_cache.as_ref().unwrap();
+        assert_eq!((cache.read_tokens, cache.input_tokens), (50, 80));
+        assert_eq!(
+            timing.executor_usage.as_ref().unwrap().tokens.input_tokens,
+            Some(80)
+        );
+    }
+
+    #[tokio::test]
+    async fn executor_history_preserves_tool_results_across_pages_and_eviction() {
+        let mut fx = Fixture::open().await;
+        let start = |id: &str, name: &str| json!({"type":"tool_start","toolCallId":id,"name":name,"input":{}});
+        let progress =
+            |id: &str, text: &str| json!({"type":"tool_progress","toolCallId":id,"text":text});
+        let result =
+            |id: &str, text: &str| json!({"type":"tool_result","toolCallId":id,"text":text});
+        let filler = |i| start(&format!("filler-{i}"), "filler");
+        let outputs = ["first", "second"]
+            .into_iter()
+            .flat_map(|name| {
+                [
+                    start("reused", name),
+                    progress("reused", "progress"),
+                    result("reused", "return"),
+                ]
+            })
+            .chain([start("early", "early")])
+            .chain((0..512).map(filler))
+            .chain([result("early", "superseded"), result("early", "winner")])
+            .chain((512..552).map(filler))
+            .chain([start("shell", "shell")])
+            .chain((0..70).map(|i| progress("shell", &format!("chunk-{i} \n\""))))
+            .chain([result("shell", "final-output")]);
+        let (claim, head, task, index) =
+            append_executor_outputs(&mut fx, "executor-edges", outputs).await;
+        let cut1 = fx.history.capture().await.unwrap();
+        fx.append(
+            &claim,
+            head,
+            vec![Fact::ExternalTaskObserved {
+                task,
+                index,
+                output: serde_json::from_value(start("future", "future")).unwrap(),
+                model_time_ms: None,
+            }],
+            vec![],
+        )
+        .await;
+        let (_, latest) = history_page(&fx.history, P::Start, V::Chat).await;
+        let latest_work = latest.iter().find_map(|row| row.work.as_ref()).unwrap();
+        assert_eq!(latest_work.tools, 557);
+        assert_eq!(latest_work.last_call.as_ref().unwrap().name, "future");
+
+        let (_, chat) = history_page_at(&fx.history, &cut1, P::Start, V::Chat).await;
+        let work = chat.iter().find_map(|row| row.work.as_ref()).unwrap();
+        assert_eq!(work.tools, 552 + 4);
+        assert_eq!(work.last_call.as_ref().unwrap().name, "shell");
+
+        let (_, head) = history_page_at(&fx.history, &cut1, P::Start, V::Text).await;
+        let first = head
+            .iter()
+            .position(|row| row.role == wire::Role::ToolCall)
+            .unwrap();
+        let reused = &head[first..first + 6];
+        let reused_id = &reused[0].tool.as_ref().unwrap().tool_use_id;
+        assert!(
+            reused
+                .iter()
+                .all(|row| row.tool.as_ref().is_some_and(|tool| {
+                    &tool.tool_use_id == reused_id && (tool.call.is_none() || tool.result.is_none())
+                }))
+        );
+        assert_eq!(reused.iter().filter(|row| row.text == "return").count(), 2);
+        let (_, steps) = history_page_at(
+            &fx.history,
+            &cut1,
+            P::Row {
+                position: reused[0].position.clone(),
+                field: Body,
+            },
+            V::Steps,
+        )
+        .await;
+        assert!(steps.len() >= 6);
+        for (step, raw) in steps[..6].iter().zip(reused) {
+            assert_eq!((&step.position, &step.tool), (&raw.position, &raw.tool));
+        }
+
+        let (_, live_tail) = history_page_at(&fx.history, &cut1, P::Tail, V::Text).await;
+        let snapshot = fx.snapshot(cut1).await;
+        let stop = CancellationToken::new();
+        let wire::Page::Ready {
+            chunks: snapshot_tail,
+            ..
+        } = snapshot_page(&snapshot, P::Tail, false, V::Text, &stop)
+            .await
+            .unwrap();
+        for tail in [live_tail, snapshot_tail] {
+            let row = tail.last().unwrap();
+            let tool = row.tool.as_ref().unwrap();
+            assert_eq!(row.text, "final-output");
+            assert_eq!(tool.call.as_ref().unwrap().name, "shell");
+            assert_eq!(tool.result.as_ref().unwrap().position, row.position);
+        }
+
+        let mut early_results = Vec::new();
+        let mut progress_count = 0;
+        stream_snapshot_text_chunks::<String>(&snapshot, false, &stop, async |chunk| {
+            if matches!(chunk.text.as_str(), "superseded" | "winner") {
+                early_results.push(chunk);
+            } else if chunk.text.starts_with("chunk-") {
+                progress_count += 1;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let winner = only_tool_result(&early_results, "winner");
+        assert_eq!(progress_count, 70);
+        let anchor = P::RowEnd {
+            position: winner.position.clone(),
+            field: Body,
+        };
+        let wire::Page::Ready { chunks, .. } =
+            snapshot_page(&snapshot, anchor, false, V::Text, &stop)
+                .await
+                .unwrap();
+        only_tool_result(&chunks, "winner");
+    }
+
+    #[test]
+    fn run_recovery_transitions_cover_fallback_reinterrupt_output_and_stop() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            durable::{
+                AttemptRecovery as Rec, Fact::*, RecordedFact, RunSpec, SCHEMA_VERSION,
+                StopRequester,
+            },
+            model::{
+                ModelPart, TextKind,
+                retry_transport::RetryTransportPhase::{Fallback, Primary},
+            },
+        };
+        use maka_plugin_core::operation::OperationCleanup::Confirmed;
+
+        struct H(maka_agent_state::fold::RunView, i64, StepId);
+        impl H {
+            fn put(&mut self, fact: Fact) {
+                self.1 += 1;
+                let next_t = match &fact {
+                    RetryCharged { due_at, .. } => due_at.0,
+                    _ => self.1,
+                };
+                let (run, rev, at) = (self.0.run, self.0.revision + 1, UnixMillis(self.1));
+                self.0
+                    .apply(&RecordedFact {
+                        schema_version: SCHEMA_VERSION,
+                        id: FactId::new(),
+                        run,
+                        revision: rev,
+                        at,
+                        fact,
+                    })
+                    .unwrap();
+                self.1 = self.1.max(next_t);
+            }
+            fn admit(&mut self) -> ModelAttemptId {
+                let a = ModelAttemptId::new();
+                self.put(ModelAttemptPrepared {
+                    attempt: a,
+                    step: self.2,
+                });
+                self.put(ModelAttemptAdmitted {
+                    attempt: a,
+                    upstream: serde_json::json!({}),
+                });
+                a
+            }
+            fn end(&mut self, a: ModelAttemptId, end: Fact) {
+                self.put(end);
+                self.put(AttemptRecoveryRecorded {
+                    attempt: a,
+                    recovery: Rec::FrozenRetrySafe { not_before: None },
+                });
+                self.put(ModelCleanupObserved {
+                    attempt: a,
+                    cleanup: Confirmed,
+                });
+            }
+        }
+
+        let src = maka_agent_state::ContentBlob::new(Vec::new())
+            .reference()
+            .clone();
+        let (d, n, b, j) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            serde_json::to_string(&src).unwrap(),
+        );
+        let spec: RunSpec = serde_json::from_str(&format!(
+            r#"{{"schemaVersion":{SCHEMA_VERSION},"sessionId":"rec","owner":{{"deployment":"{d}","namespace":["{n}"]}},"turnId":"t","origin":{{"kind":"local"}},"trigger":{{"kind":"message","message_id":"m"}},"workspace":"/","permissionBasis":{{"boundaryRevision":0,"binding":{{"id":"{b}","permissionEpoch":0}}}},"permissionCeiling":{{"sandbox":{{"kind":"disabled"}},"approval":{{"kind":"never"}}}},"backend":{{"kind":"model","binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"descriptor":{j}}},"collaboration":"agent","language":"en","toolDiscovery":false,"systemPrompt":{j},"toolSelection":{j},"input":{j},"budget":{{"retries":9}}}}"#,
+        )).unwrap();
+        let mut h = H(
+            maka_agent_state::fold::RunView::admitted(RunId::new(), spec).unwrap(),
+            1,
+            StepId::new(),
+        );
+        h.put(RunAdmitted { spec: src.clone() });
+        h.put(StepPrepared {
+            step: h.2,
+            request: src.clone(),
+            adjudications: vec![],
+        });
+
+        let a0 = h.admit();
+        h.end(
+            a0,
+            ModelClosed {
+                attempt: a0,
+                outcome: Outcome::Error,
+                diagnostic: Some("429".into()),
+                usage: Default::default(),
+                protocol: serde_json::json!({}),
+            },
+        );
+        h.put(RetryCharged {
+            attempt: a0,
+            phase: Primary,
+            due_at: UnixMillis(100),
+            diagnostic: "429".into(),
+        });
+        assert_eq!(run_recovery(&h.0), None);
+
+        let a1 = h.admit();
+        h.put(ModelSourceFailureCaptured {
+            attempt: a1,
+            failure: src.clone(),
+        });
+        h.end(
+            a1,
+            ModelInterrupted {
+                attempt: a1,
+                diagnostic: "ws".into(),
+            },
+        );
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::Interrupted));
+
+        h.put(ModelTransportSelected {
+            attempt: a1,
+            phase: Fallback,
+        });
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::TransportFallback));
+        h.put(RetryCharged {
+            attempt: a1,
+            phase: Fallback,
+            due_at: UnixMillis(200),
+            diagnostic: "fb".into(),
+        });
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::TransportFallback));
+
+        let a2 = h.admit();
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::TransportFallback));
+        h.put(ModelSourceFailureCaptured {
+            attempt: a2,
+            failure: src,
+        });
+        h.end(
+            a2,
+            ModelInterrupted {
+                attempt: a2,
+                diagnostic: "http".into(),
+            },
+        );
+        h.put(RetryCharged {
+            attempt: a2,
+            phase: Fallback,
+            due_at: UnixMillis(300),
+            diagnostic: "http".into(),
+        });
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::Interrupted));
+
+        let a3 = h.admit();
+        let part = ModelPart::Text {
+            text_kind: TextKind::Text,
+            text: "ok".into(),
+            provider_options: None,
+        };
+        h.put(ModelObserved {
+            attempt: a3,
+            index: 0,
+            part,
+            continuation: None,
+        });
+        assert_eq!(run_recovery(&h.0), None);
+
+        h.put(StopRequested {
+            diagnostic: "u".into(),
+            requester: StopRequester::User,
+        });
+        assert_eq!(run_recovery(&h.0), None);
+    }
+
+    #[tokio::test]
+    async fn bot_chat_folds_many_internal_steps_preserves_metadata_and_navigates_anchors() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            durable::{Fact, ModelAttemptId, StepId, Terminal, ToolDecision, ToolDisplay, ToolKey},
+            message::MessageOrigin,
+            model::{ModelPart, ModelToolCall, ModelUsage, TextKind, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+
+        async fn append_bot_turn(
+            fx: &mut Fixture,
+            prompt: &str,
+            origin: Option<MessageOrigin>,
+            tool_count: usize,
+            include_sleep: bool,
+            final_text: Option<&str>,
+        ) -> String {
+            let turn_ts = fx.ts;
+            let (run, head) = fx.admit_run(prompt, origin, None).await;
+            let turn_id = format!("turn-{turn_ts}");
+            let step = StepId::new();
+            let attempt = ModelAttemptId::new();
+            let (surface, req) = fx.step_request(step, "test");
+            let mut changes = vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req.reference().clone(),
+                        adjudications: Vec::new(),
+                    },
+                    UnixMillis(fx.ts),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared { attempt, step },
+                    UnixMillis(fx.ts + 1),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: serde_json::json!({}),
+                    },
+                    UnixMillis(fx.ts + 2),
+                ),
+            ];
+            let mut ts = fx.ts + 3;
+            let mut part_idx = 0u64;
+            let total_tools = tool_count + usize::from(include_sleep);
+            let mut keys = Vec::with_capacity(total_tools);
+            for i in 0..total_tools {
+                let is_sleep = include_sleep && i == tool_count;
+                let name = if is_sleep { "sleep" } else { "Read" };
+                let key = ToolKey {
+                    attempt,
+                    call: format!("call-{run}-{i}"),
+                };
+                changes.push(Change::new(
+                    Fact::ModelObserved {
+                        attempt,
+                        index: part_idx,
+                        continuation: None,
+                        part: ModelPart::ToolCall {
+                            call: ModelToolCall {
+                                id: key.call.clone(),
+                                name: name.into(),
+                                input: ToolInput::Json(serde_json::json!({ "i": i })),
+                                provider_options: None,
+                                provider_executed: false,
+                            },
+                        },
+                    },
+                    UnixMillis(ts),
+                ));
+                part_idx += 1;
+                ts += 1;
+                keys.push((key, name));
+            }
+            if let Some(body) = final_text {
+                changes.push(Change::new(
+                    Fact::ModelObserved {
+                        attempt,
+                        index: part_idx,
+                        continuation: None,
+                        part: ModelPart::Text {
+                            text_kind: TextKind::Text,
+                            text: body.into(),
+                            provider_options: None,
+                        },
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+            }
+            changes.push(Change::new(
+                Fact::ModelClosed {
+                    attempt,
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    usage: ModelUsage::default(),
+                    protocol: serde_json::json!({ "finishReason": "stop" }),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt,
+                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            let mut blobs = vec![surface, req];
+            let digest = format!("sha256-{}", "a".repeat(64));
+            for (key, name) in keys {
+                let reference: maka_plugin_core::operation::RecoveryRef =
+                    serde_json::from_value(serde_json::json!({
+                        "source": {
+                            "stateDomain": "a".repeat(64),
+                            "deployment": uuid::Uuid::from_u128(1),
+                            "revision": 1
+                        },
+                        "namespace": [uuid::Uuid::from_u128(2)],
+                        "export": "t",
+                        "method": name,
+                        "operation": uuid::Uuid::new_v4(),
+                        "fingerprint": digest,
+                        "recovery": "journal_v1",
+                        "contract": {
+                            "name": "c",
+                            "version": 1,
+                            "transport": "local",
+                            "digest": digest
+                        }
+                    }))
+                    .unwrap();
+                let reply = maka_agent_facts::operation::RecordedOperationReply {
+                    reference: reference.clone(),
+                    receipt: maka_plugin_core::operation::Receipt::Recorded {
+                        outcome: maka_plugin_core::operation::OperationOutcome::Returned {
+                            result: maka_agent_facts::operation::RecordedOperationResult::Success {
+                                value: serde_json::json!("ok"),
+                            },
+                        },
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                };
+                let accepted = ContentBlob::json(
+                    &maka_agent_facts::tool_output::AcceptedToolResult::ObservedOperation {
+                        reply: reply.clone(),
+                    },
+                )
+                .unwrap();
+                let accepted_ref = accepted.reference().clone();
+                blobs.push(accepted);
+                changes.push(Change::new(
+                    Fact::ToolDecided {
+                        tool: key.clone(),
+                        decision: ToolDecision::Approved {
+                            input: fx.dummy.reference().clone(),
+                            resources: Vec::new(),
+                            approval: None,
+                            display: ToolDisplay {
+                                title: Some(name.into()),
+                                presentation: None,
+                            },
+                            semantics: ToolSemantics::Parallel,
+                        },
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+                changes.push(Change::new(
+                    Fact::ToolAdmitted { tool: key.clone() },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+                changes.push(Change::new(
+                    Fact::ToolOriginalBound {
+                        tool: key.clone(),
+                        reference,
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+                changes.push(Change::new(
+                    Fact::OperationObserved {
+                        tool: key.clone(),
+                        reply,
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+                changes.push(Change::new(
+                    Fact::ToolResultAccepted {
+                        tool: key,
+                        result: accepted_ref,
+                        outcome: maka_agent_facts::durable::AcceptedResult::Succeeded,
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+            }
+            changes.push(Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(ts),
+            ));
+            fx.ts = ts + 10;
+            let claim = fx.store.claim(run).await.unwrap();
+            fx.store.append(&claim, head, changes, blobs).await.unwrap();
+            turn_id
+        }
+
+        let t1 =
+            append_bot_turn(&mut fx, "human turn 1", None, 28, false, Some("internal 1")).await;
+        let t2 = append_bot_turn(
+            &mut fx,
+            "worker report 1",
+            Some(MessageOrigin::BotWorker {
+                session_id: "worker-1".into(),
+            }),
+            28,
+            true,
+            Some("internal 2"),
+        )
+        .await;
+        let t3 = append_bot_turn(
+            &mut fx,
+            "worker quiet completion",
+            Some(MessageOrigin::SessionCompletion {
+                session_id: "worker-2".into(),
+                message_id: "m-w2".into(),
+            }),
+            28,
+            true,
+            None,
+        )
+        .await;
+        let t4 =
+            append_bot_turn(&mut fx, "human turn 4", None, 28, false, Some("internal 4")).await;
+
+        let cut = fx.history.capture().await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+
+        let wire::Page::Ready {
+            chunks: chat_chunks,
+            before: chat_before,
+            after: chat_after,
+            ..
+        } = Box::pin(tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            chat_before, None,
+            "all 4 folded turns fit in a single Chat page"
+        );
+        assert_eq!(chat_after, None);
+        let chat_turns: Vec<&str> = chat_chunks
+            .iter()
+            .filter_map(|c| c.turn_id.as_deref())
+            .collect();
+        for expected in [&t1, &t2, &t3, &t4] {
+            assert!(
+                chat_turns.contains(&expected.as_str()),
+                "Chat Tail page must include turn {expected}, got {chat_turns:?}"
+            );
+        }
+        let t2_chunk = chat_chunks
+            .iter()
+            .find(|c| c.turn_id.as_deref() == Some(t2.as_str()))
+            .expect("t2 folded chunk");
+        let t2_folded = t2_chunk
+            .folded_work
+            .as_ref()
+            .expect("t2 completed turn must carry folded_work");
+        assert!(t2_folded.slept, "folded_work must preserve sleep call");
+        assert_eq!(t2_folded.reported_worker.as_deref(), Some("worker-1"));
+
+        let t3_chunk = chat_chunks
+            .iter()
+            .find(|c| c.turn_id.as_deref() == Some(t3.as_str()))
+            .expect("t3 workgroup chunk");
+        let t3_work = t3_chunk
+            .work
+            .as_ref()
+            .expect("t3 tool-only turn must fold into a WorkGroup");
+        assert!(t3_work.slept, "WorkGroup must preserve sleep call");
+        assert_eq!(t3_work.reported_worker.as_deref(), Some("worker-2"));
+
+        let wire::Page::Ready {
+            chunks: raw_chunks,
+            before: raw_before,
+            ..
+        } = Box::pin(tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Conversation,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::All,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(raw_chunks.len(), 8);
+        assert!(raw_before.is_some());
+        assert!(
+            raw_chunks
+                .iter()
+                .all(|c| c.turn_id.as_deref() == Some(t4.as_str())),
+            "raw Conversation view still paginates individual rows"
+        );
+
+        let landmarks = tree
+            .landmarks(64, &[t2.as_str()], stop.clone())
+            .await
+            .unwrap();
+        let human_lmk = landmarks
+            .iter()
+            .find(|m| m.turn_id.as_deref() == Some(t1.as_str()))
+            .expect("human landmark");
+        let bot_lmk = landmarks
+            .iter()
+            .find(|m| m.turn_id.as_deref() == Some(t2.as_str()))
+            .expect("bot worker landmark");
+
+        let wire::Page::Ready {
+            chunks: human_jump, ..
+        } = Box::pin(tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Row {
+                position: human_lmk.position.clone(),
+                field: wire::HistoryField::Body,
+            },
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            human_jump.first().and_then(|c| c.turn_id.as_deref()),
+            Some(t1.as_str())
+        );
+
+        let wire::Page::Ready {
+            chunks: bot_jump,
+            before: bot_jump_before,
+            ..
+        } = Box::pin(tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Row {
+                position: bot_lmk.position.clone(),
+                field: wire::HistoryField::Body,
+            },
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            bot_jump.first().and_then(|c| c.turn_id.as_deref()),
+            Some(t2.as_str())
+        );
+        let before_cursor = bot_jump_before.expect("t2 has earlier turn t1");
+
+        let wire::Page::Ready {
+            chunks: prev_page,
+            before: prev_before,
+            after: prev_after,
+            ..
+        } = Box::pin(tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Before {
+                cursor: before_cursor,
+            },
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(prev_before, None);
+        assert!(prev_after.is_some());
+        assert!(
+            prev_page
+                .iter()
+                .all(|c| c.turn_id.as_deref() == Some(t1.as_str())),
+            "paging before t2 must step cleanly onto t1 without duplicating t2"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_chat_b1_b4_zero_blob_tool_only_sleep_legacy_null_and_multi_worker_attachments() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            durable::{
+                AcceptedResult, Fact, ModelAttemptId, StepId, Terminal, ToolDecision, ToolDisplay,
+                ToolKey,
+            },
+            message::MessageOrigin,
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, session_history::source_tree::SourceTree};
+
+        let fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+
+        // Single tool-only completed Bot turn (no final assistant text) with:
+        // - First worker report from "s_z_first" referencing attachment:img_z and attachment:img_shared
+        // - Second steered worker report from "s_a_second" (lexicographically smaller!) referencing
+        //   maka://runtime/attachments/img_a and attachment:img_shared
+        // - 28 regular Read tools + trailing sleep tool (FinishTurn)
+        let first_content =
+            MessageInput::from("Worker Z done: see attachment:img_z and attachment:img_shared");
+        let first_msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: "msg-worker-z".into(),
+                content: first_content.clone(),
+                submitted_content_digest: ContentBlob::json(&first_content)
+                    .unwrap()
+                    .reference()
+                    .digest
+                    .clone(),
+                origin: Some(MessageOrigin::BotWorker {
+                    session_id: "s_z_first".into(),
+                }),
+            },
+            unprepared_content: first_content.clone(),
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::TurnStarted,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let second_content = MessageInput::from(
+            "Worker A done: see maka://runtime/attachments/img_a and attachment:img_shared",
+        );
+        let second_msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: "msg-worker-a".into(),
+                content: second_content.clone(),
+                submitted_content_digest: ContentBlob::json(&second_content)
+                    .unwrap()
+                    .reference()
+                    .digest
+                    .clone(),
+                origin: Some(MessageOrigin::SessionCompletion {
+                    session_id: "s_a_second".into(),
+                    message_id: "m-a".into(),
+                }),
+            },
+            unprepared_content: second_content,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input_blob = ContentBlob::json(&RunInput::Message {
+            content: first_content,
+            request_fingerprint: None,
+            source_messages: vec![first_msg, second_msg],
+        })
+        .unwrap();
+        let dummy_ref = fx.dummy.reference().clone();
+        let run = RunId::new();
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: fx.session.clone(),
+            owner: fx.owner.clone(),
+            turn_id: "turn-multi-worker".into(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: "msg-worker-z".into(),
+            },
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: uuid::Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            host_capabilities: Default::default(),
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Model {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: "c1".into(),
+                    connection_slug: "test".into(),
+                    model: "test".into(),
+                },
+                descriptor: dummy_ref.clone(),
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: dummy_ref.clone(),
+            tool_selection: dummy_ref,
+            input: input_blob.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 2,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let head = fx
+            .store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(fx.ts),
+                vec![fx.dummy.clone(), input_blob],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let (surface, req) = fx.step_request(step, "test");
+        let mut blobs = vec![surface, req];
+        let mut ts = fx.ts + 1;
+        let mut changes = vec![
+            Change::new(
+                Fact::StepPrepared {
+                    step,
+                    request: blobs[1].reference().clone(),
+                    adjudications: Vec::new(),
+                },
+                UnixMillis(ts + 1),
+            ),
+            Change::new(
+                Fact::ModelAttemptPrepared { attempt, step },
+                UnixMillis(ts + 2),
+            ),
+            Change::new(
+                Fact::ModelAttemptAdmitted {
+                    attempt,
+                    upstream: serde_json::json!({}),
+                },
+                UnixMillis(ts + 3),
+            ),
+        ];
+        ts += 4;
+        let mut keys = Vec::new();
+        for i in 0..29usize {
+            let name = if i == 28 { "sleep" } else { "Read" };
+            let key = ToolKey {
+                attempt,
+                call: format!("call-{i}"),
+            };
+            changes.push(Change::new(
+                Fact::ModelObserved {
+                    attempt,
+                    index: i as u64,
+                    continuation: None,
+                    part: ModelPart::ToolCall {
+                        call: ModelToolCall {
+                            id: key.call.clone(),
+                            name: name.into(),
+                            input: ToolInput::Json(serde_json::json!({ "i": i })),
+                            provider_options: None,
+                            provider_executed: false,
+                        },
+                    },
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            keys.push((key, name));
+        }
+        changes.push(Change::new(
+            Fact::ModelClosed {
+                attempt,
+                outcome: Outcome::Success,
+                diagnostic: None,
+                usage: ModelUsage::default(),
+                protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+            },
+            UnixMillis(ts),
+        ));
+        ts += 1;
+        changes.push(Change::new(
+            Fact::ModelCleanupObserved {
+                attempt,
+                cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+            },
+            UnixMillis(ts),
+        ));
+        ts += 1;
+        let digest = format!("sha256-{}", "a".repeat(64));
+        for (key, name) in keys {
+            let reference: maka_plugin_core::operation::RecoveryRef =
+                serde_json::from_value(serde_json::json!({
+                    "source": {
+                        "stateDomain": "a".repeat(64),
+                        "deployment": uuid::Uuid::from_u128(1),
+                        "revision": 1
+                    },
+                    "namespace": [uuid::Uuid::from_u128(2)],
+                    "export": "t",
+                    "method": name,
+                    "operation": uuid::Uuid::new_v4(),
+                    "fingerprint": digest,
+                    "recovery": "journal_v1",
+                    "contract": {
+                        "name": "c",
+                        "version": 1,
+                        "transport": "local",
+                        "digest": digest
+                    }
+                }))
+                .unwrap();
+            let reply = maka_agent_facts::operation::RecordedOperationReply {
+                reference: reference.clone(),
+                receipt: maka_plugin_core::operation::Receipt::Recorded {
+                    outcome: maka_plugin_core::operation::OperationOutcome::Returned {
+                        result: maka_agent_facts::operation::RecordedOperationResult::Success {
+                            value: serde_json::json!("ok"),
+                        },
+                    },
+                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                },
+            };
+            let accepted = ContentBlob::json(
+                &maka_agent_facts::tool_output::AcceptedToolResult::ObservedOperation {
+                    reply: reply.clone(),
+                },
+            )
+            .unwrap();
+            let accepted_ref = accepted.reference().clone();
+            blobs.push(accepted);
+            changes.push(Change::new(
+                Fact::ToolDecided {
+                    tool: key.clone(),
+                    decision: ToolDecision::Approved {
+                        input: fx.dummy.reference().clone(),
+                        resources: Vec::new(),
+                        approval: None,
+                        display: ToolDisplay {
+                            title: Some(name.into()),
+                            presentation: None,
+                        },
+                        semantics: ToolSemantics::Parallel,
+                    },
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ToolAdmitted { tool: key.clone() },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ToolOriginalBound {
+                    tool: key.clone(),
+                    reference,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::OperationObserved {
+                    tool: key.clone(),
+                    reply,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ToolResultAccepted {
+                    tool: key,
+                    result: accepted_ref,
+                    outcome: AcceptedResult::Succeeded,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+        }
+        changes.push(Change::new(
+            Fact::RunTerminated {
+                terminal: Terminal::Completed,
+                diagnostic: None,
+            },
+            UnixMillis(ts),
+        ));
+        let claim = fx.store.claim(run).await.unwrap();
+        fx.store.append(&claim, head, changes, blobs).await.unwrap();
+
+        let cut = fx.history.capture().await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+
+        // B1 + B2 + B3 + B4 on indexed tool_name rows: ZERO canonical item BLOBs loaded.
+        let mut cache = source::Cache::default();
+        cache.chat = true;
+        cache.bot_history = true;
+        let window_rows = source::window(
+            &tree,
+            None,
+            true,
+            true,
+            9,
+            &mut cache,
+            None,
+            source::Shape::Groups { cursor: false },
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cache.loaded_canonical_items, 0,
+            "completed tool-only Bot turn must fold via index metadata without loading tool BLOBs"
+        );
+        assert_eq!(window_rows.len(), 1);
+        let source::WindowRow::Work(chunk) = &window_rows[0] else {
+            panic!("expected synthesized WorkGroup chunk");
+        };
+        let work = chunk.work.as_ref().expect("WorkGroup payload");
+        assert!(work.slept, "B1: indexed tool_name must detect sleep");
+        assert_eq!(work.tools, 29);
+        assert_eq!(
+            work.reported_worker.as_deref(),
+            Some("s_z_first"),
+            "B3: reportedWorker must pick the earliest report in (sequence, ordinal) order, not lexicographic min"
+        );
+        let pairs: Vec<(&str, &str)> = work
+            .reported_attachments
+            .iter()
+            .map(|a| (a.attachment_id.as_str(), a.session_id.as_str()))
+            .collect();
+        assert!(pairs.contains(&("img_z", "s_z_first")));
+        assert!(pairs.contains(&("img_a", "s_a_second")));
+        assert!(pairs.contains(&("img_shared", "s_z_first")));
+        assert!(pairs.contains(&("img_shared", "s_a_second")));
+
+        // B1 legacy DB fallback: clear tool_name to NULL and verify last-tool_start check still detects sleep.
+        #[derive(Clone)]
+        struct ClearToolNames;
+        impl maka_event_log::writeback::Statement for ClearToolNames {
+            type Value = ();
+            type Output = ();
+            fn execute(
+                &self,
+                db: &rusqlite::Connection,
+            ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError>
+            {
+                db.execute("UPDATE agent_session_history SET tool_name = NULL", [])?;
+                Ok(maka_event_log::writeback::Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Default::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+                false
+            }
+        }
+        fx._root
+            .data_writer()
+            .unwrap()
+            .write(ClearToolNames)
+            .await
+            .unwrap();
+        let mut legacy_cache = source::Cache::default();
+        legacy_cache.chat = true;
+        legacy_cache.bot_history = true;
+        let legacy_rows = source::window(
+            &tree,
+            None,
+            true,
+            true,
+            9,
+            &mut legacy_cache,
+            None,
+            source::Shape::Groups { cursor: false },
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy_cache.loaded_canonical_items, 0);
+        let source::WindowRow::Work(legacy_chunk) = &legacy_rows[0] else {
+            panic!("expected synthesized WorkGroup chunk on legacy NULL tool_name");
+        };
+        assert!(
+            legacy_chunk.work.as_ref().unwrap().slept,
+            "B1: legacy NULL tool_name must still detect trailing FinishTurn sleep"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_chat_r3_cell_children_commentary_sleep_and_thinking_anchor() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            cells::{CellEvent, CellId, CellOwner},
+            durable::{
+                AcceptedResult, AgentStepLink, Fact, ModelAttemptId, StepId, Terminal,
+                ToolDecision, ToolDisplay, ToolKey,
+            },
+            message::MessageOrigin,
+            model::{ModelPart, ModelToolCall, ModelUsage, TextKind, ToolInput},
+            tool_call::ToolSettlement,
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, ContentBlob, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let dummy_ref = fx.dummy.reference().clone();
+
+        let push_local_tool = |changes: &mut Vec<Change>,
+                               blobs: &mut Vec<ContentBlob>,
+                               ts: &mut i64,
+                               attempt: ModelAttemptId,
+                               idx: &mut u64,
+                               call_id: &str,
+                               name: &str| {
+            let key = ToolKey {
+                attempt,
+                call: call_id.to_owned(),
+            };
+            changes.push(Change::new(
+                Fact::ModelObserved {
+                    attempt,
+                    index: *idx,
+                    part: ModelPart::ToolCall {
+                        call: ModelToolCall {
+                            id: call_id.to_owned(),
+                            name: name.to_owned(),
+                            input: ToolInput::Json(serde_json::json!({})),
+                            provider_options: None,
+                            provider_executed: false,
+                        },
+                    },
+                    continuation: None,
+                },
+                UnixMillis(*ts),
+            ));
+            *idx += 1;
+            *ts += 1;
+            let out_blob = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+                schema_version: SCHEMA_VERSION,
+                artifacts: Vec::new(),
+                body: maka_agent_facts::tool_output::StoredToolResult::from_local(
+                    maka_agent_facts::tool_output::ToolOutput::Text("ok".into()),
+                    None,
+                    maka_agent_facts::tool_output::DurableToolProjection::Text {
+                        text: "ok".into(),
+                    },
+                    false,
+                    Default::default(),
+                    None,
+                ),
+            })
+            .unwrap();
+            let out_ref = out_blob.reference().clone();
+            blobs.push(out_blob);
+            let accepted =
+                ContentBlob::json(&maka_agent_facts::tool_output::AcceptedToolResult::Local {
+                    result: out_ref.clone(),
+                })
+                .unwrap();
+            let accepted_ref = accepted.reference().clone();
+            blobs.push(accepted);
+            changes.push(Change::new(
+                Fact::ToolDecided {
+                    tool: key.clone(),
+                    decision: ToolDecision::Approved {
+                        input: dummy_ref.clone(),
+                        resources: Vec::new(),
+                        approval: None,
+                        display: ToolDisplay {
+                            title: Some(name.into()),
+                            presentation: None,
+                        },
+                        semantics: ToolSemantics::Parallel,
+                    },
+                },
+                UnixMillis(*ts),
+            ));
+            *ts += 1;
+            changes.push(Change::new(
+                Fact::ToolAdmitted { tool: key.clone() },
+                UnixMillis(*ts),
+            ));
+            *ts += 1;
+            changes.push(Change::new(
+                Fact::LocalToolReturned {
+                    tool: key.clone(),
+                    result: out_ref,
+                    is_error: false,
+                    settlement: ToolSettlement::Returned,
+                    cell_observation: None,
+                },
+                UnixMillis(*ts),
+            ));
+            *ts += 1;
+            changes.push(Change::new(
+                Fact::ToolResultAccepted {
+                    tool: key,
+                    result: accepted_ref,
+                    outcome: AcceptedResult::Succeeded,
+                },
+                UnixMillis(*ts),
+            ));
+            *ts += 1;
+        };
+
+        // Turn 1 (R3-2): Completed Bot turn with Code Mode Cell child calls + trailing sleep.
+        let cell_turn = format!("turn-{}", fx.ts);
+        {
+            let (run, head) = fx
+                .admit_run(
+                    "worker wakeup",
+                    Some(MessageOrigin::BotWorker {
+                        session_id: "s_cell_worker".into(),
+                    }),
+                    None,
+                )
+                .await;
+            let step = StepId::new();
+            let attempt = ModelAttemptId::new();
+            let (surface, req) = fx.step_request(step, "cell");
+            let req_ref = req.reference().clone();
+            let mut blobs = vec![surface, req];
+            let mut ts = fx.ts + 1;
+            let mut changes = vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req_ref,
+                        adjudications: Vec::new(),
+                    },
+                    UnixMillis(ts),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared { attempt, step },
+                    UnixMillis(ts + 1),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: serde_json::json!({}),
+                    },
+                    UnixMillis(ts + 2),
+                ),
+            ];
+            ts += 3;
+            let exec_key = ToolKey {
+                attempt,
+                call: "call_exec".into(),
+            };
+            changes.push(Change::new(
+                Fact::ModelObserved {
+                    attempt,
+                    index: 0,
+                    part: ModelPart::ToolCall {
+                        call: ModelToolCall {
+                            id: exec_key.call.clone(),
+                            name: "exec".into(),
+                            input: ToolInput::Json(serde_json::json!({})),
+                            provider_options: None,
+                            provider_executed: false,
+                        },
+                    },
+                    continuation: None,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelClosed {
+                    attempt,
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    usage: ModelUsage::default(),
+                    protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt,
+                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ToolDecided {
+                    tool: exec_key.clone(),
+                    decision: ToolDecision::Approved {
+                        input: fx.dummy.reference().clone(),
+                        resources: Vec::new(),
+                        approval: None,
+                        display: ToolDisplay {
+                            title: Some("exec".into()),
+                            presentation: None,
+                        },
+                        semantics: ToolSemantics::Parallel,
+                    },
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ToolAdmitted {
+                    tool: exec_key.clone(),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            let link = AgentStepLink { run, step, attempt };
+            let cell = CellId::for_agent(link, &exec_key.call);
+            changes.push(Change {
+                id: cell.started_fact_id(),
+                at: UnixMillis(ts),
+                fact: Fact::Cell {
+                    event: CellEvent::Started {
+                        cell,
+                        owner: CellOwner::Agent {
+                            link,
+                            call: exec_key.call.clone(),
+                        },
+                        source: fx.dummy.reference().clone(),
+                    },
+                },
+            });
+            ts += 1;
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::VmBound {
+                        cell,
+                        binding: maka_agent_facts::cells::CellVmBinding {
+                            runtime: "v8".into(),
+                            version: 1,
+                            descriptor: dummy_ref.clone(),
+                        },
+                    },
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            for i in 0..6 {
+                let child_op = uuid::Uuid::new_v4();
+                let text = format!("child-ok-{i} {}", "x".repeat(512));
+                let child_res = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+                    schema_version: SCHEMA_VERSION,
+                    artifacts: Vec::new(),
+                    body: maka_agent_facts::cells::StoredCellReturn::Inline(
+                        maka_agent_facts::cells::CellReturnedResult {
+                            output: maka_agent_facts::tool_output::ToolOutput::Text(text.clone()),
+                            projection: Some(
+                                maka_agent_facts::tool_output::DurableToolProjection::Text { text },
+                            ),
+                            is_error: false,
+                        },
+                    ),
+                })
+                .unwrap();
+                let child_res_ref = child_res.reference().clone();
+                blobs.push(child_res);
+                changes.push(Change::new(
+                    Fact::Cell {
+                        event: CellEvent::ChildPrepared {
+                            cell,
+                            operation: child_op,
+                            name: "Shell".into(),
+                            semantics: ToolSemantics::Parallel,
+                            input: fx.dummy.reference().clone(),
+                            resources: Vec::new(),
+                        },
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+                changes.push(Change::new(
+                    Fact::Cell {
+                        event: CellEvent::ChildDisplayRecorded {
+                            cell,
+                            operation: child_op,
+                            display: ToolDisplay {
+                                title: Some(format!("cmd-{i}")),
+                                presentation: None,
+                            },
+                        },
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+                changes.push(Change::new(
+                    Fact::Cell {
+                        event: CellEvent::ChildAdmitted {
+                            cell,
+                            operation: child_op,
+                        },
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+                changes.push(Change::new(
+                    Fact::Cell {
+                        event: CellEvent::LocalChildReturned {
+                            cell,
+                            operation: child_op,
+                            result: child_res_ref,
+                            is_error: false,
+                            settlement: ToolSettlement::Returned,
+                        },
+                    },
+                    UnixMillis(ts),
+                ));
+                ts += 1;
+            }
+            let exec_out = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+                schema_version: SCHEMA_VERSION,
+                artifacts: Vec::new(),
+                body: maka_agent_facts::tool_output::StoredToolResult::from_local(
+                    maka_agent_facts::tool_output::ToolOutput::Text("cell done".into()),
+                    None,
+                    maka_agent_facts::tool_output::DurableToolProjection::Text {
+                        text: "cell done".into(),
+                    },
+                    false,
+                    Default::default(),
+                    None,
+                ),
+            })
+            .unwrap();
+            let exec_out_ref = exec_out.reference().clone();
+            blobs.push(exec_out);
+            let cell_done = ContentBlob::json(&serde_json::json!({
+                "state": "completed",
+                "cell_id": cell.to_string(),
+                "content": [],
+                "result": { "ok": true, "value": null, "toolCalls": [] }
+            }))
+            .unwrap();
+            let cell_done_ref = cell_done.reference().clone();
+            blobs.push(cell_done);
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::Completed {
+                        cell,
+                        result: cell_done_ref,
+                        publication: maka_agent_facts::cells::SessionPublication {
+                            values: Default::default(),
+                            loaded_tools: Default::default(),
+                        },
+                    },
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::ResultAccepted { cell },
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            let exec_acc =
+                ContentBlob::json(&maka_agent_facts::tool_output::AcceptedToolResult::Local {
+                    result: exec_out_ref.clone(),
+                })
+                .unwrap();
+            let exec_acc_ref = exec_acc.reference().clone();
+            blobs.push(exec_acc);
+            changes.push(Change::new(
+                Fact::LocalToolReturned {
+                    tool: exec_key.clone(),
+                    result: exec_out_ref,
+                    is_error: false,
+                    settlement: ToolSettlement::Returned,
+                    cell_observation: None,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ToolResultAccepted {
+                    tool: exec_key,
+                    result: exec_acc_ref,
+                    outcome: AcceptedResult::Succeeded,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            let step2 = StepId::new();
+            let attempt2 = ModelAttemptId::new();
+            let (surface2, req2) = fx.step_request(step2, "cell-sleep");
+            let req2_ref = req2.reference().clone();
+            blobs.push(surface2);
+            blobs.push(req2);
+            changes.push(Change::new(
+                Fact::StepPrepared {
+                    step: step2,
+                    request: req2_ref,
+                    adjudications: Vec::new(),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelAttemptPrepared {
+                    attempt: attempt2,
+                    step: step2,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelAttemptAdmitted {
+                    attempt: attempt2,
+                    upstream: serde_json::json!({}),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            let mut idx = 0u64;
+            push_local_tool(
+                &mut changes,
+                &mut blobs,
+                &mut ts,
+                attempt2,
+                &mut idx,
+                "call_sleep_cell",
+                "sleep",
+            );
+            changes.push(Change::new(
+                Fact::ModelClosed {
+                    attempt: attempt2,
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    usage: ModelUsage::default(),
+                    protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt: attempt2,
+                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(ts),
+            ));
+            fx.ts = ts + 10;
+            let claim = fx.store.claim(run).await.unwrap();
+            fx.store.append(&claim, head, changes, blobs).await.unwrap();
+        }
+
+        let commentary_opts =
+            std::sync::Arc::new(serde_json::json!({"openai": {"messagePhase": "commentary"}}));
+
+        // Turn 2 (R3-3A): worker wakeup -> SendUser -> commentary on FINAL attempt -> sleep.
+        let commentary_final_turn = format!("turn-{}", fx.ts);
+        {
+            let (run, head) = fx
+                .admit_run(
+                    "worker done",
+                    Some(MessageOrigin::BotWorker {
+                        session_id: "s_worker_commentary".into(),
+                    }),
+                    None,
+                )
+                .await;
+            let step = StepId::new();
+            let attempt = ModelAttemptId::new();
+            let (surface, req) = fx.step_request(step, "c1");
+            let req_ref = req.reference().clone();
+            let mut blobs = vec![surface, req];
+            let mut ts = fx.ts + 1;
+            let mut changes = vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req_ref,
+                        adjudications: Vec::new(),
+                    },
+                    UnixMillis(ts),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared { attempt, step },
+                    UnixMillis(ts + 1),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: serde_json::json!({}),
+                    },
+                    UnixMillis(ts + 2),
+                ),
+            ];
+            ts += 3;
+            let mut idx = 0u64;
+            push_local_tool(
+                &mut changes,
+                &mut blobs,
+                &mut ts,
+                attempt,
+                &mut idx,
+                "call_send_1",
+                "SendUser",
+            );
+            changes.push(Change::new(
+                Fact::ModelObserved {
+                    attempt,
+                    index: idx,
+                    part: ModelPart::Text {
+                        text_kind: TextKind::Text,
+                        text: "Sent update to user, going back to sleep.".into(),
+                        provider_options: Some(commentary_opts.clone()),
+                    },
+                    continuation: None,
+                },
+                UnixMillis(ts),
+            ));
+            idx += 1;
+            ts += 1;
+            push_local_tool(
+                &mut changes,
+                &mut blobs,
+                &mut ts,
+                attempt,
+                &mut idx,
+                "call_sleep_c1",
+                "sleep",
+            );
+            changes.push(Change::new(
+                Fact::ModelClosed {
+                    attempt,
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    usage: ModelUsage::default(),
+                    protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt,
+                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(ts),
+            ));
+            fx.ts = ts + 10;
+            let claim = fx.store.claim(run).await.unwrap();
+            fx.store.append(&claim, head, changes, blobs).await.unwrap();
+        }
+
+        // Turn 3 (R3-3B): worker wakeup -> commentary on EARLIER attempt 1 -> SendUser -> sleep on FINAL attempt 2.
+        let commentary_early_turn = format!("turn-{}", fx.ts);
+        {
+            let (run, head) = fx
+                .admit_run(
+                    "early commentary worker",
+                    Some(MessageOrigin::BotWorker {
+                        session_id: "s_worker_early".into(),
+                    }),
+                    None,
+                )
+                .await;
+            let step1 = StepId::new();
+            let step2 = StepId::new();
+            let attempt1 = ModelAttemptId::new();
+            let attempt2 = ModelAttemptId::new();
+            let (surface1, req1) = fx.step_request(step1, "c2-1");
+            let (surface2, req2) = fx.step_request(step2, "c2-2");
+            let req1_ref = req1.reference().clone();
+            let req2_ref = req2.reference().clone();
+            let mut blobs = vec![surface1, req1, surface2, req2];
+            let mut ts = fx.ts + 1;
+            let mut changes = vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step: step1,
+                        request: req1_ref,
+                        adjudications: Vec::new(),
+                    },
+                    UnixMillis(ts),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared {
+                        attempt: attempt1,
+                        step: step1,
+                    },
+                    UnixMillis(ts + 1),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt: attempt1,
+                        upstream: serde_json::json!({}),
+                    },
+                    UnixMillis(ts + 2),
+                ),
+            ];
+            ts += 3;
+            let mut idx1 = 0u64;
+            changes.push(Change::new(
+                Fact::ModelObserved {
+                    attempt: attempt1,
+                    index: idx1,
+                    part: ModelPart::Text {
+                        text_kind: TextKind::Text,
+                        text: "Checking worker result.".into(),
+                        provider_options: Some(commentary_opts),
+                    },
+                    continuation: None,
+                },
+                UnixMillis(ts),
+            ));
+            idx1 += 1;
+            ts += 1;
+            push_local_tool(
+                &mut changes,
+                &mut blobs,
+                &mut ts,
+                attempt1,
+                &mut idx1,
+                "call_send_2",
+                "SendUser",
+            );
+            changes.push(Change::new(
+                Fact::ModelClosed {
+                    attempt: attempt1,
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    usage: ModelUsage::default(),
+                    protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt: attempt1,
+                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::StepPrepared {
+                    step: step2,
+                    request: req2_ref,
+                    adjudications: Vec::new(),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelAttemptPrepared {
+                    attempt: attempt2,
+                    step: step2,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelAttemptAdmitted {
+                    attempt: attempt2,
+                    upstream: serde_json::json!({}),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            let mut idx2 = 0u64;
+            push_local_tool(
+                &mut changes,
+                &mut blobs,
+                &mut ts,
+                attempt2,
+                &mut idx2,
+                "call_sleep_c2",
+                "sleep",
+            );
+            changes.push(Change::new(
+                Fact::ModelClosed {
+                    attempt: attempt2,
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    usage: ModelUsage::default(),
+                    protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt: attempt2,
+                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(ts),
+            ));
+            fx.ts = ts + 10;
+            let claim = fx.store.claim(run).await.unwrap();
+            fx.store.append(&claim, head, changes, blobs).await.unwrap();
+        }
+
+        // Turn 4 (R3-4): human user -> thinking -> sleep (verify Tail vs Row with include_thinking = true).
+        let thinking_turn = format!("turn-{}", fx.ts);
+        {
+            let (run, head) = fx.admit_run("check status please", None, None).await;
+            let step = StepId::new();
+            let attempt = ModelAttemptId::new();
+            let (surface, req) = fx.step_request(step, "th");
+            let req_ref = req.reference().clone();
+            let mut blobs = vec![surface, req];
+            let mut ts = fx.ts + 1;
+            let mut changes = vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req_ref,
+                        adjudications: Vec::new(),
+                    },
+                    UnixMillis(ts),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared { attempt, step },
+                    UnixMillis(ts + 1),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: serde_json::json!({}),
+                    },
+                    UnixMillis(ts + 2),
+                ),
+            ];
+            ts += 3;
+            let mut idx = 0u64;
+            changes.push(Change::new(
+                Fact::ModelObserved {
+                    attempt,
+                    index: idx,
+                    part: ModelPart::Text {
+                        text_kind: TextKind::Thinking,
+                        text: "Let me check and reply via SendUser.".into(),
+                        provider_options: None,
+                    },
+                    continuation: None,
+                },
+                UnixMillis(ts),
+            ));
+            idx += 1;
+            ts += 1;
+            push_local_tool(
+                &mut changes,
+                &mut blobs,
+                &mut ts,
+                attempt,
+                &mut idx,
+                "call_sleep_th",
+                "sleep",
+            );
+            changes.push(Change::new(
+                Fact::ModelClosed {
+                    attempt,
+                    outcome: Outcome::Success,
+                    diagnostic: None,
+                    usage: ModelUsage::default(),
+                    protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt,
+                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                },
+                UnixMillis(ts),
+            ));
+            ts += 1;
+            changes.push(Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(ts),
+            ));
+            fx.ts = ts + 10;
+            let claim = fx.store.claim(run).await.unwrap();
+            fx.store.append(&claim, head, changes, blobs).await.unwrap();
+        }
+
+        let cut = fx.history.capture().await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+
+        // Check turns 1–4 via source::window to assert lightweight zero-BLOB folding on all 4.
+        let mut cache = source::Cache::new(
+            true,
+            true,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+        );
+        let rows = source::window(
+            &tree,
+            None,
+            true,
+            true,
+            10,
+            &mut cache,
+            None,
+            source::Shape::Groups { cursor: false },
+            &stop,
+        )
+        .await
+        .unwrap();
+        // Only the 1 human user row from Turn 4 is loaded as a canonical item; all 4 WorkGroups are synthesized.
+        assert_eq!(
+            cache.loaded_canonical_items, 1,
+            "all 4 Bot work groups (Cell, final commentary, early commentary, thinking) must synthesize without loading tool/cell BLOBs"
+        );
+        let by_turn = |turn: &str| {
+            rows.iter()
+                .filter_map(|row| match row {
+                    source::WindowRow::Work(chunk) if chunk.turn_id.as_deref() == Some(turn) => {
+                        Some(chunk)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // R3-2: Cell children turn folds cleanly with slept = true.
+        let cell_chunks = by_turn(&cell_turn);
+        assert_eq!(cell_chunks.len(), 1);
+        let cell_work = cell_chunks[0].work.as_ref().unwrap();
+        assert!(cell_work.slept);
+        assert_eq!(cell_work.reported_worker.as_deref(), Some("s_cell_worker"));
+
+        // R3-3A: commentary on final attempt + sleep does NOT disappear and stays folded.
+        let c_final = by_turn(&commentary_final_turn);
+        assert_eq!(
+            c_final.len(),
+            1,
+            "R3-3: final-attempt commentary + sleep Bot turn must keep a visible WorkGroup anchor"
+        );
+        let c_final_work = c_final[0].work.as_ref().unwrap();
+        assert!(c_final_work.slept);
+        assert_eq!(
+            c_final_work.reported_worker.as_deref(),
+            Some("s_worker_commentary")
+        );
+
+        // R3-3B: earlier-attempt commentary + final-attempt sleep also folds cleanly.
+        let c_early = by_turn(&commentary_early_turn);
+        assert_eq!(
+            c_early.len(),
+            1,
+            "R3-3: early-attempt commentary + final sleep Bot turn must stay on lightweight WorkGroup path"
+        );
+        let c_early_work = c_early[0].work.as_ref().unwrap();
+        assert!(c_early_work.slept);
+        assert_eq!(
+            c_early_work.reported_worker.as_deref(),
+            Some("s_worker_early")
+        );
+
+        // R3-4: Tail vs Row with include_thinking = true must yield identical WorkGroup anchor/key.
+        let raw_page = tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Conversation,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::All,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let wire::Page::Ready {
+            chunks: raw_chunks, ..
+        } = raw_page;
+        let human_row = raw_chunks
+            .iter()
+            .find(|c| {
+                c.turn_id.as_deref() == Some(thinking_turn.as_str()) && c.role == wire::Role::User
+            })
+            .expect("human user row in thinking turn");
+        let thinking_row = raw_chunks
+            .iter()
+            .find(|c| {
+                c.turn_id.as_deref() == Some(thinking_turn.as_str())
+                    && c.field == wire::HistoryField::Thinking
+            })
+            .expect("thinking row in thinking turn");
+        let sleep_row = raw_chunks
+            .iter()
+            .find(|c| {
+                c.turn_id.as_deref() == Some(thinking_turn.as_str())
+                    && c.tool
+                        .as_ref()
+                        .and_then(|t| t.call.as_ref())
+                        .is_some_and(|call| call.name == "sleep")
+            })
+            .expect("sleep row in thinking turn");
+
+        let tail_page = tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let row_from_human = tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Row {
+                position: human_row.position.clone(),
+                field: human_row.field,
+            },
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let row_from_sleep = tree_window_inner(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Row {
+                position: sleep_row.position.clone(),
+                field: sleep_row.field,
+            },
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+
+        let work_for_thinking = |page: wire::Page| -> wire::Chunk {
+            let wire::Page::Ready { chunks, .. } = page;
+            chunks
+                .into_iter()
+                .find(|c| c.turn_id.as_deref() == Some(thinking_turn.as_str()) && c.work.is_some())
+                .expect("WorkGroup chunk for thinking turn")
+        };
+        let tail_work = work_for_thinking(tail_page);
+        let human_anchor_work = work_for_thinking(row_from_human);
+        let sleep_anchor_work = work_for_thinking(row_from_sleep);
+        assert_eq!(
+            tail_work.position, thinking_row.position,
+            "include_thinking=true WorkGroup must anchor at the thinking row"
+        );
+        assert_eq!(
+            human_anchor_work.position, tail_work.position,
+            "R3-4: Position::Row anchored at human row must match Tail WorkGroup position"
+        );
+        assert_eq!(
+            sleep_anchor_work.position, tail_work.position,
+            "R3-4: Position::Row anchored at sleep row must match Tail WorkGroup position"
+        );
+        assert_eq!(human_anchor_work.order, tail_work.order);
+        assert_eq!(sleep_anchor_work.order, tail_work.order);
+        assert_eq!(human_anchor_work.work, tail_work.work);
+        assert_eq!(sleep_anchor_work.work, tail_work.work);
     }
 }

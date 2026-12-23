@@ -20,11 +20,14 @@
 import {
   cleanup,
   computed,
+  createAnimatedValue,
+  Easing,
   effect,
   inputAction,
   keyboardFrame,
   keymap,
   platform,
+  reduceMotion,
   safeArea,
   Scroll,
   signal,
@@ -38,6 +41,7 @@ import {
   type JSX,
 } from 'nsh';
 import { TitleBar } from 'nsh/base';
+import { supportsDictation } from './dictationPreferences';
 import type {
   UiContext,
   UiContributionRef,
@@ -70,7 +74,8 @@ import {
   encodeChannelSearchTarget,
   isChannelSettingsContribution,
 } from './channelSettingsCore';
-import { filterSettings, type SearchDestination } from './settingsSearch';
+import { parseImportSettingsPage } from './importConversationCore';
+import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
   SettingsButton,
@@ -89,19 +94,21 @@ import {
   captionTextStyle,
   controlStyle,
   controlDisabledStyle,
-  interactiveTransition,
+  motion,
   quietActiveStyle,
   radius,
   selectedRowStyle,
   stateLayer,
   textTooltip,
   fontWeights,
-  fontSizes,
+  pageTitleTextStyle,
 } from './ui';
 
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
+  dictation: 'mic',
   connections: 'cpu',
+  memory: 'thinking',
   roles: 'bot',
   skills: 'book',
   mcp: 'link',
@@ -109,6 +116,7 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   [CHANNELS_SETTINGS_ID]: 'conversation',
   network: 'globe',
   storage: 'folder',
+  imports: 'download',
   'remote-access': 'inspector',
   plugins: 'app',
   'system-permissions': 'shield',
@@ -118,6 +126,60 @@ type Registration = { key: string; value: SettingsPageNavigation<JSX.Element> };
 type BackAction = { key: string | null; navigation: string | null };
 const matches = (item: UiContributionRef, route: SettingsRoute | null) =>
   route !== null && item.id === route.id && sameValue(item.instance.instance, route.instance);
+
+/** Subtle cross-slide when switching Settings sections or nested sub-pages; silent on mount. */
+function SettingsPageTransition(props: {
+  routeKey(): string;
+  nested(): boolean;
+  children: JSX.Element;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  if (terminal) return <View style={{ flex: 1, minHeight: 0 }}>{props.children}</View>;
+  const progress = createAnimatedValue(1);
+  const offset = signal(0);
+  let lastKey = untracked(props.routeKey);
+  let lastNested = untracked(props.nested);
+  effect(() => {
+    const nextKey = props.routeKey();
+    const nextNested = props.nested();
+    if (nextKey === lastKey) return;
+    const dir = nextNested !== lastNested ? (nextNested ? 1 : -1) : 0;
+    offset.set(dir * 8);
+    lastKey = nextKey;
+    lastNested = nextNested;
+    if (reduceMotion()) {
+      progress.stop();
+      progress.set(1);
+      return;
+    }
+    progress.stop();
+    progress.set(0);
+    void progress.timing(1, {
+      duration: motion.slide,
+      easing: Easing.bezier(...motion.easeCurve),
+    });
+  });
+  cleanup(() => progress.stop());
+  return (
+    <View
+      style={{
+        flex: 1,
+        minHeight: 0,
+        opacity: progress,
+        transform: [
+          {
+            translateX: progress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [offset(), 0],
+            }),
+          },
+        ],
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
 
 // Page navigation is registered by the rendered contribution. The shell owns
 // Escape navigation and the original journal; pages own their forms and unsaved drafts.
@@ -152,8 +214,13 @@ export function ModelSettings(props: {
           !quickTool(item) &&
           !isChannelSettingsContribution(item) &&
           (localTarget ||
-            (item.id !== 'remote-access' && item.id !== 'system-permissions') ||
+            (item.id !== 'remote-access' &&
+              item.id !== 'system-permissions' &&
+              item.id !== 'dictation') ||
             !sameValue(item.instance.instance, props.context.instance)) &&
+          (item.id !== 'dictation' ||
+            !sameValue(item.instance.instance, props.context.instance) ||
+            supportsDictation()) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),
@@ -200,7 +267,10 @@ export function ModelSettings(props: {
       });
     }
     const fallback =
-      channelsPage ?? pages().find((item) => matches(item, props.defaultRoute)) ?? pages()[0];
+      channelsPage ??
+      resolveSettingsPage(pages(), requested, (item) => matches(item, requested)) ??
+      pages().find((item) => matches(item, props.defaultRoute)) ??
+      pages()[0];
     props.route.set(fallback ? { instance: fallback.instance.instance, id: fallback.id } : null);
   });
   // The page may hold the exit behind a prompt, so the request is checked again when it runs.
@@ -239,6 +309,10 @@ export function ModelSettings(props: {
   const anchor = signal<AnchorRequest | null>(null);
   const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
   const setAnchorHighlight = (id: string | null) => (id ? highlight(id) : anchor.set(null));
+  const initialAnchor = parseImportSettingsPage(props.input.page)
+    ? undefined
+    : props.input.page?.split('#')[1];
+  if (initialAnchor) highlight(initialAnchor);
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
     pages().flatMap((item) => {
@@ -359,7 +433,6 @@ export function ModelSettings(props: {
                 selectedStyle={selectedRowStyle()}
                 onPress={() => jump(row())}
                 style={{
-                  ...interactiveTransition(),
                   paddingHorizontal: 8,
                   paddingVertical: 6,
                   borderRadius: terminal ? 0 : radius(8),
@@ -367,7 +440,7 @@ export function ModelSettings(props: {
               >
                 <Text
                   style={[
-                    { ...captionTextStyle, lineHeight: terminal ? 16 : 18, color: C.text },
+                    { ...captionTextStyle, color: C.text },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >
@@ -400,15 +473,47 @@ export function ModelSettings(props: {
     untracked(() => {
       const requestedPage = props.input.page;
       if (!requestedPage || !alive || busy()) return;
-      const targetRoute =
-        requestedPage === 'external-agents'
-          ? props.defaultRoute
-          : { instance: props.context.instance, id: requestedPage };
-      const target =
-        pages().find((item) => matches(item, targetRoute)) ??
-        pages().find((item) => item.id === requestedPage);
+      const importTarget = parseImportSettingsPage(requestedPage);
+      const [requestedBase, requestedFragment] = requestedPage.split('#');
+      const targetRoute = {
+        instance: props.context.instance,
+        id: importTarget
+          ? 'imports'
+          : requestedBase === 'external-agents'
+            ? 'connections'
+            : requestedBase === 'tray-menu'
+              ? 'general'
+              : requestedBase!,
+      };
+      const target = resolveSettingsPage(pages(), targetRoute, (item) =>
+        matches(item, targetRoute),
+      );
       if (!target) return;
       const from = contributed()?.key ?? null;
+      if (requestedPage === 'tray-menu' || importTarget || requestedFragment) {
+        const targetRow: SearchDestination = {
+          page: target.key,
+          id: importTarget
+            ? requestedPage
+            : requestedPage === 'tray-menu'
+              ? 'tray-menu'
+              : requestedFragment!,
+          title: '',
+          group: '',
+          keywords: [],
+        };
+        leave(() => {
+          if (!alive || busy() || (contributed()?.key ?? null) !== from) return;
+          if (!operations.pending().length) {
+            operations.error.set('');
+            operations.notice.set('');
+          }
+          anchor.set(null);
+          props.route.set({ instance: target.instance.instance, id: target.id });
+          pending.set(targetRow);
+        });
+        return;
+      }
       if (from === target.key) {
         const current = page();
         if (current?.nested() && current.returnToRoot) {
@@ -468,6 +573,7 @@ export function ModelSettings(props: {
   const title = () =>
     page()?.title() ?? (contributed() ? contributionTitle(contributed()!) : tr('Settings'));
   const action = () => page()?.action?.() ?? null;
+  const secondaryAction = () => page()?.secondaryAction?.() ?? null;
   const SETTINGS_NOTICE_TOAST_ID = 'settings.notice';
   let lastNotice = '';
   effect(() => {
@@ -503,7 +609,6 @@ export function ModelSettings(props: {
       onPress={inputAction(close, null)}
       style={{
         ...controlStyle(),
-        ...interactiveTransition(),
         ...(terminal
           ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
           : { paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius(8) }),
@@ -520,7 +625,6 @@ export function ModelSettings(props: {
         style={[
           {
             ...captionTextStyle,
-            lineHeight: terminal ? 16 : 20,
             color: C.secondary,
             ...(fullWidth ? { flex: 1, minWidth: 0 } : {}),
           },
@@ -546,7 +650,6 @@ export function ModelSettings(props: {
           })}
           style={{
             ...controlStyle(),
-            ...interactiveTransition(),
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'flex-start',
@@ -578,7 +681,6 @@ export function ModelSettings(props: {
                 minWidth: 0,
                 flexShrink: 1,
                 ...captionTextStyle,
-                lineHeight: terminal ? 16 : 20,
                 fontWeight: contributed()?.key === item().key ? fontWeights.medium : undefined,
                 color: contributed()?.key === item().key ? C.text : C.secondary,
               },
@@ -626,6 +728,7 @@ export function ModelSettings(props: {
   };
   const wide = signal(false);
   const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
+  const headerGutter = () => (terminal ? 0 : windowSize().width < 640 ? 12 : settingsGutter);
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   return (
@@ -747,9 +850,9 @@ export function ModelSettings(props: {
               flexDirection: 'row',
               alignItems: 'center',
               gap: 8,
-              minHeight: terminal ? 16 : rail() ? 56 : 48,
-              paddingLeft: settingsGutter + settingsInset,
-              paddingRight: terminal ? 0 : settingsGutter,
+              minHeight: terminal ? 16 : rail() ? 56 : 52,
+              paddingLeft: headerGutter() + settingsInset,
+              paddingRight: headerGutter(),
             }}
           >
             <If when={page()?.nested() ?? false}>
@@ -760,7 +863,6 @@ export function ModelSettings(props: {
                 onPress={inputAction(back, backAction())}
                 style={{
                   ...iconButton(),
-                  ...interactiveTransition(),
                   marginLeft: terminal ? 0 : -8,
                 }}
               >
@@ -775,16 +877,21 @@ export function ModelSettings(props: {
                   flex: 1,
                   minWidth: 0,
                   color: C.text,
-                  fontWeight: fontWeights.semibold,
-                  fontSize: fontSizes.title,
-                  lineHeight: terminal ? 16 : 24,
-                  ...(terminal ? {} : { letterSpacing: -0.2 }),
+                  ...pageTitleTextStyle,
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
               {title()}
             </Text>
+            <If when={secondaryAction()}>
+              <SettingsButton
+                label={secondaryAction()!.label}
+                tone="quiet"
+                disabled={operations.busy() || busy() || secondaryAction()!.disabled}
+                onPress={() => secondaryAction()?.run()}
+              />
+            </If>
             <If when={action()}>
               <SettingsButton
                 label={action()!.label}
@@ -815,7 +922,10 @@ export function ModelSettings(props: {
             />
           </View>
         </If>
-        <View style={{ flex: 1, minHeight: 0 }}>
+        <SettingsPageTransition
+          routeKey={() => `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`}
+          nested={() => Boolean(page()?.nested())}
+        >
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
             {(item) => (
               <SettingsWideProvider value={wide.set}>
@@ -829,7 +939,7 @@ export function ModelSettings(props: {
               </SettingsWideProvider>
             )}
           </Each>
-        </View>
+        </SettingsPageTransition>
       </View>
     </View>
   );

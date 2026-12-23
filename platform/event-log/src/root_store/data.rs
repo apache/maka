@@ -179,6 +179,14 @@ impl DataWriter {
         log.check_bound_session(session)?;
         Ok(log.subscribe_session_commits(session))
     }
+    pub fn subscribe_session_deactivation(
+        &self,
+        session: &str,
+    ) -> Result<crate::SessionSubscription, StoreError> {
+        let log = self.scoped_enqueued()?;
+        log.check_bound_session(session)?;
+        Ok(log.subscribe_session_commits(&crate::commits::inactive_session_route(session)))
+    }
     /// Use the Root's bounded read lanes. Once enqueued, the actual SQL job owns
     /// its Root work pin even if this observing future disappears.
     pub async fn query<Q: Query>(&self, query: Q) -> Result<Q::Output, StoreError> {

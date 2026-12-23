@@ -142,6 +142,7 @@ export function ReviewDetailScreen(props: {
     const out = record()?.outcome;
     return !!settled() || (out !== null && out !== undefined);
   };
+  const openedPending = !isResolvedRemotely();
   const busy = () => isInboxItemBusy(props.item.key);
 
   const title = () => interactionTitle(req(), props.item.sessionTitle);
@@ -151,11 +152,11 @@ export function ReviewDetailScreen(props: {
 
   const submitAnswer = async (payload: Record<string, unknown>) => {
     if (isResolvedRemotely() || busy() || (questions() && !draft.canSubmit())) return;
-    const result = await respondInboxItem(props.item, payload);
-    if (result) {
+    const result = await respondInboxItem(props.item, payload, props.active);
+    if (result && !disposed) {
       const request = req();
       if (request?.kind === 'question' || request?.kind === 'form') {
-        props.onBack();
+        if (props.active()) props.onBack();
       } else {
         const accepted = approvalOutcome(result.outcome);
         if (accepted !== null)
@@ -217,6 +218,7 @@ export function ReviewDetailScreen(props: {
           <If when={isResolvedRemotely()}>
             <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 16 }}>
               <ApprovalOutcome
+                focusOutcome={() => openedPending && props.active()}
                 title={
                   settled()?.title ??
                   outcomeSummary(

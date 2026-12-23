@@ -98,7 +98,8 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
     let room_id = room["session"]["id"].as_str().unwrap();
     client.close().await.unwrap();
 
-    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let gate = ReplyGate::list(fixture.directory.path(), fixture.address.clone());
+    let desktop = Desktop::open(&fixture, &gate.address).await;
     desktop.press("More features").await;
     desktop.press("Rooms").await;
     desktop.press("Mention focus room").await;
@@ -115,7 +116,7 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
         (&["down"][..], 1),
         (&["down", "down", "down"][..], 2),
     ] {
-        let editor = desktop
+        let mut editor = desktop
             .until("focus did not return to the room editor", || {
                 desktop
                     .platform
@@ -123,6 +124,11 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
                     .filter(|target| target.node() == editor_node)
             })
             .await;
+        if expected == 0 {
+            desktop.replace_text("@").await;
+            desktop.control("NSH real Agent").await;
+            gate.arm();
+        }
         desktop.key("a", true);
         desktop.pump();
         assert!(
@@ -137,6 +143,37 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
                 super::super::support::wait_draft(&desktop.client, room_id, "@Focus"),
             )
             .await;
+        if expected == 0 {
+            desktop.held(&gate).await;
+            desktop
+                .until("the previous query's mention remained selectable", || {
+                    desktop.controls("NSH real Agent").is_empty().then_some(())
+                })
+                .await;
+            desktop.key("enter", false);
+            // The history RPC can beat the editor's key handler. Drain Enter
+            // before the held results make the first candidate selectable.
+            let drained = Rc::new(std::cell::Cell::new(None));
+            let done = drained.clone();
+            desktop
+                .platform
+                .pause_input(Box::new(move |result| done.set(Some(result))));
+            desktop
+                .until("the editor did not process Enter during search", || {
+                    drained.take()
+                })
+                .await
+                .unwrap();
+            desktop.platform.resume_input();
+            // Pausing revokes the input admission, not the editor's focus.
+            editor = desktop.platform.text_input_target().unwrap();
+            assert_eq!(editor.node(), editor_node);
+            assert!(
+                room_messages(&desktop, room_id, 0).await.is_empty(),
+                "Enter sent the pending mention query"
+            );
+            gate.release();
+        }
         let mut rows = Vec::new();
         for (title, id) in &candidates {
             rows.push((f32::from(desktop.control(title).await.top()), title, id));
@@ -160,6 +197,12 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
     }
     let message = "Send after leaving mention search";
     desktop.type_text(message).await;
+    desktop
+        .wait(
+            "the replacement text did not reach the room draft before search",
+            super::super::support::wait_draft(&desktop.client, room_id, message),
+        )
+        .await;
     let button = desktop.control("Mention a session").await;
     let editor = desktop.platform.text_input_target().unwrap();
     desktop.press_at(button.center());
@@ -179,9 +222,18 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
             },
         )
         .await;
+    assert!(
+        room_messages(&desktop, room_id, 0).await.is_empty(),
+        "a mention was sent before the explicit submit"
+    );
     desktop.key("enter", false);
-    let post = room_messages(&desktop, room_id, 1).await.remove(0);
-    assert_eq!(post["content"]["text"], message);
+    let posts = room_messages(&desktop, room_id, 1).await;
+    assert_eq!(
+        posts.len(),
+        1,
+        "only the explicit send should post a message"
+    );
+    assert_eq!(posts[0]["content"]["text"], message);
 
     desktop.close().await;
     fixture.finish().await;
@@ -263,13 +315,28 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
         .unwrap();
     let room = room["id"].as_str().unwrap();
     focus_room(&desktop).await;
-    desktop.type_text("The patch is ready.").await;
+    let reviewer = format!("\\u005b@Room reviewer](maka://session/{})", fixture.session);
+    let remote = format!(
+        "\\u005b@Remote](maka://root/{}/session/other)",
+        "a".repeat(64)
+    );
+    let report = format!(
+        "The patch is ready.\n\n> A2 · Sales · report.xlsx\n> 2 [\"{reviewer}\"]\n\n\
+         > **Data rows 1 · Columns 1,2 · sales.csv**\n\
+         > sales.csv · Data rows 1 · Columns 1,2 · [\"{reviewer}\",\"{remote}\"] · Preview values\n\
+         > 1 [\"{remote}\",\"\\u005b@Reviewer](maka://role/reviewer)\"]\n\n\
+         > **Agreement.docx**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)\n\n\
+         > **Terms.pdf · Page 2**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)"
+    );
+    desktop.type_text(&report).await;
     let bytes = STANDARD.decode(PNG).unwrap();
     desktop.paste_image(&bytes).await;
     desktop.control("Remove attachment image.png").await;
     desktop.press("Send message").await;
     let first = room_messages(&desktop, room, 1).await.remove(0);
-    assert_eq!(first["content"]["text"], "The patch is ready.");
+    assert_eq!(first["content"]["text"], report);
+    assert_eq!(first["mentions"], json!([]));
+    assert_eq!(first["deliveries"], json!([]));
     assert_eq!(
         first["content"]["attachments"],
         json!([{
@@ -462,12 +529,20 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.press("Close side pane").await;
     desktop.control("Mention a session").await;
     desktop.press("Conversations").await;
-    desktop.press("Open conversation Room reviewer").await;
+    desktop
+        .press("Open conversation Room reviewer · Working")
+        .await;
     desktop.press("Focus message composer").await;
     let summary = "Release review · You mentioned this session · Please review @Room reviewer";
-    desktop.open_group(summary).await;
+    assert!(desktop.controls(summary).is_empty());
+    desktop.press("Trajectory").await;
+    desktop.press("Inspect User").await;
     desktop
-        .press_until(summary, "Release review · You mentioned this session")
+        .press("Release review · You mentioned this session")
+        .await;
+    desktop.press(summary).await;
+    desktop
+        .control("Release review · You mentioned this session")
         .await;
     desktop
         .press("Open source conversation beside this one")

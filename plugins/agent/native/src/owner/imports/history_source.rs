@@ -37,8 +37,15 @@ impl Owner {
         let sandbox = self
             .capture_sandbox(configuration, scope.sandbox_floor())
             .await?;
-        self.history_source_spec_with_sandbox(target, configuration, source, operation, sandbox)
-            .await
+        self.history_source_spec_with_sandbox(
+            target,
+            configuration,
+            source,
+            operation,
+            sandbox,
+            false,
+        )
+        .await
     }
 
     pub(in crate::owner) async fn history_source_spec_with_sandbox(
@@ -48,6 +55,7 @@ impl Owner {
         source: &Snapshot,
         operation: &RecoveryRef,
         sandbox: maka_sandbox::Sandbox,
+        resume_discovery: bool,
     ) -> Result<(RunSpec, Vec<ContentBlob>), String> {
         let settings = self
             .configuration
@@ -67,6 +75,7 @@ impl Owner {
         let tools = ContentBlob::json(&selection).map_err(|error| error.to_string())?;
         let input = ContentBlob::json(&RunInput::HistorySource {
             source: source.reference().clone(),
+            resume_discovery,
         })
         .map_err(|error| error.to_string())?;
         let spec = RunSpec {
@@ -88,6 +97,7 @@ impl Owner {
                     maka_sandbox::Approval::Never
                 },
             },
+            host_capabilities: Default::default(),
             network_approval_ceiling: None,
             filesystem_approval_ceiling: None,
             backend: BackendSpec::Historical {},

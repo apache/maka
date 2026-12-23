@@ -228,6 +228,13 @@ impl RunAccess {
             .data_writer_for_work(self.custody.as_ref(), &self.execution.session_id)
             .map_err(|error| error.to_string())
     }
+    /// Bot sessions are restricted to Maka resource URIs for Read/VideoView
+    /// (never local workspace disk paths).
+    pub(crate) fn resources_only(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| owner.settings.bot && owner.bot.is(&self.execution.session_id))
+    }
     pub(crate) fn state_root(&self) -> Result<std::path::PathBuf, ToolError> {
         let root = self
             .owner()
@@ -515,19 +522,24 @@ impl RunAccess {
         }
         // Any non-external-CLI Run (native model or service executor) on an auto-promoted
         // external session stays within the pre-external native access bound.
-        if !is_external_backend_spec(&self.spec.backend)
-            && let Some(native_access) = current.native_access_before_external
-        {
-            current.permissions.access = native_access;
+        if !is_external_backend_spec(&self.spec.backend) {
+            Owner::apply_native_access(&mut current);
         }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.
+        current.host_capabilities = current
+            .host_capabilities
+            .intersect(self.spec.host_capabilities);
         current.tools = intersect_tools(current.tools, self.spec.allowed_tools.clone());
         // These controls are granted by the registered Bot's identity.
         if let Some(tools) = &mut current.tools
             && owner.settings.bot
             && owner.bot.is(&self.execution.session_id)
         {
-            tools.extend([bot::SEND_USER.to_owned(), bot::SLEEP.to_owned()]);
+            tools.extend([
+                bot::SEND_USER.to_owned(),
+                bot::DISMISS_CHOICE.to_owned(),
+                bot::SLEEP.to_owned(),
+            ]);
         }
         current.permissions.request_permissions &= self
             .spec
@@ -535,6 +547,7 @@ impl RunAccess {
             .approval
             .allows(maka_sandbox::ApprovalKind::Permissions);
         if let Some(execution) = owner.store.checkpoint_execution() {
+            current.host_capabilities = HostCapabilities::default();
             current.tools =
                 intersect_tools(current.tools, execution.grant().permissions.tools.clone());
         }
@@ -564,12 +577,7 @@ impl RunAccess {
     ) -> maka_tools::ToolCatalog {
         let excluded: Vec<_> = catalog
             .definitions()
-            .filter(|tool| {
-                configuration
-                    .tools
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.contains(&tool.name))
-            })
+            .filter(|tool| !configuration.allows_tool(&tool.name))
             .map(|tool| tool.name.as_str())
             .collect();
         let catalog = catalog.excluding(&excluded);
@@ -611,11 +619,7 @@ impl RunAccess {
         name: &str,
     ) -> Result<ResolvedConfiguration, ToolError> {
         let configuration = self.check_context(context).await?;
-        if configuration
-            .tools
-            .as_ref()
-            .is_some_and(|allowed| !allowed.iter().any(|tool| tool == name))
-        {
+        if !configuration.allows_tool(name) {
             return Err(ToolError::Failed(
                 "Tool is outside this Run's current permission ceiling".into(),
             ));
@@ -664,10 +668,7 @@ impl RunAccess {
                 )
                 .await?;
             if let Some(name) = tool_name
-                && current
-                    .tools
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.iter().any(|allowed_name| allowed_name == name))
+                && !current.allows_tool(name)
             {
                 return Err(ToolError::Failed(
                     "Tool is outside this Run's current permission ceiling".into(),
@@ -841,11 +842,7 @@ impl RunAccess {
             .live_configuration()
             .await
             .map_err(|error| error.to_string())?;
-        if configuration
-            .tools
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&descriptor.name))
-        {
+        if !configuration.allows_tool(&descriptor.name) {
             return Err("agent_external_tool_outside_permission_ceiling".into());
         }
         if let Some(diagnostic) = descriptor
@@ -1285,22 +1282,35 @@ impl Access for RunAccess {
                 return Err(ToolError::Failed("Permission boundary changed".into()));
             }
             let owner = self.owner().map_err(ToolError::Failed)?;
-            let grants = owner
-                .durable
-                .interactions()
-                .permission_grants(&self.execution, Some(target), basis, source)
+            owner
+                .permission_grants(&self.execution, target, basis, source)
                 .await
-                .map_err(|error| ToolError::Persistence(error.to_string()))?;
-            Ok(grants
-                .into_iter()
-                .map(|grant| PermissionGrant {
-                    approval_id: grant.approval_id,
-                    request_id: grant.request_id,
-                    permissions: grant.permissions,
-                    scope: grant.scope,
-                })
-                .collect())
         })
+    }
+}
+impl Owner {
+    pub(super) async fn permission_grants(
+        &self,
+        execution: &ExecutionIdentity,
+        target: &AuthorizationObligation,
+        basis: &PermissionBasis,
+        source: PermissionSource,
+    ) -> Result<Vec<PermissionGrant>, ToolError> {
+        let grants = self
+            .durable
+            .interactions()
+            .permission_grants(execution, Some(target), basis, source)
+            .await
+            .map_err(|error| ToolError::Persistence(error.to_string()))?;
+        Ok(grants
+            .into_iter()
+            .map(|grant| PermissionGrant {
+                approval_id: grant.approval_id,
+                request_id: grant.request_id,
+                permissions: grant.permissions,
+                scope: grant.scope,
+            })
+            .collect())
     }
 }
 

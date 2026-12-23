@@ -221,7 +221,11 @@ function Column(props: {
       // others take the page's, over a hairline.
       header={<PageHeader title={props.title} root left={props.left} right={props.right} background={props.sidebar ? props.surface : undefined} />}
     >
-      <View style={{ flex: 1, backgroundColor: props.surface }}>{props.children}</View>
+      {/* iPadOS's floating sidebar lies over the leading edge of the columns after it, which the page gets as its leading
+          safe-area inset: the content starts after it, the surface still runs under it. */}
+      <View style={{ flex: 1, backgroundColor: props.surface, paddingLeft: "env(safe-area-inset-left)", paddingRight: "env(safe-area-inset-right)" }}>
+        {props.children}
+      </View>
     </NavPage>
   );
 }

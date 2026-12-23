@@ -35,11 +35,16 @@ pub struct MissingReturn {
     pub cell: maka_agent_facts::cells::CellId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingReturnScope {
+    AllPending,
+    SinceLastCompleted { before_run: RunId },
+}
+
 mod sql;
 pub(crate) use sql::{
     MissingReturns, PersistedExternalEffect, ReadDescriptor, ReadEffect, ReadReturn, load_run,
-    native_source_pending, persist, read_descriptor, read_descriptor_with_definition_ref,
-    read_original, replay, verify_native_source,
+    persist, read_descriptor, read_descriptor_with_definition_ref, read_original, replay,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,10 +107,29 @@ impl ExternalEffect {
         !self.known() || self.returned.is_none() || self.cleanup != OperationCleanup::Confirmed
     }
 
+    /// Whether this effect is an in-Host user interaction wait (Questions or
+    /// Forms) that holds no external workspace or OS side effects.
+    pub fn is_host_interaction(&self) -> bool {
+        match &self.reference {
+            Some(reference) => matches!(
+                reference.contract.name.as_str(),
+                "maka.interactions.Questions" | "maka.interactions.Forms"
+            ),
+            None => self
+                .display
+                .as_ref()
+                .and_then(|d| d.presentation.as_deref())
+                .is_some_and(|p| {
+                    p.starts_with("maka.interactions.Questions@")
+                        || p.starts_with("maka.interactions.Forms@")
+                }),
+        }
+    }
+
     /// Whether this effect still has an unsettled execution or unconfirmed
     /// cleanup that blocks settlement or retirement.
     pub fn unsettled(&self) -> bool {
-        self.pending() && !self.ended_unknown()
+        self.admitted && self.pending() && !self.ended_unknown()
     }
 
     fn prepared(descriptor: &ContentRef) -> Self {

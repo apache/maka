@@ -471,7 +471,7 @@ impl RootStore {
             let fetch = self
                 .log
                 .connection
-                .run(|connection| crate::content::packs::fetch_repack_candidates(connection))
+                .run(crate::content::packs::fetch_repack_candidates)
                 .await?;
             match fetch {
                 crate::content::packs::RepackFetch::Done => break,
@@ -541,20 +541,15 @@ impl RootStore {
             vacuumed_pages = vacuumed_pages.saturating_add(reclaimed);
         }
 
-        // In-place content_packs pointer updates leave sparsely populated contents leaf pages
-        // that PRAGMA incremental_vacuum cannot reclaim. Run a best-effort physical VACUUM when
-        // adjacent mergeable contents leaf slack exceeds threshold and conservative disk headroom
-        // permits.
-        if let Some((contents_pgsize, mergeable_slack, live_db_bytes)) = self
+        // In-place pointer updates (content_packs and Recall block repacks) leave sparsely
+        // populated leaf pages that PRAGMA incremental_vacuum cannot reclaim. Run a best-effort
+        // physical VACUUM when any tracked table's adjacent mergeable leaf slack exceeds threshold
+        // and conservative disk headroom permits.
+        if let Some(live_db_bytes) = self
             .log
             .connection
-            .read(|connection| read_contents_mergeable_slack(connection))
+            .read(move |connection| read_compact_vacuum_live_bytes(connection, min_slack_bytes))
             .await?
-            && full_vacuum_reclaimable_bytes_with_min(
-                contents_pgsize,
-                mergeable_slack,
-                min_slack_bytes,
-            ) > 0
         {
             let enough_space = tokio::task::spawn_blocking({
                 let dir = root_path.clone();
@@ -817,37 +812,35 @@ fn is_missing_dbstat_vtab(error: &rusqlite::Error) -> bool {
     msg.contains("no such table") && msg.contains("dbstat")
 }
 
-/// Measure VACUUM-mergeable leaf-page slack in `contents` plus conservative live DB bytes.
-/// Walks `dbstat` in B-tree DFS (rowid) order and counts only adjacent leaf pages that can
-/// actually pack into a single page with 10% headroom, guaranteeing zero false triggers on
-/// freshly VACUUMed tables regardless of row-size mix.
-pub(crate) fn read_contents_mergeable_slack(
-    connection: &Connection,
-) -> Result<Option<(u64, u64, u64)>, StoreError> {
+fn read_live_db_bytes(connection: &Connection) -> Result<u64, StoreError> {
     let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     let page_count: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
     let freelist_count: i64 =
         connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-    let live_db_bytes = (page_count.max(0) as u64)
+    Ok((page_count.max(0) as u64)
         .saturating_sub(freelist_count.max(0) as u64)
-        .saturating_mul(page_size.max(0) as u64);
+        .saturating_mul(page_size.max(0) as u64))
+}
 
-    let mut stmt = match connection
-        .prepare("SELECT pagetype, pgsize, unused FROM dbstat WHERE name = 'contents'")
-    {
-        Ok(stmt) => stmt,
-        Err(err) if is_missing_dbstat_vtab(&err) => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    let mut contents_pgsize = 0u64;
+fn read_table_mergeable_slack(
+    connection: &Connection,
+    table_name: &str,
+) -> Result<Option<(u64, u64)>, StoreError> {
+    let mut stmt =
+        match connection.prepare("SELECT pagetype, pgsize, unused FROM dbstat WHERE name = ?1") {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_dbstat_vtab(&err) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+    let mut table_pgsize = 0u64;
     let mut mergeable_slack = 0u64;
     let mut acc_used: Option<u64> = None;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([table_name])?;
     while let Some(row) = rows.next()? {
         let is_leaf = matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Text(b"leaf"));
         let pgsize = row.get::<_, i64>(1)?.max(0) as u64;
         let unused = row.get::<_, i64>(2)?.max(0) as u64;
-        contents_pgsize = contents_pgsize.saturating_add(pgsize);
+        table_pgsize = table_pgsize.saturating_add(pgsize);
         if !is_leaf || pgsize == 0 {
             continue;
         }
@@ -863,6 +856,38 @@ pub(crate) fn read_contents_mergeable_slack(
             }
         }
     }
+    Ok(Some((table_pgsize, mergeable_slack)))
+}
+
+fn read_compact_vacuum_live_bytes(
+    connection: &Connection,
+    min_slack_bytes: u64,
+) -> Result<Option<u64>, StoreError> {
+    let live_db_bytes = read_live_db_bytes(connection)?;
+    for table_name in ["contents", "agent_recall_messages"] {
+        let Some((pgsize, slack)) = read_table_mergeable_slack(connection, table_name)? else {
+            return Ok(None);
+        };
+        if full_vacuum_reclaimable_bytes_with_min(pgsize, slack, min_slack_bytes) > 0 {
+            return Ok(Some(live_db_bytes));
+        }
+    }
+    Ok(None)
+}
+
+/// Measure VACUUM-mergeable leaf-page slack in `contents` plus conservative live DB bytes.
+/// Walks `dbstat` in B-tree DFS (rowid) order and counts only adjacent leaf pages that can
+/// actually pack into a single page with 10% headroom, guaranteeing zero false triggers on
+/// freshly VACUUMed tables regardless of row-size mix.
+pub(crate) fn read_contents_mergeable_slack(
+    connection: &Connection,
+) -> Result<Option<(u64, u64, u64)>, StoreError> {
+    let live_db_bytes = read_live_db_bytes(connection)?;
+    let Some((contents_pgsize, mergeable_slack)) =
+        read_table_mergeable_slack(connection, "contents")?
+    else {
+        return Ok(None);
+    };
     Ok(Some((contents_pgsize, mergeable_slack, live_db_bytes)))
 }
 
@@ -2159,6 +2184,77 @@ mod tests {
                 crate::connection::StorageChangesSince::RequiresFullRescan { .. }
             ),
             "compacted mixed-size raw table must not trigger repeat VACUUM"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_storage_vacuums_fragmented_recall_messages_btree() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(dir.path(), &RootNamespaces::for_current_account().unwrap()).unwrap(),
+        );
+        let store = RootStore::open(owner, ROOT_MIGRATIONS).await.unwrap();
+
+        store
+            .log
+            .connection
+            .run(|conn| {
+                let tx = conn.transaction()?;
+                tx.execute_batch(
+                    "CREATE TABLE agent_recall_messages (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         body BLOB NOT NULL
+                     );",
+                )?;
+                {
+                    let mut insert =
+                        tx.prepare("INSERT INTO agent_recall_messages(body) VALUES (?1)")?;
+                    let big = vec![b'a'; 300];
+                    for _ in 0..4_000 {
+                        insert.execute([&big])?;
+                    }
+                }
+                tx.execute("UPDATE agent_recall_messages SET body = X''", [])?;
+                tx.commit()?;
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let db_path = dir.path().join(root::ROOT_DATABASE);
+        let size_before = fs::metadata(&db_path).unwrap().len();
+        let gen_before = store.write_generation();
+
+        let report = store
+            .compact_storage_with_vacuum_min_slack(256 * 1024)
+            .await
+            .unwrap();
+        let size_after = fs::metadata(&db_path).unwrap().len();
+
+        assert!(
+            size_after + 512 * 1024 <= size_before,
+            "compact_storage must VACUUM fragmented agent_recall_messages B-tree: before={size_before}, after={size_after}, report={report:?}"
+        );
+        assert!(
+            matches!(
+                store.storage_changes_since(gen_before),
+                crate::connection::StorageChangesSince::RequiresFullRescan { .. }
+            ),
+            "VACUUM must reset storage_feed generation"
+        );
+
+        let gen_after = store.write_generation();
+        let _report2 = store
+            .compact_storage_with_vacuum_min_slack(256 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            !matches!(
+                store.storage_changes_since(gen_after),
+                crate::connection::StorageChangesSince::RequiresFullRescan { .. }
+            ),
+            "subsequent compact_storage must stay a no-op once Recall B-tree is compact"
         );
     }
 }

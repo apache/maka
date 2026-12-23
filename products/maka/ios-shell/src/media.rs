@@ -19,9 +19,11 @@
 
 #[cfg(any(target_os = "ios", test))]
 use crate::attachments::MAX_BYTES;
+#[cfg(target_os = "ios")]
+use nsh_core::element::blocking;
 use nsh_core::{
     ImageData,
-    element::{Instance, JsError, JsHost, JsOwned, Later, PropError, Ret, TsTypes, blocking},
+    element::{Instance, JsError, JsHost, JsOwned, Later, PropError, Ret, TsTypes},
 };
 use serde_json::Value;
 use std::{
@@ -41,12 +43,14 @@ fn error(message: impl ToString) -> JsError {
     JsError::Error(message.to_string())
 }
 
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 struct StagedFile {
     _directory: TempDir,
     path: PathBuf,
 }
 
 impl StagedFile {
+    #[cfg(any(target_os = "ios", test))]
     fn new(name: &str) -> Result<Self, JsError> {
         if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name)
             || name.contains(['\\', ':'])
@@ -62,6 +66,20 @@ impl StagedFile {
         })
     }
 
+    #[cfg(any(target_os = "ios", test))]
+    fn copy_from_provider(path: &Path) -> Result<Self, JsError> {
+        // PHPicker lends the URL only until its callback returns. Keep the actual
+        // container extension for AVFoundation, not the eventual export's suffix.
+        let name = Path::new("input").with_extension(path.extension().unwrap_or_default());
+        let name = name
+            .to_str()
+            .ok_or_else(|| error("Invalid media extension"))?;
+        let file = Self::new(name)?;
+        std::fs::copy(path, &file.path).map_err(error)?;
+        Ok(file)
+    }
+
+    #[cfg(target_os = "ios")]
     async fn write(name: String, blob: ImageData) -> Result<Self, JsError> {
         blocking(move || {
             let file = Self::new(&name)?;
@@ -73,35 +91,101 @@ impl StagedFile {
     }
 }
 
-fn video_name(mime: &str) -> Result<&'static str, JsError> {
-    match mime {
-        "video/mp4" | "video/x-m4v" => Ok("clip.mp4"),
-        "video/quicktime" => Ok("clip.mov"),
-        "video/3gpp" => Ok("clip.3gp"),
-        "video/webm" => Ok("clip.webm"),
-        "video/x-matroska" => Ok("clip.mkv"),
-        "video/x-msvideo" => Ok("clip.avi"),
-        _ if mime.starts_with("video/") && mime.len() > 6 => Ok("clip.video"),
-        _ => Err(error("Expected a video")),
+pub(crate) fn document_name(mime: &str, name: &str) -> Option<String> {
+    let suffix = match mime {
+        "application/pdf" => "pdf",
+        "text/plain" | "text/markdown" | "text/csv" | "application/json" => "txt",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        _ => return None,
+    };
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_matches([' ', '.']))
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 240
+                && !s.contains(['\\', ':'])
+                && !s.chars().any(char::is_control)
+        })
+        .unwrap_or("Document");
+    Some(format!("{stem}.{suffix}"))
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) enum PreviewItem {
+    Document(String),
+    Markup(&'static str),
+}
+
+pub(crate) struct PreviewResult(Option<nsh_core::picker::PickedFile>);
+
+impl Ret for PreviewResult {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "File | null".into()
+    }
+
+    fn into_js(self, host: &dyn JsHost) -> Result<JsOwned<'_>, PropError> {
+        let value = match self.0 {
+            Some(file) => host.new_file(&file.data, &file.mime, &file.name, None)?,
+            None => host.null(),
+        };
+        Ok(JsOwned::new(host, value))
     }
 }
 
-#[nsh_core::element::class]
-pub(crate) struct Playback {
-    file: StagedFile,
-}
-
-#[nsh_core::element::class]
-impl Playback {
-    #[getter]
-    pub fn path(&self) -> String {
-        self.file.path.to_string_lossy().into_owned()
+#[cfg(target_os = "ios")]
+pub(crate) async fn preview_document(
+    blob: ImageData,
+    item: PreviewItem,
+    cancel: CancellationToken,
+) -> Result<PreviewResult, JsError> {
+    if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
+        return Err(error("Invalid document size"));
     }
+    if cancel.is_cancelled() {
+        return Ok(PreviewResult(None));
+    }
+    let (name, editable) = match item {
+        PreviewItem::Document(name) => (name, false),
+        PreviewItem::Markup(name) => (name.into(), true),
+    };
+    let file = StagedFile::write(name, blob).await?;
+    let result = ios::quick_look::show(&file.path, editable, cancel.clone()).await;
+    blocking(move || {
+        use std::io::Read;
+
+        file._directory.close().map_err(error)?;
+        let Some(copy) = result? else {
+            return Ok(PreviewResult(None));
+        };
+        if cancel.is_cancelled() {
+            return Ok(PreviewResult(None));
+        }
+        let mut bytes = Vec::new();
+        copy.take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        check_size(bytes.len() as u64)?;
+        let image = nsh_platform_ios::prepare_image(bytes, "Markup", &Default::default())
+            .filter(|image| image.size.width.0 > 0 && image.size.height.0 > 0)
+            .ok_or_else(|| error("Invalid Markup image"))?;
+        check_size(image.data.bytes().len() as u64)?;
+        Ok(PreviewResult(Some(image)))
+    })
+    .await
+    .map_err(error)?
 }
 
-pub(crate) async fn playback(blob: ImageData, mime: String) -> Result<Instance<Playback>, JsError> {
-    let file = StagedFile::write(video_name(&mime)?.into(), blob).await?;
-    Ok(Instance::new(Playback { file }))
+#[cfg(not(target_os = "ios"))]
+pub(crate) async fn preview_document(
+    _: ImageData,
+    _: PreviewItem,
+    _: CancellationToken,
+) -> Result<PreviewResult, JsError> {
+    Err(error("Quick Look requires iOS"))
 }
 
 #[cfg(target_os = "ios")]
@@ -147,7 +231,7 @@ fn exported_video(path: &Path) -> Result<MediaBlob, JsError> {
     if bytes.get(4..8) != Some(b"ftyp")
         || !matches!(
             bytes.get(8..12),
-            Some(b"mp41" | b"mp42" | b"isom" | b"avc1" | b"iso2")
+            Some(b"mp41" | b"mp42" | b"isom" | b"avc1" | b"iso2" | b"iso5" | b"iso6" | b"M4V ")
         )
     {
         return Err(error("Expected an MPEG-4 movie"));
@@ -306,6 +390,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_uses_a_local_basename_and_the_allowed_mime_extension() {
+        assert_eq!(
+            document_name("application/pdf", "../Report.html").as_deref(),
+            Some("Report.pdf")
+        );
+        assert_eq!(
+            document_name("text/plain", "a:b.txt").as_deref(),
+            Some("Document.txt")
+        );
+        assert_eq!(document_name("text/html", "Report.pdf"), None);
+    }
+
+    #[test]
+    fn provider_movie_survives_callback_cleanup_with_its_container_extension() {
+        for name in ["movie.MOV", "movie.mp4", "movie.m4v"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join(name);
+            std::fs::write(&path, b"movie").unwrap();
+            let staged = StagedFile::copy_from_provider(&path).unwrap();
+            directory.close().unwrap();
+            assert_eq!(staged.path.extension(), path.extension());
+            assert_eq!(std::fs::read(&staged.path).unwrap(), b"movie");
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn exported_mp4_brands_reach_the_host_as_video() {
+        for brand in [b"mp42", b"iso5", b"iso6", b"M4V "] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut bytes = b"\0\0\0\x14ftypmp42\0\0\0\0isom".to_vec();
+            bytes[8..12].copy_from_slice(brand);
+            std::fs::write(file.path(), &bytes).unwrap();
+            let movie = exported_video(file.path()).unwrap();
+            assert_eq!(
+                maka_agent_facts::attachment::sniff_mime(movie.data.bytes()),
+                Some("video/mp4")
+            );
+        }
+    }
+
+    #[test]
     fn only_nonempty_mp4_exports_within_upload_limit_are_admitted() {
         let file = tempfile::NamedTempFile::new().unwrap();
         assert!(exported_video(file.path()).is_err());
@@ -323,8 +449,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn playback_uses_a_scoped_file_and_share_names_cannot_escape_it() {
+    #[test]
+    fn share_names_cannot_escape_staging() {
         for name in [
             "",
             ".",
@@ -337,14 +463,5 @@ mod tests {
         ] {
             assert!(StagedFile::new(name).is_err());
         }
-        assert!(video_name("image/png").is_err());
-        let file = playback(ImageData::new(b"movie"), "video/quicktime".into())
-            .await
-            .unwrap();
-        let path = file.with(Playback::path);
-        assert!(path.ends_with(".mov"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"movie");
-        drop(file);
-        assert!(!Path::new(&path).exists());
     }
 }

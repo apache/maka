@@ -59,6 +59,8 @@ mod replay_admission;
 mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
 pub(super) use replay_cache::PromptHandoffs;
+#[cfg(test)]
+pub(super) use replay_cache::take_session_prefix_stats;
 mod summary_repair;
 #[cfg(test)]
 mod tests;
@@ -188,6 +190,7 @@ pub(super) struct DriverModel {
     pub conversation: Arc<std::sync::Mutex<Option<maka_model::Conversation>>>,
     pub replay_cache: replay_cache::ReplayCache,
     pub handoffs: Arc<PromptHandoffs>,
+    pub video_view_enabled: bool,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -636,6 +639,16 @@ struct ItemContinuation {
 }
 
 impl DriverModel {
+    pub(super) fn media_projection(
+        &self,
+        modalities: maka_agent_facts::configuration::InputModalities,
+    ) -> preparation::MediaProjection {
+        preparation::MediaProjection::new(
+            modalities,
+            self.video_view_enabled && !modalities.video && modalities.image,
+        )
+    }
+
     async fn summary_instruction(
         &self,
         view: &RunView,
@@ -1002,7 +1015,7 @@ impl DriverModel {
                                 },
                                 content,
                                 view.spec.language,
-                                model.input_modalities(),
+                                self.media_projection(model.input_modalities()),
                                 true,
                                 source.message.origin.as_ref(),
                                 &self.resources,
@@ -1108,6 +1121,36 @@ impl DriverModel {
                 append_continuation_cue(view.spec.language, &mut messages).await?;
             }
         }
+        let manual_continuation_admission =
+            matches!(input.as_ref(), RunInput::Continuation { .. }) && view.steps.is_empty();
+        let bot_open_choices_digest = if !summary
+            && !matches!(mode, Preparation::ToolContinuation { .. })
+            && !manual_continuation_admission
+            && driver.owner.settings.bot
+            && driver.owner.bot.is(&view.spec.session_id)
+        {
+            Box::pin(async {
+                let open_choices = driver
+                    .owner
+                    .bot
+                    .open_choices(&view.spec.session_id)
+                    .await
+                    .map_err(|error| RunError::InvalidInput(error.to_string()))?;
+                if open_choices.is_empty() {
+                    Ok::<_, RunError>(None)
+                } else {
+                    let note = super::bot::format_open_choices_transient_note(&open_choices);
+                    let digest = maka_agent_engine::digest(&note)?;
+                    messages
+                        .append(maka_model::prompt::Message::user(note))
+                        .await?;
+                    Ok(Some(digest))
+                }
+            })
+            .await?
+        } else {
+            None
+        };
         let purpose = if summary {
             ModelPurpose::Summary
         } else {
@@ -1219,6 +1262,21 @@ impl DriverModel {
             } else {
                 None
             };
+            let inherited_wire = if !summary && matches!(target, PrepareStepFor::Dispatch) {
+                self.replay_cache
+                    .inherited_wire
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or_else(|| {
+                        (matches!(mode, Preparation::Initial) && view.run == self.execution.run_id)
+                            .then(|| self.handoffs.take(&view.spec.owner, &view.spec.session_id))
+                            .flatten()
+                            .and_then(|handoff| handoff.wire)
+                    })
+            } else {
+                None
+            };
             let reusable_wire = if let Some(snapshot) = &shared_snapshot
                 && !summary
                 && preflight.is_none()
@@ -1237,8 +1295,8 @@ impl DriverModel {
                     previous_checkpoint_id.as_deref(),
                     model,
                 )?;
-                let prior = match (&mode, cached_wire) {
-                    (Preparation::ToolContinuation { attempt }, Some(cached)) => {
+                let prior = match (&mode, cached_wire, inherited_wire) {
+                    (Preparation::ToolContinuation { attempt }, Some(cached), _) => {
                         match cached.take() {
                             Some((previous, _metadata)) => previous
                                 .extend(self, &scope, view, *attempt, &source_evidence, snapshot)
@@ -1246,21 +1304,39 @@ impl DriverModel {
                             None => None,
                         }
                     }
+                    (Preparation::Initial, _, Some(cached)) => match cached.take() {
+                        Some((previous, _metadata)) => {
+                            let encoding = maka_model::WireEncoding::new(
+                                settings.language,
+                                settings.provider,
+                                settings.options,
+                                &definitions,
+                            )?;
+                            previous
+                                .extend(
+                                    &view.spec.owner,
+                                    &view.spec.session_id,
+                                    encoding.codec(),
+                                    snapshot,
+                                )
+                                .await?
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
-                let had_prior = prior.is_some();
-                let prepared = if had_prior
-                    || matches!(
-                        mode,
-                        Preparation::Initial | Preparation::ToolContinuation { .. }
-                    )
-                {
+                let prepared = if matches!(
+                    mode,
+                    Preparation::Initial | Preparation::ToolContinuation { .. }
+                ) {
+                    let ephemeral_tail_messages = usize::from(bot_open_choices_digest.is_some());
                     if let Some(wire) = snapshot
-                        .prepare_chat_wire(
+                        .prepare_chat_wire_with_ephemeral_tail(
                             &mut prompt,
                             &settings,
                             &definitions,
                             prior,
+                            ephemeral_tail_messages,
                             &self.cancellation,
                         )
                         .await?
@@ -1274,25 +1350,51 @@ impl DriverModel {
                     None
                 };
                 #[cfg(test)]
-                if matches!(mode, Preparation::ToolContinuation { .. }) {
-                    let hit = had_prior && prepared.is_some();
-                    let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
-                    if hit {
-                        stats.wire_hits += 1;
-                    } else {
-                        stats.wire_misses += 1;
-                    }
-                    replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                match mode {
+                    Preparation::ToolContinuation { .. } => {
+                        let hit = prepared
+                            .as_ref()
+                            .is_some_and(|(_, wire, _)| wire.reused_messages() > 0);
+                        let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
                         if hit {
-                            s.wire_hits += 1;
+                            stats.wire_hits += 1;
                         } else {
-                            s.wire_misses += 1;
+                            stats.wire_misses += 1;
                         }
-                    });
+                        replay_cache::record_session_prefix_stat(
+                            &self.execution.session_id,
+                            |s| {
+                                if hit {
+                                    s.wire_hits += 1;
+                                } else {
+                                    s.wire_misses += 1;
+                                }
+                            },
+                        );
+                    }
+                    Preparation::Initial => {
+                        let reused = prepared
+                            .as_ref()
+                            .map_or(0, |(_, wire, _)| wire.reused_messages());
+                        if reused > 0 {
+                            let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+                            stats.inherited_wire_hits += 1;
+                            stats.inherited_wire_reused_messages = reused;
+                            replay_cache::record_session_prefix_stat(
+                                &self.execution.session_id,
+                                |s| {
+                                    s.inherited_wire_hits += 1;
+                                    s.inherited_wire_reused_messages = reused;
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 prepared
             } else {
                 drop(cached_wire);
+                drop(inherited_wire);
                 None
             };
             let needs_responses_confirm = self
@@ -1440,13 +1542,17 @@ impl DriverModel {
             };
             let recovery_contract = ContentBlob::json(&recovery_value)?;
             let capture = ContentBlob::json(&source_evidence)?;
-            let projection = ContentBlob::json(&json!({
+            let mut projection_value = json!({
                 "execution": self.execution, "canonicalRevision": source_evidence.current_revision,
                 "input": view.spec.input, "historicalSourceDigest": source_evidence.cut.digest,
                 "steering": steering_refs,
                 "notificationsDigest": maka_agent_engine::digest(&frozen.notifications)?,
                 "recoveredCellsDigest": maka_agent_engine::digest(&frozen.recovered_cells)?,
-            }))?;
+            });
+            if let Some(digest) = &bot_open_choices_digest {
+                projection_value["botOpenChoicesDigest"] = json!(digest);
+            }
+            let projection = ContentBlob::json(&projection_value)?;
             let mut request_context = model.context.clone();
             if let Some(context) = request_context.as_mut() {
                 context.operation = settings.operation;
@@ -2435,11 +2541,23 @@ impl DriverModel {
         }
     }
 
-    /// Keep this Run's last prompt prefix for the next Run of the session.
+    /// Keep this Run's last prompt and wire prefixes for the next Run of the session.
     pub(super) fn hand_off_prompt_prefix(&self) {
-        if let Some(prefix) = self.replay_cache.prompt_prefix.lock().unwrap().take() {
-            self.handoffs.put(prefix);
-        }
+        let prompt = self.replay_cache.prompt_prefix.lock().unwrap().take();
+        let wire = self
+            .replay_cache
+            .wire
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|cached| {
+                let (step_wire, permit) = cached.take()?;
+                let handoff = step_wire.into_handoff();
+                let bytes = handoff.heap_bytes();
+                self.resources
+                    .retain_idle_with_permit(handoff, bytes, Some(permit))
+            });
+        self.handoffs.put(prompt, wire);
     }
 
     /// Rebuild the history before a new Run from the previous Run's last prompt
@@ -2454,8 +2572,13 @@ impl DriverModel {
         target_digest: &str,
         cut: &maka_agent_state::session_history::HistoryCut,
     ) -> Result<Option<InheritedHistory>, RunError> {
-        let Some((prev, permit)) = self.handoffs.take(&view.spec.owner, &view.spec.session_id)
-        else {
+        let Some(handoff) = self.handoffs.take(&view.spec.owner, &view.spec.session_id) else {
+            return Ok(None);
+        };
+        if let Some(wire) = handoff.wire {
+            *self.replay_cache.inherited_wire.lock().unwrap() = Some(wire);
+        }
+        let Some((prev, permit)) = handoff.prompt.and_then(|prefix| prefix.take()) else {
             return Ok(None);
         };
         if prev.run == view.run
@@ -2734,7 +2857,7 @@ impl DriverModel {
             },
             notification,
             view.spec.language,
-            modalities,
+            self.media_projection(modalities),
             &self.resources,
             &self.cancellation,
         )
@@ -2753,7 +2876,7 @@ impl DriverModel {
                 knowledge.cell,
                 &knowledge.children,
                 view.spec.language,
-                modalities,
+                self.media_projection(modalities),
                 &self.resources,
                 &self.cancellation,
             )
@@ -2906,7 +3029,7 @@ impl DriverModel {
                                 reader.media_source(scope.clone().into()),
                                 projected_content.as_ref(),
                                 view.spec.language,
-                                modalities,
+                                self.media_projection(modalities),
                                 steering,
                                 None,
                                 &self.resources,
@@ -2936,7 +3059,7 @@ impl DriverModel {
                                     reader.media_source(scope.clone().into()),
                                     projected_content.as_ref(),
                                     view.spec.language,
-                                    modalities,
+                                    self.media_projection(modalities),
                                     steering,
                                     source.message.origin.as_ref(),
                                     &self.resources,
@@ -4223,7 +4346,7 @@ impl DriverModel {
                     cell,
                     &evidence,
                     language,
-                    modalities,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -4250,7 +4373,7 @@ impl DriverModel {
                     cell,
                     &knowledge.children,
                     language,
-                    modalities,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -4308,7 +4431,7 @@ impl DriverModel {
         attempt: ModelAttemptId,
         phase: maka_agent_facts::model::retry_transport::RetryTransportPhase,
     ) -> Result<(), RunError> {
-        use maka_agent_facts::model::retry_transport::{FallbackAvailability, RetryTransportPhase};
+        use maka_agent_facts::model::retry_transport::RetryTransportPhase;
         if view.run != self.execution.run_id || view.spec.session_id != self.execution.session_id {
             return Err(RunError::InvalidInput(
                 "transport selection belongs to another execution".into(),
@@ -4331,7 +4454,7 @@ impl DriverModel {
             }
             if phase == RetryTransportPhase::Fallback
                 && view.retry_phase != phase
-                && conversation.fallback_availability() != FallbackAvailability::WarmIdlePrimary
+                && !conversation.fallback_availability().can_fallback()
             {
                 return Err(unsupported("canonical-fallback-transport-unavailable"));
             }
@@ -6123,7 +6246,10 @@ fn run_went_through_skill_preparation(
     source_messages.iter().any(|source| {
         matches!(
             &source.message.origin,
-            None | Some(maka_agent_facts::message::MessageOrigin::Room { .. })
+            None | Some(
+                maka_agent_facts::message::MessageOrigin::Room { .. }
+                    | maka_agent_facts::message::MessageOrigin::RoomSpace { .. }
+            )
         ) || matches!(
             &source.message.origin,
             Some(maka_agent_facts::message::MessageOrigin::Session { execution, .. })
@@ -6545,6 +6671,7 @@ mod policy_tests {
         media_transport: MediaTransportCapabilities,
     ) -> ProviderConfig {
         ProviderConfig {
+            remote: None,
             adapter: None,
             connection_id: Some("conn-1".into()),
             kind: ProviderKind::OpenaiResponses,

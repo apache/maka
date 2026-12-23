@@ -3,7 +3,8 @@
 //!
 //! The app's `trigger` opens the list (`listbox.rs`, which `Combobox`
 //! shares): a popup anchored to the trigger on the desktops, a sheet at the
-//! bottom on touch screens. The select owns the behavior `gpui-base`'s
+//! bottom on touch screens, or the one `presentation` picks on any device.
+//! The select owns the behavior `gpui-base`'s
 //! thin `Select` root leaves to `gpui-component`'s styled
 //! `SearchableList` (`docs/dev/api-naming.md`): the value (controlled or
 //! not), the open state (`Menu`'s: `OpenState`, `onOpenChange` with its
@@ -58,8 +59,9 @@ use nsh_core::{
 };
 
 use crate::{
+    MenuPresentation,
     listbox::{self, Hooks, Listbox, Move, Parts, Query, Shown},
-    popup::{DropdownFrame, OpenChangeReason, OpenState},
+    popup::{DropdownFrame, OpenChangeReason, OpenState, PopupPlatform},
     terminal::{
         CLEAR, Tone, cell_height, is_terminal, mark_slot, tone_color, trigger_marks,
         trigger_marks_width,
@@ -77,6 +79,10 @@ pub struct SelectItem {
     /// screen readers say, what search and typeahead match, and the
     /// trigger's value for screen readers while it is chosen.
     pub title: SharedString,
+    /// More words search matches besides the title (`CommandItem::keywords`):
+    /// synonyms, an English name for a translated title.
+    #[prop(default)]
+    pub keywords: Vec<SharedString>,
     /// It cannot be chosen: the keys pass over it, presses do nothing,
     /// `disabled:` styles apply and screen readers say it is dimmed.
     #[prop(default)]
@@ -95,6 +101,16 @@ impl SelectItem {
             title: title.into(),
             ..Self::default()
         }
+    }
+
+    /// More words search matches ([`SelectItem::keywords`]).
+    pub fn keywords<I, S>(mut self, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<SharedString>,
+    {
+        self.keywords.extend(keywords.into_iter().map(Into::into));
+        self
     }
 
     /// Whether it cannot be chosen ([`SelectItem::disabled`]).
@@ -237,8 +253,8 @@ pub struct SelectProps {
     /// trigger shows it, muted, where the app gives no `trigger`; screen
     /// readers hear it as the trigger's value then.
     pub placeholder: Prop<Option<SharedString>>,
-    /// A search field above the items filters them by title (ignoring
-    /// case); `empty` shows while none matches.
+    /// A search field above the items filters them by title and keywords
+    /// (ignoring case); `empty` shows while none matches.
     #[prop(default)]
     pub searchable: Prop<bool>,
     /// The search field's placeholder.
@@ -262,7 +278,7 @@ pub struct SelectProps {
     #[prop(default)]
     pub cleanable: Prop<bool>,
     /// It does not open: no presses, no keyboard focus, `disabled:` styles
-    /// apply to the trigger and screen readers say it is dimmed.
+    /// apply to the select and its parts, and screen readers say it is dimmed.
     #[prop(default)]
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
@@ -271,53 +287,75 @@ pub struct SelectProps {
     /// or help line), read on the trigger after its name each time it is
     /// focused, as a view's `accessibilityDescribedBy`.
     pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
-    /// Desktops: the side of the trigger the list goes on (default
+    /// How the list presents itself: `"auto"` (default, a popup at the
+    /// trigger on the desktops, a sheet at the bottom on phones and
+    /// tablets), `"popover"` (always a popup at the trigger) or `"sheet"`
+    /// (always a sheet at the bottom over a backdrop), as `Menu`'s
+    /// `presentation`. A change while it is open or on its way out applies
+    /// at its next opening.
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
+    /// As a popup: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
     pub placement: Prop<Placement>,
-    /// Desktops: how it lines up with the trigger (default `"start"`).
+    /// As a popup: how it lines up with the trigger (default `"start"`).
     #[prop(default = Align::Start)]
     pub align: Prop<Align>,
-    /// Desktops: the gap between the trigger and the list.
+    /// As a popup: the gap between the trigger and the list.
     #[prop(default)]
     pub offset: Prop<Points>,
-    /// Desktops: the distance it keeps from the edges of the safe area.
+    /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
-    /// Desktops: the list opens with the chosen item's row over the
-    /// trigger, the rows before it above (`true`), or on the `placement`
-    /// side of the trigger (`false`). Left out, the platform's way: over
-    /// the trigger on macOS, as its pop-up buttons open; on the side
-    /// elsewhere, as Windows', Linux's and browsers' drop-down lists do.
-    /// With nothing chosen it opens on the side; a terminal's list always
-    /// does.
+    /// Desktops, as a popup: the list opens with the chosen item's row
+    /// over the trigger, the rows before it above (`true`), or on the
+    /// `placement` side of the trigger (`false`). Left out, the platform's
+    /// way: over the trigger on macOS, as its pop-up buttons open; on the
+    /// side elsewhere, as Windows', Linux's and browsers' drop-down lists
+    /// do. With nothing chosen it opens on the side; a terminal's list
+    /// always does.
     pub cover: Prop<Option<bool>>,
-    /// The classes of the popup (desktops: at least as wide as the
-    /// trigger, never taller than the room beside it) or of the sheet
-    /// (touch screens) the list is in.
+    /// The classes of the popup (at least as wide as the trigger, never
+    /// taller than the room beside it) or of the sheet the list is in.
     pub popup_class: Prop<Option<SharedString>>,
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
-    /// Desktops: classes the popup has in its first frame, which its
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
+    /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
     /// `popupClass` and `popupStyle`, as a state's styles do. A sheet
     /// comes in with its own motion.
     pub popup_starting_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup in its first frame, over
+    /// As a popup: the inline style of the popup in its first frame, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_starting_style: Prop<Style>,
-    /// Desktops: classes the popup has while it goes: it stays, taking no
+    /// As a popup: classes the popup has while it goes: it stays, taking no
     /// presses, until the transitions it has then ran (`onClose` after),
     /// so they run its exit.
     pub popup_ending_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup while it goes, over
+    /// As a popup: the inline style of the popup while it goes, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_ending_style: Prop<Style>,
-    /// Touch screens: the classes of the backdrop behind the sheet
+    /// As a sheet: the classes of the backdrop behind the sheet
     /// (pressing it closes the list).
     pub backdrop_class: Prop<Option<SharedString>>,
     /// The inline style of the backdrop, over its classes.
@@ -404,6 +442,11 @@ pub enum SelectEvent {
     /// The user tried to close the list without choosing (Escape or back,
     /// a press outside or on the backdrop).
     Cancel,
+    /// As a popup: the popup was placed: the side it went on (the other
+    /// side of `placement` when only that one had room), its frame in the
+    /// root view and the room on that side.
+    #[args(placement, bounds, available)]
+    Position(Placement, Bounds<Points>, Size<Points>),
 }
 
 /// The value, the app's when it sets one, else the select's own.
@@ -465,7 +508,7 @@ enum Opening {
 /// each, optionally disabled or in a section): the app's `trigger` opens
 /// the list, as a popup at the trigger on the desktops (at least as wide,
 /// never taller than the room beside it) and as a sheet at the bottom on
-/// phones and tablets. The keys move the highlight (Up, Down, Home, End,
+/// phones and tablets (`presentation` picks one on any device). The keys move the highlight (Up, Down, Home, End,
 /// Page Up and Down; letters and digits by typeahead), Return, Space or a
 /// press choose, Escape, back and a press outside close it; with
 /// `searchable` a field above the items filters them, with `cleanable` a
@@ -497,11 +540,16 @@ enum Opening {
 #[component]
 pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
+    // A disabled select never shows its list, even with `defaultOpen` or a
+    // controlled `open = true`.
+    let shown = move || open.get() && !props.disabled.get();
+    let shown_untracked = move || open.get_untracked() && !props.disabled.get_untracked();
     let value = ValueState::new(props.value, props.default_value);
     let current = computed(move || value.get());
     let lb = Listbox::new(
         props.items,
         props.searchable,
+        Prop::new(true),
         Query {
             controlled: props.query,
             default: props.default_query,
@@ -513,13 +561,26 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     let anchor = element_ref();
     // Opened by a pointer, the list gives the keyboard focus back where it
     // was as it closes, not to the trigger (`back`).
-    crate::popup::note_focus_origin(move || open.get(), anchor);
+    crate::popup::note_focus_origin(shown, anchor);
     // Its width, once it is laid out.
     let width = signal(None::<Points>);
     let focused = signal(false);
+    // Turning disabled closes an uncontrolled list (so re-enabling later
+    // does not reopen it) and drops any keyboard focus on the trigger.
+    effect(move || {
+        if props.disabled.get() {
+            untracked(|| {
+                open.reset_own();
+                if focused.get_untracked() {
+                    focused.set(false);
+                    anchor.blur();
+                }
+            });
+        }
+    });
     let opening = stored(Opening::Press);
     let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
-        if next && props.disabled.get_untracked() {
+        if props.disabled.get_untracked() {
             return;
         }
         if open.get_untracked() == next {
@@ -546,6 +607,9 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     let choose: Rc<dyn Fn(usize)> = {
         let change = change.clone();
         Rc::new(move |item| {
+            if props.disabled.get_untracked() {
+                return;
+            }
             let Some(next) = choosable(item) else {
                 return;
             };
@@ -566,7 +630,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     // Each opening starts on the chosen item, else as it was asked for.
     let was = stored(false);
     effect(move || {
-        let now = open.get();
+        let now = shown();
         if was.replace(now) == now {
             return;
         }
@@ -592,14 +656,14 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             });
         });
     });
-    lb.bind_keys(move || open.get(), choose.clone());
+    lb.bind_keys(shown, choose.clone());
 
     // The trigger's keys while it has the keyboard focus and the list is
     // closed: open it.
     {
         let change = change.clone();
         effect(move || {
-            if !focused.get() || open.get() || props.disabled.get() {
+            if !focused.get() || shown() || props.disabled.get() {
                 return;
             }
             let keys = [
@@ -631,14 +695,17 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     // opening and closing the list binds nothing again.
     listbox::bind_typeahead(
         move || {
-            if open.get() {
+            if shown() {
                 !props.searchable.get()
             } else {
                 focused.get() && !props.disabled.get()
             }
         },
         Rc::new(move |c| {
-            if open.get_untracked() {
+            if props.disabled.get_untracked() {
+                return;
+            }
+            if shown_untracked() {
                 lb.type_ahead(c);
                 return;
             }
@@ -657,7 +724,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     );
 
     let hooks = Hooks {
-        open: Rc::new(move || open.get()),
+        open: Rc::new(shown),
         selected: Rc::new(move |v| current.with(|c| c.as_ref() == Some(v))),
         choose,
         query_changed: Rc::new(move |query: &str| {
@@ -672,18 +739,26 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             cx.emit(SelectEvent::Close);
         }),
         // The keyboard goes back to the trigger, unless a press outside,
-        // Tab or the app's `onChange` took it somewhere else.
+        // Tab, disabling the select or the app's `onChange` took it
+        // somewhere else.
         back: Rc::new(move |popup| {
-            if !matches!(
-                open.take_closed_by(),
-                Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
-            ) {
+            let reason = open.take_closed_by();
+            if !props.disabled.get_untracked()
+                && !matches!(
+                    reason,
+                    Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
+                )
+            {
                 anchor.focus_back(popup);
             }
+        }),
+        position: Rc::new(move |p: &OverlayPosition| {
+            cx.emit(SelectEvent::Position(p.placement, p.bounds, p.available));
         }),
     };
     let parts = Parts {
         frame: DropdownFrame {
+            presentation: props.presentation,
             placement: props.placement,
             align: props.align,
             offset: props.offset,
@@ -696,6 +771,10 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             popup_ending_style: props.popup_ending_style,
             backdrop_class: props.backdrop_class,
             backdrop_style: props.backdrop_style,
+            platform: PopupPlatform {
+                macos: props.popup_macos,
+                windows: props.popup_windows,
+            },
         },
         list_class: props.list_class,
         list_style: props.list_style,
@@ -713,6 +792,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         render_item: props.render_item,
         render_group: props.render_group,
         empty: props.empty,
+        loading: Prop::new(false),
         footer: None,
         // Unless the app says otherwise (`cover`), on macOS the list opens
         // with the chosen item over the trigger, as the system's pop-up
@@ -733,7 +813,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     {
         let change = change.clone();
         listbox::bind_tab_out(
-            move || open.get(),
+            shown,
             Rc::new(move || change(false, OpenChangeReason::Focus)),
         );
     }
@@ -753,14 +833,14 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                 // focus: the highlighted row is its active descendant.
                 .accessibility_active_descendant(
                     move || {
-                        if open.get() { lb.active_row() } else { None }
+                        if shown() { lb.active_row() } else { None }
                     },
                 )
-                .accessibility_controls(move || open.get().then_some(lb.listbox))
+                .accessibility_controls(move || shown().then_some(lb.listbox))
                 .disabled(props.disabled)
                 .focusable(move || !props.disabled.get())
                 .accessibility_state(move || AccessibilityState {
-                    expanded: Some(open.get()),
+                    expanded: Some(shown()),
                     has_popup: true,
                     disabled: props.disabled.get(),
                     ..AccessibilityState::default()
@@ -783,22 +863,34 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                         })
                 })
                 .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
-                .on_focus(move || focused.set(true))
+                .on_focus(move || {
+                    if props.disabled.get_untracked() {
+                        anchor.blur();
+                        return;
+                    }
+                    focused.set(true);
+                })
                 .on_blur(move || focused.set(false))
                 .on_press(move || {
+                    if props.disabled.get_untracked() {
+                        return;
+                    }
                     opening.replace(Opening::Press);
-                    toggle(!open.get_untracked(), OpenChangeReason::TriggerPress);
+                    toggle(!shown_untracked(), OpenChangeReason::TriggerPress);
                 })
         }};
     }
     let clear_press = move || {
+        if props.disabled.get_untracked() {
+            return;
+        }
         if value.choose(None) {
             cx.emit(SelectEvent::Change(None));
         }
     };
     // The terminal's marks are lit while the trigger has the keys or its
     // list is open.
-    let lit = move || focused.get() || open.get();
+    let lit = move || !props.disabled.get() && (focused.get() || shown());
     let terminal = is_terminal();
     let trigger = match terminal {
         // The terminal's trigger, one row: the app's `trigger` (its
@@ -878,8 +970,11 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                 .child(trigger_marks(clear, lit, {
                     let toggle = toggle.clone();
                     move || {
+                        if props.disabled.get_untracked() {
+                            return;
+                        }
                         opening.replace(Opening::Press);
-                        toggle(!open.get_untracked(), OpenChangeReason::TriggerPress);
+                        toggle(!shown_untracked(), OpenChangeReason::TriggerPress);
                     }
                 }))
                 .into_element()
@@ -907,6 +1002,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         },
     );
     view()
+        .disabled(props.disabled)
         .child(trigger)
         .child(clear)
         .child(listbox::present(lb, anchor, width, parts, hooks))

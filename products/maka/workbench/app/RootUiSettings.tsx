@@ -31,6 +31,7 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
@@ -66,6 +67,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           align="start"
           offset={8}
           margin={8}
+          {...dropdownMotionProps('bottom', 'start')}
           popupStyle={{
             ...floatingStyle(),
             width: 420,
@@ -91,7 +93,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, lineHeight: 20, color: C.text }}>{title()}</Text>
+              <Text style={{ ...captionTextStyle, color: C.text }}>{title()}</Text>
               <Icon name="down" color={C.muted} size={14} />
             </Button>
           }

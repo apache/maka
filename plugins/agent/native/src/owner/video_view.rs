@@ -23,7 +23,6 @@ use maka_agent_authority::permissions::Access as _;
 use maka_agent_facts::{
     attachment::{normalize_media_mime, probe_media_mime},
     capability::ContentBlock,
-    read::ResourceAddress,
     tool_call::{ToolOrigin, ToolRejection},
     tool_output::{ToolContent, ToolOutput, ToolSuccess},
     tools::{
@@ -55,6 +54,8 @@ pub(in crate::owner) const NAME: &str = "VideoView";
 const PRESENTATION: &str = "maka.agent.Builtin@1/VideoView";
 
 const DESCRIPTION: &str = "Inspect a local workspace video or session video attachment (attachment:<id> or maka://session/...) by extracting timestamped frames and optional audio. Calling with only `path` returns metadata and an overview window. Specify `start`/`end` (seconds), `fps`, `resolution` (short side px, default 360), `modalities` (`frames`, `audio`, or `[]` for metadata only), or `cursor` (`next_cursor` from a previous call) to zoom into details or paginate.";
+
+const RESOURCES_ONLY_DESCRIPTION: &str = "Inspect a Maka session video attachment (attachment:<id> or maka://session/<id>/attachments/<id>; no local workspace file access) by extracting timestamped frames and optional audio. Calling with only `path` returns metadata and an overview window. Specify `start`/`end` (seconds), `fps`, `resolution` (short side px, default 360), `modalities` (`frames`, `audio`, or `[]` for metadata only), or `cursor` (`next_cursor` from a previous call) to zoom into details or paginate.";
 
 const DEFAULT_RESOLUTION_PX: u32 = 360;
 const MIN_RESOLUTION_PX: u32 = 64;
@@ -212,15 +213,38 @@ impl RequestBinding for VideoViewBinding {
                 return Ok(result);
             }
 
-            result.insert(
-                NAME.into(),
-                BoundTool::Prepared(Arc::new(BoundVideoView {
-                    owner,
-                    access,
-                    supports_audio: model.input_modalities.audio,
-                    connection_id: model.connection_id.clone(),
-                })),
-            );
+            let resources_only = access.resources_only();
+            let handler: Arc<dyn ToolPreparer> = Arc::new(BoundVideoView {
+                owner,
+                access,
+                supports_audio: model.input_modalities.audio,
+                connection_id: model.connection_id.clone(),
+                resources_only,
+            });
+            let bound = if resources_only {
+                let mut schema = serde_json::to_value(schemars::schema_for!(VideoViewInput))
+                    .expect("VideoView schema");
+                if let Some(path_obj) = schema
+                    .pointer_mut("/properties/path")
+                    .and_then(Value::as_object_mut)
+                {
+                    path_obj.insert(
+                        "description".into(),
+                        Value::String(
+                            "Session video attachment URI only: `attachment:<id>` or `maka://session/<id>/attachments/<id>`."
+                                .into(),
+                        ),
+                    );
+                }
+                BoundTool::Input {
+                    handler,
+                    schema,
+                    description: Some(RESOURCES_ONLY_DESCRIPTION.into()),
+                }
+            } else {
+                BoundTool::Prepared(handler)
+            };
+            result.insert(NAME.into(), bound);
             Ok(result)
         })
     }
@@ -231,6 +255,7 @@ struct BoundVideoView {
     access: Arc<RunAccess>,
     supports_audio: bool,
     connection_id: Option<String>,
+    resources_only: bool,
 }
 
 fn parse_view_request(
@@ -309,6 +334,7 @@ impl ToolPreparer for BoundVideoView {
         let access = self.access.clone();
         let supports_audio = self.supports_audio;
         let connection_id = self.connection_id.clone();
+        let resources_only = self.resources_only;
         Box::pin(async move {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
@@ -334,6 +360,7 @@ impl ToolPreparer for BoundVideoView {
                         &session_id,
                         &origin,
                         &path_raw,
+                        resources_only,
                         &cancellation,
                     )
                     .await?;
@@ -367,12 +394,14 @@ fn local_exec_context(owner: &Arc<Owner>) -> Result<local::LocalExecContext, Too
             .store
             .owned_root()
             .map_err(|e| ToolError::Failed(format!("State root unavailable: {e}")))?;
-        return Ok(local::LocalExecContext {
+        Ok(local::LocalExecContext {
             backend: Some(Arc::new(maka_host_runtime::sandbox::windows::Backend::new(
                 root.canonical_path(),
                 &owner.helper,
             ))),
-        });
+            state_root: Some(root.canonical_path().to_path_buf()),
+            helper: Some(owner.helper.clone()),
+        })
     }
     #[cfg(not(windows))]
     {
@@ -517,50 +546,32 @@ fn build_tool_success(file_name: &str, output: VideoViewOutput) -> ToolSuccess {
     ToolSuccess::content(ToolOutput::Json(meta), parts)
 }
 
-fn parse_session_artifact_id(source: &str, session_id: &str) -> Result<Option<String>, ToolError> {
-    if let Some(id) = source.strip_prefix("attachment:") {
-        let id = id.trim();
-        if id.is_empty() {
-            return Err(ToolError::Failed("Invalid attachment reference".into()));
-        }
-        return Ok(Some(id.to_owned()));
-    }
-    if source.starts_with("maka://") {
-        let parsed = ResourceAddress::parse(source)
-            .map_err(|e| ToolError::Failed(format!("Invalid Maka resource URI: {e}")))?;
-        return match parsed {
-            Some(ResourceAddress::SessionAttachment {
-                session_id: target_session,
-                attachment_id,
-            }) => {
-                if target_session != session_id {
-                    return Err(ToolError::Failed(
-                        "Cannot access video attachments from another session".into(),
-                    ));
-                }
-                Ok(Some(attachment_id))
-            }
-            Some(ResourceAddress::Attachment(id)) => Ok(Some(id)),
-            _ => Err(ToolError::Failed(format!(
-                "Unsupported video resource URI: {source}"
-            ))),
-        };
-    }
-    Ok(None)
+fn parse_session_artifact_ref(
+    source: &str,
+    session_id: &str,
+) -> Result<Option<(String, String)>, ToolError> {
+    super::attachments::parse_session_attachment_ref(source, session_id, "video")
+        .map_err(ToolError::Failed)
 }
 
-fn resolve_workspace_rel_path(raw: &str, workspace_root: &Path) -> Result<PathBuf, String> {
+fn resolve_workspace_rel_path(
+    raw: &str,
+    workspace_root: &Path,
+    workspace_dir: Option<&cap_std::fs::Dir>,
+) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("path must not be empty".into());
     }
-    let candidate = Path::new(trimmed);
+    let candidate = maka_fs_tools::normalize_system_alias(PathBuf::from(trimmed));
     let rel_input = if candidate.is_absolute() {
-        candidate
-            .strip_prefix(workspace_root)
-            .map_err(|_| "path must stay inside the selected workspace".to_owned())?
+        let stripped = match workspace_dir {
+            Some(dir) => maka_fs_tools::relative_to_captured(&candidate, workspace_root, dir),
+            None => candidate.strip_prefix(workspace_root).ok(),
+        };
+        stripped.ok_or_else(|| "path must stay inside the selected workspace".to_owned())?
     } else {
-        candidate
+        candidate.as_path()
     };
     let mut normalized = PathBuf::new();
     for component in rel_input.components() {
@@ -655,18 +666,31 @@ async fn load_video_source(
     session_id: &str,
     origin: &ToolOrigin,
     source: &str,
+    resources_only: bool,
     cancellation: &CancellationToken,
 ) -> Result<PreparedVideoSource, ToolError> {
-    if let Some(artifact_id) = parse_session_artifact_id(source, session_id)? {
+    if let Some((target_session, artifact_id)) = parse_session_artifact_ref(source, session_id)? {
+        owner
+            .authorize_session_attachment_read(session_id, &target_session)
+            .await
+            .map_err(|e| ToolError::Failed(super::session_tools::humanize_agent_error(e)))?;
         let scope = SessionScope {
             owner: owner.run_owner(),
-            session: session_id.to_owned(),
+            session: target_session,
         };
+        let resolved_id = owner
+            .durable
+            .artifacts()
+            .resolve(scope.clone(), artifact_id)
+            .await
+            .map_err(|e| ToolError::Failed(format!("Failed to read session video: {e}")))?
+            .ok_or_else(|| ToolError::Failed(format!("Session video not found: {source}")))?
+            .id;
         let cancel = cancellation.clone();
         let spooled = owner
             .durable
             .artifacts()
-            .with_reference_content(scope, artifact_id, move |artifact, reader| {
+            .with_reference_content(scope, resolved_id, move |artifact, reader| {
                 let mime = artifact
                     .mime_type
                     .as_deref()
@@ -708,6 +732,11 @@ async fn load_video_source(
         return Ok(spooled);
     }
 
+    if resources_only {
+        return Err(ToolError::Failed(
+            "This session can only inspect Maka session video attachments (attachment:<id> or maka://session/<id>/attachments/<id>), not local workspace files".into(),
+        ));
+    }
     let sandbox = access.sandbox_floor(origin).await?;
     let policy = match sandbox {
         Sandbox::Managed { filesystem, .. } => {
@@ -725,12 +754,15 @@ async fn load_video_source(
     let live = access.live_configuration().await?;
     let workspace = live.workspace;
     let raw_path = source.to_owned();
-    let (workspace_root, dir, _identity) =
-        tokio::task::spawn_blocking(move || maka_workspace_support::capture_selected(&workspace))
-            .await
-            .map_err(|e| ToolError::Failed(format!("Workspace capture failed: {e}")))?
+    let (workspace_root, dir, rel) = tokio::task::spawn_blocking(move || {
+        let (workspace_root, dir, _identity) = maka_workspace_support::capture_selected(&workspace)
             .map_err(|e| ToolError::Failed(format!("Workspace unavailable: {e}")))?;
-    let rel = resolve_workspace_rel_path(&raw_path, &workspace_root).map_err(ToolError::Failed)?;
+        let rel = resolve_workspace_rel_path(&raw_path, &workspace_root, Some(&dir))
+            .map_err(ToolError::Failed)?;
+        Ok::<_, ToolError>((workspace_root, dir, rel))
+    })
+    .await
+    .map_err(|e| ToolError::Failed(format!("Workspace capture failed: {e}")))??;
     let file_name = rel
         .file_name()
         .and_then(|n| n.to_str())
@@ -1134,5 +1166,53 @@ mod tests {
             }
             other => panic!("expected Json projection for metadata-only result, got {other:?}"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_workspace_rel_path_accepts_macos_tmp_alias() {
+        let root = Path::new("/private/tmp/demo-ws");
+        assert_eq!(
+            resolve_workspace_rel_path("/tmp/demo-ws/media/clip.mp4", root, None).unwrap(),
+            PathBuf::from("media/clip.mp4")
+        );
+        assert!(resolve_workspace_rel_path("/tmp/other/clip.mp4", root, None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_workspace_rel_path_accepts_windows_casing_and_verbatim_prefixes() {
+        use cap_std::{ambient_authority, fs::Dir};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = maka_sandbox::canonical_policy_path(temp.path()).unwrap();
+        let dir = Dir::open_ambient_dir(&workspace, ambient_authority()).unwrap();
+        let workspace_str = workspace.to_str().unwrap();
+
+        let lower = format!(r"{}\media\clip.mp4", workspace_str.to_ascii_lowercase());
+        let forward = format!(
+            "{}/media/clip.mp4",
+            workspace_str.to_ascii_lowercase().replace('\\', "/")
+        );
+        let verbatim = format!(r"\\?\{}\media\clip.mp4", workspace_str);
+
+        for candidate in [&lower, &forward, &verbatim] {
+            assert_eq!(
+                resolve_workspace_rel_path(candidate, &workspace, Some(&dir)).unwrap(),
+                PathBuf::from("media").join("clip.mp4"),
+                "candidate: {candidate}"
+            );
+        }
+
+        let verbatim_root = std::fs::canonicalize(temp.path()).unwrap();
+        assert_eq!(
+            resolve_workspace_rel_path(&lower, &verbatim_root, Some(&dir)).unwrap(),
+            PathBuf::from("media").join("clip.mp4")
+        );
+
+        let outside = workspace.parent().unwrap().join("other\\clip.mp4");
+        assert!(
+            resolve_workspace_rel_path(outside.to_str().unwrap(), &workspace, Some(&dir)).is_err()
+        );
     }
 }

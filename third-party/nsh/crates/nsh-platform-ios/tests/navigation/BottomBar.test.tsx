@@ -17,7 +17,14 @@ test("hidesBottomBarWhenPushed survives cancelled edge swipe and restores on set
   await app.waitFor("depth=2 selected=1 hits=1");
 
   // Partial edge swipe cancelled: page stays pushed and TabBar stays hidden.
-  await app.drag("id:edge", { x: 60, y: 0 });
+  // A moving finger flicks even a short swipe through. Lift at rest.
+  await app.dragAndHold("id:edge", { x: 60, y: 0 });
+  try {
+    await app.waitFor("text:back dragging");
+  } finally {
+    await app.drop();
+  }
+  await app.waitFor("text:back cancelled");
   await app.wait(800);
   expect(app.shows("depth=2 selected=1 hits=1")).toBe(true);
   await app.press("id:bottom-right");

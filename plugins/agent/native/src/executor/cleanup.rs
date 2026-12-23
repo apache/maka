@@ -131,8 +131,8 @@ pub(crate) async fn open(
                 let pipe = !binding.task.is_pty();
                 Some((binding.snapshot, pipe))
             }
-            Some(RecoveryDescriptor::Service { .. }) => {
-                return Err(unavailable("Native cleanup has a service binding"));
+            Some(RecoveryDescriptor::Service { .. } | RecoveryDescriptor::Remote { .. }) => {
+                return Err(unavailable("Native cleanup has a non-native binding"));
             }
         };
         let watch = EvidenceWatch::open(&input.private_resource, EvidenceInterest::Cleanup)
@@ -176,7 +176,7 @@ pub(crate) async fn open(
             Some(original)
         }
         None => None,
-        Some(RecoveryDescriptor::Native { .. }) => {
+        Some(RecoveryDescriptor::Native { .. } | RecoveryDescriptor::Remote { .. }) => {
             return Err(unavailable("Service cleanup has a native binding"));
         }
     };

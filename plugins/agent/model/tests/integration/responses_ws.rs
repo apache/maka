@@ -40,6 +40,7 @@ fn ws_request(base_url: &str, text: &str) -> ModelRequest {
         operation: maka_agent_facts::context::ModelOperation::Inference,
         language: maka_agent_facts::language::Language::EN,
         provider: ProviderConfig {
+            remote: None,
             image_input: None,
             adapter: None,
             connection_id: Some("conn-ws".into()),

@@ -395,7 +395,7 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
             }};
             "#,
             contract = serde_json::to_string(&plugin_contract()).unwrap(),
-            close_url = format!("http://{http_addr}/goodbye"),
+            close_url = format_args!("http://{http_addr}/goodbye"),
         );
 
         let plugin_pkg = make_package(
@@ -4031,5 +4031,379 @@ async fn adopt_cancels_in_flight_background_js_activate_and_activates_replacemen
 
     assert!(application.client().snapshot().cleanup_error.is_none());
     application.shutdown().await.unwrap();
+    store.drain().await;
+}
+
+#[tokio::test]
+async fn stage_browser_bundled_host_activates_and_serves_tools_and_control() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("resolve repo root");
+    let script = r#"
+const { createRequire } = require('node:module');
+const path = require('node:path');
+const repo = process.argv[1];
+const depRoot = process.env.MAKA_JS_DEPS || repo;
+const req = createRequire(path.join(depRoot, 'package.json'));
+const esbuild = req('esbuild');
+const pluginDir = path.join(repo, 'plugins', 'application', 'stage-browser');
+
+(async () => {
+  const hostBuild = await esbuild.build({
+    absWorkingDir: repo,
+    entryPoints: [path.join(pluginDir, 'host.ts')],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+    target: 'es2022',
+    nodePaths: [path.join(depRoot, 'node_modules')],
+  });
+  const pkgBuild = await esbuild.build({
+    absWorkingDir: repo,
+    entryPoints: [path.join(pluginDir, 'package.ts')],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    target: 'es2022',
+    nodePaths: [path.join(depRoot, 'node_modules')],
+  });
+  const mod = { exports: {} };
+  const fn = new Function('exports', 'require', 'module', pkgBuild.outputFiles[0].text);
+  fn(mod.exports, req, mod);
+  const manifest = mod.exports.default;
+  process.stdout.write(JSON.stringify({
+    hostJs: hostBuild.outputFiles[0].text,
+    manifest: {
+      schemaVersion: manifest.schemaVersion,
+      id: manifest.id,
+      application: {
+        host: manifest.application.host,
+      },
+    },
+  }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(repo_root)
+        .output()
+        .expect("bundle stage-browser host.ts and package.ts via node + esbuild");
+    assert!(
+        output.status.success(),
+        "esbuild bundle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse bundle json");
+    let host_js = parsed["hostJs"].as_str().expect("hostJs").to_owned();
+    let manifest_bytes = serde_json::to_vec(&parsed["manifest"]).expect("serialize manifest");
+
+    let stage_browser_pkg = Package::new(BTreeMap::from([
+        ("maka.extension.json".into(), manifest_bytes),
+        ("host.js".into(), host_js.into_bytes()),
+    ]))
+    .unwrap();
+
+    let tools_contract: Contract = serde_json::from_value(
+        parsed["manifest"]["application"]["host"]["exports"]["tools"]["contract"].clone(),
+    )
+    .expect("tools contract");
+    let control_contract: Contract = serde_json::from_value(
+        parsed["manifest"]["application"]["host"]["exports"]["control"]["contract"].clone(),
+    )
+    .expect("control contract");
+
+    let gateway_pkg = make_package(
+        "test.stage_browser.gateway",
+        Declaration {
+            host: Some(EntryDeclaration {
+                implementation: Implementation::Native {
+                    implementation: "test.stage_browser.gateway.native".into(),
+                },
+                configuration: json!({"type": "object"}).into(),
+                imports: BTreeMap::from([
+                    (
+                        "tools".into(),
+                        Import {
+                            contract: tools_contract,
+                            cardinality: Cardinality::One,
+                        },
+                    ),
+                    (
+                        "control".into(),
+                        Import {
+                            contract: control_contract,
+                            cardinality: Cardinality::One,
+                        },
+                    ),
+                ]),
+                exports: BTreeMap::new(),
+            }),
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: None,
+        },
+        vec![],
+    );
+
+    let mut native = NativeRegistry::default();
+    native
+        .insert(
+            "test.stage_browser.gateway.native".into(),
+            Arc::new(|_, _| {
+                Box::pin(async {
+                    NativeActivation {
+                        exports: Ok(BTreeMap::new()),
+                        owner: Arc::new(()),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &dir.path().join("root"),
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let gateway_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    let source = store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "stage-browser": {
+                        "key": Uuid::new_v4(),
+                        "package": {"source": "pinned", "package": stage_browser_pkg.application_ref()},
+                        "usePackage": "host"
+                    },
+                    "gateway": {
+                        "key": gateway_key,
+                        "package": {"source": "pinned", "package": gateway_pkg.application_ref()},
+                        "usePackage": "host",
+                        "bindings": {
+                            "tools": [{"kind": "instance", "path": ["stage-browser"], "export": "tools"}],
+                            "control": [{"kind": "instance", "path": ["stage-browser"], "export": "control"}]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![stage_browser_pkg, gateway_pkg],
+        )
+        .await
+        .unwrap();
+
+    let configuration = Configuration::PublicHost {
+        endpoints: serde_json::from_value(json!({
+            "tools": {
+                "consumer": [gateway_key],
+                "import": "tools",
+                "grant": {
+                    "methods": ["listTools", "callTool"],
+                    "recovery": false
+                }
+            },
+            "control": {
+                "consumer": [gateway_key],
+                "import": "control",
+                "grant": {
+                    "methods": ["snapshot", "pollOpenRequests"],
+                    "recovery": false
+                }
+            }
+        }))
+        .unwrap(),
+        product_methods: Default::default(),
+    };
+    store
+        .select_committed_application_launch(source, serde_json::to_value(&configuration).unwrap())
+        .await
+        .unwrap();
+
+    let host = Host::open_with_options(
+        store.clone(),
+        deployment,
+        native,
+        Some(maka_host_js::factory(Default::default())),
+        configuration,
+        Options {
+            lifecycle_mode: LifecycleMode::Ephemeral,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    #[cfg(unix)]
+    let address = {
+        let sock_dir = dir.path().join("sock");
+        private_directory(&sock_dir).unwrap();
+        sock_dir.join("host.sock")
+    };
+    #[cfg(windows)]
+    let address = std::path::PathBuf::from(format!(
+        r"\\.\pipe\maka-js-stage-browser-test-{}",
+        Uuid::new_v4()
+    ));
+    let local = LocalListener::bind(&address).unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn({
+        let stop = stop.clone();
+        async move { host.serve(local, None, stop).await }
+    });
+
+    let client = Client::connect(&address, None).await.unwrap();
+
+    async fn call_query(
+        client: &Client,
+        endpoint: &str,
+        method: &str,
+        input: Value,
+    ) -> Result<Value, String> {
+        let mut call = client
+            .call(endpoint, method.into(), input, Default::default())
+            .await?;
+        call.start().await?;
+        match call.receive().await? {
+            Reply::Finished { result, cleanup } => {
+                cleanup?;
+                result
+            }
+            other => Err(format!("unexpected reply: {other:?}")),
+        }
+    }
+
+    async fn call_mutation(
+        client: &Client,
+        endpoint: &str,
+        method: &str,
+        input: Value,
+    ) -> Result<Value, String> {
+        let mut call = client
+            .call(endpoint, method.into(), input, Default::default())
+            .await?;
+        call.start().await?;
+        let reply = match call.receive().await? {
+            Reply::Prepared { .. } => call.confirm(Value::Null).await?,
+            other => other,
+        };
+        match reply {
+            Reply::Mutation { reply, cleanup } => {
+                cleanup?;
+                match reply.receipt {
+                    maka_plugin_core::operation::Receipt::Recorded {
+                        outcome:
+                            maka_plugin_core::operation::OperationOutcome::Returned {
+                                result:
+                                    maka_plugin_core::operation::OperationResult::Success { value },
+                            },
+                        ..
+                    } => Ok(value),
+                    other => Err(format!("unexpected mutation receipt: {other:?}")),
+                }
+            }
+            Reply::Finished { result, cleanup } => {
+                cleanup?;
+                result
+            }
+            other => Err(format!("unexpected mutation reply: {other:?}")),
+        }
+    }
+
+    let listed = call_query(&client, "tools", "listTools", json!({}))
+        .await
+        .unwrap();
+    let tools = listed["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], json!("BrowserOpen"));
+
+    let initial_snap = call_query(&client, "control", "snapshot", json!({}))
+        .await
+        .unwrap();
+    let boot_id = initial_snap["bootId"].as_str().expect("bootId");
+    assert!(!boot_id.is_empty());
+    assert_eq!(initial_snap["seq"], json!(0));
+    assert_eq!(initial_snap["requests"], json!([]));
+
+    let opened = call_mutation(
+        &client,
+        "tools",
+        "callTool",
+        json!({
+            "name": "BrowserOpen",
+            "arguments": {
+                "url": "https://example.com/stage-browser-abi",
+                "title": "ABI Check",
+                "newTab": true
+            },
+            "sessionId": "sess-abi"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["isError"], json!(false));
+    assert_eq!(opened["content"]["ok"], json!(true));
+    assert_eq!(
+        opened["content"]["url"],
+        json!("https://example.com/stage-browser-abi")
+    );
+
+    let polled = call_query(
+        &client,
+        "control",
+        "pollOpenRequests",
+        json!({
+            "afterSeq": 0,
+            "bootId": boot_id,
+            "timeoutMs": 1000
+        }),
+    )
+    .await
+    .unwrap();
+    let requests = polled["requests"].as_array().expect("requests array");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["url"],
+        json!("https://example.com/stage-browser-abi")
+    );
+    assert_eq!(requests[0]["title"], json!("ABI Check"));
+    assert_eq!(requests[0]["newTab"], json!(true));
+    assert_eq!(requests[0]["sessionId"], json!("sess-abi"));
+
+    let blocked = call_mutation(
+        &client,
+        "tools",
+        "callTool",
+        json!({
+            "name": "BrowserOpen",
+            "arguments": { "url": "javascript:alert(1)" },
+            "sessionId": "sess-abi"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked["isError"], json!(true));
+    assert_eq!(blocked["content"]["reason"], json!("unsupported_scheme"));
+
+    drop(client);
+    stop.cancel();
+    server.await.unwrap().unwrap();
     store.drain().await;
 }

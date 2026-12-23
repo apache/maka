@@ -29,6 +29,8 @@ use nsh_platform_macos::{
     objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSSize},
 };
 
+/// What the page does next: 1 focuses the stop, 2 the field, 3 blurs the
+/// stop, 4 dismisses the keyboard, 5 widens the stop, 6 disables the stop.
 static ACTION: AtomicU8 = AtomicU8::new(0);
 /// Focus and blur events, in order, as `focus field` / `blur stop`.
 static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());

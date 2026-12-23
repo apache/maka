@@ -320,6 +320,22 @@ impl Owner {
     pub fn activated(self: &Arc<Self>) {
         if self.store.checkpoint_execution().is_none() {
             self.recover_removed_sessions();
+            let store = self.store.clone();
+            self.background(move |stop| async move {
+                let result = async {
+                    let data = store.data_writer()?;
+                    while !stop.is_cancelled() {
+                        if !maka_agent_state::recall::backfill_step(&data).await? {
+                            break;
+                        }
+                    }
+                    Ok::<_, maka_event_log::StoreError>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::error!(%error, "Recall index backfill stopped");
+                }
+            });
         }
         self.scheduler.bind(self);
         self.todo.bind(self);
@@ -338,6 +354,9 @@ impl Owner {
             self.start_completion_notifications();
             self.start_automatic_memory();
             self.start_root_delivery();
+            if let Some(network) = &self.network {
+                network.bind(joined_rooms::RoomReceiver(Arc::downgrade(self)));
+            }
         }
         let owner = self.clone();
         self.producers.spawn(async move { owner.schedule().await });
@@ -655,7 +674,7 @@ impl Owner {
                         || runs
                             .finishing
                             .get(&entry.session_id)
-                            .is_some_and(|finishing| *finishing == entry.run)
+                            .is_some_and(|finishing| finishing.run == entry.run)
                     {
                         continue;
                     }
@@ -849,7 +868,7 @@ impl Owner {
                 .frontier(run)
                 .await
                 .map_err(|e| e.to_string())?;
-            if latest.terminal.is_none() || latest.blocks_followup() {
+            if latest.terminal.is_none() || self.followup_blocked(&latest).await? {
                 return Ok(AdmissionOutcome::Deferred);
             }
         }
@@ -1302,7 +1321,7 @@ impl Owner {
                 .run_with_capabilities(current, claim.clone(), cancellation.clone())
                 .await;
             drop(activity.take());
-            let transient = matches!(cleanup, OperationCleanup::Confirmed)
+            let transient = matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                 && result.as_ref().is_err_and(transient_driver_error);
             if !transient || retries == DRIVER_RETRY_DELAYS.len() {
                 break (result, cleanup);
@@ -1348,7 +1367,7 @@ impl Owner {
         let result = match result {
             Err(error)
                 if !taken_over
-                    && matches!(cleanup, OperationCleanup::Confirmed)
+                    && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                     && !self.stop.is_cancelled()
                     && !cancellation.is_cancelled()
                     && fails_run(&error) =>
@@ -1370,7 +1389,7 @@ impl Owner {
             }
             result => result,
         };
-        if matches!(&cleanup, OperationCleanup::Unconfirmed) {
+        if matches!(&cleanup, super::driver_cleanup::ScopeCleanup::Unconfirmed) {
             tracing::error!(stage = "queue_cleanup_unconfirmed", cause = "cleanup_unconfirmed", consequence = "resources_retained", run_id = %run, session_id = %session, turn_id = %turn, activation = %self.revision.activation, outcome = ?result, "Agent original Root work remains unconfirmed");
         } else if let Err(error) = &result {
             let cause = match error {
@@ -1457,7 +1476,12 @@ impl Owner {
             )
             .await;
         drop(root);
-        (cleanup, retry)
+        let completion_cleanup = match cleanup {
+            super::driver_cleanup::ScopeCleanup::Confirmed => OperationCleanup::Confirmed,
+            super::driver_cleanup::ScopeCleanup::Pending
+            | super::driver_cleanup::ScopeCleanup::Unconfirmed => OperationCleanup::Unconfirmed,
+        };
+        (completion_cleanup, retry)
     }
 
     async fn abandon_local_probe(
@@ -1592,7 +1616,7 @@ impl Owner {
         if runs
             .finishing
             .get(session)
-            .is_some_and(|finishing| *finishing == run)
+            .is_some_and(|finishing| finishing.run == run)
         {
             runs.finishing.remove(session);
         }

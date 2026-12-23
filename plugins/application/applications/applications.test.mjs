@@ -25,6 +25,7 @@ import {
   applicationFileName,
   applicationListsEqual,
   applicationSearchTerms,
+  macApplicationTrashDescriptor,
 } from './applications.ts';
 
 test('application name helpers prefer localized display name and search both Chinese and English terms', () => {
@@ -90,4 +91,26 @@ test('applicationListsEqual skips updates only when list contents match', () => 
     false,
   );
   assert.equal(applicationListsEqual(list, list.slice(0, 1), sameMac), false);
+});
+
+test('macApplicationTrashDescriptor gates on removable and distinguishes running apps', () => {
+  const tr = (key, params = {}) =>
+    key.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''));
+
+  assert.equal(
+    macApplicationTrashDescriptor(
+      { path: '/System/Library/CoreServices/Finder.app', removable: false },
+      false,
+      tr,
+    ),
+    null,
+  );
+  assert.equal(macApplicationTrashDescriptor({ path: '/Applications/Maka.app' }, true, tr), null);
+
+  const userApp = { path: '/Applications/WeChat.app', localizedName: '微信', removable: true };
+  const idle = macApplicationTrashDescriptor(userApp, false, tr);
+  const running = macApplicationTrashDescriptor(userApp, true, tr);
+  assert.ok(idle && running);
+  assert.ok(idle.confirm.includes('微信'));
+  assert.notEqual(idle.confirm, running.confirm);
 });

@@ -19,7 +19,6 @@
 //! Product authoring loads checked packages embedded in this executable.
 use super::{HostError, Input, Package, RemoteObservation, read_json};
 use clap::Args;
-use maka_event_log::applications::PreparedApplication;
 use maka_js_runtime::plugin::Vm;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -78,7 +77,7 @@ impl Compose {
     pub(super) async fn run(self) -> Result<(), HostError> {
         let configuration = read_json(&self.configuration)?;
         let (packages, authoring) = tokio::task::spawn_blocking(load_product).await??;
-        let (sources, installation, _) =
+        let (sources, installation) =
             author_with_source(configuration, &packages, &authoring).await?;
         tokio::task::spawn_blocking(move || export(self.output, sources, installation, packages))
             .await??;
@@ -155,7 +154,7 @@ async fn author_with_source(
     mut configuration: Value,
     packages: &BTreeMap<String, Package>,
     source: &str,
-) -> Result<(Sources, Value, PreparedApplication), HostError> {
+) -> Result<(Sources, Value), HostError> {
     let values = configuration
         .as_object_mut()
         .ok_or("installation configuration must be an object")?;
@@ -209,10 +208,6 @@ async fn author_with_source(
         };
     vm.shutdown().await;
     let sources: Sources = serde_json::from_value(result?)?;
-    let checked: Vec<_> = packages.values().cloned().collect();
-    let mut applications =
-        maka_event_log::applications::prepare_applications(&[(&sources.host, &[])], &checked)?;
-    let prepared = applications.pop().expect("one authored Host");
     if sources.deployment.is_nil() {
         return Err("Host deployment must not be nil".into());
     }
@@ -222,7 +217,7 @@ async fn author_with_source(
     }
     .validate()?;
     values.remove("packages");
-    Ok((sources, configuration, prepared))
+    Ok((sources, configuration))
 }
 
 fn export(
@@ -231,6 +226,8 @@ fn export(
     installation: Value,
     packages: BTreeMap<String, Package>,
 ) -> Result<(), HostError> {
+    let checked: Vec<_> = packages.values().cloned().collect();
+    maka_event_log::applications::validate_application(&sources.host, &[], &checked)?;
     let output = std::path::absolute(output)?;
     // All source validation precedes filesystem effects. Existing output,
     // including an empty directory or a symlink, is never replaced.
@@ -285,18 +282,8 @@ fn selected(
     observations: &[RemoteObservation],
     packages: &[Package],
 ) -> Result<Vec<Package>, HostError> {
-    let mut declarations = maka_plugin_core::package::Packages::default();
-    for package in packages {
-        declarations.insert_checked(
-            package.application_ref(),
-            package
-                .manifest()
-                .application
-                .as_ref()
-                .ok_or("missing application declaration")?
-                .clone(),
-        )?;
-    }
+    let declarations = maka_packages::application_packages(packages)
+        .map_err(|e| HostError::from(e.to_string()))?;
     let remote = observations
         .iter()
         .map(|observation| {
@@ -317,7 +304,10 @@ fn selected(
     }
     Ok(packages
         .iter()
-        .filter(|package| required.contains(&package.application_ref()))
+        .filter(|package| {
+            required.contains(&package.application_ref())
+                || !package.manifest().room_spaces.is_empty()
+        })
         .cloned()
         .collect())
 }

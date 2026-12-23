@@ -9,6 +9,7 @@ mod animation;
 mod app;
 
 mod canvas;
+mod control_characters;
 mod controls;
 mod data_table;
 mod degraded;
@@ -36,3 +37,14 @@ mod tooltip;
 /// tests' default), the brand indigo; ANSI blue at 16 and 256 colors.
 pub(crate) const ACCENT: ratatui_core::style::Color =
     ratatui_core::style::Color::Rgb(0x8f, 0x9b, 0xff);
+
+// `#[native_components(tui)]` as an app's crate has it, at its root: the
+// terminal host nsh generates passes its entry to `set_components`
+// (`app.rs`).
+#[nsh_core::element::native_components(tui)]
+fn components(components: &nsh_platform_tui::Components) {
+    components.register(
+        "example.crate_label",
+        Box::new(|| Box::new(app::Label("Crate"))),
+    );
+}

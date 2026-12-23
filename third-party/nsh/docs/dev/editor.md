@@ -79,9 +79,12 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 
 ### The display map
 
-`DisplayMap` (`display_map.rs`) lays the text out in display rows: tabs advance to the next stop, widths come from
+`DisplayMap` (`display.rs`) lays the text out in display rows: tabs advance to the next stop, widths come from
 the editor's font as drawn (the app's `fontSize` and `lineHeight` grown by the user's text size, `fontScale`, as the
 core grows every text's: `controller::drawn_font`) measured with the platform's text engine, and large files lay out without measuring every row.
+Vertical sizing (`view::rows_height`) reads `display.rows_height()` directly without triggering `widest_row()`, and
+incremental edits (`edited`, `relayout_lines`) keep `widest` cached unless the edited rows drop a previous maximum or
+cross `EAGER_ROWS` into eager measurement.
 With `softWrap`, a line breaks where the row would overflow at its last break opportunity: between ASCII characters
 after whitespace, as before, so code and Latin text keep their tokens, operators and paths whole; elsewhere at
 Unicode's line break opportunities (UAX #14, from `unicode-linebreak`, as the core's text layout), so CJK text breaks
@@ -90,7 +93,7 @@ graphemes, never inside one. A replacing decoration's label is one unit that nev
 around an object replacement character (U+FFFC), except between ASCII neighbours, where the ASCII rule keeps it with
 the code beside it. A line's continuation rows start at its indentation unless that is over half the width. A folded line
 shows as one row and the
-lines it hides as none. An edit lays out only the lines it touched. A decoration's `fontFamily` / `fontSize` measure
+lines it hides as none. An edit lays out only the lines it touched. A decoration's `fontFamily`, `fontSize` and `fontWeight` measure
 its text in that font (as drawn, grown by `fontScale`), and a row is as tall as its largest text needs, never shorter
 than `lineHeight`; every place that turns rows into points (carets, selections, presses, the rows made, scrolling,
 `minRows` / `maxRows`, the overview ruler) asks the display map for a row's top and height rather than multiplying
@@ -163,8 +166,11 @@ typed text. The row keeps its tokens and decorations, and the composed span take
 Marks drawn over the row after the caret (selections, matches, brackets, whitespace, diagnostics, links) move aside by
 the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
-A paste reaches the sink as a paste event (`PasteBehavior::Report`) and goes through `Editing::paste`; text copied
-from carets (whole lines) pastes back as whole lines.
+A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
+forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
+access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
+`pasteBehavior` is `Insert` (default); `Report` inserts nothing. Text copied from carets (whole lines) pastes back as
+whole lines.
 
 ### Keys
 
@@ -375,8 +381,8 @@ Kit draws it: the spans are cut at its bounds and carry the most serious severit
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its
 bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text (a range ending at a line's start, after the
-break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` the font
-the text is measured and drawn in (the innermost decoration's family and size, each on its own; fields rather than
+break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` / `fontWeight` the font
+the text is measured and drawn in (the innermost decoration's family, size and weight, each on its own; fields rather than
 classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations in two
 buckets (`app_highlight::near`): the short ones (at most `SHORT_LIMIT`, 256 bytes) by two binary searches over the
 marks (sorted by start), those starting from 256 bytes before the row up to its end, and the few long ones before
@@ -414,7 +420,11 @@ either end), worked out again when the selections, the text, the decorations or 
 no other label costs a search per selection. The caret then moves through the text as through any other, rather than
 skipping the range as one atomic unit: the labels stand for text the user edits (a date, a link's source in a Markdown
 notes app), and every command, edit and position stays the buffer's, so copying, undo, search and accessibility read
-the text. Ranges over a line break, empty ones and ones overlapping an earlier label show their text.
+the text. An empty range (`start == end`) inserts its label inline without hiding any text (parameter hints,
+end-of-line diagnostics): touching it with a selection keeps it shown, carets at that offset sit before it, and it is
+skipped only while strictly inside an active replacing label. An end-of-line empty-range label never soft-wraps, so a
+long one extends past the wrap width and forces horizontal scroll. Non-empty ranges over a line break and ones
+overlapping an earlier replacing label show their text.
 
 A diagnostic is LSP's `Diagnostic` with names for its enums: `codeDescription` and `relatedInformation` are data the
 hover hands back (related ranges as the app gave them, as they may be in other documents), and `tags` style its text.
@@ -460,8 +470,10 @@ starts a fold that hides them; blank lines inside join it, and the line that end
 indentation (a closing bracket, `end`) stays visible. `foldRanges` replaces them with the app's (`{ startLine, endLine }`,
 an LSP `FoldingRange`'s shape): normalized as the indentation's are (sorted, one per start line, crossing ones
 dropped) and carried through edits (`fold_set::carry`: a range around an edit grows and shrinks with it) until the app sets
-new ones. Where folds can start is computed once per edit, when the gutter first asks, in one pass over the rope's
-chunks (about 4 ms for 200 000 lines).
+new ones. Gutter rendering checks only whether each visible line starts a fold (`fold::can_fold`, peeking ahead to the
+next non-blank line in O(1) without allocating); folding, unfolding, and recursive fold commands scan only the affected
+block (`fold::fold_starting_at`, `fold::fold_for`, `fold::fold_ranges_in`), and only whole-file commands (`foldAll`,
+`foldLevel`) compute `fold::fold_ranges` across the whole rope.
 
 The state keeps every folded range, nested ones included (`State::folded`, as VS Code does); the display map hides the
 outermost ones. Folding a block keeps the folds inside it, so unfolding it shows them folded; an edit that unfolds a
@@ -517,8 +529,12 @@ texts keep the app's values, which the core grows. A row's text is one line, cli
 
 ## Accessibility
 
-The sink carries `accessibilityLabel`; the rows are real texts, read in order. A decoration's label reads as its
-range's text.
+The sink carries `accessibilityLabel` and the document's accessibility value: its whole text, the primary selection
+as UTF-16 offsets into that text, and the selection's rects relative to the sink, clipped to the rows in view (the
+caret's rect when empty, none when the selection is off-screen). Platforms use it to expose the editor as a document
+rather than the keyboard's context, and Windows keeps the document out of help text. The rows are real texts, read
+in order. A decoration's label reads as its range's text; an empty-range label emits no accessible node so screen
+readers skip inline hints (matching Monaco).
 
 ## From GPUI Kit
 
@@ -544,7 +560,7 @@ range's text.
   (parsed from 40 lines before them) until the parse reaches them, which can differ inside a long comment or string.
 - At most 10 000 search matches are found and 1000 undo steps kept.
 - On touch screens the sweep after a long press does not extend the selection: the handles do.
-- A label replaces a range on one line; nothing shows a box at a position without replacing text (an inlay hint).
+- An end-of-line empty-range label never soft-wraps; a long one extends past the wrap column and forces horizontal scroll.
 - A block is as tall as the app gives it: its content is not measured, and what does not fit is clipped.
 - The text is the scroll views' content and moves in the frame they scroll; a scroll that outruns the rows made ahead
   of it (a scroll bar dragged across a long file) can show part of the text area empty until the rows come.

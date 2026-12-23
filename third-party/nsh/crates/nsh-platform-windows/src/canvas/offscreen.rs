@@ -1,5 +1,5 @@
 //! `Command::RenderCanvas` (`OffscreenCanvas`'s `convertToBlob`): a drawing
-//! replayed as a canvas view's is ([`record`] into a command list), drawn
+//! replayed as a canvas view's is ([`record_with_params`] into a command list), drawn
 //! into a Direct2D bitmap of its own and encoded as PNG with WIC.
 //!
 //! The images the drawing names load first through the shared loader
@@ -72,7 +72,7 @@ use windows::{
     core::{BOOL, Error, HRESULT},
 };
 
-use super::{TextCache, record};
+use super::{TextCache, record_with_params};
 use crate::{gfx, image::CanvasBitmap, render::color_f, surface::Surface};
 
 type Images = FxHashMap<Arc<str>, Option<CanvasBitmap>>;
@@ -257,6 +257,7 @@ fn unpremultiply(pixels: &mut [u8]) {
 
 /// Straight BGRA `pixels` encoded as PNG with WIC (initializes COM on the
 /// calling thread when needed).
+#[cfg(feature = "media")]
 pub(crate) fn encode_bgra_png(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     // SAFETY: initializes COM on this thread for WIC; balanced by
     // `CoUninitialize` below when it succeeded (S_OK or S_FALSE).
@@ -409,8 +410,20 @@ impl Job {
             // Recorded once both bitmaps exist: an image too large to
             // hold costs no replay.
             let mut text = TextCache::default();
-            let list =
-                record(&gfx, &self.drawing.ops, 0, &[], &self.images, &mut text).map_err(fail)?;
+            let text_params = crate::text::rendering_params(
+                windows::Win32::Foundation::HWND::default(),
+                self.scale,
+            );
+            let list = record_with_params(
+                &gfx,
+                &self.drawing.ops,
+                0,
+                &[],
+                &self.images,
+                &mut text,
+                text_params.as_ref(),
+            )
+            .map_err(fail)?;
             dc.SetTarget(&target);
             // The drawing is in points: one point is `scale` pixels.
             dc.SetDpi(dpi, dpi);
@@ -693,6 +706,7 @@ mod tests {
         let image = CanvasBitmap {
             frame: crate::image::Frame::from_bgra(w, h, data),
             scale: 2.0,
+            vector: true,
         };
         let uri: Arc<str> = Arc::from("asset:/mark.svg");
         let draw = |source, dest: [f32; 4]| CanvasOp::DrawImage {

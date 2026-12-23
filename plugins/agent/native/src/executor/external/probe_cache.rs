@@ -41,6 +41,12 @@ pub(super) struct ProbeFingerprint {
     pub config_digest: String,
 }
 
+impl ProbeFingerprint {
+    pub(super) fn same_config(&self, other: &Self) -> bool {
+        self.runtime == other.runtime && self.config_digest == other.config_digest
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersistedEntry {
@@ -122,7 +128,7 @@ impl ProbeCache {
             .file
             .catalog
             .iter()
-            .find(|entry| &entry.fingerprint == fingerprint)
+            .find(|entry| entry.fingerprint.same_config(fingerprint))
             .map(|entry| entry.snapshot.clone())
     }
 
@@ -217,13 +223,14 @@ pub(super) async fn compute_fingerprint(
     };
     let binary_path = tokio::fs::canonicalize(&resolved.executable)
         .await
-        .unwrap_or(resolved.executable);
+        .unwrap_or_else(|_| resolved.executable.clone());
     let metadata = tokio::fs::metadata(&binary_path).await.ok()?;
     if !metadata.is_file() {
         return None;
     }
     let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    let entrypoint = script_entrypoint_fingerprint(command, cwd).await;
+    let entrypoint =
+        script_entrypoint_fingerprint(command, resolved.shim_target.as_deref(), cwd).await;
 
     // Hash command.env instead of storing it so configured credentials never touch disk.
     let digest_input = serde_json::to_vec(&(
@@ -232,6 +239,7 @@ pub(super) async fn compute_fingerprint(
         display_name,
         cwd,
         &command.executable,
+        &resolved.prefix_args,
         &command.args,
         &command.env,
         &entrypoint,
@@ -251,17 +259,22 @@ pub(super) async fn compute_fingerprint(
 
 async fn script_entrypoint_fingerprint(
     command: &NativeCommand,
+    shim_target: Option<&Path>,
     cwd: &str,
 ) -> Option<(String, u64, u64, u32)> {
-    let first_arg = command.args.first()?;
-    if first_arg.is_empty() || first_arg.starts_with('-') {
-        return None;
-    }
-    let raw = Path::new(first_arg);
-    let candidate = if raw.is_absolute() {
-        raw.to_path_buf()
+    let candidate = if let Some(target) = shim_target {
+        target.to_path_buf()
     } else {
-        Path::new(cwd).join(raw)
+        let first_arg = command.args.first()?;
+        if first_arg.is_empty() || first_arg.starts_with('-') {
+            return None;
+        }
+        let raw = Path::new(first_arg);
+        if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            Path::new(cwd).join(raw)
+        }
     };
     let metadata = tokio::fs::metadata(&candidate).await.ok()?;
     if !metadata.is_file() {
@@ -280,10 +293,7 @@ async fn script_entrypoint_fingerprint(
 }
 
 fn upsert_entry(entries: &mut Vec<PersistedEntry>, entry: PersistedEntry) {
-    entries.retain(|existing| {
-        !(existing.fingerprint.runtime == entry.fingerprint.runtime
-            && existing.fingerprint.config_digest == entry.fingerprint.config_digest)
-    });
+    entries.retain(|existing| !existing.fingerprint.same_config(&entry.fingerprint));
     entries.push(entry);
 }
 
@@ -545,6 +555,15 @@ mod tests {
             "m1"
         );
 
+        let mut upgraded = test_fingerprint("antigravity", 200);
+        upgraded.binary_size += 1;
+        assert_eq!(
+            same_root.get_catalog(&upgraded).await.unwrap()["models"]["models"][0]["id"],
+            "m1"
+        );
+        upgraded.config_digest = "b".repeat(64);
+        assert!(same_root.get_catalog(&upgraded).await.is_none());
+
         let other_root = ProbeCache::new(dir.path().to_path_buf(), "root-2".into());
         assert!(other_root.get_catalog(&fp).await.is_none());
     }
@@ -585,5 +604,38 @@ mod tests {
             .expect("fingerprint after mtime bump");
         assert_ne!(fp1, fp2);
         assert_eq!(fp1.binary_size, fp2.binary_size);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn fingerprint_invalidates_when_unwrapped_cmd_shim_target_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let script = bin.join(r"node_modules\pkg\cli.js");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(bin.join("node.exe"), b"node").unwrap();
+        fs::write(&script, b"console.log('v1');\n").unwrap();
+        fs::write(
+            bin.join("codex.cmd"),
+            "@ECHO off\r\nSET \"_prog=%~dp0\\node.exe\"\r\n\"%_prog%\" \"%~dp0\\node_modules\\pkg\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+
+        let cmd = NativeCommand {
+            executable: "codex".into(),
+            args: Vec::new(),
+            env: BTreeMap::from([("PATH".into(), bin.to_string_lossy().into_owned())]),
+        };
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let runtime = ExternalRuntime::Native(NativeRuntime::Codex);
+
+        let fp1 = compute_fingerprint(&runtime, "Codex", &cmd, &cwd)
+            .await
+            .expect("initial shim fingerprint");
+        fs::write(&script, b"console.log('v2-updated');\n").unwrap();
+        let fp2 = compute_fingerprint(&runtime, "Codex", &cmd, &cwd)
+            .await
+            .expect("updated shim fingerprint");
+        assert_ne!(fp1.config_digest, fp2.config_digest);
     }
 }

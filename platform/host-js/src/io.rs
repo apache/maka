@@ -122,15 +122,23 @@ impl IoState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fetch(
         &self,
         url: String,
         method: Option<String>,
         headers: BTreeMap<String, String>,
         body: Option<String>,
+        body_binary: bool,
+        response_binary: bool,
+        max_response_bytes: Option<usize>,
         timeout_ms: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        const MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
+        // Reserve 512 KiB headroom for multipart/form-data framing on 20 MiB media uploads.
+        const MAX_FETCH_BINARY_REQUEST_BYTES: usize = 20 * 1024 * 1024 + 512 * 1024;
+        const OFFLOAD_BASE64_THRESHOLD: usize = 256 * 1024;
         if self.shutdown.is_cancelled() {
             return Err("plugin activation is closing".into());
         }
@@ -147,11 +155,35 @@ impl IoState {
             req = req.header(k, v);
         }
         if let Some(body) = body {
-            req = req.body(body);
+            if body_binary {
+                let max_b64 = (MAX_FETCH_BINARY_REQUEST_BYTES / 3 + 2) * 4;
+                if body.len() > max_b64 {
+                    return Err("binary request body exceeds upload limit".into());
+                }
+                let decoded = if body.len() > OFFLOAD_BASE64_THRESHOLD {
+                    tokio::task::spawn_blocking(move || {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(body.as_bytes())
+                            .map_err(|e| format!("invalid base64 request body: {e}"))
+                    })
+                    .await
+                    .map_err(|e| format!("base64 decode task failed: {e}"))??
+                } else {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(body.as_bytes())
+                        .map_err(|e| format!("invalid base64 request body: {e}"))?
+                };
+                if decoded.len() > MAX_FETCH_BINARY_REQUEST_BYTES {
+                    return Err("binary request body exceeds upload limit".into());
+                }
+                req = req.body(decoded);
+            } else {
+                req = req.body(body);
+            }
         }
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000).max(1));
         req = req.timeout(timeout);
-        let response = tokio::select! {
+        let mut response = tokio::select! {
             _ = self.shutdown.cancelled() => return Err("plugin activation is closing".into()),
             _ = cancel.cancelled() => return Err("Host request was revoked".into()),
             res = req.send() => res.map_err(|e| format!("fetch failed: {e}"))?,
@@ -164,16 +196,38 @@ impl IoState {
                 resp_headers.insert(k.as_str().to_owned(), text.to_owned());
             }
         }
-        let text = tokio::select! {
-            _ = self.shutdown.cancelled() => return Err("plugin activation is closing".into()),
-            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
-            res = response.text() => res.map_err(|e| format!("fetch body failed: {e}"))?,
+        let body = if response_binary {
+            let limit = max_response_bytes
+                .unwrap_or(MAX_RESPONSE_BYTES)
+                .min(MAX_RESPONSE_BYTES);
+            let buf =
+                read_bounded_body(&mut response, limit, &self.shutdown, &cancel, "binary").await?;
+            if buf.len() > OFFLOAD_BASE64_THRESHOLD {
+                tokio::task::spawn_blocking(move || {
+                    base64::engine::general_purpose::STANDARD.encode(buf)
+                })
+                .await
+                .map_err(|e| format!("base64 encode task failed: {e}"))?
+            } else {
+                base64::engine::general_purpose::STANDARD.encode(buf)
+            }
+        } else if let Some(limit) = max_response_bytes.map(|n| n.min(MAX_RESPONSE_BYTES)) {
+            let buf =
+                read_bounded_body(&mut response, limit, &self.shutdown, &cancel, "text").await?;
+            String::from_utf8(buf)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+        } else {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return Err("plugin activation is closing".into()),
+                _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+                res = response.text() => res.map_err(|e| format!("fetch body failed: {e}"))?,
+            }
         };
         Ok(json!({
             "status": status,
             "ok": ok,
             "headers": resp_headers,
-            "body": text,
+            "body": body,
         }))
     }
 
@@ -705,6 +759,37 @@ impl IoState {
             Self::terminate_process(handle).await;
         }
     }
+}
+
+async fn read_bounded_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+    shutdown: &CancellationToken,
+    cancel: &CancellationToken,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(format!("{label} response exceeds {limit} byte limit"));
+    }
+    let mut buf = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            _ = shutdown.cancelled() => return Err("plugin activation is closing".into()),
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+            res = response.chunk() => res.map_err(|e| format!("fetch body failed: {e}"))?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("{label} response exceeds {limit} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn resolve_program(command: &str) -> Result<PathBuf> {

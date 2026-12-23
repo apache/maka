@@ -19,7 +19,11 @@
 
 import { Clipboard, cleanup, computed, effect, platform, signal, type JSX } from 'nsh';
 import type { ApplicationHost } from 'maka/host';
-import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
+import type {
+  UiEmbeddedViewProps,
+  UiModule,
+  UiToolkit,
+} from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
   type QuickAction,
@@ -27,11 +31,13 @@ import {
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { errorMessage } from '../../../products/maka/workbench/app/text';
 import { search } from '../../shared/quick-search';
 import {
   applicationDisplayName,
   applicationListsEqual,
   applicationSearchTerms,
+  macApplicationTrashDescriptor,
 } from './applications';
 
 const APPLICATION_REFRESH_TTL_MS = 15_000;
@@ -47,28 +53,61 @@ function useApplicationList<T>(
   const installed = signal<readonly T[]>([]);
   let alive = true;
   let inFlight = false;
+  let forcePending = false;
+  let mutationVersion = 0;
   let lastLoadedAt: number | null = null;
 
-  const refresh = () => {
-    if (!alive || inFlight) return;
-    if (lastLoadedAt !== null && performance.now() - lastLoadedAt < APPLICATION_REFRESH_TTL_MS) {
+  const refresh = (force = false) => {
+    if (!alive) return;
+    if (inFlight) {
+      if (force) forcePending = true;
+      return;
+    }
+    if (
+      !force &&
+      lastLoadedAt !== null &&
+      performance.now() - lastLoadedAt < APPLICATION_REFRESH_TTL_MS
+    ) {
       return;
     }
     inFlight = true;
+    const startVersion = mutationVersion;
     void load().then(
       (next) => {
         inFlight = false;
         if (!alive) return;
+        if (startVersion !== mutationVersion) {
+          forcePending = false;
+          refresh(true);
+          return;
+        }
         lastLoadedAt = performance.now();
         if (!applicationListsEqual(installed(), next, sameItem)) {
           installed.set(next);
         }
+        if (forcePending) {
+          forcePending = false;
+          refresh(true);
+        }
       },
       (error) => {
         inFlight = false;
-        if (alive) input.report(error);
+        if (!alive) return;
+        if (startVersion !== mutationVersion) {
+          forcePending = false;
+          refresh(true);
+          return;
+        }
+        forcePending = false;
+        input.report(error);
       },
     );
+  };
+
+  const remove = (predicate: (item: T) => boolean) => {
+    mutationVersion += 1;
+    lastLoadedAt = null;
+    installed.set(installed().filter((item) => !predicate(item)));
   };
 
   cleanup(() => {
@@ -78,7 +117,7 @@ function useApplicationList<T>(
   effect(() => {
     if (input.visible()) refresh();
   });
-  return installed;
+  return { items: installed, remove, refresh };
 }
 
 function applicationIcons(host: ApplicationHost) {
@@ -118,20 +157,32 @@ function runningActions(
   ];
 }
 
-function macItems(input: QuickToolInput, host: ApplicationHost) {
-  const installed = useApplicationList(
+function macItems(input: QuickToolInput, host: ApplicationHost, ui?: UiToolkit<JSX.Element>) {
+  const list = useApplicationList(
     input,
     () => host.installedApplications(),
-    (a, b) => a.path === b.path && (a.localizedName ?? null) === (b.localizedName ?? null),
+    (a, b) =>
+      a.path === b.path &&
+      (a.localizedName ?? null) === (b.localizedName ?? null) &&
+      a.removable === b.removable,
   );
+  const trashing = signal<ReadonlySet<string>>(new Set());
+  const setTrashing = (path: string, busy: boolean) => {
+    const next = new Set(trashing());
+    if (busy) next.add(path);
+    else next.delete(path);
+    trashing.set(next);
+  };
   const iconOf = applicationIcons(host);
   return computed(() =>
-    search(installed(), input.query(), keywords(), applicationSearchTerms, true).map(
+    search(list.items(), input.query(), keywords(), applicationSearchTerms, true).map(
       ({ item: app, match }): QuickItem => {
         const title = applicationDisplayName(app);
+        const busy = trashing().has(app.path);
         return {
           id: app.path,
           title,
+          detail: busy ? tr('Moving to Trash…') : undefined,
           icon: 'app',
           image: () => iconOf(app.path),
           source: tr('Application'),
@@ -139,6 +190,9 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
           async actions(): Promise<readonly QuickAction[]> {
             const pid = await host.applicationInstance(app.path);
             const run = (task: Promise<unknown>) => void task.then(input.close, input.report);
+            const trash = trashing().has(app.path)
+              ? null
+              : macApplicationTrashDescriptor(app, pid != null, tr);
             return [
               {
                 title: tr('Reveal in Finder'),
@@ -155,6 +209,43 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
                 : runningActions(title, 'hide', (action) =>
                     run(host.applicationAction(app.path, pid, action)),
                   )),
+              ...(trash === null
+                ? []
+                : [
+                    {
+                      title: trash.title,
+                      icon: 'trash' as const,
+                      startsGroup: true,
+                      confirm: trash.confirm,
+                      run: () => {
+                        if (trashing().has(app.path)) return;
+                        setTrashing(app.path, true);
+                        // Dismiss the launcher when quitting a running app so any unsaved-document
+                        // save sheet from the target app is not obscured during the terminate wait.
+                        if (pid != null) input.close();
+                        void host
+                          .applicationAction(app.path, pid ?? 0, 'trash')
+                          .then(
+                            () => {
+                              list.remove((entry) => entry.path === app.path);
+                              list.refresh(true);
+                            },
+                            (error) => {
+                              if (input.visible() || !ui) {
+                                input.report(error);
+                              } else {
+                                ui.toast({
+                                  tone: 'danger',
+                                  title: tr('Move to Trash'),
+                                  message: errorMessage(error).trim() || title,
+                                });
+                              }
+                            },
+                          )
+                          .finally(() => setTrashing(app.path, false));
+                      },
+                    },
+                  ]),
             ];
           },
           match,
@@ -167,14 +258,14 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
 }
 
 function windowsItems(input: QuickToolInput, host: ApplicationHost) {
-  const installed = useApplicationList(
+  const list = useApplicationList(
     input,
     () => host.startMenuApplications(),
     (a, b) => a.id === b.id && a.name === b.name,
   );
   const iconOf = applicationIcons(host);
   return computed(() =>
-    search(installed(), input.query(), keywords(), (app) => [app.name], true).map(
+    search(list.items(), input.query(), keywords(), (app) => [app.name], true).map(
       ({ item, match }): QuickItem => ({
         id: item.id,
         title: item.name,
@@ -211,9 +302,13 @@ function windowsItems(input: QuickToolInput, host: ApplicationHost) {
   );
 }
 
-function Applications(props: { input: QuickToolInput; host: ApplicationHost }) {
-  const { input, host } = props;
-  const items = platform.os === 'windows' ? windowsItems(input, host) : macItems(input, host);
+function Applications(props: {
+  input: QuickToolInput;
+  host: ApplicationHost;
+  ui?: UiToolkit<JSX.Element>;
+}) {
+  const { input, host, ui } = props;
+  const items = platform.os === 'windows' ? windowsItems(input, host) : macItems(input, host, ui);
   input.attach({
     items,
     entries: () => [{ id: 'search', title: tr('Applications'), icon: 'app', keywords: keywords() }],
@@ -229,7 +324,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         contract: quickToolView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
           platform.os === 'macos' || platform.os === 'windows' ? (
-            <Applications input={input} host={context.application as ApplicationHost} />
+            <Applications
+              input={input}
+              host={context.application as ApplicationHost}
+              ui={context.ui}
+            />
           ) : null,
       },
     },

@@ -46,43 +46,6 @@ export function resolveSelectedChannel(
   return channels[0] ?? null;
 }
 
-export function nextChannelKey(
-  channels: readonly UiContributionRef[],
-  currentKey: string | null,
-  key: string,
-): string | null {
-  if (channels.length <= 1) return null;
-  const currentIndex =
-    currentKey === null
-      ? 0
-      : Math.max(
-          0,
-          channels.findIndex((item) => item.key === currentKey),
-        );
-  let nextIndex: number;
-  switch (key) {
-    case 'ArrowRight':
-    case 'ArrowDown':
-      nextIndex = (currentIndex + 1) % channels.length;
-      break;
-    case 'ArrowLeft':
-    case 'ArrowUp':
-      nextIndex = (currentIndex - 1 + channels.length) % channels.length;
-      break;
-    case 'Home':
-      nextIndex = 0;
-      break;
-    case 'End':
-      nextIndex = channels.length - 1;
-      break;
-    default:
-      return null;
-  }
-  const target = channels[nextIndex];
-  if (!target || target.key === currentKey) return null;
-  return target.key;
-}
-
 export function encodeChannelSearchTarget(channelKey: string, anchorId: string | null): string {
   return JSON.stringify([channelKey, anchorId]);
 }

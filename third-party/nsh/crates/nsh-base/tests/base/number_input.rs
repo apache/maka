@@ -8,8 +8,10 @@
 //! field is left, what it sets shows), and an uncontrolled input keeps its
 //! own; a disabled or read-only input takes none of it.
 
+use std::time::Duration;
+
 use nsh_base::number_input;
-use nsh_core::{Size, platform::Os, prelude::*};
+use nsh_core::{EventKind, EventPayload, Size, keymap::When, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
@@ -59,21 +61,27 @@ fn show(value: Option<f64>) -> String {
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let value = signal(props.value);
+    let disabled = signal(props.disabled);
     let changes = signal(Vec::<String>::new());
     let events = signal(Vec::<String>::new());
+    let prefix_presses = signal(0u32);
+    let suffix_presses = signal(0u32);
     let follows = !props.refusing && !props.uncontrolled;
     let log = move |e: String| events.update(|all| all.push(e));
+    on_key("f10", move |_| disabled.update(|d| *d = !*d));
     let el = number_input()
+        .test_id("num")
         .min(props.min)
         .max(props.max)
         .step(props.step)
-        .disabled(props.disabled)
+        .disabled(disabled)
         .readonly(props.readonly)
         .controls_right(props.controls_right)
         .accessibility_label("Quantity")
         .placeholder("Amount")
         .decrement_button(text("Less"))
         .increment_button(text("More"))
+        .app_class("disabled:opacity-50")
         .input_style(|s| s.w(px(100.0)).h(px(30.0)))
         .decrement_button_style(|s| s.size(px(30.0)))
         .increment_button_style(|s| s.size(px(30.0)))
@@ -86,8 +94,17 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .on_focus(move || log("focus".into()))
         .on_blur(move || log("blur".into()))
         .on_submit(move |v: &Option<f64>| log(format!("submit {}", show(*v))));
+    let affix = |id: &'static str, label: &'static str, count: Signal<u32>| {
+        view()
+            .test_id(id)
+            .size(px(24.0))
+            .app_class("disabled:opacity-50")
+            .on_press(move || count.update(|n| *n += 1))
+            .child(text(label))
+    };
     let el = if props.affixes {
-        el.prefix(text("about")).suffix(text("kg"))
+        el.prefix(affix("prefix-btn", "about", prefix_presses))
+            .suffix(affix("suffix-btn", "kg", suffix_presses))
     } else {
         el
     };
@@ -116,6 +133,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             format!("Changes {}", changes.get().join(", "))
         }))
         .child(text(move || format!("Events {}", events.get().join(", "))))
+        .child(text(move || {
+            format!("Affixes {},{}", prefix_presses.get(), suffix_presses.get())
+        }))
 }
 
 /// The harness of `props` on a headless macOS surface (Tab stops at the
@@ -199,7 +219,22 @@ fn other_keyboards_digits_signs_and_decimal_comma_read_as_ascii() {
     app.clear("label:Quantity").unwrap();
     app.type_text("label:Quantity", "3,25").unwrap();
     app.wait_for("text:Value 3.25").unwrap();
-    assert_eq!(field(&app), "3.25");
+    // The field keeps the comma the user typed (#6777).
+    assert_eq!(field(&app), "3,25");
+}
+
+#[test]
+fn a_typed_decimal_comma_stays_through_steps() {
+    let mut app = start(controlled(None));
+    app.type_text("label:Quantity", "2,5").unwrap();
+    app.wait_for("text:Value 2.5").unwrap();
+    assert_eq!(field(&app), "2,5");
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 3.5").unwrap();
+    assert_eq!(field(&app), "3,5");
+    app.press_key("tab").unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    assert_eq!(field(&app), "3,5");
 }
 
 #[test]
@@ -568,4 +603,380 @@ fn its_help_line_is_read_on_the_field() {
     );
     // The field takes the focus: the box around it is not described.
     assert_eq!(screen.accessibility_described_by("id:amount"), Ok(None));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ReadonlyHarnessProps {
+    uncontrolled: bool,
+}
+
+/// A read-only number input with an out-of-range initial value (`50` with
+/// `max = 10`), outer app bindings for the spin-button keys, and a `Focus`
+/// button to focus the read-only field through its ref.
+#[component]
+fn ReadonlyHarness(props: ReadonlyHarnessProps) -> impl IntoElement {
+    let r = component_ref::<nsh_base::NumberInput>();
+    let value = signal(Some(50.0));
+    let changes = signal(Vec::<String>::new());
+    let events = signal(Vec::<String>::new());
+    let outer_keys = signal(Vec::<String>::new());
+    let log = move |e: String| events.update(|all| all.push(e));
+    for key in ["up", "down", "pageup", "pagedown"] {
+        let name = key.to_owned();
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| outer_keys.update(|keys| keys.push(name.clone())),
+        );
+    }
+    let el = number_input()
+        .max(10.0)
+        .readonly(true)
+        .accessibility_label("Quantity")
+        .input_style(|s| s.w(px(100.0)).h(px(30.0)))
+        .on_change(move |v: &Option<f64>| {
+            changes.update(|c| c.push(show(*v)));
+            if !props.uncontrolled {
+                value.set(*v);
+            }
+        })
+        .on_focus(move || log("focus".into()))
+        .on_blur(move || log("blur".into()))
+        .on_submit(move |v: &Option<f64>| log(format!("submit {}", show(*v))))
+        .component_ref(&r);
+    let el = if props.uncontrolled {
+        el.default_value(Some(50.0))
+    } else {
+        el.value(move || value.get())
+    };
+    view()
+        .child(el)
+        .child(
+            view()
+                .size(px(30.0))
+                .on_press(move || {
+                    if let Some(api) = r.api::<nsh_base::NumberInputApi>() {
+                        api.focus();
+                    }
+                })
+                .child(text("Focus")),
+        )
+        .child(view().size(px(30.0)).on_press(|| {}).child(text("Done")))
+        .child(text(move || format!("Value {}", show(value.get()))))
+        .child(text(move || {
+            format!("Changes [{}]", changes.get().join(", "))
+        }))
+        .child(text(move || {
+            format!("Events [{}]", events.get().join(", "))
+        }))
+        .child(text(move || {
+            format!("OuterKeys [{}]", outer_keys.get().join(", "))
+        }))
+}
+
+fn start_readonly(uncontrolled: bool) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ReadonlyHarness>(
+            move || ReadonlyHarnessProps { uncontrolled },
+        ))
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:OuterKeys []").unwrap();
+    app
+}
+
+#[test]
+fn readonly_blur_and_submit_keep_out_of_range_value_without_change() {
+    for uncontrolled in [false, true] {
+        let mut app = start_readonly(uncontrolled);
+        let field_id = app.screen().id("role:spinbutton[Quantity]").unwrap();
+        assert_eq!(field(&app), "50");
+        assert!(app.shows("Changes []"));
+
+        // Focus then blur: the out-of-range value stays untouched and emits no Change.
+        app.press("text:Focus").unwrap();
+        app.wait_for("text:Events [focus]").unwrap();
+        app.press_key("tab").unwrap();
+        app.wait_for("text:Events [focus, blur]").unwrap();
+        assert_eq!(field(&app), "50", "uncontrolled={uncontrolled}");
+        assert!(app.shows("Value 50"), "uncontrolled={uncontrolled}");
+        assert!(app.shows("Changes []"), "uncontrolled={uncontrolled}");
+
+        // Focus then Enter: submits the unchanged value without clamping or Change.
+        app.press("text:Focus").unwrap();
+        app.wait_for("text:Events [focus, blur, focus]").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Events [focus, blur, focus, submit 50, blur]")
+            .unwrap();
+        assert_eq!(field(&app), "50", "uncontrolled={uncontrolled}");
+        assert!(app.shows("Value 50"), "uncontrolled={uncontrolled}");
+        assert!(app.shows("Changes []"), "uncontrolled={uncontrolled}");
+
+        // A stray native text edit while read-only restores the text without Change.
+        app.engine().control().dispatch_event(
+            field_id,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: "99".into(),
+                count: 1,
+            },
+        );
+        app.idle(Duration::from_millis(50)).unwrap();
+        assert_eq!(field(&app), "50", "uncontrolled={uncontrolled}");
+        assert!(app.shows("Changes []"), "uncontrolled={uncontrolled}");
+    }
+}
+
+#[test]
+fn readonly_focused_input_does_not_swallow_step_keys() {
+    let mut app = start_readonly(false);
+    app.press("text:Focus").unwrap();
+    app.wait_for("text:Events [focus]").unwrap();
+
+    app.press_key("pagedown").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("pageup").unwrap();
+    app.wait_for("text:OuterKeys [pagedown, up, down, pageup]")
+        .unwrap();
+    assert_eq!(field(&app), "50");
+    assert!(app.shows("Changes []"));
+}
+
+/// A number input whose `disabled` prop toggles dynamically, with outer key
+/// bindings for the spin-button keys and buttons to focus or toggle it.
+#[component]
+fn DynamicDisabledHarness() -> impl IntoElement {
+    let r = component_ref::<nsh_base::NumberInput>();
+    let disabled = signal(false);
+    let value = signal(Some(5.0));
+    let changes = signal(Vec::<String>::new());
+    let events = signal(Vec::<String>::new());
+    let outer_keys = signal(Vec::<String>::new());
+    let log = move |e: String| events.update(|all| all.push(e));
+    for key in ["up", "down", "pageup", "pagedown"] {
+        let name = key.to_owned();
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| outer_keys.update(|keys| keys.push(name.clone())),
+        );
+    }
+    view()
+        .child(
+            number_input()
+                .value(move || value.get())
+                .disabled(move || disabled.get())
+                .accessibility_label("Quantity")
+                .input_style(|s| s.w(px(100.0)).h(px(30.0)))
+                .on_change(move |v: &Option<f64>| {
+                    changes.update(|c| c.push(show(*v)));
+                    value.set(*v);
+                })
+                .on_focus(move || log("focus".into()))
+                .on_blur(move || log("blur".into()))
+                .on_submit(move |v: &Option<f64>| log(format!("submit {}", show(*v))))
+                .component_ref(&r),
+        )
+        .child(
+            view()
+                .size(px(30.0))
+                .on_press(move || {
+                    if let Some(api) = r.api::<nsh_base::NumberInputApi>() {
+                        api.focus();
+                    }
+                })
+                .child(text("Focus")),
+        )
+        .child(
+            view()
+                .size(px(30.0))
+                .on_press(move || disabled.update(|d| *d = !*d))
+                .child(text("Toggle")),
+        )
+        .child(text(move || format!("Value {}", show(value.get()))))
+        .child(text(move || {
+            format!("Changes [{}]", changes.get().join(", "))
+        }))
+        .child(text(move || {
+            format!("Events [{}]", events.get().join(", "))
+        }))
+        .child(text(move || {
+            format!("OuterKeys [{}]", outer_keys.get().join(", "))
+        }))
+}
+
+#[test]
+fn disabling_while_focused_drops_focus_unbinds_keys_and_blocks_events() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DynamicDisabledHarness>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:OuterKeys []").unwrap();
+    let field_id = app.screen().id("role:spinbutton[Quantity]").unwrap();
+
+    // While enabled and focused, step keys change the value and stay consumed.
+    app.press("text:Focus").unwrap();
+    app.wait_for("text:Events [focus]").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 6").unwrap();
+    assert_eq!(field(&app), "6");
+    assert!(app.shows("OuterKeys []"));
+
+    // Turning disabled while focused drops focus and emits Blur exactly once.
+    app.press("text:Toggle").unwrap();
+    app.wait_for("text:Events [focus, blur]").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Events [focus, blur]"));
+    assert!(!app.screen().enabled("label:Quantity").unwrap());
+
+    // Step keys are unbound and pass through to the outer handler.
+    app.press_key("up").unwrap();
+    app.press_key("pagedown").unwrap();
+    app.wait_for("text:OuterKeys [up, pagedown]").unwrap();
+    assert_eq!(field(&app), "6");
+    assert!(app.shows("Changes [6]"));
+
+    // Ref focus and stray native focus/change/submit events are blocked while disabled.
+    app.press("text:Focus").unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(field_id, EventKind::Focus, EventPayload::None);
+    app.engine().control().dispatch_event(
+        field_id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "99".into(),
+            count: 1,
+        },
+    );
+    app.engine().control().dispatch_event(
+        field_id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "6".into(),
+            count: 2,
+        },
+    );
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(field(&app), "6");
+    assert!(app.shows("Value 6"));
+    assert!(app.shows("Changes [6]"));
+    assert!(app.shows("Events [focus, blur]"));
+
+    // Re-enable: remains unfocused until focused again.
+    app.press("text:Toggle").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.screen().enabled("label:Quantity").unwrap());
+    assert!(app.shows("Events [focus, blur]"));
+
+    // Even when a platform does not echo a native Blur on disable, the
+    // disabled effect clears focus, emits Blur once, and unbinds step keys.
+    app.engine()
+        .control()
+        .dispatch_event(field_id, EventKind::Focus, EventPayload::None);
+    app.wait_for("text:Events [focus, blur, focus]").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 7").unwrap();
+    app.press("text:Toggle").unwrap();
+    app.wait_for("text:Events [focus, blur, focus, blur]")
+        .unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:OuterKeys [up, pagedown, up]").unwrap();
+    assert_eq!(field(&app), "7");
+    assert!(app.shows("Changes [6, 7]"));
+
+    // Re-enabling and refocusing restores normal stepping.
+    app.press("text:Toggle").unwrap();
+    app.press("text:Focus").unwrap();
+    app.wait_for("text:Events [focus, blur, focus, blur, focus]")
+        .unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 8").unwrap();
+    assert_eq!(field(&app), "8");
+}
+
+fn assert_affix_disabled(app: &mut Headless, disabled: bool, right: bool) {
+    let expected_opacity = if disabled { 0.5 } else { 1.0 };
+    for sel in ["id:num", "id:prefix-btn", "id:suffix-btn"] {
+        let opacity = app.screen().view_style(sel).unwrap().unwrap().opacity;
+        assert!(
+            (opacity - expected_opacity).abs() < 0.01,
+            "{right}: {sel} opacity={opacity}"
+        );
+        assert_eq!(
+            app.screen().enabled(sel).unwrap(),
+            !disabled,
+            "{right}: {sel}"
+        );
+    }
+    assert_eq!(
+        app.screen().enabled("label:Quantity").unwrap(),
+        !disabled,
+        "{right}"
+    );
+    if disabled {
+        for sel in ["id:prefix-btn", "id:suffix-btn", "text:Less", "text:More"] {
+            assert!(app.press(sel).is_err(), "{right}: {sel}");
+        }
+        assert!(app.type_text("label:Quantity", "9").is_err());
+    }
+}
+
+#[test]
+fn a_disabled_number_input_disables_its_root_and_affixes() {
+    for controls_right in [false, true] {
+        let mut app = start(HarnessProps {
+            disabled: true,
+            affixes: true,
+            controls_right,
+            ..controlled(Some(5.0))
+        });
+        assert_affix_disabled(&mut app, true, controls_right);
+        app.idle(Duration::from_millis(50)).unwrap();
+        assert!(app.shows("Affixes 0,0") && app.shows("Value 5"));
+    }
+}
+
+#[test]
+fn toggling_disabled_updates_root_and_affixes_and_restores_editing() {
+    for controls_right in [false, true] {
+        let mut app = start(HarnessProps {
+            affixes: true,
+            controls_right,
+            ..controlled(Some(5.0))
+        });
+        assert_affix_disabled(&mut app, false, controls_right);
+        app.press("id:prefix-btn").unwrap();
+        app.press("id:suffix-btn").unwrap();
+        app.press("text:More").unwrap();
+        app.wait_for("text:Affixes 1,1").unwrap();
+        app.wait_for("text:Value 6").unwrap();
+
+        app.press_key("f10").unwrap();
+        app.settle();
+        assert_affix_disabled(&mut app, true, controls_right);
+        assert!(app.shows("Affixes 1,1") && app.shows("Value 6"));
+
+        app.press_key("f10").unwrap();
+        app.settle();
+        assert_affix_disabled(&mut app, false, controls_right);
+        app.press("id:prefix-btn").unwrap();
+        app.press("id:suffix-btn").unwrap();
+        app.press("text:More").unwrap();
+        app.wait_for("text:Affixes 2,2").unwrap();
+        app.wait_for("text:Value 7").unwrap();
+        app.type_text("label:Quantity", "1").unwrap();
+        app.wait_for("text:Value 71").unwrap();
+    }
 }

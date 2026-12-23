@@ -1,7 +1,7 @@
 ---
 title: Dev Server and Debugging
 description: Run TSX and Rust apps with nsh run and nsh dev, connect simulators, emulators and devices, and use rebuilds, hot module replacement, logs, the error overlay and source-mapped stacks.
-order: 60
+order: 20
 group: tools
 ---
 
@@ -53,9 +53,11 @@ What each target does:
 - **`windows`** (Windows) runs the Win32 development host in a 1200×800 window, the same way; the host never outlives
   `nsh run`, even when the console is closed. Requires Windows 10 1809 or later ([Windows](./windows.md)).
 - **`ios`** installs the development host in the simulator, launches it pointed at the dev server and keeps watching.
-  The simulator shares the Mac's network, so the host reaches the server on `127.0.0.1`. Stopping `nsh run` (Ctrl-C)
+  The simulator shares the Mac's network, so the host reaches the server on `127.0.0.1`; a paired iPhone or iPad
+  (`--device`, signed with `--sign` and `--profile`) reaches it at the Mac's LAN address or, when the Mac has none,
+  over the USB cable through the device's CoreDevice tunnel. Stopping `nsh run` (Ctrl-C)
   closes the host, which would otherwise join the next session. Requires Xcode.
-- **`android`** installs the development host APK (again only when the runtime changed), runs
+- **`android`** installs the development host APK (rebuilt when the runtime or its manifest changes), runs
   `adb reverse tcp:<port> tcp:<port>` so the device's own `127.0.0.1` reaches the server, and starts it. Works with an
   emulator or a USB device. Requires the Android SDK (`ANDROID_HOME`). When `nsh run` ends (Ctrl-C too), it stops the
   host and removes that port forwarding, so the host does not join the next session.
@@ -70,6 +72,16 @@ its output in the terminal; iOS and Android a package of it, installed. For TSX 
 NSH app the server sends, so there is nothing to build per app (an app with a crate of its own gets hosts built with
 it).
 
+The development host still runs as the app: it takes the app's `id`, `name` and `icon` from `nsh.json`, so the home
+screen, the launcher, the Dock and the app switcher show the app, and what it stores stays under its own id. On iOS
+and Android the host is installed under the app's id (on Android adapted to a package name as its packages are), with
+the app's name and its `icon` for that platform; changing one of them reinstalls the host. Its keychain items (iOS),
+data and permissions belong to that id, so two apps never share them, and they stay when the host is updated. An app
+whose `nsh.json` has no `id` runs in the shared host, `com.longbridge.nsh.host`, named NshDev; without a `name` or an
+`icon` the host keeps NSH's, and an icon file it cannot read is a warning, not an error. The macOS and Windows hosts
+run without an app bundle and show the app's name and icon too. `nsh test` runs every app its tests open in the shared
+host, and `--target catalyst` keeps the shared identity, so it does not collide with the app's Mac package.
+
 ## `nsh dev`
 
 ```sh
@@ -77,7 +89,7 @@ nsh dev App.tsx --server-only
 ```
 
 ```text
-✓ built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
+✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
   devices on this network: ws://192.168.1.20:8790/ws
 ```
@@ -122,6 +134,11 @@ the app keeps running the last build that worked.
 Test sessions apply each build at once: `nsh test` runs its own, and a host `nsh test --attach` drives applies the build
 that waits before each step. The desktop hosts (macOS, Linux, Windows and the GPUI backend) ask first; iOS, Android, the web and the terminal
 host still apply each build as it comes.
+
+To have the desktop hosts apply each build as it comes too, run with `--auto-reload` (or set `NSH_AUTO_RELOAD=1`):
+`nsh run --auto-reload`, `nsh dev --auto-reload`. There is no prompt then, and a change to the app's Rust code restarts
+the app at once. It is off by default; use it for quick layout iteration, or as a way out when the prompt cannot be
+reached.
 
 ## Rust edits
 
@@ -358,6 +375,8 @@ with `nsh symbolicate` ([Errors from published packages](./signed-packages.md#er
   native view operation, or run a TSX app with `--trace`.
 - **Type errors in the editor**: `nsh run` and `nsh dev` keep `.nsh/types` up to date; see
   [Project structure](./project-structure.md).
+- **A page in a web view misbehaves**: in `nsh run` and `nsh dev`, open it in the web engine's developer tools
+  ([Inspecting the page](./web-view-and-video.md#inspecting-the-page)); packaged apps' pages cannot be inspected.
 
 ## See also
 

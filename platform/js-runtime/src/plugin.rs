@@ -138,6 +138,13 @@ enum Command {
         cancel: Option<CancellationToken>,
         reply: oneshot::Sender<Result<Value>>,
     },
+    Binary {
+        module: Module,
+        export: String,
+        inputs: Vec<Vec<u8>>,
+        slice: Option<Duration>,
+        reply: oneshot::Sender<Result<Vec<Vec<u8>>>>,
+    },
     Capture {
         module: Module,
         namespace: Vec<String>,
@@ -337,6 +344,60 @@ impl Module {
     }
 
     /// Function paths are relative to the module namespace, not globalThis.
+    pub async fn call_binary(&self, export: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.binary(export, vec![bytes.to_vec()], None)
+            .await
+            .map(|mut out| out.remove(0))
+    }
+
+    pub async fn call_binary_with_slice(
+        &self,
+        export: &str,
+        bytes: Vec<u8>,
+        slice: Duration,
+    ) -> Result<Vec<u8>> {
+        self.binary(export, vec![bytes], Some(slice))
+            .await
+            .map(|mut out| out.remove(0))
+    }
+
+    pub async fn call_binary_batch(
+        &self,
+        export: &str,
+        inputs: Vec<Vec<u8>>,
+        slice: Duration,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.binary(export, inputs, Some(slice)).await
+    }
+
+    async fn binary(
+        &self,
+        export: &str,
+        inputs: Vec<Vec<u8>>,
+        slice: Option<Duration>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let vm = &self.0.vm.0;
+        if vm.realm != Realm::Pure || slice == Some(Duration::ZERO) {
+            return Err(failed(
+                "binary calls require a pure VM and a positive slice",
+            ));
+        }
+        if self.0.closing.load(Ordering::Acquire) {
+            return Err(failed("module is retired"));
+        }
+        let (reply, result) = oneshot::channel();
+        vm.commands
+            .send(Command::Binary {
+                module: self.clone(),
+                export: export.into(),
+                inputs,
+                slice,
+                reply,
+            })
+            .map_err(|_| vm.health.error())?;
+        result.await.map_err(|_| vm.health.error())?
+    }
+
     pub async fn call(&self, path: Vec<String>, args: Vec<Value>) -> Result<Value> {
         self.call_inner(path, args, None, false, None, None).await
     }
@@ -466,7 +527,7 @@ async fn monitor(health: Arc<Health>, slice: Duration) {
     loop {
         let deadline = polling
             .borrow_and_update()
-            .map(|clock| clock.started + slice);
+            .and_then(|clock| clock.started.checked_add(slice));
         tokio::select! {
             _ = health.closed.cancelled() => return,
             _ = polling.changed() => {},
@@ -474,7 +535,7 @@ async fn monitor(health: Arc<Health>, slice: Duration) {
                 // Recheck under the watch read lock; the VM may already be idle.
                 let clock = polling.borrow();
                 if let Some(clock) = *clock
-                    && clock.started + slice <= tokio::time::Instant::now() {
+                    && clock.started.elapsed() >= slice {
                     let phase = if clock.initializing { "runtime initialization" } else { "script poll" };
                     health.fail(failed(format!(
                         "synchronous execution budget exceeded (poll began in {phase}, wall elapsed {} ms)",

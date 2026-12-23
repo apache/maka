@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shlex
@@ -27,6 +28,9 @@ from pathlib import Path
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+
+
+_REQUIRED_ARTIFACTS = ("guest-result.json", "transcript.json")
 
 
 class MakaInfraError(RuntimeError):
@@ -94,7 +98,7 @@ class MakaHostAgent(BaseAgent):
         return "maka-host"
 
     def version(self) -> str:
-        return "0.3.0"
+        return "0.4.0"
 
     async def _resolve_uid_gid(self, environment: BaseEnvironment) -> tuple[str, str]:
         uid_res = await environment.exec("id -u && id -g")
@@ -179,14 +183,13 @@ class MakaHostAgent(BaseAgent):
         request_remote = f"/tmp/maka-eval-request-{os.getpid()}.json"
         q_req = shlex.quote(request_remote)
         request_uploaded = False
+        maka_logs = self.logs_dir / "maka"
+        remote_maka_logs = f"{self.environment_logs_dir.as_posix()}/maka"
         try:
             uid, gid = await self._resolve_uid_gid(environment)
 
-            maka_logs = self.logs_dir / "maka"
             maka_logs.mkdir(parents=True, exist_ok=True)
             maka_logs.chmod(0o777)
-
-            remote_maka_logs = f"{self.environment_logs_dir.as_posix()}/maka"
             result_remote = f"{remote_maka_logs}/guest-result.json"
 
             request_payload = {
@@ -249,10 +252,19 @@ class MakaHostAgent(BaseAgent):
                     "no_proxy": "localhost,127.0.0.1,::1,host.docker.internal",
                 },
             )
-            if exec_res.stdout:
-                (maka_logs / "guest-run.stdout.log").write_text(exec_res.stdout)
-            if exec_res.stderr:
-                (maka_logs / "guest-run.stderr.log").write_text(exec_res.stderr)
+            try:
+                if exec_res.stdout:
+                    await asyncio.to_thread(
+                        (maka_logs / "guest-run.stdout.log").write_text, exec_res.stdout
+                    )
+                if exec_res.stderr:
+                    await asyncio.to_thread(
+                        (maka_logs / "guest-run.stderr.log").write_text, exec_res.stderr
+                    )
+            except OSError as exc:
+                if exec_res.return_code == 0:
+                    raise
+                self.logger.warning("failed writing guest-run output: %s", exc)
 
             if exec_res.return_code != 0:
                 raise MakaInfraError(
@@ -268,10 +280,9 @@ class MakaHostAgent(BaseAgent):
             if environment.is_path_mounted(self.environment_logs_dir, self.logs_dir):
                 await environment.prepare_logs_for_host()
             else:
-                for artifact_name in ("guest-result.json", "transcript.json"):
+                for artifact_name in _REQUIRED_ARTIFACTS:
                     await environment.download_file(
-                        f"{remote_maka_logs}/{artifact_name}",
-                        maka_logs / artifact_name,
+                        f"{remote_maka_logs}/{artifact_name}", maka_logs / artifact_name
                     )
 
             guest_result_path = maka_logs / "guest-result.json"
@@ -295,11 +306,10 @@ class MakaHostAgent(BaseAgent):
                 ) from exc
 
             _populate_agent_context(context, payload)
-        except BaseException as exc:
+        except MakaInfraError:
+            raise
+        except Exception as exc:
+            raise MakaInfraError(f"maka agent execution failed: {exc}") from exc
+        finally:
             if request_uploaded:
                 await self._cleanup_request(environment, request_remote, q_req)
-            if isinstance(exc, MakaInfraError):
-                raise
-            if isinstance(exc, Exception):
-                raise MakaInfraError(f"maka agent execution failed: {exc}") from exc
-            raise

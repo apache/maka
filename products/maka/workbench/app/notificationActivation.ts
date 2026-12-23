@@ -19,6 +19,26 @@
 
 import type { AgentSessionKind } from '../../../../packages/plugin-sdk/src/index.js';
 
+export function encodeNotificationTarget(rootId: string, sessionId: string): string {
+  return JSON.stringify([rootId, sessionId]);
+}
+
+export function parseNotificationTarget(id: string): { rootId: string; sessionId: string } | null {
+  let target: unknown;
+  try {
+    target = JSON.parse(id);
+  } catch (reason) {
+    if (reason instanceof SyntaxError) return null;
+    throw reason;
+  }
+  if (!Array.isArray(target) || target.length !== 2) return null;
+  const [rootId, sessionId] = target;
+  if (typeof rootId !== 'string' || !rootId || typeof sessionId !== 'string' || !sessionId) {
+    return null;
+  }
+  return { rootId, sessionId };
+}
+
 type KnownSessionSummary = {
   readonly id: string;
   readonly kind: AgentSessionKind;

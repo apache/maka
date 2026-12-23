@@ -1,7 +1,7 @@
 ---
 title: JSX and components
 description: How NSH describes UI in TSX and in Rust - elements, components, props, children, control flow, refs and spreads - and how the JSX compiler and Rust's builders make the same native elements.
-order: 30
+order: 10
 group: ui
 demo: guide-components
 ---
@@ -363,7 +363,7 @@ The ref is set when the element is created, before the component returns, so it 
 
 In Rust, a parent calls the setters of the props it needs and the rest keep their defaults, and a wrapper passes its own `Prop`s on as they are (`card().title(props.title)`): a `Prop` keeps following what it was given.
 
-In TSX, spread an object of props onto an element or a component with `{...props}`. Getters stay getters, so spread props keep following what they read. To take some props for yourself and pass the rest on, use `split`:
+In TSX, spread an object of props onto an element or a component with `{...props}`. Getters stay getters, so spread props keep following what they read. A spread that calls something or reads a member, such as `{...props()}` or `{...p.inner}`, is read again on every access, so it follows what changes as an expression prop does. To take some props for yourself and pass the rest on, use `split`:
 
 ```tsx
 import { split, Text, View } from "nsh";

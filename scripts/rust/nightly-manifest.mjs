@@ -30,6 +30,13 @@ import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import {
+  DEFAULT_MAX_HIGHLIGHTS_BYTES,
+  demoteTopLevelHeadings,
+  formatLocalizedHighlights,
+  sanitizeLocalizedHighlights,
+  truncateMarkdownBytes,
+} from './release-notes.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -141,6 +148,7 @@ export function renderReleaseNotes({
   releaseTag = null,
   disclaimer,
   extraNotes = '',
+  highlightsLocalized = null,
   assets = [],
   previous = null,
   npmPublished = false,
@@ -181,6 +189,14 @@ export function renderReleaseNotes({
 
   if (extraNotes && extraNotes.trim()) {
     out.push('', '## Notes', '', extraNotes.trim());
+  }
+
+  const sanitizedLocalized = sanitizeLocalizedHighlights(highlightsLocalized);
+  const zhCnNotes = sanitizedLocalized?.['zh-CN']
+    ? demoteTopLevelHeadings(sanitizedLocalized['zh-CN'])
+    : '';
+  if (zhCnNotes) {
+    out.push('', '## Notes (简体中文)', '', zhCnNotes);
   }
 
   out.push(
@@ -335,6 +351,7 @@ export async function generateNightlyMetadata({
   requireSignature = false,
   npmPublished = false,
   extraNotes = '',
+  highlightsLocalized = null,
   previous = null,
   notesOutput = null,
   repositoryRoot = root,
@@ -374,7 +391,11 @@ export async function generateNightlyMetadata({
   }
 
   const tag = channel === 'release' ? releaseTag || 'v' + version + '-incubating' : 'nightly';
-  const trimmedHighlights = extraNotes && extraNotes.trim() ? extraNotes.trim() : '';
+  const trimmedHighlights = truncateMarkdownBytes(extraNotes ?? '', DEFAULT_MAX_HIGHLIGHTS_BYTES);
+  const sanitizedLocalized = sanitizeLocalizedHighlights(
+    highlightsLocalized,
+    DEFAULT_MAX_HIGHLIGHTS_BYTES,
+  );
   const manifest = {
     id: 'org.apache.maka.desktop',
     version,
@@ -388,6 +409,7 @@ export async function generateNightlyMetadata({
           '). Not an official Apache Software Foundation release.',
     releaseUrl: 'https://github.com/' + repo + '/releases/tag/' + tag,
     ...(trimmedHighlights ? { highlights: trimmedHighlights } : {}),
+    ...(sanitizedLocalized ? { highlightsLocalized: sanitizedLocalized } : {}),
     platforms,
   };
   const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
@@ -429,6 +451,7 @@ export async function generateNightlyMetadata({
     releaseTag,
     disclaimer,
     extraNotes,
+    highlightsLocalized: sanitizedLocalized,
     assets: [...digests.keys()],
     previous: channel === 'nightly' ? previous : null,
     npmPublished,
@@ -470,6 +493,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         channel: { type: 'string' },
         tag: { type: 'string' },
         notes: { type: 'string' },
+        'notes-env': { type: 'string' },
+        'notes-file': { type: 'string' },
+        'notes-zh-cn': { type: 'string' },
+        'notes-zh-cn-env': { type: 'string' },
+        'notes-zh-cn-file': { type: 'string' },
         'notes-out': { type: 'string' },
         'previous-meta': { type: 'string' },
         'expected-public-key': { type: 'string' },
@@ -490,6 +518,47 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         previous = null;
       }
     }
+    let extraNotes = values.notes ?? '';
+    if (!extraNotes && values['notes-env']) {
+      extraNotes = process.env[values['notes-env']] ?? '';
+    }
+    if (values['notes-file']) {
+      try {
+        const fileNotes = await readFile(resolve(values['notes-file']), 'utf8');
+        if (fileNotes.trim()) extraNotes = fileNotes;
+      } catch (error) {
+        console.warn(
+          'Warning: failed to read --notes-file ' +
+            values['notes-file'] +
+            '; falling back to inline/env notes: ' +
+            (error?.message ?? String(error)),
+        );
+      }
+    }
+    let rawZhCnNotes = values['notes-zh-cn'] ?? '';
+    if (!rawZhCnNotes && values['notes-zh-cn-env']) {
+      rawZhCnNotes = process.env[values['notes-zh-cn-env']] ?? '';
+    }
+    if (values['notes-zh-cn-file']) {
+      try {
+        const fileNotes = await readFile(resolve(values['notes-zh-cn-file']), 'utf8');
+        if (fileNotes.trim()) rawZhCnNotes = fileNotes;
+      } catch (error) {
+        console.warn(
+          'Warning: failed to read --notes-zh-cn-file ' +
+            values['notes-zh-cn-file'] +
+            '; falling back to inline/env notes: ' +
+            (error?.message ?? String(error)),
+        );
+      }
+    }
+    const formattedZhCn = formatLocalizedHighlights(
+      rawZhCnNotes,
+      'zh-CN',
+      DEFAULT_MAX_HIGHLIGHTS_BYTES,
+    );
+    const highlightsLocalized = formattedZhCn ? { 'zh-CN': formattedZhCn } : null;
+
     const result = await generateNightlyMetadata({
       directory: values.dir,
       version: values.version,
@@ -498,7 +567,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       repo: values.repo ?? 'apache/maka',
       channel: values.channel ?? 'nightly',
       releaseTag: values.tag ?? null,
-      extraNotes: values.notes ?? '',
+      extraNotes,
+      highlightsLocalized,
       notesOutput: values['notes-out'] ?? null,
       expectedPublicKey: values['expected-public-key'] ?? process.env.MAKA_UPDATE_PUBLIC_KEY,
       requireSignature: Boolean(values['require-signature']),

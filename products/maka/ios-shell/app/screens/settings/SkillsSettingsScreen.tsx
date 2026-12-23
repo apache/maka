@@ -18,7 +18,7 @@
  */
 
 import { effect, signal, token, untracked, View } from 'nsh';
-import { TextView } from 'nsh/base';
+import { Markdown } from '../../CodeBlockModal';
 import type {
   AgentWorkspace,
   ConfigurationLocation,
@@ -284,7 +284,7 @@ export function SkillDetailScreen(props: SettingsPageProps & { target: SkillTarg
     >
       <InsetGroup footer={document()?.entry.bundled ? tr('Read-only') : document()?.entry.source}>
         <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-          <TextView
+          <Markdown
             markdown={document()!.text}
             selectable
             styles={{

@@ -30,8 +30,8 @@
 //! only sets the colors when nothing else changed.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, Edges, ObjectPosition, Points, ResizeMode, ViewKind,
-    ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, Edges, ImageRendering, ObjectPosition, Points,
+    ResizeMode, ViewKind, ViewStyle,
     geometry::{px, size},
 };
 use nsh_platform_apple::border_parts::{self, parts_path};
@@ -41,8 +41,8 @@ use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, ns_string};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATransition, kCAAnimationDiscrete,
-    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAGravityResize,
-    kCALineCapButt, kCALineCapRound, kCATransitionFade,
+    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear,
+    kCAFilterNearest, kCAGravityResize, kCALineCapButt, kCALineCapRound, kCATransitionFade,
 };
 
 use crate::{
@@ -140,9 +140,15 @@ struct ImageDecor {
     mode: ResizeMode,
     /// Where the fitted image sits.
     position: ObjectPosition,
+    /// `imageRendering`: how the picture is magnified.
+    rendering: ImageRendering,
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
+    /// When the image's fade-in ends (`CACurrentMediaTime`), for a test's
+    /// screenshot ([`Decor::fading`]).
+    #[cfg(any(feature = "dev", test))]
+    fade_end: f64,
 }
 
 /// The layers decoration added to a view, created on demand.
@@ -179,6 +185,17 @@ impl Decor {
         self.visual.as_ref()?.interactive_glass_content()
     }
 
+    /// A shader draws instead of the children: their container's mask
+    /// hides them ([`hide_children`]), and nothing else may take its place.
+    pub(crate) fn hides_children(&self) -> bool {
+        self.hidden
+    }
+
+    #[cfg(test)]
+    pub(crate) fn picture_layer(&self) -> &CALayer {
+        self.image.as_ref().unwrap().picture.as_deref().unwrap()
+    }
+
     /// The image layer of an image view, made on first use (clipped on its
     /// own, so the view's layer can cast an unclipped shadow), with the
     /// picture layer inside it.
@@ -201,7 +218,7 @@ impl Decor {
     }
 
     /// Shows `image` (natural size `natural` in points), fading in over
-    /// `fade` seconds; an animated image plays its frames, forever.
+    /// `fade` seconds. A finite animation rests on its last frame.
     pub(crate) fn set_image(&mut self, image: Option<(&Picture, (f32, f32))>, fade: f64) {
         self.image.get_or_insert_with(Box::default).contents = image.map(|(d, n)| (d.clone(), n));
         self.image_layer();
@@ -210,6 +227,10 @@ impl Decor {
         };
         let key = ns_string!("frames");
         layer.removeAnimationForKey(key);
+        #[cfg(any(feature = "dev", test))]
+        if let Some(img) = self.image.as_deref_mut() {
+            img.fade_end = objc2_quartz_core::CACurrentMediaTime() + fade.max(0.0);
+        }
         if fade > 0.0 {
             // A crossfade from what was shown (nothing or a placeholder).
             let transition = CATransition::animation();
@@ -243,10 +264,30 @@ impl Decor {
             // SAFETY: an immutable Core Animation constant.
             animation.setCalculationMode(unsafe { kCAAnimationDiscrete });
             animation.setDuration(decoded.duration);
-            animation.setRepeatCount(f32::INFINITY);
-            animation.setRemovedOnCompletion(false);
+            if decoded.plays == 0 {
+                animation.setRepeatCount(f32::INFINITY);
+            } else {
+                animation.setRepeatCount(decoded.plays as f32);
+                // Leave the last frame on the model layer when Core Animation
+                // removes the animation. Tint masks still use the first frame.
+                quiet(|| {
+                    // SAFETY: each value is a CGImage suitable for layer contents.
+                    unsafe { layer.setContents(values.last().map(|frame| &**frame)) };
+                });
+            }
             layer.addAnimation_forKey(&animation, Some(key));
         }
+    }
+
+    /// Whether its image still fades in ([`Decor::set_image`]). Core
+    /// Animation runs the fade on its own clock, and leaves a transition
+    /// that ended on the layer until something commits again: an idle
+    /// app's still lists it seconds later. So the time it ends is kept.
+    #[cfg(any(feature = "dev", test))]
+    pub(crate) fn fading(&self) -> bool {
+        self.image
+            .as_deref()
+            .is_some_and(|i| objc2_quartz_core::CACurrentMediaTime() < i.fade_end)
     }
 
     /// Puts the image into the picture layer, or into the tint mask.
@@ -279,13 +320,23 @@ impl Decor {
             .map_or(ResizeMode::default(), |i| i.mode)
     }
 
-    /// How an image view fits its image (`objectFit`) and where it places
-    /// it (`objectPosition`).
-    pub(crate) fn set_fit(&mut self, mode: ResizeMode, position: ObjectPosition) {
+    /// How an image view fits its image (`objectFit`), where it places
+    /// it (`objectPosition`) and how it scales its pixels (`imageRendering`).
+    pub(crate) fn set_fit(
+        &mut self,
+        mode: ResizeMode,
+        position: ObjectPosition,
+        rendering: ImageRendering,
+    ) {
         let img = self.image.get_or_insert_with(Box::default);
-        if img.mode != mode || img.position != position || img.image.is_none() {
+        if img.mode != mode
+            || img.position != position
+            || img.rendering != rendering
+            || img.image.is_none()
+        {
             img.mode = mode;
             img.position = position;
+            img.rendering = rendering;
             self.image_layer();
             quiet(|| self.fit_contents());
         }
@@ -318,6 +369,18 @@ impl Decor {
                 fitted.size.height.0 as CGFloat,
             ),
         );
+        // SAFETY: immutable Core Animation constants.
+        let filter = unsafe {
+            if img.rendering.is_pixelated() {
+                kCAFilterNearest
+            } else {
+                kCAFilterLinear
+            }
+        };
+        picture.setMagnificationFilter(filter);
+        if let Some(mask) = img.tint.as_ref().and_then(|(_, t)| t.mask()) {
+            mask.setMagnificationFilter(filter);
+        }
         picture.setFrame(frame);
         // Pixels per point of the decoded image at its natural size.
         let scale = natural.map_or(1.0, |(d, (w, _))| {
@@ -558,24 +621,26 @@ impl Decor {
         }
         // A text view with odd corners is masked even when it does not clip.
         let masks = shared.is_none() && (clips || kind == Kind::Text);
-        // Text and canvas views clip their drawing to their bounds (as
-        // UIKit's `drawRect:` does): AppKit otherwise backs what such a
-        // view could draw outside them, up to what its ancestors show, and
-        // draws it again whenever that changes: every text in a scroll
-        // view on every scroll step. Not with a shadow or anything drawn
-        // outside, which the mask would cut.
-        let contained = kind == Kind::Text
-            && !crate::visual::draws_outside(style)
-            && crate::visual::drop_shadow(style).is_none();
+        // A text that does not clip leaves its layer unclipped: it draws in
+        // a content layer of its own no larger than what it shows (`view.rs`
+        // `desired_content_bounds`, past its box only for a `nowrap` line,
+        // which shows there as a leaf text's does). Every clipping layer is
+        // a scissor rectangle of the window server's render pass: a dense
+        // table of interactive text cells on a large display made over a
+        // thousand, past what the GPU allows, and the window flashed
+        // (#5335).
         if let Some(cl) = clip_layer {
-            cl.setMasksToBounds((clips && shared.is_some()) || (contained && container.is_none()));
+            cl.setMasksToBounds(clips && shared.is_some());
             let mask = if masks {
                 Some(shape_mask(&mut self.mask, local, radii))
             } else {
                 self.mask = None;
                 None
             };
-            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m);
+            // A scroll view's fading edges mask its container in place of
+            // a clip shape, which it never has (it takes one radius).
+            let fade = container.and_then(|_| crate::scroll::fade_mask(s));
+            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m).or(fade.as_deref());
             set_clip_mask(cl, mask, self.hidden && container.is_some());
         }
 
@@ -862,12 +927,16 @@ pub(crate) fn apply(view: &NshView) {
     let kind = Kind::of(&view.state());
     // A view that clips its children and draws outside its box (a shadow,
     // an outline) clips them in a container instead; so does one with a
-    // clip path, whose mask takes the view's own layer.
+    // clip path, whose mask takes the view's own layer, and one whose
+    // children a shared element's move scales, by their container's
+    // sublayer transform ([`NshView::moved`]).
     let needs_container = {
         let s = view.state();
         kind == Kind::View
             && s.clips()
-            && (crate::visual::draws_outside(s.style()) || s.style().clip_path().is_some())
+            && (crate::visual::draws_outside(s.style())
+                || s.style().clip_path().is_some()
+                || s.content_scale().is_some())
     };
     if needs_container && view.container_view().is_none() {
         view.ensure_container();

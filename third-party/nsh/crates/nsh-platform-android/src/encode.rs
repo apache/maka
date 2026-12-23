@@ -3,7 +3,9 @@
 //! layouts. One JNI call per commit, no per-item crossings.
 //!
 //! Animation items (graph ops, bindings, drag and scroll values) are not
-//! encoded: they go to the UI-thread animator ([`crate::animation`]).
+//! encoded: they go to the UI-thread animator ([`crate::animation`]), as do
+//! GPU views' renderers and props ([`crate::gpu`]); Java only learns which
+//! boxes are GPU views (`GPU_VIEW`).
 //!
 //! The opcodes must match `Mounter.java`.
 //!
@@ -22,12 +24,13 @@ use nsh_core::{
     Checked, Color, Command, DialogButtonStyle, EditAction, HeaderTitleAlign, InputConfig,
     KeyCapture, KeyboardDismissMode, KeyboardTaps, KeyboardType, LayoutCurve, LayoutProperty,
     LayoutTransition, LiveRegion, ModalAnimation, ModalPresentation, MountBatch, MountItem,
-    NativeProps, PanDirection, PanEdge, PointerEvents, ResizeMode, ReturnKeyType, ScreenAnimation,
-    ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior, ViewKind, ViewProps, ViewStyle,
-    WebSource,
+    NativeProps, NodeId, PanDirection, PanEdge, PointerEvents, ResizeMode, ReturnKeyType,
+    ScreenAnimation, ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior, ViewKind,
+    ViewProps, ViewStyle, WebSource,
     audio::AudioCommand,
     geometry::{DefiniteLength, REM_SIZE},
 };
+use rustc_hash::FxHashSet;
 
 use crate::{
     animation::view_transform,
@@ -73,12 +76,16 @@ const SHADER: i32 = 35;
 const SHADER_TRANSITION: i32 = 36;
 const SHADER_INPUT: i32 = 37;
 const NAV_SHADER: i32 = 38;
+const GPU_VIEW: i32 = 39;
+const FRAME_CONTENT: i32 = 40;
 
 /// An entry of the object table.
 pub(crate) enum Obj {
     Str(String),
     /// A sound's bytes (`Audio.java`), a `byte[]` on the Java side.
     Bytes(nsh_core::image::ImageData),
+    /// Arbitrary binary payload (e.g. `Command::PluginBinary`), a `byte[]` on Java.
+    RawBytes(Vec<u8>),
     Layout(GlobalRef),
 }
 
@@ -123,9 +130,21 @@ impl Encoded {
             None => self.int(-1),
         }
     }
+
+    fn raw_bytes(&mut self, bytes: Vec<u8>) {
+        let index = self.objects.len() as i32;
+        self.objects.push(Obj::RawBytes(bytes));
+        self.int(index);
+    }
 }
 
-pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
+/// `gpu_views` are the GPU views mounted so far (the engine thread's, kept
+/// across batches): their props go to the UI-thread renderer, not Java.
+pub(crate) fn encode(
+    batch: MountBatch,
+    web_generation: u64,
+    gpu_views: &mut FxHashSet<NodeId>,
+) -> Encoded {
     let mut e = Encoded {
         bytes: Vec::with_capacity(batch.items.len() * 16),
         ..Encoded::default()
@@ -153,6 +172,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     ViewKind::InputAccessory => 0,
                     ViewKind::Canvas => 14,
                     ViewKind::Native => 15,
+                    ViewKind::PluginSurface => 16,
                 });
             }
             MountItem::Insert {
@@ -172,6 +192,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
             MountItem::Delete { id } => {
                 e.int(DELETE);
                 e.int(id as i32);
+                gpu_views.remove(&id);
                 // The animator forgets the view too.
                 e.animation.push(MountItem::Delete { id });
             }
@@ -186,6 +207,13 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 ] {
                     e.float(v);
                 }
+            }
+            MountItem::FrameContent { id, resize, size } => {
+                e.int(FRAME_CONTENT);
+                e.int(id as i32);
+                e.int(i32::from(resize == nsh_core::SharedResize::Scale));
+                e.float(size.width.0);
+                e.float(size.height.0);
             }
             MountItem::ViewStyle { id, style } => {
                 e.int(VIEW_STYLE);
@@ -254,7 +282,10 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 resize_mode,
                 options,
             } => {
-                let transient_flags = i32::from(
+                // Which of the source (1) and the placeholder (2) are pixel
+                // buffers, which `Images.java` copies into a bitmap rather
+                // than decodes (`Native.pixels`).
+                let pixel_flags = i32::from(
                     source
                         .as_ref()
                         .and_then(|s| s.data.as_ref())
@@ -293,7 +324,9 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(i32::from(axis.from_end) | fraction);
                     e.float(value);
                 }
-                e.int(transient_flags);
+                e.int(pixel_flags);
+                // `imageRendering: "pixelated"`.
+                e.bool(options.rendering.is_pixelated());
             }
             MountItem::ScrollConfig {
                 id,
@@ -340,6 +373,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(c.cell as i32);
                     e.float(c.start.0);
                     e.float(c.end.0);
+                    e.bool(c.pinned);
                 }
                 // Animated offsets are the UI thread's graph's (`animation.rs`).
                 e.animation.push(MountItem::StickyCells { id, cells });
@@ -358,9 +392,15 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 e.int(id as i32);
                 canvas(&mut e, &drawing);
             }
-            // GPU views draw nothing on this backend yet
-            // (`docs/dev/gpu-views.md`).
-            MountItem::GpuView { .. } => {}
+            MountItem::GpuView { id, source } => {
+                // Java gives the box a texture to present to (`Box`); the
+                // renderer goes to the UI thread's GPU views (`crate::gpu`).
+                if gpu_views.insert(id) {
+                    e.int(GPU_VIEW);
+                    e.int(id as i32);
+                }
+                e.animation.push(MountItem::GpuView { id, source });
+            }
             MountItem::Shader { id, layer } => {
                 // Java learns what the view shows (whether a shader, its
                 // role, how far it overflows, which pictures it reads); the
@@ -379,10 +419,15 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 }));
                 e.animation.push(MountItem::Shader { id, layer });
             }
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 e.int(SHADER_TRANSITION);
                 e.int(id as i32);
                 e.float(duration.as_secs_f32() * 1000.0);
+                e.int(i32::from(reverse));
             }
             MountItem::ShaderInput { id } => {
                 e.int(SHADER_INPUT);
@@ -453,6 +498,8 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 e.float(i.right.0);
                 e.float(i.bottom.0);
                 e.float(i.left.0);
+                e.float(b.fading_edge.start.0);
+                e.float(b.fading_edge.end.0);
             }
             MountItem::ScrollBy { id, dx, dy } => {
                 e.int(SCROLL_BY);
@@ -560,6 +607,13 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 e.int(id as i32);
                 e.string(name.to_string());
             }
+            MountItem::ComponentPropSlots { id, names } if gpu_views.contains(&id) => {
+                e.animation
+                    .push(MountItem::ComponentPropSlots { id, names });
+            }
+            MountItem::ComponentProps { id, props } if gpu_views.contains(&id) => {
+                e.animation.push(MountItem::ComponentProps { id, props });
+            }
             MountItem::ComponentPropSlots { id, names } => {
                 e.int(COMPONENT_PROP_SLOTS);
                 e.int(id as i32);
@@ -582,6 +636,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 e.int(id as i32);
                 match command {
                     Command::Focus => e.int(0),
+                    Command::FocusInPlace => e.int(72),
                     Command::Blur => e.int(1),
                     Command::ClearSelection => e.int(62),
                     Command::SelectAll => e.int(69),
@@ -634,7 +689,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                         e.float(seconds as f32);
                     }
                     Command::CaptureFrame { request, time } => {
-                        e.int(71);
+                        e.int(74);
                         e.string(request);
                         e.float(time.map_or(-1.0, |t| t as f32));
                     }
@@ -878,6 +933,15 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     // `InputBox.commitComposition`: the composing text stays,
                     // committed, and a value held for its end applies.
                     Command::CommitComposition => e.int(70),
+                    Command::PluginMessage(data) => {
+                        e.int(75);
+                        let json = serde_json::to_string(&data).unwrap_or_else(|_| "null".into());
+                        e.string(json);
+                    }
+                    Command::PluginBinary(bytes) => {
+                        e.int(76);
+                        e.raw_bytes(bytes);
+                    }
                     // `SystemUi.openPath`: the file at the path, a `content:`
                     // URI the app's FilesProvider serves, to the system's
                     // viewer (`ACTION_VIEW`); open dialogs use `Picker.java`
@@ -928,16 +992,54 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                         });
                         canvas(&mut e, &drawing);
                     }
+                    // `NshView.setMeasuring` (`Mounter`'s kind 73): on or off.
+                    Command::PerfMonitor(on) => {
+                        e.int(73);
+                        e.int(on as i32);
+                    }
                     // Trusted web view input is macOS's for now.
                     | Command::SendInput(_)
-                    // No performance monitor on Android yet.
-                    | Command::PerfMonitor(_)
+                    // Pointer lock is desktop/web only.
+                    | Command::SetPointerLock(_)
+                    // The monitor shows no panel here, only its log lines.
                     | Command::PerfMonitorMode(_) => e.int(-1),
                     // `Audio.java`: the sub-opcode, then the command's
                     // fields (see `audio_command`).
                     Command::Audio(command) => {
                         e.int(47);
                         audio_command(&mut e, command);
+                    }
+                    // `MediaSessions.java` (`Mounter`'s op 71): the sub-opcode,
+                    // then the command's fields.
+                    Command::MediaSession(command) => {
+                        use nsh_core::media_session::{
+                            MediaSessionCommand as M, MediaSessionPlaybackState as S,
+                        };
+                        e.int(71);
+                        match command {
+                            M::SetMetadata(None) => e.int(0),
+                            M::SetMetadata(Some(meta)) => {
+                                e.int(1);
+                                e.string(meta.title);
+                                e.opt_string(meta.artist.as_deref());
+                                e.opt_string(meta.album.as_deref());
+                            }
+                            M::SetPlaybackState(state) => {
+                                e.int(2);
+                                e.int(match state {
+                                    S::Playing => 1,
+                                    S::Paused => 2,
+                                    _ => 0,
+                                });
+                            }
+                            M::SetActions(actions) => {
+                                e.int(3);
+                                e.bool(actions.play);
+                                e.bool(actions.pause);
+                                e.bool(actions.stop);
+                            }
+                            _ => e.int(-1),
+                        }
                     }
                     Command::Notification(command) => {
                         use nsh_core::notifications::NotificationCommand as N;
@@ -1268,9 +1370,9 @@ fn gradients(e: &mut Encoded, gradients: &[nsh_core::Gradient]) {
 }
 
 /// The effects of `Mounter.java` `style`: shadows, gradients, filters,
-/// blend mode, outline, visibility, cursor, transition, animation.
+/// blend mode, outline, visibility, cursor, transition, animation, glass.
 fn effects(e: &mut Encoded, s: &ViewStyle) {
-    use nsh_core::{BlendMode, Cursor, Filter, Keyframes};
+    use nsh_core::{BlendMode, Cursor, Filter, GlassEffect, Keyframes};
     let fx = s.effects.as_deref();
     let shadows = fx.map_or(&[][..], |f| &f.box_shadows[..]);
     e.int(shadows.len() as i32);
@@ -1369,28 +1471,21 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
-    match s.transition.filter(|t| t.run_ms() > 0.0) {
-        Some(t) => {
-            e.int(t.properties.0 as i32);
-            e.float(t.run_ms());
-            e.float(t.delay);
-            let (curve, values) = match t.spring {
-                Some(spring) => (1, [spring.stiffness, spring.damping, spring.mass, 0.0]),
-                None => (0, t.easing),
-            };
-            e.int(curve);
-            for v in values {
-                e.float(v);
-            }
-        }
-        None => {
-            e.int(0);
-            e.float(0.0);
-            e.float(0.0);
-            e.int(0);
-            for _ in 0..4 {
-                e.float(0.0);
-            }
+    let tracks = s
+        .transitions()
+        .filter(|t| t.properties.0 != 0 && t.run_ms() + t.delay > 0.0);
+    e.int(tracks.clone().count() as i32);
+    for t in tracks {
+        e.int(t.properties.0 as i32);
+        e.float(t.run_ms());
+        e.float(t.delay);
+        let (curve, values) = match t.spring {
+            Some(spring) => (1, [spring.stiffness, spring.damping, spring.mass, 0.0]),
+            None => (0, t.easing),
+        };
+        e.int(curve);
+        for v in values {
+            e.float(v);
         }
     }
     match s.animation {
@@ -1407,6 +1502,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
                 e.float(v);
             }
             e.int(a.iterations.map_or(-1, |n| n as i32));
+            // `animationFrameRate` (0: the screen's): `Effects.animationFrameRate`.
+            e.float(a.frame_rate.unwrap_or(0.0));
         }
         None => {
             e.int(0);
@@ -1414,8 +1511,18 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
                 e.float(0.0);
             }
             e.int(0);
+            e.float(0.0);
         }
     }
+    // `glassEffect` (0 none, 1 regular, 2 clear), its tint, then whether it
+    // reacts to presses (`interactive`).
+    e.int(match s.glass_effect {
+        GlassEffect::None => 0,
+        GlassEffect::Regular => 1,
+        GlassEffect::Clear => 2,
+    });
+    opt_color(e, s.glass_tint_color);
+    e.bool(s.glass_interactive);
 }
 
 /// An [`nsh_core::EventMask`]: a bit set indexed by `EventKind as u8`, as
@@ -1485,6 +1592,14 @@ fn native_props(e: &mut Encoded, p: &NativeProps) {
                 AudioSession::MixWithOthers => 2,
             });
         }
+        NativeProps::PluginSurface(p) => {
+            e.int(5);
+            e.opt_string(p.source.as_deref());
+            e.opt_string(p.content_hash.as_deref());
+            e.int(p.limits.heap_mb.map_or(-1, |v| v as i32));
+            e.int(p.limits.stack_kb.map_or(-1, |v| v as i32));
+            e.int(p.limits.cpu_budget_ms.map_or(-1, |v| v as i32));
+        }
     }
 }
 
@@ -1502,7 +1617,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.prevent_back);
     e.int(match c.animation {
         ScreenAnimation::Default => 0,
-        ScreenAnimation::Fade => 1,
+        // A page fades around its shared elements.
+        ScreenAnimation::Fade | ScreenAnimation::Shared => 1,
         ScreenAnimation::None => 2,
     });
     for id in [c.left, c.right, c.title_view] {
@@ -1515,6 +1631,25 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
         HeaderTitleAlign::Center => 1,
     });
     e.bool(c.hides_bottom_bar_when_pushed);
+    // The heroes and the views they go back into, five words each
+    // (`Mounter.ScreenOptions.heroLinks`).
+    e.int(c.hero_links.len() as i32);
+    for link in &c.hero_links {
+        e.int(link.hero as i32);
+        e.int(link.source as i32);
+        e.bool(link.bounds);
+        e.int(shared_resize(link.hero_resize));
+        e.int(shared_resize(link.source_resize));
+    }
+}
+
+/// A `sharedResize` mode: 0 layout, 1 clip, 2 scale.
+fn shared_resize(resize: nsh_core::SharedResize) -> i32 {
+    match resize {
+        nsh_core::SharedResize::Clip => 1,
+        nsh_core::SharedResize::Scale => 2,
+        _ => 0,
+    }
 }
 
 fn view_props(e: &mut Encoded, p: &ViewProps) {
@@ -2243,6 +2378,34 @@ mod tests {
         );
     }
 
+    /// The glass material, its tint and `interactive` close the effects
+    /// record, in the order `Effects.read` takes its last four ints: the
+    /// material, whether there is a tint, its ARGB, then whether the glass
+    /// reacts to presses.
+    #[test]
+    fn glass_and_its_tint_close_the_effects_record() {
+        let tail = |style: &ViewStyle| {
+            let mut e = Encoded::default();
+            effects(&mut e, style);
+            let words: Vec<i32> = e
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            words[words.len() - 4..].to_vec()
+        };
+        assert_eq!(tail(&ViewStyle::default()), vec![0, 0, 0, 0]);
+        let style = ViewStyle {
+            glass_effect: nsh_core::GlassEffect::Clear,
+            glass_tint_color: Some(Color::rgba(0x3b, 0x82, 0xf6, 0x80)),
+            glass_interactive: true,
+            ..ViewStyle::default()
+        };
+        assert_eq!(tail(&style), vec![2, 1, 0x803b_82f6_u32 as i32, 1]);
+    }
+
     /// `drawImage(uri, 1, 2)` encoded for `CanvasPainter.java`: the URI,
     /// no source, the source's four floats, the file name's density, then
     /// the destination with its missing size NaN.
@@ -2277,6 +2440,95 @@ mod tests {
         }
     }
 
+    /// How a shared element's content follows its frame reaches Java in
+    /// its own words (`Mounter.java` `FRAME_CONTENT`), before the frame.
+    #[test]
+    fn frame_content_goes_to_java() {
+        let e = encode(
+            MountBatch {
+                items: vec![MountItem::FrameContent {
+                    id: 7,
+                    resize: nsh_core::SharedResize::Scale,
+                    size: nsh_core::geometry::size(nsh_core::Points(120.0), nsh_core::Points(80.0)),
+                }],
+            },
+            0,
+            &mut FxHashSet::default(),
+        );
+        let words: Vec<u32> = e
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[..3], &[FRAME_CONTENT as u32, 7, 1]);
+        assert_eq!(f32::from_bits(words[3]), 120.0);
+        assert_eq!(f32::from_bits(words[4]), 80.0);
+        assert_eq!(words.len(), 5);
+    }
+
+    /// A GPU view's renderer and its props go to the UI thread's GPU views,
+    /// never to Java, which learns once that the box is one; a native
+    /// component's props still go to Java, and a deleted view's id is
+    /// forgotten.
+    #[test]
+    fn gpu_views_props_go_to_the_ui_thread() {
+        let words = |e: &Encoded| -> Vec<i32> {
+            e.bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect()
+        };
+        let props = || vec![(std::sync::Arc::<str>::from("red"), Some(1.into()))];
+        let mut gpu_views = FxHashSet::default();
+        let e = encode(
+            MountBatch {
+                items: vec![
+                    MountItem::GpuView {
+                        id: 4,
+                        source: None,
+                    },
+                    MountItem::ComponentProps {
+                        id: 4,
+                        props: props(),
+                    },
+                    MountItem::ComponentPropSlots {
+                        id: 4,
+                        names: vec!["red".into()],
+                    },
+                    MountItem::GpuView {
+                        id: 4,
+                        source: None,
+                    },
+                ],
+            },
+            0,
+            &mut gpu_views,
+        );
+        assert_eq!(words(&e), [GPU_VIEW, 4]);
+        assert_eq!(e.animation.len(), 4);
+        assert!(gpu_views.contains(&4));
+        // A native component's props, and the view deleted.
+        let e = encode(
+            MountBatch {
+                items: vec![
+                    MountItem::ComponentProps {
+                        id: 5,
+                        props: props(),
+                    },
+                    MountItem::Delete { id: 4 },
+                ],
+            },
+            0,
+            &mut gpu_views,
+        );
+        assert_eq!(words(&e)[..3], [COMPONENT_PROPS, 5, 1]);
+        assert!(gpu_views.is_empty());
+    }
+
     /// The ints a batch of one file request is encoded as.
     fn ints(request: FileRequest) -> Vec<i32> {
         let batch = MountBatch {
@@ -2288,7 +2540,7 @@ mod tests {
                 },
             }],
         };
-        encode(batch, 0)
+        encode(batch, 0, &mut Default::default())
             .bytes
             .as_chunks::<4>()
             .0
@@ -2307,18 +2559,21 @@ mod tests {
         );
 
         assert_eq!(
-            ints(FileRequest::OpenDialog(file_dialog::OpenDialog::files())),
+            ints(FileRequest::OpenDialog(file_dialog::OpenDialog::default())),
             vec![COMMAND, 3, 57, 7, 0, 0, 0]
         );
         assert_eq!(
-            ints(FileRequest::OpenDialog(
-                file_dialog::OpenDialog::folders().multiple(true)
-            )),
+            ints(FileRequest::OpenDialog({
+                let mut dialog = file_dialog::OpenDialog::default();
+                dialog.kind = file_dialog::OpenDialogKind::Folders;
+                dialog.multiple = true;
+                dialog
+            })),
             vec![COMMAND, 3, 57, 7, 1, 1, 0]
         );
         // `Environment::file_requests` is set, so the core waits for an
         // answer to every request: op 30 fails the rest instead of leaving
-        // `pick_save_path`, `reveal_path` and `move_to_trash`
+        // `FileDialog::save_file`, `reveal_path` and `move_to_trash`
         // pending forever.
         for request in [
             FileRequest::SaveDialog(file_dialog::SaveDialog::default()),
@@ -2328,6 +2583,27 @@ mod tests {
             assert_eq!(ints(request), vec![COMMAND, 3, 30, 7]);
         }
     }
+
+    #[test]
+    fn the_pointers_focus_has_an_op_of_its_own() {
+        // `Mounter.command`: op 0 focuses as `focus()` does, op 72 without
+        // the scroll views bringing the view into view.
+        let ints = |command: Command| -> Vec<i32> {
+            let batch = MountBatch {
+                items: vec![MountItem::Command { id: 3, command }],
+            };
+            encode(batch, 0, &mut Default::default())
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect()
+        };
+        assert_eq!(ints(Command::Focus), vec![COMMAND, 3, 0]);
+        assert_eq!(ints(Command::FocusInPlace), vec![COMMAND, 3, 72]);
+    }
+
     #[test]
     fn a_canvas_render_carries_its_size_scale_and_drawing() {
         use nsh_core::canvas::{CanvasOp, Drawing, Num, render::ImageFormat};
@@ -2354,7 +2630,7 @@ mod tests {
                 },
             }],
         };
-        let ints: Vec<i32> = encode(batch, 0)
+        let ints: Vec<i32> = encode(batch, 0, &mut Default::default())
             .bytes
             .as_chunks::<4>()
             .0
@@ -2399,6 +2675,7 @@ mod tests {
                 }],
             },
             19,
+            &mut Default::default(),
         );
         let ints: Vec<_> = encoded
             .bytes
@@ -2438,6 +2715,7 @@ mod tests {
                 }],
             },
             0,
+            &mut Default::default(),
         );
         let ints: Vec<_> = encoded
             .bytes
@@ -2476,6 +2754,7 @@ mod tests {
                     }],
                 },
                 0,
+                &mut Default::default(),
             );
             let ints: Vec<_> = encoded
                 .bytes
@@ -2500,6 +2779,7 @@ mod tests {
                 }],
             },
             0,
+            &mut Default::default(),
         );
         let ints: Vec<_> = encoded
             .bytes
@@ -2551,6 +2831,7 @@ mod tests {
                     }],
                 },
                 0,
+                &mut Default::default(),
             )
         };
         let ints_for = |cfg: InputConfig| {
@@ -2602,5 +2883,58 @@ mod tests {
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
         assert_eq!(*reset_ints.last().unwrap(), -1);
+    }
+
+    #[test]
+    fn plugin_surface_native_props_and_commands_preserve_batch_alignment() {
+        use nsh_core::{PluginSurfaceProps, ViewKind};
+
+        let encoded = encode(
+            MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::PluginSurface,
+                    },
+                    MountItem::NativeProps {
+                        id: 2,
+                        props: NativeProps::PluginSurface(Box::new(PluginSurfaceProps {
+                            source: Some("mount(() => {});".into()),
+                            ..PluginSurfaceProps::default()
+                        })),
+                    },
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::PluginMessage(serde_json::json!({"ping": 1})),
+                    },
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::PluginBinary(vec![1, 2, 3]),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                ],
+            },
+            0,
+            &mut Default::default(),
+        );
+        let ints: Vec<i32> = encoded
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        // Expected aligned stream:
+        // [CREATE, 2, 16], [NATIVE_PROPS, 2, 5, src_idx(0), hash(-1), -1, -1, -1],
+        // [COMMAND, 2, 75, json_idx(1)], [COMMAND, 2, 76, bin_idx(2)], [CREATE, 3, 0]
+        assert_eq!(ints[0..3], [CREATE, 2, 16]);
+        assert_eq!(ints[3..11], [NATIVE_PROPS, 2, 5, 0, -1, -1, -1, -1]);
+        assert_eq!(ints[11..15], [COMMAND, 2, 75, 1]);
+        assert_eq!(ints[15..19], [COMMAND, 2, 76, 2]);
+        assert!(matches!(&encoded.objects[2], Obj::RawBytes(bytes) if bytes == &[1, 2, 3]));
+        assert_eq!(ints[19..22], [CREATE, 3, 0]);
     }
 }

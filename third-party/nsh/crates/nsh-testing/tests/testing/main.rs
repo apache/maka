@@ -14,7 +14,10 @@ fn test_run(filter: Option<&str>) -> TestRun {
         ui_sets: Vec::new(),
         compile: compiler(Vec::new()),
         work_dir: std::env::temp_dir().join(format!("nsh-testing-{}", std::process::id())),
-        filter: filter.map(str::to_owned),
+        filters: filter.into_iter().map(str::to_owned).collect(),
+        only_tests: None,
+        bail: None,
+        retry: 0,
         trace: None,
         host: None,
         target: None,
@@ -74,6 +77,27 @@ fn a_filter_runs_the_tests_it_names() {
 fn a_file_that_throws_as_it_loads_fails() {
     let error = run_file(&test_run(None), &todo().join("Broken.test.ts"), &mut |_| {}).unwrap_err();
     assert!(error.contains("the file is broken"), "{error}");
+}
+
+/// An app the file's top level opens that does not build ends the run
+/// with its error, rather than leaving it waiting for tests that never
+/// run (#6674).
+#[test]
+fn a_file_whose_top_level_open_fails_ends_with_the_error() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/broken-open");
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(run_file(
+            &test_run(None),
+            &dir.join("App.test.tsx"),
+            &mut |_| {},
+        ));
+    });
+    let result = ended
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the run ended");
+    let error = result.unwrap_err();
+    assert!(error.contains("does-not-exist"), "{error}");
 }
 
 #[test]
@@ -154,7 +178,7 @@ fn headless_runs_play_the_platform_s_part() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 14);
+    assert_eq!(results.len(), 15);
 }
 
 #[test]
@@ -168,7 +192,7 @@ fn selectors_find_one_view_and_steps_act_on_it() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -182,10 +206,11 @@ fn open_sets_the_environment_and_routes_answer_requests() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 17);
+    assert_eq!(results.len(), 19);
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn fonts_registered_while_the_app_runs_name_their_family() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/fonts");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
@@ -373,6 +398,133 @@ fn describe_hooks_skip_only_todo_and_timeouts_behave_as_jest_s() {
 }
 
 #[test]
+fn test_fails_and_to_be_close_to_behave_as_expected() {
+    use nsh_testing::TestStatus::{Failed, Passed};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/suites");
+    let results = run_file(
+        &test_run(None),
+        &dir.join("FailsAndCloseTo.test.ts"),
+        &mut |_| {},
+    )
+    .unwrap();
+    let ended: Vec<_> = results
+        .iter()
+        .map(|r| (r.name.as_str(), r.status))
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            ("fails sync throw passes", Passed),
+            ("fails async reject passes", Passed),
+            ("fails assertion passes", Passed),
+            ("fails unexpected pass fails", Failed),
+            ("fails unexpected async pass fails", Failed),
+            ("fails timeout still fails", Failed),
+            ("toBeCloseTo works", Passed),
+            ("cannot declare test.fails inside a test", Passed),
+        ],
+        "{results:#?}"
+    );
+
+    let message = |name: &str| {
+        let result = results.iter().find(|r| r.name == name).unwrap();
+        result.failure.as_ref().unwrap().message.clone()
+    };
+    assert_eq!(
+        message("fails unexpected pass fails"),
+        "expected test to fail, but it passed"
+    );
+    assert_eq!(
+        message("fails unexpected async pass fails"),
+        "expected test to fail, but it passed"
+    );
+    assert_eq!(
+        message("fails timeout still fails"),
+        "the test did not end in 100 ms"
+    );
+
+    let retried = run_file(
+        &TestRun {
+            retry: 1,
+            ..test_run(None)
+        },
+        &dir.join("RetryFails.test.ts"),
+        &mut |_| {},
+    )
+    .unwrap();
+    let retried_summary: Vec<_> = retried
+        .iter()
+        .map(|r| (r.name.as_str(), r.status, r.attempts))
+        .collect();
+    assert_eq!(
+        retried_summary,
+        [
+            ("retry fails passes on second attempt", Passed, 2),
+            ("retry fails passes immediately", Passed, 1),
+        ],
+        "{retried:#?}"
+    );
+}
+
+#[test]
+fn the_time_a_platform_host_takes_to_start_is_not_the_test_s() {
+    use std::time::Duration;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/slow-host");
+    let run = TestRun {
+        host: Some(std::sync::Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(400));
+            Err("no such device".to_owned())
+        })),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.ts"), &mut |_| {}).unwrap();
+    assert!(results[0].failure.is_none(), "{results:#?}");
+    let hung = results[1].failure.as_ref().unwrap();
+    assert_eq!(hung.message, "the test did not end in 200 ms");
+    assert!(results[1].elapsed < Duration::from_secs(5), "{results:#?}");
+}
+
+fn durations(filter: &str, file: &str, tests: usize) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/durations");
+    let run = TestRun {
+        page_host: (file == "Host.test.tsx").then(|| dir.join("host.js")),
+        ..test_run(Some(filter))
+    };
+    let results = run_file(&run, &dir.join(file), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{file}: {failed:#?}");
+    assert_eq!(results.len(), tests, "{file}");
+}
+
+#[test]
+fn test_timeout_durations_that_are_no_length_of_time_reject() {
+    durations("test and hook timeouts", "Timeouts.test.ts", 1);
+}
+
+#[test]
+fn clock_durations_that_are_no_length_of_time_reject() {
+    durations("clock moves", "Clock.test.tsx", 1);
+    durations("clock start time", "Clock.test.tsx", 1);
+}
+
+#[test]
+fn network_delay_durations_that_are_no_length_of_time_reject() {
+    durations("network delays", "Network.test.tsx", 1);
+}
+
+#[test]
+fn long_press_delay_durations_that_are_no_length_of_time_reject() {
+    durations("long-press delay", "LongPress.test.tsx", 1);
+}
+
+#[test]
+fn page_host_timer_durations_too_far_out_do_not_stop_the_host() {
+    durations("page-host timers", "Host.test.tsx", 1);
+}
+
+#[test]
 fn a_manual_clock_moves_as_the_test_says() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/clock");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
@@ -391,12 +543,26 @@ fn a_press_fails_on_a_view_another_covers() {
 }
 
 #[test]
-fn a_press_tells_an_overlay_where_it_went_down_outside() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/press-outside");
+fn a_press_finds_views_where_their_transforms_draw_them() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hit-transform");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 6);
+}
+
+#[test]
+fn a_press_tells_an_overlay_where_it_went_down_outside() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/press-outside");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 15);
 }
 
 #[test]
@@ -441,6 +607,19 @@ fn a_press_reaches_a_view_across_a_scroll_view_s_fold() {
 }
 
 #[test]
+fn wrapped_text_scroll_width() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/wrapped-text");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].failure, None, "{:?}", results[0]);
+}
+
+#[test]
 fn measure_takes_in_the_scrolls_that_keep_a_list_s_rows_in_place() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/scroll-by");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
@@ -461,6 +640,49 @@ fn a_list_in_a_page_of_a_hidden_tab_shows_its_rows_where_they_were() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn a_list_of_a_fixed_width_in_a_page_of_a_hidden_tab_shows_its_rows_where_they_were() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hidden-tab-fixed-width-list");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn header_right_in_a_hidden_tab_shows_and_hides_with_the_tab() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hidden-tab-header-right");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn a_page_in_a_context_provider_or_a_fragment_is_the_stacks_page() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/wrapped-page");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
 }
 
 #[test]
@@ -525,6 +747,9 @@ fn a_selection_across_a_lists_rows_names_the_items_of_its_ends() {
 #[test]
 fn an_input_that_asks_for_the_focus_has_it_once_it_mounts() {
     let run = TestRun {
+        // The app runs `nsh/base`'s Input and Combobox: the registry is
+        // the engine's too, not only the bundler's.
+        ui_sets: vec![nsh_base::registry()],
         compile: compiler(vec![nsh_base::registry()]),
         ..test_run(None)
     };
@@ -532,7 +757,7 @@ fn an_input_that_asks_for_the_focus_has_it_once_it_mounts() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
 }
 
 #[test]
@@ -546,6 +771,34 @@ fn an_input_that_selects_on_focus_selects_its_text_as_it_takes_the_focus() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn typing_replaces_the_range_an_app_selected() {
+    let run = TestRun {
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/set-selection");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
+
+/// Each platform reports an edit's caret and text in its own order, the
+/// one an app that answers the edit sees.
+#[test]
+fn an_edit_reports_its_caret_and_text_in_the_platform_s_order() {
+    let run = TestRun {
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/edit-order");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 6);
 }
 
 #[test]
@@ -681,6 +934,85 @@ fn a_desktop_window_opens_at_the_size_the_test_gives() {
 }
 
 #[test]
+fn a_remote_host_gets_viewport_only_when_open_gives_both_sides() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nsh_core::geometry::{Points, Size};
+    use nsh_dev::protocol::TestStep;
+    use nsh_testing::{Host, HostOptions, HostTarget, Platform};
+
+    struct StubHost;
+
+    impl Host for StubHost {
+        fn step(&self, step: TestStep, _timeout: Duration) -> Result<serde_json::Value, String> {
+            Ok(match step {
+                TestStep::Texts { .. } => serde_json::json!([]),
+                _ => serde_json::Value::Null,
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("nsh-remote-viewport-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+    let file = dir.join("App.test.ts");
+    std::fs::write(
+        &file,
+        r#"import { open, test } from "nsh/test";
+
+test("passes viewport only when width and height are both given", async () => {
+  await open("./App.tsx", { platform: "windows", width: 900, height: 600 });
+  await open("./App.tsx", { platform: "windows" });
+  await open("./App.tsx", { platform: "windows", width: 900 });
+});
+"#,
+    )
+    .unwrap();
+
+    type SeenOpenSizes = Vec<(Option<Size<Points>>, Option<[f32; 2]>)>;
+    let seen: Arc<Mutex<SeenOpenSizes>> = Arc::default();
+    let recorded = seen.clone();
+    let mut target = HostTarget::default();
+    target.name = "windows".into();
+    target.platform = Platform::Windows;
+    target.sized = true;
+
+    let run = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        host: Some(Arc::new(move |_entry: &Path, options: &HostOptions| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((options.size, options.environment.viewport));
+            Ok(Box::new(StubHost) as Box<dyn Host>)
+        })),
+        target: Some(target),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(results.len(), 1, "{results:#?}");
+    assert_eq!(results[0].failure, None, "{results:#?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (
+                Some(Size::new(Points(900.0), Points(600.0))),
+                Some([900.0, 600.0])
+            ),
+            (Some(Size::new(Points(390.0), Points(844.0))), None),
+            (Some(Size::new(Points(900.0), Points(844.0))), None),
+        ]
+    );
+}
+
+#[test]
 fn a_desktop_app_root_renders_in_the_implicit_first_window() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/app-root");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
@@ -728,6 +1060,15 @@ fn a_paste_goes_in_clipped_to_max_length() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 7);
+}
+
+#[test]
+fn a_paste_reads_files_from_paths_and_file_urls() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/paste");
+    let results = run_file(&test_run(None), &dir.join("Files.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 3);
 }
 
 #[test]
@@ -806,8 +1147,59 @@ fn view_styles_read_background_and_opacity() {
 }
 
 #[test]
+fn view_styles_read_corner_radii_and_borders() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ViewStyleBorders.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn view_styles_read_box_shadows() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ViewStyleShadow.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn native_components_are_read_emit_events_and_report_commands() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/NativeComponent.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 4);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
+#[test]
 fn layout_and_accessibility_read_what_is_on_screen() {
     let file = todo().parent().unwrap().join("queries/Layout.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn texts_reads_what_each_match_shows() {
+    let file = todo().parent().unwrap().join("queries/Texts.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn layout_tree_lists_the_views_on_screen() {
+    let file = todo().parent().unwrap().join("queries/LayoutTree.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
@@ -856,9 +1248,479 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
     };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/input-target");
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 9);
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
 mod drag;
+mod list_reclaim;
+mod region_twice;
+mod scroll_ownership;
+mod scrollbar;
+
+/// #5306: a child JS moves into a new view inside a `Button` leaves the
+/// button's own children.
+#[test]
+fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ReparentInButton.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/DataTableRows.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn a_list_s_sticky_cells_stay_pinned_as_it_scrolls() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/sticky-list");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn a_test_presses_with_the_middle_and_side_buttons() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/press-button");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 8);
+}
+
+#[test]
+fn a_test_turns_a_mouse_wheel_with_the_keys_it_holds() {
+    let run = TestRun {
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/wheel");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn a_rust_components_event_handler_runs_in_one_batch() {
+    // #6525: two writes in a `Button`/`Checkbox`/`Toggle` handler ran a
+    // dependent effect twice; a view's listener ran it once.
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/handler-batch");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn a_sheet_opened_from_tsx_focuses_its_first_control() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/sheet-focus");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 12);
+}
+
+#[test]
+fn retry_reruns_hooks_opens_fresh_app_and_records_flaky_pass() {
+    let dir = std::env::temp_dir().join(format!("nsh-testing-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(
+        dir.join("App.tsx"),
+        r#"import { mount, signal, Text, View } from "nsh";
+mount(() => {
+  const count = signal(0);
+  return (
+    <View>
+      <Text>{`Count: ${count()}`}</Text>
+      <View onPress={() => count.set(count() + 1)}>
+        <Text>Inc</Text>
+      </View>
+    </View>
+  );
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("App.test.tsx"),
+        r#"import { afterEach, beforeEach, describe, expect, open, test } from "nsh/test";
+
+describe("retry isolation", () => {
+  let beforeCount = 0;
+  let afterCount = 0;
+  let flakyRuns = 0;
+
+  beforeEach(() => {
+    beforeCount += 1;
+  });
+
+  afterEach(() => {
+    afterCount += 1;
+  });
+
+  test("flaky passes on second attempt with fresh app and hooks", async () => {
+    flakyRuns += 1;
+    const app = await open("./App.tsx");
+    // Fresh app instance on every attempt: never sees the previous attempt's press.
+    expect(await app.texts()).toContain("Count: 0");
+    await app.press("Inc");
+    expect(await app.texts()).toContain("Count: 1");
+    if (flakyRuns === 1) {
+      expect(beforeCount).toBe(1);
+      expect(afterCount).toBe(0);
+      throw new Error("transient failure on attempt 1");
+    }
+    // Attempt 2 ran after attempt 1's afterEach and its own beforeEach.
+    expect(beforeCount).toBe(2);
+    expect(afterCount).toBe(1);
+  });
+
+  test("always fails exhausts retries", async () => {
+    throw new Error("permanent failure");
+  });
+
+  test("normal pass runs once", async () => {
+    expect(1 + 1).toBe(2);
+  });
+});
+"#,
+    )
+    .unwrap();
+
+    let run = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        retry: 2,
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(results.len(), 3, "{results:#?}");
+    assert_eq!(results[0].status, nsh_testing::TestStatus::Passed);
+    assert_eq!(results[0].attempts, 2);
+    assert!(results[0].failure.is_none());
+
+    assert_eq!(results[1].status, nsh_testing::TestStatus::Failed);
+    assert_eq!(results[1].attempts, 3);
+    assert!(
+        results[1]
+            .failure
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("permanent failure")
+    );
+
+    assert_eq!(results[2].status, nsh_testing::TestStatus::Passed);
+    assert_eq!(results[2].attempts, 1);
+}
+
+#[test]
+fn bail_stops_remaining_tests_within_file_and_runs_after_all() {
+    let dir = std::env::temp_dir().join(format!("nsh-testing-bail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+    std::fs::write(
+        dir.join("Bail.test.ts"),
+        r#"import { afterAll, beforeAll, describe, expect, test } from "nsh/test";
+
+describe("bail", () => {
+  let cleaned = false;
+  beforeAll(() => {
+    cleaned = false;
+  });
+  afterAll(() => {
+    cleaned = true;
+    if (!cleaned) throw new Error("unreachable");
+  });
+
+  test("first passes", () => {
+    expect(1).toBe(1);
+  });
+  test("second fails", () => {
+    throw new Error("fail 1");
+  });
+  test("third fails", () => {
+    throw new Error("fail 2");
+  });
+  test("fourth never runs", () => {
+    expect(true).toBe(true);
+  });
+});
+"#,
+    )
+    .unwrap();
+
+    let run1 = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        bail: Some(1),
+        ..test_run(None)
+    };
+    let r1 = run_file(&run1, &dir.join("Bail.test.ts"), &mut |_| {}).unwrap();
+    assert_eq!(
+        r1.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["bail › first passes", "bail › second fails"]
+    );
+
+    let run2 = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        bail: Some(2),
+        ..test_run(None)
+    };
+    let r2 = run_file(&run2, &dir.join("Bail.test.ts"), &mut |_| {}).unwrap();
+    assert_eq!(
+        r2.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        [
+            "bail › first passes",
+            "bail › second fails",
+            "bail › third fails"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filters_support_repeatable_literal_substrings_and_exact_only_tests() {
+    let run = TestRun {
+        filters: vec!["adds".into(), "offline".into()],
+        ..test_run(None)
+    };
+    let results = run_file(&run, &todo().join("App.test.tsx"), &mut |_| {}).unwrap();
+    assert_eq!(
+        results.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["adds a todo", "is offline without the network"]
+    );
+
+    let only_run = TestRun {
+        only_tests: Some(vec!["adds a todo".into()]),
+        ..test_run(None)
+    };
+    let only_results = run_file(&only_run, &todo().join("App.test.tsx"), &mut |_| {}).unwrap();
+    assert_eq!(
+        only_results
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["adds a todo"]
+    );
+}
+
+#[test]
+fn filters_match_slashes_and_metacharacters_literally() {
+    let dir = std::env::temp_dir().join(format!("nsh-filter-literal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+    let file = dir.join("Literal.test.ts");
+    std::fs::write(
+        &file,
+        r#"import { test } from "nsh/test";
+
+test("/settings/save persists", () => {});
+test("settings", () => {});
+test("a.b literal", () => {});
+test("axb regex traps", () => {});
+test("save (draft)", () => {});
+test("save draft", () => {});
+"#,
+    )
+    .unwrap();
+
+    let slash_run = TestRun {
+        filters: vec!["/settings/save".into()],
+        ..test_run(None)
+    };
+    let slash_results = run_file(&slash_run, &file, &mut |_| {}).unwrap();
+    assert_eq!(
+        slash_results
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["/settings/save persists"]
+    );
+
+    let dot_run = TestRun {
+        filters: vec!["a.b".into(), "save (draft)".into()],
+        ..test_run(None)
+    };
+    let dot_results = run_file(&dot_run, &file, &mut |_| {}).unwrap();
+    assert_eq!(
+        dot_results
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a.b literal", "save (draft)"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tree_item_press_reports_presses_with_their_clicks_from_tsx() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/tree-item-press");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn return_during_a_composition_commits_it_and_does_not_submit() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/return-composition");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn desktop_back_dismisses_overlays_before_stacks_and_dialogs() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/desktop-back");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 21);
+}
+
+#[test]
+fn keymap_bindings_yield_while_an_input_method_composes() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/keymap-composition");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 8);
+}
+
+#[test]
+fn import_meta_url_resolves_to_file_urls_in_test_files_and_helpers() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/import-meta-url");
+    let results = run_file(
+        &test_run(None),
+        &dir.join("tests/MetaUrl.test.ts"),
+        &mut |_| {},
+    )
+    .unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 3);
+}
+
+#[test]
+fn import_meta_url_works_for_helpers_outside_the_app_directory() {
+    let root =
+        std::env::temp_dir().join(format!("nsh-testing-meta-url-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let helper_dir = root.join("packages/shared");
+    let app = root.join("apps/demo");
+    let tests_dir = app.join("tests");
+    std::fs::create_dir_all(&helper_dir).unwrap();
+    std::fs::create_dir_all(&tests_dir).unwrap();
+    std::fs::write(app.join("nsh.json"), "{}").unwrap();
+    std::fs::write(
+        helper_dir.join("helper.ts"),
+        r#"import { fileURLToPath } from "url";
+
+export const externalUrl = import.meta.url;
+export const externalSibling = new URL("./sibling.txt", import.meta.url).href;
+export const externalPath = fileURLToPath(import.meta.url);
+"#,
+    )
+    .unwrap();
+    let test_file = tests_dir.join("External.test.ts");
+    std::fs::write(
+        &test_file,
+        r#"import { expect, test } from "nsh/test";
+import { fileURLToPath } from "url";
+import { externalPath, externalSibling, externalUrl } from "../../../packages/shared/helper.ts";
+
+test("an imported helper outside the app gets a valid file URL", () => {
+  const testUrl = new URL(import.meta.url);
+  expect(testUrl.protocol).toBe("file:");
+  expect(testUrl.pathname.endsWith("/apps/demo/tests/External.test.ts")).toBe(true);
+  expect(
+    fileURLToPath(testUrl).replace(/\\/g, "/").endsWith("/apps/demo/tests/External.test.ts")
+  ).toBe(true);
+
+  const helperUrl = new URL(externalUrl);
+  expect(helperUrl.protocol).toBe("file:");
+  expect(helperUrl.pathname.endsWith("/packages/shared/helper.ts")).toBe(true);
+
+  const siblingUrl = new URL(externalSibling);
+  expect(siblingUrl.protocol).toBe("file:");
+  expect(siblingUrl.pathname.endsWith("/packages/shared/sibling.txt")).toBe(true);
+  expect(externalPath.replace(/\\/g, "/").endsWith("/packages/shared/helper.ts")).toBe(true);
+  expect(
+    fileURLToPath(siblingUrl).replace(/\\/g, "/").endsWith("/packages/shared/sibling.txt")
+  ).toBe(true);
+});
+"#,
+    )
+    .unwrap();
+    let run = TestRun {
+        work_dir: app.join(".nsh/test"),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &test_file, &mut |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}

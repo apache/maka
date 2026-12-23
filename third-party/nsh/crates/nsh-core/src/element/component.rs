@@ -422,7 +422,7 @@ pub struct ComponentSpec {
 /// The props JS sets on a component's host as on a view (TSX's
 /// `ComponentHostProps` but `ref`): the app's classes and styles, its test
 /// id, its accessibility, its tooltip, whether it is a stop of Tab, layout,
-/// file drop, mouse and context menu events, the actions assistive
+/// file drop, mouse, context menu and focus-within events, the actions assistive
 /// technologies perform, and the platform-only props (`android={{ ripple }}`).
 pub const HOST_PROPS: &[&str] = &[
     "class",
@@ -461,6 +461,8 @@ pub const HOST_PROPS: &[&str] = &[
     "onMouseLeave",
     "onMouseUp",
     "onContextMenu",
+    "onFocusIn",
+    "onFocusOut",
     "onAccessibilityAction",
     "ios",
     "android",
@@ -602,8 +604,11 @@ pub(crate) trait AnyInstance {
     /// so it sees that one's context, and goes with `keeper`, that
     /// component's view.
     fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
-    /// It is the component of `host`, made where `parent` owns.
-    fn place(&mut self, host: crate::NodeId, parent: super::Owner);
+    /// It is the component of `host`, made where `parent` owns: it goes
+    /// with `parent` and reads its context (or that of where it is placed,
+    /// [`Self::adopt`]), then what `caller`, where its Rust element was
+    /// built, sees and that context does not.
+    fn place(&mut self, host: crate::NodeId, parent: super::Owner, caller: super::Owner);
 }
 
 /// The root of a Rust app: makes the app's top component (on the engine
@@ -936,16 +941,24 @@ impl fmt::Debug for Root {
     }
 }
 
-/// The name of [`missing_instance`], which `nsh-cli` looks for in a web
-/// runtime's symbol table to know the app makes a component by name (it
-/// then keeps every `nsh_part_*` gate). A test below fails when the two
+/// The name of [`component_type_id`], which `nsh-cli` looks for in a web
+/// runtime's symbol table to know which components the app makes by name:
+/// a part's gate stays only when the rest of the module reaches the
+/// instance of it that the part registers. A test below fails when the two
 /// stop matching.
-pub const BY_NAME_MARKER: &str = "missing_instance";
+pub const TYPE_ID_MARKER: &str = "component_type_id";
+
+/// The type of component `C`, as an element made by name
+/// ([`super::ComponentElement::by_name`]) and [`Registry::register`] keep
+/// it: one function per component, never inlined and only ever taken as a
+/// function pointer ([`TYPE_ID_MARKER`]).
+#[inline(never)]
+pub(crate) fn component_type_id<C: Component>() -> TypeId {
+    TypeId::of::<C>()
+}
 
 /// What a component element made by name ([`super::ComponentElement::by_name`])
-/// has for its `make`: never called, the registry makes it. Never inlined, so
-/// every by-name element's code references this one function.
-#[inline(never)]
+/// has for its `make`: never called, the registry makes it.
 pub(crate) fn missing_instance() -> Box<dyn AnyInstance> {
     unreachable!("a component made by name is made by its registry")
 }
@@ -955,7 +968,16 @@ pub(crate) fn missing_spec() -> ComponentSpec {
     unreachable!("a component made by name is made by its registry")
 }
 
-/// A new instance of `C`, its props not set yet.
+/// The name of [`make_instance`], which `nsh-cli` looks for in a web
+/// runtime's symbol table: the instance of it a part of an app's UI set
+/// registers is the one an element of the component made by type takes,
+/// so when the rest of the module reaches it, the app makes the component
+/// by type. A test below fails when the two stop matching.
+pub const MAKE_MARKER: &str = "make_instance";
+
+/// A new instance of `C`, its props not set yet. Only ever taken as a
+/// function pointer, by an element made by type and by
+/// [`Registry::register`] ([`MAKE_MARKER`]).
 pub(crate) fn make_instance<C: Component>() -> Box<dyn AnyInstance> {
     Box::new(super::once::OnceInstance::<C>::new())
 }
@@ -964,8 +986,9 @@ pub(crate) fn make_instance<C: Component>() -> Box<dyn AnyInstance> {
 struct ComponentType {
     spec: Arc<ComponentSpec>,
     make: fn() -> Box<dyn AnyInstance>,
-    /// Tells two types of the same name apart (two versions of a crate).
-    id: TypeId,
+    /// Tells two types of the same name apart (two versions of a crate)
+    /// ([`component_type_id`]).
+    id: fn() -> TypeId,
 }
 
 #[derive(Clone)]
@@ -1090,6 +1113,10 @@ pub struct Registry {
     namespace: Option<&'static str>,
     /// The JS module a UI set is imported as (`app/native`).
     ui_set: Option<&'static str>,
+    /// The crate that defines the set ([`Registry::defined_by`]).
+    defined_by: Option<SetCrate>,
+    /// The optional runtime parts the set provides ([`Registry::provides`]).
+    provides: Arc<Vec<&'static str>>,
     /// The files its crates ship, with the targets they are for
     /// ([`Registry::assets_for`]; none: every target).
     assets: Arc<Vec<(&'static [crate::platform::Os], &'static [super::AssetFile])>>,
@@ -1107,6 +1134,27 @@ pub struct Registry {
     fakes: Arc<Vec<(&'static str, Arc<dyn crate::fake::Fake>)>>,
     /// GPU views' renderers by name ([`Registry::gpu_renderer_source`]).
     gpu_renderers: Arc<Vec<(&'static str, crate::gpu::GpuSource)>>,
+}
+
+/// The crate that defines a UI set: its Cargo package name and version
+/// (`nsh-extra`, `0.3.1`), as `#[native_module]` records them in the
+/// crate it expands in. A host reports the sets it links by it, so a
+/// package can say which version of a crate it needs.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SetCrate {
+    /// The crate's package name, as `Cargo.toml` spells it (`nsh-extra`).
+    pub name: &'static str,
+    /// The crate's version (`0.3.1`).
+    pub version: &'static str,
+}
+
+impl SetCrate {
+    /// Crate `name` at `version`.
+    pub const fn new(name: &'static str, version: &'static str) -> SetCrate {
+        SetCrate { name, version }
+    }
 }
 
 /// A function each engine serving a set runs once ([`Registry::setup`]).
@@ -1204,7 +1252,7 @@ impl Registry {
         let spec = ComponentSpec::of::<C>();
         let mut refs = Vec::new();
         (C::METHODS.refs)(&mut refs);
-        self.register_erased(spec, make_instance::<C>, TypeId::of::<C>(), refs)
+        self.register_erased(spec, make_instance::<C>, component_type_id::<C>, refs)
     }
 
     /// [`Self::register`] past what depends on the component's type: once,
@@ -1215,14 +1263,14 @@ impl Registry {
         &mut self,
         spec: ComponentSpec,
         make: fn() -> Box<dyn AnyInstance>,
-        id: TypeId,
+        id: fn() -> TypeId,
         refs: Vec<&'static ClassDef>,
     ) -> &mut Self {
         self.check_value_name(&spec.export);
         let types = Arc::make_mut(&mut self.types);
         if let Some(old) = types.get(spec.name) {
             let set = self.ui_set.or(self.namespace);
-            panic!("{}", same_name(spec.name, old.id, id, set));
+            panic!("{}", same_name(spec.name, (old.id)(), id(), set));
         }
         if self.classes.keys().any(|(_, name)| *name == spec.export) {
             panic!(
@@ -1419,7 +1467,10 @@ impl Registry {
             let types = Arc::make_mut(&mut out.types);
             for (name, ty) in set.types.iter() {
                 if let Some(old) = types.insert(name, ty.clone()) {
-                    panic!("{}, by two UI sets", same_name(name, old.id, ty.id, None));
+                    panic!(
+                        "{}, by two UI sets",
+                        same_name(name, (old.id)(), (ty.id)(), None)
+                    );
                 }
             }
         }
@@ -1440,6 +1491,42 @@ impl Registry {
     /// runtime module's (`None`: a Rust app's components).
     pub fn specifier(&self) -> Option<&'static str> {
         self.ui_set.or(self.namespace)
+    }
+
+    /// Records that crate `krate` defines the set. `#[native_module]`
+    /// does it for the set it makes; a submodule that records none belongs
+    /// to its parent's crate. The runtime's own sets (`nsh`, `nsh/base`)
+    /// record none.
+    #[doc(hidden)]
+    pub fn defined_by(&mut self, krate: SetCrate) -> &mut Self {
+        self.defined_by = Some(krate);
+        self
+    }
+
+    /// The crate that defines the set, if recorded
+    /// ([`Registry::defined_by`]).
+    #[doc(hidden)]
+    pub fn defining_crate(&self) -> Option<SetCrate> {
+        self.defined_by
+    }
+
+    /// Records that the set provides optional runtime part `part`, one of
+    /// `nsh_engine::HOST_PARTS` (`plot`, `diff`, `extra-camera`). A host
+    /// reports the parts its sets provide; NSH's own crates record them.
+    #[doc(hidden)]
+    pub fn provides(&mut self, part: &'static str) -> &mut Self {
+        if !self.provides.contains(&part) {
+            Arc::make_mut(&mut self.provides).push(part);
+        }
+        self
+    }
+
+    /// The optional runtime parts the set provides itself
+    /// ([`Registry::provides`]), not those of its submodules
+    /// ([`Registry::sets`] lists them).
+    #[doc(hidden)]
+    pub fn provided(&self) -> &[&'static str] {
+        &self.provides
     }
 
     /// The runtime values and types exported as they are
@@ -1489,14 +1576,15 @@ impl Registry {
 
     /// What the set and its submodules register that their description
     /// leaves out (the names of their fakes and GPU renderers, how many
-    /// setups they have, whether they have tokens and scroll bars): with
+    /// setups they have, whether they have tokens and scroll bars, the
+    /// parts they provide): with
     /// it, two ways of making a set compare in full (`describe_split`).
     pub(crate) fn undescribed(&self) -> String {
         let sets = self.sets().into_iter().map(|set| {
             let fakes: Vec<_> = set.fakes.iter().map(|(name, _)| *name).collect();
             let renderers: Vec<_> = set.gpu_renderers.iter().map(|(name, _)| *name).collect();
             let sources = (set.tokens.is_some(), set.scrollbars.is_some());
-            (fakes, renderers, set.setups.len(), sources)
+            (fakes, renderers, set.setups.len(), sources, set.provided())
         });
         format!("{:?}", Vec::from_iter(sets))
     }
@@ -1721,7 +1809,7 @@ impl Registry {
                 && m.spec
                     .functions
                     .iter()
-                    .any(|f| !f.getter && f.name == function)
+                    .any(|f| !f.getter && !f.setter && f.name == function)
         });
         exported
             .then(|| {
@@ -1774,7 +1862,16 @@ impl Registry {
             if m.doc.is_empty() && !merged && !m.flat {
                 out.push(m.name.to_owned());
             }
-            for f in m.functions.iter().filter(|f| f.doc.is_empty()) {
+            let documented_getter = |name: &str| {
+                m.functions
+                    .iter()
+                    .any(|f| f.getter && f.name == name && !f.doc.is_empty())
+            };
+            for f in m
+                .functions
+                .iter()
+                .filter(|f| f.doc.is_empty() && !(f.setter && documented_getter(f.name)))
+            {
                 out.push(if m.flat {
                     f.name.to_owned()
                 } else {
@@ -1810,7 +1907,7 @@ impl Registry {
     ) -> Option<(Arc<ComponentSpec>, Box<dyn AnyInstance>)> {
         self.types
             .values()
-            .find(|t| t.id == id)
+            .find(|t| (t.id)() == id)
             .map(|t| (t.spec.clone(), (t.make)()))
     }
 
@@ -1928,12 +2025,25 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
     };
     // A module's object type.
     let module_object = |out: &mut String, m: &ModuleSpec| {
+        let has_getter = |name| m.functions.iter().any(|g| g.getter && g.name == name);
+        let has_setter = |name| m.functions.iter().any(|s| s.setter && s.name == name);
         out.push_str("{\n");
         for f in &m.functions {
+            if f.setter && has_getter(f.name) {
+                continue;
+            }
             for (params, returns) in signatures(f) {
                 doc(out, "  ", f.doc);
+                if f.setter {
+                    let _ = writeln!(out, "  set {}({params});", f.name);
+                    continue;
+                }
                 if f.getter {
-                    let _ = writeln!(out, "  readonly {}: {returns};", f.name);
+                    if has_setter(f.name) {
+                        let _ = writeln!(out, "  {}: {returns};", f.name);
+                    } else {
+                        let _ = writeln!(out, "  readonly {}: {returns};", f.name);
+                    }
                     continue;
                 }
                 let _ = writeln!(out, "  {}({params}): {returns};", f.name);
@@ -1961,18 +2071,21 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
         };
         // A component with methods: its ref is an object of them. Host
         // props it declares itself are its own.
-        let mut omit: Vec<&str> = HOST_PROPS
+        let mut hidden: Vec<&str> = HOST_PROPS
             .iter()
             .copied()
             .filter(|&h| !spec.host_props().any(|p| p == h))
             .collect();
         if !spec.methods.is_empty() {
-            omit.insert(0, "ref");
+            hidden.insert(0, "ref");
         }
-        let host = if omit.is_empty() {
+        let host = if hidden.is_empty() {
             "ComponentHostProps".to_owned()
         } else {
-            let names = omit.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>();
+            let names = hidden
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>();
             format!("Omit<ComponentHostProps, {}>", names.join(" | "))
         };
         if !spec.methods.is_empty() {
@@ -2053,7 +2166,7 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
             for f in m
                 .functions
                 .iter()
-                .filter(|f| !f.getter && !omit.contains(&f.name))
+                .filter(|f| !f.getter && !f.setter && !omit.contains(&f.name))
             {
                 for (params, returns) in signatures(f) {
                     doc(&mut out, "", f.doc);
@@ -2065,12 +2178,22 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
                 }
                 // A module of its name: its functions on the function.
                 if let Some(members) = registry.function_members(f.name) {
+                    let has_setter =
+                        |name| members.functions.iter().any(|s| s.setter && s.name == name);
                     let _ = writeln!(out, "export declare namespace {} {{", f.name);
                     for member in &members.functions {
+                        if member.setter {
+                            continue;
+                        }
                         for (params, returns) in signatures(member) {
                             doc(&mut out, "  ", member.doc);
                             let _ = if member.getter {
-                                writeln!(out, "  const {}: {returns};", member.name)
+                                let keyword = if has_setter(member.name) {
+                                    "let"
+                                } else {
+                                    "const"
+                                };
+                                writeln!(out, "  {keyword} {}: {returns};", member.name)
                             } else {
                                 writeln!(out, "  function {}({params}): {returns};", member.name)
                             };
@@ -2246,22 +2369,40 @@ mod tests {
     use super::*;
     use crate::prelude::*;
 
-    #[test]
-    fn by_name_marker_names_the_stand_in_make() {
-        let name = std::any::type_name_of_val(&missing_instance);
-        assert!(
-            name.ends_with(&format!("::{BY_NAME_MARKER}")),
-            "{name} is not {BY_NAME_MARKER}: update nsh-cli's by-name detection"
-        );
-    }
-
     #[component]
     fn ByName() -> impl IntoElement {
         text("by name")
     }
 
     #[test]
-    fn a_component_made_by_name_has_the_marked_make() {
+    fn make_marker_names_the_make_of_a_component_made_by_type() {
+        let name = std::any::type_name_of_val(&make_instance::<ByName>);
+        let path = name.split('<').next().unwrap_or(name);
+        assert!(
+            path.ends_with(&format!("::{MAKE_MARKER}")),
+            "{name} is not {MAKE_MARKER}: update nsh-cli's made-by-type detection"
+        );
+        // An element made by type takes it; one made by name does not.
+        let mut element = crate::element::ComponentElement::<ByName>::new(());
+        let crate::element::ElKind::Component(c) = &element.node().kind else {
+            panic!("not a component element");
+        };
+        assert!(std::ptr::fn_addr_eq(
+            c.make,
+            make_instance::<ByName> as fn() -> Box<dyn AnyInstance>
+        ));
+    }
+
+    #[test]
+    fn type_id_marker_names_the_type_of_a_component_made_by_name() {
+        let name = std::any::type_name_of_val(&component_type_id::<ByName>);
+        let path = name.split('<').next().unwrap_or(name);
+        assert!(
+            path.ends_with(&format!("::{TYPE_ID_MARKER}")),
+            "{name} is not {TYPE_ID_MARKER}: update nsh-cli's made-by-name detection"
+        );
+        // An element made by name takes it, as registering the component
+        // does; one made by type does not.
         let mut element = crate::element::ComponentElement::<ByName>::named(());
         let crate::element::ElKind::Component(c) = &element.node().kind else {
             panic!("not a component element");
@@ -2270,6 +2411,21 @@ mod tests {
             c.make,
             missing_instance as fn() -> Box<dyn AnyInstance>
         ));
+        let type_id = c.by_name.expect("made by name");
+        assert!(std::ptr::fn_addr_eq(
+            type_id,
+            component_type_id::<ByName> as fn() -> TypeId
+        ));
+        let mut registry = Registry::new();
+        registry.register::<ByName>();
+        let registered = registry.types.values().next().expect("registered");
+        assert!(std::ptr::fn_addr_eq(registered.id, type_id));
+        assert_eq!((registered.id)(), TypeId::of::<ByName>());
+        let mut element = crate::element::ComponentElement::<ByName>::new(());
+        let crate::element::ElKind::Component(c) = &element.node().kind else {
+            panic!("not a component element");
+        };
+        assert!(c.by_name.is_none());
     }
 
     #[derive(Default)]
@@ -2398,6 +2554,19 @@ mod tests {
         );
         assert_eq!(data(&StepperEvent::Reset), None);
         assert_eq!(StepperEvent::Reset.name(), "reset");
+    }
+
+    /// An export named in `omit` keeps its props and ref types but loses its
+    /// constant: the caller declares that value itself (`nsh-js`, or an
+    /// app's set that exports `nativeModule(...)` under the same name).
+    #[test]
+    fn an_omitted_export_keeps_its_types_but_not_its_constant() {
+        let mut registry = Registry::new();
+        registry.register::<Stepper>();
+        let ts = declarations(&registry, &["Stepper"]);
+        assert!(ts.contains("export interface StepperProps"), "{ts}");
+        assert!(ts.contains("export interface StepperRef {"), "{ts}");
+        assert!(!ts.contains("export declare const Stepper"), "{ts}");
     }
 
     #[test]

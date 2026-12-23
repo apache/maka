@@ -27,11 +27,12 @@ import {
   platform,
   reduceMotion,
   signal,
+  untracked,
   windowSize,
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Popover } from 'nsh/base';
+import { Popover, Presence } from 'nsh/base';
 import { PANEL_INSET, TOASTER_TOP } from './chrome';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -49,9 +50,11 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   layered,
   lineWidth,
+  motion,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
@@ -175,8 +178,37 @@ export function Toaster(props: {
   maxWidth?: number;
   zIndex?: number;
 }) {
+  type ToastEntry = {
+    record: ToastRecord;
+    present: boolean;
+    exitY: number;
+    exitScale: number;
+    exitOpacity: number;
+  };
+
+  const collapsedScale = (idx: number) =>
+    idx >= MAX_COLLAPSED_TOASTS
+      ? 1 - MAX_COLLAPSED_TOASTS * STACK_SCALE_STEP
+      : 1 - idx * STACK_SCALE_STEP;
+  const collapsedOpacity = (idx: number) => {
+    if (idx === 0) return 1;
+    if (idx === 1) return 0.9;
+    if (idx === 2) return 0.78;
+    return 0;
+  };
+
   const store = props.store ?? getToastStore();
-  const items = signal<readonly ToastRecord[]>(store.snapshot());
+  const initialItems = store.snapshot();
+  const items = signal<readonly ToastRecord[]>(initialItems);
+  const rendered = signal<readonly ToastEntry[]>(
+    initialItems.slice(0, MAX_EXPANDED_TOASTS).map((record) => ({
+      record,
+      present: true,
+      exitY: 0,
+      exitScale: 1,
+      exitOpacity: 1,
+    })),
+  );
   const hovered = signal(false);
   const detailsOpenId = signal<string | null>(null);
   const copiedId = signal<string | null>(null);
@@ -184,28 +216,95 @@ export function Toaster(props: {
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let pausedByToaster = false;
 
-  const unsubscribe = store.subscribe(() => {
-    const next = store.snapshot();
-    items.set(next);
-    const activeIds = new Set(next.map((record) => record.id));
-    const currentDetails = detailsOpenId();
-    if (currentDetails !== null && !activeIds.has(currentDetails)) {
-      detailsOpenId.set(null);
-    }
-    const prevHeights = heights();
-    let pruned = false;
-    const nextHeights: Record<string, number> = {};
-    for (const [id, value] of Object.entries(prevHeights)) {
-      if (activeIds.has(id)) nextHeights[id] = value;
-      else pruned = true;
-    }
-    if (pruned) heights.set(nextHeights);
-  });
-
   const displayItems = () => items();
   const visibleItems = () => displayItems().slice(0, MAX_EXPANDED_TOASTS);
   const expanded = () => hovered() || detailsOpenId() !== null;
   const hiddenCount = () => Math.max(0, displayItems().length - MAX_COLLAPSED_TOASTS);
+
+  const pruneHeights = (keepIds: Set<string>) => {
+    const prevHeights = untracked(heights);
+    let pruned = false;
+    const nextHeights: Record<string, number> = {};
+    for (const [id, value] of Object.entries(prevHeights)) {
+      if (keepIds.has(id)) nextHeights[id] = value;
+      else pruned = true;
+    }
+    if (pruned) heights.set(nextHeights);
+  };
+
+  const finishExit = (id: string) => {
+    const nextRendered = untracked(rendered).filter(
+      (entry) => entry.record.id !== id || entry.present,
+    );
+    rendered.set(nextRendered);
+    pruneHeights(new Set(nextRendered.map((entry) => entry.record.id)));
+  };
+
+  const unsubscribe = store.subscribe(() => {
+    const prevVisible = untracked(visibleItems);
+    const wasExpanded = untracked(expanded);
+    const prevYForIndex = (idx: number) => {
+      if (idx < 0) return 0;
+      if (!wasExpanded) return Math.min(idx, MAX_COLLAPSED_TOASTS - 1) * STACK_OFFSET_Y;
+      let y = 0;
+      const h = untracked(heights);
+      for (let i = 0; i < idx; i++) {
+        y += (h[prevVisible[i]!.id] ?? DEFAULT_TOAST_HEIGHT) + 2 + EXPANDED_GAP;
+      }
+      return y;
+    };
+
+    const next = store.snapshot();
+    items.set(next);
+    const nextVisible = next.slice(0, MAX_EXPANDED_TOASTS);
+    const activeIds = new Set(next.map((record) => record.id));
+    const nextVisibleIds = new Set(nextVisible.map((record) => record.id));
+    const currentDetails = untracked(detailsOpenId);
+    if (currentDetails !== null && !activeIds.has(currentDetails)) {
+      detailsOpenId.set(null);
+    }
+    if (platform.idiom === 'terminal') {
+      rendered.set(
+        nextVisible.map((record) => ({
+          record,
+          present: true,
+          exitY: 0,
+          exitScale: 1,
+          exitOpacity: 1,
+        })),
+      );
+      pruneHeights(activeIds);
+      return;
+    }
+    const prevRendered = untracked(rendered);
+    const merged: ToastEntry[] = nextVisible.map((record) => ({
+      record,
+      present: true,
+      exitY: 0,
+      exitScale: 1,
+      exitOpacity: 1,
+    }));
+    for (const entry of prevRendered) {
+      if (!nextVisibleIds.has(entry.record.id)) {
+        if (!entry.present) {
+          merged.push(entry);
+          continue;
+        }
+        const prevIdx = prevVisible.findIndex((record) => record.id === entry.record.id);
+        // Toasts already hidden behind the collapsed stack (opacity 0) must not flash into an exit.
+        if (prevIdx < 0 || (!wasExpanded && prevIdx >= MAX_COLLAPSED_TOASTS)) continue;
+        merged.push({
+          record: entry.record,
+          present: false,
+          exitY: prevYForIndex(prevIdx),
+          exitScale: wasExpanded ? 1 : collapsedScale(prevIdx),
+          exitOpacity: wasExpanded ? 1 : collapsedOpacity(prevIdx),
+        });
+      }
+    }
+    rendered.set(merged);
+    pruneHeights(new Set(merged.map((entry) => entry.record.id)));
+  });
 
   effect(() => {
     const hasItems = displayItems().length > 0;
@@ -270,7 +369,15 @@ export function Toaster(props: {
 
   const stackHeight = () => {
     const list = visibleItems();
-    if (list.length === 0) return 0;
+    if (list.length === 0) {
+      const exiting = rendered();
+      if (exiting.length === 0) return 0;
+      let maxH = 0;
+      for (const entry of exiting) {
+        maxH = Math.max(maxH, entry.exitY + cardOuterHeight(entry.record.id));
+      }
+      return maxH;
+    }
     if (expanded()) {
       let total = 0;
       for (let i = 0; i < list.length; i++) {
@@ -343,7 +450,7 @@ export function Toaster(props: {
             flexShrink: 0,
           }}
         >
-          <Text style={{ fontSize: fontSizes.caption, lineHeight: 14, color: C.muted }}>
+          <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
             +{hiddenCount()}
           </Text>
         </View>
@@ -361,6 +468,7 @@ export function Toaster(props: {
             align="end"
             offset={6}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{
               ...floatingStyle(),
               width: Math.min(420, Math.max(260, windowSize().width - 32)),
@@ -456,41 +564,43 @@ export function Toaster(props: {
   );
 
   return (
-    <If when={visibleItems().length > 0}>
+    <If when={rendered().length > 0}>
       <If
         when={platform.idiom !== 'terminal'}
         else={
-          <View
-            style={[
-              {
-                position: 'absolute',
-                top: 1,
-                right: 2,
-                gap: 4,
-                zIndex: props.zIndex ?? 80,
-              },
-              { pointerEvents: 'box-none' },
-            ]}
-          >
-            <Each of={visibleItems().slice(0, 2)} key={(item) => item.id}>
-              {(item, index) => (
-                <View
-                  style={{
-                    ...floatingStyle(),
-                    padding: 0,
-                    paddingHorizontal: 10,
-                    paddingVertical: 6,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 8,
-                    maxWidth: cardWidth(),
-                  }}
-                >
-                  {renderCardContent(item, index, () => true)}
-                </View>
-              )}
-            </Each>
-          </View>
+          <If when={visibleItems().length > 0}>
+            <View
+              style={[
+                {
+                  position: 'absolute',
+                  top: 1,
+                  right: 2,
+                  gap: 4,
+                  zIndex: props.zIndex ?? 80,
+                },
+                { pointerEvents: 'box-none' },
+              ]}
+            >
+              <Each of={visibleItems().slice(0, 2)} key={(item) => item.id}>
+                {(item, index) => (
+                  <View
+                    style={{
+                      ...floatingStyle(),
+                      padding: 0,
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                      maxWidth: cardWidth(),
+                    }}
+                  >
+                    {renderCardContent(item, index, () => true)}
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
         }
       >
         <View
@@ -506,83 +616,104 @@ export function Toaster(props: {
               zIndex: props.zIndex ?? 80,
             },
             // Sized strictly to the active stack so hovering across expanded gaps stays continuous.
-            { pointerEvents: 'auto' },
+            { pointerEvents: visibleItems().length > 0 ? 'auto' : 'none' },
           ]}
         >
-          <Each of={visibleItems()} key={(item) => item.id}>
-            {(item, index) => {
-              const isCollapsedBack = () => !expanded() && index() > 0;
-              const isCollapsedHidden = () => !expanded() && index() >= MAX_COLLAPSED_TOASTS;
-              const isInteractive = () => expanded() || index() === 0;
-              const translateY = () =>
-                expanded() ? expandedTranslateY(index()) : collapsedTranslateY(index());
+          <Each of={rendered()} key={(entry) => entry.record.id}>
+            {(entry) => {
+              const record = () => entry().record;
+              const present = () => entry().present;
+              const activeIndex = () => {
+                const idx = visibleItems().findIndex((item) => item.id === record().id);
+                return idx < 0 ? 0 : idx;
+              };
+              const isCollapsedBack = () =>
+                present() ? !expanded() && activeIndex() > 0 : entry().exitScale < 1;
+              const isCollapsedHidden = () =>
+                present() && !expanded() && activeIndex() >= MAX_COLLAPSED_TOASTS;
+              const isInteractive = () => present() && (expanded() || activeIndex() === 0);
+              const translateY = () => {
+                if (!present()) return entry().exitY;
+                return expanded()
+                  ? expandedTranslateY(activeIndex())
+                  : collapsedTranslateY(activeIndex());
+              };
               const scale = () => {
+                if (!present()) return entry().exitScale;
                 if (expanded()) return 1;
-                if (index() >= MAX_COLLAPSED_TOASTS) {
-                  return 1 - MAX_COLLAPSED_TOASTS * STACK_SCALE_STEP;
-                }
-                return 1 - index() * STACK_SCALE_STEP;
+                return collapsedScale(activeIndex());
               };
               const opacity = () => {
+                if (!present()) return entry().exitOpacity;
                 if (expanded()) return 1;
-                if (index() === 0) return 1;
-                if (index() === 1) return 0.9;
-                if (index() === 2) return 0.78;
-                return 0;
+                return collapsedOpacity(activeIndex());
               };
-              const motion = () =>
+              const stackMotion = () =>
                 reduceMotion()
-                  ? {}
+                  ? { transition: `opacity ${motion.toastExit}ms ${motion.ease}` }
                   : {
-                      transitionProperty: 'opacity, transform',
-                      transitionDuration: 180,
-                      transitionTimingFunction: 'ease-out' as const,
+                      transition: `opacity ${motion.toastExit}ms ${motion.ease}, transform ${motion.toastEnter}ms ${motion.ease}`,
                     };
               return (
                 <View
+                  testID={`toast-slot-${record().id}`}
                   accessibilityElementsHidden={!isInteractive()}
                   style={[
                     {
-                      ...floatingStyle(),
-                      padding: 0,
                       position: 'absolute',
                       top: 0,
                       right: 0,
                       width: cardWidth(),
-                      ...(isCollapsedBack() ? { height: frontOuterHeight() } : {}),
-                      zIndex: 40 - index(),
+                      zIndex: present() ? 40 - activeIndex() : 10,
                       opacity: opacity(),
                       translate: [0, translateY()],
                       scale: scale(),
-                      ...motion(),
+                      ...stackMotion(),
                     },
                     { pointerEvents: isInteractive() && !isCollapsedHidden() ? 'auto' : 'none' },
                   ]}
                 >
-                  <View
-                    style={{
-                      width: '100%',
-                      borderRadius: radius(11),
-                      ...(isCollapsedBack()
-                        ? { height: frontInnerHeight(), overflow: 'hidden' as const }
-                        : {}),
-                    }}
+                  <Presence
+                    when={present()}
+                    class={`transition-[opacity,transform] duration-${motion.toastEnter} ease-[cubic-bezier(0.22,1,0.36,1)]`}
+                    startingClass={`opacity-0 -translate-y-3 scale-[${motion.scaleDropdownIn}]`}
+                    endingClass={`opacity-0 -translate-y-2 scale-[${motion.scaleDropdownIn}] duration-${motion.toastExit}`}
+                    onClose={() => finishExit(record().id)}
                   >
                     <View
-                      onLayout={({ bounds }) => measureHeight(item().id, bounds.size.height)}
                       style={{
-                        width: '100%',
-                        flexShrink: 0,
-                        paddingHorizontal: 12,
-                        paddingVertical: 8,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 8,
+                        ...floatingStyle(),
+                        padding: 0,
+                        width: cardWidth(),
+                        ...(isCollapsedBack() ? { height: frontOuterHeight() } : {}),
                       }}
                     >
-                      {renderCardContent(item, index, isInteractive)}
+                      <View
+                        style={{
+                          width: '100%',
+                          borderRadius: radius(11),
+                          ...(isCollapsedBack()
+                            ? { height: frontInnerHeight(), overflow: 'hidden' as const }
+                            : {}),
+                        }}
+                      >
+                        <View
+                          onLayout={({ bounds }) => measureHeight(record().id, bounds.size.height)}
+                          style={{
+                            width: '100%',
+                            flexShrink: 0,
+                            paddingHorizontal: 12,
+                            paddingVertical: 8,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 8,
+                          }}
+                        >
+                          {renderCardContent(record, activeIndex, isInteractive)}
+                        </View>
+                      </View>
                     </View>
-                  </View>
+                  </Presence>
                 </View>
               );
             }}
@@ -666,20 +797,32 @@ export function RegionEmptyError(props: {
   retryLabel?: string;
   action?: RegionFeedbackAction;
   secondaryAction?: RegionFeedbackAction;
+  actions?: readonly RegionFeedbackAction[];
   style?: ViewStyle;
 }) {
   const tone = () => props.tone ?? 'danger';
   const iconName = () => props.icon ?? toneIcon(tone());
   const compact = () => props.compact ?? false;
-  const primaryAction = (): RegionFeedbackAction | undefined =>
-    props.action ??
-    (props.retry
-      ? {
-          label: props.retryLabel ?? tr('Retry'),
-          onPress: props.retry,
-          primary: true,
-        }
-      : undefined);
+  const resolvedActions = (): readonly RegionFeedbackAction[] => {
+    if (props.actions) return props.actions;
+    const list: RegionFeedbackAction[] = [];
+    if (props.secondaryAction) {
+      list.push({ ...props.secondaryAction, primary: props.secondaryAction.primary ?? false });
+    }
+    const primary =
+      props.action ??
+      (props.retry
+        ? {
+            label: props.retryLabel ?? tr('Retry'),
+            onPress: props.retry,
+            primary: true,
+          }
+        : undefined);
+    if (primary) {
+      list.push({ ...primary, primary: primary.primary ?? true });
+    }
+    return list;
+  };
 
   return (
     <View
@@ -738,66 +881,50 @@ export function RegionEmptyError(props: {
           {props.detail}
         </Text>
       </If>
-      <If when={primaryAction() !== undefined || props.secondaryAction !== undefined}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <If when={props.secondaryAction !== undefined}>
-            <Button
-              accessibilityLabel={props.secondaryAction!.label}
-              disabled={props.secondaryAction!.disabled}
-              onPress={props.secondaryAction!.onPress}
-              style={{
-                ...controlStyle(),
-                height: compact() ? 28 : 32,
-                paddingHorizontal: 12,
-                borderRadius: radius(PILL),
-                justifyContent: 'center',
-                alignItems: 'center',
-                borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                borderColor: C.line,
-                backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
-              }}
-              surface="filled"
-              fill={props.surface === 'chrome' ? C.raised : C.card}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                {props.secondaryAction!.label}
-              </Text>
-            </Button>
-          </If>
-          <If when={primaryAction() !== undefined}>
-            <Button
-              accessibilityLabel={primaryAction()!.label}
-              disabled={primaryAction()!.disabled}
-              onPress={primaryAction()!.onPress}
-              style={{
-                ...controlStyle(),
-                height: compact() ? 28 : 32,
-                paddingHorizontal: 12,
-                borderRadius: radius(PILL),
-                justifyContent: 'center',
-                alignItems: 'center',
-                borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                borderColor: C.line,
-                backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
-              }}
-              surface="filled"
-              fill={props.surface === 'chrome' ? C.raised : C.card}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text
+      <If when={resolvedActions().length > 0}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+          }}
+        >
+          <Each of={resolvedActions()} key={(item) => item.label}>
+            {(item) => (
+              <Button
+                accessibilityLabel={item().label}
+                disabled={item().disabled}
+                onPress={() => item().onPress()}
                 style={{
-                  ...captionTextStyle,
-                  fontWeight: fontWeights.medium,
-                  color: primaryAction()!.primary === false ? C.secondary : C.accentText,
+                  ...controlStyle(),
+                  height: compact() ? 28 : 32,
+                  paddingHorizontal: 12,
+                  borderRadius: radius(PILL),
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                  borderColor: C.line,
+                  backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
                 }}
+                surface="filled"
+                fill={props.surface === 'chrome' ? C.raised : C.card}
+                focusStyle={quietFocusStyle()}
+                disabledStyle={controlDisabledStyle}
               >
-                {primaryAction()!.label}
-              </Text>
-            </Button>
-          </If>
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    fontWeight: item().primary ? fontWeights.medium : fontWeights.regular,
+                    color: item().primary ? C.accentText : C.secondary,
+                  }}
+                >
+                  {item().label}
+                </Text>
+              </Button>
+            )}
+          </Each>
         </View>
       </If>
     </View>

@@ -13,9 +13,12 @@ const range = (n: number) => Array.from({ length: n }, (_, i) => i);
 
 function App() {
   const ends = signal(0);
+  const snapshot = signal("none");
   const refreshes = signal(0);
   const refreshing = signal(false);
   const keys = signal("none");
+  const sizedRows = signal([0, 1]);
+  const contentSize = signal("none");
   return (
     <View style={{ flex: 1, paddingTop: 64 }}>
       <List
@@ -37,6 +40,9 @@ function App() {
         )}
       </List>
       <Text>Ends: {ends()}</Text>
+      <View testID="snapshot" onPress={() => snapshot.set(`${ends()}`)}>
+        <Text>Ends then: {snapshot()}</Text>
+      </View>
       <Text>Refreshes: {refreshes()}</Text>
       <View testID="done" onPress={() => refreshing.set(false)}>
         <Text>Done refreshing</Text>
@@ -57,6 +63,23 @@ function App() {
         )}
       </List>
       <Text>Keys: {keys()}</Text>
+      <Text>ContentSize: {contentSize()}</Text>
+      <View testID="append-sized" onPress={() => sizedRows.set([0, 1, 2])}>
+        <Text>Append sized</Text>
+      </View>
+      <List
+        testID="sized"
+        each={sizedRows()}
+        estimatedItemSize={60}
+        onContentSizeChange={({ size }) => contentSize.set(`${Math.round(size.width)}x${Math.round(size.height)}`)}
+        style={{ width: 300, height: 120 }}
+      >
+        {(item) => (
+          <View style={{ height: 40 }}>
+            <Text>Sized {item()}</Text>
+          </View>
+        )}
+      </List>
     </View>
   );
 }

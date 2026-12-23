@@ -81,6 +81,7 @@ pub(crate) struct Backend {
 enum Implementation {
     Service(Box<ServiceBackend>),
     External(Arc<external::External>),
+    RemoteExternal(Arc<crate::remote_inference::external::RemoteExternalBackend>),
 }
 #[derive(Clone)]
 struct ServiceBackend {
@@ -100,7 +101,12 @@ pub(crate) enum RestoreError {
     Changed,
 }
 #[derive(Default)]
-pub(crate) struct Executors(BTreeMap<String, Backend>);
+pub(crate) struct Executors {
+    backends: BTreeMap<String, Backend>,
+    root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
+    package_id: String,
+    activation: String,
+}
 pub(super) enum ActiveDelivery {
     Steer,
     InterruptResume,
@@ -108,17 +114,25 @@ pub(super) enum ActiveDelivery {
 }
 impl Executors {
     pub(crate) fn setup_binding(&self, executor: &str) -> Result<Binding, String> {
-        self.0
+        self.backends
             .get(executor)
             .ok_or("agent_executor_unavailable")?
             .setup_binding()?
             .ok_or_else(|| "agent_executor_setup_unavailable".into())
     }
 
-    pub fn capture(
+    pub(crate) fn local_external_owner(&self) -> Option<Arc<external::External>> {
+        match &self.backends.get("external")?.implementation {
+            Implementation::External(owner) => Some(owner.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn capture_with_router(
         context: &NativeContext,
         selected: &[ServiceExecutor],
         external: Option<&maka_agent_api::executor::ExternalConfiguration>,
+        root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     ) -> Result<Self, String> {
         let mut result = BTreeMap::new();
         for selection in selected {
@@ -150,6 +164,7 @@ impl Executors {
             let backend = Backend {
                 accepted: Accepted {
                     selection: Selection {
+                        host_root_id: None,
                         executor: selection.name.clone(),
                         settings: Default::default(),
                     },
@@ -178,6 +193,7 @@ impl Executors {
             let backend = Backend {
                 accepted: Accepted {
                     selection: Selection {
+                        host_root_id: None,
                         executor: "external".into(),
                         settings: Default::default(),
                     },
@@ -192,7 +208,12 @@ impl Executors {
                 return Err("agent_executor_name_ambiguous".into());
             }
         }
-        Ok(Self(result))
+        Ok(Self {
+            backends: result,
+            root_router,
+            package_id: context.package().id.clone(),
+            activation: context.activation().epoch().to_string(),
+        })
     }
     pub fn active_delivery(
         &self,
@@ -202,29 +223,37 @@ impl Executors {
         let Ok(backend) = self.restore(accepted) else {
             return ActiveDelivery::Queue;
         };
-        let Implementation::External(owner) = &backend.implementation else {
-            return ActiveDelivery::Queue;
-        };
-        match accepted.selection.settings.runtime.as_deref() {
-            Some("codex" | "claude") => ActiveDelivery::Steer,
-            Some("antigravity") => ActiveDelivery::InterruptResume,
-            Some(other) if owner.has_acp_runtime(other) => {
-                match owner.active_acp_protocol(run_id) {
-                    Some(2) => ActiveDelivery::Steer,
-                    _ => ActiveDelivery::InterruptResume,
+        match &backend.implementation {
+            Implementation::External(owner) => match accepted.selection.settings.runtime.as_deref()
+            {
+                Some("codex" | "claude") => ActiveDelivery::Steer,
+                Some("antigravity") => ActiveDelivery::InterruptResume,
+                Some(other) if owner.has_acp_runtime(other) => {
+                    match owner.active_acp_protocol(run_id) {
+                        Some(2) => ActiveDelivery::Steer,
+                        _ => ActiveDelivery::InterruptResume,
+                    }
+                }
+                _ => ActiveDelivery::Queue,
+            },
+            Implementation::RemoteExternal(_) => {
+                match accepted.selection.settings.runtime.as_deref() {
+                    Some("codex" | "claude") => ActiveDelivery::Steer,
+                    Some(_) => ActiveDelivery::InterruptResume,
+                    None => ActiveDelivery::Queue,
                 }
             }
-            _ => ActiveDelivery::Queue,
+            Implementation::Service(_) => ActiveDelivery::Queue,
         }
     }
     pub fn contains(&self, executor: &str) -> bool {
-        self.0.contains_key(executor)
+        self.backends.contains_key(executor)
     }
     pub fn names(&self) -> Vec<String> {
-        self.0.keys().cloned().collect()
+        self.backends.keys().cloned().collect()
     }
     pub async fn remove_sessions(&self, sessions: &[String]) -> Result<(), String> {
-        for backend in self.0.values() {
+        for backend in self.backends.values() {
             if let Implementation::External(owner) = &backend.implementation {
                 owner.remove_sessions(sessions).await?;
             }
@@ -232,7 +261,7 @@ impl Executors {
         Ok(())
     }
     pub async fn finish(&self) -> Result<(), String> {
-        for backend in self.0.values() {
+        for backend in self.backends.values() {
             if let Implementation::External(owner) = &backend.implementation {
                 owner.finish().await?;
             }
@@ -249,14 +278,14 @@ impl Executors {
         let Some(Backend {
             implementation: Implementation::External(owner),
             ..
-        }) = self.0.get("external")
+        }) = self.backends.get("external")
         else {
             return Ok(None);
         };
         owner.query(cwd, request, cancellation).await.map(Some)
     }
     pub fn external_catalog_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
-        match &self.0.get("external")?.implementation {
+        match &self.backends.get("external")?.implementation {
             Implementation::External(owner) => Some(owner.catalog_changes()),
             _ => None,
         }
@@ -272,7 +301,7 @@ impl Executors {
         let Some(Backend {
             implementation: Implementation::External(owner),
             ..
-        }) = self.0.get("external")
+        }) = self.backends.get("external")
         else {
             return Ok((Vec::new(), false, false));
         };
@@ -291,8 +320,36 @@ impl Executors {
             .settings
             .validate()
             .map_err(|_| "agent_executor_settings_invalid")?;
+        if let Some(host_root_id) = selection.host_root_id.clone() {
+            if selection.executor != "external" {
+                return Err("agent_executor_unavailable".into());
+            }
+            if selection.settings.runtime.is_none() {
+                return Err("agent_executor_runtime_required".into());
+            }
+            let router = self
+                .root_router
+                .clone()
+                .ok_or("agent_executor_unavailable")?;
+            let remote = Arc::new(crate::remote_inference::external::RemoteExternalBackend {
+                host_root_id: host_root_id.clone(),
+                router,
+                package_id: self.package_id.clone(),
+                activation: self.activation.clone(),
+            });
+            return Ok(Backend {
+                accepted: Accepted {
+                    selection,
+                    import: "remote-external".into(),
+                    member: 0,
+                    basis: format!("remote:{host_root_id}"),
+                },
+                host_tools: None,
+                implementation: Implementation::RemoteExternal(remote),
+            });
+        }
         let mut backend = self
-            .0
+            .backends
             .get(&selection.executor)
             .cloned()
             .ok_or("agent_executor_unavailable")?;
@@ -325,7 +382,10 @@ impl Executors {
 }
 impl Backend {
     pub fn bind_host_tools(&mut self, tools: external::HostTools) {
-        if matches!(self.implementation, Implementation::External(_)) {
+        if matches!(
+            self.implementation,
+            Implementation::External(_) | Implementation::RemoteExternal(_)
+        ) {
             self.host_tools = Some(tools);
         }
     }
@@ -333,8 +393,16 @@ impl Backend {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RecoveryDescriptor {
-    Service { original: ServiceTask },
-    Native { binding: external::NativeBinding },
+    Service {
+        original: ServiceTask,
+    },
+    Native {
+        binding: external::NativeBinding,
+    },
+    Remote {
+        host_root_id: String,
+        runtime: String,
+    },
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -390,6 +458,7 @@ impl Backend {
     pub(crate) fn source_identity(&self) -> maka_agent_facts::executor::Binding {
         match &self.implementation {
             Implementation::External(owner) => owner.source_identity(),
+            Implementation::RemoteExternal(remote) => remote.source_identity(),
             Implementation::Service(service) => maka_agent_facts::executor::Binding {
                 executor_id: self
                     .accepted
@@ -424,7 +493,7 @@ impl Backend {
     pub(crate) fn service_binding(&self) -> Option<Binding> {
         match &self.implementation {
             Implementation::Service(service) => Some(service.binding.clone()),
-            Implementation::External(_) => None,
+            Implementation::External(_) | Implementation::RemoteExternal(_) => None,
         }
     }
     pub(crate) fn validate_start(&self, input: &Request) -> Result<(), Error> {
@@ -460,6 +529,12 @@ impl Backend {
                     inputs,
                     isolated,
                 )
+            }
+            Implementation::RemoteExternal(remote) => {
+                if let Some(isolated) = isolated {
+                    let _ = isolated.into_no_launch_seal().record().await;
+                }
+                remote.admit(input, self.host_tools.clone(), binding, inputs)
             }
             Implementation::Service(service) => {
                 let authority = binding.execution_authority()?;
@@ -636,6 +711,14 @@ impl Backend {
                 }
                 .await;
                 Settlement::new(result, OperationCleanup::Confirmed, ())
+            }
+            (Implementation::RemoteExternal(_), RecoveryDescriptor::Remote { .. }) => {
+                let _ = lifecycle.cleanup(OperationCleanup::Confirmed).await;
+                let outcome = executor::Outcome::Cancelled {
+                    reason: Some("Remote external agent session was interrupted".into()),
+                };
+                let _ = lifecycle.closed(outcome.clone()).await;
+                Settlement::new(Ok(outcome), OperationCleanup::Confirmed, ())
             }
             _ => Settlement::new(Err(Error::Unknown), OperationCleanup::Confirmed, ()),
         }

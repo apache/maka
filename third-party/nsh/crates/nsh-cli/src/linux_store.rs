@@ -125,6 +125,9 @@ const ARCHIVE_MARK: &str = "# nsh: release archive";
 /// directory: everything [`metainfo`] and the manifest read.
 pub(crate) struct LinuxApp<'a> {
     pub(crate) name: &'a str,
+    /// `nsh.json` `localizedNames`: the metainfo's `<name xml:lang>`
+    /// ([`crate::package::desktop_names`]).
+    pub(crate) localized_names: &'a std::collections::BTreeMap<String, String>,
     pub(crate) id: &'a str,
     pub(crate) executable: &'a str,
     pub(crate) version: &'a str,
@@ -178,6 +181,7 @@ fn civil_date(days: i64) -> String {
 pub(crate) fn metainfo(app: &LinuxApp<'_>) -> String {
     let LinuxApp {
         name,
+        localized_names,
         id,
         version,
         store,
@@ -194,6 +198,13 @@ pub(crate) fn metainfo(app: &LinuxApp<'_>) -> String {
         ));
     }
     out.push_str(&format!("  <name>{}</name>\n", xml(name)));
+    for (locale, name) in crate::package::desktop_names(localized_names) {
+        out.push_str(&format!(
+            "  <name xml:lang=\"{}\">{}</name>\n",
+            xml(&locale),
+            xml(name)
+        ));
+    }
     let summary = store.summary.as_deref().unwrap_or(name);
     out.push_str(&format!("  <summary>{}</summary>\n", xml(summary)));
     if let Some(developer) = &store.developer {
@@ -205,7 +216,10 @@ pub(crate) fn metainfo(app: &LinuxApp<'_>) -> String {
     }
     let description = store.description.as_deref().unwrap_or(summary);
     out.push_str("  <description>\n");
+    // A listing file saved with Windows line endings separates its
+    // paragraphs with `\r\n\r\n`.
     for paragraph in description
+        .replace("\r\n", "\n")
         .split("\n\n")
         .map(str::trim)
         .filter(|p| !p.is_empty())
@@ -372,12 +386,14 @@ pub(crate) fn which(tool: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// `<out>/<name>-<arch>.AppImage` from the packaged directory `dir`, with
-/// `appimagetool`; the AppDir it is made of stays in `<out>/<name>.AppDir`.
+/// `<out>/<stem>-<arch>.AppImage` ([`crate::package::output_stem`]) from
+/// the packaged directory `dir`, with `appimagetool`; the AppDir it is
+/// made of stays in `<out>/<stem>.AppDir`.
 /// The AppImage runs on the system's GTK 4, like the `.tar.gz`.
 pub(crate) fn appimage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<PathBuf> {
     let id = app.id;
-    let appdir = out.join(format!("{}.AppDir", app.name));
+    let stem = crate::package::output_stem(app.name);
+    let appdir = out.join(format!("{stem}.AppDir"));
     if appdir.exists() {
         fs::remove_dir_all(&appdir)?;
     }
@@ -414,7 +430,7 @@ pub(crate) fn appimage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Re
             appdir.display()
         );
     };
-    let image = out.join(format!("{}-{}.AppImage", app.name, arch()));
+    let image = out.join(format!("{stem}-{}.AppImage", arch()));
     let _ = fs::remove_file(&image);
     let output = Command::new(&tool)
         .env("ARCH", arch())
@@ -594,7 +610,8 @@ fn update_manifest(text: &str, url: &str, sha256: &str, arch: &str) -> Option<St
 
 /// The Flatpak of the packaged directory `dir`: the manifest
 /// `<out>/flatpak/<id>.yml` building from the `.tar.gz` beside it and, with
-/// `flatpak-builder` installed, the bundle `<out>/<name>.flatpak`.
+/// `flatpak-builder` installed, the bundle `<out>/<stem>.flatpak`
+/// ([`crate::package::output_stem`]).
 pub(crate) fn flatpak(
     archive: &Path,
     out: &Path,
@@ -619,11 +636,11 @@ pub(crate) fn flatpak(
             icon,
         ),
     )?;
+    let stem = crate::package::output_stem(app.name);
     let (Some(builder), Some(flatpak)) = (which("flatpak-builder"), which("flatpak")) else {
         ui::warn(format!(
-            "flatpak-builder is not installed: wrote {} only; install flatpak-builder to build {}.flatpak",
+            "flatpak-builder is not installed: wrote {} only; install flatpak-builder to build {stem}.flatpak",
             ui::path(&manifest),
-            app.name
         ));
         return Ok(None);
     };
@@ -638,7 +655,7 @@ pub(crate) fn flatpak(
     if !status.success() {
         bail!("flatpak-builder failed");
     }
-    let bundle = out.join(format!("{}.flatpak", app.name));
+    let bundle = out.join(format!("{stem}.flatpak"));
     let status = Command::new(flatpak)
         .arg("build-bundle")
         .arg(&repo)
@@ -754,6 +771,7 @@ pub(crate) fn publish(args: &Args) -> anyhow::Result<()> {
             }
             let linux = LinuxApp {
                 name: &app.name,
+                localized_names: &app.config.localized_names,
                 id: &app.id,
                 executable: &app.executable,
                 version: &app.version,
@@ -928,9 +946,15 @@ pub(crate) fn doctor(entry: &Path) -> anyhow::Result<()> {
             r.warn(format!("{key} is missing: Flathub asks for it"))
         }
     }
-    match app.config.icon(crate::package::PackageTarget::Linux) {
-        None => r.fail("no icon for linux (`icon` in nsh.json)"),
-        Some(icon) => match image::image_dimensions(icon) {
+    // An SVG is checked as the PNG a package draws from it.
+    let work = crate::package::config_dir(entry).join(".nsh");
+    match app
+        .config
+        .icon_file(crate::package::PackageTarget::Linux, &work)
+    {
+        Err(e) => r.fail(format!("icon: {e:#}")),
+        Ok(None) => r.fail("no icon for linux (`icon` in nsh.json)"),
+        Ok(Some(icon)) => match image::image_dimensions(&icon) {
             Ok((w, h)) if w != h => r.fail(format!(
                 "icon {} is {w}×{h}: it must be square",
                 icon.display()
@@ -947,6 +971,7 @@ pub(crate) fn doctor(entry: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(&tmp)?;
     let linux = LinuxApp {
         name: &app.name,
+        localized_names: &app.config.localized_names,
         id: &app.id,
         executable: &app.executable,
         version: &app.version,
@@ -1050,8 +1075,11 @@ mod tests {
     }
 
     fn app(store: &StoreConfig) -> LinuxApp<'_> {
+        static NO_NAMES: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         LinuxApp {
             name: "Counter",
+            localized_names: &NO_NAMES,
             id: "com.example.Counter",
             executable: "Counter",
             version: "1.2.0",
@@ -1074,6 +1102,30 @@ mod tests {
         );
         assert!(xml.contains("<release version=\"1.2.0\" date=\""));
         assert!(xml.contains("<screenshot type=\"default\">"));
+        assert!(!xml.contains("xml:lang"));
+        // `localizedNames`, by gettext's locales.
+        let names = [("zh-Hant".to_owned(), "計數 & 器".to_owned())].into();
+        let xml = metainfo(&LinuxApp {
+            localized_names: &names,
+            ..app(&s)
+        });
+        assert!(
+            xml.contains(concat!(
+                "  <name>Counter</name>\n",
+                "  <name xml:lang=\"zh_HK\">計數 &amp; 器</name>\n",
+                "  <name xml:lang=\"zh_MO\">計數 &amp; 器</name>\n",
+                "  <name xml:lang=\"zh_TW\">計數 &amp; 器</name>\n",
+            )),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn metainfo_paragraphs_survive_windows_line_endings() {
+        let mut s = store();
+        s.description = Some("First & one.\r\n\r\nSecond\r\nline.".into());
+        let xml = metainfo(&app(&s));
+        assert!(xml.contains("<p>First &amp; one.</p>\n    <p>Second line.</p>"));
     }
 
     #[test]

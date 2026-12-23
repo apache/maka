@@ -12,6 +12,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
@@ -45,6 +46,13 @@ import org.json.JSONTokener;
  * reclaimed its memory), the app stays: this WebView is dropped, the app
  * hears {@code onError} with {@code ERR_NSH_WEBVIEW_TERMINATED}, and the
  * next {@code reload()}, {@code load()} or new source makes a new one.
+ *
+ * <p>A page's own full-screen control ({@code element.requestFullscreen()},
+ * a video's full-screen button) takes the screen: WebView hands over a view
+ * showing the element ({@code onShowCustomView}), which covers the window
+ * the web view is in, with the system bars hidden. Back leaves it before
+ * anything else in the app ({@link Mounter#handleBack}), as the page's own
+ * exit does.
  */
 @SuppressLint({"ViewConstructor", "SetJavaScriptEnabled"})
 final class WebBox extends WidgetBox {
@@ -59,9 +67,19 @@ final class WebBox extends WidgetBox {
     /** {@code allowNavigation}: the hosts this view may show, one per line (null: not narrowed). */
     private String allowNavigation;
     private boolean scrollable = true;
+    /**
+     * {@code scrollable={false}}: the drag under way waits for the page's word ({@link #KEPT_DRAGS}) before an
+     * enclosing scroll view may take it.
+     */
+    private boolean awaitingPage;
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
+    /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
+    private android.widget.FrameLayout fullScreen;
+    private WebChromeClient.CustomViewCallback fullScreenExit;
+    /** The system bars before the full screen hid them ({@link SystemUi#hideBars}). */
+    private int[] barsBefore;
     private final Handler evaluationHandler = new Handler(Looper.getMainLooper());
     private final HashMap<Integer, Evaluation> evaluations = new HashMap<>();
     // The shared page wrapper enforces the result limit; leave room for its envelope.
@@ -90,16 +108,28 @@ final class WebBox extends WidgetBox {
     private void attach(WebView web) {
         if (captureLayers > 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         web.getSettings().setDomStorageEnabled(true);
+        // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
+        // must play without a tap inside the page.
+        web.getSettings().setMediaPlaybackRequiresUserGesture(false);
         web.addJavascriptInterface(new Bridge(), "nsh");
+        web.addJavascriptInterface(new Drags(), "nshDrags");
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
         web.setOnTouchListener((v, e) -> {
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
                 // The page handles its drags (scrolls, sliders, sortable lists): keep enclosing scroll views out.
-                v.getParent().requestDisallowInterceptTouchEvent(true);
+                // A page that does not scroll keeps only the drags it claims, as WebKit's in a `UIScrollView`
+                // with scrolling off on iOS: until it says ({@link #KEPT_DRAGS}). Without JavaScript it has
+                // no handlers to claim one, so a drag along an enclosing scroll view's axis is that view's.
+                awaitingPage = !scrollable && javaScriptEnabled;
+                if (scrollable || awaitingPage) v.getParent().requestDisallowInterceptTouchEvent(true);
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                awaitingPage = false;
             }
             // Every touch reaches the page, also with `scrollable={false}`, which only stops its viewport
-            // scrolling ({@link #NO_SCROLL}): its own drag handlers still hear the moves.
+            // scrolling ({@link #NO_SCROLL}): its own drag handlers hear the moves until an enclosing scroll
+            // view takes a drag the page left, and then a `touchcancel`.
             return false;
         });
     }
@@ -132,8 +162,25 @@ final class WebBox extends WidgetBox {
                 + " s.textContent = 'html { overflow: hidden !important; }';"
                 + " document.documentElement.appendChild(s); } }"
                 + " if (document.documentElement) apply();"
-                + " else document.addEventListener('readystatechange', apply, { once: true }); })();";
+                + " else document.addEventListener('readystatechange', apply, { once: true }); })();"
+                + (scrollable ? "" : KEPT_DRAGS);
     }
+
+    /**
+     * {@code scrollable={false}}: tells {@link Drags} when the page leaves a drag to enclosing scroll views. The
+     * page keeps it, as WebKit's on iOS, when its handlers cancel the {@code touchstart} or the first
+     * {@code touchmove} ({@code preventDefault}) or the touch starts in an element with
+     * {@code touch-action: none}. Passive listeners on the window, the last to hear a bubbling event, so the
+     * page's own handlers have run; installed once per document.
+     */
+    private static final String KEPT_DRAGS = "(function () { if (window.__nshDrags) return; window.__nshDrags = true;"
+            + " var told = false;"
+            + " function kept(e) { if (e.defaultPrevented) return true;"
+            + " for (var n = e.target; n && n.nodeType === 1; n = n.parentElement)"
+            + " if (getComputedStyle(n).touchAction === 'none') return true; return false; }"
+            + " addEventListener('touchstart', function (e) { told = kept(e); }, { passive: true });"
+            + " addEventListener('touchmove', function (e) { if (told) return; told = true;"
+            + " if (!e.defaultPrevented) nshDrags.left(); }, { passive: true }); })();";
 
     private static final String NO_SCROLL = noScroll(false);
 
@@ -169,6 +216,19 @@ final class WebBox extends WidgetBox {
             return new Box(context, mounter, id);
         }
         return new WebBox(context, mounter, id, web);
+    }
+
+    /** {@link #KEPT_DRAGS}, from the page on a binder thread. */
+    private final class Drags {
+        /** The page left the drag under way: enclosing scroll views may take it. */
+        @JavascriptInterface
+        public void left() {
+            post(() -> {
+                if (!awaitingPage || disposed) return;
+                awaitingPage = false;
+                web.getParent().requestDisallowInterceptTouchEvent(false);
+            });
+        }
     }
 
     /** Called from the page on a binder thread. */
@@ -237,6 +297,7 @@ final class WebBox extends WidgetBox {
             // Android ends the app's process along with the renderer.
             if (disposed || processGone || view != web) return true;
             processGone = true;
+            endFullScreen();
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web content process terminated");
             // A WebView with a lost renderer cannot be reused: drop it and
             // make a new one when the app asks for a page again.
@@ -254,6 +315,18 @@ final class WebBox extends WidgetBox {
 
     /** Media capture ({@code getUserMedia}): what the app's {@code webview.media} grants. */
     private final class Chrome extends WebChromeClient {
+        /** The page asks for the screen: {@code view} shows its full-screen element. */
+        @Override
+        public void onShowCustomView(View view, CustomViewCallback callback) {
+            enterFullScreen(view, callback);
+        }
+
+        /** The page left full screen itself, or after {@link #leaveFullScreen}. */
+        @Override
+        public void onHideCustomView() {
+            endFullScreen();
+        }
+
         /**
          * {@code <input type="file">}: the system's document picker, offering the types the input accepts. The page
          * reads only the files the user picks, so no capability is checked (as on macOS). {@code callback} is answered
@@ -373,6 +446,57 @@ final class WebBox extends WidgetBox {
         if (mounter.wants(id, Native.NAVIGATION_STATE_CHANGE)) {
             mounter.eventMap(id, Native.NAVIGATION_STATE_CHANGE, keys, values);
         }
+    }
+
+    /**
+     * Puts the page's full-screen {@code view} over the whole window the web view is in (the activity's, or a modal's
+     * dialog), above the app, and hides the system bars. Refused (the page hears its full screen end) while another web
+     * view of the app has the screen, or when the web view is not in a window.
+     */
+    private void enterFullScreen(View view, WebChromeClient.CustomViewCallback callback) {
+        View root = getRootView();
+        if (disposed || processGone || mounter.hasFullScreenWeb() || !isAttachedToWindow()
+                || !(root instanceof ViewGroup)) {
+            callback.onCustomViewHidden();
+            return;
+        }
+        android.widget.FrameLayout cover = new android.widget.FrameLayout(getContext());
+        cover.setBackgroundColor(android.graphics.Color.BLACK);
+        // Touches the page's view leaves stop here, not on the app under it.
+        cover.setClickable(true);
+        cover.addView(view, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        ((ViewGroup) root).addView(cover, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        fullScreen = cover;
+        fullScreenExit = callback;
+        barsBefore = SystemUi.hideBars(root);
+        view.requestFocus();
+        mounter.webFullScreen(this, true);
+    }
+
+    /** Ends the page's full screen from the app's side (Back, the activity or the view going): the page hears it. */
+    void leaveFullScreen() {
+        WebChromeClient.CustomViewCallback exit = fullScreenExit;
+        endFullScreen();
+        // WebView then calls onHideCustomView, which finds nothing left to do.
+        if (exit != null) exit.onCustomViewHidden();
+    }
+
+    /** Takes the full-screen view off the window and gives the system bars back. */
+    private void endFullScreen() {
+        android.widget.FrameLayout cover = fullScreen;
+        if (cover == null) return;
+        fullScreen = null;
+        fullScreenExit = null;
+        int[] bars = barsBefore;
+        barsBefore = null;
+        if (cover.getParent() instanceof ViewGroup) {
+            ViewGroup root = (ViewGroup) cover.getParent();
+            root.removeView(cover);
+            SystemUi.restoreBars(root, bars);
+        }
+        mounter.webFullScreen(this, false);
     }
 
     @SuppressWarnings("deprecation") // setSaveFormData: still honored before Android 8.
@@ -618,6 +742,7 @@ final class WebBox extends WidgetBox {
 
     void destroy() {
         if (disposed) return;
+        leaveFullScreen();
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web view was disposed");
         disposed = true;
         evaluationHandler.removeCallbacksAndMessages(null);

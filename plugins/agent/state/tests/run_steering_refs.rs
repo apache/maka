@@ -107,6 +107,7 @@ impl Fixture {
                 sandbox: maka_sandbox::Sandbox::Disabled,
                 approval: maka_sandbox::Approval::Never,
             },
+            host_capabilities: Default::default(),
             network_approval_ceiling: None,
             filesystem_approval_ceiling: None,
             backend,
@@ -150,6 +151,7 @@ impl Fixture {
 
 fn binding() -> ModelBinding {
     ModelBinding {
+        host_root_id: None,
         connection_id: "conn-1".into(),
         connection_slug: "fixture".into(),
         model: "fixture".into(),
@@ -307,6 +309,7 @@ async fn run_steering_refs_returns_all_external_steering_batches_in_fact_order()
         session,
         BackendSpec::Executor {
             selection: maka_agent_facts::executor::Selection {
+                host_root_id: None,
                 executor: "external".into(),
                 settings: Default::default(),
             },

@@ -17,27 +17,90 @@
  * under the License.
  */
 
-import { computed, Scroll, Text, token, View, windowSize } from 'nsh';
+import { computed, Scroll, Text, token, View } from 'nsh';
+import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
+import { hostListStatus, scopedHosts, selectedScopeRootId } from '../../state/hostPool';
 import {
   canLoadMoreSessions,
-  hasMoreSessions,
+  hostSessionSync,
   loadMoreSessions,
   loadingMoreSessions,
-  scopedCatalogPartial,
+  retryHostSessions,
+  scopedCatalogComplete,
+  scopedSessionLoad,
+  showingArchivedSessions,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, Button, GroupRow, Icon, InsetGroup } from '../../ui';
+import {
+  ActionButton,
+  Button,
+  glassContentPressStyle,
+  glassSurfaceStyle,
+  GroupRow,
+  Icon,
+  InsetGroup,
+} from '../../ui';
+import { HostListNotices } from '../../ui/HostListNotices';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
 type Projects = ReturnType<typeof createChatProjects>;
 
+export function projectMenu(projects: Projects): MenuItem[] {
+  const { selected, shortcuts, scope, archived } = projects.menu();
+  const inScope = () => selectedScopeRootId() === scope && showingArchivedSessions() === archived;
+  const showCurrent = selected && !shortcuts.some((group) => group.key === selected.key);
+  return [
+    {
+      label: tr('All projects'),
+      symbol: 'tray.full',
+      checked: !projects.selectionKey(),
+      onSelect: () => {
+        if (inScope()) projects.choose(null);
+      },
+    },
+    {
+      label: tr('Group by project'),
+      symbol: 'rectangle.3.group',
+      checked: projects.grouped(),
+      onSelect: () => {
+        if (inScope()) projects.choose('grouped');
+      },
+    },
+    ...(showCurrent
+      ? [{ label: selected.name, checked: true, disabled: true, symbol: 'folder' }]
+      : []),
+    ...shortcuts.map(({ key, checkout, label }) => ({
+      label,
+      symbol: 'folder',
+      checked: selected?.key === key,
+      onSelect: () => {
+        if (inScope()) projects.chooseShortcut(key, checkout);
+      },
+    })),
+    { type: 'separator' },
+    {
+      label: tr('Browse projects…'),
+      symbol: 'magnifyingglass',
+      onSelect: () => {
+        if (inScope()) projects.open.set(true);
+      },
+    },
+  ];
+}
+
 export function ProjectFilter(props: { projects: Projects }) {
   const projects = props.projects;
   const label = () => (projects.grouped() ? tr('Group by project') : projects.selected()?.name);
-  const partial = computed(() => scopedCatalogPartial() || hasMoreSessions());
+  const listStatus = computed(() => hostListStatus(scopedHosts()));
+  const statusText = () => {
+    if (listStatus() === 'connecting') return tr('Connecting…');
+    if (listStatus() === 'offline') return tr('Computer is offline');
+    if (loadingMoreSessions() || scopedSessionLoad().loading) return tr('Loading…');
+    if (scopedCatalogComplete() && projects.groups().length === 0) return tr('No projects');
+  };
   const layout = sheetInsets();
   const close = () => projects.open.set(false);
   return (
@@ -50,8 +113,7 @@ export function ProjectFilter(props: { projects: Projects }) {
               alignItems: 'center',
               marginHorizontal: spacing.pageX,
               marginBottom: 12,
-              backgroundColor: token('primary-tint'),
-              borderRadius: spacing.controlRadius,
+              ...glassSurfaceStyle(spacing.pillRadius),
               overflow: 'hidden',
             }}
           >
@@ -59,6 +121,7 @@ export function ProjectFilter(props: { projects: Projects }) {
               accessibilityLabel={tr('Projects')}
               accessibilityValue={{ text: name() }}
               onPress={() => projects.open.set(true)}
+              activeStyle={glassContentPressStyle()}
               style={{
                 flex: 1,
                 minHeight: spacing.rowMinHeight,
@@ -68,23 +131,24 @@ export function ProjectFilter(props: { projects: Projects }) {
                 alignItems: 'center',
               }}
             >
-              <Icon name="folder" color={token('primary')} size={18} />
+              <Icon name="folder" color={token('glass-accent')} size={18} />
               <Text
                 style={{
                   ...type.bodyMedium,
                   flexShrink: 1,
-                  color: token('foreground'),
+                  color: token('glass-foreground'),
                   numberOfLines: 1,
                   textOverflow: 'ellipsis',
                 }}
               >
                 {name()}
               </Text>
-              <Icon name="chevronDown" color={token('muted-foreground')} size={14} />
+              <Icon name="chevronDown" color={token('glass-muted')} size={14} />
             </Button>
             <Button
               accessibilityLabel={tr('Clear project filter')}
               onPress={() => projects.choose(null)}
+              activeStyle={glassContentPressStyle()}
               style={{
                 width: spacing.rowMinHeight,
                 height: spacing.rowMinHeight,
@@ -92,7 +156,7 @@ export function ProjectFilter(props: { projects: Projects }) {
                 justifyContent: 'center',
               }}
             >
-              <Icon name="close" color={token('muted-foreground')} size={16} />
+              <Icon name="close" color={token('glass-muted')} size={16} />
             </Button>
           </View>
         )}
@@ -100,7 +164,7 @@ export function ProjectFilter(props: { projects: Projects }) {
       <Sheet
         open={projects.open()}
         accessibilityLabel={tr('Projects')}
-        detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
+        detents={['large']}
         onOpenChange={({ open }) => projects.open.set(open)}
         backdropStyle={{ backgroundColor: token('scrim') }}
         popupStyle={{
@@ -117,7 +181,7 @@ export function ProjectFilter(props: { projects: Projects }) {
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{ paddingBottom: layout.bottomPadding() }}
         >
-          <InsetGroup elevated footer={partial() ? tr('Showing partial results') : undefined}>
+          <InsetGroup elevated>
             <GroupRow
               title={tr('All projects')}
               selected={!projects.selectionKey()}
@@ -147,7 +211,7 @@ export function ProjectFilter(props: { projects: Projects }) {
                 <GroupRow
                   title={projectName(group())}
                   subtitle={group().checkouts.map(checkoutLabel).join('\n')}
-                  value={partial() ? undefined : formatCount(group().sessions.length)}
+                  value={scopedCatalogComplete() ? formatCount(group().sessions.length) : undefined}
                   leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
                   selected={projects.selected()?.key === group().key}
                   trailing={
@@ -161,12 +225,23 @@ export function ProjectFilter(props: { projects: Projects }) {
               )}
             </Each>
           </InsetGroup>
-          <If when={loadingMoreSessions() || projects.groups().length === 0}>
-            <Text
-              style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
-            >
-              {loadingMoreSessions() ? tr('Loading…') : tr('No projects in loaded chats')}
-            </Text>
+          <If when={scopedSessionLoad().failed || listStatus() === 'needsConnect'}>
+            <HostListNotices
+              hosts={scopedHosts()}
+              sync={hostSessionSync}
+              syncErrorTitle={tr('Could not sync chats')}
+              onRetry={retryHostSessions}
+              showSyncProgress={false}
+            />
+          </If>
+          <If when={statusText()}>
+            {(text) => (
+              <Text
+                style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
+              >
+                {text()}
+              </Text>
+            )}
           </If>
           <If when={canLoadMoreSessions()}>
             <ActionButton

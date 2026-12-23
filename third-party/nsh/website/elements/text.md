@@ -88,8 +88,10 @@ text("Run ")
 ```
 
 The Tailwind classes work the same way: `<Text class="bg-gray-100 rounded px-1">`. Horizontal padding takes room in the
-line at the span's two ends and its background covers it, as a CSS inline box's does; vertical padding grows the
-background above and below the text without changing the line's height, and borders leave spans as they are.
+line at the span's two ends and its background covers it, as a CSS inline box's does, and wraps with the span's text;
+vertical padding grows the background above and below the text without changing the line's height, and borders leave
+spans as they are. `verticalAlign: "super"` or `"sub"` (`align-super`, `align-sub`) raises or lowers a span's
+characters, as `<sup>` and `<sub>` do (see [Text](../docs/text.md)).
 
 ### Hidden spans
 
@@ -154,8 +156,9 @@ text("By continuing you agree to the ")
 
 ### Inline views and images
 
-Any other element inside a text (a view, an image, even inside spans) is an inline attachment: it is laid out at its
-own size, sits on the baseline (or where its `verticalAlign` style puts it: `"text-top"`, `"text-bottom"`,
+Any other element inside a text (a view, an image, even inside spans) is an inline attachment: it is laid out in the
+text's content width as a CSS `inline-block` is (at its own size when narrower, wrapping its content when wider; a
+percentage width is of the text's width), sits on the baseline (or where its `verticalAlign` style puts it: `"text-top"`, `"text-bottom"`,
 `"middle"`, as in CSS; the line grows to hold it; on the baseline, a view that holds text stands by the baseline of
 its first line of text, as an `inline-flex` box) and wraps with the words. It takes presses of its own.
 
@@ -230,11 +233,12 @@ Besides the [common props](./index.md#common-props) (with `style` typed as `Text
 | `adjustsFontSizeToFit` | `.shrink_to_fit(min_scale)` | `boolean` | `false` | Shrink the font until the text fits its lines (`numberOfLines`) and its box. |
 | `minimumFontScale` | `.shrink_to_fit(min_scale)` | `number` | | How far `adjustsFontSizeToFit` shrinks at most (0..1; at least 0.1). |
 | `userSelect` (style) | `.select_text()`, `.select_none()` | `"auto" \| "none" \| "text"` | `"auto"` | `"text"`: the user can select ranges of the text: a long press selects a word, handles extend it, the edit menu copies it. `"auto"` takes the setting of the views around the text; with none set, text is not selectable, except in desktop browsers, where it is unless it is inside an interactive element; `"none"` keeps it unselectable there too. |
-| `selectionColor` (style) | `.selection_color(..)` | `ColorValue` | the platform's accent | The selection's highlight and handles. |
+| `selectionColor` (style) | `.selection_color(..)` | `ColorValue` | the platform's accent | The selection's highlight and handles. An opaque color is a tint, which the highlight draws at the opacity of the system's own; a color with an alpha of its own is the highlight as written (`selection:bg-primary/20`). The handles take the color made opaque, as solid as the system's; a transparent color hides them with the highlight. On iOS a single selectable text's highlight is UIKit's, drawn from the opaque color as the text's tint. |
 | `onTextLayout` | | `(e: { lines: TextLayoutLine[] }) => void` | | The laid-out lines after each layout. |
 
 The Tailwind classes `select-text`, `select-none` and `select-auto` set `userSelect`, `line-clamp-*` sets `numberOfLines`, `text-ellipsis` and `text-clip` set `textOverflow`, and `truncate` is one line cut with an ellipsis. The selection's highlight and handles take the style key
-`selectionColor` (`selection:text-*`), the platform's accent by default.
+`selectionColor` (`selection:bg-*`), the platform's accent by default. On iOS a single selectable text shows UIKit's
+highlight, which UIKit draws from this color as the text's tint.
 
 ## Text styles
 
@@ -293,4 +297,4 @@ None of its own.
 - Text decorations other than a solid single line (`double`, `dotted`, `dashed`, `wavy`) are drawn by NSH on iOS.
 - iOS texts draw solid backgrounds and outer shadows.
 - `fontScale()` from [`nsh`](../modules/nsh.md#device) (`font_scale()` in Rust) reports the current system text
-  scale.
+  scale, or the app's own while it sets one (`setFontScale`).

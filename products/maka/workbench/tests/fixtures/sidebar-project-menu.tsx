@@ -81,13 +81,13 @@ const makeSession = (
 
 function Fixture() {
   const scope = signal<BrowserScope>({ kind: 'all' });
-  const filter = signal<AgentSessionFilter>('all');
+  const filter = signal<'all' | 'archived' | 'needs_you'>('all');
   let serverProjects: AgentProject[] = [
     makeProject('p-alpha', 'Alpha', '/work/alpha'),
     makeProject('p-beta', 'Beta', '/work/beta'),
   ];
   let serverSessions: AgentSession[] = [
-    makeSession('s-bot', 'Maka Bot', '/work/alpha', { projectId: 'p-alpha' }),
+    makeSession('s-bot', 'Baka', '/work/alpha', { projectId: 'p-alpha' }),
     makeSession('s-bot-worker', 'Bot task', '/work/alpha', {
       projectId: 'p-alpha',
       parentSessionId: 's-bot',
@@ -131,13 +131,12 @@ function Fixture() {
     needsYouCount: () => 0,
     hasMore: () => false,
     loading: () => false,
-    waitingForRevision: () => false,
     error: () => '',
     groupedSessions: () => [],
     sessionGroups: () => [],
     sessionGroupsLoaded: () => true,
     sessionGroupsError: () => '',
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     projectError: () => '',
     setScope: (next) => scope.set(next),
     setFilter: (next) => filter.set(next),

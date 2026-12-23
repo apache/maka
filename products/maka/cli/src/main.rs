@@ -31,10 +31,12 @@ mod desktop;
 mod distribution;
 mod endpoint;
 mod host_client;
+mod host_relay;
 mod initialize;
 mod logging;
 mod operation;
 mod relay;
+mod room;
 mod run;
 mod sandbox;
 mod serve;
@@ -144,6 +146,7 @@ fn main() -> std::process::ExitCode {
     if let Some(exit) = maka_computer_use::extension_browser_host::bootstrap() {
         return exit;
     }
+    maka_computer_use::desktop::enable_process_dpi_awareness();
     if let Some(exit) = maka_computer_use::cursor::bootstrap() {
         return exit;
     }
@@ -248,6 +251,14 @@ fn main() -> std::process::ExitCode {
         }
     }
     let cli = args::Cli::parse();
+    #[cfg(unix)]
+    if cli.is_host_service()
+        && let Some(path) = maka_process::login_path::resolve()
+    {
+        // Services inherit the manager's PATH, not the launcher's.
+        // SAFETY: Host argument parsing starts no threads; logging and Tokio start below.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     #[cfg(target_os = "linux")]
     if cli.is_terminal_shell()
         && std::path::Path::new("/dev/dxg").exists()
@@ -272,10 +283,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("logging startup: {error}");
         return std::process::ExitCode::FAILURE;
     }
-    match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    match build_runtime() {
         Ok(runtime) => runtime.block_on(run(cli)),
         Err(error) => {
             if cli.is_terminal_shell() {
@@ -286,6 +294,18 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        // Match the 8 MiB main-thread stack (`/STACK:8388608` on Windows MSVC
+        // and the default on Linux/macOS) so deep async call chains on worker
+        // threads do not hit Rust's 2 MiB default thread stack limit.
+        .thread_stack_size(WORKER_THREAD_STACK_SIZE)
+        .enable_all()
+        .build()
 }
 
 #[cfg(windows)]
@@ -346,5 +366,45 @@ async fn run(cli: args::Cli) -> std::process::ExitCode {
             std::process::ExitCode::from(error_exit)
         }
         Ok(exit) => exit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_runtime;
+
+    #[inline(never)]
+    fn recurse_with_stack(depth: usize, acc: u8) -> u8 {
+        let mut frame = [acc; 16 * 1024];
+        let index = depth % frame.len();
+        let byte = std::hint::black_box(&mut frame)[index];
+        if depth == 0 {
+            byte
+        } else {
+            let next = recurse_with_stack(depth - 1, byte.wrapping_add(1));
+            std::hint::black_box(frame[0]).wrapping_add(next)
+        }
+    }
+
+    #[test]
+    fn runtime_worker_threads_exceed_default_two_mib_stack() {
+        let runtime = build_runtime().expect("build CLI Tokio runtime");
+        let caller = std::thread::current().id();
+        // 193 * 16 KiB (~3 MiB) of live stack frames overflows Rust's 2 MiB
+        // default worker thread stack while fitting comfortably in 8 MiB.
+        let sum = runtime.block_on(async {
+            tokio::spawn(async move {
+                assert_ne!(
+                    std::thread::current().id(),
+                    caller,
+                    "spawned task must execute on a Tokio worker thread"
+                );
+                recurse_with_stack(192, 1)
+            })
+            .await
+            .expect("worker task should not overflow stack")
+        });
+        let expected = (1u8..=193u8).fold(0u8, u8::wrapping_add);
+        assert_eq!(sum, expected);
     }
 }

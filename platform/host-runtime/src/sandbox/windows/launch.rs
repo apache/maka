@@ -52,9 +52,12 @@ enum NativePreparation {
 
 impl Backend {
     pub fn new(state_root: &Path, helper: &Path) -> Self {
+        let helper = maka_sandbox::policy_path_from_resolved(helper)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|_| helper.to_owned());
         Self {
             state_root: state_root.to_owned(),
-            helper: helper.to_owned(),
+            helper,
         }
     }
 }
@@ -148,10 +151,13 @@ impl bootstrap::Backend for Backend {
                 let guards = Guards::prepare(&compiled)
                     .map_err(|error| context("protect filesystem boundaries", error))?;
                 let result = (|| {
+                    // Denied subtrees can include the installation. Stop the read helper
+                    // before enumerating its staging files, not just before ACL capture.
+                    let preparation = super::reads::Foreground::acquire()?;
                     let plan = policy::Plan::compile(&filesystem, &helper, &executable, &cwd)
                         .map_err(|error| context("compile filesystem access", error))?;
                     let execution = installation
-                        .execution(account_network, &plan.reads, &plan.writes)
+                        .execution_in_foreground(preparation, account_network, &plan.reads, &plan.writes)
                         .map_err(|error| context("prepare execution account", error))?;
                     guards.bind(execution.id)?;
                     Ok::<_, io::Error>((execution, plan.disable_read_group))
@@ -279,6 +285,11 @@ fn prepare_native(
             "native Windows process security environments are unavailable".into(),
         ));
     }
+    if !mxc::supports_deny_paths() {
+        return Ok(NativePreparation::Unsupported(
+            "this Windows build cannot enforce native MXC deny paths".into(),
+        ));
+    }
     let registry = guards::registry_root()?;
     maka_event_log::root::private_directory(&registry)?;
     let ceiling = Policy {
@@ -347,4 +358,29 @@ fn context(action: &str, error: io::Error) -> io::Error {
         error.kind(),
         format!("Windows sandbox could not {action}: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_new_normalizes_safe_verbatim_helper_paths() {
+        let state_root = Path::new(r"C:\maka\state");
+        for (raw, expected) in [
+            (r"\\?\C:\Users\Alice\maka.exe", r"C:\Users\Alice\maka.exe"),
+            (r"\\?\UNC\server\share\maka.exe", r"\\server\share\maka.exe"),
+            (r"C:\Users\Alice\maka.exe", r"C:\Users\Alice\maka.exe"),
+        ] {
+            let backend = Backend::new(state_root, Path::new(raw));
+            assert_eq!(backend.helper, Path::new(expected));
+        }
+        for unsafe_path in [
+            r"\\?\C:\project.\maka.exe",
+            r"\\?\Volume{deadbeef}\maka.exe",
+        ] {
+            let backend = Backend::new(state_root, Path::new(unsafe_path));
+            assert_eq!(backend.helper, Path::new(unsafe_path));
+        }
+    }
 }

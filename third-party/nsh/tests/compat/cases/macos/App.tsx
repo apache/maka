@@ -8,6 +8,8 @@ import BaseDialogFocus from "./base-dialog-focus";
 import BaseDock from "./base-dock";
 import BaseSelectCover from "./base-select-cover";
 import BaseSheetFocus from "./base-sheet-focus";
+import BaseSliderFocus from "./base-slider-focus";
+import BaseSplitViewWidths from "./base-split-view-widths";
 import ModAccessDenied from "./mod-access-denied";
 import ModKeymapPass from "./mod-keymap-pass";
 import ModKeymapFocus from "./mod-keymap-focus";
@@ -16,6 +18,7 @@ import ModKeymapOverFocused from "./mod-keymap-over-focused";
 import DesktopProps from "./desktop-props";
 import ModStandardSystem from "./mod-standard-system";
 import ModStandardFiles from "./mod-standard-files";
+import ViewDragAndDrop from "./view-drag-and-drop";
 import WebSendInput from "./web-send-input";
 import MaterialComposition from "./material-composition";
 import ApplicationRefused from "./application-refused";
@@ -25,7 +28,10 @@ const cases: Record<string, () => JSX.Element> = {
   "base-select-cover": BaseSelectCover,
   "base-dialog-focus": BaseDialogFocus,
   "base-sheet-focus": BaseSheetFocus,
+  "base-slider-focus": BaseSliderFocus,
+  "base-split-view-widths": BaseSplitViewWidths,
   "desktop-props": DesktopProps,
+  "view-drag-and-drop": ViewDragAndDrop,
   "mod-standard-system": ModStandardSystem,
   "mod-standard-files": ModStandardFiles,
   "mod-access-denied": ModAccessDenied,

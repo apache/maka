@@ -275,32 +275,53 @@ impl Fragment {
         block_separator: Option<&str>,
         leaf_text: Option<&str>,
     ) -> String {
+        self.text_between_with(from, to, block_separator, &mut |node, text| {
+            text.push_str(
+                leaf_text
+                    .or(node.ty().spec().leaf_text.as_deref())
+                    .unwrap_or(""),
+            );
+        })
+        .0
+    }
+
+    /// [`Fragment::text_between`] with each leaf's text written by
+    /// `leaf_text`, and whether a block that takes a separator (a
+    /// textblock, or a leaf with text) starts in the range: the text has
+    /// no separator before the first.
+    pub(crate) fn text_between_with(
+        &self,
+        from: usize,
+        to: usize,
+        block_separator: Option<&str>,
+        leaf_text: &mut dyn FnMut(&Node, &mut String),
+    ) -> (String, bool) {
         let mut text = String::new();
         let mut first = true;
+        // A leaf block takes a separator only when it has text, so its
+        // text is known before the separator goes in.
+        let mut leaf = String::new();
         self.nodes_between(from, to, &mut |node, pos, _, _| {
             let node_text: &str = if let Some(t) = node.text() {
                 super::utf16_slice(t, from.max(pos) - pos, to - pos)
             } else if !node.is_leaf() {
                 ""
             } else {
-                leaf_text
-                    .or(node.ty().spec().leaf_text.as_deref())
-                    .unwrap_or("")
+                leaf.clear();
+                leaf_text(node, &mut leaf);
+                &leaf
             };
-            if node.is_block()
-                && (node.is_leaf() && !node_text.is_empty() || node.is_textblock())
-                && let Some(sep) = block_separator
-            {
+            if node.is_block() && (node.is_leaf() && !node_text.is_empty() || node.is_textblock()) {
                 if first {
                     first = false;
-                } else {
+                } else if let Some(sep) = block_separator {
                     text.push_str(sep);
                 }
             }
             text.push_str(node_text);
             true
         });
-        text
+        (text, !first)
     }
 
     /// This fragment followed by `other`, joining texts at the seam.

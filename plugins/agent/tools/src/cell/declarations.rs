@@ -80,7 +80,7 @@ pub(super) fn render<'a>(definitions: impl IntoIterator<Item = &'a ToolDefinitio
 }
 
 pub(super) fn render_entry(tool: &ToolDefinition) -> String {
-    render_js_member(tool, 4, 1_800, 56)
+    render_js_member(tool, 6, 2_800, 96)
 }
 
 /// Python callers consume the same authoritative JSON schemas, including

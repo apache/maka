@@ -219,7 +219,8 @@ pub struct PlotAxisProps {
 /// tick, the plot keeping what a label near its top or bottom edge would
 /// pass it by inside it, so every label sits on its tick within the plot),
 /// and past the edge (`labelPlacement`: `"outside"`, where no
-/// mark is) or along its inside. Its parts are the app's to style (the
+/// mark is) or along its inside. The sides are physical in both layout
+/// directions. Its parts are the app's to style (the
 /// labels, `tick` marks and the `line`), and only the labels show unless
 /// the app styles the others. It follows the plot's size and scales, and
 /// takes no pointer; screen readers hear the plot, not its labels.
@@ -278,7 +279,8 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
             return;
         }
         let AxisMap::Linear(linear) = map() else {
-            return shares.set(Vec::new());
+            untracked(|| shares.set(Vec::new()));
+            return;
         };
         let [a, b] = linear.range();
         let (top, span) = (a.min(b), (a - b).abs());
@@ -304,7 +306,7 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     .any(|(a, b)| a.0 != b.0 || (a.1 - b.1).abs() > SHARE_EPSILON)
         };
         if shares.with_untracked(moved) {
-            shares.set(now);
+            untracked(|| shares.set(now));
         }
     });
     plot.add_inset(computed(move || {
@@ -365,12 +367,16 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     axis.child(when(
         move || plot.is_sized() && has_line(),
         move || {
-            view().absolute().style_with(move |s| side().line(s)).child(
-                view()
-                    .flex_none()
-                    .app_class(line_class)
-                    .inline_style(line_style),
-            )
+            view()
+                .absolute()
+                .direction(LayoutDirection::Ltr)
+                .style_with(move |s| side().line(s))
+                .child(
+                    view()
+                        .flex_none()
+                        .app_class(line_class)
+                        .inline_style(line_style),
+                )
         },
     ))
     .child(when(
@@ -384,6 +390,7 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     let i = item.0;
                     view()
                         .absolute()
+                        .direction(LayoutDirection::Ltr)
                         .w(px(0.0))
                         .h(px(0.0))
                         .items_center()
@@ -428,40 +435,49 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     });
                     view()
                         .absolute()
+                        .app_class(Some("rtl:flex-row-reverse".into()))
                         .style_with(move |s| side().anchor(s, at(i)))
                         .map(|s| glide(item, s))
                         .child(
-                            view().style_with(move |s| side().window(s, at(i))).child(
-                                view()
-                                    .flex_none()
-                                    .on_layout(move |b: &Bounds<Points>| {
-                                        let h = b.size.height.0;
-                                        // Layout snaps a label's edges to
-                                        // pixels where the inset puts it,
-                                        // so a fractional text height lays
-                                        // out a pixel taller or shorter as
-                                        // the inset it feeds moves it:
-                                        // followed exactly, the two would
-                                        // chase each other without end.
-                                        let known = heights.with_untracked(|all| {
-                                            all.iter().any(|&(at, was)| {
-                                                at == i && (was - h).abs() <= LABEL_SNAP
-                                            })
-                                        });
-                                        if !known {
-                                            heights.update(|all| {
-                                                all.retain(|(at, _)| *at != i);
-                                                all.push((i, h));
+                            view()
+                                .app_class(move || {
+                                    placement
+                                        .get()
+                                        .along_x()
+                                        .then(|| "rtl:flex-row-reverse".into())
+                                })
+                                .style_with(move |s| side().window(s, at(i)))
+                                .child(
+                                    view()
+                                        .flex_none()
+                                        .on_layout(move |b: &Bounds<Points>| {
+                                            let h = b.size.height.0;
+                                            // Layout snaps a label's edges to
+                                            // pixels where the inset puts it,
+                                            // so a fractional text height lays
+                                            // out a pixel taller or shorter as
+                                            // the inset it feeds moves it:
+                                            // followed exactly, the two would
+                                            // chase each other without end.
+                                            let known = heights.with_untracked(|all| {
+                                                all.iter().any(|&(at, was)| {
+                                                    at == i && (was - h).abs() <= LABEL_SNAP
+                                                })
                                             });
-                                        }
-                                    })
-                                    .style_with(move |s| side().label(s))
-                                    .child(
-                                        text(content)
-                                            .app_class(label_class)
-                                            .inline_style(move || label_style.get().0),
-                                    ),
-                            ),
+                                            if !known {
+                                                heights.update(|all| {
+                                                    all.retain(|(at, _)| *at != i);
+                                                    all.push((i, h));
+                                                });
+                                            }
+                                        })
+                                        .style_with(move |s| side().label(s))
+                                        .child(
+                                            text(content)
+                                                .app_class(label_class)
+                                                .inline_style(move || label_style.get().0),
+                                        ),
+                                ),
                         )
                 },
             )
@@ -540,24 +556,27 @@ fn label_texts(
         let values = ticks.values.clone();
         match format.get() {
             // A band's category, or d3's default text.
-            None => out.set(categories.with(|c| {
-                let category = |v: f64| {
-                    let c = c.as_ref()?;
-                    (v.fract() == 0.0 && v >= 0.0)
-                        .then(|| c.get(v as usize).cloned())
-                        .flatten()
-                };
-                paired(
-                    &values,
-                    values
-                        .iter()
-                        .map(|&v| category(v).unwrap_or_else(|| default_text(v, ticks.precision))),
-                )
-            })),
-            Some(TickFormat::Rust(f)) => out.set(paired(
-                &values,
-                values.iter().enumerate().map(|(i, &v)| f(v, i)),
-            )),
+            None => {
+                let labels = categories.with(|c| {
+                    let category = |v: f64| {
+                        let c = c.as_ref()?;
+                        (v.fract() == 0.0 && v >= 0.0)
+                            .then(|| c.get(v as usize).cloned())
+                            .flatten()
+                    };
+                    paired(
+                        &values,
+                        values.iter().map(|&v| {
+                            category(v).unwrap_or_else(|| default_text(v, ticks.precision))
+                        }),
+                    )
+                });
+                untracked(|| out.set(labels));
+            }
+            Some(TickFormat::Rust(f)) => {
+                let labels = paired(&values, values.iter().enumerate().map(|(i, &v)| f(v, i)));
+                untracked(|| out.set(labels));
+            }
             Some(TickFormat::Js(f)) => {
                 let answers: Vec<_> = values
                     .iter()

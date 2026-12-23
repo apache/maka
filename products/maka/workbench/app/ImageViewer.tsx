@@ -24,14 +24,18 @@ import {
   Image,
   inputAction,
   keymap,
+  platform,
   signal,
   Text,
+  untracked,
   View,
 } from 'nsh';
+import type { FileActions } from './fileActions';
+import { fileActionItems } from './FileActionMenu';
 import { useHost } from './host';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
 import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
-import { WindowDialog } from './ModalDialog';
+import { dialogMotionProps, WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText } from './text';
@@ -49,9 +53,15 @@ import {
   PILL,
 } from './ui';
 
-export type ViewerImage = { uri: string; width: number; height: number; title: string };
+export type ViewerImage = GalleryImage & { width: number; height: number };
 /** An image the viewer can page to; one without a size is measured when shown. */
-export type GalleryImage = { uri: string; title: string; width?: number; height?: number };
+export type GalleryImage = {
+  uri: string;
+  title: string;
+  width?: number;
+  height?: number;
+  actions?: FileActions;
+};
 export type OpenImageViewer = (image: ViewerImage, restoreFocus: () => boolean) => void;
 type ImageControl = 'fit' | 'actual' | 'in' | 'out';
 
@@ -76,7 +86,7 @@ const darkFocusStyle = { backgroundColor: DARK.line, borderColor: DARK.accent };
 // The mounted resource owns this URI and its original selector. This viewer
 // changes presentation only; it never reads a path or retains another byte store.
 export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageViewer }) {
-  const image = props.image;
+  const { actions, ...image } = props.image;
   let alive = true;
   let button: ViewRef | undefined;
   cleanup(() => {
@@ -85,7 +95,7 @@ export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageVi
   const show = (selected: ViewerImage) => {
     if (!alive || selected.uri !== image.uri) return;
     const original = button;
-    props.open(selected, () => {
+    props.open({ ...selected, actions }, () => {
       if (!alive || !original || button !== original) return false;
       original.focus();
       return true;
@@ -380,11 +390,19 @@ export function ImageViewer(props: {
     current.set(next.uri);
     if (size()) resetFit();
   };
+  const open = signal(true);
+  const dismiss = () => {
+    if (platform.idiom === 'terminal') {
+      props.close();
+      return;
+    }
+    if (untracked(open)) open.set(false);
+  };
   // Own the window's zoom/pan/dismiss keys while the full-screen modal is open, even after dragging the canvas.
   // Bind both modified and plain zoom keys because desktop menu bars may claim mod+plus/minus/0.
   const unbind = keymap.bind(
     {
-      escape: props.close,
+      escape: dismiss,
       'mod+plus': () => control({ uri: image().uri, kind: 'in' }),
       'mod+shift+plus': () => control({ uri: image().uri, kind: 'in' }),
       plus: () => control({ uri: image().uri, kind: 'in' }),
@@ -407,37 +425,50 @@ export function ImageViewer(props: {
     alive = false;
     unbind();
   });
-  const headerStyle = {
-    position: 'absolute',
-    flexDirection: 'row',
-    gap: 16,
-    alignItems: 'center',
-    pointerEvents: 'box-none',
-    ...(ownTitleBar
-      ? {
-          top: 0,
-          left: 0,
-          right: 0,
-          minHeight: windowTitleBarHeight,
-          paddingTop: 6,
-          paddingBottom: 6,
-          paddingLeft: 16 + controlsLeft(true),
-          paddingRight: 16 + controlsRight(true),
-        }
-      : { top: 16, left: 16, right: 16 }),
-  } as const;
+  const headerStyle = () =>
+    ({
+      position: 'absolute',
+      flexDirection: 'row',
+      gap: 16,
+      alignItems: 'center',
+      pointerEvents: 'box-none',
+      ...(ownTitleBar
+        ? {
+            top: 0,
+            left: 0,
+            right: 0,
+            minHeight: windowTitleBarHeight,
+            paddingTop: 6,
+            paddingBottom: 6,
+            paddingLeft: 16 + controlsLeft(true),
+            paddingRight: 16 + controlsRight(true),
+          }
+        : { top: 16, left: 16, right: 16 }),
+    }) as const;
   return (
     <WindowDialog
-      animation="none"
+      open={open()}
+      {...dialogMotionProps()}
       onOpen={() => {
         if (alive) closeButton?.focus();
       }}
-      onOpenChange={props.close}
+      onOpenChange={({ open: next }) => {
+        if (!next) dismiss();
+      }}
+      onClose={props.close}
+      backdropStyle={
+        platform.idiom === 'terminal' ? undefined : { backgroundColor: DARK.background }
+      }
       style={{ flex: 1 }}
     >
       <View
         accessibilityLabel={tr('Full screen image viewer')}
-        style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: DARK.background }}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          minHeight: 0,
+          ...(platform.idiom === 'terminal' ? { backgroundColor: DARK.background } : {}),
+        }}
       >
         <Canvas />
         {/* Light mode on Windows/Linux draws dark window caption glyphs in the top-right corner; back them with chrome fill so they remain visible over the dark viewer. */}
@@ -457,7 +488,7 @@ export function ImageViewer(props: {
             ]}
           />
         </If>
-        <View style={headerStyle}>
+        <View style={headerStyle()}>
           <View style={[{ flex: 1, gap: 4 }, { pointerEvents: 'none' }]}>
             <Text style={[{ ...captionTextStyle, color: DARK.text }, { numberOfLines: 1 }]}>
               {image().title}
@@ -476,13 +507,33 @@ export function ImageViewer(props: {
               <Text style={{ ...captionTextStyle, color: DARK.danger }}>{error()}</Text>
             </If>
           </View>
+          <Each of={fileActionItems(image().actions).reverse()} key={(item) => item.id}>
+            {(item) => (
+              <Button
+                accessibilityLabel={item().label}
+                tooltip={textTooltip(() => item().label)}
+                onPress={() => item().onSelect()}
+                style={{
+                  ...darkControlStyle(),
+                  width: 36,
+                  paddingHorizontal: 10,
+                  backgroundColor: DARK.raised,
+                }}
+                hoverStyle={darkHoverStyle}
+                activeStyle={darkActiveStyle}
+                focusStyle={darkFocusStyle}
+              >
+                <Icon name={item().icon} color={DARK.text} />
+              </Button>
+            )}
+          </Each>
           <Button
             ref={(node) => {
               closeButton = node;
             }}
             accessibilityLabel={tr('Close full screen image')}
             tooltip={textTooltip(() => tr('Close · Esc'))}
-            onPress={props.close}
+            onPress={dismiss}
             style={{
               ...darkControlStyle(),
               width: 36,

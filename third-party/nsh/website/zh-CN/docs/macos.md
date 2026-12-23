@@ -1,7 +1,7 @@
 ---
 title: macOS
 description: 在 macOS 上用 AppKit 窗口运行 TSX 和 Rust 编写的 NSH 应用、打包为 .app、用 AppView 嵌入 Mac 应用，以及 macOS 上的差异。
-order: 13
+order: 50
 group: platforms
 ---
 
@@ -111,7 +111,7 @@ nsh package App.tsx --target macos [--run]   # TSX 应用
   Resources/AppIcon.icns     图标（nsh.json 指定了图标时，用 sips 转换）
 ```
 
-不传 `--sign` 时，`.app` 使用 ad hoc 签名，因此可以在构建它的 Mac 上运行。传入 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发；NSH 随后用 `codesign --verify --deep --strict` 校验签名。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
+不传 `--sign` 时，`.app` 不签名，也不生成更新压缩包，留给在别处签名的流程（见[未签名的包](./packaging.md#未签名的包)），它仍能在构建它的 Mac 上打开；`--sign -` 用 ad hoc 签名。传入 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发；NSH 随后用 `codesign --verify --deep --strict` 校验签名。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
 
 TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 Apple 芯片上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
 （`runtime/macos/nsh-macos-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust，也不需要 Xcode：链接器是
@@ -237,9 +237,15 @@ view.load(Bundle::source(code).into());
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
 
-应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，随它移动。
+应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，层级和它相同，随它移动。浮层会避开菜单栏和程序坞，除非你的窗口在它们之上：那时浮层也可以伸到它们上面。
 
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
+
+`AppView::set_appearance(Appearance::Dark)`（或 `Light`）用你的应用的浅色或深色模式代替系统的设置，立即生效，之后加载的应用也一样；`Appearance::System` 恢复跟随系统。应用自己设置的外观（`nsh.json` 的 `"appearance"`、`setColorScheme`）仍然优先，和它优先于系统设置一样。
+
+开启 `dev` feature 后，`view.connect_dev_server(url)` 从 `nsh dev` 服务器（`ws://host:port/ws`）加载应用，编辑时重新加载，错误显示在视图上（Cmd+R 重新加载最新构建）。先调用 `nsh_platform_macos::dev::init_logging()`，应用的日志才会出现在 `nsh dev` 终端里。
+
+`AppView::set_ui_scale(scale)` 是你的应用对 NSH 应用的界面缩放（默认 1，范围 0.5 到 3）：文字、间距、尺寸、边框和图片一起放大，应用在相应缩小的窗口中布局（[界面缩放](./device-and-environment.md#界面缩放)）。
 
 `AppView::set_theme_overrides(Some(json))` 把你的应用的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件，其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变；`bg-primary` 等类名立即更新样式，之后加载的应用一开始就使用它（`None` 恢复应用自己的主题；无法解析的文件返回错误，不做任何改动）。
 
@@ -287,6 +293,8 @@ Escape、Option+Left、Cmd+[ 和鼠标的后退键会关闭最新的对话框或
 它单独显示在所有窗口最前面，在得到回答之前接收应用的输入，应用本身照常运行。不超过两个操作的提示框操作排成一行（取消操作在最左边，最后一个普通操作是
 Return 的默认操作）；更多操作以及操作表的操作按顺序竖排，取消操作在最后，没有默认操作；Escape 选择取消操作。
 
+视图的按下样式设置为 `cursor: "grabbing"` 时，鼠标按住后会立即显示闭合手形，指针静止时也一样。
+原生拖动手势开始时（在 `onPanStart` 中）把视图切换为 `cursor: "grabbing"`，会一直显示闭合手形，直到松开鼠标按钮，指针移到别处也一样；松开后显示指针下方内容的光标。
 JS 响应器接管拖动后，指针下方设置了 `cursor: "grabbing"` 的视图可以在鼠标按钮仍按住时显示握手光标。
 拖动结束并移除该视图时，光标会根据指针下方的内容刷新。
 
@@ -305,7 +313,7 @@ VoiceOver 和 UI 自动化工具将 `Table` 和 `Grid` 读取为 `AXTable`，将
 | Return | 在 `Input` 中按 `submitBehavior` 的设定：提交（`onSubmit`）、提交并离开输入框，或换行（多行输入框） |
 | Shift+Return、Option+Return、Ctrl+Return | 在 Return 用于提交的多行输入框中换行 |
 | Tab、Shift+Tab（加 Ctrl 亦可） | 按屏幕顺序切换到下一个 / 上一个输入框或可按压视图，限于最新的对话框内；Option+Tab 在多行输入框中输入制表符 |
-| Escape | 先取消正在进行的输入法组合；否则在聚焦输入框中，若窗口开启 `closeOnEscape` 则直接返回或关闭窗口，其余窗口仅离开输入框；无聚焦输入框时清除文本选区，再关闭最新的对话框或返回 |
+| Escape | 先取消正在进行的输入法组合；否则在聚焦输入框中，若输入框在对话框内则关闭该对话框，若窗口开启 `closeOnEscape` 则直接返回或关闭窗口，其余情况仅离开输入框；无聚焦输入框时清除文本选区，再关闭最新的对话框或返回 |
 | Option+Left、Cmd+[、鼠标后退键 | 返回（输入框有焦点时不会：此时 Option+Left 移动光标） |
 | Option / Cmd + 方向键（可加 Shift）；Option+Delete、Cmd+Delete；Ctrl+A / E / K | 在输入框中按词和按行移动、选择和删除，与所有 Mac 应用一致 |
 | Cmd+Z、Shift+Cmd+Z、Cmd+X / C / V / A | 撤销、重做、剪切、复制、粘贴、全选（`masked` 输入框拒绝剪切和复制）；Cmd+A / Cmd+C 选择并复制 可选择的文本 |

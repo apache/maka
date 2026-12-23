@@ -78,6 +78,8 @@ pub(crate) struct Ambient {
     main_close_press: Option<Signal<(u64, crate::desktop::CloseReason)>>,
     /// The app's address (`set_app_url` resolves against its page base).
     app_url: Option<crate::url_scheme::AppUrlCell>,
+    /// The engine's media session snapshot ([`media_metadata`]).
+    media_session: Option<crate::media_session::MediaSessionCell>,
 }
 
 impl Ambient {
@@ -101,6 +103,7 @@ struct EnvSignals {
     keyboard_height: Memo<Points>,
     keyboard_duration: Memo<f32>,
     dark: Memo<bool>,
+    accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
@@ -149,6 +152,7 @@ impl EnvSignals {
                 keyboard_height: part!(keyboard_height),
                 keyboard_duration: part!(keyboard_duration),
                 dark: part!(dark),
+                accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
@@ -180,6 +184,12 @@ impl super::Runtime {
     pub(crate) fn set_app_url(&self, app_url: crate::url_scheme::AppUrlCell) {
         let _entered = self.enter();
         with_data(|d| d.ambient.app_url = Some(app_url));
+    }
+
+    /// The engine's shared media session snapshot.
+    pub(crate) fn set_media_session(&self, media_session: crate::media_session::MediaSessionCell) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.media_session = Some(media_session));
     }
 
     /// Where the app's storage is kept.
@@ -407,6 +417,15 @@ pub fn color(color: impl Into<AdaptiveColor>) -> Hsla {
     if dark() { color.dark } else { color.light }
 }
 
+/// The accent color the user chose in the system's settings, in a shade
+/// for each appearance (reactive; TS: `accentColor()`, the shade of the
+/// appearance shown). `None` where the system has none (iOS, the terminal)
+/// or does not say (a browser without the `AccentColor` system color), so
+/// an app falls back to its own: `accent_color().unwrap_or(theme().ring)`.
+pub fn accent_color() -> Option<AdaptiveColor> {
+    env(|e| e.accent_color)
+}
+
 /// The user's text size relative to the default (TS: `fontScale()`).
 pub fn font_scale() -> f32 {
     env(|e| e.font_scale)
@@ -418,6 +437,11 @@ pub fn reduce_motion() -> bool {
 }
 
 /// A screen reader runs (TS: `screenReaderEnabled()`).
+///
+/// On Windows this is the system's screen reader flag
+/// (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set. Whether any
+/// UI Automation client listens (`UiaClientsAreListening`) is not used: input
+/// methods, the touch keyboard and automation tools listen too.
 pub fn screen_reader() -> bool {
     env(|e| e.screen_reader)
 }
@@ -551,6 +575,13 @@ pub(crate) fn has_tab_bar() -> bool {
     with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
         .expect("the core sets the environment")
         .with_untracked(|e| matches!(e.os, Os::Ios | Os::Android) && e.tab_bar)
+}
+
+/// Whether the platform provides native Liquid Glass.
+pub fn has_liquid_glass() -> bool {
+    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
+        .expect("the core sets the environment")
+        .with_untracked(|e| e.liquid_glass)
 }
 
 /// [`os`] where an engine runs (its thread, while it runs Rust code),
@@ -977,36 +1008,40 @@ pub fn register_font(data: impl Into<Vec<u8>>) -> Answer<Result<String, String>>
     answer
 }
 
-/// Shows the system's open dialog and gives the files (or folders,
-/// [`OpenDialog::folders`](crate::file_dialog::OpenDialog::folders)) the
-/// user picked, to await in a task: `None` when cancelled, the error when
-/// the dialog could not show (on Linux without a file chooser portal, or
-/// on a platform without file dialogs, such as the web;
-/// [`crate::platform::Environment::file_requests`]). GPUI's
-/// `prompt_for_paths`. On iOS and Android, returns app-owned copies without
-/// loading the files into memory or imposing a size limit. Android copies
-/// into the app cache; move files you need to keep to persistent storage.
-/// Android's folder picker selects one folder at a time. Mobile pickers use
-/// the system's title, button label and initial location.
-pub fn pick_paths(
+/// Starts a system file or folder dialog builder ([`crate::file_dialog::FileDialog`]):
+/// `.open_file()`, `.open_files()`, `.open_folder()`, `.open_folders()` or
+/// `.save_file()` (TS: `nsh/desktop`'s `FileDialog`).
+pub fn file_dialog() -> crate::file_dialog::FileDialog {
+    crate::file_dialog::FileDialog::new()
+}
+
+/// Shows the open dialog for a single file or folder (`None` when cancelled).
+pub(crate) fn open_dialog_single(
     dialog: crate::file_dialog::OpenDialog,
-) -> Answer<Result<Option<Vec<PathBuf>>, String>> {
+) -> Answer<Result<Option<PathBuf>, String>> {
     file_request(
         crate::file_dialog::FileRequest::OpenDialog(dialog),
-        FileAnswer::OpenDialog,
+        FileAnswer::SinglePath,
     )
 }
 
-/// Shows the system's save dialog and gives the path the user chose to
-/// save to, to await in a task: `None` when cancelled, the error when the
-/// dialog could not show ([`pick_paths`]). The file is not created. GPUI's
-/// `prompt_for_new_path`.
-pub fn pick_save_path(
+/// Shows the open dialog for multiple files or folders (empty when cancelled).
+pub(crate) fn open_dialog_multiple(
+    dialog: crate::file_dialog::OpenDialog,
+) -> Answer<Result<Vec<PathBuf>, String>> {
+    file_request(
+        crate::file_dialog::FileRequest::OpenDialog(dialog),
+        FileAnswer::MultiplePaths,
+    )
+}
+
+/// Shows the save dialog (`None` when cancelled). The file is not created.
+pub(crate) fn save_dialog(
     dialog: crate::file_dialog::SaveDialog,
 ) -> Answer<Result<Option<PathBuf>, String>> {
     file_request(
         crate::file_dialog::FileRequest::SaveDialog(dialog),
-        FileAnswer::SaveDialog,
+        FileAnswer::SinglePath,
     )
 }
 
@@ -1067,7 +1102,9 @@ pub fn pick_images(request: crate::picker::PickRequest) -> Answer<Vec<crate::pic
 /// Shows the system's picker for files of any type (the open dialog on the
 /// desktops, the document picker on iOS and Android, a file input on the web;
 /// TS: `Picker.pickFiles`), to await in a task: the files the user picked,
-/// their bytes as they are; none when cancelled ([`crate::picker`]).
+/// their bytes as they are; none when cancelled ([`crate::picker`]). To
+/// pick a folder, ask for its path ([`crate::file_dialog::FileDialog::open_folder`])
+/// and read it with the file system APIs.
 pub fn pick_files(
     request: crate::picker::FilePickRequest,
 ) -> Answer<Vec<crate::picker::PickedFile>> {
@@ -1147,6 +1184,126 @@ pub fn next_notification_press() -> Answer<String> {
     answer
 }
 
+/// The track metadata currently set on the media session (TS:
+/// `MediaSession.metadata`), or `None` when cleared.
+pub fn media_metadata() -> Option<crate::media_session::MediaMetadata> {
+    with_data(|d| {
+        d.ambient
+            .media_session
+            .as_ref()
+            .and_then(crate::media_session::MediaSessionCell::metadata)
+    })
+}
+
+/// Sets or clears (`None`) the media session's track metadata (TS:
+/// `MediaSession.metadata = ...`). Ignored when the app's capabilities do not
+/// grant `mediaSession`.
+pub fn set_media_metadata(metadata: impl Into<Option<crate::media_session::MediaMetadata>>) {
+    let metadata = metadata.into();
+    if access().is_none_or(|a| a.allows_media_session()) {
+        with_data(|d| {
+            if let Some(cell) = &d.ambient.media_session {
+                cell.set_metadata(metadata.clone());
+            }
+        });
+    }
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetMetadata(metadata),
+    ));
+}
+
+/// The playback state currently set on the media session (TS:
+/// `MediaSession.playbackState`).
+pub fn media_playback_state() -> crate::media_session::MediaSessionPlaybackState {
+    with_data(|d| {
+        d.ambient
+            .media_session
+            .as_ref()
+            .map_or_else(Default::default, |c| c.playback_state())
+    })
+}
+
+/// Sets the media session's playback state (TS:
+/// `MediaSession.playbackState = ...`). Ignored when the app's capabilities do
+/// not grant `mediaSession`.
+pub fn set_media_playback_state(state: crate::media_session::MediaSessionPlaybackState) {
+    if access().is_none_or(|a| a.allows_media_session()) {
+        with_data(|d| {
+            if let Some(cell) = &d.ambient.media_session {
+                cell.set_playback_state(state);
+            }
+        });
+    }
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetPlaybackState(state),
+    ));
+}
+
+/// Sets the handler for system transport `action` while the current owner
+/// lives, replacing any handler set for `action` before it (TS:
+/// `MediaSession.setActionHandler(action, handler)`). Ignored when the app's
+/// capabilities do not grant `mediaSession`.
+pub fn set_media_action_handler(
+    action: crate::media_session::MediaSessionAction,
+    handler: impl Fn() + 'static,
+) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owner = Owner::current();
+    let handler: Rc<dyn Fn()> = Rc::new(move || owner.run(&handler));
+    cleanup(move || {
+        act_if_running(Action::MediaSession(
+            super::MediaSessionRequest::ClearActionIf { action, id },
+        ));
+    });
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id,
+            handler: Some(handler),
+        },
+    ));
+}
+
+/// Clears the handler for system transport `action` (TS:
+/// `MediaSession.setActionHandler(action, null)`).
+pub fn clear_media_action_handler(action: crate::media_session::MediaSessionAction) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id: 0,
+            handler: None,
+        },
+    ));
+}
+
+pub(crate) fn set_media_metadata_from_js(metadata: Option<crate::media_session::MediaMetadata>) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetMetadata(metadata),
+    ));
+}
+
+pub(crate) fn set_media_playback_state_from_js(
+    state: crate::media_session::MediaSessionPlaybackState,
+) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetPlaybackState(state),
+    ));
+}
+
+pub(crate) fn set_media_action_from_js(
+    action: crate::media_session::MediaSessionAction,
+    handler: Option<Rc<dyn Fn()>>,
+) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id: 0,
+            handler,
+        },
+    ));
+}
+
 /// The next files the system opens the app with (TS:
 /// `Application.on("openFiles", ...)`, GPUI's `on_open_urls` for files):
 /// files of the types the app declares (`nsh.json` `fileTypes`) the user
@@ -1160,6 +1317,19 @@ pub fn next_notification_press() -> Answer<String> {
 pub fn next_open_files() -> Answer<Vec<std::path::PathBuf>> {
     let (answer, slot) = Answer::new();
     act(Action::NextOpenFiles(slot));
+    answer
+}
+
+/// The next text another app shared to the app (TS:
+/// `Application.on("openText", ...)`): the text and the subject the sender
+/// gave it, from Android's share sheet, at launch or while the app runs.
+/// Those that came before anything listened, the share that launched the
+/// app included, come first (at most [`crate::share_text::MAX_PENDING`]).
+/// Files shared with the text come apart ([`next_open_files`]). One call
+/// waits at a time. To await in a task.
+pub fn next_open_text() -> Answer<crate::share_text::SharedText> {
+    let (answer, slot) = Answer::new();
+    act(Action::NextOpenText(slot));
     answer
 }
 
@@ -1469,6 +1639,16 @@ pub fn set_color_scheme(appearance: Appearance) {
     act(Action::Appearance(appearance));
 }
 
+/// Shows the app's text at `scale` times its size whatever the user's text
+/// size (TS: `setFontScale`): [`font_scale`] reads it and every text that
+/// allows font scaling is laid out again, as when the user changes the
+/// setting, until `None` follows the user's again. It holds over an
+/// embedding app's text size too. A scale that is not finite and positive
+/// counts as `None`.
+pub fn set_font_scale(scale: Option<f32>) {
+    act(Action::FontScale(scale));
+}
+
 /// Draws the bar of every scroll view and list whose `scrollbar` is `true`
 /// with the built-in bar `source` makes of `theme` (the UI set's, which
 /// `source` gets back: [`BuiltInScrollbar::app_theme`](super::BuiltInScrollbar::app_theme)),
@@ -1607,10 +1787,12 @@ pub fn set_timeout(delay: Duration, f: impl FnOnce() + 'static) -> Spawned<()> {
 pub fn set_interval(period: Duration, f: impl Fn() + 'static) -> Spawned<()> {
     let owner = Owner::current();
     spawn(async move {
-        let mut next = crate::time::now() + period;
-        loop {
-            timer_until(next).await;
-            next = (next + period).max(crate::time::now());
+        let mut next = crate::time::now().checked_add(period);
+        while let Some(at) = next {
+            timer_until(at).await;
+            next = at
+                .checked_add(period)
+                .map(|next| next.max(crate::time::now()));
             owner.run(&f);
         }
     })
@@ -1628,13 +1810,20 @@ pub fn request_animation_frame(f: impl FnOnce(Instant) + 'static) -> Spawned<()>
 
 /// Waits `delay` (in a task; TS: what `setTimeout` waits for).
 pub fn timer(delay: Duration) -> Delay {
-    timer_until(crate::time::now() + delay)
+    // A duration no instant of this platform can hold never comes due.
+    let at = crate::time::now().checked_add(delay);
+    Delay {
+        at,
+        timer: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        elsewhere: None,
+    }
 }
 
 /// Waits until `at` (in a task).
 pub fn timer_until(at: Instant) -> Delay {
     Delay {
-        at,
+        at: Some(at),
         timer: None,
         #[cfg(not(target_arch = "wasm32"))]
         elsewhere: None,
@@ -1647,7 +1836,7 @@ pub fn timer_until(at: Instant) -> Delay {
 /// thread (in [`background`]), it is tokio's.
 #[derive(Debug)]
 pub struct Delay {
-    at: Instant,
+    at: Option<Instant>,
     /// Its timer in the core, which dropping the delay takes back (a task
     /// cancelled before its time).
     timer: Option<task::TimerKey>,
@@ -1666,7 +1855,10 @@ impl Future for Delay {
         if let Some(sleep) = &mut self.elsewhere {
             return sleep.as_mut().poll(cx);
         }
-        if crate::time::now() >= self.at {
+        let Some(at) = self.at else {
+            return std::task::Poll::Pending;
+        };
+        if crate::time::now() >= at {
             // Its timer goes too if it has not fired yet (the task was
             // polled for something else).
             self.timer = None;
@@ -1678,12 +1870,11 @@ impl Future for Delay {
         }
         match super::reactive::try_with_data(|d| d.ambient.executor.clone()).flatten() {
             Some(executor) => {
-                self.timer = Some(executor.add_timer(self.at, cx.waker().clone()));
+                self.timer = Some(executor.add_timer(at, cx.waker().clone()));
                 std::task::Poll::Pending
             }
             #[cfg(not(target_arch = "wasm32"))]
             None => {
-                let at = self.at;
                 let sleep = self
                     .elsewhere
                     .insert(Box::pin(tokio::time::sleep_until(at.into())));
@@ -1911,6 +2102,36 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
 /// As [`on_key`].
 #[track_caller]
 pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    let _ = on_key_with_handle(keystroke, options, handler);
+}
+
+/// Handle to an active [`on_key_with_handle`] binding for updating
+/// `pass_through` in place without churning its binding id.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct KeyBindingHandle {
+    keys: std::rc::Weak<std::cell::RefCell<super::keys::ViewKeys>>,
+    id: u32,
+}
+
+impl KeyBindingHandle {
+    /// Updates `pass_through` on this binding while keeping its binding id stable.
+    #[doc(hidden)]
+    pub fn set_pass_through(&self, pass_through: bool) {
+        if let Some(keys) = self.keys.upgrade() {
+            keys.borrow_mut().set_pass_through(self.id, pass_through);
+        }
+    }
+}
+
+/// [`on_key_with`] returning a handle that can update `pass_through` in place.
+#[doc(hidden)]
+#[track_caller]
+pub fn on_key_with_handle(
+    keystroke: &str,
+    options: KeyOptions,
+    handler: impl Fn(&str) + 'static,
+) -> KeyBindingHandle {
     let os = os();
     let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple_keys())
         .unwrap_or_else(|e| panic!("on_key: {e}"));
@@ -1946,12 +2167,17 @@ pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) 
         false,
     );
     let weak = Rc::downgrade(&keys);
+    let handle = KeyBindingHandle {
+        keys: weak.clone(),
+        id,
+    };
     cleanup(move || {
         if let Some(keys) = weak.upgrade() {
             let removed = keys.borrow_mut().remove(id);
             drop(removed);
         }
     });
+    handle
 }
 
 /// Runs `handler` with the characters a key types while no text input
@@ -2044,8 +2270,9 @@ impl super::ElementRef {
     ///
     /// It listens while the current owner lives, to whatever element
     /// carries the ref, and runs at the end of the commit round the focus
-    /// moved in (what it changes goes out in the same batch). The focus is
-    /// what the platform reports: an input's, or a view's that Tab or
+    /// moved in (what it changes goes out in the same batch). For one
+    /// focus move, watches for the elements it left run before the ones
+    /// it enters. The focus is what the platform reports: an input's, or a view's that Tab or
     /// `focus()` reached where the keyboard moves between views (macOS,
     /// the web).
     pub fn on_focus_in(&self, listener: impl Fn() + 'static) {
@@ -2145,6 +2372,43 @@ pub fn watch_order(
         }
     });
     super::OrderWatch::new(dirty)
+}
+
+/// Watches where the element `target` names is while the current owner
+/// lives: `handler` hears what [`super::ElementRef::measure`] would answer
+/// (its frame in its parent and its place in its root view, scroll offsets
+/// applied, transforms not) and the size of that root view (a window's
+/// content, a modal, the surface) from the same layout, when the element
+/// is first laid out and whenever any of them changes, also when only an
+/// ancestor moved it. A view whose look depends on where it sits in its
+/// window (`nsh-base`'s `TitleBar`, keeping clear of the window controls)
+/// follows its place this way, in the batch that moves it: `on_layout`
+/// hears only its frame in its parent, a `measure()` started from it
+/// answers after the batch went out, and the window's reported state may
+/// arrive before or after the layout of its new size.
+///
+/// `target` is asked again whenever the core looks (untracked), so a ref
+/// set later in the same render is found when its element is mounted;
+/// while it names no laid out element, nothing is heard. The core looks at
+/// the end of every commit round, walking up the element's ancestors; the
+/// handler runs there, and what it changes goes out in the same batch.
+#[doc(hidden)]
+pub fn watch_measure(
+    target: impl Fn() -> Option<NodeId> + 'static,
+    handler: impl Fn(&crate::Measurement, Size<Points>) + 'static,
+) {
+    let owner = Owner::current();
+    let handler =
+        Rc::new(move |m: &crate::Measurement, root: Size<Points>| owner.run(|| handler(m, root)));
+    let watches = executor().watches.clone();
+    let id = watches.borrow_mut().add_measure(Rc::new(target), handler);
+    let weak = Rc::downgrade(&watches);
+    cleanup(move || {
+        if let Some(watches) = weak.upgrade() {
+            let removed = watches.borrow_mut().remove_measure(id);
+            drop(removed);
+        }
+    });
 }
 
 fn add_watch(target: Rc<dyn Fn() -> Option<NodeId>>, handler: super::watch::ScrollHandler) {
@@ -2284,7 +2548,10 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
 }
 
 /// What the user last gave the surface input with (TS: `inputModality()`):
-/// [`InputModality::Keyboard`] after a key that is not a modifier alone,
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone
+/// nor a shortcut (held with Command, Control or Alt, as a browser's
+/// `:focus-visible` ignores them: Cmd+C after selecting with the mouse
+/// leaves `Pointer`),
 /// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
 /// down, `None` before either. It is the input `focus-visible:` follows.
 /// Reading it in a binding subscribes it, and it changes only when the
@@ -2398,5 +2665,34 @@ mod tests {
             text_measurer()
         };
         assert_eq!(measure("16px sans-serif", "选择 text"), px(7.0));
+    }
+
+    #[test]
+    fn a_timer_no_instant_can_hold_stays_pending() {
+        let mut delay = Box::pin(timer(Duration::MAX));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(delay.as_mut().poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn an_interval_no_instant_can_hold_exits_without_leaking() {
+        let runtime = Runtime::default();
+        let executor = Rc::new(Executor::default());
+        runtime.set_services(executor.clone());
+        let _entered = runtime.enter();
+        let runs = Rc::new(Cell::new(0));
+        let interval_runs = runs.clone();
+        let spawned = set_interval(Duration::MAX, move || {
+            interval_runs.set(interval_runs.get() + 1);
+        });
+
+        assert!(executor.poll_ready());
+        assert_eq!(executor.task_count(), 0);
+        assert_eq!(executor.next_timer(), None);
+        assert!(executor.take_failures().is_empty());
+        assert!(executor.take_actions().is_empty());
+        assert_eq!(runs.get(), 0);
+        drop(spawned);
     }
 }

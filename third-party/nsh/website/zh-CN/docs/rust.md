@@ -1,8 +1,8 @@
 ---
 title: 用 Rust 开发
 description: Native Shell 应用何时通过 nshm 在 TSX 中加入 Rust，何时完全用 Rust 编写、在所有平台上都不带 QuickJS；Rust 应用如何构建、设置主题和测试，以及如何承载 TSX 页面。
-order: 5.8
-group: start
+order: 10
+group: rust
 ---
 
 # 用 Rust 开发
@@ -191,36 +191,29 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 ```
 
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
-每个结果都在任务中等待：`pick_paths` 接受 `OpenDialog`
-（`OpenDialog::files()`、`::folders()` 或 `::files_and_folders()`），`pick_save_path`
-接受 `SaveDialog`，`open_path`（用文件的默认应用打开）、`reveal_path`
+每个结果都在任务中等待：`file_dialog()` 支持
+`.open_file()`、`.open_files()`、`.open_folder()`、`.open_folders()` 和
+`.save_file()`，配合 `open_path`（用文件的默认应用打开）、`reveal_path`
 （在访达、文件资源管理器或文件管理器中选中该项）和 `move_to_trash`
-（macOS 告知时返回该项移到的位置）。用户取消时对话框返回 `Ok(None)`，
-无法显示时返回错误（Linux 上没有文件选择 portal 时，以及 iOS、Android 和 Web 上；
-在这些平台上 `open_path`、`reveal_path` 和 `move_to_trash` 也返回错误）。
-请求失败时一律返回错误，不返回 `false`。
+（macOS 告知时返回该项移到的位置）。用户取消时单选对话框返回 `Ok(None)`、
+多选对话框返回 `Ok(vec![])`，无法显示时返回错误（Linux 上没有文件选择 portal 时，
+以及没有文件对话框的平台上）。请求失败时一律返回错误，不返回 `false`。
 
 ```rust
-use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 fn open_notes() {
-    let picked = pick_paths(
-        OpenDialog::files()
-            .multiple(true)
-            .filter(FileFilter::new("Markdown", ["md", "markdown"]))
-            .button_label("打开"),
-    );
+    let picked = file_dialog()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .button_label("打开")
+        .open_files();
     spawn(async move {
         match picked.await {
-            Ok(Some(paths)) => {
+            Ok(paths) => {
                 for path in paths {
                     let _ = reveal_path(path).await;
                 }
             }
-            Ok(None) => {} // 用户取消。
             Err(error) => log::warn!("no file dialog: {error}"),
         }
     });
@@ -377,7 +370,7 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 得到什么：返回 `()` 的得到 `void`，没有回复（TSX 调用后继续往下执行）；返回 `Result<(), E>` 的得到 `Promise<void>`，遇到 `Err`
 时以其消息 reject（调用与 UI 的修改一起运行，那时 TSX 的调用已经返回，所以由 Promise 带回错误；没人 await 或 catch 的会记录为
 [未处理的 rejection](./dev-server-and-debugging.md#日志)）；返回值的得到 `Promise<T>`。参数和返回值的类型来自签名：数字、
-字符串、`Option`、`Vec`、你的 `#[derive(JsObject)]` 结构体和 `#[derive(PropEnum)]` 枚举、你的类的实例，以及 TSX 函数
+字符串、`Option`、`Vec`、以字符串为键的映射（`BTreeMap<String, V>` 或 `HashMap<String, V>`，即 `Record<string, V>`）、你的 `#[derive(JsObject)]` 结构体和 `#[derive(PropEnum)]` 枚举、你的类的实例，以及 TSX 函数
 （`Callback<A, R>`：Rust 在调用中立即调用它，或之后用 `post` 和 `call_async` 调用；`Callback<f64>` 在 TS 中是
 `(value: number) => void`，`#[args(balance)] listener: Callback<f64>` 给参数命名，得到 `(balance: number) => void`）。开始监听的函数命名为
 `on(event, listener)`，返回 `Stop`（`Stop::new(|| …)`），TSX 得到的是停止监听的函数（`() => void`）；它只运行一次，在 TSX 调用它时，
@@ -578,7 +571,7 @@ fn the_module_formats_money() {
 - 你的主题叠加在默认主题之上，只需列出要修改的部分。`light` 设置而 `dark` 省略的值在两种外观中都使用。
 - 值按 CSS 的写法书写。颜色可以是任意 CSS 颜色（`#7c3aed`、`rgb(…)`、`hsl(…)`、`oklch(…)`、`white`）、
   `color-mix(in oklab, var(--primary) 80%, white)`，或同一外观的另一个令牌 `var(--primary)`（可带后备值：`var(--brand, #7c3aed)`）。
-  数值和长度使用 `rem`（16 点）、`px`（点）、纯数字、`var(--radius)`（可带后备值：`var(--radius-sm, 4px)`），或使用 `+`、`-`、`*`、`/` 和比较函数 `min()`、`max()`、`clamp()` 的 `calc()`（例如 `calc(var(--radius) - 4px)`，或减到零为止的 `max(var(--radius) - 8px, 0px)`）。`font-*` 名称是字体，`font-weight-*` 除外：它和 Tailwind 4 一样是数值（`"font-weight-medium": "500"`）。字体是字体族列表：使用其中第一个非通用的字体族，第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。
+  数值和长度使用 `rem`（16 点）、`px`（点）、纯数字、`var(--radius)`（可带后备值：`var(--radius-sm, 4px)`），或使用 `+`、`-`、`*`、`/` 和比较函数 `min()`、`max()`、`clamp()` 的 `calc()`（例如 `calc(var(--radius) - 4px)`，或减到零为止的 `max(var(--radius) - 8px, 0px)`）。`font-*` 名称是字体，`font-weight-*` 除外：它和 Tailwind 4 一样是数值（`"font-weight-medium": "500"`）。字体是 CSS 字体族回退列表：与 `fontFamily` 一样保留完整列表，只包含通用无衬线/衬线字体族（`system-ui`、`sans-serif`、`serif`）时使用系统字体。
 - **应用自己的令牌。** 其他任何名称都是应用的令牌，就像 Tailwind `@theme` 中的变量：上例的 `"up"` 在 Rust 中是 `theme().color("up")`，
   在类名中是 `bg-up` / `text-up/70`，在 TSX 中是 `token("up")`（[主题 token](./tailwind.md#主题-token)）。数值如 `"radius-card": "14px"`
   是 `theme().number("radius-card")` 和 `rounded-(--radius-card)`。
@@ -648,7 +641,8 @@ fn native(registry: &mut Registry) {
 函数的其余部分（token、setup、文件、模块以及其他代码）只要应用导入了这个集合就会保留，只为副作用导入也一样。用其他方式注册的组件
 （在循环、辅助函数、代码块里或 `cfg` 下）也同样保留，所以 Rust 代码按名字创建（`ComponentElement::by_name`）而应用从不导入的组件，
 可以放进一个代码块里注册。只有 `import()` 加载的代码才用到的组件，会和这段代码一起下载（[拆分 bundle](./web.md#拆分-bundle)）。
-原生运行器以及 Rust 应用的根组件（`"root"`）链接整个集合。
+Rust 应用的根组件（`"root"`）在 Web 上也按同样的部分注册集合：只按名字创建（`ComponentElement::by_name`）的组件在第一次创建时才下载，
+其余部分在 `nsh.wasm` 里（[Rust 应用](./web.md#rust-应用)）。原生运行器链接整个集合。
 
 拆分会在构建应用的机器上经过检查：`nsh` 描述应用时会用两种方式生成集合，一次按函数原样执行，一次由拆出的各部分组成，
 两者注册的内容（组件、模块、文件、setup、fake、tokens 或渲染器）只要有不同，整个集合就一起链接。原生运行器、测试和 `registry()` 都按原样执行函数。在 Web 运行时中，函数的其余部分先于单独语句注册的组件执行，

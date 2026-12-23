@@ -19,6 +19,7 @@
 
 import { batch, signal } from 'nsh';
 import type { MirrorReply, MirrorRequest } from '../../../../plugins/shared/makaServer.ts';
+import type { HostUpdateRequest } from '../../workbench/app/HostUpdates';
 import {
   MakaServerApi,
   type DirectorySnapshot,
@@ -45,6 +46,8 @@ import {
   MakaWebRpcClient,
   MutationUnsettledError,
   type MutationOperationReply,
+  directoryAfterDisconnect,
+  requireUpdateHost,
   jsonEqual,
   randomUuid,
 } from './lib/webRpc';
@@ -63,6 +66,7 @@ export {
   LiveImage,
   MarkdownFileEditor,
   TerminalGrid,
+  TerminalView,
   type ComposerInputProps,
   type ComposerInputRef,
   type ComposerInputState,
@@ -586,6 +590,18 @@ class WebHostRuntime {
     return dir;
   }
 
+  async hostUpdate(
+    target: { authRevision: number; rootId: string; peerId: string },
+    request: HostUpdateRequest,
+  ) {
+    requireUpdateHost(
+      target.authRevision === this.authRevision() ? this.directory() : null,
+      target,
+    );
+    const rpc = await this.getRpc(target.rootId);
+    return rpc.hostUpdate(request);
+  }
+
   async getRpc(rootId: string): Promise<MakaWebRpcClient> {
     const epoch = this.authRevision();
     const live = this.liveClients.get(rootId);
@@ -594,12 +610,14 @@ class WebHostRuntime {
     if (pending) return pending;
     const api = this.api;
     if (!api) throw new HostOfflineError('disconnected', 'Sign in to connect.');
+    const host = this.directory()?.hosts.find((h) => h.rootId === rootId);
     const promise = MakaWebRpcClient.connect(api, rootId, {
       origin: this.origin,
-      onDisconnect: () => {
+      onDisconnect: (error) => {
         if (epoch !== this.authRevision()) return;
         this.liveClients.delete(rootId);
         this.rpcPool.delete(rootId);
+        this.directory.set(directoryAfterDisconnect(this.directory(), host, error));
       },
     })
       .then((client) => {
@@ -1256,9 +1274,7 @@ class WebHostRuntime {
       setServerDeviceAccess: async () => {
         throw new Error('Changing device access requires the local Host.');
       },
-      builtinServerStatus: async () => null,
       builtinServerInvite: async () => null,
-      fleetServerStatus: async () => null,
       joinMakaServer: async () => null,
       leaveMakaServer: async () => null,
       normalizeRemoteRelayUrl: (url: string) => url,

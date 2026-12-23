@@ -22,12 +22,11 @@
 
 use std::{
     cell::RefCell,
-    io::Write,
     ptr::NonNull,
     rc::{Rc, Weak},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -56,52 +55,10 @@ use rustc_hash::FxHashMap;
 
 use crate::{app::AppView, image::AssetBase};
 
-/// The client of the most recent session: logs go there.
-static CLIENT: Mutex<std::sync::Weak<DevClient>> = Mutex::new(std::sync::Weak::new());
-/// While connected, logs go to the dev server only (the developer's
-/// terminal); otherwise to stderr.
-static CONNECTED: AtomicBool = AtomicBool::new(false);
-
-struct DevLogger;
-
-impl log::Log for DevLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("nsh")
-            || metadata.target() == "js"
-            || metadata.level() <= log::Level::Warn
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let message = record.args().to_string();
-        let client = CLIENT.lock().ok().and_then(|c| c.upgrade());
-        match client {
-            Some(client) if CONNECTED.load(Ordering::Relaxed) => {
-                client.log(record.level().into(), record.target(), &message)
-            }
-            _ => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "{:>5} {} {message}",
-                    record.level(),
-                    record.target()
-                );
-            }
-        }
-    }
-
-    fn flush(&self) {}
-}
-
 /// Installs a logger that prints to stderr and forwards every line to the
 /// dev server once connected. Call first thing in a development host.
 pub fn init_logging() {
-    static LOGGER: DevLogger = DevLogger;
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
-    }
+    nsh_dev::logging::init();
 }
 
 thread_local! {
@@ -225,16 +182,11 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         move |model| keep_model(model, false),
     );
     let tests = tester.clone();
-    let started = DevClient::start(url, host, move |event| {
+    let started = nsh_dev::logging::start_client(url, host, move |event| {
         // Taken off the main queue: a step waits for what it does there.
         let Some(event) = tests.event(event) else {
             return;
         };
-        match event {
-            DevEvent::Connected => CONNECTED.store(true, Ordering::Relaxed),
-            DevEvent::Disconnected => CONNECTED.store(false, Ordering::Relaxed),
-            _ => {}
-        }
         // The main queue is serial: events keep their order.
         DispatchQueue::main().exec_async(move || {
             if let Some(ui) = session(key) {
@@ -244,9 +196,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     });
     match started {
         Ok(client) => {
-            let client = Arc::new(client);
             tester.set_client(&client);
-            *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
             ui.borrow_mut().client = Arc::downgrade(&client);
             *view.dev.borrow_mut() = Some(DevSession {
                 key,
@@ -403,6 +353,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             app_id,
             url_schemes,
             limits,
+            extensions,
             window,
             application,
         } => {
@@ -433,7 +384,8 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             // attributes with the first commit.
             bundle = bundle
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref());
+                .with_application(application.as_deref())
+                .with_extensions(dev_extensions(extensions));
             bundle = match bundle
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
@@ -669,9 +621,10 @@ define_class!(
 const PROMPT_TITLE: &str = "Update ready · Reload";
 
 /// Shows the update prompt at the top center, clear of the window's
-/// corners (its traffic lights, a custom title bar's buttons): AppKit's
-/// inline capsule, which follows light and dark appearance, highlights when
-/// pressed and takes keyboard focus.
+/// corners (its traffic lights, a custom title bar's buttons) and below a
+/// hidden title bar's strip ([`prompt_top`]): AppKit's inline capsule,
+/// which follows light and dark appearance, highlights when pressed and
+/// takes keyboard focus.
 fn show_prompt(ui: &RefCell<DevUi>) {
     let mut state = ui.borrow_mut();
     let Some(view) = state.view.upgrade() else {
@@ -716,11 +669,12 @@ fn show_prompt(ui: &RefCell<DevUi>) {
     }
     let bounds = container.bounds();
     let size = button.frame().size;
+    let top = prompt_top(crate::window::title_bar_top(view.surface(), &container));
     // The container is not flipped: y grows upwards.
     button.setFrame(NSRect::new(
         NSPoint::new(
             ((bounds.size.width - size.width) / 2.0).round(),
-            bounds.size.height - 10.0 - size.height,
+            bounds.size.height - top - size.height,
         ),
         size,
     ));
@@ -729,6 +683,18 @@ fn show_prompt(ui: &RefCell<DevUi>) {
             | NSAutoresizingMaskOptions::ViewMaxXMargin
             | NSAutoresizingMaskOptions::ViewMinYMargin,
     );
+}
+
+/// The update prompt's top edge, from the container's top (points), under
+/// a hidden title bar `title_bar` points tall (0 under the system's): 10
+/// points below it. The strip of a hidden title bar is the window's: a
+/// press there that no app view claims drags it (`input::window_drag`),
+/// and AppKit can take a press there for the title bar's own (from macOS
+/// 27 it does for a control that is not a stop of the keyboard, as the
+/// prompt is without keyboard navigation turned on: `window::NshWindow`),
+/// so a prompt there moved the window instead of reloading (#5605).
+fn prompt_top(title_bar: f64) -> f64 {
+    title_bar.max(0.0) + 10.0
 }
 
 fn hide_prompt(ui: &RefCell<DevUi>) {
@@ -1050,6 +1016,31 @@ fn hide_error(ui: &RefCell<DevUi>) {
     if let Some(error) = ui.borrow_mut().error.take() {
         error.removeFromSuperview();
     }
+}
+
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
 }
 
 #[cfg(test)]

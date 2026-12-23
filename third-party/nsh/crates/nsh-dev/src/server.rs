@@ -103,6 +103,9 @@ pub struct AppInfo {
     pub application: Option<String>,
     /// Checked URL schemes claimed by the app, as in its packaged bundle.
     pub url_schemes: Vec<String>,
+    /// The extension packages it runs on top of the app
+    /// (`nsh run --extension`).
+    pub extensions: Vec<crate::protocol::DevExtension>,
 }
 
 struct Bundle {
@@ -115,6 +118,7 @@ struct Bundle {
     url_schemes: Vec<String>,
     window: Option<String>,
     application: Option<String>,
+    extensions: Vec<crate::protocol::DevExtension>,
     /// The UI sets it imports.
     ui_sets: Arc<[String]>,
 }
@@ -178,6 +182,8 @@ struct Shared {
     on_event: Box<dyn Fn(ClientEvent) + Send + Sync>,
     /// A test session ([`DevServer::test_session`]).
     test: AtomicBool,
+    /// Hosts apply builds as they come ([`DevServer::set_auto_reload`]).
+    auto_reload: AtomicBool,
     /// The token `nsh test --attach` gives to drive the hosts of this
     /// development session ([`DevServer::set_attach_token`]); `None`: it
     /// takes no attached steps.
@@ -221,7 +227,7 @@ pub struct DevServer {
     /// The source and bytecode of the last bundle [`DevServer::publish_hot`]
     /// published: a later build of the same source keeps that bytecode.
     compiled: Mutex<Option<(axum::body::Bytes, axum::body::Bytes)>>,
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl DevServer {
@@ -262,6 +268,7 @@ impl DevServer {
             clients: AtomicUsize::new(0),
             on_event: Box::new(on_event),
             test: AtomicBool::new(false),
+            auto_reload: AtomicBool::new(false),
             prompting: AtomicUsize::new(0),
             restart_ready: AtomicBool::new(false),
             attach_token: Mutex::new(None),
@@ -274,32 +281,21 @@ impl DevServer {
             test_environment: Mutex::default(),
             test_network: Mutex::new(None),
         });
-        let listener = runtime.block_on(tokio::net::TcpListener::bind(addr))?;
-        let addr = listener.local_addr()?;
-        // The layer wraps the routes and the fallback added before it; `/ws`
-        // checks a browser's `Origin` itself ([`allowed_origin`]).
-        let app = Router::new()
-            .route("/bundle.js", get(bundle_source))
-            .route("/assets/{*path}", get(asset))
-            .route(ATTACH_PATH, get(attach_upgrade))
-            .fallback(web_file)
-            .layer(axum::middleware::from_fn(addresses_only))
-            .route(WS_PATH, get(upgrade))
-            .with_state(shared.clone())
-            // `/attach` takes only this machine's connections.
-            .into_make_service_with_connect_info::<SocketAddr>();
-        runtime.spawn(async move {
-            if let Err(err) = axum::serve(listener.tap_io(no_delay), app).await {
-                log::error!("dev server stopped: {err}");
-            }
-        });
+        let addr = serve(&runtime, &shared, addr)?;
         Ok(DevServer {
             shared,
             addr,
             next_version: Mutex::new(0),
             compiled: Mutex::new(None),
-            _runtime: runtime,
+            runtime,
         })
+    }
+
+    /// Listens on `addr` too, serving what [`DevServer::start`]'s address
+    /// serves: a device reaches the server at an address of another family
+    /// (the IPv6 end of a USB tunnel, for a server on `0.0.0.0`).
+    pub fn listen_also(&self, addr: SocketAddr) -> std::io::Result<SocketAddr> {
+        serve(&self.runtime, &self.shared, addr)
     }
 
     /// Serves the media files of `root` in place of those of the assets
@@ -365,6 +361,15 @@ impl DevServer {
     /// need ([`DevServer::step`]).
     pub fn test_session(&self) {
         self.shared.test.store(true, Ordering::Relaxed);
+    }
+
+    /// Hosts connecting from now on apply each build as it comes, even
+    /// those that ask before reloading (`nsh run --auto-reload`): they
+    /// show no update prompt, and [`DevServer::prompting_clients`] does
+    /// not count them, so a change to the app's Rust code starts the
+    /// session again right away. Off by default.
+    pub fn set_auto_reload(&self, on: bool) {
+        self.shared.auto_reload.store(on, Ordering::Relaxed);
     }
 
     /// Lets `nsh test --attach` drive the hosts of this development session
@@ -564,6 +569,7 @@ impl DevServer {
             url_schemes: app.url_schemes,
             window: app.window,
             application: app.application,
+            extensions: app.extensions,
             ui_sets,
         });
         self.set(Event::Bundle(bundle.clone()));
@@ -819,6 +825,34 @@ async fn upgrade(
         })
 }
 
+/// Binds `addr` and serves the dev server's routes on it, on `runtime`.
+fn serve(
+    runtime: &tokio::runtime::Runtime,
+    shared: &Arc<Shared>,
+    addr: SocketAddr,
+) -> std::io::Result<SocketAddr> {
+    let listener = runtime.block_on(tokio::net::TcpListener::bind(addr))?;
+    let addr = listener.local_addr()?;
+    // The layer wraps the routes and the fallback added before it; `/ws`
+    // checks a browser's `Origin` itself ([`allowed_origin`]).
+    let app = Router::new()
+        .route("/bundle.js", get(bundle_source))
+        .route("/assets/{*path}", get(asset))
+        .route(ATTACH_PATH, get(attach_upgrade))
+        .fallback(web_file)
+        .layer(axum::middleware::from_fn(addresses_only))
+        .route(WS_PATH, get(upgrade))
+        .with_state(shared.clone())
+        // `/attach` takes only this machine's connections.
+        .into_make_service_with_connect_info::<SocketAddr>();
+    runtime.spawn(async move {
+        if let Err(err) = axum::serve(listener.tap_io(no_delay), app).await {
+            log::error!("dev server stopped: {err}");
+        }
+    });
+    Ok(addr)
+}
+
 /// Whether a WebSocket handshake with these `Origin` and `Host` headers
 /// may connect. Native hosts send no `Origin`. A browser always does: its
 /// page must be the dev server's own (the web host, which connects to
@@ -937,6 +971,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     };
     let test = shared.test.load(Ordering::Relaxed);
     let attachable = !test && shared.attach_token.lock().expect("token lock").is_some();
+    let auto_reload = !test && shared.auto_reload.load(Ordering::Relaxed);
     send(
         &mut socket,
         &ServerMessage::Hello {
@@ -944,6 +979,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
             session: shared.session,
             test,
             attach: attachable,
+            auto_reload,
         },
     )
     .await?;
@@ -954,7 +990,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         ui_sets,
         format,
         refused: None,
-        prompts: reload_prompt && !test,
+        prompts: reload_prompt && !test && !auto_reload,
     };
 
     // Subscribe before reading the latest state so no event is missed.
@@ -1016,7 +1052,10 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     }
     loop {
         tokio::select! {
-            Some(step) = steps.recv() => send(&mut socket, &step).await?,
+            // In this order: a step taken after a build was published goes
+            // out after the build, so it acts on the app that build runs
+            // (both may be waiting by the time the loop looks).
+            biased;
             event = events.recv() => match event {
                 Ok(event) => send_event(&mut socket, &shared, &mut host, &event).await?,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -1027,6 +1066,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
+            Some(step) = steps.recv() => send(&mut socket, &step).await?,
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(ClientMessage::Log { level, target, message }) => {
@@ -1475,6 +1515,7 @@ async fn send_event(
                     window: bundle.window.clone(),
                     application: bundle.application.clone(),
                     limits,
+                    extensions: bundle.extensions.clone(),
                 },
             )
             .await?;
@@ -1499,6 +1540,36 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, HeaderValue::from_str(accept).unwrap());
         super::wants_page(&method, &path.parse::<Uri>().unwrap(), &headers)
+    }
+
+    /// The status line of a plain `GET path` to `addr`.
+    fn status(addr: std::net::SocketAddr, path: &str) -> String {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response.lines().next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn another_address_serves_the_same_server() {
+        let server =
+            super::DevServer::start("127.0.0.1:0".parse().unwrap(), "", None, |_| {}).unwrap();
+        let port = server.local_addr().port();
+        // Skipped where this machine has no IPv6 loopback.
+        let Ok(also) = server.listen_also((std::net::Ipv6Addr::LOCALHOST, port).into()) else {
+            return;
+        };
+        assert_eq!(also.port(), port);
+        // Nothing is published yet: both answer the server's own 404, past
+        // the `Host` check an IPv6 address passes too.
+        assert!(status(server.local_addr(), "/bundle.js").contains("404"));
+        assert!(status(also, "/bundle.js").contains("404"));
     }
 
     #[test]

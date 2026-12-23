@@ -85,7 +85,7 @@ Imported from `nsh` in TSX, from `nsh_core::prelude` in Rust.
 
 | Element | Rust | Native view (iOS / Android) | Page |
 |---|---|---|---|
-| `<View>` | `view()` | UIView / ViewGroup; with `selectable`, the texts inside it select together | [View](./view.md), [Text selection](./text-selection.md) |
+| `<View>` | `view()` | UIView / ViewGroup; with `selectable`, the texts inside it select together | [View](./view.md), [Text selection](./text-selection.md), [Drag and drop](./drag-and-drop.md) |
 | `<Text>` | `text(content)` | CoreText view / StaticLayout view | [Text](./text.md) |
 | `<Image>` | `image(src)` | a view with an image layer / an image view | [Image](./image.md) |
 | `<Scroll>` | `scroll()` | UIScrollView / ScrollView | [Scroll](./scroll.md) |
@@ -299,6 +299,69 @@ view()
     }))
 ```
 
+### Auxiliary clicks
+
+`onAuxClick` hears a completed non-primary mouse click on host views (the DOM's `auxclick`), such as middle-clicking a
+tab to close it or binding an extra mouse button on a canvas: on macOS, Windows, Linux, the GPUI backend, the terminal
+and the web. The primary (`"left"`) button never fires `onAuxClick`; `onPress`, `onMouseUp` and `onContextMenu` keep
+their existing behavior.
+
+| Prop | Rust | Type | Description |
+|---|---|---|---|
+| `onAuxClick` | `.on_aux_click(..)` | `(e: AuxClickEvent) => void` | A non-primary mouse button was pressed and released within 10 points without an existing action taking either transition, dispatched after `onMouseUp` from the nearest live view shared by the press and release hit paths. |
+
+Each non-primary press is tracked independently per `(surface, pointer, button)`, so overlapping auxiliary buttons can
+complete or cancel without interfering with one another. Existing context-menu handling (`onContextMenu`, macOS
+Control-click, and native field, selection or link menus), link middle-click navigation and mouse back/forward
+navigation keep priority: when either the press or the release is consumed by one of those actions, no `onAuxClick` is
+emitted. Moving more than 10 points from the press point cancels the sequence irreversibly (moving back does not revive
+it), as do pointer capture loss, window deactivation, and removal of the pressed view before or during `onMouseUp`.
+
+When a sequence completes, `onAuxClick` fires **after** `onMouseUp`, bubbling inside out from the **nearest live view
+shared by the press and release hit paths** to enabled listening ancestors (`disabled` views do not hear it, while
+enabled views around them do). Pressing the middle button on Tab A and releasing within 10 points on adjacent Tab B
+fires neither tab's `onAuxClick`, while a listener on their shared `TabStrip` hears it.
+
+`AuxClickEvent` carries `position` (in the receiving view, transforms undone), `pagePosition` (in the root view) and
+`modifiers`, as `MouseEvent` does, together with `button`: `"right" | "middle" | "back" | "forward"` (with no
+`nativeButton` property), or `{ button: "other", nativeButton: number }` for extra hardware buttons. In Rust,
+`.on_aux_click` receives `&AuxClickEvent` whose `button` is `AuxClickButton` (`Right`, `Middle`, `Back`, `Forward` or
+`Other(u32)`), while `MouseButton` remains the five named buttons.
+
+| Platform | Named buttons | Extra buttons (`"other"` / `Other(u32)`) | Notes |
+|---|---|---|---|
+| Web | `"middle"` (`1`), `"right"` (`2`), `"back"` (`3`), `"forward"` (`4`) | `e.button >= 5` (`nativeButton: e.button`) | DOM `MouseEvent.button` / `PointerEvent.button`, including W3C chorded `pointermove` transitions while another button is held. Browsers report Control-click with primary button `0`, so Control-click does not emit `onAuxClick` on the web. |
+| macOS (AppKit) | `"right"` (`RightMouse*` / unconsumed Control-click), `"middle"` (`2`), `"back"` (`3`), `"forward"` (`4`) | `OtherMouse*` with `buttonNumber >= 5` (`nativeButton: buttonNumber`, `Other(n)`) | `RightMouse*` is classified by `NSEventType` rather than `buttonNumber`; `OtherMouse*` reads `NSEvent.buttonNumber`. |
+| Linux (GTK4 / GDK4) | `"middle"` (`2`), `"right"` (`3`), `"back"` (`8`), `"forward"` (`9`) | `ButtonEvent::button() >= 10` (`nativeButton: button`, `Other(n)`) | GDK buttons `4..=7` are X11 scroll-wheel directions and are ignored. |
+| Windows (Win32) | `"middle"`, `"right"`, `"back"` (`XBUTTON1`), `"forward"` (`XBUTTON2`) | None | Win32 mouse messages define 5 buttons only. |
+| GPUI | `"middle"`, `"right"` (including unconsumed macOS Control-click), `"back"`, `"forward"` | None | `gpui::MouseButton` is closed at 5 buttons. |
+| Terminal (TUI) | `"middle"`, `"right"` | None | `crossterm` mouse events report `Left`, `Middle` and `Right` only. |
+| iOS / Android | Unsupported | Unsupported | External-mouse `onAuxClick` is not supported in v1 and is never emitted. |
+
+```tsx tabs
+// Select a tab on primary press; close it on middle click.
+<View
+  onPress={() => selectTab(id)}
+  onAuxClick={(e) => {
+    if (e.button === "middle") closeTab(id);
+  }}
+>
+  <Text>{title}</Text>
+</View>
+```
+
+```rust tabs
+// Select a tab on primary press; close it on middle click.
+view()
+    .on_press(move || select_tab(id))
+    .on_aux_click(move |e: &AuxClickEvent| {
+        if e.button == AuxClickButton::Middle {
+            close_tab(id);
+        }
+    })
+    .child(text(title))
+```
+
 ### Wheel
 
 `onWheel` hears a mouse wheel or touchpad scroll over a view, on macOS, Windows, Linux, the GPUI backend and the web
@@ -384,10 +447,10 @@ touch's. In Rust `delta` is a `Percentage` and `phase` a `PinchPhase`.
 
 `tooltip` gives any element a hint, shown above it on the desktops (macOS, Windows, Linux, the GPUI backend and
 desktop browsers) once the pointer has rested on it for half a second, until the pointer leaves or presses it (at
-once when the pointer comes from another element whose hint it showed, within 300 ms of leaving it), and on
-every device once the keyboard moves the focus to it, until the focus leaves (a click or a tap that focuses it leaves
-the hint to the pointer). The hint never takes the pointer, presses or keys, so the element works exactly as it does
-without it.
+once when the pointer comes from another element whose hint it showed, within 300 ms of leaving it).
+On platforms other than macOS and iOS, and in terminals, keyboard focus also shows the hint until focus leaves.
+A click or tap that focuses the element leaves the hint to the pointer. The hint lets pointer input and keys
+such as Escape reach the rest of the app.
 
 | Prop | Rust | Type | Description |
 |---|---|---|---|
@@ -420,8 +483,9 @@ view()
     .child(text("💾"))
 ```
 
-The `Tooltip` sets its own look, placement, delay and events, as GPUI's `.tooltip(..)` takes one. An app with many
-tooltips keeps one small component of its own that wraps a text in its `Tooltip`.
+The `Tooltip` sets its own look, placement, delay and events, as GPUI's `.tooltip(..)` takes one. Text alone is not
+an element: `tooltip="Save"` shows nothing and logs a warning. An app with many tooltips keeps one small component
+of its own that wraps a text in its `Tooltip`.
 
 ### Context menus
 
@@ -502,7 +566,7 @@ its ref's `on_focus_in(..)` and `on_focus_out(..)`: moving between views inside 
 | `focusable` | `.focusable(..)` | `boolean` | `true` for views that take presses | Whether the view is a stop of Tab. `true` makes any view one, whether it takes presses or leaves them to the views around it; `false` leaves a pressable to the pointer (a backdrop that closes a popover, rows the arrow keys move between). On a component (`<Button focusable={false}>`, `button().focusable(false)`) it goes on the view the component draws as its root. |
 | `onFocus` | `.on_focus(..)` | `() => void` | | Tab (or `focus()`) gave the view the keyboard focus. |
 | `onBlur` | `.on_blur(..)` | `() => void` | | The keyboard focus left the view. |
-| `onKeyDown` / `onKeyUp` | `.on_key_down(..)` / `.on_key_up(..)` | `(e: KeyEvent) => void` | | A hardware key went down on the focused view or inside it / came up on it. `KeyEvent` is `{ key, code, modifiers, repeat, defaultPrevented, timestamp, cancelled, isComposing }`; one event bubbles to the enabled listening ancestors within the native window ([hardware keys](./keyboard.md#hardware-keys-on-custom-views)). A focused native input reports none: it keeps the keys that edit it. |
+| `onKeyDown` / `onKeyUp` | `.on_key_down(..)` / `.on_key_up(..)` | `(e: KeyEvent) => void` | | A hardware key went down on the focused view or inside it / came up on it. `KeyEvent` is `{ key, code, modifiers, repeat, defaultPrevented, timestamp, cancelled, isComposing }`; one event bubbles to the enabled listening ancestors within the native window ([hardware keys](./keyboard.md#hardware-keys-on-custom-views)). A focused native input reports only the keys it does not use (a function key, or Tab on a single-line input): it keeps the keys that edit it. |
 | `captureKeys` | `.capture_keys(..)` | `"none" \| "all" \| "text" \| readonly string[]` | `"none"` | Keys the view, or a focused descendant, consumes before native defaults: canonical keystrokes such as `["mod+k", "escape"]`. `defaultPrevented` reports the decision; app shortcuts take precedence and native inputs keep their editing keys ([hardware keys](./keyboard.md#hardware-keys-on-custom-views)). |
 
 ```tsx tabs

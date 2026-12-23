@@ -276,7 +276,7 @@ pub(crate) struct Condition {
     /// `data-*` attributes the group of [`Condition::group`] must have
     /// (`group-data-<name>:`).
     group_data: Vec<Box<str>>,
-    /// Allowed [`position`] bits (any of them).
+    /// Required [`position`] bits (all of them).
     position: u8,
     /// Applies to an input's placeholder.
     placeholder: bool,
@@ -304,7 +304,7 @@ impl Condition {
         {
             return false;
         }
-        if self.position != 0 && cx.position & self.position == 0 {
+        if cx.position & self.position != self.position {
             return false;
         }
         if !self.data.iter().all(|d| (data.data)(None, d)) {
@@ -619,7 +619,7 @@ pub struct ClassProps {
     /// `text-pretty`: lines wrap, and a last line of a word or two takes
     /// words from the lines above. Set with [`Self::no_wrap`].
     pub pretty: bool,
-    /// `pointerEvents` (`pointer-events-none` / `-auto`).
+    /// `pointerEvents` (`pointer-events-none` / `-auto` / `-box-none`).
     pub pointer_events: Option<PointerEvents>,
     /// `userSelect` (`select-none` / `select-text`; `auto`: none). A
     /// view's reach the texts in it that say none, as CSS's `user-select:
@@ -1142,10 +1142,12 @@ impl TokenCache {
     /// be substitutions whose old values did not parse.
     fn retain_token_independent(&mut self) {
         self.entries.retain(|_, parsed| {
-            matches!(
-                parsed,
-                Some(Token::Rule(_) | Token::Group(_) | Token::Ignored)
-            )
+            match parsed {
+                // `rounded-md` read a `radius-md` token.
+                Some(Token::Rule(rule)) => !rule.theme,
+                Some(Token::Group(_) | Token::Ignored) => true,
+                _ => false,
+            }
         });
     }
 }
@@ -1402,7 +1404,9 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         decls: Rc::from(decls),
         rank,
         important,
-        theme: false,
+        // `rounded-md` with a `radius-md` token: one rule, since numbers
+        // are the same in both appearances, that follows the tokens.
+        theme: utilities::reads_token(theme, utility),
     }))
 }
 
@@ -1750,9 +1754,14 @@ fn width_query(
                 .unwrap_or(arbitrary.len());
             let unit = BREAKPOINT_UNITS
                 .iter()
-                .position(|u| *u == &arbitrary[digits..])?;
+                .position(|u| u.eq_ignore_ascii_case(&arbitrary[digits..]))?;
             let value = crate::css::number(&arbitrary[..digits])?;
-            Some((crate::css::length(arbitrary)?, unit, value))
+            let width = if BREAKPOINT_UNITS[unit] == "rem" {
+                Some(value * theme.rem).filter(|w| w.is_finite() && *w >= 0.0)?
+            } else {
+                crate::css::length(arbitrary)?
+            };
+            Some((width, unit, value))
         }
         None => {
             let (width, rem) = named(name)?;

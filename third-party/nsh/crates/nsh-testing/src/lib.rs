@@ -34,6 +34,7 @@ pub mod agent;
 mod drag;
 #[cfg(feature = "js")]
 mod driver;
+mod duration;
 mod failure;
 // An engine on a thread of its own: not in WebAssembly, where only the
 // agent's model runs (the web's page).
@@ -44,6 +45,8 @@ pub mod menu;
 mod module;
 #[cfg(feature = "js")]
 mod page_host;
+#[cfg(any(feature = "agent", feature = "js"))]
+mod pick_protocol;
 pub mod root;
 #[cfg(feature = "js")]
 mod run;
@@ -52,6 +55,8 @@ mod runner;
 mod screen;
 mod selector;
 mod storage;
+#[cfg(any(feature = "agent", feature = "js"))]
+mod style_protocol;
 mod touch;
 mod trace;
 #[cfg(feature = "js")]
@@ -90,11 +95,12 @@ pub use self::{
     driver::Host,
     module::{
         App, ClockOptions, ColorScheme, Entries, Expectation, NetworkOption, OpenOptions, Platform,
-        RouteOption, SPECIFIER, SafeArea, SpanStyle, StubRequest, Testing, ViewStyle, registry,
+        ResolvedBoxShadow, RouteOption, SPECIFIER, SafeArea, SpanStyle, StubRequest, Testing,
+        ViewStyle, registry,
     },
     run::{
-        Built, Compile, Entry, Failure, HostOptions, HostTarget, Output, StartHost, TestResult,
-        TestRun, TestStatus, run_file,
+        BailCounter, Built, Compile, Entry, Failure, FailureLocation, HostOptions, HostTarget,
+        Output, StartHost, TestFilter, TestResult, TestRun, TestStatus, extract_location, run_file,
     },
     runner::{PROTOCOL, Reply, RunnerMessage, TestRequest, runner},
 };

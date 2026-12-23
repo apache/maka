@@ -250,33 +250,74 @@ fn runs(row: &Row) -> TerminalLine {
     TerminalLine::new(out)
 }
 
+fn push_scrollback_row(scrollback: &mut VecDeque<Row>, max_scrollback: usize, row: Row) -> Row {
+    if max_scrollback == 0 {
+        return row;
+    }
+    let spare = if scrollback.len() == max_scrollback {
+        scrollback.pop_front().unwrap_or_default()
+    } else {
+        Row::new()
+    };
+    scrollback.push_back(row);
+    spare
+}
+
+/// Resizes `grid` to `cols` by `rows`, keeping rows up to cursor row `y`.
+/// When `scrollback` is `Some`, top rows pushed off the screen go into it.
+fn resize_grid(
+    grid: &mut Vec<Row>,
+    y: &mut usize,
+    cols: usize,
+    rows: usize,
+    mut scrollback: Option<(&mut VecDeque<Row>, usize)>,
+) {
+    for row in grid.iter_mut() {
+        resize_row(row, cols);
+    }
+    // Shrinking keeps the rows up to the cursor: those above go to the
+    // scrollback, as terminals do.
+    while grid.len() > rows {
+        if *y + 1 < grid.len() && grid.last().is_some_and(is_blank) {
+            grid.pop();
+        } else {
+            let row = grid.remove(0);
+            if let Some((history, max)) = &mut scrollback {
+                push_scrollback_row(history, *max, row);
+            }
+            *y = y.saturating_sub(1);
+        }
+    }
+    while grid.len() < rows {
+        grid.push(blank(cols, TerminalStyle::default()));
+    }
+    debug_assert!(
+        grid.iter().all(|row| wide_cells_intact(row)),
+        "a resize split a wide character"
+    );
+}
+
 impl State {
     fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
         if cols == self.cols && rows == self.rows {
             return;
         }
-        for row in self.screen.iter_mut() {
-            resize_row(row, cols);
-        }
-        // Shrinking keeps the rows up to the cursor: those above go to the
-        // scrollback, as terminals do.
-        while self.screen.len() > rows {
-            if self.y + 1 < self.screen.len() && self.screen.last().is_some_and(is_blank) {
-                self.screen.pop();
-            } else {
-                let row = self.screen.remove(0);
-                self.push_scrollback(row);
-                self.y = self.y.saturating_sub(1);
-            }
-        }
-        while self.screen.len() < rows {
-            self.screen.push(blank(cols, TerminalStyle::default()));
-        }
-        if let Some((primary, _)) = &mut self.primary {
-            for row in primary.iter_mut() {
-                resize_row(row, cols);
-            }
-            primary.resize(rows, blank(cols, TerminalStyle::default()));
+        let active_scrollback = self
+            .primary
+            .is_none()
+            .then_some((&mut self.scrollback, self.max_scrollback));
+        resize_grid(&mut self.screen, &mut self.y, cols, rows, active_scrollback);
+        if let Some((primary, saved)) = &mut self.primary {
+            resize_grid(
+                primary,
+                &mut saved.y,
+                cols,
+                rows,
+                Some((&mut self.scrollback, self.max_scrollback)),
+            );
+            saved.x = saved.x.min(cols - 1);
+            saved.y = saved.y.min(rows - 1);
         }
         self.cols = cols;
         self.rows = rows;
@@ -285,10 +326,6 @@ impl State {
         self.x = self.x.min(cols - 1);
         self.y = self.y.min(rows - 1);
         self.wrap_pending = false;
-        debug_assert!(
-            self.screen.iter().all(|row| wide_cells_intact(row)),
-            "a resize split a wide character"
-        );
     }
 
     /// Checks, in debug builds, that row `y` holds no orphaned half of a
@@ -301,42 +338,46 @@ impl State {
         );
     }
 
-    fn push_scrollback(&mut self, row: Row) {
-        if self.primary.is_some() || self.max_scrollback == 0 {
-            return;
+    /// Keeps the departing row and returns a spare one for the screen.
+    /// While history is growing there is no spare yet.
+    fn push_scrollback(&mut self, row: Row) -> Row {
+        if self.primary.is_some() {
+            return row;
         }
-        if self.scrollback.len() == self.max_scrollback {
-            self.scrollback.pop_front();
-        }
-        self.scrollback.push_back(row);
+        push_scrollback_row(&mut self.scrollback, self.max_scrollback, row)
     }
 
-    /// Scrolls the region up `n` rows. Scrolling moves whole rows, so it
-    /// splits no wide character.
-    fn scroll_up(&mut self, n: usize) {
-        let blank_row = blank(self.cols, self.style);
-        for _ in 0..n.min(self.bottom + 1 - self.top) {
-            let row = self.screen.remove(self.top);
-            if self.top == 0 {
-                self.push_scrollback(row);
-            }
-            self.screen.insert(self.bottom, blank_row.clone());
+    /// A line feed at the lower margin. Only a region starting at the
+    /// top of the primary screen can add a line to history.
+    fn scroll_up(&mut self) {
+        self.screen[self.top..=self.bottom].rotate_left(1);
+        if self.top == 0 {
+            let row = std::mem::take(&mut self.screen[self.bottom]);
+            self.screen[self.bottom] = self.push_scrollback(row);
+        }
+        let row = &mut self.screen[self.bottom];
+        if row.len() == self.cols {
+            row.fill(blank_cell(self.style));
+        } else {
+            // A row from before a resize may be much wider than the screen.
+            *row = blank(self.cols, self.style);
         }
     }
 
     /// Scrolls the region down `n` rows.
     fn scroll_down(&mut self, n: usize) {
-        let blank_row = blank(self.cols, self.style);
-        for _ in 0..n.min(self.bottom + 1 - self.top) {
-            self.screen.remove(self.bottom);
-            self.screen.insert(self.top, blank_row.clone());
+        let region = &mut self.screen[self.top..=self.bottom];
+        let n = n.min(region.len());
+        region.rotate_right(n);
+        for row in &mut region[..n] {
+            row.fill(blank_cell(self.style));
         }
     }
 
     fn linefeed(&mut self) {
         self.wrap_pending = false;
         if self.y == self.bottom {
-            self.scroll_up(1);
+            self.scroll_up();
         } else if self.y + 1 < self.rows {
             self.y += 1;
         }
@@ -390,27 +431,18 @@ impl State {
                 49 => s.bg = None,
                 n @ 90..=97 => s.fg = Some(TerminalColor::Indexed((n - 90 + 8) as u8)),
                 n @ 100..=107 => s.bg = Some(TerminalColor::Indexed((n - 100 + 8) as u8)),
-                n @ (38 | 48) => {
+                n @ (38 | 48 | 58) => {
                     // `38;5;n` / `38;2;r;g;b`, or the colon forms in one param.
-                    let color = if p.len() > 1 {
-                        extended(&p[1..])
-                    } else {
-                        let mut rest = Vec::new();
-                        if let Some(kind) = it.next() {
-                            rest.push(kind[0]);
-                            let more = if kind[0] == 2 { 3 } else { 1 };
-                            for _ in 0..more {
-                                if let Some(v) = it.next() {
-                                    rest.push(v[0]);
-                                }
-                            }
-                        }
-                        extended(&rest)
+                    let color = match &p[1..] {
+                        [] => extended(it.by_ref().map(|v| v[0])),
+                        // The colon form may carry a color space id first.
+                        [2, _, r, g, b, ..] => extended([2, *r, *g, *b].into_iter()),
+                        args => extended(args.iter().copied()),
                     };
-                    if n == 38 {
-                        s.fg = color;
-                    } else {
-                        s.bg = color;
+                    match (n, color) {
+                        (38, Some(c)) => s.fg = Some(c),
+                        (48, Some(c)) => s.bg = Some(c),
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -418,14 +450,14 @@ impl State {
         }
     }
 
-    fn set_mode(&mut self, params: &Params, private: bool, on: bool) {
+    fn set_mode(&mut self, params: &Params, on: bool) {
         for p in params.iter() {
-            match (private, p[0]) {
-                (true, 1) => self.modes.application_cursor = on,
-                (true, 7) => self.auto_wrap = on,
-                (true, 25) => self.cursor_visible = on,
-                (true, 2004) => self.modes.bracketed_paste = on,
-                (true, 47 | 1047 | 1049) => self.alternate(on, p[0] == 1049),
+            match p[0] {
+                1 => self.modes.application_cursor = on,
+                7 => self.auto_wrap = on,
+                25 => self.cursor_visible = on,
+                2004 => self.modes.bracketed_paste = on,
+                47 | 1047 | 1049 => self.alternate(on, p[0] == 1049),
                 _ => {}
             }
         }
@@ -452,8 +484,17 @@ impl State {
                     self.style = saved.style;
                 }
             }
-            (_, primary) => self.primary = primary,
+            (_, primary) => {
+                self.primary = primary;
+                return;
+            }
         }
+        // Reset scroll margins to the full screen and clear any pending wrap
+        // on buffer switches (matching xterm, VTE and Alacritty), so neither
+        // screen leaks scroll regions or wrap state into the other.
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.wrap_pending = false;
     }
 }
 
@@ -462,12 +503,17 @@ fn is_blank(row: &Row) -> bool {
 }
 
 /// `5;n` or `2;r;g;b`.
-fn extended(p: &[u16]) -> Option<TerminalColor> {
-    match p {
-        [5, n, ..] => Some(TerminalColor::Indexed(*n as u8)),
-        // The colon form may carry a color space id first.
-        [2, _, r, g, b] => Some(TerminalColor::Rgb(*r as u8, *g as u8, *b as u8)),
-        [2, r, g, b, ..] => Some(TerminalColor::Rgb(*r as u8, *g as u8, *b as u8)),
+fn extended(mut p: impl Iterator<Item = u16>) -> Option<TerminalColor> {
+    match p.next()? {
+        5 => Some(TerminalColor::Indexed(p.next()?.try_into().ok()?)),
+        2 => {
+            let (r, g, b) = (p.next()?, p.next()?, p.next()?);
+            Some(TerminalColor::Rgb(
+                r.try_into().ok()?,
+                g.try_into().ok()?,
+                b.try_into().ok()?,
+            ))
+        }
         _ => None,
     }
 }
@@ -551,6 +597,7 @@ impl Perform for State {
             }
             0x09 => {
                 self.x = ((self.x / 8 + 1) * 8).min(self.cols - 1);
+                self.wrap_pending = false;
             }
             0x0a..=0x0c => self.linefeed(),
             0x0d => {
@@ -573,19 +620,18 @@ impl Perform for State {
         if ignore {
             return;
         }
-        let private = intermediates.first() == Some(&b'?');
         let n = arg(params, 0, 1);
-        match action {
-            'A' => self.goto(self.x, self.y.saturating_sub(n)),
-            'B' | 'e' => self.goto(self.x, self.y + n),
-            'C' | 'a' => self.goto(self.x + n, self.y),
-            'D' => self.goto(self.x.saturating_sub(n), self.y),
-            'E' => self.goto(0, self.y + n),
-            'F' => self.goto(0, self.y.saturating_sub(n)),
-            'G' | '`' => self.goto(n - 1, self.y),
-            'd' => self.goto(self.x, n - 1),
-            'H' | 'f' => self.goto(arg(params, 1, 1) - 1, n - 1),
-            'J' => {
+        match (intermediates, action) {
+            ([], 'A') => self.goto(self.x, self.y.saturating_sub(n)),
+            ([], 'B' | 'e') => self.goto(self.x, self.y + n),
+            ([], 'C' | 'a') => self.goto(self.x + n, self.y),
+            ([], 'D') => self.goto(self.x.saturating_sub(n), self.y),
+            ([], 'E') => self.goto(0, self.y + n),
+            ([], 'F') => self.goto(0, self.y.saturating_sub(n)),
+            ([], 'G' | '`') => self.goto(n - 1, self.y),
+            ([], 'd') => self.goto(self.x, n - 1),
+            ([], 'H' | 'f') => self.goto(arg(params, 1, 1) - 1, n - 1),
+            ([], 'J') => {
                 let (x, y) = (self.x, self.y);
                 match arg(params, 0, 0) {
                     0 => {
@@ -609,7 +655,7 @@ impl Perform for State {
                     _ => {}
                 }
             }
-            'K' => {
+            ([], 'K') => {
                 let (x, y) = (self.x, self.y);
                 match arg(params, 0, 0) {
                     0 => self.erase(y, x, self.cols),
@@ -618,11 +664,11 @@ impl Perform for State {
                     _ => {}
                 }
             }
-            'X' => {
+            ([], 'X') => {
                 let (x, y) = (self.x, self.y);
                 self.erase(y, x, x + n);
             }
-            '@' => {
+            ([], '@') => {
                 // Cells from the cursor move right; those past the last
                 // column (from `cols - n`) are gone.
                 let (x, y, cols) = (self.x, self.y, self.cols);
@@ -635,7 +681,7 @@ impl Perform for State {
                 row[x..x + n].fill(cell);
                 self.check_row(y);
             }
-            'P' => {
+            ([], 'P') => {
                 // Cells `x..x + n` are gone; those after them move left.
                 let (x, y, cols) = (self.x, self.y, self.cols);
                 let n = n.min(cols - x);
@@ -648,7 +694,7 @@ impl Perform for State {
                 row[cols - n..].fill(cell);
                 self.check_row(y);
             }
-            'L' | 'M' if (self.top..=self.bottom).contains(&self.y) => {
+            ([], 'L' | 'M') if (self.top..=self.bottom).contains(&self.y) => {
                 let top = self.top;
                 self.top = self.y;
                 if action == 'L' {
@@ -658,10 +704,11 @@ impl Perform for State {
                 }
                 self.top = top;
                 self.x = 0;
+                self.wrap_pending = false;
             }
-            'S' => self.scroll_up_no_scrollback(n),
-            'T' => self.scroll_down(n),
-            'r' if !private => {
+            ([], 'S') => self.scroll_up_no_scrollback(n),
+            ([], 'T') => self.scroll_down(n),
+            ([], 'r') => {
                 let top = arg(params, 0, 1) - 1;
                 let bottom = arg(params, 1, self.rows).min(self.rows) - 1;
                 if top < bottom {
@@ -670,30 +717,32 @@ impl Perform for State {
                     self.goto(0, 0);
                 }
             }
-            'm' if intermediates.is_empty() => self.sgr(params),
-            'h' => self.set_mode(params, private, true),
-            'l' => self.set_mode(params, private, false),
-            'n' if !private && arg(params, 0, 0) == 6 => {
+            ([], 'm') => self.sgr(params),
+            ([b'?'], 'h' | 'l') => self.set_mode(params, action == 'h'),
+            ([], 'n') if arg(params, 0, 0) == 6 => {
                 let reply = format!("\x1b[{};{}R", self.y + 1, self.x.min(self.cols - 1) + 1);
                 self.events
                     .push(TerminalEmulatorEvent::Reply(reply.into_bytes()));
             }
-            'n' if !private && arg(params, 0, 0) == 5 => {
+            ([], 'n') if arg(params, 0, 0) == 5 => {
                 self.events
                     .push(TerminalEmulatorEvent::Reply(b"\x1b[0n".to_vec()));
             }
-            'c' if intermediates.is_empty() && arg(params, 0, 0) == 0 => {
+            ([], 'c') if arg(params, 0, 0) == 0 => {
                 // A VT220 with no options.
                 self.events
                     .push(TerminalEmulatorEvent::Reply(b"\x1b[?62;22c".to_vec()));
             }
-            's' if !private => self.save(),
-            'u' if !private => self.restore(),
+            ([], 's') => self.save(),
+            ([], 'u') => self.restore(),
             _ => {}
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore {
+            return;
+        }
         match (intermediates, byte) {
             ([], b'7') => self.save(),
             ([], b'8') => self.restore(),
@@ -703,6 +752,7 @@ impl Perform for State {
                 self.linefeed();
             }
             ([], b'M') => {
+                self.wrap_pending = false;
                 if self.y == self.top {
                     self.scroll_down(1);
                 } else {
@@ -723,10 +773,12 @@ impl Perform for State {
 impl State {
     /// Lines that leave the region by deleting are gone, not scrollback.
     fn scroll_up_no_scrollback(&mut self, n: usize) {
-        let blank_row = blank(self.cols, self.style);
-        for _ in 0..n.min(self.bottom + 1 - self.top) {
-            self.screen.remove(self.top);
-            self.screen.insert(self.bottom, blank_row.clone());
+        let region = &mut self.screen[self.top..=self.bottom];
+        let n = n.min(region.len());
+        region.rotate_left(n);
+        let kept = region.len() - n;
+        for row in &mut region[kept..] {
+            row.fill(blank_cell(self.style));
         }
     }
 
@@ -759,6 +811,47 @@ mod tests {
     }
 
     #[test]
+    fn full_scrollback_reuses_the_oldest_row_and_handles_a_new_width() {
+        let mut t = VtEmulator::new(TerminalSize::new(4, 2), 1);
+        t.feed("中\r\nB\r\nC".as_bytes());
+        let oldest = t.state.scrollback[0].as_ptr();
+        t.feed(b"\r\n");
+        assert_eq!(t.state.screen[1].as_ptr(), oldest);
+        assert_eq!(t.line(0).text(), "B");
+        assert_eq!(screen(&t), ["C", ""]);
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"D\r\n123456");
+        assert_eq!(screen(&t), ["D", "123456"]);
+        assert_eq!(t.line(0).text(), "C");
+    }
+
+    #[test]
+    fn scrolling_a_region_keeps_its_neighbours_and_the_erase_background() {
+        let mut t = term(4, 5);
+        t.feed(b"A\r\nB\r\nC\r\nD\r\nE");
+        t.feed(b"\x1b[2;4r\x1b[44;1m\x1b[2S");
+        assert_eq!(screen(&t), ["A", "D", "    ", "    ", "E"]);
+        let blank = t.state.screen[2][0];
+        assert_eq!(blank.style.bg, Some(TerminalColor::Indexed(4)));
+        assert!(!blank.style.bold);
+        t.feed(b"\x1b[0m\x1b[99T");
+        assert_eq!(screen(&t), ["A", "", "", "", "E"]);
+        assert_eq!(t.line_count(), 5);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_terminal_output() {
+        let mut t = term(120, 40);
+        let text = b"12:34:56 request completed\r\n".repeat(100_000);
+        t.feed(&text[..5_000]);
+        let start = std::time::Instant::now();
+        t.feed(&text);
+        eprintln!("feed 100000: {:?}", start.elapsed());
+        assert_eq!(t.line(0).text(), "12:34:56 request completed");
+    }
+
+    #[test]
     fn prints_wraps_and_scrolls_into_scrollback() {
         let mut t = term(4, 2);
         t.feed(b"abcdef\r\nxy");
@@ -780,6 +873,19 @@ mod tests {
     }
 
     #[test]
+    fn extended_colors_consume_only_their_arguments() {
+        let mut t = term(10, 1);
+        t.feed(b"\x1b[32;44;4mA\x1b[58;2;255;0;0mB\x1b[58;5;7mC\x1b[58;5;31mD");
+        t.feed(b"\x1b[38;5;300mE\x1b[48;2;300;0;0mF\x1b[38;2;255;0mG\x1b[48;5mH");
+        t.feed(b"\x1b[38;0;1mI\x1b[38:2:0:255:0:0::mJ");
+        let runs = t.line(0).runs;
+        assert_eq!(runs[0].text, "ABCDEFGH");
+        assert!(runs[1].style.bold);
+        assert_eq!(runs[1].style.fg, runs[0].style.fg);
+        assert_eq!(runs[2].style.fg, Some(TerminalColor::Rgb(255, 0, 0)));
+    }
+
+    #[test]
     fn cursor_moves_and_erases() {
         let mut t = term(5, 2);
         t.feed(b"hello\r\nworld\x1b[1;3H\x1b[K\x1b[2;2H\x1b[1P");
@@ -791,6 +897,210 @@ mod tests {
         let mut t = term(5, 2);
         t.feed(b"shell\x1b[?1049h\x1b[2Jvim\x1b[?1049l");
         assert_eq!(screen(&t)[0], "shell");
+    }
+
+    #[test]
+    fn exiting_alternate_screen_resets_scroll_region_and_restores_scrollback() {
+        let mut t = term(6, 4);
+        t.feed(b"row0\r\nrow1\r\nrow2");
+        t.feed(b"\x1b[?1049h\x1b[2;3r\x1b[?1049l");
+        t.feed(b"\r\nrow3\r\nrow4\r\nrow5");
+        assert_eq!(screen(&t), ["row2", "row3", "row4", "row5"]);
+        assert_eq!(t.line_count(), 6);
+        assert_eq!(t.line(0).text(), "row0");
+        assert_eq!(t.line(1).text(), "row1");
+    }
+
+    #[test]
+    fn exiting_alternate_screen_1047_resets_scroll_region_and_wrap_pending() {
+        let mut t = term(4, 4);
+        t.feed(b"a0\r\na1\r\na2\r\na3");
+        // Enter via ?1047h, set a restricted scroll region, leave wrap_pending
+        // set at the end of row 1, then leave via ?1047l (no cursor restore).
+        t.feed(b"\x1b[?1047h\x1b[2;3r\x1b[2;1HWXYZ\x1b[?1047l");
+        // wrap_pending must be cleared so printing stays on row 1 column 3.
+        t.feed(b"!");
+        assert_eq!(screen(&t), ["a0", "a1 !", "a2", "a3"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 1 }));
+        // Scroll margins must be back to full screen so row 0 scrolls into
+        // scrollback once output reaches the bottom.
+        t.feed(b"\r\n\n\na4");
+        assert_eq!(screen(&t), ["a1 !", "a2", "a3", "a4"]);
+        assert_eq!(t.line_count(), 5);
+        assert_eq!(t.line(0).text(), "a0");
+    }
+
+    #[test]
+    fn entering_alternate_screen_clears_wrap_pending_and_scroll_region() {
+        // Pending wrap at the end of a primary row does not leak into the
+        // alternate screen.
+        let mut t = term(4, 2);
+        t.feed(b"abcd\x1b[?1049hX");
+        assert_eq!(screen(&t), ["   X", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["abcd", ""]);
+
+        // A scroll region set on the primary screen does not leak into the
+        // alternate screen.
+        let mut t = term(6, 4);
+        t.feed(b"\x1b[2;3r\x1b[?1049h");
+        t.feed(b"a0\r\na1\r\na2\r\na3\r\na4");
+        assert_eq!(screen(&t), ["a1", "a2", "a3", "a4"]);
+        assert_eq!(t.line_count(), 4);
+    }
+
+    #[test]
+    fn shrinking_on_alternate_screen_preserves_primary_rows_and_scrollback() {
+        let mut t = term(6, 10);
+        t.feed(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6\r\nrow7\r\nrow8\r\nrow9");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 9 }));
+
+        t.feed(b"\x1b[?1049h");
+        t.feed(b"alt0\r\nalt1\r\nalt2\r\nalt3\r\nalt4\r\nalt5\r\nalt6\r\nalt7\r\nalt8\r\nalt9");
+        t.resize(TerminalSize::new(6, 4));
+
+        // While on the alternate screen, its own departing rows stay out of
+        // scrollback while the primary screen's top rows move into scrollback.
+        assert_eq!(screen(&t), ["alt6", "alt7", "alt8", "alt9"]);
+        assert_eq!(t.line_count(), 10);
+        let history: Vec<String> = (0..6).map(|i| t.line(i).text()).collect();
+        assert_eq!(history, ["row0", "row1", "row2", "row3", "row4", "row5"]);
+
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["row6", "row7", "row8", "row9"]);
+        assert_eq!(t.line_count(), 10);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 3 }));
+        t.feed(b"!");
+        assert_eq!(screen(&t), ["row6", "row7", "row8", "row9!"]);
+    }
+
+    #[test]
+    fn shrinking_on_alternate_screen_pops_trailing_blanks_before_scrolling_primary() {
+        let mut t = term(6, 8);
+        t.feed(b"row0\r\nrow1\r\nrow2");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 2 }));
+
+        t.feed(b"\x1b[?1049h");
+        // Shrinking to 5 rows only drops trailing blank rows below saved.y.
+        t.resize(TerminalSize::new(6, 5));
+        assert_eq!(t.line_count(), 5);
+
+        // Shrinking further to 2 rows drops the remaining blanks first, then
+        // moves only row0 into scrollback and decrements saved.y by 1.
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["row1", "row2"]);
+        assert_eq!(t.line_count(), 3);
+        assert_eq!(t.line(0).text(), "row0");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 1 }));
+    }
+
+    #[test]
+    fn shrinking_on_alternate_screen_clamps_saved_cursor_and_respects_bounds() {
+        // Narrowing + shrinking then growing keeps saved.x/saved.y clamped to
+        // the intermediate minimum and keeps wide cells intact.
+        let mut t = term(8, 6);
+        t.feed("abcdef\r\n中文字\r\n123456".as_bytes());
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 6, row: 2 }));
+        t.feed(b"\x1b[?1049h");
+        t.resize(TerminalSize::new(3, 2));
+        t.resize(TerminalSize::new(8, 4));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(after(&mut t, ""), ["中", "123", "", ""]);
+        assert_eq!(t.line_count(), 5);
+        assert_eq!(t.line(0).text(), "abc");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 2, row: 1 }));
+
+        // Minimal / zero row resize clamps cleanly to a 1-row screen.
+        let mut t = term(6, 5);
+        t.feed(b"r0\r\nr1\r\nr2\r\nr3\r\nr4");
+        t.feed(b"\x1b[?1049h");
+        t.resize(TerminalSize::new(6, 0));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["r4"]);
+        assert_eq!(t.line_count(), 5);
+        let history: Vec<String> = (0..4).map(|i| t.line(i).text()).collect();
+        assert_eq!(history, ["r0", "r1", "r2", "r3"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 2, row: 0 }));
+
+        // Respects max_scrollback cap and zero scrollback.
+        let mut t = VtEmulator::new(TerminalSize::new(6, 4), 1);
+        t.feed(b"a\r\nb\r\nc\r\nd\x1b[?1049h");
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["c", "d"]);
+        assert_eq!(t.line_count(), 3);
+        assert_eq!(t.line(0).text(), "b");
+
+        let mut t = VtEmulator::new(TerminalSize::new(6, 4), 0);
+        t.feed(b"a\r\nb\r\nc\r\nd\x1b[?1049h");
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["c", "d"]);
+        assert_eq!(t.line_count(), 2);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 1 }));
+    }
+
+    #[test]
+    fn shrinking_on_alternate_screen_1047_preserves_primary_rows() {
+        let mut t = term(6, 5);
+        t.feed(b"r0\r\nr1\r\nr2\r\nr3\r\nr4");
+        t.feed(b"\x1b[?1047h\x1b[1;2H");
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"\x1b[?1047l");
+        assert_eq!(screen(&t), ["r3", "r4"]);
+        assert_eq!(t.line_count(), 5);
+        let history: Vec<String> = (0..3).map(|i| t.line(i).text()).collect();
+        assert_eq!(history, ["r0", "r1", "r2"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
+    }
+
+    #[test]
+    fn insert_line_clears_wrap_pending() {
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[LX");
+        assert_eq!(screen(&t), ["X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
+    }
+
+    #[test]
+    fn delete_line_clears_wrap_pending() {
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[MX");
+        assert_eq!(screen(&t), ["X", "", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
+    }
+
+    #[test]
+    fn reverse_index_clears_wrap_pending() {
+        // Moving up within the screen.
+        let mut t = term(4, 3);
+        t.feed(b"\r\nabcd\x1bMX");
+        assert_eq!(screen(&t), ["   X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+
+        // At the top margin, scrolling down also clears wrap_pending.
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1bMX");
+        assert_eq!(screen(&t), ["   X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+    }
+
+    #[test]
+    fn tab_clears_wrap_pending() {
+        let mut t = term(4, 2);
+        t.feed(b"abcd\tX");
+        assert_eq!(screen(&t), ["abcX", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+    }
+
+    #[test]
+    fn sgr_preserves_wrap_pending() {
+        let mut t = term(4, 2);
+        t.feed(b"abcd\x1b[31mX");
+        assert_eq!(screen(&t), ["abcd", "X"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 1 }));
     }
 
     #[test]
@@ -821,6 +1131,54 @@ mod tests {
                 TerminalEmulatorEvent::Bell,
             ]
         );
+    }
+
+    #[test]
+    fn unsupported_csi_intermediates_leave_the_terminal_unchanged() {
+        let mut t = term(8, 5);
+        t.feed(b"first\r\nsecond\r\nthird\r\nfourth\r\nlast\x1b[s");
+        let saved = t.cursor();
+        t.feed(b"\x1b[2;4r\x1b[3;2H\x1b[1;31m");
+        let cursor = t.cursor();
+        let style = t.state.style;
+        let cells = t.state.screen.clone();
+
+        for (prefix, intermediate) in [
+            (">", ""),
+            ("<", ""),
+            ("=", ""),
+            ("?", ""),
+            ("", "$"),
+            ("", " "),
+            ("", "!"),
+            ("?", " "),
+        ] {
+            let mut check = |params: &str, action: char| {
+                let csi = format!("\x1b[{prefix}{params}{intermediate}{action}");
+                t.feed(csi.as_bytes());
+                assert_eq!(t.cursor(), cursor, "{csi:?}");
+                assert_eq!(t.state.style, style, "{csi:?}");
+                assert_eq!((t.state.top, t.state.bottom), (1, 3), "{csi:?}");
+                assert_eq!(t.state.screen, cells, "{csi:?}");
+                assert_eq!(t.modes(), TerminalModes::default(), "{csi:?}");
+                assert!(t.state.auto_wrap, "{csi:?}");
+                assert!(t.take_events().is_empty(), "{csi:?}");
+            };
+            for action in "@ABCDEFGHJKLMPSTX`acdefmrsu".chars() {
+                check("", action);
+            }
+            check("5", 'n');
+            check("6", 'n');
+            if (prefix, intermediate) != ("?", "") {
+                check("1;2004", 'h');
+                check("7;25", 'l');
+            }
+        }
+
+        t.state.esc_dispatch(&[], true, b'7');
+        t.feed(b"\x1b[u");
+        assert_eq!(t.cursor(), saved);
+        assert_eq!(t.state.style, TerminalStyle::default());
     }
 
     #[test]

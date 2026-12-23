@@ -39,8 +39,23 @@ fn now() -> u64 {
 /// `nsh keygen <name>`: `<name>.secret` (readable by the owner only) and
 /// `<name>.pub`. Never overwrites a key.
 pub(crate) fn keygen(name: &Path) -> anyhow::Result<()> {
-    let secret_path = name.with_extension("secret");
-    let public_path = name.with_extension("pub");
+    // Appended, not `with_extension`: that replaces whatever follows a
+    // name's last dot (`keys/acme.ci` would give `keys/acme.secret`). A
+    // name given as one of the two files still names that pair.
+    let name = match name.extension().and_then(|e| e.to_str()) {
+        Some("secret" | "pub") => name.with_extension(""),
+        _ => name.to_path_buf(),
+    };
+    let Some(file_name) = name.file_name() else {
+        bail!("{}: give the key a name, as in keys/root", name.display());
+    };
+    let key_file = |suffix: &str| {
+        let mut file = file_name.to_owned();
+        file.push(suffix);
+        name.with_file_name(file)
+    };
+    let secret_path = key_file(".secret");
+    let public_path = key_file(".pub");
     for path in [&secret_path, &public_path] {
         if path.exists() {
             bail!("{} exists; keys are never overwritten", path.display());
@@ -86,7 +101,15 @@ pub(crate) fn certify_key(
     let root = read_secret(root)?;
     let key = read_public(key)?;
     let from = now();
-    let cert = certify(&root, &key, apps, from, from + days * 86_400);
+    // Checked: release builds wrap on overflow, which would sign a
+    // certificate that ends within hours while this reports `days`.
+    let Some(until) = days
+        .checked_mul(86_400)
+        .and_then(|seconds| from.checked_add(seconds))
+    else {
+        bail!("--days {days} ends past the latest time a certificate can hold");
+    };
+    let cert = certify(&root, &key, apps, from, until);
     write(out, cert.to_json().as_bytes())?;
     println!(
         "{}: key {} certified by root {} for {} until {} days from now",
@@ -121,6 +144,8 @@ pub(crate) struct PublishOptions<'a> {
     pub(crate) source_map: SourceMapOut,
     /// Without line tables (`nsh_js::Strip::All`).
     pub(crate) strip_debug: bool,
+    /// An extension package of the host these name (`--extension`).
+    pub(crate) extension: Option<crate::extension::HostArgs>,
 }
 
 /// `nsh publish`: a release build of the app, signed into a `.nshpkg`.
@@ -150,6 +175,36 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
     } else {
         nsh_js::Strip::Source
     };
+    if let Some(args) = &options.extension {
+        let host = crate::extension::host_of(args)?;
+        // An extension's native modules are its host's: the host app's
+        // lock and its crates' Cargo dependencies name the nshm they come
+        // from (`requires::linked`).
+        let host_dir = match &args.app {
+            Some(dir) => Some(nsh_bundler::app_dir::app_dir_of(&crate::entry::resolve(
+                dir,
+            )?)),
+            None => None,
+        };
+        let app = App {
+            id: id.clone(),
+            name,
+            version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
+            build: build_number.into(),
+        };
+        let (mut contents, summary) =
+            crate::extension::contents(&entry, app, host, host_dir.as_deref(), config, strip)?;
+        crate::ui::done(format!("built {} {summary}", crate::ui::path(&entry)));
+        let separate_map = match options.source_map {
+            SourceMapOut::Package => None,
+            SourceMapOut::File => contents.source_map.take(),
+            SourceMapOut::Omit => {
+                contents.source_map = None;
+                None
+            }
+        };
+        return write_package(&contents, &key, &cert, options.out, separate_map);
+    }
     let mut built =
         crate::build::compile_release(&entry, strip, config).map_err(|e| e.into_error(&entry))?;
     crate::ui::done(format!(
@@ -157,6 +212,10 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         crate::ui::path(&entry),
         built.summary("")
     ));
+    let linked = crate::requires::linked(&nsh_bundler::app_dir::app_dir_of(&entry))?;
+    let needs = crate::requires::needs(built.native_use.as_ref(), &linked);
+    needs.warn();
+    crate::nshm_api::check_requires(built.native_use.as_ref(), &linked, &needs.requires)?;
     let mut assets = Vec::with_capacity(built.assets.len());
     for asset in &built.assets {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
@@ -170,24 +229,47 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
             None
         }
     };
-    let contents = Contents {
-        app: App {
-            id: id.clone(),
-            name,
-            version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
-            build: build_number.into(),
-        },
-        capabilities: built.capabilities.as_ref().map(|c| c.to_json()),
-        source: built.code,
-        bytecode: Some((built.bytecode, nsh_js::BYTECODE_VERSION.to_owned())),
-        source_map: built.source_map,
-        assets,
-        min_runtime: config.min_runtime.clone(),
+    let app = App {
+        id: id.clone(),
+        name,
+        version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
+        build: build_number.into(),
     };
-    let bytes = build(&contents, &key, &cert)?;
-    let out = options
-        .out
-        .unwrap_or_else(|| default_out(&id, build_number));
+    let mut contents =
+        Contents::new(app, built.code).bytecode(built.bytecode, nsh_js::BYTECODE_VERSION);
+    if let Some(capabilities) = &built.capabilities {
+        contents = contents.capabilities(capabilities.to_json());
+    }
+    if let Some(source_map) = built.source_map {
+        contents = contents.source_map(source_map);
+    }
+    for (path, bytes) in assets {
+        contents = contents.asset(path, bytes);
+    }
+    if let Some(min_runtime) = &config.min_runtime {
+        contents = contents.min_runtime(min_runtime);
+    }
+    for (name, requirement) in needs.requires {
+        contents = contents.require(name, requirement);
+    }
+    for part in needs.parts {
+        contents = contents.part(part);
+    }
+    write_package(&contents, &key, &cert, options.out, separate_map)
+}
+
+/// Signs `contents` into a package at `out` (default: [`default_out`]),
+/// with the source map `separate_map` next to it.
+fn write_package(
+    contents: &Contents,
+    key: &SecretKey,
+    cert: &Certificate,
+    out: Option<PathBuf>,
+    separate_map: Option<String>,
+) -> anyhow::Result<()> {
+    let bytes = build(contents, key, cert)?;
+    let (id, build_number) = (&contents.app.id, contents.app.build);
+    let out = out.unwrap_or_else(|| default_out(id, build_number));
     write(&out, &bytes)?;
     if let Some(map) = &separate_map {
         let path = map_path(&out);
@@ -199,9 +281,14 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         ));
     }
     println!(
-        "{}: {} {} (build {}), {} assets, {} KB, signed by {}, for runtime {} or newer",
+        "{}: {}{} {} (build {}), {} assets, {} KB, signed by {}, for runtime {} or newer",
         out.display(),
         id,
+        contents
+            .extension
+            .as_ref()
+            .map(extension_text)
+            .unwrap_or_default(),
         contents.app.version,
         build_number,
         contents.assets.len(),
@@ -212,7 +299,27 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
             .as_deref()
             .unwrap_or(nsh_package::RUNTIME_VERSION)
     );
+    println!(
+        "  needs {}",
+        crate::requires::text(
+            contents
+                .min_runtime
+                .as_deref()
+                .unwrap_or(nsh_package::RUNTIME_VERSION),
+            &contents.requires,
+            &contents.parts
+        )
+    );
     Ok(())
+}
+
+/// How `nsh publish` and `nsh verify` name a package's extension field, after
+/// its id: ` (an extension of <host>, API <api>)`.
+fn extension_text(extension: &nsh_package::Extension) -> String {
+    format!(
+        " (an extension of {}, API {})",
+        extension.host, extension.api
+    )
 }
 
 /// Whether `nsh publish` was given a package to sign again, not an app.
@@ -303,8 +410,9 @@ pub(crate) fn verify(
         let header = verify_signature(&bytes)?;
         let app = header.app();
         println!(
-            "signature valid: {} {} (build {}), for runtime {} or newer; the certificate was not checked (pass --root)",
+            "signature valid: {}{} {} (build {}), for runtime {} or newer; the certificate was not checked (pass --root)",
             app.id,
+            header.extension().map(extension_text).unwrap_or_default(),
             app.version,
             app.build,
             header.min_runtime()
@@ -323,8 +431,13 @@ pub(crate) fn verify(
     }
     let verified = store.verify(&bytes, nsh_js::BYTECODE_VERSION)?;
     println!(
-        "valid: {} {} (build {}), release key {}, sha256 {}, {} assets, bytecode {}",
+        "valid: {}{} {} (build {}), release key {}, sha256 {}, {} assets, bytecode {}",
         verified.app.id,
+        verified
+            .extension
+            .as_ref()
+            .map(extension_text)
+            .unwrap_or_default(),
         verified.app.version,
         verified.app.build,
         verified.key_id,
@@ -360,6 +473,10 @@ pub(crate) fn revoke_list(
                 &fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
             )?;
             let (sequence, keys, packages) = list.contents()?;
+            // A list signed before ids were checked may hold key ids in
+            // capitals, which revoke nothing: carry them over in the case
+            // devices compare.
+            let keys = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
             (keys, packages, Some(sequence))
         }
         None => (Vec::new(), Vec::new(), None),
@@ -372,8 +489,22 @@ pub(crate) fn revoke_list(
             "give --sequence (higher than any list published before) or --extend the last list"
         ),
     };
-    all_keys.extend(keys.iter().cloned());
-    all_packages.extend(packages.iter().cloned());
+    for key in keys {
+        all_keys.push(revoked_id(
+            key,
+            16,
+            "--key",
+            "a release key id, as `nsh keygen` prints it",
+        )?);
+    }
+    for package in packages {
+        all_packages.push(revoked_id(
+            package,
+            64,
+            "--package",
+            "a package SHA-256, as `nsh verify` prints it",
+        )?);
+    }
     let list = revoke(&root, sequence, &all_keys, &all_packages);
     write(out, list.to_json().as_bytes())?;
     let (_, keys, packages) = list.contents()?;
@@ -384,6 +515,16 @@ pub(crate) fn revoke_list(
         packages.len()
     );
     Ok(())
+}
+
+/// A key id or package hash for a revocation list, in the lower-case hex
+/// that devices compare it with: anything else would be signed into a list
+/// that revokes nothing.
+fn revoked_id(value: &str, digits: usize, flag: &str, expected: &str) -> anyhow::Result<String> {
+    if value.len() != digits || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{flag} {value}: expected {expected} ({digits} hex digits)");
+    }
+    Ok(value.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -407,6 +548,42 @@ mod tests {
         (root, key)
     }
 
+    /// The key files are the whole name plus `.secret` / `.pub`, dots in
+    /// the name included; a name given with one of those suffixes keeps
+    /// naming the same pair.
+    #[test]
+    fn keygen_names_the_files_after_the_whole_name() {
+        let dir = std::env::temp_dir().join(format!("nsh-keygen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        keygen(&dir.join("acme.ci")).unwrap();
+        keygen(&dir.join("acme.root")).unwrap();
+        keygen(&dir.join("release.pub")).unwrap();
+        keygen(&dir.join("ci.secret")).unwrap();
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "acme.ci.pub",
+                "acme.ci.secret",
+                "acme.root.pub",
+                "acme.root.secret",
+                "ci.pub",
+                "ci.secret",
+                "release.pub",
+                "release.secret"
+            ]
+        );
+        assert!(keygen(&dir.join("acme.ci")).is_err());
+        assert!(keygen(&dir.join("..")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resign_writes_the_package_signed_by_the_new_key() {
         let dir = std::env::temp_dir().join(format!("nsh-resign-{}", std::process::id()));
@@ -416,20 +593,13 @@ mod tests {
         let (platform_root, platform) = release_key(&dir, "platform");
         let ci_cert =
             Certificate::from_json(&fs::read_to_string(dir.join("ci.cert")).unwrap()).unwrap();
-        let contents = Contents {
-            app: App {
-                id: "com.example.demo".into(),
-                name: "Demo".into(),
-                version: "1.2.0".into(),
-                build: 7,
-            },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: None,
+        let app = App {
+            id: "com.example.demo".into(),
+            name: "Demo".into(),
+            version: "1.2.0".into(),
+            build: 7,
         };
+        let contents = Contents::new(app, "1");
         let input = dir.join("in.nshpkg");
         write(&input, &build(&contents, &ci, &ci_cert).unwrap()).unwrap();
         let out = dir.join("out/signed.nshpkg");
@@ -447,6 +617,103 @@ mod tests {
         let package = store.verify(&fs::read(&out).unwrap(), "v").unwrap();
         assert_eq!(package.key_id, platform.public().id());
         assert_eq!(package.app.build, 7);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A key id typed in capitals revokes the key, and an entry that can
+    /// match no key or package is refused instead of signed.
+    #[test]
+    fn revoke_takes_ids_in_any_case_and_refuses_what_matches_nothing() {
+        let dir = std::env::temp_dir().join(format!("nsh-revoke-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (root, key) = release_key(&dir, "release");
+        write(&dir.join("root.secret"), root.to_base64().as_bytes()).unwrap();
+        let cert =
+            Certificate::from_json(&fs::read_to_string(dir.join("release.cert")).unwrap()).unwrap();
+        let app = App {
+            id: "com.example.demo".into(),
+            name: "Demo".into(),
+            version: "1.0.0".into(),
+            build: 1,
+        };
+        let contents = Contents::new(app, "1");
+        let package = build(&contents, &key, &cert).unwrap();
+        let list = dir.join("revoked.json");
+        let sign_list = |keys: &[String], packages: &[String]| {
+            revoke_list(
+                &dir.join("root.secret"),
+                None,
+                Some(1),
+                keys,
+                packages,
+                &list,
+            )
+        };
+
+        let revoked = |keys: &[String], packages: &[String]| {
+            sign_list(keys, packages).unwrap();
+            let mut store = TrustStore::new();
+            store.add_root(root.public());
+            store
+                .update_revocations(
+                    Revocations::from_json(&fs::read_to_string(&list).unwrap()).unwrap(),
+                )
+                .unwrap();
+            matches!(
+                store.verify(&package, "v"),
+                Err(nsh_package::Error::Revoked(_))
+            )
+        };
+        let mut store = TrustStore::new();
+        store.add_root(root.public());
+        let sha256 = store.verify(&package, "v").unwrap().sha256;
+
+        assert!(revoked(&[key.public().id().to_ascii_uppercase()], &[]));
+        assert!(revoked(&[], &[sha256.to_ascii_uppercase()]));
+
+        for (keys, packages) in [
+            (vec![dir.join("release.pub").display().to_string()], vec![]),
+            (vec![key.public().to_base64()], vec![]),
+            (vec![], vec![format!("sha256:{}", "a".repeat(64))]),
+            (vec![], vec!["a".repeat(63)]),
+        ] {
+            assert!(
+                sign_list(&keys, &packages).is_err(),
+                "{keys:?} {packages:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A number of days whose end does not fit in a timestamp is refused,
+    /// not wrapped into a certificate that ends within hours.
+    #[test]
+    fn certify_refuses_days_past_the_end_of_time() {
+        let dir = std::env::temp_dir().join(format!("nsh-certify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = SecretKey::generate().unwrap();
+        let key = SecretKey::generate().unwrap();
+        write(&dir.join("root.secret"), root.to_base64().as_bytes()).unwrap();
+        write(&dir.join("key.pub"), key.public().to_base64().as_bytes()).unwrap();
+        let out = dir.join("key.cert");
+        let apps = ["*".to_owned()];
+        let certify = |days| {
+            certify_key(
+                &dir.join("root.secret"),
+                &dir.join("key.pub"),
+                &apps,
+                days,
+                &out,
+            )
+        };
+
+        assert!(certify(u64::MAX / 86_400 + 1).is_err());
+        assert!(certify(u64::MAX / 86_400).is_err());
+        assert!(!out.exists());
+        certify(365).unwrap();
+        assert!(out.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

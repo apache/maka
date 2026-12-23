@@ -56,13 +56,14 @@ scroll().flex_1().child(
 | `decelerationRate` | `.deceleration(rate)` | `"normal" \| "fast" \| number` | 平台默认 | 惯性滑动减速的快慢：每毫秒保留的速度比例（`normal` 为 0.998，`fast` 为 0.99）。 |
 | `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 内容四周的留白。 |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动指示条与视图各边保持的距离，用来避开浮在视图上的栏；内容仍从这些栏下面滚过。 |
+| `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | 在还有更多内容的边缘，让内容在这段距离内渐隐（`start`：上或左，`end`：下或右）；滚动指示条不受影响。 |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | 初始位置。 |
 | `contentStyle` | 内容视图自身的样式 | `ViewStyle` | | 包住子元素、随它们一起滚动的视图的样式；`flexGrow: 1` 让它至少和视口一样高（居中的空状态）。 |
 | `contentClass` | 内容视图自身的样式 | `string` | | 同上，写成类名，例如 `"grow justify-center p-4"`。 |
 | `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动时是否收起键盘。 |
 | `keyboardShouldPersistTaps` | `.keyboard_taps(KeyboardTaps::Handled)` | `"never" \| "always" \| "handled" \| boolean` | `"never"` | 点击是否收起键盘：`never`（点击只收起键盘）、`always`（键盘保持）、`handled`（点击被某个元素处理时键盘保持）。 |
 | `scrollValue` | `.scroll_value(&value)` | `AnimatedValue` | | 接收滚动偏移量（主轴方向）的动画值，用于随滚动变化的动画。 |
-| `scrollEventThrottle` | `.event_throttle(ms)` | `number` | | 两次 `onScroll` 事件之间的最小毫秒数（无论如何每帧最多一次）。 |
+| `scrollEventThrottle` | `.event_throttle(ms)` | `number` | | 同一滚动阶段内两次 `onScroll` 之间的最小毫秒数。派发已监听的拖动、惯性或滚动结束事件前，先派发该视图积累的位移。 |
 
 ### 下拉刷新
 
@@ -143,7 +144,7 @@ scroll()
 
 | 事件 | Rust | 载荷 | 触发时机 |
 |---|---|---|---|
-| `onScroll` | `.on_scroll` | `ScrollEvent` | 偏移量变化（每帧最多一次，且不比 `scrollEventThrottle` 更频繁）。 |
+| `onScroll` | `.on_scroll` | `ScrollEvent` | 偏移量变化（同一滚动阶段内按 `scrollEventThrottle` 合并）。 |
 | `onScrollDragStart` / `onScrollDragEnd` | `.on_scroll_drag_start` / `.on_scroll_drag_end` | `{ offset }`（`Point<Points>`） | 用户开始 / 停止拖动。 |
 | `onMomentumStart` / `onMomentumEnd` | `.on_momentum_start` / `.on_momentum_end` | `{ offset }` | 拖动后的惯性滑动开始 / 停止。被新一次拖动打断的滑动同样以 `onMomentumEnd` 结束。 |
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | 滚动停了下来。 |
@@ -158,7 +159,7 @@ scroll()
 
 | 方法 | Rust | 说明 |
 |---|---|---|
-| `scrollTo({ x?, y?, animated? })` | `scroll_to(point(x, y), animated)` | 滚动到某个偏移量。 |
+| `scrollTo({ x?, y?, animated? })` | `scroll_to(point(x, y), animated)` | 滚动到某个偏移量。带动画的命令会让启用了吸附的滚动视图先经过中间位置，再恢复吸附。 |
 | `zoomTo({ scale, x?, y?, animated? })` | `zoom_to(scale, Some(point(x, y)), animated)` | 缩放到 `scale`（限制在上下限内），使内容中的点（`x`、`y`，未缩放时的点坐标）位于视口中央，未给出时围绕中央缩放。例如双击放大被点击的位置。 |
 
 ```tsx tabs
@@ -188,4 +189,5 @@ scroller.scroll_to(point(px(0.0), px(0.0)), true);
 - Android 用 NSH 自己的滚动视图实现缩放，围绕内容左上角缩放并支持双向滚动。双指间距超过 Android 的最小距离（约 27 mm）后才开始捏合。
 - 在 Mac Catalyst（Mac 界面风格）上，NSH 自行检测下拉并显示加载指示器。
 - `scrollbarInset`：iOS 会在底部再加上键盘占的高度，和内容的留白一样。触屏浏览器只在指示条滚动的方向上让开，不能自定义滚动条样式的浏览器（Firefox）忽略它。Android 上各边都是 0 时，指示条照旧留在 `contentInset` 以内；设了任意一边，就和其他平台一样只按 `scrollbarInset` 走。
+- `fadingEdgeLength` 只淡内容：平台的滚动指示条、NSH 自己画的滚动条和内置 `scrollbar` 都保持完整，应用在视图上设的 `maskImage` 仍作用于整个视图。GPUI 没有透明度遮罩，渐隐按每端最多十级分步绘制，显示渐隐时有额外的绘制开销，滚动视图旋转或斜切时不绘制；不支持 CSS mask 的浏览器显示不渐隐的内容。
 - iOS 在缩放结束后会按缩放后的分辨率重绘文本和画布。

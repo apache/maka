@@ -45,6 +45,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod bridge;
 mod cells;
 mod cleanup;
 mod compaction;
@@ -875,10 +876,7 @@ impl Engine {
             }
             let retiring = cancellation.is_cancelled() && view.terminal.is_none();
             let complete_at_budget = !retiring && self.complete_at_budget(&view, now).await?;
-            let fenced = view.stopped
-                || view.cancelled_by_risk
-                || view.spec.budget.deadline.is_some_and(|at| now >= at)
-                || reconcile::budget_exhausted(&view);
+            let fenced = reconcile::interruption_fenced(&view, now);
             if ((fenced && !complete_at_budget) || retiring) && !cancellation_sent {
                 live.cells_observed.clear();
                 ports.cancel_live(run);
@@ -994,7 +992,7 @@ impl Engine {
                         recovery_cancelled = true;
                     }
                     if work.is_empty() || live.only_cleanup(&view) {
-                        Action::Terminate(Terminal::Failed)
+                        reconcile::after_recovery_failure(&view, &live, fenced)
                     } else {
                         Action::Idle
                     }
@@ -1229,8 +1227,11 @@ impl Engine {
                         }
                     }
                     Action::AcceptCellFinal(cell) => {
-                        self.accept_cell_final(&claim, &view, cell, ports.now())
-                            .await?;
+                        let at = ports.now();
+                        if reconcile::interruption_fenced(&view, at) {
+                            return Ok(true);
+                        }
+                        self.accept_cell_final(&claim, &view, cell, at).await?;
                     }
                     Action::ReportCellInterruption(cell) => {
                         self.report_cell_interruption(&claim, &view, cell, ports.now())
@@ -1578,7 +1579,8 @@ impl Engine {
                         let provider_due = match &view.attempts[&attempt].recovery {
                             Some(
                                 AttemptRecovery::FrozenRetrySafe { not_before }
-                                | AttemptRecovery::ContinueFromHistory { not_before },
+                                | AttemptRecovery::ContinueFromHistory { not_before }
+                                | AttemptRecovery::ProjectPrefixSafe { not_before, .. },
                             ) => *not_before,
                             _ => None,
                         };
@@ -1591,13 +1593,16 @@ impl Engine {
                                 attempt,
                                 phase,
                                 due_at,
-                                diagnostic: if matches!(
-                                    view.attempts[&attempt].recovery,
-                                    Some(AttemptRecovery::ContinueFromHistory { .. })
-                                ) {
-                                    "continue from recorded history after provider interruption"
-                                } else {
-                                    "adapter proved frozen retry safe with no semantic progress"
+                                diagnostic: match view.attempts[&attempt].recovery {
+                                    Some(AttemptRecovery::ContinueFromHistory { .. }) => {
+                                        "continue from recorded history after provider interruption"
+                                    }
+                                    Some(AttemptRecovery::ProjectPrefixSafe { .. }) => {
+                                        "continue from retained prefix after provider interruption"
+                                    }
+                                    _ => {
+                                        "adapter proved frozen retry safe with no semantic progress"
+                                    }
                                 }
                                 .into(),
                             }],
@@ -1688,6 +1693,15 @@ impl Engine {
                         }
                     }
                     Action::Terminate(terminal) => {
+                        if view.external.is_some()
+                            && let Some(activation) = ports.external_activation()
+                            && self
+                                .interrupt_lost_bridge(&claim, &view, activation, now)
+                                .await?
+                                .is_some()
+                        {
+                            return Ok(true);
+                        }
                         let diagnostic = view
                             .external
                             .as_ref()
@@ -2705,7 +2719,7 @@ impl Engine {
                 live.work.remove(&WorkKey::Dispatch(key.clone()));
                 match result {
                     Ok(DispatchOutcome::Original(reply)) => {
-                        let classified_error = ports.classify_recovered_operation(&reply);
+                        let recovered = ports.classify_recovered_operation(&reply);
                         let (recorded, content) =
                             maka_agent_state::operation::prepare_reply(reply).await?;
                         let existing = view.tools.get(&tool_key(&key));
@@ -2720,11 +2734,11 @@ impl Engine {
                             },
                         ];
                         let mut blobs: Vec<ContentBlob> = content.into_iter().collect();
-                        if let Some(is_error) = classified_error
+                        if let Some((is_error, projection)) = recovered
                             && existing.is_none_or(|tool| tool.host_returned.is_none())
                         {
                             let blob = maka_agent_state::operation::recovered_host_return(
-                                &recorded, is_error,
+                                &recorded, is_error, projection,
                             )?;
                             facts.push(Fact::HostToolResultRecorded {
                                 tool: key.clone(),
@@ -2811,7 +2825,7 @@ impl Engine {
                 };
                 match result {
                     Ok(reply) => {
-                        let classified_error = ports.classify_recovered_operation(&reply);
+                        let recovered = ports.classify_recovered_operation(&reply);
                         let (recorded, content) =
                             maka_agent_state::operation::prepare_reply(reply).await?;
                         let existing = view.tools.get(&tool_key(&key));
@@ -2819,14 +2833,14 @@ impl Engine {
                             tool.original.as_ref() == Some(&recorded.reference)
                                 && tool.receipt.as_ref() == Some(&recorded.receipt)
                         });
-                        let host_result = match classified_error {
-                            Some(is_error)
+                        let host_result = match recovered {
+                            Some((is_error, projection))
                                 if existing.is_none_or(|tool| tool.host_returned.is_none()) =>
                             {
                                 Some((
                                     is_error,
                                     maka_agent_state::operation::recovered_host_return(
-                                        &recorded, is_error,
+                                        &recorded, is_error, projection,
                                     )?,
                                 ))
                             }

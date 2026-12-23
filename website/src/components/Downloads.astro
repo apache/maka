@@ -17,9 +17,9 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import Site from '../layouts/Site.astro';
-import { links, localized } from '../copy/links';
+import { links } from '../copy/links';
 import type { Copy } from '../copy/types';
+import Site from '../layouts/Site.astro';
 
 interface Props {
   copy: Copy;
@@ -27,31 +27,26 @@ interface Props {
 
 const { copy } = Astro.props;
 const d = copy.downloads;
-const l = copy.locale;
 
-// The latest IPMC-approved release, as moved to dist/release. Archive naming
-// follows scripts/asf-source-release.mjs.
-const version = '0.3.0';
-const released = '2026-12-11';
-const archive = `apache-maka-${version}-incubating-src.tar.gz`;
-const dir = `${version}-incubating/`;
+// Update these two values after the PPMC release vote passes and artifacts are published.
+const version = '0.3.0-incubating';
+const released = '2026-12-13';
+const dir = `${version}/`;
+const archive = `apache-maka-${version}-src.tar.gz`;
 const dist = `${links.dist}${dir}`;
-const steps = {
-  keys: [`curl -O ${links.dist}KEYS`, 'gpg --import KEYS'],
-  signature: [
-    `curl -O ${dist}${archive}`,
-    `curl -O ${dist}${archive}.asc`,
-    `gpg --verify ${archive}.asc ${archive}`,
-  ],
-  checksum: [`curl -O ${dist}${archive}.sha512`, `shasum -a 512 -c ${archive}.sha512`],
-  clone: ['git clone https://github.com/apache/maka.git', 'cd maka'],
-  build: ['just setup', 'just run'],
+
+const verifySteps = {
+  keys: [`curl -fsSLO ${links.dist}KEYS`, 'gpg --import KEYS'],
+  signature: [`curl -fsSLO ${dist}${archive}.asc`, `gpg --verify ${archive}.asc ${archive}`],
+  checksum: [`curl -fsSLO ${dist}${archive}.sha512`, `shasum -a 512 -c ${archive}.sha512`],
 };
+
+const cliCommand = 'npm i -g @maka-agent/cli';
+
 const sections = [
   ['apache-releases', d.releases.h2],
   ['verify', d.verify.h2],
-  ['nightly', d.nightly.h2],
-  ['source', d.source.h2],
+  ['convenience', d.convenience.h2],
 ] as const;
 ---
 
@@ -63,17 +58,38 @@ const sections = [
 
       <div class="status">
         <h3>{d.status.h3}</h3>
-        <a class="row" href="#apache-releases"><b>{d.status.release.label}</b><span>{version} · {released}</span></a>
-        <a class="row" href={links.cli}><b>{d.status.nightly.label}</b><span>{d.status.nightly.value}</span><small class="warn">{d.status.nightly.note}</small></a>
-        <a class="row" href={links.repo}><b>{d.status.source.label}</b><span>{d.status.source.value}</span><small>{d.status.source.note}</small></a>
+        <a class="row" href="#apache-releases">
+          <b>{d.status.release.label}</b>
+          <span>{version} · {released}</span>
+          <small>APACHE-2.0</small>
+        </a>
+        <a class="row" href="#convenience">
+          <b>{d.status.installers.label}</b>
+          <span>{d.status.installers.value}</span>
+          <small class="warn">{d.status.installers.note}</small>
+        </a>
+        <a class="row" href="#convenience">
+          <b>{d.status.nightly.label}</b>
+          <span>{d.status.nightly.value}</span>
+          <small class="warn">{d.status.nightly.note}</small>
+        </a>
       </div>
 
       <section id="apache-releases">
+        <span class="badge-ok">{d.releases.badge}</span>
         <h2>{d.releases.h2}</h2>
         <p>{d.releases.p}</p>
-        <ul>
-          <li><a href={`${links.closer}${dir}${archive}`}>{archive}</a> (<a href={`${dist}${archive}.sha512`}>{d.releases.checksum}</a>, <a href={`${dist}${archive}.asc`}>{d.releases.signature}</a>, <a href={`${links.dist}KEYS`}>KEYS</a>)</li>
-        </ul>
+        <div class="release-box">
+          <div class="release-main">
+            <b>{archive}</b>
+            <div class="release-links">
+              <a class="btn primary sm" href={`${links.closer}${dir}${archive}`}>{archive}</a>
+              <a href={`${dist}${archive}.sha512`}>{d.releases.checksum}</a>
+              <a href={`${dist}${archive}.asc`}>{d.releases.signature}</a>
+              <a href={`${links.dist}KEYS`}>KEYS</a>
+            </div>
+          </div>
+        </div>
         <p>{d.releases.archiveNote} <a href={links.archive}>{links.archive}</a></p>
       </section>
 
@@ -85,32 +101,67 @@ const sections = [
         {(['keys', 'signature', 'checksum'] as const).map((step) => (
           <>
             <b class="step">{d.verify[step]}</b>
-            <div class="code"><pre><code>{steps[step].join('\n')}</code></pre><button class="copy" type="button" aria-label={`${d.copy}: ${d.verify[step]}`} data-label={d.verify[step]} data-copy={d.copy} data-copied={d.copied}>{d.copy}</button></div>
+            <div class="code">
+              <pre><code>{verifySteps[step].join('\n')}</code></pre>
+              <button
+                class="copy"
+                type="button"
+                aria-label={`${d.copy}: ${d.verify[step]}`}
+                data-label={d.verify[step]}
+                data-copy={d.copy}
+                data-copied={d.copied}
+              >{d.copy}</button>
+            </div>
           </>
         ))}
       </section>
 
       <hr class="div" />
 
-      <section id="nightly">
-        <h2>{d.nightly.h2}</h2>
-        <span class="note">{d.nightly.note}</span>
-        <p>{d.nightly.p} {d.nightly.windows}</p>
-        <a class="btn primary" href={links.cli}>{copy.hero.nightly} <span class="arr">→</span></a>
-      </section>
+      <section id="convenience">
+        <span class="note">{d.convenience.note}</span>
+        <h2>{d.convenience.h2}</h2>
+        <p>{d.convenience.p}</p>
 
-      <hr class="div" />
+        <div class="dl-grid">
+          <div class="dl-card">
+            <h3>{d.convenience.macos.title}</h3>
+            <p>{d.convenience.macos.detail}</p>
+            <a class="btn secondary sm" href={links.dmgMacArm64}>{d.convenience.macos.action}</a>
+          </div>
+          <div class="dl-card">
+            <h3>{d.convenience.windows.title}</h3>
+            <p>{d.convenience.windows.detail}</p>
+            <a class="btn secondary sm" href={links.exeWinX64}>{d.convenience.windows.action}</a>
+          </div>
+          <div class="dl-card">
+            <h3>{d.convenience.linux.title}</h3>
+            <p>{d.convenience.linux.detail}</p>
+            <div class="dl-actions">
+              <a class="btn secondary sm" href={links.tarLinuxX64}>{d.convenience.linux.x64}</a>
+              <a class="btn secondary sm" href={links.tarLinuxArm64}>{d.convenience.linux.arm64}</a>
+            </div>
+          </div>
+          <div class="dl-card">
+            <h3>{d.convenience.nightly.title}</h3>
+            <p>{d.convenience.nightly.detail}</p>
+            <a class="btn secondary sm" href={links.nightlyRelease}>{d.convenience.nightly.action} <span aria-hidden="true">→</span></a>
+          </div>
+        </div>
 
-      <section id="source">
-        <h2>{d.source.h2}</h2>
-        <ul>{d.source.prerequisites.map((item) => <li>{item}</li>)}</ul>
-        {(['clone', 'build'] as const).map((step) => (
-          <>
-            <b class="step">{d.source[step]}</b>
-            <div class="code"><pre><code>{steps[step].join('\n')}</code></pre><button class="copy" type="button" aria-label={`${d.copy}: ${d.source[step]}`} data-label={d.source[step]} data-copy={d.copy} data-copied={d.copied}>{d.copy}</button></div>
-          </>
-        ))}
-        <p><a href={localized.contributing[l]}>{d.source.after}</a></p>
+        <b class="step">{d.convenience.cli.title}</b>
+        <p>{d.convenience.cli.detail}</p>
+        <div class="code">
+          <pre><code>{cliCommand}</code></pre>
+          <button
+            class="copy"
+            type="button"
+            aria-label={`${d.copy}: ${d.convenience.cli.commandLabel}`}
+            data-label={d.convenience.cli.commandLabel}
+            data-copy={d.copy}
+            data-copied={d.copied}
+          >{d.copy}</button>
+        </div>
       </section>
     </main>
 
@@ -124,11 +175,10 @@ const sections = [
     // Copy buttons and the outline's current-section marker.
     (() => {
       for (const button of document.querySelectorAll('.copy')) {
-        // Each button is named after its step, so five of them stay distinguishable to a screen reader.
         let feedbackTimer = null;
-        const show = (text) => {
-          button.textContent = text;
-          button.setAttribute('aria-label', `${text}: ${button.dataset.label}`);
+        const show = (label) => {
+          button.textContent = label;
+          button.setAttribute('aria-label', `${label}: ${button.dataset.label}`);
         };
         button.addEventListener('click', async () => {
           const code = button.parentElement?.querySelector('code')?.textContent ?? '';

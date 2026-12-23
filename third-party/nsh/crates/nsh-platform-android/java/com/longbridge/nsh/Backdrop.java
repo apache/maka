@@ -45,17 +45,24 @@ import android.view.ViewTreeObserver;
  * the backdrop holds any of those ({@link #needsRenderNodes}), it is recorded
  * into the node directly, as it is every frame. So is a backdrop whatever is
  * behind it changes on frame after frame (an animation under it) when drawing
- * that in software is costly ({@link #COSTLY}, a canvas of hundreds of shapes
+ * that in software is costly ({@link #costly}, a canvas of hundreds of shapes
  * under the blur): a picture would draw all of it again on each frame, while
  * the node only refers to the display lists the views already recorded, and
- * the layer is blurred again anyway. Cheap content (rows of text scrolling
- * under the blur) stays in pictures, which hold only what is in the blur's
- * reach, where the node would make the RenderThread walk every view of the
- * siblings it refers to, for each backdrop. Once nothing behind it changed
+ * the layer is blurred again anyway. Content that is cheap for the views it
+ * has (rows of text or cards scrolling under the blur) stays in pictures,
+ * which hold only what is in the blur's reach, where the node would make the
+ * RenderThread walk every view of the siblings it refers to, for each
+ * backdrop. Once nothing behind it changed
  * for a frame, it is recorded into a picture again, which lets go of those
  * references; while it keeps changing, every {@link #RETRY}th frame tries a
  * picture again, its cost having maybe been a first frame's (classes loaded,
  * code compiled) or what is behind having become cheaper to draw.
+ *
+ * A modal's content is in a dialog window of its own, whose tree holds
+ * nothing of the app under it: a backdrop that reaches that window's root
+ * draws first what shows under the window ({@link #under}: the app's view and
+ * the windows of the dialogs shown under it), always through a picture, and
+ * an invalidation in one of those windows makes it record again.
  */
 @TargetApi(31)
 final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
@@ -81,6 +88,13 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private java.util.Set<WebBox> webViews = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private java.util.Set<WebBox> sampledWebViews = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     /**
+     * What the last recording drew under the view's window, bottom to top:
+     * in a modal's dialog window, when nothing in it hides them, the app's
+     * view and the windows of the dialogs under it ({@link ModalHost#under}).
+     * Empty elsewhere.
+     */
+    private java.util.List<View> under = java.util.Collections.emptyList();
+    /**
      * Whether something that may show in the backdrop changed since it was
      * recorded. Only a recording that starts inside a box ({@link #observed})
      * can rely on it: invalidations above the outermost box reach no box.
@@ -104,8 +118,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private boolean wasStale;
     /** How long drawing the last picture took, in nanoseconds. */
     private long pictureNanos;
-    /** A picture slower than this to draw is not drawn again on every frame ({@link #onPreDraw}). */
+    /** How many views the last picture drew from, in its reach or not: what the node would refer to instead. */
+    private int pictureViews;
+    /** Views counted by {@link #softwareCannotDraw} since {@link #needsRenderNodes} began. */
+    private int views;
+    /** A picture slower than this to draw may not be drawn again on every frame ({@link #costly}). */
     private static final long COSTLY = 1_000_000;
+    /** What the RenderThread takes to walk one view a node refers to, at the least (ns); several times that under other blurs. */
+    private static final long WALK = 20_000;
     /** Frames recorded into the node in a row because a picture was costly, and how many before one is tried again. */
     private int costlyFrames;
     private static final int RETRY = 30;
@@ -137,6 +157,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         view.getViewTreeObserver().removeOnPreDrawListener(this);
         node.discardDisplayList();
         releaseWebViews();
+        under = java.util.Collections.emptyList();
     }
 
     @Override
@@ -154,6 +175,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         window = null;
         node.discardDisplayList();
         releaseWebViews();
+        under = java.util.Collections.emptyList();
     }
 
     /**
@@ -163,7 +185,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * what a box draws inside its bounds ({@link Box#invalidateInside}) marks
      * only the backdrops over those bounds; any other (a move, a new child, a
      * background, a scroll) may show anywhere and marks every backdrop but
-     * those it lies in, whose recordings never hold what is in them.
+     * those it lies in, whose recordings never hold what is in them. A
+     * backdrop in a dialog whose recording holds this window ({@link #under})
+     * records again too, its view invalidated: nothing else draws the dialog
+     * again for a change in another window.
      */
     static void changed(View outer, View target) {
         if (attached.isEmpty()) return;
@@ -172,9 +197,33 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         View window = outer.getRootView();
         for (int i = 0; i < attached.size(); i++) {
             Backdrop backdrop = attached.get(i);
-            if (backdrop.stale || backdrop.window != window || target != backdrop.view && within(target, backdrop.view, outer)) continue;
+            if (backdrop.stale) continue;
+            if (backdrop.window != window) {
+                if (backdrop.drawsUnder(window)) {
+                    backdrop.stale = true;
+                    backdrop.view.invalidate();
+                }
+                continue;
+            }
+            if (target != backdrop.view && within(target, backdrop.view, outer)) continue;
             if (!bounded || android.graphics.Rect.intersects(changedRect, backdrop.recorded)) backdrop.stale = true;
         }
+    }
+
+    /** Whether the last recording drew `window` (a root view) under the view's window. */
+    private boolean drawsUnder(View window) {
+        for (int i = 0; i < under.size(); i++) {
+            if (under.get(i).getRootView() == window) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether any view blurs its backdrop. A blur draws what is behind it from beyond its bounds and on the
+     * RenderThread, so a change inside a box's bounds may show anywhere over the blur ({@link BackdropWatch}).
+     */
+    static boolean any() {
+        return !attached.isEmpty();
     }
 
     /** Whether `view` is a descendant of `group`, both under `outer`. */
@@ -214,10 +263,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         view.getLocationInWindow(at);
         root.getLocationInWindow(rootAt);
         int from = coveredFrom(chain);
+        under = from == 0 ? ModalHost.under(chain) : java.util.Collections.emptyList();
         // Nothing that shows in the backdrop changed since it was recorded, which only boxes can tell.
         View start = chain.get(from);
         boolean observed = from > 0 && start instanceof Box && chain.get(from - 1) instanceof Box;
-        boolean animating = stale && wasStale && pictureNanos > COSTLY && costlyFrames < RETRY;
+        boolean animating = stale && wasStale && costly() && costlyFrames < RETRY;
         costlyFrames = animating ? costlyFrames + 1 : 0;
         wasStale = stale;
         if (pictured && observed && this.observed && !stale && node.hasDisplayList() && start == recordedFrom
@@ -244,6 +294,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             record(picture.beginRecording(sw, sh), chain, from, sw, sh, w, h, null);
             picture.endRecording();
             pictureNanos = System.nanoTime() - started;
+            pictureViews = views;
             RecordingCanvas canvas = node.beginRecording(sw, sh);
             canvas.drawPicture(picture);
             node.endRecording();
@@ -275,6 +326,17 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     }
 
     /**
+     * Whether drawing the last picture took longer than the node would take
+     * instead: what it costs the RenderThread to walk the views behind, again
+     * for every backdrop and every frame. A canvas of hundreds of shapes is a
+     * single view; cards with shadows scrolling under several blurs are
+     * hundreds, and a picture of them takes a millisecond or two.
+     */
+    private boolean costly() {
+        return pictureNanos > Math.max(COSTLY, pictureViews * WALK);
+    }
+
+    /**
      * Draws what is behind the view into `canvas` (`sw` by `sh`), the window
      * moved so the view's place is at the origin. `capture`, when non-null,
      * samples the WebViews it draws (a render node's recording only).
@@ -285,10 +347,32 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         canvas.translate(rootAt[0] - at[0], rootAt[1] - at[1]);
         recording = true;
         try {
+            drawUnder(canvas, chain.get(0));
             behind(canvas, chain, 0, capture, from);
         } finally {
             recording = false;
         }
+    }
+
+    /**
+     * Draws {@link #under} into `canvas` from the top-left of `root`, the
+     * view's window. Into a picture even when the backdrop is recorded into
+     * the node: the node would otherwise refer to render nodes of another
+     * window, which that window's renderer and this one's would both prepare
+     * on every frame. A WebView, a video or a filter under the dialog is left
+     * out of its blur, as a picture leaves them out.
+     */
+    private void drawUnder(Canvas canvas, View root) {
+        if (under.isEmpty()) return;
+        View[] views = under.toArray(new View[0]);
+        if (!canvas.isHardwareAccelerated()) {
+            Pictures.drawViews(canvas, root, views);
+            return;
+        }
+        android.graphics.Picture picture = new android.graphics.Picture();
+        Pictures.drawViews(picture.beginRecording(root.getWidth(), root.getHeight()), root, views);
+        picture.endRecording();
+        canvas.drawPicture(picture);
     }
 
     /**
@@ -297,6 +381,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * recorded into the node directly.
      */
     private boolean needsRenderNodes(java.util.List<View> chain, int from) {
+        views = 0;
         for (int depth = from; depth + 1 < chain.size(); depth++) {
             ViewGroup group = (ViewGroup) chain.get(depth);
             View next = chain.get(depth + 1);
@@ -312,16 +397,22 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     /**
      * Whether drawing `v` in software (into a picture) would leave out what it
-     * shows: a WebView or a video (drawn by the RenderThread or a surface), a
-     * render effect or a layer of its own (filters, blend modes, transitions),
-     * the blur of another backdrop over this one's recorded area, or a press
-     * ripple animating there ({@link Ripple}).
+     * shows: a WebView or a video (drawn by the RenderThread or a surface), and
+     * over this one's recorded area, a render effect or a layer of its own
+     * (filters, blend modes, transitions), the blur of another backdrop, or a
+     * press ripple animating there ({@link Ripple}). A filtered view elsewhere
+     * on the screen (a blurred picture in a card the blur is not over) is
+     * drawn into the picture without its effect, where the picture's bounds
+     * cut it out: it would otherwise keep every backdrop drawn after it in
+     * recording into the node, its whole backdrop again on every frame.
      */
     private boolean softwareCannotDraw(View v) {
+        views++;
         if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
-                || v instanceof android.view.SurfaceView || Effects.layered(v)) {
+                || v instanceof android.view.SurfaceView) {
             return true;
         }
+        if (Effects.layered(v) && overlapsRecorded(v)) return true;
         if (v != view && v.getBackground() instanceof Decor && ((Decor) v.getBackground()).backdrop != null
                 && overlapsRecorded(v)) {
             return true;

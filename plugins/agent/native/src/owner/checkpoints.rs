@@ -75,7 +75,22 @@ impl Owner {
             .durable
             .quiescence_guard(self.run_owner(), id.to_owned())
             .map_err(failure)?;
-        if !quiescence.observe().await.map_err(failure)?.is_quiescent() {
+        let mut observed = quiescence.observe().await.map_err(failure)?;
+        if self
+            .repair_lost_bridge_for_quiescence(id, observed)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    stage = "history_checkpoint",
+                    %error,
+                    "History checkpoint lost-bridge repair failed"
+                );
+                "agent_history_checkpoint_unavailable".to_owned()
+            })?
+        {
+            observed = quiescence.observe().await.map_err(failure)?;
+        }
+        if !observed.is_quiescent() {
             return Err("agent_checkpoint_busy".into());
         }
         let physical = if capture_workspace {
@@ -136,7 +151,7 @@ impl Owner {
                         archived_only: false,
                         include_archived: true,
                     },
-                    needs_you_only: false,
+                    activity: maka_agent_state::session_catalog::ActivityFilter::All,
                     side: maka_agent_state::session_catalog::SideQuestions::Any,
                     exclude_incognito: false,
                     grouped_only: false,

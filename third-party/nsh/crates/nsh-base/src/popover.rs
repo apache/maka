@@ -6,7 +6,7 @@ use nsh_core::{
 };
 
 use crate::{
-    popup::{OpenChangeReason, OpenState, PopupPresence, StateLooks, lifecycle},
+    popup::{OpenChangeReason, OpenState, PopupPlatform, PopupPresence, StateLooks, lifecycle},
     roving::{bar_trigger, leave_bar, popup_bar},
 };
 
@@ -39,7 +39,10 @@ pub struct PopoverProps {
     pub close_on_escape: Prop<bool>,
     /// A press outside it closes it (default true). On phones and tablets
     /// the press only closes it (a transparent backdrop takes it); on the
-    /// desktops it goes on to what is under the pointer.
+    /// desktops it goes on to what is under the pointer, but for a
+    /// secondary click, which only closes it. Set false, a press outside
+    /// leaves it open (`onCancel` hears it) and a secondary click there
+    /// opens the menu it asks for as well.
     #[prop(default = true)]
     pub close_on_press_outside: Prop<bool>,
     /// The classes of the popup: the box its content is in, placed by the
@@ -48,6 +51,19 @@ pub struct PopoverProps {
     /// The inline style of the popup, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}`:
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}`:
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// An element rendered elsewhere to place the popup against (TS: a
     /// `ViewRef`; Rust: an [`ElementRef`]). When set, it takes precedence over
     /// the trigger's bounds; it belongs to the same root view and stays
@@ -142,6 +158,10 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
             starting_style: props.popup_starting_style,
             ending_class: props.popup_ending_class,
             ending_style: props.popup_ending_style,
+            platform: Some(PopupPlatform {
+                macos: props.popup_macos,
+                windows: props.popup_windows,
+            }),
         },
     );
     let anchor = element_ref();
@@ -229,7 +249,7 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                     .on_position(move |p: &OverlayPosition| {
                         cx.emit(PopoverEvent::Position(p.placement, p.bounds, p.available))
                     })
-                    .stays_open_on_press_outside(move || !props.close_on_press_outside.get())
+                    .pass_secondary_press(move || !props.close_on_press_outside.get())
                     .on_press_outside(move |_: &Point<Points>| {
                         // Touch screens: the backdrop took it.
                         if desktop {

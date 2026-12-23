@@ -320,6 +320,12 @@ export function Menus() {
       { id: 4, name: "Slides.key", starred: false },
     ]);
     const update = (id: number, change: (f: File) => File) => files.set(files().map((f) => (f.id === id ? change(f) : f)));
+    // On a desktop, what a right click on another row does while a row's
+    // menu is open: opens that row's menu in the same click, as a file
+    // manager's list does (`closeOnPressOutside={false}`), or only closes
+    // the open one (the default).
+    const rightClick = signal<"moves" | "closes">("moves");
+    const kept = () => !(platform.desktop && rightClick() === "moves");
     const actions = (file: () => File) => (
       <>
         <Item label="Open" icon="external-link" onSelect={() => log(`open ${file().name}`)} />
@@ -344,11 +350,19 @@ export function Menus() {
     );
     return (
       <Card icon="photos" title="On the rows of a list" subtitle={platform.desktop ? "Right click a row, its star, or its ⋯ button" : "Hold a finger on a row or its star, or press its ⋯"}>
+        <If when={platform.desktop}>
+          <Segmented
+            size="small"
+            options={[{ value: "moves", label: "Moves in one click" }, { value: "closes", label: "Closes first" }]}
+            value={rightClick()}
+            onChange={(v) => rightClick.set(v)}
+          />
+        </If>
         <If when={files().length > 0} else={<Caption label="No files left" />}>
           <View>
             <Each of={files()} key={(f) => f.id}>
               {(file, i) => (
-                <ContextMenu margin={8} {...menuPopup()} onOpenChange={changed(file().name)} trigger={
+                <ContextMenu margin={8} closeOnPressOutside={kept()} {...menuPopup()} onOpenChange={changed(file().name)} trigger={
                   <Row first={i() === 0} focusable>
                     <Icon name={kindIcon(file().name)} size={16} tint={colors.muted} />
                     {/* The star follows the name, so the kind's icon stays in its column. */}
@@ -356,7 +370,7 @@ export function Menus() {
                       <Text style={{ numberOfLines: 1, flexShrink: 1, fontSize: 14, color: colors.text }}>{file().name}</Text>
                       {/* The star has a menu of its own inside the row's: a hold on it opens this one alone. */}
                       <If when={file().starred}>
-                        <ContextMenu margin={8} {...menuPopup()} onOpenChange={changed(`${file().name} ★`)} trigger={
+                        <ContextMenu margin={8} closeOnPressOutside={kept()} {...menuPopup()} onOpenChange={changed(`${file().name} ★`)} trigger={
                           <View accessibilityLabel={`Star on ${file().name}`} hitSlop={6}>
                             <Icon name="star" size={12} tint={colors.accent} />
                           </View>
@@ -523,7 +537,7 @@ export function Menus() {
             disabled={menuOff}
             items={[
               { id: "", label: "Sort by", inline: true, singleSelection: true, items: (["Name", "Date", "Size"] as const).map((by) => ({ id: `sort:${by}`, label: by, checked: sort() === by })) },
-              { id: "share", label: "Share", icon: "square.and.arrow.up" },
+              { id: "share", label: "Share", subtitle: "AirDrop, Messages, Mail", icon: "square.and.arrow.up" },
               { id: "duplicate", label: "Duplicate", icon: "plus.square.on.square" },
               { id: "", label: "", inline: true, items: [{ id: "delete", label: "Delete", icon: "trash", destructive: true }] },
             ]}

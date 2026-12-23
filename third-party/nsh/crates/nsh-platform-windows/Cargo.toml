@@ -57,7 +57,7 @@ crypto = ["js", "nsh-engine/crypto"]
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
 websocket = ["nsh-engine/websocket"]
 # App self-updates (`nsh/updater`). Without it a check finds no update.
-updater = ["nsh-core/updater"]
+updater = ["nsh-core/updater", "nsh-engine/updater"]
 
 # SVG images (resvg). Without it an SVG is recognized and shows nothing,
 # its load failing with a message naming the feature.
@@ -90,6 +90,7 @@ image = { workspace = true, features = ["gif"] }
 rustc-hash.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+unicode-properties.workspace = true
 url.workspace = true
 skrifa.workspace = true
 crossbeam-channel.workspace = true
@@ -98,3 +99,5 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 nsh-bundler = { workspace = true, default-features = false }
+# A GPU view's renderer (`src/gpu_view.rs`'s tests).
+nsh-gpu.workspace = true

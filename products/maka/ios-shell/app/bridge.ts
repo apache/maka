@@ -29,6 +29,8 @@ import { tr } from './locale';
 export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
 
 export interface SavedHostItem {
+  pairingId?: string;
+  serverBinding?: string | null;
   rootId: string;
   hostName: string;
   platform?: HostPlatform | null;
@@ -39,7 +41,11 @@ export interface SavedHostItem {
   relays?: { url: string; quicPort: number | null }[];
 }
 
+export type DictationBasis =
+  ServiceMethods['settings']['dictationConnections']['output'][number]['basis'];
+
 export interface ActiveHostInfo {
+  dictation?: DictationBasis | null;
   rootId: string;
   hostName: string;
   epoch: string;
@@ -80,10 +86,13 @@ export type HostConnectionState =
 export interface HostStateSnapshot {
   revision: number;
   devicePeerId: string;
-  serverConfigured?: boolean;
+  server: {
+    origin: string;
+    generation: number;
+    sync: 'loading' | 'ready' | 'unavailable' | 'accessDenied';
+  } | null;
   hosts: SavedHostItem[];
   connections: Record<string, HostConnectionState>;
-  pendingPairUri?: string;
 }
 
 export interface InvalidName {
@@ -94,7 +103,10 @@ export interface InvalidName {
 
 type NameEditOutcome = { kind: 'saved'; snapshot: HostStateSnapshot } | InvalidName;
 
-export interface BootstrapSnapshot extends HostStateSnapshot {}
+export interface BootstrapSnapshot extends HostStateSnapshot {
+  liveActivityAvailable?: boolean;
+  pendingUri?: string;
+}
 
 export interface ParsedTicketInfo {
   pairingId: number;
@@ -132,6 +144,7 @@ interface SubscriptionEndedPayload {
 
 import type {
   AgentModelChoice,
+  AgentSessionPage,
   AgentGoalChange,
   AgentGoalRead,
   AgentGoalResult,
@@ -188,8 +201,39 @@ export type {
 
 /* ---- Low-level nsh/host transport ---- */
 
-export function bootstrap(): Promise<BootstrapSnapshot> {
-  return host.call('ios.bootstrap', {}) as Promise<BootstrapSnapshot>;
+export function takeSessionHead() {
+  return host.call('ios.takeSessionHead', {}) as Promise<
+    {
+      rootId: string;
+      peerId: string;
+      generation: number | null;
+      page: AgentSessionPage;
+    }[]
+  >;
+}
+
+export type LiveActivityInput =
+  | {
+      kind: 'update';
+      running: number;
+      waiting: number;
+      observedAt: number;
+      partial: boolean;
+      offlineWaiting: boolean;
+    }
+  | { kind: 'reconcile' | 'clear' };
+
+export function liveActivity(input: LiveActivityInput): Promise<void> {
+  return host.call('ios.liveActivity', input) as Promise<void>;
+}
+
+const liveActivityCapability = signal(false);
+export const liveActivityAvailable = () => liveActivityCapability();
+
+export async function bootstrap(): Promise<BootstrapSnapshot> {
+  const snapshot = (await host.call('ios.bootstrap', {})) as BootstrapSnapshot;
+  liveActivityCapability.set(snapshot.liveActivityAvailable === true);
+  return snapshot;
 }
 
 export function beginPairing(
@@ -256,6 +300,14 @@ export function removeHost(rootId: string): Promise<HostStateSnapshot> {
 
 export function networkChange(): Promise<unknown> {
   return host.call('ios.networkChange', {});
+}
+
+export function setDictation(rootId: string, generation: number, basis: DictationBasis | null) {
+  return host.call(
+    'ios.setDictation',
+    { rootId, generation, basis },
+    { timeout: 0 },
+  ) as Promise<HostStateSnapshot>;
 }
 
 export function renameHost(rootId: string, hostName: string): Promise<NameEditOutcome> {
@@ -469,20 +521,6 @@ export function onHostState(listener: (state: HostStateSnapshot) => void): () =>
   });
 }
 
-export interface OperationRecovery {
-  rootId: string;
-  session: string;
-  settled: number;
-  pending: number;
-  error?: string;
-}
-
-export function onOperationRecovery(listener: (status: OperationRecovery) => void): () => void {
-  return host.on('ios.operationRecovery', (data) => {
-    if (data && typeof data === 'object') listener(data as unknown as OperationRecovery);
-  });
-}
-
 type RecoveredSend = { rootId: string; sessionId: string; operationId: string } & (
   | { value: AgentSendResult }
   | { rejected: string }
@@ -529,6 +567,7 @@ export function watchHost<T>(
   onError: (cause: unknown) => void,
   onOpen?: () => void,
   endpoint: 'agent' | 'computer' = 'agent',
+  onEnd?: () => void,
 ): HostWatch {
   let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';
   // A wake and the old stream's EOF can arrive in either order. Spend at
@@ -562,7 +601,8 @@ export function watchHost<T>(
     if ('item' in event) onItem(event.item as T);
     else {
       detach(event.interrupted ? 'interrupted' : 'ended');
-      onError(event.error ?? 'Host subscription ended');
+      if (!event.interrupted && event.error === null && onEnd) onEnd();
+      else onError(event.error ?? 'Host subscription ended');
     }
   };
   const cancel = (opened: SubscriptionHandle) =>
@@ -658,10 +698,29 @@ export const goalHost = {
 
 export const enrollServer = (
   input: import('../../../../plugins/shared/makaServer').ServerEnrollment,
-) => host.call('ios.enrollServer', input);
-export const refreshServer = () =>
-  host.call('ios.refreshServer', {}, { timeout: 0 }) as Promise<HostStateSnapshot>;
-export const readMirror = (input: import('../../../../plugins/shared/makaServer').MirrorRequest) =>
-  host.call('ios.readMirror', input, { timeout: 0 }) as Promise<
+) => host.call('ios.enrollServer', input, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const refreshServer = (generation: number) =>
+  host.call('ios.refreshServer', { generation }, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const readMirror = (
+  generation: number,
+  request: import('../../../../plugins/shared/makaServer').MirrorRequest,
+) =>
+  host.call('ios.readMirror', { generation, request }, { timeout: 0 }) as Promise<
     import('../../../../plugins/shared/makaServer').MirrorReply
   >;
+
+export const registerSpaceWebAssets = (
+  spaceId: string,
+  entryPath: string,
+  files: Record<string, string>,
+) =>
+  host.call(
+    'ios.registerSpaceWebAssets',
+    { spaceId, entryPath, files },
+    { timeout: 0 },
+  ) as Promise<{ ok: boolean; mountId: string }>;
+
+export const unregisterSpaceWebAssets = (mountId: string) =>
+  host.call('ios.unregisterSpaceWebAssets', { mountId }, { timeout: 0 }) as Promise<{
+    ok: boolean;
+  }>;

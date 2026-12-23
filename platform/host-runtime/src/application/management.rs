@@ -20,13 +20,14 @@
 //! Explicitly composed management of a fixed deployment in the original Root.
 use super::*;
 use maka_event_log::root_store::RootStore;
-use maka_event_log::{StoreError, applications::validate_application};
+use maka_event_log::{StoreError, applications::PreparedApplication};
 use maka_plugin_core::contract::binary_resource_type;
 use maka_plugin_core::deployment::management::{
     DeploymentDocument, DeploymentDocumentChunk, DeploymentDocumentRead, DeploymentInstances,
-    DeploymentRead, DeploymentReplace, InstanceSetEnabled, ManagedInstance, ManagedInstancesPage,
-    ManagementRejection, ManagementResult, PackageBundleExport, PackageBundleRead, PackageEntries,
-    PackageInstall, PackageInstalled, deployment_manager_contract,
+    DeploymentRead, DeploymentReplace, InstalledRoomSpacePackage, InstalledRoomSpaces,
+    InstanceSetEnabled, ManagedInstance, ManagedInstancesPage, ManagementRejection,
+    ManagementResult, PackageBundleExport, PackageBundleRead, PackageEntries, PackageInstall,
+    PackageInstalled, RoomSpacesRead, deployment_manager_contract,
 };
 use serde::Deserialize;
 
@@ -381,6 +382,58 @@ impl Manager {
         self.install_package(request.expected_revision, package, metadata)
             .await
     }
+    async fn room_spaces(&self, input: Value) -> Result<Value> {
+        serde_json::from_value::<RoomSpacesRead>(input).map_err(|error| error.to_string())?;
+        let metadata = self.metadata().await?;
+        let loaded = self
+            .store
+            .load_application_at(&metadata.source.reference)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("managed source not found")?;
+        let mut packages: Vec<_> = loaded
+            .packages()
+            .iter()
+            .filter(|package| !package.manifest().room_spaces.is_empty())
+            .map(|package| {
+                let manifest = package.manifest();
+                InstalledRoomSpacePackage {
+                    package: package.application_ref(),
+                    version: manifest.version.clone(),
+                    presentation: manifest.presentation(),
+                    spaces: manifest.room_spaces.iter().map(Into::into).collect(),
+                }
+            })
+            .collect();
+        // Loaded packages are grouped by ID but ordered by digest, not installation.
+        for builds in packages.chunk_by_mut(|a, b| a.package.id == b.package.id) {
+            if builds.len() == 1 {
+                continue;
+            }
+            let order = self
+                .store
+                .application_package_install_order_at(
+                    &metadata.source.reference,
+                    &builds[0].package.id,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if order.is_empty() {
+                return Err("managed source not found".into());
+            }
+            let rank: BTreeMap<_, _> = order
+                .into_iter()
+                .enumerate()
+                .map(|(i, pkg)| (pkg, i))
+                .collect();
+            builds.sort_by_key(|build| rank[&build.package]);
+        }
+        serde_json::to_value(InstalledRoomSpaces {
+            source: metadata.source.reference,
+            packages,
+        })
+        .map_err(|error| error.to_string())
+    }
     async fn install_package(
         &self,
         expected_revision: u64,
@@ -394,6 +447,12 @@ impl Manager {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("managed source not found")?;
+        let room_spaces: Vec<maka_plugin_core::package::RoomSpaceSummary> = package
+            .manifest()
+            .room_spaces
+            .iter()
+            .map(Into::into)
+            .collect();
         let entries = package
             .manifest()
             .application
@@ -405,9 +464,13 @@ impl Manager {
                     hosts: d.hosts.keys().cloned().collect(),
                     ui: d.ui.is_some(),
                     composition: d.composition.is_some(),
+                    room_spaces: room_spaces.clone(),
                 }
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| PackageEntries {
+                room_spaces,
+                ..Default::default()
+            });
         let (source, mut packages, _, _) = loaded.into_parts();
         if !packages
             .iter()
@@ -594,24 +657,29 @@ impl Manager {
         packages: Vec<Package>,
         result: impl FnOnce(DeploymentRef) -> T,
     ) -> Result<Value> {
-        if let Err(error) = validate_application(&input, &observations, &packages) {
-            return rejected_diagnostic(ManagementRejection::InvalidSource, error.to_string());
-        }
+        let prepared = tokio::task::spawn_blocking(move || {
+            PreparedApplication::new(input, observations, packages)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return rejected_diagnostic(ManagementRejection::InvalidSource, error.to_string());
+            }
+        };
         match self
             .store
-            .commit_application(
-                self.source.deployment,
-                expected,
-                input,
-                observations,
-                packages,
-            )
+            .commit_prepared_application(self.source.deployment, expected, prepared)
             .await
         {
-            Ok(source) => serde_json::to_value(ManagementResult::Committed {
-                value: result(source),
-            })
-            .map_err(|error| error.to_string()),
+            Ok(loaded) => {
+                let (source, _, _, _) = loaded.into_parts();
+                serde_json::to_value(ManagementResult::Committed {
+                    value: result(source.reference),
+                })
+                .map_err(|error| error.to_string())
+            }
             Err(StoreError::RevisionConflict { actual, .. }) => conflict(
                 actual
                     .parse()
@@ -668,6 +736,7 @@ impl Handler for Manager {
                 }
                 "instances" => manager.instances(input).await,
                 "readUi" => manager.read_ui(input).await,
+                "roomSpaces" => manager.room_spaces(input).await,
                 "watch" => manager.watch(input, context).await,
                 "readDocument" => manager.read_document(input).await,
                 "readSettings" => manager.read_settings(input).await,

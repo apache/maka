@@ -25,6 +25,7 @@ pub(crate) struct Java {
     pub(crate) text_caret_rect: JStaticMethodID,
     pub(crate) text_range_rects: JStaticMethodID,
     pub(crate) text_register_font: JStaticMethodID,
+    pub(crate) text_word_at: JStaticMethodID,
     /// `com.longbridge.nsh.Net`: HTTP (any thread).
     pub(crate) net: GlobalRef,
     pub(crate) net_fetch: JStaticMethodID,
@@ -58,6 +59,16 @@ pub(crate) struct Java {
     pub(crate) receiver: GlobalRef,
     pub(crate) receiver_register: JStaticMethodID,
     pub(crate) receiver_unregister: JStaticMethodID,
+    /// `com.longbridge.nsh.Updater`: Android APK self-update bridge
+    /// ([`crate::updater`]; any thread).
+    #[cfg(feature = "updater")]
+    pub(crate) updater: GlobalRef,
+    #[cfg(feature = "updater")]
+    pub(crate) updater_can_install: JStaticMethodID,
+    #[cfg(feature = "updater")]
+    pub(crate) updater_staging_dir: JStaticMethodID,
+    #[cfg(feature = "updater")]
+    pub(crate) updater_install_apk: JStaticMethodID,
     /// `com.longbridge.nsh.NshView` instance methods.
     pub(crate) view_submit: JMethodID,
     pub(crate) view_report_error: JMethodID,
@@ -82,6 +93,10 @@ pub(crate) struct Java {
     /// `shadersInSight(int[])`: which of these shader views can be seen
     /// (UI thread).
     pub(crate) view_shaders_in_sight: JMethodID,
+    /// `gpuReady()`: asks for a frame on the UI thread, for a GPU view's
+    /// renderer that has frames or events while none is asked for (any
+    /// thread; [`crate::gpu`]).
+    pub(crate) view_gpu_ready: JMethodID,
     pub(crate) view_app_stopped: JMethodID,
     pub(crate) view_host_message: JMethodID,
     pub(crate) view_open_url_message: JMethodID,
@@ -124,6 +139,10 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
     let proxy_class: &JClass<'_> = proxy.as_obj().into();
     let receiver = class(&mut env, "com/longbridge/nsh/NativeReceiver")?;
     let receiver_class: &JClass<'_> = receiver.as_obj().into();
+    #[cfg(feature = "updater")]
+    let updater = class(&mut env, "com/longbridge/nsh/Updater")?;
+    #[cfg(feature = "updater")]
+    let updater_class: &JClass<'_> = updater.as_obj().into();
     let view_class: &JClass<'_> = view.as_obj().into();
     let java = Java {
         text_prepare: env.get_static_method_id(
@@ -161,8 +180,9 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         text_register_font: env.get_static_method_id(
             text_class,
             "registerFont",
-            "(Ljava/lang/String;[BIZ)Ljava/lang/String;",
+            "(Ljava/lang/String;[BIIZ)Ljava/lang/String;",
         )?,
+        text_word_at: env.get_static_method_id(text_class, "wordAt", "(Ljava/lang/String;I)J")?,
         net_fetch: env.get_static_method_id(
             net_class,
             "fetch",
@@ -223,6 +243,20 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "unregister",
             "(Ljava/lang/Object;)V",
         )?,
+        #[cfg(feature = "updater")]
+        updater_can_install: env.get_static_method_id(updater_class, "canInstall", "([B)Z")?,
+        #[cfg(feature = "updater")]
+        updater_staging_dir: env.get_static_method_id(
+            updater_class,
+            "stagingDir",
+            "()Ljava/lang/String;",
+        )?,
+        #[cfg(feature = "updater")]
+        updater_install_apk: env.get_static_method_id(
+            updater_class,
+            "installApk",
+            "(Ljava/lang/String;J)V",
+        )?,
         view_submit: env.get_method_id(view_class, "submit", "([B[Ljava/lang/Object;J)V")?,
         view_report_error: env.get_method_id(view_class, "reportError", "(Ljava/lang/String;)V")?,
         view_read_asset: env.get_method_id(view_class, "readAsset", "(Ljava/lang/String;)[B")?,
@@ -241,6 +275,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "(ILjava/nio/ByteBuffer;IIZF)V",
         )?,
         view_shaders_in_sight: env.get_method_id(view_class, "shadersInSight", "([I)[Z")?,
+        view_gpu_ready: env.get_method_id(view_class, "gpuReady", "()V")?,
         view_app_stopped: env.get_method_id(view_class, "appStopped", "()V")?,
         view_host_message: env.get_method_id(
             view_class,
@@ -267,6 +302,8 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         picker,
         proxy,
         receiver,
+        #[cfg(feature = "updater")]
+        updater,
         vm,
     };
     let _ = JAVA.set(java);
@@ -284,12 +321,16 @@ pub(crate) fn with_env<R: Default>(f: impl FnOnce(&mut JNIEnv<'_>) -> jni::error
 }
 
 /// Runs `f` with the current thread's JNI env (attaching the thread to the
-/// VM for good), inside a local frame: its result, or why it failed. A
-/// Java exception is described to the log and cleared, so later calls work.
+/// VM for good), inside a local frame: its result, or why it failed
+/// (`Err(jni::errors::Error::NullPtr(_))` before `JNI_OnLoad` succeeds or if
+/// JNI setup failed). A Java exception is described to the log and cleared,
+/// so later calls work.
 pub(crate) fn try_with_env<R>(
     f: impl FnOnce(&mut JNIEnv<'_>) -> jni::errors::Result<R>,
 ) -> jni::errors::Result<R> {
-    let java = java();
+    let Some(java) = JAVA.get() else {
+        return Err(jni::errors::Error::NullPtr("nsh JNI state not initialized"));
+    };
     let mut env = java.vm.attach_current_thread_permanently()?;
     let result = env.with_local_frame(32, |env| f(env));
     // Whatever `f` returned: a call that failed and was mapped to `Ok` by
@@ -299,4 +340,17 @@ pub(crate) fn try_with_env<R>(
         let _ = env.exception_clear();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_with_env_returns_error_before_init() {
+        let err = try_with_env(|_| Ok(())).unwrap_err();
+        assert!(matches!(err, jni::errors::Error::NullPtr(_)));
+        let err = crate::with_env(|_| Ok(())).unwrap_err();
+        assert!(matches!(err, jni::errors::Error::NullPtr(_)));
+    }
 }

@@ -28,7 +28,7 @@ use maka_event_log::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::RwLock;
@@ -53,6 +53,19 @@ impl CallerFence {
     pub fn status(&self, connection: &Connection) -> Result<CallerStatus, StoreError> {
         if !crate::interactions::sql::active_session(connection, &self.execution.session_id)? {
             return Ok(CallerStatus::Unavailable);
+        }
+        if self.execution.is_automation() {
+            return Ok(match self.expected_basis {
+                Some(basis)
+                    if crate::interactions::sql::current_basis(
+                        connection,
+                        &self.execution.session_id,
+                    )? == Some(basis) =>
+                {
+                    CallerStatus::Current
+                }
+                _ => CallerStatus::AuthorizationChanged,
+            });
         }
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE run=?1 AND session=?2)",
@@ -271,6 +284,7 @@ pub struct DriverDomain {
 }
 struct Domain {
     data: DataWriter,
+    host_start: tokio::sync::OnceCell<u64>,
     /// Maps each RunId with live tickets to its per-Run driver slot.
     /// Held only for map lookup/insert/remove; never held across SQL or I/O.
     slots: Mutex<HashMap<RunId, Weak<RunSlot>>>,
@@ -501,6 +515,7 @@ impl DriverDomain {
         Ok(Self {
             inner: Arc::new(Domain {
                 data,
+                host_start: Default::default(),
                 slots: Mutex::new(HashMap::new()),
             }),
         })
@@ -529,7 +544,55 @@ pub struct DriverToolAdmission {
     pub admission_revision: Option<u64>,
 }
 
+struct LastFactSequence;
+impl Query for LastFactSequence {
+    type Output = u64;
+
+    fn execute(self, c: &Connection) -> Result<u64, StoreError> {
+        Ok(c.query_row(
+            "SELECT coalesce(max(sequence),0) FROM agent_facts",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+struct PriorCellStart(RunId, FactId, u64);
+impl Query for PriorCellStart {
+    type Output = bool;
+
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_facts WHERE id=? AND run=? AND sequence<=?)",
+            rusqlite::params![self.1.to_string(), self.0.to_string(), self.2],
+            |row| row.get(0),
+        )?)
+    }
+}
+
 impl Store {
+    pub async fn capture_host_start(&self) -> Result<(), StoreError> {
+        self.domain
+            .inner
+            .host_start
+            .get_or_try_init(|| self.data.query(LastFactSequence))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn cell_started_before_host(
+        &self,
+        run: RunId,
+        cell: maka_agent_facts::cells::CellId,
+    ) -> Result<bool, StoreError> {
+        let Some(&through) = self.domain.inner.host_start.get() else {
+            return Ok(false);
+        };
+        self.data
+            .query(PriorCellStart(run, cell.started_fact_id(), through))
+            .await
+    }
+
     pub fn prepare_admission(
         &self,
         admission: Admission,
@@ -555,6 +618,24 @@ impl Store {
             .query(crate::session_history::snapshot::ImportedSessionIds(
                 owner, prefix, after, limit,
             ))
+            .await
+    }
+    pub async fn latest_imported_sessions_by_source(
+        &self,
+        owner: RunOwner,
+        prefix: String,
+        adapter: String,
+        external_session_ids: Vec<String>,
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        self.data
+            .query(
+                crate::session_history::snapshot::LatestImportedSessionsBySource {
+                    owner,
+                    prefix,
+                    adapter,
+                    external_session_ids,
+                },
+            )
             .await
     }
     pub async fn publication_item(
@@ -679,9 +760,6 @@ impl Store {
     pub fn cells(&self) -> crate::cells::CellsStore {
         crate::cells::CellsStore::new(self.data.clone())
     }
-    pub fn computer(&self) -> crate::computer::ComputerStore {
-        crate::computer::ComputerStore::new(self.data.clone())
-    }
     pub fn usage(&self) -> crate::usage::UsageStore {
         crate::usage::UsageStore::new(self.data.clone())
     }
@@ -796,12 +874,14 @@ impl Store {
     pub async fn missing_external_returns(
         &self,
         spec: &RunSpec,
+        scope: crate::external_effects::MissingReturnScope,
     ) -> Result<Vec<crate::external_effects::MissingReturn>, StoreError> {
         self.data
             .query(crate::external_effects::MissingReturns {
                 owner: spec.owner.clone(),
                 session: spec.session_id.clone(),
                 binding: spec.permission_basis.binding.id,
+                scope,
             })
             .await
     }
@@ -996,7 +1076,7 @@ impl Store {
                 })
                 .await?
             {
-                ScopedRunRead::Hot(view) => return Ok(view),
+                ScopedRunRead::Hot(view) => return Ok(view.map(|view| *view)),
                 ScopedRunRead::Cold => {
                     let _ = crate::cold_archive::ensure_thawed(&self.data, owner, session).await?;
                 }
@@ -1097,6 +1177,15 @@ impl Store {
     }
     pub async fn latest_run(&self, session: String) -> Result<Option<RunId>, StoreError> {
         self.data.query(ReadLatest(session)).await
+    }
+    pub async fn latest_runs(
+        &self,
+        sessions: Vec<String>,
+    ) -> Result<BTreeMap<String, LatestRun>, StoreError> {
+        if sessions.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.data.query(ReadLatestRuns(sessions)).await
     }
     pub async fn latest_run_is_active(&self, session: String) -> Result<bool, StoreError> {
         self.data.query(ReadLatestIsActive(session)).await
@@ -2137,7 +2226,7 @@ impl Query for FindRun {
     }
 }
 enum ScopedRunRead {
-    Hot(Option<RunView>),
+    Hot(Option<Box<RunView>>),
     Cold,
 }
 struct FindRunInSession {
@@ -2160,12 +2249,12 @@ impl Query for FindRunInSession {
         if crate::cold_archive::is_archived_sync(c, &self.owner_json, &self.session)? {
             return Ok(ScopedRunRead::Cold);
         }
-        Ok(ScopedRunRead::Hot(Some(sql::load(
+        Ok(ScopedRunRead::Hot(Some(Box::new(sql::load(
             c,
             self.run,
             &[],
             false,
-        )?)))
+        )?))))
     }
 }
 #[derive(Clone)]
@@ -2220,11 +2309,23 @@ impl Query for ReadLatestIsActive {
         sql::latest_is_active(c, self.0)
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestRun {
+    pub run: RunId,
+    pub terminal: Option<Terminal>,
+}
 struct ReadLatest(String);
 impl Query for ReadLatest {
     type Output = Option<RunId>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::latest(c, self.0)
+    }
+}
+struct ReadLatestRuns(Vec<String>);
+impl Query for ReadLatestRuns {
+    type Output = BTreeMap<String, LatestRun>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::latest_runs(c, self.0)
     }
 }
 struct ReadWork {

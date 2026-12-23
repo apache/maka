@@ -62,6 +62,7 @@ export type ComposerPastePayload = {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
   tooLarge?: { name: string }[];
+  fallbackText?: string | null;
 };
 
 export type ComposerInputRef = {
@@ -85,6 +86,7 @@ export type ComposerInputProps = {
   valueCount?: number;
   readOnly?: boolean;
   openSessionReferences?: boolean;
+  pasteFiles?: boolean;
   onOpenSessionReference?(event: { sessionId: string; rootId?: string | null }): void;
   placeholder?: string;
   tokenColor?: string;
@@ -536,15 +538,8 @@ export function MarkdownFileEditor(props: {
   );
 }
 
-export function TerminalGrid(props: { text?: string; style?: StyleProp<ViewStyle> }) {
-  return (
-    <Scroll style={[{ flex: 1, minHeight: 0 }, props.style]}>
-      <Text style={{ fontFamily: 'monospace', fontSize: 12, color: C.text }}>
-        {props.text ?? ''}
-      </Text>
-    </Scroll>
-  );
-}
+export const TerminalGrid = undefined;
+export const TerminalView = undefined;
 
 export type LiveImageFrame = {
   mimeType: string;

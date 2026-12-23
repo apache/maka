@@ -22,6 +22,7 @@ use crate::{
     recall::document::{self, Rule},
     session_history::tool_result_source::{
         ToolProjectionSource, ToolResultFields, ToolResultReader, ToolResultSource,
+        unwrap_operation_reply, unwrap_operation_result,
     },
 };
 use maka_agent_facts::{
@@ -154,7 +155,11 @@ impl Producer {
         }
         Ok(self.catalog)
     }
-    pub async fn document(&mut self, row: &SnapshotPosition) -> Result<(), StoreError> {
+    pub(super) async fn document(
+        &mut self,
+        row: &SnapshotPosition,
+        batch: &mut Batch,
+    ) -> Result<(), StoreError> {
         check(&self.stop)?;
         match row {
             SnapshotPosition::Canonical {
@@ -163,17 +168,23 @@ impl Producer {
                 fact,
                 item_index,
                 ..
-            } => Box::pin(self.canonical_document(row, *run, *sequence, *fact, *item_index)).await,
+            } => {
+                Box::pin(self.canonical_document(batch, row, *run, *sequence, *fact, *item_index))
+                    .await
+            }
             SnapshotPosition::Imported {
                 message_ordinal,
                 part_ordinal,
                 ..
-            } => Box::pin(self.imported_document(row, *message_ordinal, *part_ordinal)).await,
+            } => {
+                Box::pin(self.imported_document(batch, row, *message_ordinal, *part_ordinal)).await
+            }
         }
     }
 
     async fn canonical_document(
         &mut self,
+        batch: &mut Batch,
         row: &SnapshotPosition,
         run: RunId,
         sequence: u64,
@@ -212,6 +223,7 @@ impl Producer {
         };
         if matches!(rule, Rule::Admission | Rule::QueueSources) {
             match Box::pin(self.canonical_input_source(
+                batch,
                 row,
                 sequence,
                 item_index,
@@ -235,7 +247,7 @@ impl Producer {
             .query(FactBody(self.snapshot.clone(), sequence, fact))
             .await?;
         let raw = reader.source(&body).await.map_err(io_error)?;
-        let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+        let mut doc = Document::new(batch, row, metadata).await?;
         match rule {
             Rule::Admission => {
                 Box::pin(admission_document(
@@ -352,6 +364,7 @@ impl Producer {
     #[allow(clippy::too_many_arguments)]
     async fn canonical_input_source(
         &self,
+        batch: &mut Batch,
         row: &SnapshotPosition,
         sequence: u64,
         item_index: u64,
@@ -374,7 +387,7 @@ impl Producer {
                 Some(v) if v.kind != JsonKind::Null => Some(small(v, &self.budget).await?),
                 _ => None,
             };
-            let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+            let mut doc = Document::new(batch, row, metadata).await?;
             input(
                 &mut doc,
                 required(&json, &["content"], &self.budget).await?.source,
@@ -419,7 +432,7 @@ impl Producer {
                 Some(value) => Some(small(value, &self.budget).await?),
                 None => None,
             };
-            let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+            let mut doc = Document::new(batch, row, metadata).await?;
             input(
                 &mut doc,
                 required(&source.source, &["content"], &self.budget)
@@ -437,7 +450,7 @@ impl Producer {
     #[allow(clippy::too_many_arguments)]
     async fn external_document(
         &mut self,
-        doc: &mut Document,
+        doc: &mut Document<'_>,
         run: RunId,
         sequence: u64,
         fact: &Fact,
@@ -515,6 +528,7 @@ impl Producer {
 
     async fn imported_document(
         &mut self,
+        batch: &mut Batch,
         row: &SnapshotPosition,
         message_ordinal: u64,
         part_ordinal: u64,
@@ -547,7 +561,7 @@ impl Producer {
             role: AuthorRole::Imported(message.role),
             origin: None,
         };
-        let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+        let mut doc = Document::new(batch, row, metadata).await?;
         doc.preview_requested = true;
         if eq(&kind, "input", &self.budget).await? {
             input(
@@ -615,7 +629,7 @@ fn canonical_role(rule: &Rule<'_>, compact: bool) -> Option<Role> {
 }
 
 async fn admission_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     spec_input: &ContentRef,
     budget: &Arc<dyn SourceBudget>,
@@ -646,7 +660,7 @@ async fn admission_document(
 }
 
 async fn model_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     part: &ModelPart,
     raw: &JsonSource,
     budget: &Arc<dyn SourceBudget>,
@@ -661,7 +675,7 @@ async fn model_document(
 }
 
 async fn external_prepared_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     descriptor: &ContentRef,
     budget: &Arc<dyn SourceBudget>,
@@ -685,7 +699,7 @@ async fn external_prepared_document(
 }
 
 async fn external_returned_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     fact: &Fact,
     output: &ContentRef,
@@ -703,14 +717,14 @@ async fn external_returned_document(
                 .map_err(io_error)?;
             text_field(doc, Field::Result, false, value, budget).await
         }
-        ToolResultSource::Returned(_) | ToolResultSource::Provider(_) => {
-            Err(invalid("Unexpected canonical external return"))
-        }
+        ToolResultSource::Returned(_)
+        | ToolResultSource::OperationReply { .. }
+        | ToolResultSource::Provider(_) => Err(invalid("Unexpected canonical external return")),
     }
 }
 
 async fn returned_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     fact: &Fact,
     result: &ContentRef,
@@ -729,7 +743,7 @@ async fn returned_document(
 }
 
 async fn accepted_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     fact: &Fact,
     result: &ContentRef,
@@ -742,20 +756,11 @@ async fn accepted_document(
         .result(fact, result, budget.clone())
         .await
         .map_err(io_error)?;
-    if eq(&kind, "operation", budget).await? {
-        raw_field(
-            doc,
-            Field::Result,
-            required(&original, &["reply"], budget).await?.source,
-            budget,
-        )
-        .await?;
-        if matches!(selected, ToolResultSource::Returned(_)) {
-            returned(doc, selected, budget, false).await?;
-        }
-    } else if let ToolResultSource::Returned(selected) = selected {
+    if let ToolResultSource::Returned(selected) = selected {
         let fields = selected.fields(budget.clone()).await.map_err(io_error)?;
-        if eq(&kind, "host", budget).await? {
+        if eq(&kind, "host", budget).await?
+            && !fields.is_operation_output(budget).await.map_err(io_error)?
+        {
             raw_field(
                 doc,
                 Field::Result,
@@ -765,9 +770,9 @@ async fn accepted_document(
             .await?;
         }
         returned_projection(doc, &fields, budget, false).await?;
-    } else if eq(&kind, "provider", budget).await?
-        || eq(&kind, "observed_operation", budget).await?
-    {
+    } else if let ToolResultSource::OperationReply { reply, result } = selected {
+        operation_result_document(doc, &reply, result.as_ref(), budget).await?;
+    } else if eq(&kind, "provider", budget).await? {
         raw_field(
             doc,
             Field::Result,
@@ -775,7 +780,7 @@ async fn accepted_document(
             budget,
         )
         .await?;
-    } else if eq(&kind, "rejected", budget).await? {
+    } else if eq(&kind, "rejected", budget).await? || eq(&kind, "outcome_unknown", budget).await? {
         let source = selected.value(budget.clone()).await.map_err(io_error)?;
         text_field(
             doc,
@@ -787,6 +792,8 @@ async fn accepted_document(
             budget,
         )
         .await?;
+    } else if eq(&kind, "provider_outcome_unknown", budget).await? {
+        literal(doc, Field::Result, "Provider tool outcome unknown").await?;
     } else if eq(&kind, "recovered_cell", budget).await? {
         let cell: CellId = small(required(&original, &["cell"], budget).await?, budget).await?;
         let source = selected.value(budget.clone()).await.map_err(io_error)?;
@@ -805,7 +812,7 @@ async fn accepted_document(
 }
 
 async fn cell_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     fact: &Fact,
     raw: &JsonSource,
@@ -813,32 +820,53 @@ async fn cell_document(
     compact: bool,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
-    let emit_legacy_receipt = !compact
-        || matches!(
-            event,
-            CellEvent::ChildObserved { reply, .. }
-                if maka_agent_facts::operation::result_reference(reply).is_none()
-        )
-        || matches!(event, CellEvent::ChildRejected { .. });
-    if emit_legacy_receipt {
-        let receipt = if let CellEvent::ChildObserved {
-            cell,
-            operation,
-            reply,
-        } = event
-            && maka_agent_facts::operation::result_reference(reply).is_some()
+    if let CellEvent::ChildObserved {
+        cell,
+        operation,
+        reply,
+    } = event
+    {
+        if compact && maka_agent_facts::operation::result_reference(reply).is_some() {
+            let compact_receipt = crate::recall::index::compact_operation_receipt(&reply.reference);
+            literal(doc, Field::Receipt, &compact_receipt).await?;
+            if maka_agent_facts::operation::recorded_settlement(reply).is_some() {
+                let value = reader
+                    .operation_reply_display(reply, budget.clone())
+                    .await
+                    .map_err(io_error)?;
+                flatten_field(doc, Field::Result, value, budget).await?;
+            }
+            return Ok(());
+        }
+        let (receipt, original) = if maka_agent_facts::operation::result_reference(reply).is_some()
         {
             reader
-                .cell_child_receipt(*cell, *operation, reply, budget.clone())
+                .cell_child_receipt_with_result(*cell, *operation, reply, budget.clone())
                 .await
                 .map_err(io_error)?
         } else {
-            required(raw, &["fact", "event"], budget).await?.source
+            (
+                required(raw, &["fact", "event"], budget).await?.source,
+                None,
+            )
         };
+        raw_field(doc, Field::Receipt, receipt.clone(), budget).await?;
+        if maka_agent_facts::operation::recorded_settlement(reply).is_some() {
+            if let Some(original) = original {
+                let value = unwrap_operation_result(&original, budget.clone())
+                    .await
+                    .map_err(io_error)?;
+                flatten_field(doc, Field::Result, value, budget).await?;
+            } else {
+                let source = required(&receipt, &["reply"], budget).await?.source;
+                operation_result_document(doc, &source, None, budget).await?;
+            }
+        }
+        return Ok(());
+    }
+    if !compact || matches!(event, CellEvent::ChildRejected { .. }) {
+        let receipt = required(raw, &["fact", "event"], budget).await?.source;
         raw_field(doc, Field::Receipt, receipt, budget).await?;
-    } else if let CellEvent::ChildObserved { reply, .. } = event {
-        let compact_receipt = crate::recall::index::compact_operation_receipt(&reply.reference);
-        literal(doc, Field::Receipt, &compact_receipt).await?;
     }
     match event {
         CellEvent::LocalChildReturned { result, .. }
@@ -937,6 +965,9 @@ async fn cell_document(
             ))
             .await
         }
+        CellEvent::ChildRejected { diagnostic, .. } => {
+            literal(doc, Field::Result, diagnostic).await
+        }
         CellEvent::NotificationQueued { content, .. } => {
             Box::pin(flatten_field(
                 doc,
@@ -951,27 +982,44 @@ async fn cell_document(
 }
 
 async fn receipt_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     raw: &JsonSource,
     reply: &maka_agent_facts::operation::RecordedOperationReply,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
     let source = required(raw, &["fact", "reply"], budget).await?.source;
-    let source = if maka_agent_facts::operation::result_reference(reply).is_some() {
+    let (source, original) = if maka_agent_facts::operation::result_reference(reply).is_some() {
         reader
             .operation_source(source, budget)
             .await
             .map_err(io_error)?
-            .0
     } else {
-        source
+        (source, None)
     };
-    raw_field(doc, Field::Receipt, source, budget).await
+    raw_field(doc, Field::Receipt, source.clone(), budget).await?;
+    if maka_agent_facts::operation::recorded_settlement(reply).is_some() {
+        operation_result_document(doc, &source, original.as_ref(), budget).await?;
+    }
+    Ok(())
+}
+
+async fn operation_result_document(
+    doc: &mut Document<'_>,
+    reply: &JsonSource,
+    original: Option<&JsonSource>,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let value = match original {
+        Some(result) => unwrap_operation_result(result, budget.clone()).await,
+        None => unwrap_operation_reply(reply, budget.clone()).await,
+    }
+    .map_err(io_error)?;
+    flatten_field(doc, Field::Result, value, budget).await
 }
 
 async fn compaction_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     baseline: &ContentRef,
     budget: &Arc<dyn SourceBudget>,
@@ -1026,7 +1074,7 @@ async fn small<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 async fn append(
-    field: &mut FieldWriter<'_>,
+    field: &mut FieldWriter<'_, '_>,
     source: SourceBytes,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
@@ -1041,23 +1089,23 @@ async fn append(
         }
     }
 }
-async fn literal(doc: &mut Document, kind: Field, text: &str) -> Result<(), StoreError> {
-    let mut field = doc.field(kind, false).await?;
+async fn literal(doc: &mut Document<'_>, kind: Field, text: &str) -> Result<(), StoreError> {
+    let mut field = doc.field(kind, kind == Field::Receipt).await?;
     field.push(text.as_bytes()).await?;
     field.finish().await
 }
 async fn raw_field(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     kind: Field,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
-    let mut field = doc.field(kind, false).await?;
+    let mut field = doc.field(kind, kind == Field::Receipt).await?;
     append(&mut field, source.into_bytes(), budget).await?;
     field.finish().await
 }
 async fn text_field(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     kind: Field,
     internal: bool,
     text: JsonValue,
@@ -1073,7 +1121,7 @@ async fn text_field(
     field.finish().await
 }
 async fn flatten_field(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     kind: Field,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
@@ -1083,7 +1131,7 @@ async fn flatten_field(
     field.finish().await
 }
 async fn flatten(
-    field: &mut FieldWriter<'_>,
+    field: &mut FieldWriter<'_, '_>,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
@@ -1135,7 +1183,7 @@ async fn flatten(
     Ok(())
 }
 async fn input(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
@@ -1197,7 +1245,7 @@ async fn input(
     Ok(())
 }
 async fn model(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     _part: &ModelPart,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
@@ -1205,7 +1253,7 @@ async fn model(
     model_source(doc, source, budget).await
 }
 async fn model_source(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
@@ -1288,7 +1336,7 @@ async fn model_source(
     Ok(())
 }
 async fn returned(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     source: ToolResultSource,
     budget: &Arc<dyn SourceBudget>,
     child_output: bool,
@@ -1301,7 +1349,7 @@ async fn returned(
     returned_projection(doc, &fields, budget, child_output).await
 }
 async fn returned_projection(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     fields: &ToolResultFields,
     budget: &Arc<dyn SourceBudget>,
     child_output: bool,
@@ -1314,7 +1362,10 @@ async fn returned_projection(
             flatten_field(
                 doc,
                 Field::Result,
-                value.value(budget.clone()).await.map_err(io_error)?,
+                value
+                    .display_value(budget.clone())
+                    .await
+                    .map_err(io_error)?,
                 budget,
             )
             .await?
@@ -1357,27 +1408,40 @@ async fn returned_projection(
             .await?
         }
         None if child_output => {
-            let output = fields
-                .inline_output()
-                .ok_or_else(|| invalid("Cell return has no inline output"))?;
-            let format = required(output, &["format"], budget).await?;
-            if eq(&format, "text", budget).await? {
-                text_field(
-                    doc,
-                    Field::Result,
-                    false,
-                    required(output, &["value"], budget).await?,
-                    budget,
-                )
-                .await?;
-            } else if eq(&format, "json", budget).await? {
-                raw_field(
-                    doc,
-                    Field::Result,
-                    required(output, &["value"], budget).await?.source,
-                    budget,
-                )
-                .await?;
+            if let Some(output) = fields.inline_output() {
+                let format = required(output, &["format"], budget).await?;
+                if eq(&format, "text", budget).await? {
+                    text_field(
+                        doc,
+                        Field::Result,
+                        false,
+                        required(output, &["value"], budget).await?,
+                        budget,
+                    )
+                    .await?;
+                } else if eq(&format, "json", budget).await? {
+                    raw_field(
+                        doc,
+                        Field::Result,
+                        required(output, &["value"], budget).await?.source,
+                        budget,
+                    )
+                    .await?;
+                } else if eq(&format, "operation", budget).await? {
+                    operation_result_document(
+                        doc,
+                        &required(output, &["value"], budget).await?.source,
+                        None,
+                        budget,
+                    )
+                    .await?;
+                }
+            } else {
+                let value = fields
+                    .display_value(budget.clone())
+                    .await
+                    .map_err(io_error)?;
+                flatten_field(doc, Field::Result, value, budget).await?;
             }
         }
         None => return Err(invalid("ordinary ToolReturn projection is missing or null")),
@@ -1385,7 +1449,7 @@ async fn returned_projection(
     Ok(())
 }
 async fn final_cell(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     cell: CellId,
     source: JsonSource,
     completed: bool,
@@ -1433,7 +1497,7 @@ async fn final_cell(
     Ok(())
 }
 async fn flatten_field_opt(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     kind: Field,
     source: JsonSource,
     omit_empty: bool,
@@ -1477,7 +1541,7 @@ async fn flatten_field_opt(
     Ok(())
 }
 async fn cell_text(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     source: JsonSource,
     omit_empty: bool,
     budget: &Arc<dyn SourceBudget>,

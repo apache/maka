@@ -68,12 +68,14 @@ impl NotificationBackend {
     pub(super) fn from_preference(preference: &BackendPreference) -> Result<Self, String> {
         match preference {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
                 thinking_level,
             } => Ok(Self::Model {
                 model: ModelSelection {
+                    host_root_id: host_root_id.clone(),
                     connection_id: connection_id.clone(),
                     model_id: model_id.clone(),
                     service_tier: service_tier.clone(),
@@ -136,18 +138,25 @@ impl Owner {
             .session_run(&source.session_id, source.run_id)
             .await?
             .ok_or("notification_source_inactive")?;
-        let session = self.session(&source.session_id).await?;
-        if view.spec.turn_id != source.turn_id
-            || view.stopped
-            || view.terminal.is_some()
-            || session.configuration.permission_basis() != view.spec.permission_basis
-        {
+        if view.spec.turn_id != source.turn_id || view.stopped || view.terminal.is_some() {
+            return Err("notification_source_changed".into());
+        }
+        self.route_for_run(&view).await
+    }
+
+    pub(super) async fn route_for_run(
+        &self,
+        view: &maka_agent_state::fold::RunView,
+    ) -> Result<ReturnRoute, String> {
+        let session = self.session(&view.spec.session_id).await?;
+        let permission = session.configuration.permission_basis();
+        if permission != view.spec.permission_basis {
             return Err("notification_source_changed".into());
         }
         let workspace = session.configuration.workspace;
-        let binding = view.spec.permission_basis.binding;
+        let binding = permission.binding;
         let (backend, model) = self
-            .notification_target(source.run_id, &view.spec.backend)
+            .notification_target(view.run, &view.spec.backend)
             .await?;
         Ok(ReturnRoute {
             backend,

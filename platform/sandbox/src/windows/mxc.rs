@@ -1,21 +1,6 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Portions adapted from OpenAI Codex (codex-rs/mxc-sandbox, revision
+// 4610b573e59b211bf9430cf6ffb97cfb84623090) under the Apache License 2.0.
+// Copyright 2025 OpenAI. See platform/sandbox/README.md and the repository LICENSE.
 
 //! Native Windows process-security-environment isolation. The execution owner
 //! retains this handle until the entire command tree is ready to settle.
@@ -23,7 +8,7 @@
 mod availability;
 mod policy;
 
-pub use availability::is_available;
+pub use availability::{is_available, is_ready, supports_deny_paths};
 
 use crate::{Error, Network, filesystem};
 use mxc_sdk::v1::{

@@ -530,10 +530,14 @@ pub(crate) fn field(
         });
     });
     // Turning disabled while focused drops the keyboard focus immediately so
-    // no platform can leave a stale focus behind.
+    // no platform can leave a stale focus behind. Also discard any half-typed
+    // digit because `on_blur` skips `hold()` while disabled.
     effect(move || {
         if config.disabled.get() {
             untracked(|| {
+                if editor.with(|e| e.pending_digit.is_some()) {
+                    editor.update(|e| e.pending_digit = None);
+                }
                 if focused.get() {
                     focused.set(false);
                     field_ref.blur();
@@ -752,9 +756,13 @@ pub(crate) fn field(
             focused.set(true);
         })
         .on_blur(move || {
+            let was_focused = focused.get_untracked();
             sink.set(String::new());
             reset.set(false);
             focused.set(false);
+            if !was_focused || config.disabled.get_untracked() {
+                return;
+            }
             commit(&SegmentEditor::hold);
         })
         .into_element();

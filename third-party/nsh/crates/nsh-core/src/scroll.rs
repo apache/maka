@@ -36,6 +36,8 @@
 //! focused field scrolls, and the frame clock.
 
 #[doc(hidden)]
+pub mod handoff;
+#[doc(hidden)]
 pub mod wheel_glide;
 
 use std::f32::consts::PI;
@@ -303,9 +305,9 @@ pub trait ScrollHost {
     fn report_zoom(&self, scale: f32) {
         let _ = scale;
     }
-    /// Tells the engine that a scroll key moved the view by `key_move`
-    /// (`EngineControl::key_scrolled`), once [`key_scroll`] started its
-    /// animation: a list follows its real end from End on.
+    /// Reports a scroll key to the engine. [`key_scroll`] reports the
+    /// native move; [`desktop_key_scroll`] first delegates a document edge
+    /// so the engine can mount the offset and its rows together.
     fn key_scrolled(&self, key_move: KeyMove) {
         let _ = key_move;
     }
@@ -488,6 +490,67 @@ fn span(viewport: f32, total: f32, offset: f32, before: f32, after: f32) -> Opti
     let len = (track * viewport / total - over).max(MIN_LENGTH).min(track);
     let t = (offset / max).clamp(0.0, 1.0);
     Some((before + INDICATOR_MARGIN + (track - len) * t, len))
+}
+
+/// How strongly the content fades at an edge of a scroll view with a
+/// fading edge `length` long ([`crate::ScrollBehavior::fading_edge`]),
+/// `beyond` points of content lying past that edge: 0 with none (the end
+/// it has reached), growing to 1 once `beyond` reaches `length`, as
+/// Android's fading edges grow in. Every platform fades by it, so the
+/// fade looks the same wherever it is drawn.
+pub fn fading_edge_strength(length: Points, beyond: Points) -> f32 {
+    if length.0 <= 0.0 {
+        return 0.0;
+    }
+    (beyond.0 / length.0).clamp(0.0, 1.0)
+}
+
+/// The fade at one end of a scroll view's axis
+/// ([`fading_edges`]): the content's opacity runs from `1 - strength` at
+/// the edge to full `length` points in.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EdgeFade {
+    /// How far in from the edge the content reaches full opacity.
+    pub length: Points,
+    /// How strong the fade is (0: none, 1: the content is clear at the
+    /// edge).
+    pub strength: f32,
+}
+
+impl EdgeFade {
+    /// The content's opacity at the edge itself.
+    pub fn edge_opacity(&self) -> f32 {
+        1.0 - self.strength
+    }
+
+    /// Whether it draws anything.
+    pub fn is_visible(&self) -> bool {
+        self.length.0 > 0.0 && self.strength > 0.0
+    }
+}
+
+/// The fades at the start (top / left) and the end (bottom / right) of a
+/// scroll view's axis, `viewport` long, over content `total` long scrolled
+/// to `offset` (an overscroll counts as nothing beyond that end). A
+/// length is held to half the viewport, so the two fades never overlap.
+pub fn fading_edges(
+    fade: crate::FadingEdge,
+    viewport: Points,
+    total: Points,
+    offset: Points,
+) -> (EdgeFade, EdgeFade) {
+    let half = Points((viewport.0 / 2.0).max(0.0));
+    let max = (total.0 - viewport.0).max(0.0);
+    let before = Points(offset.0.clamp(0.0, max));
+    let after = Points((max - offset.0).clamp(0.0, max));
+    let end = |length: Points, beyond: Points| {
+        let length = length.max(Points::ZERO).min(half);
+        EdgeFade {
+            length,
+            strength: fading_edge_strength(length, beyond),
+        }
+    };
+    (end(fade.start, before), end(fade.end, after))
 }
 
 /// Where along its `travel` the thumb of a view scrolled to `offset` of
@@ -1009,19 +1072,11 @@ impl ScrollState {
         &'a self,
         value: impl Fn(crate::animation::NodeId) -> f32 + 'a,
     ) -> impl Iterator<Item = (NodeId, Point<Points>)> + 'a {
-        let offset = Points(self.offset() - self.lead());
+        let origin = self.origin();
+        let horizontal = self.horizontal;
         self.sticky.iter().map(move |c| {
             let extra = c.offset.map_or(0.0, &value);
-            let t = sticky_shift(Points(offset.0 + extra), c.start, c.end);
-            let zero = Points(0.0);
-            (
-                c.cell,
-                if self.horizontal {
-                    point(t, zero)
-                } else {
-                    point(zero, t)
-                },
-            )
+            (c.cell, c.shift(origin, horizontal, Points(extra)))
         })
     }
 }
@@ -1664,8 +1719,37 @@ pub fn config(
     }
 }
 
-/// The viewport size changed. Offsets outside the new extent settle on
-/// the next frame, after the rest of the mount batch is applied.
+/// `ScrollContent`. Content that shrank below the offset pulls it back on
+/// the next frame, once the rest of the batch (the `ScrollBy` that keeps
+/// the visible content in place) is applied.
+pub fn content(host: &impl ScrollHost, content: Size<Points>) {
+    let Some(zooms) = host.scroll_mut(|s, _| {
+        s.content = content;
+        s.zooms()
+    }) else {
+        return;
+    };
+    if zooms {
+        // Centered content moves with its size.
+        host.relayout();
+    }
+    resized(host);
+    host.redraw();
+}
+
+/// Whether the offset of `s` in a viewport of `size` lies past the far end
+/// of its content.
+fn past_end(s: &ScrollState, size: Size<Points>) -> bool {
+    let (p, (min, max)) = (s.pos(), s.range(size));
+    p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5
+}
+
+/// The scroll view's frame changed size. A viewport that grew past the
+/// end of the content (scrolled to the bottom, then the window made
+/// taller) pulls the offset back on the next frame, as content that
+/// shrank does ([`content`]); otherwise the space below the content stays
+/// empty until the next scroll. Waits for the frame rather than clamping
+/// now: a `ScrollContent` later in the batch may grow the content with it.
 pub fn resized(host: &impl ScrollHost) {
     let past = host.scroll(|s, size| {
         let (mx, my) = s.max_f(size);
@@ -1674,37 +1758,12 @@ pub fn resized(host: &impl ScrollHost) {
         } else {
             s.x.0 < 0.0 || s.x.0 > mx
         };
-        let (min, max) = s.limits(size);
-        cross || s.offset() < min || s.offset() > max + 0.5
+        let (min, _) = s.limits(size);
+        cross || s.offset() < min || past_end(s, size)
     });
     if past == Some(true) {
         ensure_ticking(host);
     }
-}
-
-/// `ScrollContent`. Content that shrank below the offset pulls it back on
-/// the next frame, once the rest of the batch (the `ScrollBy` that keeps
-/// the visible content in place) is applied.
-pub fn content(host: &impl ScrollHost, content: Size<Points>) {
-    let Some((past, zooms)) = host.scroll_mut(|s, size| {
-        s.content = content;
-        let (p, (min, max)) = (s.pos(), s.range(size));
-        (
-            p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
-            s.zooms(),
-        )
-    }) else {
-        return;
-    };
-    if zooms {
-        // Centered content moves with its size.
-        host.relayout();
-    }
-    if past {
-        ensure_ticking(host);
-    }
-    resized(host);
-    host.redraw();
 }
 
 /// `ScrollBy`: the core keeps the visible content in place (items above
@@ -1865,7 +1924,13 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
     if animated {
         animate_to(host, target, ANIMATION, false, true);
     } else {
+        // A programmatic scroll ends with `onScrollEnd` whether it animates
+        // or not, when the offset changed.
+        let from = host.scroll(|s, _| s.pos());
         moved_to(host, target);
+        if from.is_some_and(|from| from != target) {
+            emit(host, EventKind::ScrollEnd);
+        }
     }
     report(host);
 }
@@ -2460,6 +2525,9 @@ pub const KEY_LINE: Points = Points(40.0);
 const KEY_PAGE: f32 = 0.875;
 /// Duration of keyboard scrolls (ms); repeats retarget the running one.
 const KEY_ANIMATION: f64 = 200.0;
+/// How many viewports away Home and End jump rather than animate
+/// ([`key_scroll`]).
+pub(crate) const KEY_JUMP_PAGES: f32 = 3.0;
 
 /// Where a scroll key moves along an axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2534,6 +2602,22 @@ fn key_target(m: KeyMove, base: f32, viewport: f32, min: f32, max: f32) -> f32 {
     .clamp(min, max)
 }
 
+/// Scrolls by a key on an NSH desktop surface. Vertical document edges go
+/// through the engine so it can mount the destination before exposing it.
+pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
+    if matches!(m, KeyMove::Start | KeyMove::End)
+        && host
+            .scroll(|s, _| !s.horizontal && !s.behavior.zooms())
+            .unwrap_or(false)
+    {
+        interrupt(host);
+        report(host);
+        host.key_scrolled(m);
+    } else {
+        key_scroll(host, m, flip);
+    }
+}
+
 /// Scrolls the view by the key move `m`, animated; a repeat continues
 /// from where the running scroll goes. With `flip`, a move by points goes
 /// the other way in a mirrored view (Left and Right follow what they show
@@ -2563,7 +2647,21 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
         );
     }
     interrupt(host);
-    animate_along(host, to, KEY_ANIMATION, false, true);
+    // Home and End from far away jump: an animation would fly through
+    // content that is not made yet (culled views, estimated text), blank
+    // for each of its frames. The core makes what shows at the edge in
+    // the batch its report brings (`edge_pin.rs`).
+    let far = matches!(moved, KeyMove::Start | KeyMove::End)
+        && (to - base).abs() > KEY_JUMP_PAGES * viewport;
+    if far {
+        if let Some(to) = host.scroll(|s, _| s.pos().with(s.horizontal, to)) {
+            moved_to(host, to);
+            emit(host, EventKind::ScrollEnd);
+            report(host);
+        }
+    } else {
+        animate_along(host, to, KEY_ANIMATION, false, true);
+    }
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it. The key's own move,
     // as the backends with a key scroll of their own report it.
@@ -2640,6 +2738,42 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
     Points(to - base)
 }
 
+/// How far inside a viewport's edges a drag and drop starts scrolling it
+/// on its own ([`edge_speed`]), so that it scrolls in a window filling the
+/// screen, where the pointer cannot leave the viewport.
+pub(crate) const AUTOSCROLL_INNER_ZONE: Points = Points(16.0);
+/// Points scrolled per period at the edge.
+const AUTOSCROLL_MIN_SPEED: f32 = 12.0;
+/// Points scrolled per period at the end of the ramp.
+const AUTOSCROLL_MAX_SPEED: f32 = 64.0;
+/// How far past the inner zone the speed ramps up to its most.
+const AUTOSCROLL_OUTER_RAMP: f32 = 80.0;
+
+/// How far a drag at `position` along an axis of a viewport `length` long
+/// scrolls it per period (about a frame): toward the end past `length -
+/// inner`, toward the start before `inner`, faster the farther out (none
+/// inside): what a drag and drop held near a scroll view's edge moves it
+/// (`core/drag.rs`). `nsh-base`'s editors keep their own ramp for a
+/// selection dragged past their edge.
+pub(crate) fn edge_speed(position: Points, length: Points, inner: Points) -> Points {
+    if length.0 <= 0.0 {
+        return Points(0.0);
+    }
+    let inner = inner.0.min(length.0 / 4.0);
+    let ramp = |past: f32| {
+        let t = (past / (inner + AUTOSCROLL_OUTER_RAMP)).min(1.0);
+        AUTOSCROLL_MIN_SPEED + t * (AUTOSCROLL_MAX_SPEED - AUTOSCROLL_MIN_SPEED)
+    };
+    let end = length.0 - inner;
+    if position.0 > end {
+        Points(ramp(position.0 - end))
+    } else if position.0 < inner {
+        Points(-ramp(inner - position.0))
+    } else {
+        Points(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2707,6 +2841,27 @@ mod tests {
         fn wake_after(&self, _: u64) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn a_drag_scrolls_faster_the_farther_past_the_edge() {
+        let px = Points;
+        let (min, max) = (AUTOSCROLL_MIN_SPEED, AUTOSCROLL_MAX_SPEED);
+        let (length, inner) = (px(400.0), px(16.0));
+        assert_eq!(edge_speed(px(200.0), length, inner), px(0.0));
+        // In the inner zone: the slowest speed at its start.
+        assert!((edge_speed(px(384.05), length, inner).0 - min).abs() < 0.2);
+        let near = edge_speed(px(410.0), length, inner);
+        let far = edge_speed(px(450.0), length, inner);
+        assert!(near.0 > min && far.0 > near.0);
+        assert_eq!(edge_speed(px(1000.0), length, inner), px(max));
+        assert_eq!(edge_speed(px(-1000.0), length, inner), px(-max));
+        assert!(edge_speed(px(-10.0), length, inner).0 < -min);
+        // Without an inner zone only past the edges.
+        assert_eq!(edge_speed(px(0.0), length, px(0.0)), px(0.0));
+        assert_eq!(edge_speed(px(400.0), length, px(0.0)), px(0.0));
+        assert!(edge_speed(px(-1.0), length, px(0.0)).0 < 0.0);
+        assert_eq!(edge_speed(px(5.0), px(0.0), inner), px(0.0));
     }
 
     #[test]
@@ -2929,12 +3084,14 @@ mod tests {
                 start: Points(100.0),
                 end: Points(300.0),
                 offset: None,
+                ..Default::default()
             },
             crate::StickyCell {
                 cell: 2,
                 start: Points(100.0),
                 end: Points(300.0),
                 offset: Some(7),
+                ..Default::default()
             },
         ];
         // Below a 56 pt header: the second sticks 56 further in.
@@ -2943,6 +3100,36 @@ mod tests {
             .map(|(c, p)| (c, p.y.0))
             .collect();
         assert_eq!(shifts, [(1, 50.0), (2, 106.0)]);
+    }
+
+    #[test]
+    fn pinned_sticky_cells_anchor_the_viewport_in_two_axes() {
+        let mut s = scroll_state((320.0, 2000.0), false);
+        s.x = Points(12.0);
+        s.y = Points(150.0);
+        s.behavior.content_inset = crate::EdgeInsets {
+            left: Points(5.0),
+            top: Points(10.0),
+            ..Default::default()
+        };
+        s.sticky = vec![
+            crate::StickyCell {
+                cell: 1,
+                pinned: true,
+                ..Default::default()
+            },
+            crate::StickyCell {
+                cell: 2,
+                start: Points(100.0),
+                end: Points(300.0),
+                ..Default::default()
+            },
+        ];
+        let shifts: Vec<_> = s.sticky_shifts_with(|_| 0.0).collect();
+        // The bar counters both the offset and the leading content inset;
+        // an ordinary sticky cell still moves only along the scroll axis.
+        assert_eq!(shifts[0], (1, pt(7.0, 140.0)));
+        assert_eq!(shifts[1], (2, pt(0.0, 40.0)));
     }
 
     #[test]
@@ -3628,6 +3815,8 @@ mod tests {
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
         events: std::cell::RefCell<Vec<EventKind>>,
+        settles: std::cell::Cell<u32>,
+        viewport: std::cell::Cell<Size<Points>>,
     }
 
     impl TestHost {
@@ -3643,6 +3832,8 @@ mod tests {
                 reports: Default::default(),
                 key_moves: Default::default(),
                 events: Default::default(),
+                settles: std::cell::Cell::new(0),
+                viewport: std::cell::Cell::new(sz(300.0, 500.0)),
             }
         }
 
@@ -3654,10 +3845,10 @@ mod tests {
 
     impl ScrollHost for TestHost {
         fn scroll<R>(&self, f: impl FnOnce(&ScrollState, Size<Points>) -> R) -> Option<R> {
-            Some(f(&self.state.borrow(), sz(300.0, 500.0)))
+            Some(f(&self.state.borrow(), self.viewport.get()))
         }
         fn scroll_mut<R>(&self, f: impl FnOnce(&mut ScrollState, Size<Points>) -> R) -> Option<R> {
-            Some(f(&mut self.state.borrow_mut(), sz(300.0, 500.0)))
+            Some(f(&mut self.state.borrow_mut(), self.viewport.get()))
         }
         fn now(&self) -> f64 {
             self.clock.get()
@@ -3678,6 +3869,9 @@ mod tests {
         fn key_scrolled(&self, key_move: KeyMove) {
             self.key_moves.borrow_mut().push(key_move);
         }
+        fn settled(&self) {
+            self.settles.set(self.settles.get() + 1);
+        }
         fn moved(&self, _: Point<Points>) {}
         fn pulled(&self, _: Points) {}
         fn relayout(&self) {}
@@ -3697,6 +3891,42 @@ mod tests {
             self.wakes.borrow_mut().push(ms);
             true
         }
+    }
+
+    #[test]
+    fn a_viewport_that_grew_past_the_end_pulls_the_offset_back() {
+        // Scrolled to the bottom of 2000 points in a 500 point viewport.
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.y = Points(1500.0);
+        let host = TestHost::new(s);
+        // A shrinking or same-size viewport leaves it where it is.
+        resized(&host);
+        assert_eq!(host.ticks_started.get(), 0);
+        // The window grows 300 points taller: the bottom is now at 1200.
+        host.viewport.set(sz(300.0, 800.0));
+        resized(&host);
+        assert_eq!(host.ticks_started.get(), 1);
+        host.tick(16.0);
+        assert_eq!(host.state.borrow().pos(), Offset::new(0.0, 1200.0));
+        assert_eq!(host.reports.borrow().last().unwrap(), "scroll 0 1200");
+    }
+
+    #[test]
+    fn an_instant_scroll_to_ends_and_settles_when_the_offset_changed() {
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        let to = |y: f32| Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(y),
+            animated: false,
+        };
+        command(&host, &to(100.0));
+        assert_eq!(host.state.borrow().pos(), Offset::new(0.0, 100.0));
+        assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        // The same offset again changes nothing and ends nothing.
+        command(&host, &to(100.0));
+        assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
     }
 
     #[test]
@@ -3876,6 +4106,44 @@ mod tests {
         key_scroll(&host, KeyMove::Points(KEY_LINE), true);
         assert_eq!(host.state.borrow().goal(), 1000.0 - KEY_LINE.0);
         assert_eq!(*host.key_moves.borrow(), [KeyMove::Points(KEY_LINE)]);
+    }
+
+    #[test]
+    fn desktop_document_keys_wait_for_the_batch_that_moves_the_view() {
+        let host = TestHost::new(scroll_state((300.0, 100_000.0), false));
+        desktop_key_scroll(&host, KeyMove::End, false);
+        assert_eq!(*host.key_moves.borrow(), [KeyMove::End]);
+        assert_eq!(host.state.borrow().y, Points::ZERO);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+
+        desktop_key_scroll(&host, KeyMove::Pages(1.0), false);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { .. }
+        ));
+    }
+
+    #[test]
+    fn home_and_end_jump_from_far_and_animate_from_near() {
+        // Far: no frames fly through content not made yet.
+        let host = TestHost::new(scroll_state((300.0, 100_000.0), false));
+        key_scroll(&host, KeyMove::End, false);
+        let (y, phase_idle) = {
+            let s = host.state.borrow();
+            (s.y.0, !matches!(s.live.phase, Phase::Animate { .. }))
+        };
+        assert!(phase_idle);
+        assert!(y > 90_000.0, "{y}");
+        key_scroll(&host, KeyMove::Start, false);
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        assert_eq!(*host.key_moves.borrow(), [KeyMove::End, KeyMove::Start]);
+        // Near: it animates as any key scroll.
+        let host = TestHost::new(scroll_state((300.0, 1500.0), false));
+        key_scroll(&host, KeyMove::End, false);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { .. }
+        ));
     }
 
     #[test]
@@ -4247,5 +4515,48 @@ mod tests {
         assert!(!pull.state.borrow().live.refreshing);
         assert!(!pull.events.borrow().contains(&EventKind::Refresh));
         assert_eq!(pull.ticks_started.get(), 1);
+    }
+    #[test]
+    fn fading_edges_grow_in_with_the_content_beyond_them() {
+        let fade = crate::FadingEdge {
+            start: Points(12.0),
+            end: Points(20.0),
+        };
+        // At the top: nothing above, the whole length below.
+        let (top, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(0.0));
+        assert_eq!(top.strength, 0.0);
+        assert!(!top.is_visible());
+        assert_eq!((bottom.length, bottom.strength), (Points(20.0), 1.0));
+        // Six points down: the top fade is half grown in.
+        let (top, _) = fading_edges(fade, Points(100.0), Points(300.0), Points(6.0));
+        assert_eq!(top.strength, 0.5);
+        assert_eq!(top.edge_opacity(), 0.5);
+        // At the end, and overscrolled past it: nothing below.
+        let (_, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(200.0));
+        assert_eq!(bottom.strength, 0.0);
+        let (_, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(230.0));
+        assert_eq!(bottom.strength, 0.0);
+    }
+
+    #[test]
+    fn fading_edges_do_not_fade_content_that_fits() {
+        let (top, bottom) = fading_edges(
+            crate::FadingEdge::both(Points(12.0)),
+            Points(100.0),
+            Points(80.0),
+            Points(0.0),
+        );
+        assert!(!top.is_visible() && !bottom.is_visible());
+    }
+
+    #[test]
+    fn a_fading_edge_is_held_to_half_the_viewport() {
+        let (top, bottom) = fading_edges(
+            crate::FadingEdge::both(Points(80.0)),
+            Points(100.0),
+            Points(400.0),
+            Points(150.0),
+        );
+        assert_eq!((top.length, bottom.length), (Points(50.0), Points(50.0)));
     }
 }

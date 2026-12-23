@@ -299,6 +299,7 @@ struct Library {
     sources: Vec<CapturedSource>,
     private: PathBuf,
     control: PathBuf,
+    home: Option<(PathBuf, maka_fs_tools::directory::Observation)>,
     workspace: Option<maka_agent_api::contract::Workspace>,
     policy: Arc<maka_sandbox::filesystem::Compiled>,
     preferences: preferences::Store,
@@ -354,14 +355,17 @@ impl Library {
                 .map_err(|_| "skills_source_unavailable")?;
             sources.push(CapturedSource::custom(source, root));
         }
+        let mut home_identity = None;
         if let Some(home) = configuration.home {
-            let mut standard = sources::home(&home, policy.clone())?;
+            let (captured_home, mut standard) = sources::home(&home, policy.clone())?;
+            home_identity = Some(captured_home);
             standard.append(&mut sources);
             sources = standard;
         }
         Ok(Self {
             private: managed,
             control,
+            home: home_identity,
             workspace: None,
             policy,
             bundled: configuration.bundled,
@@ -568,6 +572,33 @@ struct Snapshot {
     diagnostics: Vec<String>,
     revision: String,
 }
+pub(crate) fn display_path(path: &std::path::Path) -> PathBuf {
+    maka_sandbox::policy_path_from_resolved(path)
+        .map(|projected| projected.into_owned())
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    match (
+        maka_sandbox::policy_path_from_resolved(path),
+        maka_sandbox::policy_path_from_resolved(root),
+    ) {
+        (Ok(path), Ok(root)) => maka_sandbox::path_within(&path, &root),
+        _ => path.starts_with(root),
+    }
+}
+
+pub(crate) fn join_canonical_relative(
+    base: &std::path::Path,
+    relative: &std::path::Path,
+) -> PathBuf {
+    if relative.as_os_str().is_empty() || relative == std::path::Path::new(".") {
+        base.to_path_buf()
+    } else {
+        base.join(relative)
+    }
+}
+
 fn bound(value: &str, limit: usize) -> String {
     let mut end = value.len().min(limit);
     while !value.is_char_boundary(end) {
@@ -585,7 +616,7 @@ fn entry(
     issues: &[maka_skills::Issue],
 ) -> Entry {
     let reference = &location.reference;
-    let path = location.path.to_string_lossy().into_owned();
+    let path = display_path(&location.path).to_string_lossy().into_owned();
     Entry {
         location: None,
         installation: None,

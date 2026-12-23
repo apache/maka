@@ -67,10 +67,12 @@ fn policy_view(tokens: Option<u64>) -> RunView {
                 sandbox: maka_sandbox::Sandbox::Disabled,
                 approval: maka_sandbox::Approval::Never,
             },
+            host_capabilities: Default::default(),
             network_approval_ceiling: None,
             filesystem_approval_ceiling: None,
             backend: BackendSpec::Model {
                 binding: ModelBinding {
+                    host_root_id: None,
                     connection_id: "policy".into(),
                     connection_slug: "policy".into(),
                     model: "policy".into(),
@@ -514,16 +516,15 @@ proptest! {
                     }
                 }
                 ModelOp::ToggleToolBusy => {
-                    if let Some((ref key, _)) = latest_tool {
-                        if view
+                    if let Some((ref key, _)) = latest_tool
+                        && view
                             .tools
                             .get(&maka_agent_state::fold::tool_key(key))
                             .is_some_and(|tool| tool.admitted)
-                        {
-                            let wk = WorkKey::Tool(key.clone());
-                            if !live.work.remove(&wk) {
-                                live.work.insert(wk);
-                            }
+                    {
+                        let wk = WorkKey::Tool(key.clone());
+                        if !live.work.remove(&wk) {
+                            live.work.insert(wk);
                         }
                     }
                 }

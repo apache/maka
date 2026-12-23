@@ -98,6 +98,7 @@ pub(super) fn split(attrs: &Attrs) -> (Attrs, Attrs) {
                 description: r.description.clone(),
                 value: r.value.clone(),
                 element_ref: r.element_ref.clone(),
+                component_ref: r.component_ref.clone(),
                 bound: r.bound.clone(),
                 projected_states: r.projected_states,
                 projected_data: r.projected_data.clone(),
@@ -156,6 +157,7 @@ pub(super) fn merged(js: &Attrs, own: &Attrs) -> Attrs {
             description: or.description.clone().or_else(|| jr.description.clone()),
             value: or.value.clone().or_else(|| jr.value.clone()),
             element_ref: or.element_ref.clone(),
+            component_ref: or.component_ref.clone(),
             bound: or.bound.clone(),
             projected_states: or.projected_states | jr.projected_states,
             projected_data: data,
@@ -317,12 +319,15 @@ impl<M: TextEngine> Core<M> {
         let (mut old_rest, old_side) = split(old);
         let before = merged(&old_side, &target.own);
         let after = merged(&side, &target.own);
-        // Its own ref goes with the rest: the combination carries the
+        // Its own refs go with the rest: the combination carries the
         // component's.
         side.set_element_ref(None);
+        side.set_component_ref(None);
         target.js = side;
         rest.set_element_ref(new.element_ref().cloned());
+        rest.set_component_ref(new.component_ref().cloned());
         old_rest.set_element_ref(old.element_ref().cloned());
+        old_rest.set_component_ref(old.component_ref().cloned());
         self.apply_attrs_over(id, &rest, &old_rest, app);
         self.apply_attrs(id, &after, &before);
         true
@@ -396,7 +401,11 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(props) = &node.props {
             let a = &props.accessibility;
-            js.label = a.label.clone().map(SharedString::from);
+            // Its own, not the text of its tooltip.
+            js.label = self
+                .own_label(key)
+                .unwrap_or_else(|| a.label.clone())
+                .map(SharedString::from);
             js.role = a.role;
             js.state = a.state;
             js.pointer_events = props.pointer_events;
@@ -478,7 +487,8 @@ impl<M: TextEngine> Core<M> {
         self.initialize_layout_listeners(host, node, el, old | js, inst);
         inst.handlers.remove(node);
         inst.handlers.remove(holder);
-        inst.responders.retain(|(n, _)| *n != node && *n != holder);
+        inst.responders.remove(node);
+        inst.responders.remove(holder);
         let mut mask = EventMask::default();
         for (kind, handler) in &el.handlers {
             mask.set(*kind, true);
@@ -486,7 +496,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(responder) = &el.responder {
             mask.set(EventKind::Touch, true);
-            inst.responders.push((node, responder.clone()));
+            inst.responders.insert(node, responder.clone());
         }
         self.components
             .slot_targets
@@ -577,11 +587,9 @@ impl<M: TextEngine> Core<M> {
         };
         if let Some(inst) = handlers {
             inst.handlers.rename(old, new);
-            for (n, _) in &mut inst.responders {
-                if *n == old {
-                    *n = new;
-                }
-            }
+            inst.responders.rename(old, new);
+        } else {
+            self.components.record_released_node(host, old);
         }
     }
 
@@ -636,11 +644,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.leave_slot_target(holder);
-        if let Some(target) = self.components.slot_targets.remove(&holder)
-            && let Some(inst) = self.components.instances.get_mut(&target.host)
-        {
-            inst.handlers.remove(target.node);
-            inst.responders.retain(|(n, _)| *n != target.node);
+        if let Some(target) = self.components.slot_targets.remove(&holder) {
+            if let Some(inst) = self.components.instances.get_mut(&target.host) {
+                inst.handlers.remove(target.node);
+                inst.responders.remove(target.node);
+            } else {
+                self.components
+                    .record_released_node(target.host, target.node);
+            }
         }
     }
 
@@ -708,11 +719,9 @@ impl<M: TextEngine> Core<M> {
             self.listen_changes(holder, EventMask::default(), events, EventMask::default());
             if let Some(inst) = self.components.instances.get_mut(&host) {
                 inst.handlers.rename(id, holder);
-                for (n, _) in &mut inst.responders {
-                    if *n == id {
-                        *n = holder;
-                    }
-                }
+                inst.responders.rename(id, holder);
+            } else {
+                self.components.record_released_node(host, id);
             }
         }
     }

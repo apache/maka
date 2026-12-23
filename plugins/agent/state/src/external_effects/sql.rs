@@ -25,35 +25,79 @@ pub(crate) struct MissingReturns {
     pub owner: RunOwner,
     pub session: String,
     pub binding: uuid::Uuid,
+    pub scope: MissingReturnScope,
 }
 
 impl maka_event_log::connection::Query for MissingReturns {
     type Output = Vec<MissingReturn>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let mut statement = c.prepare_cached(
-            "SELECT e.run,e.task,e.operation,json_extract(e.body,'$.missingReturn')
-             FROM agent_external_effects e INDEXED BY agent_external_missing_returns
-             CROSS JOIN agent_run_specs r ON r.run=e.run JOIN contents s ON s.id=r.spec_content_id
-             WHERE e.pending=1 AND json_extract(e.body,'$.missingReturn') IS NOT NULL
-             AND r.owner=? AND r.session=? AND json_extract(maka_content_text(s.payload,s.encoding),'$.permissionBasis.binding.id')=?
-             ORDER BY e.run,e.operation")?;
-        let mut rows = statement.query(params![
-            serde_json::to_string(&self.owner)?,
-            self.session,
-            self.binding.to_string()
-        ])?;
-        let mut calls = Vec::new();
-        while let Some(row) = rows.next()? {
-            calls.push(MissingReturn {
-                run: crate::sql::identity(row.get(0)?)?,
-                key: ExternalEffectKey {
-                    task: crate::sql::identity(row.get(1)?)?,
-                    operation: crate::sql::identity(row.get(2)?)?,
-                },
-                cell: crate::sql::identity(row.get(3)?)?,
-            });
+        let owner = serde_json::to_string(&self.owner)?;
+        let binding = self.binding.to_string();
+        // Unary + on owner keeps SQLite on agent_runs_session; CROSS JOIN probes
+        // agent_external_missing_returns before decoding spec content rows.
+        let collect = |mut rows: rusqlite::Rows<'_>| -> Result<Vec<MissingReturn>, StoreError> {
+            let mut calls = Vec::new();
+            while let Some(row) = rows.next()? {
+                calls.push(MissingReturn {
+                    run: crate::sql::identity(row.get(0)?)?,
+                    key: ExternalEffectKey {
+                        task: crate::sql::identity(row.get(1)?)?,
+                        operation: crate::sql::identity(row.get(2)?)?,
+                    },
+                    cell: crate::sql::identity(row.get(3)?)?,
+                });
+            }
+            Ok(calls)
+        };
+        match self.scope {
+            MissingReturnScope::AllPending => {
+                let mut statement = c.prepare_cached(
+                    "SELECT e.run,e.task,e.operation,json_extract(e.body,'$.missingReturn')
+                     FROM agent_runs ar
+                     CROSS JOIN agent_external_effects e INDEXED BY agent_external_missing_returns
+                       ON e.run=ar.run
+                       AND e.pending=1 AND json_extract(e.body,'$.missingReturn') IS NOT NULL
+                     CROSS JOIN agent_run_specs r ON r.run=ar.run
+                     CROSS JOIN contents s ON s.id=r.spec_content_id
+                     WHERE +ar.owner=?1 AND ar.session=?2 AND ar.local=1
+                       AND json_extract(maka_content_text(s.payload,s.encoding),'$.permissionBasis.binding.id')=?3
+                     ORDER BY e.run,e.operation",
+                )?;
+                collect(statement.query(params![owner, self.session, binding])?)
+            }
+            MissingReturnScope::SinceLastCompleted { before_run } => {
+                let mut statement = c.prepare_cached(
+                    "WITH current_run AS (
+                         SELECT admission_sequence FROM agent_runs WHERE run=?4
+                     ),
+                     cutoff AS (
+                         SELECT COALESCE(MAX(r.admission_sequence), 0) AS seq
+                         FROM agent_runs r
+                         WHERE +r.owner=?1 AND r.session=?2 AND r.local=1
+                           AND json_extract(r.terminal,'$')='completed'
+                           AND r.admission_sequence<(SELECT admission_sequence FROM current_run)
+                     )
+                     SELECT e.run,e.task,e.operation,json_extract(e.body,'$.missingReturn')
+                     FROM agent_runs ar
+                     CROSS JOIN agent_external_effects e INDEXED BY agent_external_missing_returns
+                       ON e.run=ar.run
+                       AND e.pending=1 AND json_extract(e.body,'$.missingReturn') IS NOT NULL
+                     CROSS JOIN agent_run_specs r ON r.run=ar.run
+                     CROSS JOIN contents s ON s.id=r.spec_content_id
+                     WHERE +ar.owner=?1 AND ar.session=?2 AND ar.local=1
+                       AND ar.admission_sequence>(SELECT seq FROM cutoff)
+                       AND ar.admission_sequence<(SELECT admission_sequence FROM current_run)
+                       AND json_extract(maka_content_text(s.payload,s.encoding),'$.permissionBasis.binding.id')=?3
+                     ORDER BY e.run,e.operation",
+                )?;
+                collect(statement.query(params![
+                    owner,
+                    self.session,
+                    binding,
+                    before_run.to_string()
+                ])?)
+            }
         }
-        Ok(calls)
     }
 }
 
@@ -382,68 +426,6 @@ pub(crate) fn replay(
 
 fn signed(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("external effect integer exceeds SQLite range"))
-}
-
-pub(crate) fn native_source_pending(
-    c: &Connection,
-    execution: &ExecutionIdentity,
-    key: &ExternalEffectKey,
-    reference: &RecoveryRef,
-) -> Result<bool, StoreError> {
-    let (version,bytes,task,stopped,terminal):(u32,Vec<u8>,Option<String>,bool,Option<String>)=c.query_row(
-        "SELECT s.schema_version,maka_content_bytes(c.payload,c.encoding),r.external,r.stopped,r.terminal FROM agent_run_specs s JOIN contents c ON c.id=s.spec_content_id JOIN agent_runs r ON r.run=s.run WHERE s.run=?",
-        [execution.run_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))
-    )?;
-    let spec: RunSpec = serde_json::from_slice(&bytes)?;
-    if version != SCHEMA_VERSION
-        || spec.schema_version != version
-        || spec.session_id != execution.session_id
-        || spec.turn_id != execution.turn_id
-        || !matches!(spec.origin, RunOrigin::Local)
-        || !matches!(spec.backend, BackendSpec::Executor { .. })
-    {
-        return Err(invalid(
-            "external native source does not belong to the original local executor Run",
-        ));
-    }
-    let task: crate::fold::ExternalTask = serde_json::from_str(
-        &task.ok_or_else(|| invalid("external native source has no original task"))?,
-    )?;
-    if task.task != key.task || !task.admitted {
-        return Err(invalid(
-            "external native source does not belong to an admitted task",
-        ));
-    }
-    let effect = read_original(c, execution.run_id, key)?;
-    let descriptor = read_descriptor(c, execution.run_id, key, &effect.descriptor)?;
-    if descriptor.execution != *execution
-        || !effect.admitted
-        || effect.reference.as_ref() != Some(reference)
-    {
-        return Err(invalid(
-            "external native source differs from the bound original Host call",
-        ));
-    }
-    reference.validate().map_err(|e| invalid(e.to_string()))?;
-    Ok(!stopped
-        && terminal.is_none()
-        && task.closed.is_none()
-        && !effect.known()
-        && !effect.ended_unknown())
-}
-
-pub(crate) fn verify_native_source(
-    c: &Connection,
-    execution: &ExecutionIdentity,
-    key: &ExternalEffectKey,
-    reference: &RecoveryRef,
-) -> Result<String, StoreError> {
-    if !native_source_pending(c, execution, key, reference)? {
-        return Err(invalid(
-            "external native source is no longer an active original operation",
-        ));
-    }
-    Ok(format!("external:{}:{}", key.task, key.operation))
 }
 
 fn read_task_source(

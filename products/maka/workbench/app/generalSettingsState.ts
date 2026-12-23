@@ -18,7 +18,7 @@
  */
 
 import { host as nativeHost } from 'maka/host';
-import { batch, cleanup, signal } from 'nsh';
+import { batch, cleanup, platform, signal } from 'nsh';
 import type { Host } from './host';
 import { applyLanguagePreference, currentLocale, localeAuthorityRoot, tr } from './locale';
 import { errorText, isObservationCancelled, message, UiError } from './text';
@@ -43,7 +43,6 @@ import { readSettingsModels } from './settingsModels';
 import { createSettingsDiscard } from './settingsDiscard';
 
 type PreferencesEditor =
-  | { kind: 'dictation'; id: number; basis: SettingsAssistantPreferences }
   | {
       kind: 'personalization';
       id: number;
@@ -91,6 +90,7 @@ type GlobalEditor = {
 type LocalEditor =
   | { kind: 'theme'; id: number }
   | { kind: 'appIcon'; id: number }
+  | { kind: 'trayMenu'; id: number }
   | { kind: 'promptTemplates'; id: number };
 type Editor = PreferencesEditor | GlobalEditor | LocalEditor;
 export type GeneralSettingsSnapshot = {
@@ -187,7 +187,12 @@ export function createGeneralSettings(
           ? { source: form.document.basis.source, revision: form.document.basis.revision }
           : null,
       };
-    if (form?.kind === 'theme' || form?.kind === 'appIcon' || form?.kind === 'promptTemplates')
+    if (
+      form?.kind === 'theme' ||
+      form?.kind === 'appIcon' ||
+      form?.kind === 'trayMenu' ||
+      form?.kind === 'promptTemplates'
+    )
       return { view: view(), policyRevision: facts()?.revision ?? null, kind: form.kind };
     return {
       view: view(),
@@ -241,7 +246,6 @@ export function createGeneralSettings(
       );
     };
     batch(() => {
-      facts.set(null);
       loadError.set(null);
       loading.set(true);
     });
@@ -472,27 +476,25 @@ export function createGeneralSettings(
     if (!basis || request.kind !== 'root' || !current(request) || disabled()) return;
     cancelRead();
     editor.set(
-      kind === 'dictation'
-        ? { kind, id: view(), basis }
-        : kind === 'shell'
+      kind === 'shell'
+        ? {
+            kind,
+            id: view(),
+            basis,
+            preference: basis.shell.preference,
+            executable: basis.shell.executable,
+          }
+        : kind === 'personalization'
           ? {
               kind,
               id: view(),
               basis,
-              preference: basis.shell.preference,
-              executable: basis.shell.executable,
+              displayName: basis.displayName,
+              avatar: basis.avatar ?? null,
             }
-          : kind === 'personalization'
-            ? {
-                kind,
-                id: view(),
-                basis,
-                displayName: basis.displayName,
-                avatar: basis.avatar ?? null,
-              }
-            : kind === 'compaction'
-              ? { kind, id: view(), basis, prompt: basis.compactionPrompt, useDefault: false }
-              : { kind, id: view(), basis, ...predictionDraft(basis) },
+          : kind === 'compaction'
+            ? { kind, id: view(), basis, prompt: basis.compactionPrompt, useDefault: false }
+            : { kind, id: view(), basis, ...predictionDraft(basis) },
     );
     if (kind === 'predictions') void loadPredictionModels();
   };
@@ -729,12 +731,14 @@ export function createGeneralSettings(
     title: () =>
       editor()?.kind === 'appIcon'
         ? tr('appIcon.title')
-        : editor()?.kind === 'theme'
-          ? tr('Theme')
-          : editor()?.kind === 'promptTemplates'
-            ? tr('Prompt templates')
-            : editor()?.kind === 'dictation'
-              ? tr('Dictation')
+        : editor()?.kind === 'trayMenu'
+          ? platform.os === 'macos'
+            ? tr('Menu bar menu')
+            : tr('System tray menu')
+          : editor()?.kind === 'theme'
+            ? tr('Theme')
+            : editor()?.kind === 'promptTemplates'
+              ? tr('Prompt templates')
               : editor()?.kind === 'personalization'
                 ? tr('Personalization')
                 : editor()?.kind === 'shell'
@@ -977,9 +981,9 @@ export function createGeneralSettings(
       }
       if (
         form.kind === 'globalInstructions' ||
-        form.kind === 'dictation' ||
         form.kind === 'theme' ||
         form.kind === 'appIcon' ||
+        form.kind === 'trayMenu' ||
         form.kind === 'promptTemplates'
       )
         return;

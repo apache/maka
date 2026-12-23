@@ -118,8 +118,13 @@ native! {
 
 /// A chunk's file name as the bundler makes them (`Screen.js`): nothing
 /// that makes it another path or URL (directories, a scheme, a query,
-/// escapes).
+/// escapes). The one directory is an extension's code entry
+/// (`ext/<id>.js`, [`nsh_core::js::extension_chunk`]), one segment below
+/// it.
 fn is_chunk_name(name: &str) -> bool {
+    if nsh_core::js::extension_of_chunk(name).is_some() {
+        return true;
+    }
     name.strip_suffix(".js").is_some_and(|stem| {
         !stem.is_empty()
             && !stem.starts_with('.')
@@ -162,9 +167,9 @@ unsafe extern "C" fn load_job(cx: Ctx, argc: std::ffi::c_int, argv: *mut Raw) ->
     let settled = js::to_string(cx, args.get(2)).and_then(|id| {
         let id = CString::new(id).map_err(|_| js::type_error(cx, "bad chunk id"))?;
         let base = CString::new(nsh_core::js::ENTRY_CHUNK).unwrap_or_default();
-        // SAFETY: a live context; names are NUL-terminated.
+        // SAFETY: a live context; names are NUL-terminated; no import attributes.
         V::checked(cx, unsafe {
-            qjs::JS_LoadModule(cx, base.as_ptr(), id.as_ptr())
+            qjs::JS_LoadModule(cx, base.as_ptr(), id.as_ptr(), UNDEFINED)
         })
     });
     let _ = match settled {
@@ -302,7 +307,7 @@ mod tests {
         host.eval_source(
             r#"
             globalThis.log = [];
-            for (const id of ["https://example.com/x.js", "../x.js", "a/b.js", ".js", "x.mjs"]) {
+            for (const id of ["https://example.com/x.js", "../x.js", "a/b.js", ".js", "x.mjs", "ext/a/b.js", "ext/../x.js", "ext/.js"]) {
               __nsh_import(id, []).catch((e) => log.push(e.message));
             }
             __nsh_import("ok.js", ["../up.js"]).catch((e) => log.push(e.message));
@@ -313,10 +318,29 @@ mod tests {
         assert!(
             host.eval_script(
                 "check.js",
-                "log.length === 6 && log.every((m) => m.endsWith('is not a chunk of this app'))"
+                "log.length === 9 && log.every((m) => m.endsWith('is not a chunk of this app'))"
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn an_extensions_code_entry_is_a_chunk() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            __nsh_import("ext/com.example.tools.js", []).then((m) => log.push(m.value));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(requests(&host), ["ext/com.example.tools.js"]);
+        host.add_chunk_source(
+            "ext/com.example.tools.js",
+            "export const value = 'tools';".into(),
+            None,
+        );
+        assert!(log_is(&host, "tools"));
     }
 
     #[test]

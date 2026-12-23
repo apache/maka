@@ -30,7 +30,6 @@
 //! poll permissions. Negative observations and explicit requests run in finite
 //! workers; the serving Host confirms only fresh positive observations.
 
-use maka_agent_facts::tools::ToolError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy)]
@@ -137,45 +136,6 @@ impl From<Grant> for maka_agent_facts::interaction::SystemPermissionGrant {
     }
 }
 
-pub(crate) fn require(grant: Grant) -> Result<(), ToolError> {
-    let missing = crate::system_permission::missing(&[grant.into()]).map_err(ToolError::Failed)?;
-    if missing.is_empty() {
-        return Ok(());
-    }
-    Err(ToolError::Failed(still_missing(
-        grant,
-        &responsible_application().0,
-    )))
-}
-
-/// An ordinary failure that a revoked grant can cause is checked again with
-/// preflight and, when the grant is gone, reported as the missing grant.
-/// Other errors, including unconfirmed effects and cleanup, keep their
-/// meaning.
-pub(crate) fn explain(error: ToolError) -> ToolError {
-    let Some(grant) = suspect(&error) else {
-        return error;
-    };
-    match require(grant) {
-        Err(missing) => missing,
-        Ok(()) => error,
-    }
-}
-
-/// The grant whose absence this failure can be a symptom of.
-fn suspect(error: &ToolError) -> Option<Grant> {
-    let ToolError::Failed(text) = error else {
-        return None;
-    };
-    if text.contains("AX error -25211") || text.contains("(-25211)") {
-        Some(Grant::Accessibility)
-    } else if text.contains("SCShareableContent::get failed") {
-        Some(Grant::ScreenRecording)
-    } else {
-        None
-    }
-}
-
 /// The tool error for a missing grant. `permission_required:` is the stable
 /// prefix; the rest tells the user which switch to turn on.
 pub(crate) fn still_missing(grant: Grant, application: &str) -> String {
@@ -279,25 +239,6 @@ mod tests {
             "Maka Host"
         );
         assert_eq!(application_name(Path::new("/usr/local/bin/maka")), "maka");
-    }
-
-    #[test]
-    fn suspects_only_failures_a_missing_grant_explains() {
-        let failed = |text: &str| suspect(&ToolError::Failed(text.into()));
-        assert!(matches!(
-            failed("native page target AXFocusedWindow failed with AX error -25211"),
-            Some(Grant::Accessibility)
-        ));
-        assert!(matches!(
-            failed("AX operation refused (-25211)"),
-            Some(Grant::Accessibility)
-        ));
-        assert!(matches!(
-            failed("SCShareableContent::get failed: user declined"),
-            Some(Grant::ScreenRecording)
-        ));
-        assert!(failed("application has multiple open windows").is_none());
-        assert!(suspect(&ToolError::OutcomeUnknown("AX error -25211".into())).is_none());
     }
 
     #[test]

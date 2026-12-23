@@ -40,6 +40,16 @@ mount(
 
 /// The first frame of `app` on `os`.
 fn first_frame_of(app: &str, tag: &str, os: Os, idiom: Idiom) -> Vec<MountItem> {
+    first_frame_in(app, tag, os, idiom, Default::default())
+}
+
+fn first_frame_in(
+    app: &str,
+    tag: &str,
+    os: Os,
+    idiom: Idiom,
+    context: nsh_engine::EngineContext,
+) -> Vec<MountItem> {
     let dir = std::env::temp_dir().join(format!(
         "nsh-platform-{}-{tag}-{}-{idiom:?}",
         std::process::id(),
@@ -80,7 +90,7 @@ fn first_frame_of(app: &str, tag: &str, os: Os, idiom: Idiom) -> Vec<MountItem> 
         cache: nsh_engine::CacheOptions::off(),
         storage: None,
         clock: Default::default(),
-        context: Default::default(),
+        context,
         pinned: Default::default(),
         clipboard: None,
         host: Default::default(),
@@ -95,6 +105,31 @@ fn first_frame_of(app: &str, tag: &str, os: Os, idiom: Idiom) -> Vec<MountItem> 
     rx.recv_timeout(Duration::from_secs(5))
         .expect("first frame")
         .items
+}
+
+#[test]
+fn desktop_launch_matches_the_second_instance_payload() {
+    use nsh_core::single_instance::SecondInstance;
+
+    let launch = SecondInstance::new(vec!["--open".into(), "a b.txt".into()], "/home/u");
+    let items = first_frame_in(
+        r#"
+        import { Application, Window } from "nsh/desktop";
+        import { mount, Text } from "nsh";
+        Application.launch().args.pop();
+        mount(() => <Window id="main"><Text>{JSON.stringify(Application.launch())}</Text></Window>);
+    "#,
+        "launch",
+        Os::Linux,
+        Idiom::Desktop,
+        nsh_engine::EngineContext::default().with(launch.clone()),
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. }
+        if serde_json::from_str::<serde_json::Value>(&text.text).ok() == Some(launch.to_json())))
+    );
 }
 
 /// The first frame's texts and accessibility labels and hints on `os`.
@@ -1182,7 +1217,7 @@ fn macos_props_apply_on_macos_through_the_mount() {
 const GLASS_APP: &str = r#"import { mount, View } from "nsh";
 
 mount(() => (
-  <View>
+  <View style={{ glassContainerSpacing: 16 }}>
     <View style={{ backdropFilter: "blur(20px)", glassEffect: "clear interactive" }} />
     <View style={{ backdropFilter: "blur(20px)", glassEffect: "regular" }} />
   </View>
@@ -1194,12 +1229,16 @@ mount(() => (
 #[test]
 fn interactive_glass_reaches_ios_through_the_mount() {
     use nsh_core::GlassEffect;
-    let glass = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
+    let styles = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
         .into_iter()
         .filter_map(|item| match item {
             MountItem::ViewStyle { style, .. } => Some(*style),
             _ => None,
         })
+        .collect::<Vec<_>>();
+    assert!(styles.iter().any(|s| s.glass_container_spacing.0 == 16.0));
+    let glass = styles
+        .iter()
         .filter(|style| style.glass_effect != GlassEffect::None)
         .map(|style| (style.glass_effect, style.glass_interactive))
         .collect::<Vec<_>>();

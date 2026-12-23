@@ -96,9 +96,17 @@ pub struct TaskPlan<E, A> {
 fn is_zero(count: &u32) -> bool {
     *count == 0
 }
+const SCRIPT_ERROR_PREFIX: &str = "script-error-";
+
 impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
     pub fn script_state(&self) -> Option<&str> {
         self.script_state.as_deref()
+    }
+    pub fn last_dedupe_key(&self) -> Option<&str> {
+        self.last_dedupe_key.as_deref()
+    }
+    pub fn consecutive_errors(&self) -> u32 {
+        self.consecutive_errors
     }
     pub fn validate(&self) -> Result<(), Error> {
         crate::task::text(&self.task.id)?;
@@ -267,6 +275,7 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
         &mut self,
         now: i64,
         result: Result<ScriptOutcome, String>,
+        error_notice: impl FnOnce(&Self) -> Option<(E, String)>,
     ) -> Result<(), Error> {
         if self.task.status != Status::Active || self.pending.is_some() {
             return Ok(());
@@ -310,9 +319,30 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
             Err(error) => {
                 self.task.last_error = Some(error);
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                let suppress_notice = self.consecutive_errors > 1
+                    && self.task.runs.first().is_some_and(|run| {
+                        // Pre-admission blocks have no session; a cancelled queued message does.
+                        run.id.starts_with(SCRIPT_ERROR_PREFIX)
+                            && (run.outcome != Outcome::Blocked || run.session_id.is_some())
+                    });
+                if !suppress_notice && let Some((effect, body)) = error_notice(self) {
+                    self.pending = Some(Fire {
+                        id: format!("{SCRIPT_ERROR_PREFIX}{}", uuid::Uuid::new_v4()),
+                        task_id: self.task.id.clone(),
+                        scheduled_at: now,
+                        title: self.task.title.clone(),
+                        intent: Intent::Text { body },
+                        effect,
+                        authorization: self.authorization.clone(),
+                        trigger_payload: None,
+                    });
+                }
             }
         }
         self.task.updated_at = self.task.updated_at.max(now);
+        if self.pending.is_some() {
+            return Ok(());
+        }
         self.advance(now, None)
     }
 
@@ -323,7 +353,7 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
         Ok(())
     }
 
-    fn settle_inner(&mut self, run: Run) -> Result<(), Error> {
+    fn settle_inner(&mut self, mut run: Run) -> Result<(), Error> {
         let fire = self
             .pending
             .as_ref()
@@ -332,14 +362,21 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
             return Err(invalid("run does not settle the pending trigger"));
         }
         let paused = self.task.status == Status::Paused;
-        self.task.last_fire_at = Some(run.at);
         self.task.updated_at = run.at;
-        self.task.fire_count = self
-            .task
-            .fire_count
-            .checked_add(1)
-            .ok_or_else(|| invalid("fire count exhausted"))?;
-        self.task.last_error = (run.outcome != Outcome::Ok).then(|| run.message.clone());
+        if fire.id.starts_with(SCRIPT_ERROR_PREFIX) {
+            if run.outcome == Outcome::Ok {
+                run.outcome = Outcome::Failed;
+                run.message = format!("Script check failed. {}", run.message);
+            }
+        } else {
+            self.task.last_fire_at = Some(run.at);
+            self.task.fire_count = self
+                .task
+                .fire_count
+                .checked_add(1)
+                .ok_or_else(|| invalid("fire count exhausted"))?;
+            self.task.last_error = (run.outcome != Outcome::Ok).then(|| run.message.clone());
+        }
         self.task.runs.insert(0, run);
         self.pending = None;
         self.advance(self.task.updated_at, self.task.last_fire_at)?;

@@ -17,20 +17,29 @@
  * under the License.
  */
 
+mod consent;
+#[cfg(target_os = "ios")]
+pub(crate) mod dictation;
 mod operation;
+#[cfg(target_os = "ios")]
+pub(crate) mod preview;
+mod preview_stream;
+pub(crate) mod refresh;
+#[cfg(any(target_os = "ios", test))]
+mod wav;
 
 use maka_remote_client::{
     DeviceIdentity, FleetRouter, HostProfile, MirrorRequest, PairingNameError,
     PendingOperationJournal, PendingPairing, RelayAuthorization, RemoteCallHandle,
     RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, SavedHosts,
-    ServerConnectFailure, ServerConnection, ServerDirectory, ServerEnrollment, ServerHostEntry,
-    TlsTrust, validate_pairing_name,
+    ServerConnectFailure, ServerConnection, ServerDeviceDenial, ServerDirectory, ServerEnrollment,
+    ServerHostEntry, TlsTrust, validate_pairing_name,
 };
 use nsh_engine::{HostCall, HostChannel, HostSender};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::PathBuf,
     sync::{
@@ -54,6 +63,8 @@ const UPLOAD_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const CHAT_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.bootstrap",
+    "ios.takeSessionHead",
+    "ios.liveActivity",
     "ios.enrollServer",
     "ios.refreshServer",
     "ios.readMirror",
@@ -66,12 +77,47 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.removeHost",
     "ios.networkChange",
     "ios.renameHost",
+    "ios.setDictation",
     "ios.hostQuery",
     "ios.hostMutate",
     "ios.ackMutationProgress",
     "ios.subscribe",
     "ios.unsubscribe",
+    "ios.registerSpaceWebAssets",
+    "ios.unregisterSpaceWebAssets",
 ];
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum LiveActivity {
+    Update {
+        running: i32,
+        waiting: i32,
+        observed_at: f64,
+        partial: bool,
+        offline_waiting: bool,
+    },
+    Reconcile,
+    Clear,
+}
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn maka_activity_update(
+        running: i32,
+        waiting: i32,
+        observed_at: f64,
+        partial: bool,
+        offline_waiting: bool,
+    );
+    fn maka_activity_available() -> bool;
+    fn maka_activity_control(clear: bool);
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -182,8 +228,14 @@ struct Attempt {
     cancel: CancellationToken,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Authority {
+    Independent,
+    Server,
+}
+
 enum Admission {
-    Connecting(Attempt),
+    Connecting(Attempt, Authority),
     Error {
         reason: String,
         can_retry: bool,
@@ -217,19 +269,37 @@ struct Pending {
 }
 
 struct ActiveHost {
+    dictation_scope: Option<consent::Scope>,
+    dictation: CancellationToken,
+    authority: Authority,
     image_slots: Arc<Semaphore>,
     receipt_scope: Option<ReceiptScope>,
     id: u64,
     info: Value,
     retired: CancellationToken,
-    subscriptions: BTreeMap<String, (u64, AbortHandle)>,
+    subscriptions: BTreeMap<String, Subscription>,
+}
+
+struct Subscription {
+    generation: u64,
+    task: AbortHandle,
+    stage: Option<Arc<SyncMutex<preview_stream::Stage>>>,
+}
+
+impl Subscription {
+    fn abort(&self) {
+        if let Some(stage) = &self.stage {
+            stage.lock().unwrap().clear();
+        }
+        self.task.abort();
+    }
 }
 
 impl Drop for ActiveHost {
     fn drop(&mut self) {
         self.retired.cancel();
-        for (_, task) in self.subscriptions.values() {
-            task.abort();
+        for subscription in self.subscriptions.values() {
+            subscription.abort();
         }
     }
 }
@@ -337,8 +407,64 @@ impl AttachmentConnection {
     }
 }
 
+#[derive(Deserialize)]
+struct DirectoryRefresh {
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+struct MirrorRead {
+    generation: u64,
+    request: MirrorRequest,
+}
+
+struct JoinedServer {
+    connection: ServerConnection,
+    generation: u64,
+    refresh: Arc<Mutex<()>>,
+    sync: DirectorySync,
+    revoked: BTreeSet<String>,
+}
+
+impl JoinedServer {
+    fn new(connection: ServerConnection, generation: u64) -> Self {
+        Self {
+            connection,
+            generation,
+            refresh: Arc::default(),
+            sync: DirectorySync::Loading,
+            revoked: BTreeSet::new(),
+        }
+    }
+}
+
+enum DirectorySync {
+    Loading,
+    Ready(Arc<ServerDirectory>),
+    Unavailable(Option<Arc<ServerDirectory>>),
+    AccessDenied,
+    DeviceDenied(ServerDeviceDenial, Vec<RootId>),
+}
+
+impl DirectorySync {
+    fn denied(&self) -> bool {
+        matches!(self, Self::AccessDenied | Self::DeviceDenied(..))
+    }
+
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Ready(_) => "ready",
+            Self::Unavailable(_) => "unavailable",
+            Self::AccessDenied | Self::DeviceDenied(..) => "accessDenied",
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
+    refreshed: BTreeMap<String, refresh::Head>,
+    refresh_cursor: usize,
     generation: u64,
     pairing: Option<Attempt>,
     pending: Option<Pending>,
@@ -346,7 +472,8 @@ struct State {
     connections: BTreeMap<String, ActiveHost>,
     admissions: BTreeMap<String, Admission>,
     profiles: BTreeMap<String, HostProfile>,
-    directory: Option<Arc<ServerDirectory>>,
+    grants: BTreeMap<String, consent::Grant>,
+    server: Option<JoinedServer>,
     paused_directory_hosts: BTreeMap<String, String>,
     credentials: BTreeMap<String, Arc<RelayCredential>>,
     uploads: BTreeMap<ReceiptScope, Vec<UploadReceipt>>,
@@ -358,6 +485,21 @@ impl State {
         self.generation
     }
 
+    fn joined_server(&self, generation: u64) -> Result<&JoinedServer, String> {
+        self.server
+            .as_ref()
+            .filter(|server| server.generation == generation)
+            .ok_or_else(|| "Maka Server membership changed".into())
+    }
+
+    fn mirror_server(&self, generation: u64) -> Result<&ServerConnection, String> {
+        self.server
+            .as_ref()
+            .filter(|server| server.generation == generation && !server.sync.denied())
+            .map(|server| &server.connection)
+            .ok_or_else(|| "Maka Server access changed".into())
+    }
+
     fn cancel_pairing(&mut self) {
         if let Some(pairing) = self.pairing.take() {
             pairing.cancel.cancel();
@@ -365,40 +507,55 @@ impl State {
         self.pending = None;
     }
 
-    fn start_admission(&mut self, root: &str, cancel: CancellationToken) -> u64 {
+    fn start_admission(
+        &mut self,
+        root: &str,
+        cancel: CancellationToken,
+        authority: Authority,
+    ) -> u64 {
         self.clear_admission(root);
         let id = self.next_generation();
-        self.admissions
-            .insert(root.into(), Admission::Connecting(Attempt { id, cancel }));
+        self.admissions.insert(
+            root.into(),
+            Admission::Connecting(Attempt { id, cancel }, authority),
+        );
         id
     }
 
     fn clear_admission(&mut self, root: &str) {
-        if let Some(Admission::Connecting(attempt)) = self.admissions.remove(root) {
+        if let Some(Admission::Connecting(attempt, _)) = self.admissions.remove(root) {
             attempt.cancel.cancel();
         }
     }
 
     fn admitting(&self, root: &str, id: u64) -> bool {
-        matches!(self.admissions.get(root), Some(Admission::Connecting(attempt)) if attempt.id == id)
+        matches!(self.admissions.get(root), Some(Admission::Connecting(attempt, _)) if attempt.id == id)
     }
 
     fn current(&self, root: &str, id: u64) -> Option<&ActiveHost> {
         self.connections.get(root).filter(|active| active.id == id)
     }
 
+    fn directory(&self) -> Option<&Arc<ServerDirectory>> {
+        match &self.server.as_ref()?.sync {
+            DirectorySync::Ready(directory) | DirectorySync::Unavailable(Some(directory)) => {
+                Some(directory)
+            }
+            _ => None,
+        }
+    }
+
     fn directory_host(&self, root: &str) -> Option<&ServerHostEntry> {
-        self.directory
-            .as_ref()?
+        self.directory()?
             .hosts
             .iter()
             .find(|host| host.root_id.as_str() == root)
     }
 
     fn revoked(&self, root: &str) -> bool {
-        self.directory
+        self.server
             .as_ref()
-            .is_some_and(|directory| directory.revoked.iter().any(|id| id.as_str() == root))
+            .is_some_and(|server| server.revoked.contains(root))
     }
 
     fn peer(&self, root: &str) -> Option<&str> {
@@ -439,10 +596,10 @@ struct Bridge {
     peer_id: Arc<str>,
     saved: Arc<SyncMutex<SavedHosts>>,
     profile_path: PathBuf,
+    dictation_path: PathBuf,
     paused_directory_path: PathBuf,
     server_path: PathBuf,
-    server: SyncMutex<Option<ServerConnection>>,
-    server_update: Mutex<()>,
+    server_enrollment: Mutex<()>,
     profile_edits: Mutex<()>,
     pending_uri: SyncMutex<Option<String>>,
     channel: HostChannel,
@@ -451,6 +608,7 @@ struct Bridge {
     chat_mutation_timeout: Duration,
     tasks: TaskTracker,
     runtime: Handle,
+    web_mounts: maka_plugin_core::space_web::SpaceWebMountScope<'static>,
 }
 
 impl HostBridge {
@@ -477,12 +635,13 @@ impl HostBridge {
         chat_mutation_timeout: Duration,
     ) -> Result<Self, String> {
         let profile_path = support_dir.join("hosts.json");
+        let dictation_path = support_dir.join("dictation.json");
         let paused_directory_path = support_dir.join("paused-directory-hosts.json");
         let server_path = support_dir.join("maka-server.json");
-        let server = ServerConnection::load(&server_path).await.map_err(error)?;
-        let (identity, saved, paused_directory_hosts) = tokio::task::spawn_blocking({
+        let (identity, saved, paused_directory_hosts, grants) = tokio::task::spawn_blocking({
             let support_dir = support_dir.clone();
             let profile_path = profile_path.clone();
+            let dictation_path = dictation_path.clone();
             let paused_directory_path = paused_directory_path.clone();
             move || {
                 std::fs::create_dir_all(&support_dir).map_err(error)?;
@@ -493,11 +652,14 @@ impl HostBridge {
                     Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
                     Err(cause) => return Err(error(cause)),
                 };
-                Ok::<_, String>((identity, saved, paused))
+                Ok::<_, String>((identity, saved, paused, consent::load(&dictation_path)?))
             }
         })
         .await
         .map_err(error)??;
+        let server = ServerConnection::load_with_identity(&server_path, Some(&identity))
+            .await
+            .map_err(error)?;
         let journal = PendingOperationJournal::open(support_dir.join("pending-operations.sqlite3"))
             .await
             .map_err(error)?;
@@ -508,7 +670,9 @@ impl HostBridge {
         let bridge = Arc::new(Bridge {
             state: Mutex::new(State {
                 profiles,
+                grants,
                 paused_directory_hosts,
+                server: server.map(|connection| JoinedServer::new(connection, 0)),
                 ..State::default()
             }),
             fleet: FleetRouter::new(journal.clone()),
@@ -517,10 +681,10 @@ impl HostBridge {
             identity,
             saved: Arc::new(SyncMutex::new(saved)),
             profile_path,
+            dictation_path,
             paused_directory_path,
             server_path,
-            server: SyncMutex::new(server),
-            server_update: Mutex::new(()),
+            server_enrollment: Mutex::new(()),
             profile_edits: Default::default(),
             pending_uri: Default::default(),
             runtime,
@@ -529,6 +693,7 @@ impl HostBridge {
             shutdown: CancellationToken::new(),
             chat_mutation_timeout,
             tasks: TaskTracker::new(),
+            web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
         });
         for &name in ALLOWED_HOST_CALLS {
             let bridge = bridge.clone();
@@ -552,6 +717,7 @@ impl HostBridge {
     }
 
     fn stop(&self) {
+        self.bridge.web_mounts.clear();
         if !self.bridge.shutdown.is_cancelled() {
             for name in ALLOWED_HOST_CALLS {
                 self.bridge.channel.remove_handler(name);
@@ -561,9 +727,12 @@ impl HostBridge {
         }
     }
 
-    pub fn queue_onboarding_uri(&self, uri: String) {
-        if uri.starts_with("maka://pair/v1?payload=") || uri.starts_with("maka://server/v1?") {
-            *self.bridge.pending_uri.lock().expect("pairing URI lock") = Some(uri);
+    pub fn queue_launch_uri(&self, uri: String) {
+        if uri.starts_with("maka://pair/v1?payload=")
+            || uri.starts_with("maka://server/v1?")
+            || uri.starts_with("maka://room-invite/v1?")
+        {
+            *self.bridge.pending_uri.lock().expect("launch URI lock") = Some(uri);
         }
     }
 }
@@ -598,7 +767,8 @@ impl From<String> for MutationFailure {
 impl From<RemoteClientError> for MutationFailure {
     fn from(cause: RemoteClientError) -> Self {
         match cause {
-            RemoteClientError::MutationNotExecuted => Self::NotSubmitted(error(cause)),
+            // Unlike a preflight failure, this receipt retires the operation ID.
+            RemoteClientError::MutationNotExecuted => Self::Rejected(error(cause)),
             _ => Self::Unconfirmed(error(cause)),
         }
     }
@@ -635,6 +805,10 @@ impl Bridge {
             return;
         }
 
+        if name == "ios.setDictation" {
+            call.reply(self.dispatch(name, data).await);
+            return;
+        }
         self.shutdown
             .run_until_cancelled(async {
                 if name != "ios.subscribe" {
@@ -647,7 +821,7 @@ impl Bridge {
                     _ = caller.closed() => return,
                     result = tokio::time::timeout(
                         Duration::from_secs(30),
-                        self.open_subscription(data, caller.clone()),
+                        Box::pin(self.open_subscription(data, caller.clone())),
                     ) => result.unwrap_or_else(|_| Ok(SubscriptionSetup::Interrupted(
                         "Host subscription setup timed out".into(),
                     ))),
@@ -678,7 +852,7 @@ impl Bridge {
         let mut connections = BTreeMap::new();
         for (root, admission) in &state.admissions {
             let info = match admission {
-                Admission::Connecting(_) => json!({"status": "connecting"}),
+                Admission::Connecting(..) => json!({"status": "connecting"}),
                 Admission::Error {
                     reason,
                     can_retry,
@@ -701,6 +875,9 @@ impl Bridge {
                     .or_else(|| state.profiles.get(root).map(HostProfile::host_name))
                     .unwrap_or("WebSocket")
             );
+            if active.dictation_scope.is_some() {
+                status["connection"]["dictation"] = json!(state.dictation_choice(root, active));
+            }
             connections.insert(root.clone(), status);
         }
         let mut hosts: Vec<_> = state
@@ -719,6 +896,7 @@ impl Bridge {
                     "hostName": host.host_name(),
                     "platform": host.platform(),
                     "peerId": host.host_peer_id(),
+                    "pairingId": host.pairing_id(),
                     "endpoints": host.direct_endpoints(),
                     "relays": host.relays().iter().map(|relay| json!({
                         "url": relay.url, "quicPort": relay.quic_port,
@@ -727,15 +905,35 @@ impl Bridge {
                 })
             })
             .collect();
-        if let Some(directory) = &state.directory {
+        if let (Some(server), Some(directory)) = (&state.server, state.directory()) {
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
                 let status = connections.entry(root.to_owned()).or_insert_with(|| {
                     json!({"status": "offline", "autoReconnect": !state.reconnect_paused(root, host.peer_id.as_str())})
                 });
+                // A same-peer independent connection can outlive a directory refresh.
+                let binding = match state.connections.get(root) {
+                    Some(active) if active.authority != Authority::Server => None,
+                    _ => consent::Scope::notification_binding(
+                        server.connection.enrollment_id(),
+                        host,
+                    ),
+                };
                 hosts.push(json!({
+                    "serverBinding": binding,
                     "rootId": root, "hostName": host.display_name, "peerId": host.peer_id,
                     "endpoints": [], "mirrored": true, "status": status["status"],
+                }));
+            }
+        }
+        if let Some(DirectorySync::DeviceDenied(denial, roots)) =
+            state.server.as_ref().map(|s| &s.sync)
+        {
+            let reason = RemoteClientError::ServerDeviceDenied(*denial);
+            for root in roots {
+                connections.entry(root.as_str().to_owned()).or_insert_with(|| json!({
+                    "status": "error", "error": reason.to_string(),
+                    "serverConnectFailure": reason.server_connect_failure().code(), "autoReconnect": false,
                 }));
             }
         }
@@ -760,7 +958,11 @@ impl Bridge {
         json!({
             "revision": self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1,
             "devicePeerId": self.peer_id,
-            "serverConfigured": self.server.lock().unwrap().is_some(),
+            "server": state.server.as_ref().map(|server| json!({
+                "origin": server.connection.server_url().trim_end_matches('/'),
+                "generation": server.generation,
+                "sync": server.sync.code(),
+            })),
             "hosts": hosts,
             "connections": connections,
         })
@@ -768,12 +970,62 @@ impl Bridge {
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: Value) -> Result<Value, String> {
         match name {
+            "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
-                if let Some(uri) = self.pending_uri.lock().expect("pairing URI lock").take() {
-                    snapshot["pendingPairUri"] = Value::String(uri);
+                #[cfg(target_os = "ios")]
+                {
+                    // SAFETY: The native helper reads the app bundle without retaining Rust pointers.
+                    let available =
+                        tokio::task::spawn_blocking(|| unsafe { maka_activity_available() })
+                            .await
+                            .map_err(error)?;
+                    snapshot["liveActivityAvailable"] = json!(available);
+                }
+                if let Some(uri) = self.pending_uri.lock().expect("launch URI lock").take() {
+                    snapshot["pendingUri"] = Value::String(uri);
                 }
                 Ok(snapshot)
+            }
+            "ios.liveActivity" => {
+                let action: LiveActivity = decode(data)?;
+                #[cfg(target_os = "ios")]
+                match action {
+                    LiveActivity::Update {
+                        running,
+                        waiting,
+                        observed_at,
+                        partial,
+                        offline_waiting,
+                    } if running >= 0
+                        && waiting >= 0
+                        && observed_at.is_finite()
+                        && observed_at >= 0.0 =>
+                    {
+                        // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
+                        unsafe {
+                            maka_activity_update(
+                                running,
+                                waiting,
+                                observed_at,
+                                partial,
+                                offline_waiting,
+                            )
+                        };
+                    }
+                    LiveActivity::Update { .. } => {
+                        return Err("invalid Live Activity snapshot".into());
+                    }
+                    LiveActivity::Reconcile => unsafe { maka_activity_control(false) },
+                    LiveActivity::Clear => unsafe { maka_activity_control(true) },
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    let _ = action;
+                    return Err("Live Activities require iOS".into());
+                }
+                #[cfg(target_os = "ios")]
+                Ok(Value::Null)
             }
             "ios.beginPairing" => self.begin(decode(data)?).await,
             "ios.confirmPairing" => self
@@ -785,7 +1037,7 @@ impl Bridge {
                 if let Some(root) = decode::<Option<RootId>>(data["rootId"].clone())? {
                     if matches!(
                         state.admissions.get(root.as_str()),
-                        Some(Admission::Connecting(_))
+                        Some(Admission::Connecting(..))
                     ) {
                         state.clear_admission(root.as_str());
                         self.emit("ios.hostState", self.snapshot(&state));
@@ -796,9 +1048,15 @@ impl Bridge {
                 Ok(Value::Null)
             }
             "ios.enrollServer" => {
-                let _update = self.server_update.lock().await;
+                let _enrollment = self.server_enrollment.lock().await;
                 let input: ServerEnrollment = decode(data)?;
-                let previous = self.server.lock().unwrap().clone();
+                let previous = self
+                    .state
+                    .lock()
+                    .await
+                    .server
+                    .as_ref()
+                    .map(|s| s.connection.clone());
                 let server = ServerConnection::enroll(
                     &self.server_path,
                     &self.identity,
@@ -807,21 +1065,27 @@ impl Bridge {
                 )
                 .await
                 .map_err(error)?;
-                *self.server.lock().unwrap() = Some(server);
-                Ok(Value::Null)
+                let _edit = self.profile_edits.lock().await;
+                let mut state = self.state.lock().await;
+                self.retire_directory(&mut state);
+                state.server = Some(JoinedServer::new(server, state.next_generation()));
+                let snapshot = self.snapshot(&state);
+                self.emit("ios.hostState", snapshot.clone());
+                Ok(snapshot)
             }
-            "ios.refreshServer" => self.refresh_directory(None).await,
+            "ios.refreshServer" => {
+                let DirectoryRefresh { generation } = decode(data)?;
+                self.refresh_directory(generation, None).await
+            }
             "ios.readMirror" => {
-                let server = self
-                    .server
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or("Maka Server is not configured")?;
-                server
-                    .mirror(decode::<MirrorRequest>(data)?)
-                    .await
-                    .map_err(error)
+                let MirrorRead {
+                    generation,
+                    request,
+                } = decode(data)?;
+                let server = self.state.lock().await.mirror_server(generation)?.clone();
+                let result = server.mirror(request).await;
+                self.state.lock().await.mirror_server(generation)?;
+                result.map_err(error)
             }
             "ios.connectHost" => self.connect(decode(data)?).await,
             "ios.connectWebSocket" => self.direct(decode(data)?).await,
@@ -848,6 +1112,7 @@ impl Bridge {
                 }
                 Ok(Value::Null)
             }
+            "ios.setDictation" => self.set_dictation(decode(data)?).await,
             "ios.renameHost" => self
                 .rename(decode(data)?)
                 .await
@@ -867,7 +1132,7 @@ impl Bridge {
                         image,
                     )
                 };
-                let query = calls.query(&rpc.endpoint, &rpc.method, rpc.input);
+                let query = Box::pin(calls.query(&rpc.endpoint, &rpc.method, rpc.input));
                 let value = if let Some((slots, retired)) = image {
                     // Bound actual remote streams across overlapping/replaced previews.
                     // A JS host.call timeout alone doesn't drop the native query.
@@ -893,24 +1158,58 @@ impl Bridge {
                     generation,
                 } = decode(data)?;
                 let mut state = self.state.lock().await;
-                let task = state
+                let subscription = state
                     .connections
                     .get_mut(root_id.as_str())
                     .and_then(|host| {
                         if host
                             .subscriptions
                             .get(&subscription_id)
-                            .is_some_and(|(id, _)| *id == generation)
+                            .is_some_and(|sub| sub.generation == generation)
                         {
                             host.subscriptions.remove(&subscription_id)
                         } else {
                             None
                         }
                     });
-                if let Some((_, task)) = &task {
-                    task.abort();
+                if let Some(sub) = &subscription {
+                    sub.abort();
                 }
-                Ok(json!({"cancelled": task.is_some()}))
+                Ok(json!({"cancelled": subscription.is_some()}))
+            }
+            "ios.registerSpaceWebAssets" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct RegisterSpaceWebAssetsInput {
+                    space_id: String,
+                    entry_path: String,
+                    files: std::collections::BTreeMap<String, String>,
+                }
+                let input: RegisterSpaceWebAssetsInput = decode(data)?;
+                crate::register_space_web_scheme();
+                let mut decoded = std::collections::BTreeMap::new();
+                for (path, b64) in input.files {
+                    let bytes =
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                            .map_err(|e| {
+                                format!("invalid base64 for space web asset {path}: {e}")
+                            })?;
+                    decoded.insert(path, bytes);
+                }
+                let mount_id =
+                    self.web_mounts
+                        .register(&input.space_id, &input.entry_path, decoded)?;
+                Ok(json!({"ok": true, "mountId": mount_id}))
+            }
+            "ios.unregisterSpaceWebAssets" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct UnregisterSpaceWebAssetsInput {
+                    mount_id: String,
+                }
+                let input: UnregisterSpaceWebAssetsInput = decode(data)?;
+                self.web_mounts.unregister(&input.mount_id);
+                Ok(json!({"ok": true}))
             }
             _ => unreachable!("registered iOS Host call"),
         }
@@ -971,14 +1270,16 @@ impl Bridge {
             .as_millis()
             .try_into()
             .map_err(error)?;
+        // In debug builds, inline dial futures can overflow small iOS thread
+        // stacks through nested cancellation and dispatch frames.
         let pairing = cancel
-            .run_until_cancelled(PendingPairing::begin(
+            .run_until_cancelled(Box::pin(PendingPairing::begin(
                 &self.identity,
                 uri.trim(),
                 now,
                 credential.as_deref().map(RelayCredential::authorization),
                 &saved,
-            ))
+            )))
             .await
             .ok_or("connection cancelled")?
             .map_err(error)?;
@@ -1041,7 +1342,7 @@ impl Bridge {
                 .expect("pending pairing has an attempt")
                 .cancel
                 .child_token();
-            let id = state.start_admission(&root, cancel.clone());
+            let id = state.start_admission(&root, cancel.clone(), Authority::Independent);
             state.redeeming.insert(
                 id,
                 Redeeming {
@@ -1073,9 +1374,7 @@ impl Bridge {
         sas: &str,
         label: &str,
     ) -> Result<Value, String> {
-        let redeemed = pending
-            .pairing
-            .redeem(sas, Some(label.to_owned()))
+        let redeemed = Box::pin(pending.pairing.redeem(sas, Some(label.to_owned())))
             .await
             .map_err(error)?;
         self.save_redeemed(id, redeemed.profile().clone(), pending.credential)
@@ -1084,7 +1383,7 @@ impl Bridge {
             return Err("pairing saved; connection cancelled".into());
         }
         let (_, connection) = cancel
-            .run_until_cancelled(redeemed.admit())
+            .run_until_cancelled(Box::pin(redeemed.admit()))
             .await
             .ok_or("pairing saved; connection cancelled")?
             .map_err(error)?;
@@ -1098,7 +1397,7 @@ impl Bridge {
         credential: Option<Arc<RelayCredential>>,
     ) -> Result<(), String> {
         // Redeem spends the invite. Save even after cancellation, unless unpaired.
-        let root = profile.root_id().to_owned();
+        let root = profile.root_id().parse::<RootId>().map_err(error)?;
         let _edit = self.profile_edits.lock().await;
         let paused = self
             .state
@@ -1112,15 +1411,17 @@ impl Bridge {
         self.persist_profile(&profile).await?;
         {
             let mut state = self.state.lock().await;
-            state.profiles.insert(root.to_owned(), profile);
+            self.remove_connection(&mut state, &root);
+            state.profiles.insert(root.to_string(), profile);
             match credential {
                 Some(credential) => {
-                    state.credentials.insert(root.to_owned(), credential);
+                    state.credentials.insert(root.to_string(), credential);
                 }
                 None => {
-                    state.credentials.remove(&root);
+                    state.credentials.remove(root.as_str());
                 }
             }
+            self.emit("ios.hostState", self.snapshot(&state));
         }
         Ok(())
     }
@@ -1234,27 +1535,141 @@ impl Bridge {
         Ok(snapshot)
     }
 
+    fn retire_directory(&self, state: &mut State) {
+        let Some(directory) = state.directory() else {
+            return;
+        };
+        let directory = Arc::clone(directory);
+        for host in &directory.hosts {
+            self.retire_server_host(state, &host.root_id.clone().into());
+        }
+    }
+
+    fn retire_server_host(&self, state: &mut State, root: &RootId) {
+        if matches!(
+            state.admissions.get(root.as_str()),
+            Some(
+                Admission::Connecting(_, Authority::Server)
+                    | Admission::Error {
+                        server_failure: Some(_),
+                        ..
+                    }
+            )
+        ) {
+            state.clear_admission(root.as_str());
+        }
+        if state
+            .connections
+            .get(root.as_str())
+            .is_some_and(|active| active.authority == Authority::Server)
+        {
+            self.remove_connection(state, root);
+        }
+    }
+
+    fn deny_server(&self, state: &mut State, denial: DirectorySync) {
+        self.retire_directory(state);
+        // Fence reads already in flight even if access recovers before they return.
+        if !state.server.as_ref().unwrap().sync.denied() {
+            let generation = state.next_generation();
+            state.server.as_mut().unwrap().generation = generation;
+        }
+        state.server.as_mut().unwrap().sync = denial;
+    }
+
     async fn refresh_directory(
         self: &Arc<Self>,
+        generation: u64,
         manual_root: Option<&str>,
     ) -> Result<Value, String> {
-        let _update = self.server_update.lock().await;
-        let server = self.server.lock().unwrap().clone();
-        let Some(server) = server else {
-            return Ok(self.snapshot(&*self.state.lock().await));
+        // Serialize polls and manual retries only within this membership, never across replacement.
+        let refresh = {
+            let state = self.state.lock().await;
+            state.joined_server(generation)?.refresh.clone()
         };
-        let directory = Arc::new(server.directory().await.map_err(error)?);
-        let device_denial = directory.device_denial(&self.identity);
-        let admissions = {
+        let (directory, admissions) = {
+            let _refresh = refresh.lock().await;
+            let server = {
+                let state = self.state.lock().await;
+                state.joined_server(generation)?.connection.clone()
+            };
+            let response = server.directory().await;
+            let _edit = self.profile_edits.lock().await;
             let mut state = self.state.lock().await;
-            let mut retired = directory.revoked.clone();
+            state.joined_server(generation)?;
+            let mut directory = match response {
+                Ok(directory) => directory,
+                Err(cause) => {
+                    let auth_rejected = cause.is_auth_rejected();
+                    if auth_rejected {
+                        self.deny_server(&mut state, DirectorySync::AccessDenied);
+                    } else if !state.server.as_ref().unwrap().sync.denied() {
+                        let last = state.directory().cloned();
+                        state.server.as_mut().unwrap().sync = DirectorySync::Unavailable(last);
+                    }
+                    let snapshot = self.snapshot(&state);
+                    drop(state);
+                    if auth_rejected {
+                        server.clear_relay_grants().await;
+                    }
+                    self.emit("ios.hostState", snapshot.clone());
+                    return if manual_root.is_some() {
+                        Err(error(cause))
+                    } else {
+                        Ok(snapshot)
+                    };
+                }
+            };
+            let device_denial = directory.device_denial(&self.identity);
+            if device_denial.is_none() {
+                state.server.as_mut().unwrap().revoked.clear();
+            }
+            for root in directory.revoked.drain(..) {
+                state.clear_admission(root.as_str());
+                self.remove_connection(&mut state, &root);
+                state
+                    .server
+                    .as_mut()
+                    .unwrap()
+                    .revoked
+                    .insert(root.as_str().to_owned());
+            }
+            if let Some(denial) = device_denial {
+                let roots = directory
+                    .hosts
+                    .into_iter()
+                    .map(|host| host.root_id.into())
+                    .collect();
+                self.deny_server(&mut state, DirectorySync::DeviceDenied(denial, roots));
+                let snapshot = self.snapshot(&state);
+                drop(state);
+                server.clear_relay_grants().await;
+                self.emit("ios.hostState", snapshot.clone());
+                return if manual_root.is_some() {
+                    Err(error(denial))
+                } else {
+                    Ok(snapshot)
+                };
+            }
+            let directory = Arc::new(directory);
+            let mut retired = Vec::new();
             for host in &directory.hosts {
-                let previous = state.peer(host.root_id.as_str());
-                if !host.online || previous != Some(host.peer_id.as_str()) {
+                let root = host.root_id.as_str();
+                let previous = state.directory_host(root);
+                let peer = previous
+                    .map(|entry| entry.peer_id.as_str())
+                    .or_else(|| state.profiles.get(root).map(HostProfile::host_peer_id));
+                if peer != Some(host.peer_id.as_str()) {
+                    // A connection to a different peer must never back the new directory entry.
+                    state.clear_admission(host.root_id.as_str());
+                    self.remove_connection(&mut state, &host.root_id.clone().into());
+                } else if !host.online
+                    || previous.is_some_and(|old| old.authorization_id != host.authorization_id)
+                {
                     retired.push(host.root_id.clone().into());
                 }
             }
-            if let Some(previous) = &state.directory {
+            if let Some(previous) = state.directory() {
                 retired.extend(
                     previous
                         .hosts
@@ -1269,13 +1684,8 @@ impl Bridge {
                 );
             }
             for root in retired {
-                state.clear_admission(root.as_str());
-                self.remove_connection(&mut state, &root);
+                self.retire_server_host(&mut state, &root);
             }
-            let access_changed = state
-                .directory
-                .as_ref()
-                .is_some_and(|previous| previous.device_denial(&self.identity) != device_denial);
             let mut admissions = Vec::new();
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
@@ -1283,22 +1693,23 @@ impl Bridge {
                     && !state.reconnect_paused(root, host.peer_id.as_str())
                     && !state.connections.contains_key(root)
                     && match state.admissions.get(root) {
-                        Some(Admission::Connecting(_)) => false,
+                        Some(Admission::Connecting(..)) => false,
                         Some(Admission::Error {
                             can_retry: false, ..
-                        }) => manual_root == Some(root) || access_changed,
+                        }) => manual_root == Some(root),
                         _ => true,
                     }
                 {
                     let cancel = self.shutdown.child_token();
-                    let id = state.start_admission(root, cancel.clone());
+                    let id = state.start_admission(root, cancel.clone(), Authority::Server);
                     admissions.push((host.clone(), id, cancel));
                 }
             }
-            state.directory = Some(directory.clone());
+            state.server.as_mut().unwrap().sync = DirectorySync::Ready(directory.clone());
             self.emit("ios.hostState", self.snapshot(&state));
-            admissions
+            (directory, admissions)
         };
+        // Admissions are now fenced by id; a slow dial must not delay the next revocation.
         let mut dials = tokio::task::JoinSet::new();
         for (host, id, cancel) in admissions {
             let bridge = self.clone();
@@ -1308,14 +1719,8 @@ impl Bridge {
                 let mut can_retry = true;
                 let mut server_failure = ServerConnectFailure::Unknown;
                 let result = async {
-                    let dial = async {
-                        match device_denial {
-                            Some(denial) => Err(denial.into()),
-                            None => directory.connect(&bridge.identity, &host).await,
-                        }
-                    };
                     let connection = cancel
-                        .run_until_cancelled(dial)
+                        .run_until_cancelled(Box::pin(directory.connect(&bridge.identity, &host)))
                         .await
                         .ok_or("connection cancelled")?
                         .map_err(|cause| {
@@ -1357,6 +1762,7 @@ impl Bridge {
                 if request.automatic {
                     return Ok(self.snapshot(&state));
                 }
+                let generation = state.server.as_ref().unwrap().generation;
                 let peer = host.peer_id.to_string();
                 let profile = state
                     .profiles
@@ -1369,7 +1775,7 @@ impl Bridge {
                 }
                 self.set_directory_pause(root, &peer, false).await?;
                 drop(edit);
-                return self.refresh_directory(Some(root)).await;
+                return self.refresh_directory(generation, Some(root)).await;
             }
             let supplied = match (request.relay_url, request.relay_token) {
                 (None, None) => None,
@@ -1405,17 +1811,17 @@ impl Bridge {
                     (state, profile)
                 };
             let credential = supplied.or_else(|| state.credentials.get(root).cloned());
-            let id = state.start_admission(root, cancel.clone());
+            let id = state.start_admission(root, cancel.clone(), Authority::Independent);
             self.emit("ios.hostState", self.snapshot(&state));
             (id, profile, credential)
         };
         let mut can_retry = true;
         let result = async {
             let connection = cancel
-                .run_until_cancelled(profile.reconnect(
+                .run_until_cancelled(Box::pin(profile.reconnect(
                     &self.identity,
                     credential.as_deref().map(RelayCredential::authorization),
-                ))
+                )))
                 .await
                 .ok_or("connection cancelled")?
                 .map_err(|cause| {
@@ -1435,13 +1841,13 @@ impl Bridge {
         let cancel = CancellationToken::new();
         let id = {
             let mut state = self.state.lock().await;
-            let id = state.start_admission(root, cancel.clone());
+            let id = state.start_admission(root, cancel.clone(), Authority::Independent);
             self.emit("ios.hostState", self.snapshot(&state));
             id
         };
         let result = async {
             let connection = cancel
-                .run_until_cancelled(RemoteHostConnection::connect_websocket(
+                .run_until_cancelled(Box::pin(RemoteHostConnection::connect_websocket(
                     direct.endpoint.trim(),
                     TlsTrust::System,
                     direct.bearer.into(),
@@ -1449,7 +1855,7 @@ impl Bridge {
                     direct
                         .client_instance
                         .map_or_else(|| self.peer_id.clone(), Into::into),
-                ))
+                )))
                 .await
                 .ok_or("connection cancelled")?
                 .map_err(error)?;
@@ -1561,12 +1967,17 @@ impl Bridge {
         let can_recover = endpoints.iter().any(|endpoint| endpoint == "receipts");
         let (snapshot, uploads) = {
             let mut state = self.state.lock().await;
-            if retired.is_cancelled()
-                || state.revoked(root)
-                || !matches!(state.admissions.get(root), Some(Admission::Connecting(attempt)) if attempt.id == id && !attempt.cancel.is_cancelled())
-            {
-                return Err("connection was superseded".into());
-            }
+            let authority = match state.admissions.get(root) {
+                Some(Admission::Connecting(attempt, authority))
+                    if attempt.id == id
+                        && !attempt.cancel.is_cancelled()
+                        && !retired.is_cancelled()
+                        && !state.revoked(root) =>
+                {
+                    *authority
+                }
+                _ => return Err("connection was superseded".into()),
+            };
             self.fleet
                 .register(root_id.clone(), Arc::new(calls.clone()))
                 .map_err(error)?;
@@ -1600,9 +2011,17 @@ impl Bridge {
                 "session": connection.session(), "generation": id, "endpoints": endpoints,
                 "pathSummary": path_summary(connection.path_summary()), "transport": transport,
             });
+            let dictation_scope = if transport == "quic" {
+                state.dictation_scope(root, authority)
+            } else {
+                None
+            };
             state.connections.insert(
                 root.into(),
                 ActiveHost {
+                    dictation_scope,
+                    dictation: retired.child_token(),
+                    authority,
                     image_slots: Arc::new(Semaphore::new(4)),
                     receipt_scope,
                     id,
@@ -1625,7 +2044,7 @@ impl Bridge {
             &self.runtime,
         );
         if can_recover {
-            self.start_reconciliation(root_id, id, retired, calls.clone());
+            self.start_reconciliation(root_id, retired, calls.clone());
         }
         if let Some((scope, references)) = uploads {
             for reference in references {
@@ -1752,9 +2171,9 @@ impl Bridge {
                     }
                     disconnected = &mut disconnected => {
                         let mut state = self.state.lock().await;
-                        if state.current(root, id).is_some() {
+                        if let Some(active) = state.current(root, id) {
+                            let mirrored = active.authority == Authority::Server;
                             self.remove_connection(&mut state, &root_id);
-                            let mirrored = state.directory_host(root).is_some();
                             if let Err(cause) = disconnected
                                 && (mirrored || state.profiles.contains_key(root))
                             {
@@ -1845,7 +2264,8 @@ impl Bridge {
             }
             Err(cause) => return Err(error(cause)),
         };
-        self.register_subscription(root, active, id, sender, subscription)
+        let stage = rpc.endpoint == "computer" && rpc.method == "watchStage";
+        self.register_subscription(root, active, id, sender, subscription, stage)
             .await
     }
 
@@ -1856,14 +2276,20 @@ impl Bridge {
         id: String,
         sender: HostSender,
         mut subscription: RemoteSubscription,
+        is_stage: bool,
     ) -> Result<SubscriptionSetup, String> {
         let mut state = self.state.lock().await;
         if sender.is_closed() {
             return Err("app closed during subscription setup".into());
         }
-        if state.current(root.as_str(), active).is_none() {
+        let Some(host) = state.current(root.as_str(), active) else {
             return Err("remote Host changed during subscription setup".into());
-        }
+        };
+        let stage = is_stage.then(|| {
+            let stage = preview_stream::Stage::new(host.retired.clone());
+            Arc::new(SyncMutex::new(stage))
+        });
+        let updates = stage.clone();
         let generation = state.next_generation();
         let (start, wait) = oneshot::channel::<()>();
         let bridge = self.clone();
@@ -1878,6 +2304,9 @@ impl Bridge {
                     loop {
                         match subscription.next().await {
                             Ok(Some(item)) => {
+                                if let Some(stage) = &updates {
+                                    stage.lock().unwrap().update(&item);
+                                }
                                 if !sender.send(
                                     "ios.subscriptionItem",
                                     json!({
@@ -1893,10 +2322,13 @@ impl Bridge {
                     }
                 } => outcome,
             };
+            if let Some(stage) = updates {
+                stage.lock().unwrap().clear();
+            }
             drop(subscription);
             let mut state = bridge.state.lock().await;
             if let Some(host) = state.connections.get_mut(host_root.as_str())
-                && host.subscriptions.get(&key).is_some_and(|(current, _)| *current == generation)
+                && host.subscriptions.get(&key).is_some_and(|sub| sub.generation == generation)
             {
                 host.subscriptions.remove(&key);
                 if let Some(outcome) = outcome {
@@ -1915,10 +2347,12 @@ impl Bridge {
             .connections
             .get_mut(root.as_str())
             .expect("matched active Host");
-        if let Some((_, replaced)) = host
-            .subscriptions
-            .insert(id.clone(), (generation, task.abort_handle()))
-        {
+        let subscription = Subscription {
+            generation,
+            task: task.abort_handle(),
+            stage,
+        };
+        if let Some(replaced) = host.subscriptions.insert(id.clone(), subscription) {
             replaced.abort();
         }
         Ok(SubscriptionSetup::Opened(root, id, generation, start))

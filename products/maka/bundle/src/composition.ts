@@ -44,6 +44,7 @@ export const packageNames = [
   'quick-notes',
   'quick-qa',
   'notes',
+  'stage-browser',
   'channel-discord',
   'channel-wechat',
   'channel-telegram',
@@ -90,6 +91,7 @@ export const instanceNames = [
   'quick-notes-ui',
   'quick-qa-ui',
   'notes-ui',
+  'stage-browser-ui',
   'channel-discord-ui',
   'channel-wechat-ui',
   'channel-telegram-ui',
@@ -173,6 +175,7 @@ const defaultUi = {
   'quick-notes-ui': { package: 'quick-notes', views: {} },
   'quick-qa-ui': { package: 'quick-qa', views: {} },
   'notes-ui': { package: 'notes', views: {} },
+  'stage-browser-ui': { package: 'stage-browser', views: {}, disabled: true },
   'channel-discord-ui': { package: 'channel-discord', views: {} },
   'channel-wechat-ui': { package: 'channel-wechat', views: {} },
   'channel-telegram-ui': { package: 'channel-telegram', views: {} },
@@ -224,12 +227,14 @@ function defaultUiNode(
   key: string,
   aliases: UiAliases,
 ): CompositionNode {
+  const entry = defaultUi[name];
   return {
     key,
-    package: { source: 'pinned', package: packages[defaultUi[name].package] },
+    package: { source: 'pinned', package: packages[entry.package] },
     usePackage: 'ui',
     configuration: { values: defaultUiValues(name, aliases) },
     bindings: {},
+    ...('disabled' in entry && entry.disabled ? { disabled: true } : {}),
   };
 }
 
@@ -280,6 +285,10 @@ function settingsComposition(configuration: CompositionConfiguration) {
       settings: node('settings', {
         locale: configuration.locale,
       }),
+      'stage-browser': {
+        ...node('stage-browser'),
+        disabled: true,
+      },
       'channel-discord': node(
         'channel-discord',
         {},
@@ -410,6 +419,9 @@ export function composition(configuration: CompositionConfiguration): Applicatio
     workspaceUiImports,
   );
   source.host.instances['notes-ui']!.bindings = selectUiBindings(bindings, ['agent', 'notes']);
+  source.host.instances['stage-browser-ui']!.bindings = {
+    control: [{ kind: 'instance' as const, path: ['stage-browser'], export: 'control' }],
+  };
   source.host.instances['quick-chat-ui']!.bindings = selectUiBindings(bindings, ['agent']);
   source.host.instances['quick-notes-ui']!.bindings = selectUiBindings(bindings, ['notes']);
   source.host.instances['quick-qa-ui']!.bindings = selectUiBindings(bindings, ['agent']);
@@ -463,8 +475,8 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
   ];
   if (computerMethods.length && !configuration.computer)
     throw new Error('Computer tools require an explicit native installation');
-  if (computerMethods.some((method) => !['evaluate', 'reset'].includes(method)))
-    throw new Error('Model Computer tools select only evaluate and reset');
+  if (computerMethods.some((method) => !['desktop', 'browser'].includes(method)))
+    throw new Error('Model Computer tools select only desktop and browser');
   if (computerMethods.length)
     host.instances['workspace-computer'] = node('workspace-computer', {
       ...configuration.computer,
@@ -619,6 +631,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       ...(asksQuestions ? { questions: [local('questions', 'questions')] } : {}),
       ...(fileMethods.length ? { files: [local('workspace-files', 'files')] } : {}),
       ...(processMethods.length ? { processes: [local('workspace-processes', 'processes')] } : {}),
+      toolProviders: [local('stage-browser', 'tools')],
     },
   );
   if (asksForms || executors.length) host.instances.forms = node('forms');

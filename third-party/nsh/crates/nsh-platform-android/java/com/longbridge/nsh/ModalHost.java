@@ -2,7 +2,9 @@ package com.longbridge.nsh;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
+import android.annotation.TargetApi;
 import android.app.Dialog;
 import android.content.Context;
 import android.graphics.drawable.ColorDrawable;
@@ -15,6 +17,8 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
 
 /**
  * `<modal>`: content presented in its own dialog window over the app. The
@@ -35,10 +39,17 @@ final class ModalHost {
     /** The content reaches under the status bar (else it starts below). */
     private boolean translucent;
     private boolean closing;
+    /** Predictive back: how far the running gesture has taken the content. */
+    private final ModalBackPreview backPreview = new ModalBackPreview();
+    /** A cancelled or completed gesture settling the content back to rest, while it runs. */
+    private ValueAnimator backSettle;
+    /** What the preview last wrote as each panel's translation, in `backPanels` order. */
+    private float[] backWritten;
     /**
      * Ends the presentation or dismissal through the shader that runs (or
-     * waits for its layout to start) at once: the dialog settles where it
-     * ends and its event goes out. Null while none does.
+     * waits for its layout to start), or the entrance waiting for the
+     * window's first frame, at once: the dialog settles where it ends and
+     * its event goes out. Null while none does.
      */
     private Runnable ending;
 
@@ -103,6 +114,24 @@ final class ModalHost {
         return v instanceof Container;
     }
 
+    /**
+     * What shows under the dialog window that `chain` (views from a window's
+     * root down) starts at, bottom to top: the app's view, then the windows
+     * of the dialogs shown under it ({@link Mounter#under}). Empty when the
+     * chain is in no modal's window. A dialog's window holds none of them,
+     * so a backdrop in it draws them itself ({@link Backdrop}).
+     */
+    static java.util.List<View> under(java.util.List<View> chain) {
+        for (int i = 0; i < chain.size(); i++) {
+            View v = chain.get(i);
+            if (v instanceof Container) {
+                ModalHost modal = ((Container) v).modal();
+                return modal.mounter.under(modal);
+            }
+        }
+        return java.util.Collections.emptyList();
+    }
+
     void show() {
         if (dialog != null && !closing) return;
         // A dismissal through the shader still running ends first: its
@@ -130,7 +159,34 @@ final class ModalHost {
         };
         if (shaderIn(dialog, animateIn)) return;
         container.setAlpha(animation == 1 ? 0 : 1);
-        container.post(animateIn);
+        enterOnFirstFrame(dialog, animateIn);
+    }
+
+    /**
+     * Starts the entrance as the new dialog window's first frame is about to draw: laid out by then, so a slide
+     * starts its height down, and the frame draws where the entrance starts. Posted, it ran after that frame, which
+     * showed the dialog at rest first (#5263). Ended before that frame (dismissed, or the activity going), the
+     * dialog shows at once and `onShow` goes out.
+     */
+    private void enterOnFirstFrame(Dialog d, Runnable animateIn) {
+        android.view.ViewTreeObserver.OnPreDrawListener[] pending = new android.view.ViewTreeObserver.OnPreDrawListener[1];
+        Runnable[] end = new Runnable[1];
+        pending[0] = () -> {
+            container.getViewTreeObserver().removeOnPreDrawListener(pending[0]);
+            if (ending != end[0] || dialog != d || closing) return true;
+            ending = null;
+            animateIn.run();
+            return true;
+        };
+        end[0] = () -> {
+            container.getViewTreeObserver().removeOnPreDrawListener(pending[0]);
+            container.setAlpha(1);
+            container.setTranslationY(0);
+            mounter.event(id, Native.SHOW);
+        };
+        ending = end[0];
+        // Not drawn yet, the window hands out a floating observer, merged into its own as it is attached.
+        container.getViewTreeObserver().addOnPreDrawListener(pending[0]);
     }
 
     /** Makes the dialog window and shows the content in it, without an animation. */
@@ -160,24 +216,27 @@ final class ModalHost {
             window.setWindowAnimations(0);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            window.setStatusBarColor(0);
-            window.setNavigationBarColor(0);
+            if (!WindowSetup.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, context.getApplicationInfo().targetSdkVersion)) {
+                LegacySystemBars.edgeToEdge(window);
+            }
             // With three-button navigation the system lays a translucent scrim
             // over a transparent navigation bar (API 29+): a grey band across
             // the bottom of the app's popup, which reaches under the bar.
             if (Build.VERSION.SDK_INT >= 29) window.setNavigationBarContrastEnforced(false);
-            if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false);
-            else window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
         // No background of NSH's own: the app's popup (and backdrop) has its look.
         container.setBackgroundColor(0);
         dialog.setCancelable(false);
         backKeyDown = false;
         dialog.setOnKeyListener((d, keyCode, event) -> backKey(event));
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            dialog.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, new ModalBack());
+        } else if (Build.VERSION.SDK_INT >= 33) {
             dialog.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::backPressed);
         }
+        resetBackTransform();
         dialog.show();
         // The dialog's own root takes the fallback focus (its id is the modal's).
         if (!container.hasFocus()) container.requestFocus();
@@ -206,9 +265,11 @@ final class ModalHost {
         finishChange();
         // Ends its own animation where it is going: `onShow` goes out, or the dismissed dialog goes.
         container.animate().cancel();
+        cancelBackSettle();
         if (dialog == null || closing) return;
         container.setAlpha(1);
         container.setTranslationY(0);
+        resetBackTransform();
         awayFocus = container.findFocus();
         keys.focusLost();
         if (mounter.handle() != 0) Native.keyReset(mounter.handle());
@@ -265,9 +326,10 @@ final class ModalHost {
         if (!throughShader()) return false;
         // Its first frame shows the dialog; until then the app shows alone.
         container.setAlpha(0);
+        // Laid out by then: started at once, the next frame draws where the entrance starts (#5263).
         Runnable own = () -> {
             container.setAlpha(animation == 1 ? 0 : 1);
-            container.post(animateIn);
+            animateIn.run();
         };
         Runnable presented = () -> {
             container.setAlpha(1);
@@ -317,7 +379,6 @@ final class ModalHost {
     }
 
     /** The dialog's bar icons as the activity's. */
-    @SuppressWarnings("deprecation")
     private void matchSystemBars(Window window) {
         android.app.Activity activity = SystemUi.activity(mounter.context);
         if (window == null || activity == null) return;
@@ -329,10 +390,9 @@ final class ModalHost {
                     | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
             to.setSystemBarsAppearance(from.getSystemBarsAppearance() & mask, mask);
         } else {
-            int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            View decor = window.getDecorView();
-            int own = activity.getWindow().getDecorView().getSystemUiVisibility() & mask;
-            decor.setSystemUiVisibility(decor.getSystemUiVisibility() & ~mask | own);
+            int mask = LegacySystemBars.LIGHT_BARS;
+            int own = LegacySystemBars.lightBars(activity.getWindow().getDecorView(), mask);
+            LegacySystemBars.setLightBars(window.getDecorView(), own, mask);
         }
     }
 
@@ -370,10 +430,169 @@ final class ModalHost {
     void backPressed() {
         backKeyDown = false;
         if (closing) return;
+        // A page in full screen (in this dialog's window, as a rule) leaves it first, as in the activity.
+        if (mounter.leaveWebFullScreen()) return;
         mounter.requestClose(id, "cancel");
         if (closeOnEscape) {
             dismiss();
             mounter.modalClosed(this);
+        }
+    }
+
+    /**
+     * Predictive back (Android 14+): the gesture that will ask this dialog
+     * to close follows the finger first: the panel slides down and shrinks
+     * a little while it runs ({@link ModalBackPreview}; the backdrop behind
+     * it stays put), settles back when the gesture is cancelled, and on
+     * completion hands over to {@link #backPressed} — the close, or the
+     * panel's own exit under it, carries on from where the gesture left it.
+     * With the animators off (less motion) nothing moves, and the press
+     * still runs on completion; below Android 14 the plain callback in
+     * {@link #present} runs the press at once, as before.
+     */
+    @TargetApi(34)
+    private final class ModalBack implements OnBackAnimationCallback {
+        @Override
+        public void onBackStarted(BackEvent event) {
+            cancelBackSettle();
+            applyBackPreview(event.getProgress());
+        }
+
+        @Override
+        public void onBackProgressed(BackEvent event) {
+            applyBackPreview(event.getProgress());
+        }
+
+        @Override
+        public void onBackCancelled() {
+            settleBackPreview();
+        }
+
+        @Override
+        public void onBackInvoked() {
+            backPressed();
+            // Closing now (closeOnEscape): dismiss owns the exit, the settle
+            // returns at once and present() resets the preview next show.
+            settleBackPreview();
+        }
+    }
+
+    /** The running gesture at `progress`: the content follows it. */
+    private void applyBackPreview(float progress) {
+        if (dialog == null || closing || !ValueAnimator.areAnimatorsEnabled()) return;
+        backPreview.follow(progress);
+        applyBackTransform();
+    }
+
+    /**
+     * The modal root's panel views: the presented layers after the
+     * full-bounds backdrop behind them (see {@link ModalBackPreview#panels}).
+     * Empty before layout, and when the only child is ambiguous.
+     */
+    private java.util.List<View> backPanels() {
+        java.util.List<View> panels = new java.util.ArrayList<>();
+        if (root.getWidth() <= 0) return panels;
+        boolean[] fullBounds = new boolean[root.getChildCount()];
+        for (int i = 0; i < fullBounds.length; i++) {
+            View child = root.getChildAt(i);
+            fullBounds[i] = child.getLeft() <= 0 && child.getTop() <= 0
+                    && child.getRight() >= root.getWidth()
+                    && child.getBottom() >= root.getHeight();
+        }
+        boolean[] panelFlags = ModalBackPreview.panels(fullBounds);
+        for (int i = 0; i < panelFlags.length; i++) {
+            if (panelFlags[i]) panels.add(root.getChildAt(i));
+        }
+        return panels;
+    }
+
+    /** Puts each panel where the preview's follow puts it, about its bottom edge. */
+    private void applyBackTransform() {
+        boolean fade = animation == 1;
+        float density = container.getResources().getDisplayMetrics().density;
+        float translationY = backPreview.translationY(density, fade);
+        float scale = backPreview.scale(fade);
+        float alpha = backPreview.alpha();
+        java.util.List<View> panels = backPanels();
+        backWritten = new float[panels.size()];
+        for (int i = 0; i < panels.size(); i++) {
+            View panel = panels.get(i);
+            if (panel.getWidth() > 0) {
+                panel.setPivotX(panel.getWidth() / 2f);
+                panel.setPivotY(panel.getHeight());
+            }
+            panel.setTranslationY(translationY);
+            backWritten[i] = translationY;
+            panel.setScaleX(scale);
+            panel.setScaleY(scale);
+            panel.setAlpha(alpha);
+        }
+    }
+
+    /** A cancelled or completed gesture: the panels settle back to rest. */
+    private void settleBackPreview() {
+        if (dialog == null || closing) return;
+        if (backPreview.atRest() || !ValueAnimator.areAnimatorsEnabled()) {
+            resetBackTransform();
+            return;
+        }
+        cancelBackSettle();
+        backSettle = ValueAnimator.ofFloat(backPreview.eased(), 0f);
+        backSettle.setDuration(200);
+        backSettle.addUpdateListener(a -> {
+            backPreview.setEased((float) a.getAnimatedValue());
+            if (backTakenOver()) {
+                a.cancel();
+                return;
+            }
+            applyBackTransform();
+        });
+        backSettle.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator a) {
+                backSettle = null;
+                if (dialog != null && !closing) resetBackTransform();
+            }
+
+            @Override
+            public void onAnimationCancel(Animator a) {
+                backSettle = null;
+            }
+        });
+        backSettle.start();
+    }
+
+    /**
+     * Whether the core's animation driver has written a panel since the
+     * preview last did: its exit (or entrance) owns the panel's animated
+     * properties from there, and the settle must not write over them.
+     */
+    private boolean backTakenOver() {
+        if (backWritten == null) return false;
+        java.util.List<View> panels = backPanels();
+        if (panels.size() != backWritten.length) return true;
+        for (int i = 0; i < panels.size(); i++) {
+            if (panels.get(i).getTranslationY() != backWritten[i]) return true;
+        }
+        return false;
+    }
+
+    private void cancelBackSettle() {
+        if (backSettle != null) {
+            backSettle.cancel();
+            backSettle = null;
+        }
+    }
+
+    /** Every panel at rest at once: no follow, no settle. */
+    private void resetBackTransform() {
+        cancelBackSettle();
+        backPreview.reset();
+        for (View panel : backPanels()) {
+            panel.setTranslationY(0);
+            panel.setScaleX(1);
+            panel.setScaleY(1);
+            panel.setAlpha(1);
         }
     }
 
@@ -383,6 +602,7 @@ final class ModalHost {
         // dialog shows and `onShow` goes out before it goes.
         finishChange();
         closing = true;
+        cancelBackSettle();
         keys.focusLost();
         if (mounter.handle() != 0) Native.keyReset(mounter.handle());
         // Its keyboard hides with it, not once the dialog's window is gone.
@@ -438,9 +658,14 @@ final class ModalHost {
     /** Reports the window's size and insets: the content is laid out at them. */
     @SuppressLint("ViewConstructor")
     private final class Container extends ViewGroup {
-        private int[] reported = {0, 0, 0, 0, 0, 0};
+        private int[] reported;
+        private int reportedWidth, reportedHeight;
 
         private final TouchTracker touches;
+
+        ModalHost modal() {
+            return ModalHost.this;
+        }
 
         Container(Context context) {
             super(context);
@@ -448,6 +673,8 @@ final class ModalHost {
             setFocusableInTouchMode(true);
             setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
             if (Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false);
+            // Holds the focus as `NshView` does, out of screen readers' tree for the same reason.
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             touches = new TouchTracker(mounter, this);
             mounter.touchTrackers.add(touches);
             // The core places the root (`Box.place`) inside it.
@@ -479,7 +706,7 @@ final class ModalHost {
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
             android.view.MotionEvent t = mounter.keyboardTap(e);
             boolean tracking = touches.onTouch(t);
-            boolean handled = super.dispatchTouchEvent(t) || tracking;
+            boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();
             if (t != e) t.recycle();
             return handled;
         }
@@ -598,37 +825,23 @@ final class ModalHost {
         }
 
         private void report() {
-            WindowInsets insets = getRootWindowInsets();
-            int top = 0, right = 0, bottom = 0, left = 0;
-            if (insets != null) {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                    top = bars.top;
-                    right = bars.right;
-                    bottom = bars.bottom;
-                    left = bars.left;
-                } else {
-                    top = insets.getSystemWindowInsetTop();
-                    right = insets.getSystemWindowInsetRight();
-                    bottom = insets.getSystemWindowInsetBottom();
-                    left = insets.getSystemWindowInsetLeft();
-                    // Below Android 11 the keyboard shares the bottom inset with
-                    // the navigation bar: keep only the bar as a safe area.
-                    int navigation = navigationBarHeight();
-                    if (bottom > navigation) bottom = navigation;
-                }
-            }
+            int width = getWidth();
+            if (width == 0) return;
+            int[] edges = SafeInsets.from(getRootWindowInsets(),
+                    Build.VERSION.SDK_INT < 30 ? navigationBarHeight() : Integer.MAX_VALUE);
             int below = statusBar();
-            top = Math.max(0, top - below);
+            edges[0] = SafeInsets.modalTop(edges[0], below);
             // The root keeps the window's whole height: the keyboard is the
             // app's to lay out around, through `env(keyboard-inset-height)`
             // (reported by `keyboardFromModal`). Shrinking here as well would
             // lift everything that already pads for the keyboard a second time.
-            int[] now = {getWidth(), Math.max(0, getHeight() - below), top, right, bottom, left};
-            if (now[0] == 0 || java.util.Arrays.equals(now, reported)) return;
-            reported = now;
+            int height = Math.max(0, getHeight() - below);
+            if (width == reportedWidth && height == reportedHeight && java.util.Arrays.equals(edges, reported)) return;
+            reported = edges;
+            reportedWidth = width;
+            reportedHeight = height;
             float d = mounter.density;
-            mounter.rootSize(id, now[0] / d, now[1] / d, top / d, right / d, bottom / d, left / d);
+            mounter.rootSize(id, width / d, height / d, edges[0] / d, edges[1] / d, edges[2] / d, edges[3] / d);
         }
     }
 }

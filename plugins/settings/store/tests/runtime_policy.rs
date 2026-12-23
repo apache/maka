@@ -203,6 +203,7 @@ async fn prediction_settings_survive_reopening_the_store() {
         catch_up_sample_percent: 0.5,
         prompt: Some("Suggest one concrete next step.".into()),
         fallback_model: Some(maka_agent_facts::configuration::ModelSelection {
+            host_root_id: None,
             connection_id: "0194f3a8-7c1d-7a00-8b2e-111111111111".into(),
             model_id: "gpt-4.1-mini".into(),
             service_tier: None,
@@ -256,14 +257,18 @@ async fn automatic_memory_authority_orders_independent_connections_and_survives_
     let reader = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     let writer = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     let initial = reader.memory_authority().await.unwrap();
-    assert!(initial.enabled);
-    let initial_epoch = initial.epoch;
+    assert!(!initial.enabled);
+    drop(initial);
 
     let policy = |enabled, agent_read_enabled| MemoryPolicy {
         enabled,
         agent_read_enabled,
     };
-    let mut disable = Box::pin(writer.set_memory(0, policy(false, true)));
+    writer.set_memory(0, policy(true, true)).await.unwrap();
+    let initial = reader.memory_authority().await.unwrap();
+    assert!(initial.enabled);
+    let initial_epoch = initial.epoch;
+    let mut disable = Box::pin(writer.set_memory(1, policy(true, false)));
     assert!(
         disable
             .as_mut()
@@ -278,12 +283,12 @@ async fn automatic_memory_authority_orders_independent_connections_and_survives_
     let disabled_epoch = disabled.epoch;
     drop(disabled);
 
-    writer.set_memory(1, policy(false, false)).await.unwrap();
+    writer.set_memory(2, policy(false, false)).await.unwrap();
     assert_eq!(
         reader.memory_authority().await.unwrap().epoch,
         disabled_epoch
     );
-    writer.set_memory(2, policy(true, false)).await.unwrap();
+    writer.set_memory(3, policy(true, true)).await.unwrap();
     let epoch = reader.memory_authority().await.unwrap().epoch;
     assert_ne!(epoch, disabled_epoch);
     assert_ne!(epoch, initial_epoch);
@@ -293,6 +298,8 @@ async fn automatic_memory_authority_orders_independent_connections_and_survives_
     let current = reopened.memory_authority().await.unwrap();
     assert!(current.enabled);
     assert_eq!(epoch, current.epoch);
+    drop(current);
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -307,12 +314,14 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         DecisionPolicy {
             recommend_tools: true,
             recommend_skills: true,
+            computer_risk: false,
         }
     );
 
     let updated = DecisionPolicy {
         recommend_tools: false,
-        recommend_skills: true,
+        recommend_skills: false,
+        computer_risk: true,
     };
     assert!(matches!(
         store.set_decisions(99, updated).await.unwrap(),
@@ -334,14 +343,32 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
     );
     reopened.close().await.unwrap();
 
-    // Simulate a pre-0009 database lacking $.policy.decisions and migration 9.
+    let db = database(&owner);
+    db.execute(
+        "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions.computerRisk') WHERE singleton = 1",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM _sqlx_migrations WHERE version = 15", [])
+        .unwrap();
+    drop(db);
+    let upgraded = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        upgraded.runtime_policy().await.unwrap().policy.decisions,
+        DecisionPolicy {
+            computer_risk: false,
+            ..updated
+        }
+    );
+    upgraded.close().await.unwrap();
+
     let db = database(&owner);
     db.execute(
         "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions') WHERE singleton = 1",
         [],
     )
     .unwrap();
-    db.execute("DELETE FROM _sqlx_migrations WHERE version = 9", [])
+    db.execute("DELETE FROM _sqlx_migrations WHERE version IN (9, 15)", [])
         .unwrap();
     drop(db);
 
@@ -351,6 +378,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         DecisionPolicy {
             recommend_tools: true,
             recommend_skills: true,
+            computer_risk: false,
         }
     );
 }
@@ -521,6 +549,7 @@ async fn image_generation_policy_defaults_commits_validates_and_reads_legacy_doc
             .set_image_generation(
                 0,
                 ImageGenerationPolicy::Target {
+                    host_root_id: None,
                     connection_id: "  ".into(),
                     model_id: "gpt-image-2".into(),
                 }
@@ -530,6 +559,7 @@ async fn image_generation_policy_defaults_commits_validates_and_reads_legacy_doc
     ));
 
     let target = ImageGenerationPolicy::Target {
+        host_root_id: None,
         connection_id: "conn-magpie".into(),
         model_id: "codex/gpt-image-2".into(),
     };
@@ -661,4 +691,242 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
         .unwrap();
     let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(doc["policy"].get("storageLifecycle").is_none());
+}
+
+#[tokio::test]
+async fn dictation_policy_upgrade_compat_round_trip_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::{
+        DictationPolicy, DictationProtocol, DictationTarget,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    // Seed a legacy pre-dictation runtime_policy row without any "dictation" field
+    // and verify cold reopen decodes canonically with DictationPolicy::default().
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(initial.policy.dictation, DictationPolicy::default());
+    assert_eq!(
+        store
+            .set_memory(
+                0,
+                MemoryPolicy {
+                    enabled: true,
+                    agent_read_enabled: false,
+                },
+            )
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    store.close().await.unwrap();
+
+    {
+        let db = database(&owner);
+        let legacy_raw: String = db
+            .query_row(
+                "SELECT document FROM runtime_policy WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let legacy_doc: serde_json::Value = serde_json::from_str(&legacy_raw).unwrap();
+        assert!(legacy_doc["policy"].get("dictation").is_none());
+    }
+
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        store.runtime_policy().await.unwrap().policy.dictation,
+        DictationPolicy::default()
+    );
+
+    assert!(matches!(
+        store
+            .set_dictation(
+                1,
+                DictationPolicy {
+                    target: Some(DictationTarget::Connection {
+                        connection_id: "  ".into(),
+                        protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                        model: Some("whisper-1".into()),
+                    }),
+                    allow_loopback: false,
+                    language: None,
+                    prompt: None,
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .set_dictation(
+                1,
+                DictationPolicy {
+                    target: None,
+                    allow_loopback: false,
+                    language: Some("en\x00".into()),
+                    prompt: None,
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+
+    let custom = DictationPolicy {
+        target: Some(DictationTarget::Connection {
+            connection_id: "  conn-openai  ".into(),
+            protocol: DictationProtocol::OpenaiAudioTranscriptions,
+            model: Some("  gpt-4o-mini-transcribe  ".into()),
+        }),
+        allow_loopback: true,
+        language: Some("  zh  ".into()),
+        prompt: Some("  Maka, RFC 8174  ".into()),
+    };
+    assert_eq!(
+        store.set_dictation(1, custom).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 2 }
+    );
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened.runtime_policy().await.unwrap().policy.dictation,
+        DictationPolicy {
+            target: Some(DictationTarget::Connection {
+                connection_id: "conn-openai".into(),
+                protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                model: Some("gpt-4o-mini-transcribe".into()),
+            }),
+            allow_loopback: true,
+            language: Some("zh".into()),
+            prompt: Some("Maka, RFC 8174".into()),
+        }
+    );
+    assert_eq!(
+        reopened
+            .set_dictation(2, DictationPolicy::default())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 3 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(doc["policy"].get("dictation").is_none());
+}
+
+#[tokio::test]
+async fn configuration_stores_share_root_connection_and_isolate_handle_shutdown() {
+    use maka_event_log::root::RootNamespaces;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root_dir = temp.path().join("root");
+    let namespaces = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner = Arc::new(RootOwner::create(&root_dir, &namespaces).unwrap());
+
+    let mut opens = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let owner = Arc::clone(&owner);
+        opens.spawn(async move { ConfigurationStore::for_root(owner).await.unwrap() });
+    }
+    let mut handles = Vec::with_capacity(8);
+    while let Some(opened) = opens.join_next().await {
+        handles.push(opened.unwrap());
+    }
+
+    let first = handles.remove(0);
+    let second = handles.remove(0);
+    assert_eq!(first.change_revision(), 0);
+    assert_eq!(second.change_revision(), 0);
+
+    first
+        .set_memory(
+            0,
+            MemoryPolicy {
+                enabled: true,
+                agent_read_enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.change_revision(), 1);
+    assert_eq!(second.change_revision(), 1);
+
+    // Shutting down one logical handle revokes only that handle; siblings stay usable.
+    first.shutdown().await.unwrap();
+    first.shutdown().await.unwrap();
+    assert!(matches!(
+        first.runtime_policy().await,
+        Err(ConfigError::Store(
+            maka_event_log::StoreError::ConnectionClosed
+        ))
+    ));
+    assert!(second.runtime_policy().await.unwrap().policy.memory.enabled);
+
+    second
+        .set_memory(
+            1,
+            MemoryPolicy {
+                enabled: false,
+                agent_read_enabled: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.change_revision(), 2);
+
+    // Shutting down all remaining handles physically closes SQLite so reopen works cleanly.
+    second.close().await.unwrap();
+    for handle in handles {
+        handle.close().await.unwrap();
+    }
+
+    // Reopen on the same RootOwner and drop without explicit shutdown; dropping owner must
+    // release the durable root lock without a reference cycle.
+    let reopened = ConfigurationStore::for_root(Arc::clone(&owner))
+        .await
+        .unwrap();
+    assert!(
+        !reopened
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .memory
+            .enabled
+    );
+    drop(reopened);
+    drop(owner);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match RootOwner::open(&root_dir, &namespaces) {
+            Ok(fresh_owner) => {
+                let fresh = ConfigurationStore::for_root(Arc::new(fresh_owner))
+                    .await
+                    .unwrap();
+                assert!(!fresh.runtime_policy().await.unwrap().policy.memory.enabled);
+                fresh.close().await.unwrap();
+                break;
+            }
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("RootOwner lock remained held after all stores dropped: {error}"),
+        }
+    }
 }

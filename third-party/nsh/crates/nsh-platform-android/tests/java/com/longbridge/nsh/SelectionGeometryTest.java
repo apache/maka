@@ -10,6 +10,11 @@ import java.util.List;
  * <ul>
  *   <li>The caret of a character inside a one-run line is inside the line, not at its far edge (Android 15 answers the
  *       edge from a layout over a {@code PrecomputedText}), and a point on the line hits the character under it.
+ *   <li>The geometry layout keeps the drawn layout's lines instead of laying the paragraph out again (#4999), and
+ *       answers every caret, hit and selection like a layout of the same spans laid out again: one run, runs of other
+ *       sizes, bidirectional text, a tab, a first-line margin, paragraphs, letter spacing, centered text.
+ *   <li>A {@code TIME} line: the median cost per key of a 1,000 character paragraph, measuring and laying it out, and
+ *       then its caret through the geometry layout as before (laid out again) and now.
  *   <li>The layouts, and the {@code Prepared} they came from, are collected once nothing refers to them: laying out,
  *       hit testing and asking for ranges and carets (the geometry layout is built then) pin none of them.
  * </ul>
@@ -40,7 +45,8 @@ import java.util.List;
  * </pre>
  *
  * <p>It prints a {@code PASS} or {@code FAIL} line for each check, and {@code ok} when all pass. The bug it covers is
- * Android 15's: run it on API 35 or later.
+ * Android 15's: run it on API 35 or later. On API 26 or 27 (no {@code PrecomputedText}) the same checks cover that
+ * asking for carets, hits and ranges does not name the class: it threw {@code NoClassDefFoundError} there.
  */
 public final class SelectionGeometryTest extends android.app.Instrumentation {
     private static final String TEXT =
@@ -61,6 +67,12 @@ public final class SelectionGeometryTest extends android.app.Instrumentation {
         report.append("API ").append(android.os.Build.VERSION.SDK_INT).append('\n');
         int failed = 0;
         failed += run("a caret inside a one-run line is inside the line", SelectionGeometryTest::caretsInsideLine);
+        failed += run("the geometry layout keeps the drawn lines and answers as laid out again",
+                SelectionGeometryTest::sameAsLaidOutAgain);
+        failed += run("timing per key", () -> {
+            report.append(timing()).append('\n');
+            return null;
+        });
         failed += run("layouts and their text are collected", SelectionGeometryTest::collected);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
@@ -86,9 +98,152 @@ public final class SelectionGeometryTest extends android.app.Instrumentation {
     /** One run over all of {@link #TEXT}: the text of a `<Text>` without spans. */
     private static Object prepare() {
         int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
-        float[] floats = {16, 0, 0, 0, 0, 0, 0, 0};
+        float[] floats = {16, 0, 0, 0, 0, 0, 0, 0, 0};
         return TextLayouts.prepare(TEXT, ints, floats, new String[0], TextLayouts.ALIGN_LEFT, 0, 0, DENSITY, 0, 0, 0, 0, 0,
                 new float[0], null, 400, false, 16, 0);
+    }
+
+    /** {@code text} in runs: {start, end, size (sp), weight, letter spacing (sp)} each. */
+    private static Object prepare(String text, int align, float indent, float[][] runs) {
+        int[] ints = new int[runs.length * 11];
+        float[] floats = new float[runs.length * 9];
+        for (int i = 0; i < runs.length; i++) {
+            int[] run = {(int) runs[i][0], (int) runs[i][1], (int) runs[i][3], 0, 0xff000000, 0, -1, -1, 0, 0, 0};
+            System.arraycopy(run, 0, ints, i * 11, 11);
+            floats[i * 9] = runs[i][2];
+            floats[i * 9 + 2] = runs[i][4];
+        }
+        return TextLayouts.prepare(text, ints, floats, new String[0], align, 0, 0, DENSITY, indent, 0, 0, 0, 0,
+                new float[0], null, 400, false, runs[0][2], 0);
+    }
+
+    private static float[][] oneRun(String text) {
+        return new float[][] {{0, text.length(), 16, 400, 0}};
+    }
+
+    private static String paragraph(int length) {
+        StringBuilder b = new StringBuilder();
+        while (b.length() < length) b.append(TEXT).append(' ');
+        return b.substring(0, length);
+    }
+
+    private static String sameAsLaidOutAgain() {
+        String mixed = "Hello \u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd 123 world, \u0645\u0631\u062d\u0628\u0627 "
+                + "\u0628\u0627\u0644\u0639\u0627\u0644\u0645 and more text after it to wrap.";
+        String runs = TEXT + " " + TEXT;
+        String tabbed = "Name\tValue and a long description that wraps\tagain";
+        String paragraphs = TEXT + "\n\n" + TEXT;
+        Object[][] cases = {
+            {"one run", prepare(TEXT, TextLayouts.ALIGN_LEFT, 0, oneRun(TEXT))},
+            {"a long paragraph", prepare(paragraph(1000), TextLayouts.ALIGN_LEFT, 0, oneRun(paragraph(1000)))},
+            {"runs of other sizes", prepare(runs, TextLayouts.ALIGN_LEFT, 0,
+                    new float[][] {{0, 20, 16, 400, 0}, {20, 60, 22, 700, 0}, {60, runs.length(), 14, 400, 0}})},
+            {"bidirectional", prepare(mixed, TextLayouts.ALIGN_AUTO, 0, oneRun(mixed))},
+            {"right to left first", prepare("\u05e9\u05dc\u05d5\u05dd " + TEXT, TextLayouts.ALIGN_AUTO, 0,
+                    oneRun("\u05e9\u05dc\u05d5\u05dd " + TEXT))},
+            {"a tab", prepare(tabbed, TextLayouts.ALIGN_LEFT, 0, oneRun(tabbed))},
+            {"a first-line margin", prepare(TEXT, TextLayouts.ALIGN_LEFT, 12, oneRun(TEXT))},
+            {"paragraphs", prepare(paragraphs, TextLayouts.ALIGN_LEFT, 0, oneRun(paragraphs))},
+            {"letter spacing", prepare(TEXT, TextLayouts.ALIGN_LEFT, 0, new float[][] {{0, TEXT.length(), 16, 400, 1.5f}})},
+            {"centered", prepare(TEXT, TextLayouts.ALIGN_CENTER, 0, oneRun(TEXT))},
+            {"right aligned", prepare(TEXT, TextLayouts.ALIGN_RIGHT, 0, oneRun(TEXT))},
+        };
+        for (Object[] c : cases) {
+            String problem = compare((TextLayouts.Prepared) c[1]);
+            if (problem != null) return c[0] + ": " + problem;
+        }
+        return null;
+    }
+
+    private static String compare(TextLayouts.Prepared prepared) {
+        android.text.Layout drawn = (android.text.Layout) TextLayouts.layout(prepared, 160, 400);
+        android.text.Layout g = TextLayouts.geometry(drawn);
+        // Android 8 lays out without a PrecomputedText: the drawn layout answers itself.
+        if (android.os.Build.VERSION.SDK_INT < 28) return g == drawn ? null : "the geometry layout is a " + g.getClass().getSimpleName();
+        if (!(g instanceof TextLayouts.SameLines)) return "the geometry layout is a " + g.getClass().getSimpleName();
+        if (TextLayouts.geometry(drawn) != g) return "the geometry layout is made again";
+        android.text.Layout again = prepared.build(new android.text.SpannableString(drawn.getText()), drawn.getWidth());
+        int lines = drawn.getLineCount();
+        if (lines < 2) return "expected a wrapped text, got " + lines + " lines";
+        if (again.getLineCount() != lines) return "laid out again it has " + again.getLineCount() + " lines, not " + lines;
+        int length = drawn.getText().length();
+        for (int offset = 0; offset <= length; offset++) {
+            if (g.getLineForOffset(offset) != again.getLineForOffset(offset)) return "line of " + offset;
+            if (differ(g.getPrimaryHorizontal(offset), again.getPrimaryHorizontal(offset))) {
+                return "caret " + offset + " at " + g.getPrimaryHorizontal(offset) + ", laid out again "
+                        + again.getPrimaryHorizontal(offset);
+            }
+            if (differ(g.getSecondaryHorizontal(offset), again.getSecondaryHorizontal(offset))) return "secondary caret " + offset;
+            if (offset < length && g.isRtlCharAt(offset) != again.isRtlCharAt(offset)) return "direction of " + offset;
+        }
+        for (int line = 0; line < lines; line++) {
+            if (g.getLineStart(line) != again.getLineStart(line)) return "line " + line + " starts elsewhere";
+            if (g.getLineTop(line) != again.getLineTop(line) || g.getLineBottom(line) != again.getLineBottom(line)) {
+                return "line " + line + " is at another height";
+            }
+            if (differ(g.getLineLeft(line), again.getLineLeft(line)) || differ(g.getLineRight(line), again.getLineRight(line))
+                    || differ(g.getLineWidth(line), again.getLineWidth(line))) {
+                return "line " + line + " spans " + g.getLineLeft(line) + ".." + g.getLineRight(line) + ", laid out again "
+                        + again.getLineLeft(line) + ".." + again.getLineRight(line);
+            }
+            for (float x = -10; x < drawn.getWidth() + 10; x += 3.7f) {
+                if (g.getOffsetForHorizontal(line, x) != again.getOffsetForHorizontal(line, x)) {
+                    return "x " + x + " on line " + line + " hits " + g.getOffsetForHorizontal(line, x) + ", laid out again "
+                            + again.getOffsetForHorizontal(line, x);
+                }
+            }
+        }
+        android.graphics.Path path = new android.graphics.Path();
+        android.graphics.RectF a = new android.graphics.RectF(), b = new android.graphics.RectF();
+        for (int start = 0; start < length; start += 7) {
+            int end = Math.min(length, start + 11);
+            g.getSelectionPath(start, end, path);
+            path.computeBounds(a, true);
+            again.getSelectionPath(start, end, path);
+            path.computeBounds(b, true);
+            if (differ(a.left, b.left) || differ(a.right, b.right) || differ(a.top, b.top) || differ(a.bottom, b.bottom)) {
+                return "selection " + start + ".." + end + " is " + a + ", laid out again " + b;
+            }
+        }
+        return null;
+    }
+
+    private static boolean differ(float a, float b) {
+        return Math.abs(a - b) > 0.01f;
+    }
+
+    /**
+     * Each key of a 1,000 character paragraph measures it again and lays it out; a caret then needs the geometry
+     * layout. Medians in microseconds, over 40 keys after 10 to warm up.
+     */
+    private static String timing() {
+        String base = paragraph(1000);
+        int keys = 50, warm = 10;
+        long[] measure = new long[keys - warm], before = new long[keys - warm], after = new long[keys - warm];
+        for (int k = 0; k < keys; k++) {
+            String text = base.substring(0, 500) + paragraph(k + 1) + base.substring(500);
+            long t0 = System.nanoTime();
+            TextLayouts.Prepared prepared = (TextLayouts.Prepared) prepare(text, TextLayouts.ALIGN_LEFT, 0, oneRun(text));
+            android.text.Layout drawn = (android.text.Layout) TextLayouts.layout(prepared, 360, 4000);
+            long t1 = System.nanoTime();
+            android.text.Layout again = prepared.build(new android.text.SpannableString(drawn.getText()), drawn.getWidth());
+            again.getPrimaryHorizontal(501 + k);
+            long t2 = System.nanoTime();
+            TextLayouts.caretRect(drawn, 501 + k, false, 1f);
+            long t3 = System.nanoTime();
+            if (k < warm) continue;
+            measure[k - warm] = (t1 - t0) / 1000;
+            before[k - warm] = (t2 - t1) / 1000;
+            after[k - warm] = (t3 - t2) / 1000;
+        }
+        return "TIME per key (us, median of " + (keys - warm) + "): measure+layout " + median(measure)
+                + ", caret laid out again " + median(before) + ", caret on the drawn lines " + median(after);
+    }
+
+    private static long median(long[] values) {
+        long[] sorted = values.clone();
+        java.util.Arrays.sort(sorted);
+        return sorted[sorted.length / 2];
     }
 
     private static String caretsInsideLine() {

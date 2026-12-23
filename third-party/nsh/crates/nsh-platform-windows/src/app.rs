@@ -21,7 +21,7 @@ use windows::{
         System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, PostQuitMessage},
         },
     },
     core::HSTRING,
@@ -103,8 +103,23 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
         })
 }
 
+/// What this host offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`set_ui_sets`]). A launcher choosing a package
+/// (`nsh_engine::updates::launch`) or verifying one
+/// (`nsh_engine::load_package`) passes it, so a package needing a Rust
+/// nshm or a runtime part this build lacks is refused before it runs.
+#[cfg(feature = "js")]
+pub fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
+}
+
 /// What [`run_app`] runs.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one source per view; keep the public constructor API without allocation"
+)]
 pub enum AppSource {
     /// A Rust app: its root component.
     Rust(Root),
@@ -264,6 +279,13 @@ pub struct AppOptions {
     /// it (the development host's `--background`); the test agent's input
     /// goes to the window directly. False by default.
     pub background: bool,
+    /// Runs [`run_app`]'s app with nothing of it on the screen: its windows
+    /// and what the system opens for it (message boxes, menus, file dialogs)
+    /// are drawn and answer input as shown ones do, but DWM keeps them off
+    /// the screen, the taskbar and Alt+Tab. Implies [`Self::background`].
+    /// `nsh test --target windows --headless` sets it (the development
+    /// host's `--headless`). False by default.
+    pub headless: bool,
 }
 
 impl Default for AppOptions {
@@ -295,6 +317,7 @@ impl Default for AppOptions {
             login_item: false,
             host: nsh_engine::HostChannel::default(),
             background: false,
+            headless: false,
         }
     }
 }
@@ -533,7 +556,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: self.root_context(),
+            context: nsh_engine::desktop_context(self.surface.standalone.get()),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -593,19 +616,6 @@ impl AppView {
         crate::app_window::is_visible(&self.surface, id)
     }
 
-    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
-    /// as it does a Rust app and as on macOS, rather than in an implicit
-    /// `main` window of its own (#4143). The app's `<Window>`s still open
-    /// windows.
-    fn root_context(&self) -> nsh_core::element::EngineContext {
-        let context = nsh_core::element::EngineContext::default();
-        #[cfg(feature = "js")]
-        if !self.surface.standalone.get() {
-            return nsh_engine::with_inline_root(context);
-        }
-        context
-    }
-
     /// The login item of the app this view runs: the standalone app's alone
     /// ([`run_app`]'s view, not one embedded in another app, also while the
     /// standalone app runs on this thread), when its runner says.
@@ -629,6 +639,33 @@ impl AppView {
     /// created from now on.
     pub fn register_component(&self, name: &str, factory: crate::native::ComponentFactory) {
         self.surface.native.components().register(name, factory);
+    }
+
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.surface.host_dark.set(match appearance {
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+            Appearance::System => None,
+        });
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)
+    /// and loads it again on every rebuild (in place when it can: hot
+    /// updates), with the dev server's assets, and build and runtime errors
+    /// shown over the app (Ctrl+R or F5 loads the latest build again). Its
+    /// logs reach the developer's terminal once the embedding app installed
+    /// [`crate::dev::init_logging`]. Connecting again replaces the session;
+    /// dropping the view ends it.
+    #[cfg(feature = "dev")]
+    pub fn connect_dev_server(self: &Rc<Self>, url: impl Into<String>) {
+        crate::dev::start(self, url.into());
     }
 
     /// The embedding app's locale, which stands in for the user's: what
@@ -667,6 +704,24 @@ impl AppView {
         crate::system::host_environment_changed(&self.surface);
     }
 
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let mut host = self.surface.host_environment.get();
+        host.ui_scale = Some(scale);
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
     /// The embedding app's theme overrides: a theme file of shadcn/ui's
     /// (`{ "cssVars": { "theme": { … }, "light": { … }, "dark": { … } } }`,
     /// values as CSS writes them, as `nsh.json`'s `"theme"`), whose tokens
@@ -678,6 +733,7 @@ impl AppView {
     pub fn set_theme_overrides(&self, json: Option<&str>) -> Result<(), nsh_base::ThemeError> {
         let tokens = json.map(nsh_base::theme_overrides).transpose()?;
         *self.surface.host_tokens.borrow_mut() = tokens.clone();
+        crate::native::sync_plugin_tokens(&self.surface, tokens.clone());
         self.surface.control(|c| c.set_tokens(tokens));
         Ok(())
     }
@@ -793,6 +849,34 @@ pub fn quit_app() {
     with_running_view(|view| crate::chrome::quit(&view.surface));
 }
 
+fn run_on_ui_thread<F>(work: F) -> std::process::ExitCode
+where
+    F: FnOnce() -> std::process::ExitCode + Send + 'static,
+{
+    let (done, ended) = std::sync::mpsc::channel();
+    let ui = std::thread::Builder::new()
+        .name("nsh-ui".into())
+        // Deep view trees recurse in drawing and hit testing.
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let code = work();
+            let _ = done.send(code);
+            // Keep the UI thread alive until process exit so post-OleUninitialize
+            // COM/Direct2D thread-local destructors do not run during thread teardown.
+            loop {
+                std::thread::park();
+            }
+        });
+    if let Err(err) = ui {
+        fatal_error(&format!("Cannot start the UI thread: {err}"));
+        return std::process::ExitCode::FAILURE;
+    }
+    match ended.recv() {
+        Ok(code) => code,
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
+
 fn run(
     start: Start,
     mut options: AppOptions,
@@ -801,10 +885,10 @@ fn run(
     /// The app, moved to the UI thread.
     struct Job(Start, AppOptions, Option<ActivationHandler>);
     // SAFETY: the options hold `Rc`s (the native components), so they are
-    // not `Send`. They move to the UI thread whole while this thread waits
-    // for its run to end and never touches them; the process ends then,
-    // so clones the caller kept are never used again and the reference
-    // counts are never changed from two threads at once.
+    // not `Send`. They move to the UI thread whole while this thread blocks
+    // in `ended.recv()` without touching any clones; `work` drops `job`
+    // completely on the UI thread before signaling `done`, establishing a
+    // happens-before edge before `run` returns to the caller.
     unsafe impl Send for Job {}
     let _instance = if options.single_instance && options.preclaimed_instance.is_none() {
         match crate::claim_single_instance(&options.app_id, options.instance_key.as_deref()) {
@@ -819,30 +903,10 @@ fn run(
         None
     };
     let job = Job(start, options, on_active);
-    let (done, ended) = std::sync::mpsc::channel();
-    let ui = std::thread::Builder::new()
-        .name("nsh-ui".into())
-        // Deep view trees recurse in drawing and hit testing.
-        .stack_size(8 << 20)
-        .spawn(move || {
-            let job = job;
-            let code = run_on_this_thread(job.0, job.1, job.2);
-            let _ = done.send(code);
-            // The process ends while this thread waits (below).
-            loop {
-                std::thread::park();
-            }
-        });
-    if let Err(err) = ui {
-        fatal_error(&format!("Cannot start the UI thread: {err}"));
-        return std::process::ExitCode::FAILURE;
-    }
-    // The run has ended (or the UI thread panicked, dropping `done`): the
-    // process ends with the UI thread still waiting, as the doc above says.
-    let succeeded = ended
-        .recv()
-        .is_ok_and(|code| code == std::process::ExitCode::SUCCESS);
-    std::process::exit(if succeeded { 0 } else { 1 })
+    run_on_ui_thread(move || {
+        let job = job;
+        run_on_this_thread(job.0, job.1, job.2)
+    })
 }
 
 /// Whether the app was started with
@@ -935,8 +999,11 @@ fn run_on_this_thread(
     on_active: Option<ActivationHandler>,
 ) -> std::process::ExitCode {
     STANDALONE.set(true);
-    if options.background {
+    if options.background || options.headless {
         crate::window::run_in_background();
+    }
+    if options.headless {
+        crate::headless::enable();
     }
     // SAFETY: process setup before any window exists: per-monitor DPI
     // (points stay sharp on every monitor) and an OLE apartment for the
@@ -1009,13 +1076,30 @@ fn run_on_this_thread(
         }
     };
     view.surface.standalone.set(true);
+    {
+        let mut env = view.surface.environment.get();
+        env.media_session = true;
+        view.surface.environment.set(env);
+    }
     crate::linking::launch(view.surface());
     *view.surface.on_activation.borrow_mut() = on_active;
     RUNNING_VIEW.with(|running| *running.borrow_mut() = Rc::downgrade(&view));
     *RUNNING_UI.lock().unwrap() = Some(crate::window::UiThread::current());
     match start {
         Start::Source(AppSource::Rust(root)) => view.load(App::Rust(root)),
-        Start::Source(AppSource::Bundle(bundle)) => view.load(App::Js(bundle)),
+        Start::Source(AppSource::Bundle(bundle)) => {
+            // A bundle that fails to load runs no JS, so nothing opens the
+            // app's windows: say so and quit, rather than leave a process
+            // with no window (a bundle that calls a runtime it was not
+            // built for: an export of `nsh:rt` this runner does not have).
+            let title = options.title.clone();
+            view.surface().set_load_failed(Box::new(move |message| {
+                fatal_error(&format!("{title} could not start.\n\n{message}"));
+                // SAFETY: a plain call on this, the UI thread.
+                unsafe { PostQuitMessage(1) };
+            }));
+            view.load(App::Js(bundle))
+        }
         #[cfg(feature = "dev")]
         Start::Source(AppSource::DevServer(url)) => crate::dev::start(&view, url),
         Start::Config(config) => view.load_with_config(*config),
@@ -1029,8 +1113,9 @@ fn run_on_this_thread(
         view.show();
     }
     let code = crate::window::run_loop();
-    // `run` ends in std::process::exit on the caller thread, so this explicit
-    // UI-thread cleanup must happen before the result crosses that boundary.
+    // The UI thread stays parked after returning the exit code so COM TLS
+    // destructors do not run post-OleUninitialize, so this explicit UI-thread
+    // cleanup must happen before the result crosses back to the caller.
     crate::tray::remove();
     view.surface.activation_changed(false);
     *RUNNING_UI.lock().unwrap() = None;
@@ -1130,9 +1215,13 @@ pub fn debug_output(text: &str) {
     unsafe { OutputDebugStringW(&HSTRING::from(text)) };
 }
 
-/// Shows `message` in an error box (a windowed program has no console).
+/// Shows `message` in an error box (a windowed program has no console). A
+/// headless app only logs it: nobody would see the box it waits in.
 pub fn fatal_error(message: &str) {
     log::error!("{message}");
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: valid strings; no owner window.
     unsafe {
         MessageBoxW(
@@ -1160,6 +1249,37 @@ mod tests {
                 GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
                 GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
             )
+        }
+    }
+
+    /// The embedding app's appearance stands in for the system's, and the
+    /// app's own still wins over it.
+    #[test]
+    fn host_appearance_stands_in_for_the_system_under_the_apps_own() {
+        use nsh_core::platform::ColorScheme;
+        let view = AppView::new(None, AppOptions::default()).unwrap();
+        let surface = view.surface().clone();
+        let scheme = || surface.environment.get().color_scheme;
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        view.set_appearance(Appearance::Light);
+        assert_eq!(scheme(), ColorScheme::Light);
+        // The app's own appearance wins over the host's.
+        crate::system::set_appearance(&surface, Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        view.set_appearance(Appearance::Light);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        // Under "system" the host's again.
+        crate::system::set_appearance(&surface, Appearance::System);
+        assert_eq!(scheme(), ColorScheme::Light);
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(surface.host_dark.get(), Some(true));
+        view.set_appearance(Appearance::System);
+        assert_eq!(surface.host_dark.get(), None);
+        // SAFETY: the view's own window.
+        unsafe {
+            let _ = DestroyWindow(view.hwnd());
         }
     }
 
@@ -1395,5 +1515,35 @@ mod tests {
         assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
         #[cfg(feature = "dev")]
         assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
+    }
+
+    #[test]
+    fn run_on_ui_thread_returns_exit_code_after_dropping_work_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let code = run_on_ui_thread(move || {
+            let _held = flag;
+            std::process::ExitCode::SUCCESS
+        });
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "work state must be dropped on the UI thread before returning"
+        );
+
+        let failed = run_on_ui_thread(|| std::process::ExitCode::FAILURE);
+        assert_eq!(failed, std::process::ExitCode::FAILURE);
+
+        let panicked = run_on_ui_thread(|| panic!("simulated UI thread panic"));
+        assert_eq!(panicked, std::process::ExitCode::FAILURE);
     }
 }

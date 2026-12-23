@@ -20,11 +20,12 @@
 use crate::support;
 use maka_config::ConfigurationStore;
 use maka_config::channels::{
-    Admission, BumpGeneration, CredentialAction, CredentialReadResult, FeedbackStage, FenceResult,
-    InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_PENDING_PROACTIVE_MESSAGES,
-    MAX_RETAINED_REJECTED_INBOX, MAX_RETAINED_TERMINAL_INBOX, MAX_UNACKED_TERMINAL_FEEDBACK,
-    OutboxAckOutcome, OutboxAckResult, OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair,
-    PairingDecision, ProactiveTargets, Remove, Save, Updated,
+    Admission, BumpGeneration, ChannelAttachmentKind, ChannelMediaCapabilities,
+    ChannelMediaGetResult, ChannelMediaPutResult, CredentialAction, CredentialReadResult,
+    FeedbackStage, FenceResult, InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS,
+    MAX_PENDING_PROACTIVE_MESSAGES, MAX_RETAINED_REJECTED_INBOX, MAX_RETAINED_TERMINAL_INBOX,
+    MAX_UNACKED_TERMINAL_FEEDBACK, OutboxAckOutcome, OutboxAckResult, OutboxPullResult,
+    PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, ProactiveTargets, Remove, Save, Updated,
 };
 use maka_event_log::root::RootOwner;
 use maka_plugin_core::composition::InstanceId;
@@ -111,6 +112,7 @@ fn msg(ext_id: &str, text: &str) -> Incoming {
         sender_id: "sender-1".into(),
         external_message_id: ext_id.into(),
         text: text.into(),
+        attachments: Vec::new(),
         reply_target: json!({ "chat": "conv-1" }),
     }
 }
@@ -500,7 +502,7 @@ async fn generation_fence_blocks_stale_workers() {
     };
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "pong".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "pong".into(), Vec::new())
             .await
             .unwrap()
     );
@@ -628,25 +630,25 @@ async fn deny_revokes_pending_inbox_and_outbox_and_backoff_delays_retries() {
     };
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "r1".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "r1".into(), Vec::new())
             .await
             .unwrap()
     );
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "r1".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "r1".into(), Vec::new())
             .await
             .unwrap()
     );
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, 1, sequence, 2, "r2".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 2, "r2".into(), Vec::new())
             .await
             .unwrap()
     );
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, 1, sequence, 3, "r3".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 3, "r3".into(), Vec::new())
             .await
             .unwrap()
     );
@@ -838,7 +840,7 @@ async fn terminal_feedback_chunking_retention_watch_and_query_plan() {
     assert!(huge.len() > PAYLOAD_LIMIT_BYTES);
     assert!(
         writer
-            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, huge.clone())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, huge.clone(), Vec::new())
             .await
             .unwrap()
     );
@@ -897,6 +899,7 @@ async fn terminal_feedback_chunking_retention_watch_and_query_plan() {
                     sender_id: "stranger".into(),
                     external_message_id: format!("spam-{i}"),
                     text: "spam".into(),
+                    attachments: Vec::new(),
                     reply_target: json!({}),
                 },
             )
@@ -986,7 +989,15 @@ async fn reset_pairings_closes_pending_outbox_and_prevents_resurrection() {
     };
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, generation, sequence, 1, "secret reply".into())
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                sequence,
+                1,
+                "secret reply".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -1096,6 +1107,7 @@ async fn delivered_outbox_ack_propagates_next_reply_target_to_pending_peers() {
                 sender_id: "sender-1".into(),
                 external_message_id: "rot-1".into(),
                 text: "part1".into(),
+                attachments: Vec::new(),
                 reply_target: json!({ "contextToken": "tok-v1" }),
             },
         )
@@ -1115,6 +1127,7 @@ async fn delivered_outbox_ack_propagates_next_reply_target_to_pending_peers() {
                 sender_id: "sender-other".into(),
                 external_message_id: "rot-other".into(),
                 text: "other".into(),
+                attachments: Vec::new(),
                 reply_target: json!({ "contextToken": "tok-other" }),
             },
         )
@@ -1127,19 +1140,27 @@ async fn delivered_outbox_ack_propagates_next_reply_target_to_pending_peers() {
     // Enqueue two pending replies for (conv-1, sender-1) and one for an unrelated conversation.
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, generation, seq1, 1, "chunk 1".into())
+            .channel_outbox_enqueue(dep, ch, generation, seq1, 1, "chunk 1".into(), Vec::new())
             .await
             .unwrap()
     );
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, generation, seq1, 2, "chunk 2".into())
+            .channel_outbox_enqueue(dep, ch, generation, seq1, 2, "chunk 2".into(), Vec::new())
             .await
             .unwrap()
     );
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, generation, seq2, 3, "other reply".into())
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                seq2,
+                3,
+                "other reply".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -1266,6 +1287,7 @@ async fn rejected_spam_preserves_legitimate_dedup_and_unacked_feedback_window_ad
                     sender_id: format!("stranger-{i}"),
                     external_message_id: format!("reject-flood-{i}"),
                     text: "unpaired".into(),
+                    attachments: Vec::new(),
                     reply_target: json!({}),
                 },
             )
@@ -1493,6 +1515,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 sender_id: "alice".into(),
                 external_message_id: "alice-1".into(),
                 text: "hello".into(),
+                attachments: Vec::new(),
                 reply_target: json!({ "chat": "conv-alice", "token": "tok-a1" }),
             },
         )
@@ -1523,7 +1546,15 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
     );
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, generation, alice_seq, 11, "inbound reply".into())
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                alice_seq,
+                11,
+                "inbound reply".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -1592,6 +1623,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                     sender_id: "bob".into(),
                     external_message_id: "bob-1".into(),
                     text: "hi bob".into(),
+                    attachments: Vec::new(),
                     reply_target: json!({ "chat": "conv-bob", "token": "tok-b1" }),
                 },
             )
@@ -1626,6 +1658,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 "bot-s1".into(),
                 12,
                 "proactive for alice only".into(),
+                Vec::new(),
             )
             .await
             .unwrap()
@@ -1639,6 +1672,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 "bot-s1".into(),
                 13,
                 "proactive for both".into(),
+                Vec::new(),
             )
             .await
             .unwrap()
@@ -1652,6 +1686,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 "bot-s1".into(),
                 12,
                 "proactive for alice only".into(),
+                Vec::new(),
             )
             .await
             .unwrap()
@@ -1730,6 +1765,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 "bot-s2".into(),
                 1,
                 "new bot session proactive".into(),
+                Vec::new(),
             )
             .await
             .unwrap()
@@ -1814,6 +1850,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
                     sender_id: "user-1".into(),
                     external_message_id: "m-1".into(),
                     text: "hello".into(),
+                    attachments: Vec::new(),
                     reply_target: json!({ "chat": "conv-1", "token": "tok-1" }),
                 },
             )
@@ -1830,7 +1867,15 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
     );
     assert!(
         store
-            .channel_proactive_enqueue(dep, ch, gen1, "bot-s1".into(), 6, "pending alert".into())
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                gen1,
+                "bot-s1".into(),
+                6,
+                "pending alert".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -1846,7 +1891,15 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
     };
     assert!(
         !store
-            .channel_proactive_enqueue(dep, ch, gen2, "bot-s1".into(), 7, "blocked".into())
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                gen2,
+                "bot-s1".into(),
+                7,
+                "blocked".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -1895,7 +1948,15 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
     );
     assert!(
         store
-            .channel_proactive_enqueue(dep, ch, gen3, "bot-s1".into(), 21, "after re-enable".into())
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                gen3,
+                "bot-s1".into(),
+                21,
+                "after re-enable".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -1940,7 +2001,20 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
 
 #[tokio::test]
 async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_autoincrement() {
-    const MIGRATION_0010_SQL: &str = include_str!("../migrations/0010_channels.sql");
+    fn reset_channels_to_v10(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             DROP TABLE channel_media;
+             DROP TABLE channel_outbox;
+             DROP TABLE channel_inbox;
+             DROP TABLE channel_pairings;
+             DROP TABLE channel_accounts;
+             DELETE FROM _sqlx_migrations WHERE version IN (11, 13, 14);",
+        )
+        .unwrap();
+        conn.execute_batch(include_str!("../migrations/0010_channels.sql"))
+            .unwrap();
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let owner = support::root(dir.path());
@@ -1955,16 +2029,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     let db_path = dir.path().join("root/configuration-rust.sqlite");
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             DROP TABLE channel_outbox;
-             DROP TABLE channel_inbox;
-             DROP TABLE channel_pairings;
-             DROP TABLE channel_accounts;
-             DELETE FROM _sqlx_migrations WHERE version = 11;",
-        )
-        .unwrap();
-        conn.execute_batch(MIGRATION_0010_SQL).unwrap();
+        reset_channels_to_v10(&conn);
 
         conn.execute(
             "INSERT INTO channel_accounts(
@@ -2158,6 +2223,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
                 "bot-upgrade".into(),
                 11,
                 "post-upgrade proactive".into(),
+                Vec::new(),
             )
             .await
             .unwrap()
@@ -2212,16 +2278,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     let db_empty = dir_empty.path().join("root/configuration-rust.sqlite");
     {
         let conn = rusqlite::Connection::open(&db_empty).unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             DROP TABLE channel_outbox;
-             DROP TABLE channel_inbox;
-             DROP TABLE channel_pairings;
-             DROP TABLE channel_accounts;
-             DELETE FROM _sqlx_migrations WHERE version = 11;",
-        )
-        .unwrap();
-        conn.execute_batch(MIGRATION_0010_SQL).unwrap();
+        reset_channels_to_v10(&conn);
 
         conn.execute(
             "INSERT INTO channel_accounts(
@@ -2277,7 +2334,15 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     );
     assert!(
         upgraded_empty
-            .channel_proactive_enqueue(dep, ch, 1, "bot-seq".into(), 1, "monotonic id".into())
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                1,
+                "bot-seq".into(),
+                1,
+                "monotonic id".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -2378,7 +2443,15 @@ async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
     );
     assert!(
         store
-            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 1, "private".into())
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                1,
+                "private".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -2400,7 +2473,15 @@ async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
     );
     assert!(
         store
-            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 2, "first".into())
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                2,
+                "first".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -2431,14 +2512,30 @@ async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
     for (seq, text) in [(9, "stale while off"), (11, "after re-enable")] {
         assert!(
             store
-                .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), seq, text.into())
+                .channel_proactive_enqueue(
+                    dep,
+                    ch,
+                    generation,
+                    "bot-s1".into(),
+                    seq,
+                    text.into(),
+                    Vec::new()
+                )
                 .await
                 .unwrap()
         );
     }
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, generation, inbound, 12, "inbound reply".into())
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                inbound,
+                12,
+                "inbound reply".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -2516,7 +2613,15 @@ async fn proactive_backlog_keeps_only_latest_messages_per_pairing() {
         };
         assert!(
             store
-                .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), seq, text)
+                .channel_proactive_enqueue(
+                    dep,
+                    ch,
+                    generation,
+                    "bot-s1".into(),
+                    seq,
+                    text,
+                    Vec::new()
+                )
                 .await
                 .unwrap()
         );
@@ -2562,7 +2667,15 @@ async fn inbound_reply_uses_reply_target_rotated_by_proactive_delivery() {
     );
     assert!(
         store
-            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 1, "alert".into())
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                1,
+                "alert".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -2585,7 +2698,15 @@ async fn inbound_reply_uses_reply_target_rotated_by_proactive_delivery() {
     ));
     assert!(
         store
-            .channel_outbox_enqueue(dep, ch, generation, inbound, 2, "in-flight reply".into())
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                inbound,
+                2,
+                "in-flight reply".into(),
+                Vec::new()
+            )
             .await
             .unwrap()
     );
@@ -3229,6 +3350,7 @@ async fn admit_pending_pairing(
                     sender_id: sender.into(),
                     external_message_id: ext_id.into(),
                     text: "hello".into(),
+                    attachments: Vec::new(),
                     reply_target: json!({}),
                 },
             )
@@ -3619,4 +3741,1033 @@ async fn channels_summary_aggregates_counts_and_redacts_secrets_and_pii() {
             "channels summary leaked forbidden token/PII {forbidden:?}: {serialized}"
         );
     }
+}
+
+#[tokio::test]
+async fn channel_media_attachment_roundtrip_fencing_and_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let dep = Uuid::new_v4();
+    let ch = Uuid::new_v4();
+    let inst = InstanceId(vec![Uuid::new_v4()]);
+
+    assert_eq!(
+        store
+            .save_channel(
+                dep,
+                Save {
+                    id: ch,
+                    expected_revision: 0,
+                    installation_id: inst,
+                    provider_package: PROVIDER_A.into(),
+                    channel_kind: "telegram".into(),
+                    enabled: true,
+                    config: json!({}),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 1,
+            generation: 1
+        }
+    );
+
+    assert!(ChannelMediaCapabilities::for_kind("telegram").supports_outbound);
+    assert!(ChannelMediaCapabilities::for_kind("feishu").supports_outbound);
+    assert!(!ChannelMediaCapabilities::for_kind("discord").supports_outbound);
+    assert!(!ChannelMediaCapabilities::for_kind("slack").supports_outbound);
+
+    for (conv, sender, rev) in [("c1", "u1", 1), ("c2", "u2", 2)] {
+        assert_eq!(
+            store
+                .pair_channel(
+                    dep,
+                    Pair {
+                        id: ch,
+                        expected_revision: rev,
+                        conversation_id: conv.into(),
+                        sender_id: sender.into(),
+                        decision: PairingDecision::Approved,
+                        proactive_enabled: Some(true),
+                    },
+                )
+                .await
+                .unwrap(),
+            Updated::Applied {
+                revision: rev + 1,
+                generation: 1
+            }
+        );
+    }
+
+    assert_eq!(
+        store
+            .channel_media_put(
+                dep,
+                PROVIDER_B.into(),
+                ch,
+                1,
+                "evil.png".into(),
+                "image/png".into(),
+                b"png".to_vec(),
+            )
+            .await
+            .unwrap(),
+        ChannelMediaPutResult::Revoked
+    );
+    assert_eq!(
+        store
+            .channel_media_put(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                99,
+                "stale.png".into(),
+                "image/png".into(),
+                b"png".to_vec(),
+            )
+            .await
+            .unwrap(),
+        ChannelMediaPutResult::StaleGeneration
+    );
+
+    let unpaired_att = match store
+        .channel_media_put(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            "stranger.jpg".into(),
+            "image/jpeg".into(),
+            b"stranger-bytes".to_vec(),
+        )
+        .await
+        .unwrap()
+    {
+        ChannelMediaPutResult::Stored { attachment } => attachment,
+        other => panic!("expected stored, got {other:?}"),
+    };
+    let media_dir = dir.path().join("root/channel-media");
+    assert!(media_dir.join(unpaired_att.media_id.to_string()).exists());
+    assert_eq!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                1,
+                Incoming {
+                    conversation_id: "c-unknown".into(),
+                    sender_id: "u-unknown".into(),
+                    external_message_id: "ext-unpaired".into(),
+                    text: String::new(),
+                    attachments: vec![unpaired_att.clone()],
+                    reply_target: json!({"chat": "c-unknown"}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::PairingRequired
+    );
+    assert!(
+        !media_dir.join(unpaired_att.media_id.to_string()).exists(),
+        "rejected unpaired media must be unlinked immediately"
+    );
+
+    let inbound_att = match store
+        .channel_media_put(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            "voice.ogg".into(),
+            "audio/ogg".into(),
+            b"OggS-audio-data".to_vec(),
+        )
+        .await
+        .unwrap()
+    {
+        ChannelMediaPutResult::Stored { attachment } => attachment,
+        other => panic!("expected stored, got {other:?}"),
+    };
+    assert_eq!(inbound_att.kind, ChannelAttachmentKind::Audio);
+    let seq = match store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            Incoming {
+                conversation_id: "c1".into(),
+                sender_id: "u1".into(),
+                external_message_id: "ext-audio-1".into(),
+                text: String::new(),
+                attachments: vec![inbound_att.clone()],
+                reply_target: json!({"chat": "c1"}),
+            },
+        )
+        .await
+        .unwrap()
+    {
+        Admission::Accepted { sequence, .. } => sequence,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    let pending = store
+        .channel_pending_inbox(dep, ch, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.sequence, seq);
+    assert!(pending.text.is_empty());
+    assert_eq!(pending.attachments, vec![inbound_att.clone()]);
+    let (read_meta, read_bytes) = store
+        .channel_media_read_inbound(dep, ch, 1, inbound_att.media_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_meta, inbound_att);
+    assert_eq!(read_bytes, b"OggS-audio-data");
+    assert!(
+        store
+            .channel_inbox_submitted(dep, ch, 1, seq, "bot-1".into(), "msg-1".into(), 0)
+            .await
+            .unwrap()
+    );
+    assert!(!media_dir.join(inbound_att.media_id.to_string()).exists());
+
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                1,
+                Incoming {
+                    conversation_id: "c2".into(),
+                    sender_id: "u2".into(),
+                    external_message_id: "ext-c2".into(),
+                    text: "hi".into(),
+                    attachments: Vec::new(),
+                    reply_target: json!({"chat": "c2"}),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, 1, "bot-1".into(), 5)
+            .await
+            .unwrap(),
+        Some(5)
+    );
+
+    let maka_config::channel_media::StageOutboundMedia::Staged(outbound_att) = store
+        .channel_media_stage_outbound(
+            dep,
+            ch,
+            1,
+            "chart.png".into(),
+            "image/png".into(),
+            b"PNG-DATA".to_vec(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected staged outbound attachment");
+    };
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                1,
+                "bot-1".into(),
+                6,
+                String::new(),
+                vec![outbound_att.clone()],
+            )
+            .await
+            .unwrap()
+    );
+
+    let pulled = match store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap()
+    {
+        OutboxPullResult::Ready { items, .. } => items,
+        other => panic!("expected ready, got {other:?}"),
+    };
+    assert_eq!(pulled.len(), 2);
+    assert!(pulled[0].text.is_empty());
+    assert_eq!(pulled[0].attachments, vec![outbound_att.clone()]);
+    assert_eq!(pulled[1].attachments, vec![outbound_att.clone()]);
+
+    assert!(matches!(
+        store
+            .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                1,
+                pulled[0].id,
+                OutboxAckOutcome::Delivered,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        OutboxAckResult::Updated { status, .. } if status == "delivered"
+    ));
+    assert_eq!(
+        store
+            .channel_media_get(dep, PROVIDER_A.into(), ch, 1, outbound_att.media_id)
+            .await
+            .unwrap(),
+        ChannelMediaGetResult::Ready {
+            attachment: outbound_att.clone(),
+            bytes: b"PNG-DATA".to_vec(),
+        }
+    );
+
+    assert!(matches!(
+        store
+            .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                1,
+                pulled[1].id,
+                OutboxAckOutcome::Delivered,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        OutboxAckResult::Updated { status, .. } if status == "delivered"
+    ));
+    assert_eq!(
+        store
+            .channel_media_get(dep, PROVIDER_A.into(), ch, 1, outbound_att.media_id)
+            .await
+            .unwrap(),
+        ChannelMediaGetResult::NotFound
+    );
+    assert!(!media_dir.join(outbound_att.media_id.to_string()).exists());
+
+    // In-flight staged media (not yet admitted) must survive pairing changes on other senders.
+    let in_flight = match store
+        .channel_media_put(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            "inflight.jpg".into(),
+            "image/jpeg".into(),
+            b"INFLIGHT-JPG".to_vec(),
+        )
+        .await
+        .unwrap()
+    {
+        ChannelMediaPutResult::Stored { attachment } => attachment,
+        other => panic!("expected stored in-flight media, got {other:?}"),
+    };
+    assert_eq!(
+        store
+            .pair_channel(
+                dep,
+                Pair {
+                    id: ch,
+                    expected_revision: 3,
+                    conversation_id: "c2".into(),
+                    sender_id: "u2".into(),
+                    decision: PairingDecision::Denied,
+                    proactive_enabled: Some(false),
+                },
+            )
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 4,
+            generation: 1,
+        }
+    );
+    assert!(media_dir.join(in_flight.media_id.to_string()).exists());
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                1,
+                Incoming {
+                    conversation_id: "c1".into(),
+                    sender_id: "u1".into(),
+                    external_message_id: "msg-inflight-1".into(),
+                    text: "survived pairing change".into(),
+                    attachments: vec![in_flight.clone()],
+                    reply_target: json!({ "chat": "c1" }),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+
+    // Bumping generation must isolate stale media AND strip stale attachment metadata from
+    // pending outbox items (terminating attachment-only items and preserving text-only fallback).
+    let maka_config::channel_media::StageOutboundMedia::Staged(gen1_text_att) = store
+        .channel_media_stage_outbound(
+            dep,
+            ch,
+            1,
+            "payroll.pdf".into(),
+            "application/pdf".into(),
+            b"GEN1-PAYROLL".to_vec(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected staged gen1 text attachment");
+    };
+    let maka_config::channel_media::StageOutboundMedia::Staged(gen1_only_att) = store
+        .channel_media_stage_outbound(
+            dep,
+            ch,
+            1,
+            "secret.pdf".into(),
+            "application/pdf".into(),
+            b"GEN1-SECRET".to_vec(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected staged gen1 attachment-only");
+    };
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                1,
+                "bot-1".into(),
+                7,
+                "carryover text".into(),
+                vec![gen1_text_att.clone()],
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                1,
+                "bot-1".into(),
+                8,
+                String::new(),
+                vec![gen1_only_att.clone()],
+            )
+            .await
+            .unwrap()
+    );
+    assert!(media_dir.join(gen1_text_att.media_id.to_string()).exists());
+    assert!(media_dir.join(gen1_only_att.media_id.to_string()).exists());
+    assert_eq!(
+        store
+            .bump_channel_generation(
+                dep,
+                BumpGeneration {
+                    id: ch,
+                    expected_revision: 4,
+                },
+            )
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 5,
+            generation: 2,
+        }
+    );
+    assert_eq!(
+        store
+            .channel_media_get(dep, PROVIDER_A.into(), ch, 2, gen1_text_att.media_id)
+            .await
+            .unwrap(),
+        ChannelMediaGetResult::NotFound
+    );
+    assert!(!media_dir.join(gen1_text_att.media_id.to_string()).exists());
+    assert!(!media_dir.join(gen1_only_att.media_id.to_string()).exists());
+    let gen2_pulled = match store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 2, 10)
+        .await
+        .unwrap()
+    {
+        OutboxPullResult::Ready { items, .. } => items,
+        other => panic!("expected ready after generation bump, got {other:?}"),
+    };
+    assert_eq!(gen2_pulled.len(), 1);
+    assert_eq!(gen2_pulled[0].text, "carryover text");
+    assert!(gen2_pulled[0].attachments.is_empty());
+
+    // Filling all 256 per-account media slots causes outbound staging to report CapacityReached
+    // instead of an opaque error (allowing the bridge to degrade the attachment and advance the queue).
+    for i in 0..256 {
+        assert!(matches!(
+            store
+                .channel_media_put(
+                    dep,
+                    PROVIDER_A.into(),
+                    ch,
+                    2,
+                    format!("fill-{i}.bin"),
+                    "application/octet-stream".into(),
+                    vec![b'x'],
+                )
+                .await
+                .unwrap(),
+            ChannelMediaPutResult::Stored { .. }
+        ));
+    }
+    assert_eq!(
+        store
+            .channel_media_stage_outbound(
+                dep,
+                ch,
+                2,
+                "reply.png".into(),
+                "image/png".into(),
+                b"REPLY".to_vec(),
+            )
+            .await
+            .unwrap(),
+        maka_config::channel_media::StageOutboundMedia::CapacityReached
+    );
+}
+
+#[tokio::test]
+async fn channel_outbox_enqueue_deduplicates_submitted_bot_chunks_by_recipient_and_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation,
+    } = store
+        .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected save");
+    };
+    let Updated::Applied { revision: rev2, .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: ch,
+                expected_revision: rev1,
+                conversation_id: "conv-a".into(),
+                sender_id: "alice".into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pair alice");
+    };
+    assert!(matches!(
+        store
+            .pair_channel(
+                dep,
+                Pair {
+                    id: ch,
+                    expected_revision: rev2,
+                    conversation_id: "conv-b".into(),
+                    sender_id: "bob".into(),
+                    decision: PairingDecision::Approved,
+                    proactive_enabled: None,
+                },
+            )
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+
+    let admit = |conv: &str, sender: &str, ext: &str| {
+        let store = &store;
+        let (conv, sender, ext) = (conv.to_owned(), sender.to_owned(), ext.to_owned());
+        async move {
+            let Admission::Accepted { sequence, .. } = store
+                .channel_admit(
+                    dep,
+                    PROVIDER_A.into(),
+                    ch,
+                    generation,
+                    Incoming {
+                        conversation_id: conv.clone(),
+                        sender_id: sender,
+                        external_message_id: ext.clone(),
+                        text: ext,
+                        attachments: Vec::new(),
+                        reply_target: json!({ "chat": conv }),
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected accepted");
+            };
+            sequence
+        }
+    };
+
+    // 1. Out-of-order delivery across two submitted inboxes for the same recipient + session
+    //    (e.g. seq2 steered ahead of seq1, then seq1 promoted via Steer now): bot_seq=2 delivered once.
+    let seq1 = admit("conv-a", "alice", "queued-1").await;
+    let seq2 = admit("conv-a", "alice", "steered-2").await;
+    for (seq, msg) in [(seq1, "m-1"), (seq2, "m-2")] {
+        assert!(
+            store
+                .channel_inbox_prepare(dep, ch, generation, seq, "bot-s1".into(), 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .channel_inbox_submitted(dep, ch, generation, seq, "bot-s1".into(), msg.into(), 1)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, seq2, 2, "reply X".into(), Vec::new())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, seq1, 2, "reply X".into(), Vec::new())
+            .await
+            .unwrap()
+    );
+    // Subsequent chunk bot_seq=3 is enqueued once under seq1 and skipped under seq2.
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, seq1, 3, "reply Y".into(), Vec::new())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, seq2, 3, "reply Y".into(), Vec::new())
+            .await
+            .unwrap()
+    );
+
+    // 2. Different recipient on the same session still receives bot_seq=2.
+    let bob_seq = admit("conv-b", "bob", "bob-1").await;
+    assert!(
+        store
+            .channel_inbox_prepare(dep, ch, generation, bob_seq, "bot-s1".into(), 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_inbox_submitted(
+                dep,
+                ch,
+                generation,
+                bob_seq,
+                "bot-s1".into(),
+                "m-bob".into(),
+                1
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                bob_seq,
+                2,
+                "reply X".into(),
+                Vec::new()
+            )
+            .await
+            .unwrap()
+    );
+
+    // 3. Different Bot session for the same recipient still receives bot_seq=2.
+    let new_bot_seq = admit("conv-a", "alice", "new-bot").await;
+    assert!(
+        store
+            .channel_inbox_prepare(dep, ch, generation, new_bot_seq, "bot-s2".into(), 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_inbox_submitted(
+                dep,
+                ch,
+                generation,
+                new_bot_seq,
+                "bot-s2".into(),
+                "m-s2".into(),
+                1
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                new_bot_seq,
+                2,
+                "new bot reply".into(),
+                Vec::new()
+            )
+            .await
+            .unwrap()
+    );
+
+    // 4. Synthetic interactive notices (agent_message_id IS NULL, bot_outbox_sequence = 1)
+    //    must NOT deduplicate against each other for the same recipient.
+    let notice1 = admit("conv-a", "alice", "notice-1").await;
+    let notice2 = admit("conv-a", "alice", "notice-2").await;
+    assert!(
+        store
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                notice1,
+                1,
+                "notice one".into(),
+                Vec::new()
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                notice2,
+                1,
+                "notice two".into(),
+                Vec::new()
+            )
+            .await
+            .unwrap()
+    );
+
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    let summary: Vec<(&str, i64, u64, &str)> = items
+        .iter()
+        .map(|it| {
+            (
+                it.sender_id.as_str(),
+                it.inbox_sequence.unwrap(),
+                it.bot_outbox_sequence,
+                it.text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("alice", seq2, 2, "reply X"),
+            ("alice", seq1, 3, "reply Y"),
+            ("bob", bob_seq, 2, "reply X"),
+            ("alice", new_bot_seq, 2, "new bot reply"),
+            ("alice", notice1, 1, "notice one"),
+            ("alice", notice2, 1, "notice two"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_advances_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation,
+    } = store
+        .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected save");
+    };
+    let rev2 = opt_in(&store, dep, ch, rev1, "conv-a", "alice", true).await;
+    let _rev3 = opt_in(&store, dep, ch, rev2, "conv-b", "bob", true).await;
+
+    let admit = |conv: &str, sender: &str, ext: &str| {
+        let store = &store;
+        let (conv, sender, ext) = (conv.to_owned(), sender.to_owned(), ext.to_owned());
+        async move {
+            let Admission::Accepted { sequence, .. } = store
+                .channel_admit(
+                    dep,
+                    PROVIDER_A.into(),
+                    ch,
+                    generation,
+                    Incoming {
+                        conversation_id: conv.clone(),
+                        sender_id: sender,
+                        external_message_id: ext.clone(),
+                        text: ext,
+                        attachments: Vec::new(),
+                        reply_target: json!({ "chat": conv }),
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected accepted");
+            };
+            sequence
+        }
+    };
+
+    // Admit and anchor both Alice and Bob on bot-s1 at outbox cursor 1.
+    let alice_seq = admit("conv-a", "alice", "a-1").await;
+    let bob_seq = admit("conv-b", "bob", "b-1").await;
+    for (seq, msg_id) in [(alice_seq, "m-alice"), (bob_seq, "m-bob")] {
+        assert!(
+            store
+                .channel_inbox_prepare(dep, ch, generation, seq, "bot-s1".into(), 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .channel_inbox_submitted(
+                    dep,
+                    ch,
+                    generation,
+                    seq,
+                    "bot-s1".into(),
+                    msg_id.into(),
+                    1,
+                )
+                .await
+                .unwrap()
+        );
+    }
+
+    // 1. Alice already received bot_outbox_sequence=2 via submitted inbox reply.
+    assert!(
+        store
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                alice_seq,
+                2,
+                "bot msg 2".into(),
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+    );
+
+    // 2. Proactive enqueue runs for bot_outbox_sequence=2:
+    //    - Alice skips duplicate proactive insert, while her proactive cursor advances to 2;
+    //    - Bob (not yet delivered) receives the proactive message normally.
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                2,
+                "bot msg 2".into(),
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+    );
+
+    let targets_after_2 = store
+        .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+        .await
+        .unwrap()
+        .expect("proactive targets");
+    assert_eq!(
+        targets_after_2,
+        ProactiveTargets {
+            unanchored: 0,
+            min_cursor: Some(2),
+        }
+    );
+
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    let summary: Vec<(&str, Option<i64>, u64, &str)> = items
+        .iter()
+        .map(|it| {
+            (
+                it.sender_id.as_str(),
+                it.inbox_sequence,
+                it.bot_outbox_sequence,
+                it.text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("alice", Some(alice_seq), 2, "bot msg 2"),
+            ("bob", None, 2, "bot msg 2"),
+        ]
+    );
+
+    // 3. When ALL proactive subscribers already received bot_outbox_sequence=3 via inbox reply,
+    //    proactive enqueue skips all inserts, advances all cursors to 3, and cleans up unreferenced
+    //    staged outbound media.
+    assert!(
+        store
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                alice_seq,
+                3,
+                "bot msg 3".into(),
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(
+                dep,
+                ch,
+                generation,
+                bob_seq,
+                3,
+                "bot msg 3".into(),
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+    );
+    let staged = match store
+        .channel_media_stage_outbound(
+            dep,
+            ch,
+            generation,
+            "chart.png".into(),
+            "image/png".into(),
+            b"PNG".to_vec(),
+        )
+        .await
+        .unwrap()
+    {
+        maka_config::channel_media::StageOutboundMedia::Staged(att) => att,
+        other => panic!("expected staged media, got {other:?}"),
+    };
+    let staged_id = staged.media_id;
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                3,
+                "bot msg 3".into(),
+                vec![staged],
+            )
+            .await
+            .unwrap()
+    );
+    let targets_after_3 = store
+        .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+        .await
+        .unwrap()
+        .expect("proactive targets after 3");
+    assert_eq!(
+        targets_after_3,
+        ProactiveTargets {
+            unanchored: 0,
+            min_cursor: Some(3),
+        }
+    );
+    assert!(
+        matches!(
+            store
+                .channel_media_get(dep, PROVIDER_A.into(), ch, generation, staged_id)
+                .await
+                .unwrap(),
+            ChannelMediaGetResult::NotFound
+        ),
+        "unreferenced staged media must be cleaned up when all proactive targets skip insert"
+    );
+    let OutboxPullResult::Ready { items: after_3, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after 3");
+    };
+    assert_eq!(
+        after_3
+            .iter()
+            .filter(|it| it.bot_outbox_sequence == 3 && it.inbox_sequence.is_none())
+            .count(),
+        0,
+        "no duplicate proactive outbox rows should be inserted for seq 3: {after_3:?}"
+    );
 }

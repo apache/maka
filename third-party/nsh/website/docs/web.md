@@ -1,7 +1,7 @@
 ---
 title: Web
 description: Build web apps in TSX or Rust with Native Shell components rendered as HTML and CSS, develop in the browser, and publish to any static host or CDN.
-order: 16
+order: 80
 group: platforms
 demo: counter
 ---
@@ -40,7 +40,7 @@ requestAnimationFrame ──────────────┘             
 Published apps behave as desktop apps in desktop browsers and as phone apps in phone browsers:
 
 - **Wheels and touchpads** scroll the innermost scroll view along their axis that can still move (a vertical wheel scrolls a horizontal list when nothing vertical can), and stay on it until the scroll ends; where the browser would scroll that same view it does, with its own smooth wheel and the touchpad's momentum, so a mouse feels as on any page; paging and snapping views move one page per scroll. Ctrl + wheel and touchpad pinches pinch views with native pinch values instead of zooming the page. Dragging with the mouse does not scroll, as on the desktop platforms: mouse drags go to pans, the responder system and text selection. Scroll views report `onScrollDragStart` / `onScrollDragEnd`, `onMomentumStart` / `End` and `onScrollEnd` as on the desktop platforms.
-- **Keyboard**: Tab and Shift+Tab move between pressables and inputs (the app's `focus-visible:` styles show the keyboard focus); Return presses the focused pressable, Space presses it when released; arrows, Page Up / Page Down, Space, Home and End scroll the scroll view around the focus or under the mouse; Escape leaves a field, closes the dialog, then goes back. `keymap` shortcuts work in the browser, matched on the spot (`mod` is Command in Safari and Chrome on a Mac, Control elsewhere).
+- **Keyboard**: Tab and Shift+Tab move between pressables and inputs (the app's `focus-visible:` styles show the keyboard focus); Return presses the focused pressable, Space presses it when released; arrows, Page Up / Page Down, Space, Home and End scroll the scroll view around the focus or under the mouse; Escape in a field of a dialog closes the dialog, in any other field leaves it; else Escape closes the dialog, then goes back. `keymap` shortcuts work in the browser, matched on the spot (`mod` is Command in Safari and Chrome on a Mac, Control elsewhere).
 - **Going back**: Escape, Alt+Left (Cmd+[ or Cmd+Left on a Mac) and the mouse's back button close the newest dialog or pop the innermost shown stack (a stack in a tab that is not selected keeps its pages), as the Android back button does; `popOnBack` and `onBackPress` work as there. When the app is the whole page, every page pushed on a shown stack and every open dialog is a browser history entry, so the browser's back button goes back in the app. `nsh.json` `web.history` decides it for the packaged page and the dev server's: `false` keeps the browser's history to the page's own entries, `true` adds the app's in an iframe too.
 - **Addresses**: when the app is the whole page, [`UrlScheme.setUrl(url)`](../modules/nsh.md#urlscheme) sets the address of the current history entry, resolved against the page's address (or the site's `web.base`), and `UrlScheme.url()` reads it. The browser's back button goes back in the app: the stack's pages go back and the address becomes the entry's. An address the user types (a `#fragment`) is an entry of the app's at the pages shown, and a back or forward to an entry of the same pages tells the app the entry's address with [`UrlScheme.on("change")`](../modules/nsh.md#urlschemeonchange). `setUrl(url, { history: "push" })` makes such an entry for an address of the app's own, a tab or a filter.
 - **Touch**: only scroll views pan; the page itself never scrolls, zooms or pulls to refresh under the app, and taps have no delay. In an iframe, or in a player a page makes with `embedded: true` ([Embed it in a page](#embed-it-in-a-page)), swipes the app does not take scroll the embedding page. Drags on views with native pans, pinches and the responder system are the app's.
@@ -98,6 +98,10 @@ wasm-bindgen = "=0.2.129"
 web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent"] }
 futures-channel = "0.3"
 ```
+
+Pin it this way in the app's own crate. A crate published for other apps, such as an [nshm](./nshm.md), asks for
+`0.2.129` without the `=`: an exact version there conflicts with any other version the app's lock already holds, and
+Cargo then fails to select a version.
 
 The browser's callbacks (a message arriving, a timer of the page's) wake the app's tasks, which run at once:
 
@@ -286,7 +290,7 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-
 serves it as it is, and `nsh package` prints what it needs:
 
 ```text
-✓ packaged .nsh/out/Sports, 5.1 MB
+✓ Packaged .nsh/out/Sports, 5.1 MB
   under a Content-Security-Policy it needs script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:
 ```
 
@@ -374,6 +378,10 @@ Serve the directory with any static server (it needs the `application/wasm` MIME
 
 The [Playground](/playground) edits and runs an app in the browser: the page compiles the TSX with NSH's own JSX compiler (built into `nsh-playground.wasm`, without rolldown) and runs it on the browser's JavaScript engine on every pause in typing. Every demo on this site has an **Edit in Playground** link, and **Share** puts the code in the link itself, so nothing is stored on a server.
 
+The link carries the source code. Values from the running preview stay in that preview. For example, a counter written to start at zero starts at zero for the reader, even if you clicked it before sharing.
+
+Opening a share link shows its code ahead of any draft in that browser. The draft stays available from the plain Playground URL until you edit the shared code.
+
 A playground app is one module: it imports NSH's modules (`nsh` and `nsh/*`) but no other files or packages. `console.log` output and errors appear below the phone.
 
 The compiler is also a Rust function, `nsh_bundler::compile_module(name, source, ui_sets)`, available without the crate's `bundle` feature.
@@ -398,6 +406,7 @@ const player = await createPlayer(document.querySelector("#phone"), {
   // dialogs: "viewport",   // Dialog, Sheet and AlertDialog over the whole browser window; by default over the container
   // overlays: "viewport",  // popovers, menus, tooltips and other anchored overlays over the whole browser window; by default inside the container
   // embedded: true,        // swipes the app does not take scroll the page; by default only in an iframe
+  // uiScale: 1.25,         // the page's interface zoom over the app (0.5 to 3); 1 by default
 });
 await player.runModule(new URL("./bundle.js", location.href).href);
 ```
@@ -408,7 +417,7 @@ await player.runModule(new URL("./bundle.js", location.href).href);
 
 `player.runSource(code, { name, sourceMap, capabilities, appId })` runs an ES module given as source text, with the same options. With `nsh-playground.wasm`, `player.compileAndRun(tsx, name, options)` compiles TSX first, runs it with `runSource`'s options and resolves to the compile error, or `null`; `player.compile(tsx)` returns `{ code }` or `{ error }`.
 
-The container's size is the app's window (`windowSize()`); resizing the container resizes the app. `player.setDark(true)` switches the appearance at run time, which apps observe through `colorScheme()` and `dark:` classes.
+The container's size is the app's window (`windowSize()`); resizing the container resizes the app. `player.setDark(true)` switches the appearance at run time, which apps observe through `colorScheme()` and `dark:` classes, and `player.setUiScale(1.25)` the [interface zoom](./device-and-environment.md#interface-zoom).
 
 The app's lifecycle is the page's. An app that listens to quit requests (`Application.on("quitRequest")`,
 [Quitting](../modules/nsh-desktop.md#quitting)) is asked as the user leaves the page it is embedded in, and the browser
@@ -524,6 +533,7 @@ The page reports the rest of the environment, and keeps it current:
 | `fontScale()` | the root element's font size / 16 px (the browser's text size setting) |
 | `pixelRatio()` | `devicePixelRatio` (it changes with zoom and screens) |
 | `colorScheme()` | `prefers-color-scheme` |
+| `accentColor()` | the `AccentColor` system color in light and dark, `null` where the browser has none |
 | `safeArea()` | `env(safe-area-inset-*)` where it overlaps the container (`viewport-fit=cover` pages on phones) |
 | `keyboardFrame()` | how much of the container the on-screen keyboard covers (`visualViewport`) |
 
@@ -541,8 +551,8 @@ The page reports the rest of the environment, and keeps it current:
 
 ## Split bundles
 
-A TSX web app does not need to download all of its code before the first screen shows (a Rust app is one `nsh.wasm`,
-which the browser compiles while it downloads). `nsh package --target web` publishes TSX apps split, with each chunk as `<name>.<digest>.js` and the page mapping chunks to those files. To split a bundle yourself, `nsh build --split` puts the modules that `import()` loads into chunks of their own, next to `bundle.js`:
+A web app does not need to download all of its code before the first screen shows. A Rust app splits along its
+components ([Rust apps](#rust-apps)). `nsh package --target web` publishes TSX apps split, with each chunk as `<name>.<digest>.js` and the page mapping chunks to those files. To split a bundle yourself, `nsh build --split` puts the modules that `import()` loads into chunks of their own, next to `bundle.js`:
 
 ```sh
 nsh build --release --split -o site/app
@@ -566,6 +576,37 @@ The [gallery](/gallery) loads each demo this way: `lazy` (in `examples/gallery/u
 ```tsx
 const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
 ```
+
+### Rust apps
+
+A Rust app (`nsh.json` `"root"`) loads a screen on demand by making its component by name: `ComponentElement::<C>::by_name(props)`
+in place of `c()`. On the web the component's code, and the code only it uses, is a module of its own that is
+downloaded the first time the component is made; until then it shows nothing, and it then appears with the props and
+handlers it was given. What it shares with the first screen stays in `nsh.wasm`. On the other platforms `by_name`
+makes the component as `c()` does.
+
+A Rust web app can load even the basic `nsh/base` controls this way. For example, making `Button` by name
+loads its code on first use. A text-only app leaves out the unused controls. Related controls such as
+`Accordion` and `AccordionItem` load together.
+
+This also works for components of the app's own UI set that
+its `#[native_module]` function registers in a statement of their own ([Only the components the app imports](./rust.md#only-the-components-the-app-imports)).
+A component the app also makes by type stays in `nsh.wasm`. A screen of the app's own is usually the larger part, as
+it brings what it makes by type with it:
+
+```rust
+#[native_module("tasks/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+    registry.register::<TaskNotes>(); // a statement of its own
+}
+
+// On the task page: the notes, and the rich text editor they show, download
+// the first time a task opens.
+view().child(ComponentElement::<TaskNotes>::by_name(()).flex_1())
+```
+
+`nsh package --target web -v` lists the parts it loads on demand and those it keeps in `nsh.wasm`.
 
 ## Search engines
 

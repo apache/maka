@@ -436,7 +436,7 @@ async fn encode(
                 validate_options(part_options, &budget).await?;
                 match part {
                     AssistantRecipe::Text { text, .. } if !nonempty_text => {
-                        nonempty_text = !source::escaped_equals(&text, b"", budget.clone())
+                        nonempty_text = !source::is_empty_text(&text, budget.clone())
                             .await
                             .map_err(error)?
                     }
@@ -445,10 +445,9 @@ async fn encode(
                         provider_options,
                     } => {
                         if !nonempty_reasoning {
-                            nonempty_reasoning =
-                                !source::escaped_equals(&text, b"", budget.clone())
-                                    .await
-                                    .map_err(error)?;
+                            nonempty_reasoning = !source::is_empty_text(&text, budget.clone())
+                                .await
+                                .map_err(error)?;
                         }
                         if observed_reasoning.is_none()
                             && let Some(options) = provider_options

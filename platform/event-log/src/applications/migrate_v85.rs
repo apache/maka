@@ -530,15 +530,17 @@ fn host_entry_from_json(use_package: Option<&Value>) -> Option<Option<String>> {
     }
 }
 
+type CompositionRewrite = (
+    Vec<(String, &'static str)>,
+    Vec<(String, (String, String))>,
+    bool,
+);
+
 fn rewrite_composition_manifest(
     manifest: &mut Value,
     rewritten: &RevisionMap,
     pkg_targets: &PackageTargets,
-) -> (
-    Vec<(String, &'static str)>,
-    Vec<(String, (String, String))>,
-    bool,
-) {
+) -> CompositionRewrite {
     let mut child_targets = Vec::new();
     let mut child_packages = Vec::new();
     let Some(children) = manifest

@@ -21,9 +21,7 @@ import { AppIconSettings } from './AppIconSettings';
 import { appIconLabel } from './appIconCatalog';
 import { appIcons, supportsAppIcon } from './appIcons';
 import { SettingsAnchor } from './SettingsAnchor';
-import { BrandIcon } from './BrandIcon';
-import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
-import { dictationPreferences as dictation, supportsDictation } from './dictationPreferences';
+
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
@@ -31,12 +29,8 @@ import type {
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { tr, type MessageKey } from './locale';
-import {
-  assistantLanguages,
-  type GeneralAction,
-  type GeneralSettingsOwner,
-} from './generalSettingsState.ts';
+import { currentLocale, tr, type MessageKey } from './locale';
+import { assistantLanguages, type GeneralSettingsOwner } from './generalSettingsState.ts';
 import { ComposerToolbarSettings } from './ComposerToolbarSettings';
 import { PromptTemplatesSettings } from './PromptTemplatesSettings';
 import { promptTemplates } from './promptTemplates';
@@ -49,7 +43,8 @@ import {
   restartMinuteChoices,
   splitRestartTime,
 } from './appUpdater';
-import { whatsNew } from './whatsNewState';
+import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
+import { openReleaseNotesUrl, whatsNew } from './whatsNewState';
 import { UiScaleSettings } from './UiScaleSettings';
 import { PredictionSettings } from './PredictionSettings';
 import { uiScale } from './uiScale';
@@ -67,6 +62,8 @@ import {
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
+import { trayMenuPreferences } from './trayMenuPreferences';
+import { TrayMenuSettings } from './TrayMenuSettings';
 import { unchanged } from './look';
 import { lookLabel, ThemeEditor, themeLabel } from './ThemeEditor';
 import { LoadingIndicator, SettingsSkeleton } from './Loading';
@@ -93,13 +90,18 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
+  fontWeights,
   IconButton,
   interactiveTransition,
+  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   PILL,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
   stateLayer,
 } from './ui';
@@ -114,24 +116,34 @@ const avatarChoices = [
 
 export function GeneralSettings(props: {
   owner: GeneralSettingsOwner;
-  addConnection: () => void;
   reservedSlashTriggers?: () => ReadonlySet<string>;
   createPromptTemplate?: () => number;
 }) {
   const owner = props.owner;
+  const screen = () => {
+    const form = owner.editor();
+    if (!form) return { kind: 'root' as const, key: 'root' };
+    if (
+      form.kind === 'theme' ||
+      form.kind === 'appIcon' ||
+      form.kind === 'trayMenu' ||
+      form.kind === 'promptTemplates'
+    ) {
+      return { kind: form.kind, key: form.kind };
+    }
+    return { kind: form.kind, key: `${form.kind}:${form.id}` };
+  };
   return (
     <>
-      <Each of={[owner.action()]} key={(request) => JSON.stringify(request)}>
-        {(action) => {
-          const request = action();
-          if (request.kind === 'root') return <GeneralRoot owner={owner} request={request} />;
-          if (request.kind === 'globalInstructions')
-            return <GlobalInstructionsEditor owner={owner} request={request} />;
-          if (request.kind === 'dictation')
-            return <DictationSettings addConnection={props.addConnection} />;
-          if (request.kind === 'appIcon') return <AppIconSettings />;
-          if (request.kind === 'theme') return <ThemeEditor />;
-          if (request.kind === 'promptTemplates')
+      <Each of={[screen()]} key={(entry) => entry.key}>
+        {(entry) => {
+          const kind = entry().kind;
+          if (kind === 'root') return <GeneralRoot owner={owner} />;
+          if (kind === 'globalInstructions') return <GlobalInstructionsEditor owner={owner} />;
+          if (kind === 'appIcon') return <AppIconSettings />;
+          if (kind === 'trayMenu') return <TrayMenuSettings />;
+          if (kind === 'theme') return <ThemeEditor />;
+          if (kind === 'promptTemplates')
             return (
               <PromptTemplatesSettings
                 owner={owner}
@@ -139,9 +151,8 @@ export function GeneralSettings(props: {
                 createTrigger={props.createPromptTemplate}
               />
             );
-          if (request.kind === 'predictions')
-            return <PredictionSettings owner={owner} request={request} />;
-          return <PreferenceEditor owner={owner} request={request} />;
+          if (kind === 'predictions') return <PredictionSettings owner={owner} />;
+          return <PreferenceEditor owner={owner} kind={kind} />;
         }}
       </Each>
       <If when={owner.discarding.asking()}>
@@ -155,19 +166,13 @@ export function GeneralSettings(props: {
   );
 }
 
-function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralAction }) {
+function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
   const owner = props.owner;
-  const request = props.request;
   const facts = owner.facts;
-  if (supportsDictation())
-    void dictation
-      .initialize()
-      .then(() => (dictation.enabled() ? dictation.refresh() : undefined))
-      .catch((e) => dictation.error.set(String(e)));
   const toggle = (kind: 'instructions' | 'titles' | 'predictions') =>
-    inputAction(owner.toggle, { request, kind });
+    inputAction(owner.toggle, { request: owner.action(), kind });
   const open = (kind: 'personalization' | 'compaction' | 'shell' | 'predictions') =>
-    inputAction(owner.open, { request, kind });
+    inputAction(owner.open, { request: owner.action(), kind });
   const scrollTick = signal(0);
   return (
     <SettingsBody onScroll={() => scrollTick.set(scrollTick() + 1)}>
@@ -187,10 +192,17 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
         <SettingsSection title={tr('Appearance & language')}>
           <If when={appearance.supported}>
             <AppearanceRows
-              openTheme={inputAction(owner.openLocalEditor, { request, kind: 'theme' as const })}
+              openTheme={inputAction(owner.openLocalEditor, {
+                request: owner.action(),
+                kind: 'theme' as const,
+              })}
               openAppIcon={inputAction(owner.openLocalEditor, {
-                request,
+                request: owner.action(),
                 kind: 'appIcon' as const,
+              })}
+              openTrayMenu={inputAction(owner.openLocalEditor, {
+                request: owner.action(),
+                kind: 'trayMenu' as const,
               })}
             />
           </If>
@@ -212,7 +224,10 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
                   title: item.label,
                 }))}
                 change={(value) =>
-                  owner.language({ request, preference: value as LanguagePreference })
+                  owner.language({
+                    request: owner.action(),
+                    preference: value as LanguagePreference,
+                  })
                 }
               />
             </SettingsAnchor>
@@ -232,16 +247,6 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
       >
         <SettingsAnchor id="conversations">
           <SettingsSection title={tr('Conversations')}>
-            <If when={supportsDictation()}>
-              <SettingsAnchor id="dictation">
-                <SettingsRow
-                  label={tr('Dictation')}
-                  description={dictation.description()}
-                  opens
-                  onPress={inputAction(owner.open, { request, kind: 'dictation' as const })}
-                />
-              </SettingsAnchor>
-            </If>
             <SettingsAnchor id="message-predictions">
               <SettingsSwitch
                 label={tr('Message predictions')}
@@ -281,7 +286,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
                 ]}
                 change={(mode) =>
                   owner.sandboxMode({
-                    request,
+                    request: owner.action(),
                     mode: mode as SettingsAssistantPreferences['defaultSandboxMode'],
                   })
                 }
@@ -327,7 +332,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               accessibilityLabel={tr('Edit global instructions')}
               opens
               disabled={owner.blocked()}
-              onPress={inputAction(owner.openGlobal, request)}
+              onPress={inputAction(owner.openGlobal, owner.action())}
             />
           </SettingsAnchor>
           <If when={facts()}>
@@ -355,7 +360,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               accessibilityLabel={tr('Manage prompt templates')}
               opens
               onPress={inputAction(owner.openLocalEditor, {
-                request,
+                request: owner.action(),
                 kind: 'promptTemplates' as const,
               })}
             />
@@ -367,85 +372,12 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
   );
 }
 
-function DictationSettings(props: { addConnection(): void }) {
-  void dictation.initialize();
-  if (dictation.enabled()) void dictation.refresh().catch((e) => dictation.error.set(String(e)));
-  return (
-    <SettingsBody>
-      <SettingsSection>
-        <SettingsAnchor id="enable-dictation">
-          <SettingsSwitch
-            label={tr('Enable dictation')}
-            description={tr('Use the microphone in chats and Quick Tools.')}
-            checked={dictation.enabled()}
-            disabled={dictation.busy()}
-            onPress={() => void dictation.save('enabled', String(!dictation.enabled()))}
-          />
-        </SettingsAnchor>
-        <DictationMicrophoneSelect />
-      </SettingsSection>
-      <If when={dictation.enabled()}>
-        <SettingsSection>
-          <SettingsSwitch
-            label={tr('Listen when Quick Tools opens')}
-            checked={dictation.listenOnOpen()}
-            disabled={dictation.busy()}
-            onPress={() => void dictation.save('listenOnOpen', String(!dictation.listenOnOpen()))}
-          />
-        </SettingsSection>
-        <SettingsSection note={tr('Dictation uses the API key from this connection.')}>
-          <SettingsRow
-            label={tr('Transcription service')}
-            leading={<BrandIcon id="deepseek" />}
-            trailing={<Text style={{ ...bodyTextStyle, color: C.secondary }}>DeepSeek</Text>}
-          />
-          <If
-            when={dictation.connections().length > 0}
-            else={
-              <SettingsRow
-                label={tr('Add a DeepSeek connection')}
-                description={dictation.useLegacy() ? tr('Saved dictation key') : undefined}
-                opens
-                onPress={props.addConnection}
-              />
-            }
-          >
-            <SettingsSelect
-              label={tr('Model connection')}
-              preview={
-                <If when={!!dictation.current()}>
-                  <BrandIcon id="deepseek" size={16} />
-                </If>
-              }
-              choicePreview={() => <BrandIcon id="deepseek" size={16} />}
-              value={
-                dictation.current()?.basis.connectionId ?? (dictation.useLegacy() ? 'legacy' : '')
-              }
-              choices={[
-                ...dictation
-                  .connections()
-                  .map((c) => ({ value: c.basis.connectionId, title: c.name })),
-                ...(dictation.legacy()
-                  ? [{ value: 'legacy', title: tr('Saved dictation key') }]
-                  : []),
-              ]}
-              placeholder={tr('Choose a model connection')}
-              disabled={dictation.busy()}
-              change={(value) => void dictation.save('connection', value)}
-            />
-          </If>
-        </SettingsSection>
-      </If>
-      <If when={!!dictation.error()}>
-        <SettingsProblem message={dictation.error()} />
-      </If>
-    </SettingsBody>
-  );
-}
-
-function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: GeneralAction }) {
+function PreferenceEditor(props: {
+  owner: GeneralSettingsOwner;
+  kind: 'personalization' | 'compaction' | 'shell';
+}) {
   const owner = props.owner;
-  const request = props.request;
+  const kind = props.kind;
   const shellEditor = () => {
     const editor = owner.editor();
     return editor?.kind === 'shell' ? editor : null;
@@ -469,12 +401,12 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
           saveLabel={tr('Save this preference')}
           canSave={!owner.disabled() && owner.dirty()}
           busy={owner.busy()}
-          save={inputAction(owner.save, request)}
-          cancel={inputAction(owner.cancel, request)}
+          save={inputAction(owner.save, owner.action())}
+          cancel={inputAction(owner.cancel, owner.action())}
         />
       }
     >
-      <If when={request.kind === 'shell'}>
+      <If when={kind === 'shell'}>
         <SettingsSection
           note={tr(
             'Automatic uses PowerShell first on Windows. Git Bash overrides only this Runtime Host.',
@@ -490,7 +422,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
             ]}
             change={(value) =>
               owner.editShell({
-                request,
+                request: owner.action(),
                 change: { preference: value as 'auto' | 'git_bash' },
               })
             }
@@ -499,19 +431,22 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
             <SettingsInput
               label={tr('Git Bash executable')}
               value={shellEditor()?.executable ?? ''}
-              change={(text) => owner.editShell({ request, change: { executable: text } })}
+              change={(text) =>
+                owner.editShell({ request: owner.action(), change: { executable: text } })
+              }
               disabled={owner.disabled()}
             />
           </If>
         </SettingsSection>
       </If>
-      <If when={request.kind === 'personalization'}>
+      <If when={kind === 'personalization'}>
         <SettingsSection>
           <View style={{ flexDirection: 'row', alignItems: 'center', paddingLeft: 12, gap: 4 }}>
             <Menu
               align="start"
               offset={6}
               margin={8}
+              {...dropdownMotionProps('bottom', 'start')}
               popupStyle={floatingStyle()}
               trigger={
                 <Button
@@ -541,7 +476,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
                 {(item) => (
                   <MenuItem
                     accessibilityLabel={tr(item().label)}
-                    onSelect={() => owner.editAvatar(request, item().avatar)}
+                    onSelect={() => owner.editAvatar(owner.action(), item().avatar)}
                     style={{ ...menuRowStyle(), minWidth: 160, gap: 8 }}
                     hoverStyle={menuRowHoverStyle()}
                   >
@@ -560,7 +495,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
               <SettingsInput
                 label={tr('Display name')}
                 value={name()}
-                change={(text) => owner.editName(request, text)}
+                change={(text) => owner.editName(owner.action(), text)}
                 disabled={owner.disabled()}
                 autoFocus
               />
@@ -568,7 +503,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
           </View>
         </SettingsSection>
       </If>
-      <If when={request.kind === 'compaction'}>
+      <If when={kind === 'compaction'}>
         <SettingsSection
           trailing={
             <SettingsButton
@@ -576,7 +511,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
               accessibilityLabel={tr('Use Host default')}
               tone="quiet"
               disabled={owner.disabled()}
-              onPress={inputAction(owner.useDefault, request)}
+              onPress={inputAction(owner.useDefault, owner.action())}
             />
           }
         >
@@ -584,7 +519,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
             label={tr('Compaction prompt')}
             value={prompt()}
             lines={16}
-            change={(text) => owner.editPrompt(request, text)}
+            change={(text) => owner.editPrompt(owner.action(), text)}
             disabled={owner.disabled()}
           />
         </SettingsSection>
@@ -593,9 +528,8 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
   );
 }
 
-function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner; request: GeneralAction }) {
+function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner }) {
   const owner = props.owner;
-  const request = props.request;
   const document = owner.globalDocument;
   return (
     <SettingsBody
@@ -604,15 +538,15 @@ function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner; request:
           saveLabel={tr('Save global instructions')}
           canSave={!owner.saveDisabled()}
           busy={owner.busy()}
-          save={inputAction(owner.save, request)}
-          cancel={inputAction(owner.cancel, request)}
+          save={inputAction(owner.save, owner.action())}
+          cancel={inputAction(owner.cancel, owner.action())}
           extra={
             <If when={owner.dirty() || document()?.conflict}>
               <SettingsButton
                 label={tr('Reload (discard edits)')}
                 tone="quiet"
                 disabled={owner.blocked()}
-                onPress={inputAction(owner.reloadGlobal, request)}
+                onPress={inputAction(owner.reloadGlobal, owner.action())}
               />
             </If>
           }
@@ -642,13 +576,13 @@ function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner; request:
             value={document()?.content ?? ''}
             lines={18}
             monospace
-            change={(content) => owner.editGlobal(request, content)}
+            change={(content) => owner.editGlobal(owner.action(), content)}
             disabled={owner.disabled()}
           />
         </SettingsSection>
       </If>
       <If when={!document() && !owner.loading()}>
-        <SettingsProblem retry={inputAction(owner.reloadGlobal, request)} />
+        <SettingsProblem retry={inputAction(owner.reloadGlobal, owner.action())} />
       </If>
     </SettingsBody>
   );
@@ -672,6 +606,7 @@ function TimePartSelect(props: {
       offset={4}
       margin={8}
       align="end"
+      {...dropdownMotionProps('bottom', 'end')}
       popupStyle={{
         ...floatingStyle(),
         minWidth: 88,
@@ -695,9 +630,7 @@ function TimePartSelect(props: {
           focusVisibleStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
-          <Text style={{ ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text }}>
-            {props.value}
-          </Text>
+          <Text style={{ ...captionTextStyle, color: C.text }}>{props.value}</Text>
           <Icon name="down" color={C.muted} size={14} />
         </View>
       }
@@ -777,6 +710,28 @@ function UpdatesSection() {
   const prefs = () => appUpdater.preferences();
   const timeParts = () => splitRestartTime(prefs().scheduledRestartTime);
   const canSchedule = () => canConfigureScheduledRestart(appUpdater.snapshot());
+  const isPreUpdateStatus = () => {
+    const state = appUpdater.snapshot();
+    if (!state || state.channel === 'dev') return false;
+    return (
+      state.status === 'available' || state.status === 'downloading' || state.status === 'ready'
+    );
+  };
+  const availableVersion = () => appUpdater.snapshot()?.available?.version ?? '';
+  const preUpdateHighlights = () =>
+    isPreUpdateStatus()
+      ? extractPreUpdateHighlights(appUpdater.snapshot()?.available, 3, currentLocale()).map(
+          (text, index) => ({
+            id: `${index}:${text}`,
+            text,
+          }),
+        )
+      : [];
+  const preUpdateReleaseUrl = () =>
+    isPreUpdateStatus() ? extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available) : null;
+  const openReleaseNotes = (url: string) => {
+    void openReleaseNotesUrl(url);
+  };
 
   return (
     <If when={appUpdater.snapshot() !== null}>
@@ -789,6 +744,120 @@ function UpdatesSection() {
               <If when={!!errorMessage()}>
                 <Text style={{ ...captionTextStyle, color: C.danger }}>{errorMessage()}</Text>
               </If>
+            }
+            below={
+              <>
+                <If when={preUpdateHighlights().length > 0}>
+                  <View
+                    style={{
+                      marginTop: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: radius(8),
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                      gap: 6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          {
+                            ...captionTextStyle,
+                            fontWeight: fontWeights.medium,
+                            color: C.text,
+                            flex: 1,
+                            minWidth: 0,
+                          },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {availableVersion()
+                          ? tr('Highlights in {version}', { version: availableVersion() })
+                          : tr("What's New")}
+                      </Text>
+                      <If when={preUpdateReleaseUrl() !== null}>
+                        <Button
+                          accessibilityLabel={tr('Full release notes')}
+                          onPress={() => {
+                            const url = preUpdateReleaseUrl();
+                            if (url) openReleaseNotes(url);
+                          }}
+                          style={{
+                            height: 22,
+                            paddingHorizontal: 6,
+                            borderRadius: radius(PILL),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 3,
+                            flexShrink: 0,
+                          }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                            {tr('Full release notes')}
+                          </Text>
+                          <Icon name="arrow" size={11} color={C.accentText} />
+                        </Button>
+                      </If>
+                    </View>
+                    <View style={{ gap: 4 }}>
+                      <Each of={preUpdateHighlights()} key={(item) => item.id}>
+                        {(item) => (
+                          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
+                            <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+                            <Text
+                              style={[
+                                { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {item().text}
+                            </Text>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                </If>
+                <If when={preUpdateHighlights().length === 0 && preUpdateReleaseUrl() !== null}>
+                  <View style={{ marginTop: 4, flexDirection: 'row', alignItems: 'center' }}>
+                    <Button
+                      accessibilityLabel={tr('Full release notes')}
+                      onPress={() => {
+                        const url = preUpdateReleaseUrl();
+                        if (url) openReleaseNotes(url);
+                      }}
+                      style={{
+                        height: 22,
+                        paddingHorizontal: 6,
+                        borderRadius: radius(PILL),
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 3,
+                      }}
+                      hoverStyle={quietHoverStyle()}
+                      activeStyle={quietActiveStyle()}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                        {tr('Full release notes')}
+                      </Text>
+                      <Icon name="arrow" size={11} color={C.accentText} />
+                    </Button>
+                  </View>
+                </If>
+              </>
             }
             trailing={
               <If when={appUpdater.snapshot()?.channel !== 'dev'}>
@@ -914,7 +983,7 @@ function UpdatesSection() {
   );
 }
 
-function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
+function AppearanceRows(props: { openTheme(): void; openAppIcon(): void; openTrayMenu(): void }) {
   return (
     <>
       <SettingsAnchor id="appearance">
@@ -1036,20 +1105,41 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
           change={(value) => appearance.chooseExportImageTheme(value as ExportImageTheme)}
         />
       </SettingsAnchor>
-      <SettingsSelect
-        label={trayIconRowLabel()}
-        value={appearance.trayIcon()}
-        preview={<If when={trayIconShown()}>{(icon) => <TrayArtwork icon={icon()} />}</If>}
-        choicePreview={(value) =>
-          value === 'none' ? (
-            <View style={{ width: 18, height: 18 }} />
-          ) : (
-            <TrayArtwork icon={value as ShownTrayIcon} />
-          )
-        }
-        choices={trayIcons.map((icon) => ({ value: icon, title: trayIconLabel(icon) }))}
-        change={(value) => appearance.chooseTrayIcon(value as TrayIcon)}
-      />
+      <SettingsAnchor id="tray-icon">
+        <SettingsSelect
+          label={trayIconRowLabel()}
+          value={appearance.trayIcon()}
+          preview={<If when={trayIconShown()}>{(icon) => <TrayArtwork icon={icon()} />}</If>}
+          choicePreview={(value) =>
+            value === 'none' ? (
+              <View style={{ width: 18, height: 18 }} />
+            ) : (
+              <TrayArtwork icon={value as ShownTrayIcon} />
+            )
+          }
+          choices={trayIcons.map((icon) => ({ value: icon, title: trayIconLabel(icon) }))}
+          change={(value) => appearance.chooseTrayIcon(value as TrayIcon)}
+        />
+      </SettingsAnchor>
+      <If when={trayMenuPreferences.supported}>
+        <SettingsAnchor id="tray-menu">
+          <SettingsRow
+            label={platform.os === 'macos' ? tr('Menu bar menu') : tr('System tray menu')}
+            description={
+              appearance.trayIcon() === 'none'
+                ? tr('Shown when icon is visible')
+                : tr('{count} items', {
+                    count: String(
+                      trayMenuPreferences.items().filter((item) => item.kind !== 'separator')
+                        .length,
+                    ),
+                  })
+            }
+            opens
+            onPress={props.openTrayMenu}
+          />
+        </SettingsAnchor>
+      </If>
     </>
   );
 }

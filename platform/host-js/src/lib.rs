@@ -562,13 +562,26 @@ impl ActivationRuntime {
                 method,
                 headers,
                 body,
+                body_binary,
+                response_binary,
+                max_response_bytes,
                 timeout_ms,
             } => {
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
                     runtime
                         .io
-                        .fetch(url, method, headers, body, timeout_ms, cancel)
+                        .fetch(
+                            url,
+                            method,
+                            headers,
+                            body,
+                            body_binary,
+                            response_binary,
+                            max_response_bytes,
+                            timeout_ms,
+                            cancel,
+                        )
                         .await
                 }))
             }
@@ -1051,4 +1064,104 @@ impl maka_js_runtime::plugin::RequestBridge for Request {
 
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::io::IoState;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio_util::sync::CancellationToken;
+
+    async fn fetch(
+        body: &[u8],
+        chunked: bool,
+        binary: bool,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n".to_vec();
+            if chunked {
+                response.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+                for chunk in body.chunks(256) {
+                    response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                    response.extend_from_slice(chunk);
+                    response.extend_from_slice(b"\r\n");
+                }
+                response.extend_from_slice(b"0\r\n\r\n");
+            } else {
+                response.extend_from_slice(
+                    format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes(),
+                );
+                response.extend_from_slice(body);
+            }
+            // An over-limit client may close the connection before the write completes.
+            let _ = socket.write_all(&response).await;
+        };
+        let io = IoState::new(CancellationToken::new());
+        let request = io.fetch(
+            url,
+            None,
+            Default::default(),
+            None,
+            false,
+            binary,
+            limit,
+            Some(10_000),
+            CancellationToken::new(),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            () = serve => request.await,
+            result = &mut request => result,
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_enforces_byte_limits_in_both_response_modes() {
+        for chunked in [false, true] {
+            for binary in [false, true] {
+                let label = if binary { "binary" } else { "text" };
+                for limit in [0, 256] {
+                    let body = vec![b'x'; limit + 1];
+                    let error = fetch(&body, chunked, binary, Some(limit))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        error,
+                        format!("{label} response exceeds {limit} byte limit")
+                    );
+                    let response = fetch(&body[..limit], chunked, binary, Some(limit))
+                        .await
+                        .unwrap();
+                    let expected = if binary {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD.encode(&body[..limit])
+                    } else {
+                        "x".repeat(limit)
+                    };
+                    assert_eq!(response["body"], expected);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_decodes_text_after_joining_chunks() {
+        let text = format!("{}界", "a".repeat(255));
+        for limit in [None, Some(text.len()), Some(text.len() + 1)] {
+            let response = fetch(text.as_bytes(), true, false, limit).await.unwrap();
+            assert_eq!(response["body"], text);
+        }
+        let response = fetch(b"\xff", false, false, Some(1)).await.unwrap();
+        assert_eq!(response["body"], "�");
+    }
 }

@@ -8,20 +8,20 @@ use nsh_package::{
 const BYTECODE: &str = "bc-1";
 
 fn contents(id: &str, build: u64) -> Contents {
-    Contents {
-        app: App {
-            id: id.into(),
-            name: "Demo".into(),
-            version: "1.0.0".into(),
-            build,
-        },
-        capabilities: Some(serde_json::json!({ "network": { "hosts": ["api.example.com"] } })),
-        source: "console.log('hi')".into(),
-        bytecode: Some((vec![1, 2, 3], BYTECODE.into())),
-        source_map: Some("{}".into()),
-        assets: vec![("img/logo.png".into(), vec![9; 100])],
-        min_runtime: None,
-    }
+    without_source_map(id, build).source_map("{}")
+}
+
+fn without_source_map(id: &str, build: u64) -> Contents {
+    let app = App {
+        id: id.into(),
+        name: "Demo".into(),
+        version: "1.0.0".into(),
+        build,
+    };
+    Contents::new(app, "console.log('hi')")
+        .capabilities(serde_json::json!({ "network": { "hosts": ["api.example.com"] } }))
+        .bytecode(vec![1, 2, 3], BYTECODE)
+        .asset("img/logo.png", vec![9; 100])
 }
 
 struct Keys {
@@ -76,10 +76,7 @@ fn tools_read_the_source_map_of_a_signed_package() {
         Some("{}")
     );
     // Published without it.
-    let without = Contents {
-        source_map: None,
-        ..contents("a.b", 1)
-    };
+    let without = without_source_map("a.b", 1);
     let bytes = build(&without, &k.release, &k.cert).unwrap();
     assert_eq!(nsh_package::source_map(&bytes).unwrap(), None);
     // Only from a package its own key signed.
@@ -141,10 +138,7 @@ fn packages_name_the_lowest_runtime_they_need() {
     let header = nsh_package::verify_signature(&bytes).unwrap();
     assert_eq!(header.min_runtime(), nsh_package::RUNTIME_VERSION);
     // An older one, so that older runtimes run it too.
-    let older = Contents {
-        min_runtime: Some("0.0.1".into()),
-        ..contents("a.b", 2)
-    };
+    let older = contents("a.b", 2).min_runtime("0.0.1");
     let bytes = build(&older, &k.release, &k.cert).unwrap();
     assert_eq!(
         nsh_package::verify_signature(&bytes).unwrap().min_runtime(),
@@ -153,10 +147,7 @@ fn packages_name_the_lowest_runtime_they_need() {
     assert!(store(&[k.root.public()]).verify(&bytes, BYTECODE).is_ok());
     // Not a version, or newer than the signer: refused before signing.
     for bad in ["0.1", "latest", "999.0.0"] {
-        let bad = Contents {
-            min_runtime: Some(bad.into()),
-            ..contents("a.b", 3)
-        };
+        let bad = contents("a.b", 3).min_runtime(bad);
         assert!(
             matches!(build(&bad, &k.release, &k.cert), Err(Error::Format(_))),
             "{:?}",
@@ -232,10 +223,7 @@ fn a_resigned_package_runs_under_the_new_root_only() {
 fn resigning_keeps_the_minimum_runtime() {
     let ci = keys(&["*"]);
     let platform = keys(&["*"]);
-    let older = Contents {
-        min_runtime: Some("0.0.1".into()),
-        ..contents("a.b", 1)
-    };
+    let older = contents("a.b", 1).min_runtime("0.0.1");
     let original = build(&older, &ci.release, &ci.cert).unwrap();
     let bytes = resign(&original, &platform.release, &platform.cert).unwrap();
     let header = nsh_package::verify_signature(&bytes).unwrap();

@@ -99,9 +99,7 @@ pub(crate) type Item = (&'static str, Export, Ts);
 pub(crate) struct NativeModule {
     pub(crate) name: &'static str,
     pub(crate) exports: &'static [Item],
-    /// The sources whose exports this one serves too (`moved_to`), kept by
-    /// area: `nsh` serves the primitives (`nsh/list`, `nsh/image`, ...), the
-    /// environment (`nsh/device`), ...; no app imports a source.
+    /// Modules whose exports this one also serves, including private sources.
     pub(crate) also: &'static [&'static str],
     /// The module that serves this one's exports (`nsh`): it is no module
     /// apps import, only the source of those exports and their types.
@@ -132,8 +130,28 @@ const NSH: &[Item] = &[
         "computed",
         Export::Function(reactive::computed, 2),
         Ts::function(
-            "A value derived from signals, computed again when they change (and read).",
-            &["<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>"],
+            "A value derived from signals, computed again when they change (and read). An `async`\n`fn` makes a resource: what it reads before its first `await` loads it again when it\nchanges, only the latest run counts (the one it supersedes is aborted, `info.signal`),\nand the value stays while loading again, as `resource` does.",
+            // The first is the last for a `T` the app names (`never` when it
+            // does not, which no `fn` is): TypeScript types `fn` by the first
+            // overload it tries, so `computed<T>(...)` would otherwise take
+            // `previous` for a load's info and widen the literals `fn` returns.
+            // Its `fn` returns no promise: a `void`, `unknown` or `any` takes one
+            // too, and would make an `async` `fn` a value (`0 extends 1 & T` is
+            // `any`, which an intersection would leave `any`).
+            &[
+                "<T = never>(fn: ((previous: T | undefined) => (0 extends 1 & T ? unknown : NoInfer<T>) & (string | number | bigint | boolean | symbol | null | undefined | void | (object & { then?: never }))) & ([T] extends [never] ? never : unknown), options?: SignalOptions<T>): Accessor<T>",
+                "<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>",
+                "<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>",
+                "<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>",
+            ],
+        ),
+    ),
+    (
+        "linkedSignal",
+        Export::Value(reactive::linked_signal_export),
+        Ts::function(
+            "A signal whose value is `fn()`, computed again when what `fn` reads changes, that can\nalso be set: a value set holds until the source changes again.",
+            &["<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>"],
         ),
     ),
     (
@@ -232,6 +250,16 @@ const NSH: &[Item] = &[
             "Its children, or `fallback` once something under them threw (a component's body, a\nbinding, an effect, a listener): what failed goes, and `fallback(error, reset)` shows the\nthrown value; `reset()` renders the children again. A function fallback is always\ncalled so; an element is shown as is. What throws in the fallback goes to\nthe boundary above.",
             &[
                 "(props: { fallback: JSX.Element | ((error: unknown, reset: () => void) => JSX.Element); children?: JSX.Element }): JSX.Element",
+            ],
+        ),
+    ),
+    (
+        "Loading",
+        Export::Function(dom::loading, 1),
+        Ts::function(
+            "Its children, or `fallback` while a resource made under them loads its first value.\nThe children are built at once (their resources start loading) and shown once every\nfirst load ended (loaded or failed); loading again later keeps them shown. A resource\nwaits for the nearest `<Loading>` above it.",
+            &[
+                "(props: { fallback?: JSX.Element | (() => JSX.Element); children?: JSX.Element }): JSX.Element",
             ],
         ),
     ),
@@ -426,6 +454,9 @@ const NSH_SOURCES: &[&str] = &[
     "nsh/canvas",
     "nsh/webview",
     "nsh/video",
+    "nsh/rtc",
+    "nsh/plugin_surface",
+    "nsh/gpu_canvas",
     "nsh/device",
     "nsh/accessibility",
     "nsh/native",
@@ -489,6 +520,13 @@ pub(crate) const MODULES: &[NativeModule] = &[
         types: decl!(desktop::TYPES),
     },
     NativeModule {
+        name: "nsh/extensions",
+        exports: crate::extensions::EXPORTS,
+        also: &[],
+        moved_to: None,
+        types: decl!(crate::extensions::TYPES),
+    },
+    NativeModule {
         name: "nsh/i18n",
         exports: crate::i18n::EXPORTS,
         also: &[],
@@ -501,6 +539,13 @@ pub(crate) const MODULES: &[NativeModule] = &[
         also: MOBILE_SOURCES,
         moved_to: None,
         types: "",
+    },
+    NativeModule {
+        name: "nsh/rtc",
+        exports: platform_modules::RTC_EXPORTS,
+        also: &[],
+        moved_to: None,
+        types: decl!(platform_modules::RTC_TYPES),
     },
     NativeModule {
         name: "nsh/web",
@@ -522,6 +567,20 @@ pub(crate) const MODULES: &[NativeModule] = &[
         also: &[],
         moved_to: Some("nsh"),
         types: decl!(platform_modules::VIDEO_TYPES),
+    },
+    NativeModule {
+        name: "nsh/plugin_surface",
+        exports: platform_modules::PLUGIN_SURFACE_EXPORTS,
+        also: &[],
+        moved_to: Some("nsh"),
+        types: decl!(platform_modules::PLUGIN_SURFACE_TYPES),
+    },
+    NativeModule {
+        name: "nsh/gpu_canvas",
+        exports: platform_modules::GPU_CANVAS_EXPORTS,
+        also: &[],
+        moved_to: Some("nsh"),
+        types: decl!(platform_modules::GPU_CANVAS_TYPES),
     },
     NativeModule {
         name: "nsh/native",
@@ -627,7 +686,36 @@ enum Made {
 /// The modules a VM (or the bytecode compiler) serves: nsh's own, the
 /// runtime's registries and the host's UI sets, and the chunks of a split
 /// bundle.
+/// Built-in modules physically denied inside a `<PluginSurface>` sandbox.
+const SANDBOX_BLOCKED_MODULES: &[&str] = &[
+    "nsh/desktop",
+    "nsh/extensions",
+    "nsh/mobile",
+    "nsh/web",
+    "nsh/webview",
+    "nsh/native",
+    "nsh/host",
+    "nsh/plugin_surface",
+    "nsh/updater",
+    "os",
+    "process",
+    "fs/promises",
+    "net",
+    "websocket",
+];
+
+/// Exports stripped from `nsh` inside a `<PluginSurface>` sandbox.
+const SANDBOX_BLOCKED_NSH_EXPORTS: &[&str] = &[
+    "Host",
+    "WebView",
+    "PluginSurface",
+    "nativeComponent",
+    "nativeModule",
+    "importModule",
+];
+
 pub(crate) struct ModuleTable {
+    sandboxed: bool,
     registries: Vec<Registry>,
     /// Where the host's UI sets start in `registries` (after the
     /// runtime's).
@@ -678,6 +766,10 @@ pub(crate) struct ChunkCodes {
     pub(crate) code: HashMap<String, ChunkModule>,
     /// Compiled (QuickJS has the modules).
     pub(crate) loaded: HashSet<String>,
+    /// Compiled module pointers owned by the context's loaded-module list,
+    /// populated by [`load`] so `compile_chunk_bytecode` can serialize chunks
+    /// that were already compiled transitively when another chunk imported them.
+    pub(crate) compiled_modules: HashMap<String, *mut qjs::JSModuleDef>,
 }
 
 impl ChunkCodes {
@@ -689,7 +781,19 @@ impl ChunkCodes {
 
 impl ModuleTable {
     pub(crate) fn new(ui_sets: &[Registry]) -> ModuleTable {
-        let mut registries: Vec<Registry> = nsh_core::runtime::registries().to_vec();
+        Self::build(ui_sets, false)
+    }
+
+    pub(crate) fn new_sandbox(ui_sets: &[Registry]) -> ModuleTable {
+        Self::build(ui_sets, true)
+    }
+
+    fn build(ui_sets: &[Registry], sandboxed: bool) -> ModuleTable {
+        let mut registries: Vec<Registry> = if sandboxed {
+            nsh_core::runtime::sandbox_registries().to_vec()
+        } else {
+            nsh_core::runtime::registries().to_vec()
+        };
         let host = registries.len();
         registries.extend(
             ui_sets
@@ -699,6 +803,7 @@ impl ModuleTable {
                 .cloned(),
         );
         ModuleTable {
+            sandboxed,
             registries,
             host,
             declared: Vec::new(),
@@ -753,7 +858,7 @@ impl ModuleTable {
             return object;
         }
         if spec.flat {
-            for f in spec.functions.iter().filter(|f| !f.getter) {
+            for f in spec.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let Some(members) = self
                     .registries
                     .iter()
@@ -818,8 +923,21 @@ impl ModuleTable {
     /// The table the bytecode compiler links against: nsh's own modules,
     /// the runtime's registries and `ui_sets` by their exports' names.
     pub(crate) fn compiling(ui_sets: &[SetDescription]) -> ModuleTable {
-        let registries = nsh_core::runtime::registries().to_vec();
+        Self::compiling_with(ui_sets, false)
+    }
+
+    pub(crate) fn compiling_sandbox(ui_sets: &[SetDescription]) -> ModuleTable {
+        Self::compiling_with(ui_sets, true)
+    }
+
+    fn compiling_with(ui_sets: &[SetDescription], sandboxed: bool) -> ModuleTable {
+        let registries = if sandboxed {
+            nsh_core::runtime::sandbox_registries().to_vec()
+        } else {
+            nsh_core::runtime::registries().to_vec()
+        };
         ModuleTable {
+            sandboxed,
             // No host sets: `nativeModule` is a run-time call, never an
             // import the compiler links.
             host: registries.len(),
@@ -870,9 +988,12 @@ impl ModuleTable {
 
     /// The exports of module `name`, if it is one.
     fn exports(&self, name: &str) -> Option<Vec<(String, Made)>> {
+        if self.sandboxed && SANDBOX_BLOCKED_MODULES.contains(&name) {
+            return None;
+        }
         let mut out: Vec<(String, Made)> = Vec::new();
         let mut found = false;
-        if name == crate::hot::SPECIFIER {
+        if !self.sandboxed && name == crate::hot::SPECIFIER {
             let own = crate::hot::EXPORTS.iter();
             return Some(own.map(|&(n, e, _)| (n.to_owned(), Made::Own(e))).collect());
         }
@@ -881,7 +1002,7 @@ impl ModuleTable {
             .find(|m| m.name == name && m.moved_to.is_none())
         {
             found = true;
-            let shared = m.moved_to.is_some();
+            let shared = MODULES.iter().any(|parent| parent.also.contains(&m.name));
             out.extend(m.exports.iter().map(|&(n, e, _)| {
                 let made = if shared {
                     Made::Shared(m.name, e)
@@ -893,6 +1014,7 @@ impl ModuleTable {
             for other in m
                 .also
                 .iter()
+                .filter(|a| !self.sandboxed || !SANDBOX_BLOCKED_MODULES.contains(a))
                 .filter_map(|a| MODULES.iter().find(|o| o.name == *a))
             {
                 out.extend(
@@ -910,6 +1032,9 @@ impl ModuleTable {
         {
             found = true;
             registry_exports(registry, &mut out);
+        }
+        if self.sandboxed && name == "nsh" {
+            out.retain(|(export, _)| !SANDBOX_BLOCKED_NSH_EXPORTS.contains(&export.as_str()));
         }
         reject_value_conflicts(&mut out);
         // nsh's own export wins over a registry's of the same name (it
@@ -976,8 +1101,8 @@ fn registry_exports(registry: &Registry, out: &mut Vec<(String, Made)>) {
             continue;
         }
         if m.flat {
-            // A getter reads the object's property; it is no export.
-            for f in m.functions.iter().filter(|f| !f.getter) {
+            // An accessor reads or writes the object's property; it is no export.
+            for f in m.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let members = registry.function_members(f.name);
                 out.push((
                     f.name.to_owned(),
@@ -1103,6 +1228,50 @@ pub(crate) fn load_module<'js>(cx: &Ctx<'js>, name: &str) -> rquickjs::Result<Mo
     rquickjs::loader::Loader::load(&mut Loader, cx, name, None)
 }
 
+/// Returns a `Module` handle for chunk `id` if the loader already compiled it
+/// in this context (when another chunk imported it during `compile_chunk_bytecode`).
+pub(crate) fn compiled_chunk_module<'js>(cx: &Ctx<'js>, id: &str) -> Option<Module<'js>> {
+    let exists = cx.userdata::<ModuleTablePtr>().is_some_and(|table| {
+        // SAFETY: `install`'s owner keeps the table alive while compiling.
+        unsafe {
+            (&*table.0)
+                .chunks
+                .borrow()
+                .compiled_modules
+                .contains_key(id)
+        }
+    });
+    if !exists {
+        return None;
+    }
+    // SAFETY: `lookup_compiled_chunk` returns a non-null `JSModuleDef` owned
+    // by `cx`'s loaded-module list.
+    unsafe { Module::from_load_fn(cx.clone(), id, lookup_compiled_chunk) }.ok()
+}
+
+unsafe extern "C" fn lookup_compiled_chunk(
+    raw: *mut JsContext,
+    name: *const c_char,
+) -> *mut qjs::JSModuleDef {
+    // SAFETY: called by `Module::from_load_fn` while `raw` is locked; `name` is NUL-terminated.
+    let cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+    let Some(table) = cx.userdata::<ModuleTablePtr>().map(|table| table.0) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `name` is NUL-terminated; `table` is kept alive by `install`'s owner.
+    let Ok(id) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `table` is alive for the duration of this context.
+    unsafe { &*table }
+        .chunks
+        .borrow()
+        .compiled_modules
+        .get(id)
+        .copied()
+        .unwrap_or(std::ptr::null_mut())
+}
+
 unsafe extern "C" fn load_native(
     raw: *mut JsContext,
     name: *const c_char,
@@ -1144,7 +1313,9 @@ unsafe extern "C" fn load(
         // requires.
         let m = unsafe { compile_chunk(cx, name, code) };
         if !m.is_null() {
-            table.chunks.borrow_mut().loaded.insert(id.to_owned());
+            let mut chunks = table.chunks.borrow_mut();
+            chunks.loaded.insert(id.to_owned());
+            chunks.compiled_modules.insert(id.to_owned(), m);
         }
         return m;
     }
@@ -1945,11 +2116,26 @@ mod tests {
         }
     }
 
+    #[nsh_core::prelude::module]
+    struct FlatConstants;
+
+    #[nsh_core::prelude::module(flat)]
+    impl FlatConstants {
+        /// A constant exported flat from a UI set.
+        pub(crate) const CODE: &'static str = "ERR_FLAT";
+    }
+
     /// The bytecode compiler, which knows a UI set by its description,
     /// links against the names a VM serving the set exports.
     #[test]
     fn a_described_set_exports_what_its_registry_does() {
-        for registry in [nsh_base::registry(), crate::classes::tests::registry()] {
+        let mut flat = nsh_core::element::Registry::ui_set("test/flat");
+        flat.module::<FlatConstants>();
+        for registry in [
+            nsh_base::registry(),
+            crate::classes::tests::registry(),
+            flat,
+        ] {
             let specifier = registry.specifier().unwrap();
             let served = super::ModuleTable::new(std::slice::from_ref(&registry));
             let compiled = super::ModuleTable::compiling(&[(&registry).into()]);

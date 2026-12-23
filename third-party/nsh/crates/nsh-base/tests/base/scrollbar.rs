@@ -16,7 +16,7 @@ use nsh_base::{
     scrollbar, set_scrollbar_theme,
 };
 use nsh_core::{
-    MountItem, NodeId, PointerEvents, Size, Transform,
+    Command, MountItem, NodeId, PointerEvents, Size, Transform,
     animation::{AnimationOp, AnimationProp, Driver},
     geometry::point,
     platform::{Idiom, Os},
@@ -224,7 +224,12 @@ fn start_full(
     let record = seen.clone();
     app.observe(move |_, batch| {
         let mut seen = record.0.lock().unwrap();
-        let scrolled = batch.items.iter().any(|item| matches!(item, MountItem::Command { .. }));
+        // A scroll command, not any command: the finger's lift clears the
+        // JS responder (`ClearJsResponder`), in the last move's batch only
+        // when the engine's turn takes both.
+        let scrolled = batch.items.iter().any(|item| {
+            matches!(item, MountItem::Command { command: Command::ScrollTo { .. }, .. })
+        });
         let moved = batch.items.iter().any(|item| {
             matches!(item, MountItem::ViewStyle { style, .. } if style.transform != Transform::default())
         });
@@ -518,6 +523,8 @@ fn it_never_shows_while_the_content_fits() {
 struct BuiltInProps {
     /// A list rather than a scroll view.
     list: bool,
+    /// A scroll view that starts zoomable.
+    zoom: bool,
 }
 
 /// A scroll view (or a list of 20 rows of 50) 300 by 200 of 1000 points,
@@ -546,6 +553,7 @@ fn BuiltIn(props: BuiltInProps) -> impl IntoElement {
     } else {
         scroll()
             .test_id("content")
+            .zoom_range(1.0, if props.zoom { 3.0 } else { 1.0 })
             .w(px(300.0))
             .h(px(200.0))
             .on_scroll(on_scroll)
@@ -563,7 +571,7 @@ fn start_built_in(list: bool) -> (Headless, Arc<Mutex<HashMap<NodeId, bool>>>) {
     let mut config = EngineConfig {
         viewport: Size::new(px(400.0), px(844.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<BuiltIn>(move || {
-            BuiltInProps { list }
+            BuiltInProps { list, zoom: false }
         }))
     };
     config.environment.os = Os::MacOs;
@@ -584,6 +592,75 @@ fn start_built_in(list: bool) -> (Headless, Arc<Mutex<HashMap<NodeId, bool>>>) {
     });
     app.wait_for("text:Offset 0").unwrap();
     (app, indicators)
+}
+
+/// [`start_built_in`] with a scroll view that starts zoomable.
+fn start_zoomable_built_in() -> (Headless, Arc<Mutex<HashMap<NodeId, bool>>>) {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<BuiltIn>(move || {
+            BuiltInProps {
+                list: false,
+                zoom: true,
+            }
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let indicators = Arc::new(Mutex::new(HashMap::new()));
+    let record = indicators.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ScrollConfig {
+                id,
+                scrollbar_visible,
+                ..
+            } = item
+            {
+                record.lock().unwrap().insert(*id, *scrollbar_visible);
+            }
+        }
+    });
+    app.wait_for("text:Offset 0").unwrap();
+    (app, indicators)
+}
+
+#[test]
+fn a_built_in_bar_stays_over_the_viewport_after_scrolling_past_it() {
+    let (mut app, _) = start_built_in(false);
+    app.scroll("id:content", px(450.0)).unwrap();
+    app.wait_for("text:Offset 450").unwrap();
+    let bar = app
+        .screen()
+        .layout("label:Bar")
+        .unwrap()
+        .expect("the bar is still mounted");
+    assert_eq!(bar.bounds.origin, point(px(290.0), px(0.0)));
+    assert!(!bar.hidden && !bar.clipped);
+    // The pinned bar is still where the pointer finds it: a drag up moves
+    // the content back to the top.
+    app.drag(
+        "label:Bar",
+        point(px(0.0), px(-200.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:Offset 0").unwrap();
+}
+
+#[test]
+fn a_zoomable_view_has_no_built_in_bar() {
+    let (app, indicators) = start_zoomable_built_in();
+    assert!(app.screen().layout("label:Bar").unwrap().is_none());
+    assert_eq!(
+        indicators
+            .lock()
+            .unwrap()
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        [true]
+    );
 }
 
 #[test]

@@ -94,7 +94,7 @@ impl Query for FindQuery {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let Self(snapshot, input, stop) = self;
         check(&stop)?;
-        match require_ready(c, &snapshot) {
+        match require_ready(c, &snapshot, Index::Navigation) {
             Ok(_) => {}
             Err(IndexedReadError::NeedsRebuild(snapshots)) => {
                 return Ok(IndexedRead::NeedsRebuild(snapshots));
@@ -128,11 +128,10 @@ impl Query for FindQuery {
         // Literal raw grams are safe only for exact-case pruning. Unicode regex simple
         // folding is not NFC/lowercase; that path verifies a bounded indexed range.
         let grams = if input.case_sensitive {
-            Some(crate::recall::terms::expression(&[input
-                .query
-                .chars()
-                .take(3)
-                .collect::<String>()]))
+            Some(crate::recall::terms::expression(
+                &[input.query.chars().take(3).collect::<String>()],
+                " AND ",
+            ))
         } else {
             None
         };
@@ -326,7 +325,7 @@ impl Query for LandmarkQuery {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let Self(snapshot, min_admission, ranks, stop) = self;
         check(&stop)?;
-        match require_ready(c, &snapshot) {
+        match require_ready(c, &snapshot, Index::Navigation) {
             Ok(_) => {}
             Err(IndexedReadError::NeedsRebuild(snapshots)) => {
                 return Ok(IndexedRead::NeedsRebuild(snapshots));
@@ -386,7 +385,7 @@ struct LandmarkCount(Snapshot, u64);
 impl Query for LandmarkCount {
     type Output = IndexedRead<u64>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        match require_ready(c, &self.0) {
+        match require_ready(c, &self.0, Index::Navigation) {
             Ok(_) => {}
             Err(IndexedReadError::NeedsRebuild(snapshots)) => {
                 return Ok(IndexedRead::NeedsRebuild(snapshots));

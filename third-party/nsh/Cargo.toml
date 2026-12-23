@@ -7,6 +7,10 @@ members = [
     "examples/post-editor/native",
     "examples/tasks-rs",
     "tests/compat/rust/app-dirs/native",
+    "tests/compat/rust/generic-maps/native",
+    "tests/compat/rust/tagged-enum/native",
+    "tests/web/by-name/native",
+    "tests/web/gpu-view/native",
 ]
 # The GPUI backend is a workspace of its own (`crates/gpui/Cargo.toml`).
 exclude = ["crates/gpui", "third-party/icy_sixel"]
@@ -14,7 +18,7 @@ exclude = ["crates/gpui", "third-party/icy_sixel"]
 default-members = ["crates/xtask"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0"
@@ -41,33 +45,33 @@ unicode-width = "0.2.2"
 vte = { version = "0.15", default-features = false }
 unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
-nsh-terminal = { version = "0.9.0", path = "crates/nsh-terminal" }
-nsh-core = { version = "0.9.0", path = "crates/nsh-core" }
-nsh-package = { version = "0.9.0", path = "crates/nsh-package" }
-nsh-i18n = { version = "0.9.0", path = "crates/nsh-i18n" }
-nsh-updater = { version = "0.9.0", path = "crates/nsh-updater" }
+nsh-terminal = { version = "=0.10.0", path = "crates/nsh-terminal" }
+nsh-core = { version = "=0.10.0", path = "crates/nsh-core" }
+nsh-package = { version = "=0.10.0", path = "crates/nsh-package" }
+nsh-i18n = { version = "=0.10.0", path = "crates/nsh-i18n" }
+nsh-updater = { version = "=0.10.0", path = "crates/nsh-updater" }
 # Without `highlight`: the platforms turn it on, the CLI and the bundler leave it off.
-nsh-base = { version = "0.9.0", path = "crates/nsh-base", default-features = false }
+nsh-base = { version = "=0.10.0", path = "crates/nsh-base", default-features = false }
 # The official nshm the prebuilt development host serves (`nsh-macos-host`'s
 # `nshm` feature, `nsh-cli` `runtime_nshm.rs`): `nsh-icon` is released on its own
 # (native-shell/nsh-icon); its `nsh-core` is this one (`[patch.crates-io]`).
-nsh-extra = { version = "0.9.0", path = "crates/nsh-extra" }
+nsh-extra = { version = "=0.10.0", path = "crates/nsh-extra" }
 nsh-icon = "0.2.4"
-nsh-macros = { version = "0.9.0", path = "crates/nsh-macros" }
+nsh-macros = { version = "=0.10.0", path = "crates/nsh-macros" }
 # Without `zlib` and `crypto`: what enables the VM picks them (`nsh-engine`'s `js`, the web runtime).
-nsh-js = { version = "0.9.0", path = "crates/nsh-js", default-features = false }
-nsh-engine = { version = "0.9.0", path = "crates/nsh-engine", default-features = false }
-nsh-gpu = { version = "0.9.0", path = "crates/nsh-gpu" }
-nsh-bundler = { version = "0.9.0", path = "crates/nsh-bundler", default-features = false }
-nsh-platform-ios = { version = "0.9.0", path = "crates/nsh-platform-ios", default-features = false }
-nsh-platform-android = { version = "0.9.0", path = "crates/nsh-platform-android", default-features = false }
-nsh-platform-linux = { version = "0.9.0", path = "crates/nsh-platform-linux", default-features = false }
-nsh-platform-apple = { version = "0.9.0", path = "crates/nsh-platform-apple" }
-nsh-platform-macos = { version = "0.9.0", path = "crates/nsh-platform-macos", default-features = false }
-nsh-platform-windows = { version = "0.9.0", path = "crates/nsh-platform-windows", default-features = false }
-nsh-platform-tui = { version = "0.9.0", path = "crates/nsh-platform-tui", default-features = false }
-nsh-dev = { version = "0.9.0", path = "crates/nsh-dev" }
-nsh-testing = { version = "0.9.0", path = "crates/nsh-testing", default-features = false }
+nsh-js = { version = "=0.10.0", path = "crates/nsh-js", default-features = false }
+nsh-engine = { version = "=0.10.0", path = "crates/nsh-engine", default-features = false }
+nsh-gpu = { version = "=0.10.0", path = "crates/nsh-gpu" }
+nsh-bundler = { version = "=0.10.0", path = "crates/nsh-bundler", default-features = false }
+nsh-platform-ios = { version = "=0.10.0", path = "crates/nsh-platform-ios", default-features = false }
+nsh-platform-android = { version = "=0.10.0", path = "crates/nsh-platform-android", default-features = false }
+nsh-platform-linux = { version = "=0.10.0", path = "crates/nsh-platform-linux", default-features = false }
+nsh-platform-apple = { version = "=0.10.0", path = "crates/nsh-platform-apple" }
+nsh-platform-macos = { version = "=0.10.0", path = "crates/nsh-platform-macos", default-features = false }
+nsh-platform-windows = { version = "=0.10.0", path = "crates/nsh-platform-windows", default-features = false }
+nsh-platform-tui = { version = "=0.10.0", path = "crates/nsh-platform-tui", default-features = false }
+nsh-dev = { version = "=0.10.0", path = "crates/nsh-dev" }
+nsh-testing = { version = "=0.10.0", path = "crates/nsh-testing", default-features = false }
 
 icy_sixel = "=0.5.1"
 anyhow = "1"
@@ -134,10 +138,10 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 rustc-hash = "2.1"
 # Shaders (`nsh_core::shader`): the WGSL front end and validator wgpu uses, and
 # its GLSL ES writer for the web's WebGL 2.
-naga = { version = "29", default-features = false, features = ["wgsl-in"] }
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 # The native backends' shader renderer (`nsh_engine::shader`), the version GPUI uses:
 # WGSL only, each OS's own GPU API (and GL where Vulkan may be missing).
-wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 pollster = "0.4"
 proc-macro2 = "1"
 quote = "1"
@@ -189,8 +193,10 @@ two-face = { version = "0.4.5", default-features = false, features = ["syntect-f
 jni = "0.21"
 ndk-context = "0.1.1"
 # Browser APIs from Rust on the web (`nsh-extra`'s modules), features per crate. `nsh`
-# runs the wasm-bindgen CLI of the exact version a runtime links: the pin keeps it.
-wasm-bindgen = "=0.2.129"
+# runs the wasm-bindgen CLI of the exact version a runtime links: Cargo.lock keeps it
+# for this workspace. Not `=`: nsh-extra and nsh-gpu are published, and an exact
+# version there conflicts with the newer wasm-bindgen an app's lock may already hold.
+wasm-bindgen = "0.2.129"
 js-sys = "0.3.106"
 web-sys = "0.3.106"
 windows-sys = "0.61"
@@ -201,7 +207,10 @@ semver = "1"
 windows = { version = "0.62", features = [
   "std",
   "Data_Xml_Dom",
+  "Foundation",
   "Foundation_Numerics",
+  "Graphics",
+  "Media",
   "System",
   "UI_Composition",
   "UI_Composition_Desktop",
@@ -240,6 +249,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Variant",
   "Win32_System_WinRT",
   "Win32_System_WinRT_Composition",
+  "Win32_System_WinRT_Graphics_Direct2D",
   "Win32_UI_Accessibility",
   "Win32_UI_Controls",
   "Win32_UI_Controls_RichEdit",
@@ -262,24 +272,24 @@ gdk4-x11 = "0.11"
 x11rb = "0.13"
 pango = "0.22"
 pangocairo = "0.22"
-# The Linux backend's web views (its feature `webview`): WebKitGTK 6.0 (2.42+ for downloads).
-webkit6 = "0.6"
+# The Linux backend's web views (its feature `webview`) open WebKitGTK 6.0 (2.42+ for
+# downloads) with libloading the first time a page is made.
 # The Linux backend's sounds: decoded once into memory, mixed in one pipeline
 # (GStreamer, which GTK's media streams already run on; the glib of gtk4's).
 libloading = "0.8"
-taffy = { version = "0.16", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
+taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 # Features per crate: the runtime's binaries get only what they use.
 tokio = { version = "1", default-features = false }
 
 # The same QuickJS binding and standard modules run on every platform; the JIT
 # stays disabled on wasm, preserving the native compiler's bytecode format.
 # `full` is avoided on purpose: it enables `dyn-load` (dlopen2), which does not build for iOS / Catalyst.
-rquickjs = { package = "quickjs-jit", version = "=0.14.2", default-features = false, features = ["std", "futures", "loader", "macro"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std", "futures", "loader", "macro"] }
 
 # The standard modules `buffer`, `crypto`, `path`, `url` and `zlib` (all targets): LLRT d9fd873e,
 # vendored by quickjs-jit-stdlib, on NSH's exact QuickJS VM. Privileged I/O stays behind NSH grants.
 # `crypto` and `zlib` are `nsh-js`'s features of those names.
-quickjs-jit-stdlib = { version = "=0.14.2", default-features = false, features = ["buffer", "path"] }
+quickjs-jit-stdlib = { version = "=0.15.1", default-features = false, features = ["buffer", "path"] }
 # 0.4.4: earlier 0.4 releases do not compile the custom backend (the web runtime's) beside the
 # `wasm_js` feature an app's crate may enable (#4711, rust-random/getrandom#876).
 getrandom-stdlib = { package = "getrandom", version = "0.4.4", default-features = false }
@@ -293,7 +303,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 # issued roots work without NSH shipping them. Android's host initializes it over JNI.
 rustls-platform-verifier = "0.7"
 
-rolldown = "=1.2.13"
+rolldown = { version = "=1.2.13", features = ["experimental"] }
 rolldown_common = "=1.2.13"
 # These five `rolldown_*` leaf crates lack an `oxc` dependency to anchor them
 # via `oxc = "=0.153.0"`, so unlocked builds float them to `1.2.14+` or `1.3+`
@@ -374,6 +384,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "UIBarAppearance",
   "UIBehavioralStyle",
   "UIBarButtonItem",
+  "UIBarButtonItemBadge",
   "UIBarItem",
   "UINavigationBar",
   "UINavigationBarAppearance",
@@ -382,6 +393,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "UIOrientation",
   "UIPresentationController",
   "UIViewControllerTransitionCoordinator",
+  "UIViewControllerTransitioning",
   "UIViewControllerTransition",
   "UIZoomTransitionOptions",
   "UIAccessibility",
@@ -438,6 +450,8 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "UIGestureRecognizer",
   "UIGraphics",
   "UIImage",
+  "UIImageConfiguration",
+  "UIImageSymbolConfiguration",
   "UIInterface",
   "UILabel",
   "UILayoutGuide",
@@ -459,6 +473,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "UIScreen",
   "UIScrollView",
   "UITabBar",
+  "UITabBarController",
   "UITabBarItem",
   "UITapGestureRecognizer",
   "UITextField",
@@ -587,6 +602,9 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
   "CAGradientLayer",
   "CAMediaTimingFunction",
   "CABase",
+  "CARenderer",
+  "objc2-metal",
+  "objc2-core-video",
 ] }
 dispatch2 = "0.3.1"
 # The macOS backend (AppKit).
@@ -622,6 +640,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSFontDescriptor",
   "NSGraphics",
   "NSGraphicsContext",
+  "NSHapticFeedback",
   "NSImage",
   "NSImageRep",
   "NSLayoutConstraint",
@@ -642,12 +661,17 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSText",
   "NSLayoutManager",
   "NSTextContainer",
+  "NSTextContentManager",
+  "NSTextElement",
   "NSTextField",
   "NSActionCell",
   "NSUserInterfaceValidation",
   "NSTextFieldCell",
   "NSTextInputClient",
   "NSTextInputContext",
+  "NSTextLayoutFragment",
+  "NSTextLayoutManager",
+  "NSTextRange",
   "NSTextStorage",
   "NSTextView",
   "NSToolbar",

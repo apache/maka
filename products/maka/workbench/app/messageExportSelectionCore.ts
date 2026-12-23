@@ -35,6 +35,7 @@ export interface ExportableHistoryRowLike {
 
 export interface ExportableBotMessageLike {
   text: string;
+  choices?: unknown;
 }
 
 export interface ExportableRoomMessageLike {
@@ -84,7 +85,17 @@ export function isHistoryRowExportable(
 }
 
 export function isBotMessageExportable(message: ExportableBotMessageLike): boolean {
-  return message.text.trim().length > 0;
+  return message.text.trim().length > 0 || Boolean(message.choices);
+}
+
+export function recentBotReply(ordinal: number) {
+  return <T extends ExportableBotMessageLike>(messages: readonly T[]): T | null => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i]!;
+      if (isBotMessageExportable(message) && --ordinal === 0) return message;
+    }
+    return null;
+  };
 }
 
 export function isRoomMessageExportable(

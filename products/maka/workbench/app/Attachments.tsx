@@ -20,12 +20,28 @@
 import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
 import { Button, lineWidth, radius, textTooltip } from './ui';
 import { tr } from './locale';
-import { Image, inputAction, Scroll, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  Image,
+  inputAction,
+  platform,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+} from 'nsh';
+import { Presence } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
 import type {
   AgentAttachmentImageRead,
   AgentHistoryAttachment,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { BotTranscriptMessage } from './botTranscript';
 import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/composer-view.js';
 
 export type AttachmentFilePreview = {
@@ -37,7 +53,7 @@ export type AttachmentFilePreview = {
 
 import { ImageThumbnail, type ImagePreview } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
-import { C, captionTextStyle, controlStyle, layered, stateLayer, PILL } from './ui';
+import { C, captionTextStyle, controlStyle, layered, motion, stateLayer, PILL } from './ui';
 import { Icon } from './Icon';
 import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
@@ -113,7 +129,12 @@ function FileTile(props: {
           gap: 4,
         }}
       >
-        <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+        <Text
+          style={[
+            { ...captionTextStyle, color: C.text },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
+        >
           {props.name}
         </Text>
         <Text style={{ ...captionTextStyle, color: C.muted }}>{detail()}</Text>
@@ -163,18 +184,105 @@ function FileTile(props: {
   );
 }
 
+/** Subtle scale/fade enter for chips added after strip mount (silent on initial/restored rows). */
+function DraftChipEnter(props: { animate: boolean; children: JSX.Element }) {
+  const terminal = platform.idiom === 'terminal';
+  if (!props.animate || terminal || reduceMotion()) {
+    return <View style={{ flexShrink: 0 }}>{props.children}</View>;
+  }
+  const p = createAnimatedValue(0);
+  void p.timing(1, {
+    duration: motion.listEnter,
+    easing: Easing.bezier(...motion.easeCurve),
+  });
+  cleanup(() => p.stop());
+  return (
+    <View
+      style={{
+        flexShrink: 0,
+        opacity: p,
+        transform: [{ scale: p.interpolate({ inputRange: [0, 1], outputRange: [0.94, 1] }) }],
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+/**
+ * Coordinates strip Presence with per-chip entrance:
+ * - Retains the last snapshot through exit so deleting the final chip does not collapse to 0px.
+ * - Skips entrance motion when mounting an already-populated draft strip (e.g. session switch).
+ * - Animates only chips added while the strip is already open, avoiding double-stacked motion.
+ */
+function useAttachmentStripMotion<T extends { id: string }>(files: () => readonly T[]) {
+  const initial = untracked(files);
+  const displayed = signal<readonly T[]>(initial);
+  const animateStripEntry = signal(initial.length === 0);
+  const seenIds = new Set<string>(initial.map((item) => item.id));
+  const pendingChipIds = new Set<string>();
+  let wasEmpty = initial.length === 0;
+
+  effect(() => {
+    const next = files();
+    if (next.length === 0) {
+      wasEmpty = true;
+      animateStripEntry.set(true);
+      seenIds.clear();
+      pendingChipIds.clear();
+      return;
+    }
+    if (wasEmpty) {
+      for (const item of next) seenIds.add(item.id);
+      wasEmpty = false;
+    } else {
+      for (const item of next) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          pendingChipIds.add(item.id);
+        }
+      }
+    }
+    displayed.set(next);
+  });
+
+  return {
+    open: () => files().length > 0,
+    displayed,
+    animateStripEntry,
+    consumeChipEnter: (id: string) => pendingChipIds.delete(id),
+    onClose: () => {
+      if (files().length === 0) displayed.set([]);
+    },
+  };
+}
+
 /** Files selected before the conversation exists, which have no upload to read back. */
 export function StagedAttachments(props: {
   files: { id: string; name: string; bytes: number; imageUri: string | null }[];
   remove(id: string): void;
 }) {
+  const terminal = platform.idiom === 'terminal';
+  const strip = useAttachmentStripMotion(() => props.files);
   return (
-    <If when={props.files.length > 0}>
+    <Presence
+      when={strip.open()}
+      onClose={strip.onClose}
+      class={
+        terminal
+          ? undefined
+          : `transition-[opacity,transform] duration-${motion.listEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+      }
+      startingClass={terminal || !strip.animateStripEntry() ? undefined : 'opacity-0 scale-[0.98]'}
+      endingClass={terminal ? undefined : `opacity-0 scale-[0.98] duration-${motion.listExit}`}
+      style={[{ flexShrink: 0 }, { pointerEvents: strip.open() ? 'auto' : 'none' }]}
+    >
       <Scroll horizontal accessibilityLabel={tr('Draft attachments')} style={{ flexShrink: 0 }}>
         <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
-          <Each of={props.files} key={(file) => file.id}>
+          <Each of={strip.displayed()} key={(file) => file.id}>
             {(file) => {
               const original = file();
+              const shouldAnimate = strip.consumeChipEnter(original.id);
               const undecodable = signal(false);
               const loaded = signal<{ width: number; height: number } | null>(null);
               const viewing = signal(false);
@@ -184,7 +292,7 @@ export function StagedAttachments(props: {
                 if (id === original.id && loaded()) viewing.set(true);
               };
               return (
-                <View style={{ flexShrink: 0 }}>
+                <DraftChipEnter animate={shouldAnimate}>
                   <If
                     when={thumbnail()}
                     else={<FileTile name={original.name} bytes={original.bytes} />}
@@ -240,13 +348,13 @@ export function StagedAttachments(props: {
                   >
                     <Icon name="close" color={C.secondary} />
                   </Button>
-                </View>
+                </DraftChipEnter>
               );
             }}
           </Each>
         </View>
       </Scroll>
-    </If>
+    </Presence>
   );
 }
 
@@ -257,6 +365,7 @@ export function DraftAttachments(props: {
 }) {
   const owner = props.draft;
   const Picker = owner.renderPicker;
+  const strip = useAttachmentStripMotion(owner.files);
   return (
     <View style={{ gap: 8 }}>
       <If when={owner.picker()}>
@@ -281,19 +390,39 @@ export function DraftAttachments(props: {
         visible={owner.picker()}
         disabled={owner.restoring()}
       />
-      <If when={owner.files().length > 0}>
+      <Presence
+        when={strip.open()}
+        onClose={strip.onClose}
+        class={
+          platform.idiom === 'terminal'
+            ? undefined
+            : `transition-[opacity,transform] duration-${motion.listEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+        }
+        startingClass={
+          platform.idiom === 'terminal' || !strip.animateStripEntry()
+            ? undefined
+            : 'opacity-0 scale-[0.98]'
+        }
+        endingClass={
+          platform.idiom === 'terminal'
+            ? undefined
+            : `opacity-0 scale-[0.98] duration-${motion.listExit}`
+        }
+        style={[{ flexShrink: 0 }, { pointerEvents: strip.open() ? 'auto' : 'none' }]}
+      >
         <Scroll horizontal accessibilityLabel={tr('Draft attachments')} style={{ flexShrink: 0 }}>
           <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
-            <Each of={owner.files()} key={(file) => file.id}>
+            <Each of={strip.displayed()} key={(file) => file.id}>
               {(file) => {
                 const original = file();
+                const shouldAnimate = strip.consumeChipEnter(original.id);
                 const read = {
                   sessionId: owner.sessionId,
                   source: { kind: 'uploaded' as const, id: original.id },
                   offset: 0,
                 };
                 return (
-                  <View style={{ flexShrink: 0 }}>
+                  <DraftChipEnter animate={shouldAnimate}>
                     <If
                       when={image(original.mimeType)}
                       else={
@@ -353,13 +482,13 @@ export function DraftAttachments(props: {
                     >
                       <Icon name="close" color={C.secondary} />
                     </Button>
-                  </View>
+                  </DraftChipEnter>
                 );
               }}
             </Each>
           </View>
         </Scroll>
-      </If>
+      </Presence>
       <Each of={owner.rows()} key={(row) => row.id}>
         {(row) => (
           <View style={{ backgroundColor: C.surface, borderRadius: radius(8), padding: 8, gap: 8 }}>
@@ -509,6 +638,96 @@ export function HistoryAttachments(props: {
                 })()}
               >
                 <HistoryImage />
+              </If>
+            );
+          }}
+        </Each>
+      </View>
+    </Scroll>
+  );
+}
+
+export function ArtifactAttachments(props: {
+  sessionId: string;
+  attachments: Readonly<NonNullable<BotTranscriptMessage['attachments']>>;
+  preview?(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
+  userScroll(): void;
+}) {
+  const host = useHost();
+  return (
+    <Scroll
+      horizontal
+      onScrollIntent={props.userScroll}
+      accessibilityLabel={tr('Message attachments')}
+      style={{ flexShrink: 0 }}
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
+        <Each of={[...props.attachments]} key={(attachment) => attachment.id}>
+          {(attachment) => {
+            const original = attachment();
+            const source: AgentAttachmentImageRead['source'] = {
+              kind: 'artifact',
+              id: original.id,
+            };
+            const ArtifactImage = () => {
+              const read = {
+                sessionId: props.sessionId,
+                offset: 0,
+                source,
+              };
+              return (
+                <ImageThumbnail
+                  compact
+                  source={{ kind: 'attachment-image', read }}
+                  uri={host.assetUri(immutableAsset('attachment-image', read))}
+                  label={tr('Open attachment {name}', { name: original.name })}
+                  tooltip={`${original.name}\n${size(original.bytes)} · ${original.kind}`}
+                  preview={(img) => props.preview?.(img)}
+                />
+              );
+            };
+            return (
+              <If
+                when={image(original.mimeType)}
+                else={(() => {
+                  const canPlay = playableMedia(original.mimeType, original.kind);
+                  return (
+                    <FileTile
+                      name={original.name}
+                      bytes={original.bytes}
+                      mimeType={original.mimeType}
+                      kind={original.kind}
+                      subtitle={`${size(original.bytes)} · ${original.kind}`}
+                      padRight={false}
+                      media={
+                        canPlay
+                          ? {
+                              kind: 'attachment',
+                              sessionId: props.sessionId,
+                              source,
+                              name: original.name,
+                              mimeType: original.mimeType,
+                              bytes: original.bytes,
+                            }
+                          : undefined
+                      }
+                      onOpen={
+                        !canPlay && props.openAttachment
+                          ? (restoreFocus) =>
+                              props.openAttachment!({
+                                sessionId: props.sessionId,
+                                source,
+                                name: original.name,
+                                restoreFocus,
+                              })
+                          : undefined
+                      }
+                    />
+                  );
+                })()}
+              >
+                <ArtifactImage />
               </If>
             );
           }}

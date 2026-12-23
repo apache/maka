@@ -34,7 +34,7 @@ pub(crate) fn started_task(work: impl Future<Output = ()> + 'static) -> super::T
     })
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The task start that just ran is a listener's ([`listener_task`]):
     /// set as it returns, read and cleared right after by the core that
     /// ran it ([`take_listens`]), on the same thread in the same call. The
@@ -108,6 +108,10 @@ pub struct System {
     /// [`Core::app_url_cell`](crate::Core::app_url_cell)).
     #[doc(hidden)]
     pub app_url: crate::url_scheme::AppUrlCell,
+    /// The engine's shared media session snapshot (`MediaSession`,
+    /// [`Core::media_session_cell`](crate::Core::media_session_cell)).
+    #[doc(hidden)]
+    pub media_session: crate::media_session::MediaSessionCell,
     /// What `//` media sources resolve against, the page's URL on the web
     /// ([`Access::media_url`]); `None`: such a source names no URL.
     pub base_url: Option<Arc<str>>,
@@ -142,6 +146,7 @@ impl System {
             refuse_connections: None,
             updater: None,
             app_url: Default::default(),
+            media_session: Default::default(),
             base_url: None,
         }
     }
@@ -210,6 +215,15 @@ impl System {
     #[doc(hidden)]
     pub fn with_app_url(mut self, app_url: crate::url_scheme::AppUrlCell) -> Self {
         self.app_url = app_url;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_media_session(
+        mut self,
+        media_session: crate::media_session::MediaSessionCell,
+    ) -> Self {
+        self.media_session = media_session;
         self
     }
 
@@ -367,7 +381,8 @@ impl fmt::Debug for Cleanup {
 /// component adds goes with the component. Returned from a synchronous
 /// call: a task's or an op's result reaches JS when nothing owns the call.
 /// What `f` holds stays alive as long as the JS function does, so it holds
-/// instances weakly.
+/// instances weakly. Dropped on the Rust side without ever reaching JS, it
+/// stops when it goes ([`Drop`]), so a Rust owner needs no wrapper.
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Stop {
@@ -394,6 +409,17 @@ impl Stop {
     }
 }
 
+impl Drop for Stop {
+    fn drop(&mut self) {
+        // Only as the last handle: once converted to JS, the stop function
+        // and the cleanup closure hold clones and own running it, so dropping
+        // this handle (including at the end of `into_js`) must not.
+        if Rc::strong_count(&self.run) == 1 {
+            Self::run(&self.run);
+        }
+    }
+}
+
 impl fmt::Debug for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Stop")
@@ -406,7 +432,10 @@ impl Ret for Stop {
     }
 
     fn into_js<'a>(self, host: &'a dyn JsHost) -> Result<super::JsOwned<'a>, super::PropError> {
-        let run = self.run;
+        // Cloned, not moved: `Stop` implements `Drop`, and the clone the stop
+        // function and the cleanup closure take keeps this handle's drop (at
+        // the end of this call) from running the cleanup itself.
+        let run = self.run.clone();
         let release = host.on_cleanup(Box::new({
             let run = run.clone();
             move || Self::run(&run)
@@ -656,6 +685,13 @@ pub mod codes {
     /// The embedding app answered a `host.call` with an error (its handler
     /// failed, or it handles no such name); the message is the host's.
     pub const HOST_ERROR: &str = "ERR_NSH_HOST_ERROR";
+    /// The updater has no downloaded archive for the selected app update
+    /// or no downloaded package to restart into.
+    pub const UPDATE_NOT_DOWNLOADED: &str = "ERR_NSH_UPDATE_NOT_DOWNLOADED";
+    /// Android's "Install unknown apps" permission (`REQUEST_INSTALL_PACKAGES`)
+    /// was not granted, so the downloaded APK could not be handed to the
+    /// system package installer.
+    pub const UPDATE_PERMISSION_REQUIRED: &str = "ERR_NSH_UPDATE_PERMISSION_REQUIRED";
     /// A web view's script failed: it threw, its Promise rejected, its
     /// result is not JSON, or the page runs no scripts (`evaluate`).
     pub const WEBVIEW_SCRIPT: &str = "ERR_NSH_WEBVIEW_SCRIPT";
@@ -923,6 +959,24 @@ mod tests {
         host.call(f);
         host.call(f);
         assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn dropping_a_stop_runs_it_once_on_the_rust_side() {
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let stop = Stop::new({
+            let runs = runs.clone();
+            move || runs.set(runs.get() + 1)
+        });
+        assert_eq!(runs.get(), 0);
+        drop(stop);
+        assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn a_default_stop_drops_without_running() {
+        let stop = Stop::default();
+        drop(stop);
     }
 
     #[derive(Debug, JsObject)]

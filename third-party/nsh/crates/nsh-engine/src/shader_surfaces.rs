@@ -171,6 +171,26 @@ impl Surfaces {
         true
     }
 
+    /// Shows slot `i`'s frame at once, from the render thread, once its
+    /// work is scheduled (it may still be rendering): the frame shown before
+    /// and older frames done go back to the pool (reused only once the
+    /// window server lets them go). Returns its surface.
+    pub(crate) fn present(&mut self, i: usize) -> CFRetained<IOSurfaceRef> {
+        let serial = self.slots[i].serial;
+        for (j, s) in self.slots.iter().enumerate() {
+            if j != i && s.serial <= serial && s.state.load(Ordering::Acquire) == state::DONE {
+                s.state.store(state::IDLE, Ordering::Release);
+            }
+        }
+        if let Some(old) = self.shown.replace(i)
+            && old != i
+        {
+            self.slots[old].state.store(state::IDLE, Ordering::Release);
+        }
+        self.slots[i].state.store(state::SHOWN, Ordering::Release);
+        self.slots[i].surface.clone()
+    }
+
     /// Whether a frame is on its way: rendering, or done and not shown.
     pub(crate) fn pending(&self) -> bool {
         self.slots.iter().any(|s| {
@@ -237,8 +257,36 @@ impl Submitted {
     /// submitted so far (heard at a later device poll).
     pub(crate) fn after_submit(self, queue: &wgpu::Queue) {
         let flag = self.0;
-        queue.on_submitted_work_done(move || flag.store(state::DONE, Ordering::Release));
+        // A frame the render thread showed already ([`Surfaces::present`])
+        // stays shown.
+        queue.on_submitted_work_done(move || {
+            let _ = flag.compare_exchange(
+                state::RENDERING,
+                state::DONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        });
     }
+}
+
+/// Returns once the GPU work submitted to `queue` so far is scheduled (an
+/// empty command buffer committed after it is): a layer may show the
+/// surfaces it renders into from then on, the window server's use of them
+/// waits for the GPU. `false` when the queue is not Metal's.
+pub(crate) fn wait_until_scheduled(queue: &wgpu::Queue) -> bool {
+    use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
+    // SAFETY: the raw queue is only used to commit a command buffer of its
+    // own, which wgpu does not track and which holds no resources.
+    let Some(hal) = (unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }) else {
+        return false;
+    };
+    let Some(buffer) = hal.as_raw().commandBuffer() else {
+        return false;
+    };
+    buffer.commit();
+    buffer.waitUntilScheduled();
+    true
 }
 
 /// One surface and its texture on `device`.
@@ -275,6 +323,7 @@ fn slot(device: &wgpu::Device, width: u32, height: u32) -> Option<Slot> {
                 height,
                 depth: 1,
             },
+            None,
         )
     };
     // SAFETY: the descriptor says what `hal_texture` is.
@@ -297,6 +346,7 @@ fn slot(device: &wgpu::Device, width: u32, height: u32) -> Option<Slot> {
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
+            wgpu::TextureUses::UNINITIALIZED,
         )
     };
     Some(Slot {

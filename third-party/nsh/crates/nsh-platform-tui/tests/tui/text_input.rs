@@ -205,6 +205,49 @@ fn a_long_field_scrolls_the_caret_into_view_and_home_reveals_the_start() {
 }
 
 #[test]
+fn scrolling_past_a_wide_glyph_keeps_the_last_character_and_clicks_aligned() {
+    let (mut view, mut terminal, rx) = field("");
+    view.handle(Input::Paste("界🙂abcdefghijklmno".into()));
+    view.handle(key("p"));
+    draw_until(&mut view, &mut terminal, &rx, "changes:2");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "🙂");
+    assert_eq!(buffer[(17, 0)].symbol(), "p");
+    terminal.backend_mut().assert_cursor_position((18, 0));
+
+    press_cell(&mut view, 3, 0);
+    view.handle(key("X"));
+    draw_until_text(&mut view, &mut terminal, &rx, "界🙂aXbcdefghijklmnop");
+    terminal.backend_mut().assert_cursor_position((4, 0));
+    press_cell(&mut view, 0, 0);
+    view.handle(key("Left"));
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0");
+    assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "界");
+}
+
+#[test]
+fn backspacing_to_a_full_line_reveals_the_hidden_start() {
+    let (mut view, mut terminal, rx) = field("");
+    let prefix = "0123456789abcdefghi";
+    view.handle(Input::Paste(prefix.into()));
+    for _ in 0..prefix.len() {
+        view.handle(key("x"));
+    }
+    draw_until(&mut view, &mut terminal, &rx, "sel:38-38");
+    assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "x");
+
+    for _ in 0..prefix.len() {
+        view.handle(key("Backspace"));
+    }
+    draw_until(&mut view, &mut terminal, &rx, "sel:19-19");
+    let buffer = terminal.backend().buffer();
+    let visible: String = (0..19).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert_eq!(visible, prefix);
+    assert!(terminal.backend().cursor_visible());
+    terminal.backend_mut().assert_cursor_position((19, 0));
+}
+
+#[test]
 fn dragging_selects_text_and_replacing_it_is_one_edit() {
     use nsh_platform_tui::{MouseButton::Left, MouseKind};
     let (mut view, mut terminal, rx) = field("defaultValue=\"abcdef\"");
@@ -400,13 +443,56 @@ fn multiline_wrapping_keeps_the_caret_visible_and_shift_up_selects_a_visual_line
     draw_until(&mut view, &mut terminal, &rx, "\"aX\"");
 }
 
+#[test]
+fn vertical_moves_and_clicks_stay_on_the_target_row_of_a_wrapped_prompt() {
+    let (mut view, mut terminal, rx) = field("multiline");
+    // The first and last rows fill all 19 columns. The middle row has
+    // one cell left when the two-cell 中 wraps.
+    let prompt = "Please check if the composer handles 中文 input in chat.";
+    let original = format!("\"{prompt}\"");
+    view.handle(Input::Paste(prompt.into()));
+    draw_until_text(&mut view, &mut terminal, &rx, &original);
+    terminal.backend_mut().assert_cursor_position((19, 2));
+
+    // Replay from End because typing resets the desired column.
+    let arrows = ["Up", "Up", "Down", "Down"];
+    for (steps, position, edited) in [
+        (1, (17, 1), "handlesX 中文"),
+        (2, (18, 0), "thXe composer"),
+        (3, (17, 1), "handlesX 中文"),
+        (4, (19, 2), "chat.X"),
+    ] {
+        view.handle(key("End"));
+        for arrow in &arrows[..steps] {
+            view.handle(key(arrow));
+        }
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        terminal.backend_mut().assert_cursor_position(position);
+        view.handle(key("X"));
+        draw_until_text(&mut view, &mut terminal, &rx, edited);
+        view.handle(modified("z", true, false, false));
+        draw_until_text(&mut view, &mut terminal, &rx, &original);
+    }
+
+    view.handle(modified("Up", false, false, true));
+    draw_until(&mut view, &mut terminal, &rx, "sel:36-54");
+    view.handle(modified("Down", false, false, true));
+    draw_until(&mut view, &mut terminal, &rx, "sel:54-54");
+
+    press_cell(&mut view, 18, 1);
+    view.handle(key("!"));
+    draw_until_text(&mut view, &mut terminal, &rx, "handles! 中文");
+}
+
 fn draw_until_text(
     view: &mut nsh_platform_tui::AppView,
     terminal: &mut Terminal<TestBackend>,
     rx: &crossbeam_channel::Receiver<()>,
     expected: &str,
 ) {
-    use unicode_width::UnicodeWidthStr;
+    use ratatui_core::buffer::CellWidth;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         terminal
@@ -419,7 +505,7 @@ fn draw_until_text(
             while x < buffer.area.right() {
                 let symbol = buffer[(x, y)].symbol();
                 text.push_str(symbol);
-                x += symbol.width().max(1) as u16;
+                x += symbol.cell_width().max(1);
             }
             text.push('\n');
         }
@@ -431,6 +517,29 @@ fn draw_until_text(
             "expected {expected:?}, got {text:?}"
         );
     }
+}
+
+#[test]
+fn halfwidth_voiced_kana_keep_the_following_text_and_caret_aligned() {
+    let (mut view, mut terminal, rx) = field("");
+    view.handle(Input::Paste("ｶﾞﾊﾟtail".into()));
+    draw_until_text(&mut view, &mut terminal, &rx, "\"ｶﾞﾊﾟtail\"");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "ｶﾞ");
+    assert_eq!(buffer[(2, 0)].symbol(), "ﾊﾟ");
+    assert_eq!(buffer[(4, 0)].symbol(), "t");
+    terminal.backend_mut().assert_cursor_position((8, 0));
+
+    view.handle(key("Home"));
+    view.handle(key("Right"));
+    view.handle(key("X"));
+    draw_until_text(&mut view, &mut terminal, &rx, "\"ｶﾞXﾊﾟtail\"");
+    terminal.backend_mut().assert_cursor_position((3, 0));
+
+    view.handle(key("Left"));
+    view.handle(key("Left"));
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0");
+    terminal.backend_mut().assert_cursor_position((0, 0));
 }
 
 #[test]
@@ -450,6 +559,21 @@ fn wide_input_glyphs_do_not_emit_spaces_over_their_continuation_cells() {
     assert!(updates.contains(&(2, "🙂".to_owned())));
     assert!(updates.contains(&(4, "X".to_owned())));
     assert!(!updates.iter().any(|(x, _)| *x == 1 || *x == 3));
+}
+
+#[test]
+fn a_control_character_in_a_field_takes_a_blank_cell_where_the_caret_counts_it() {
+    // An escape has no shape, and the terminal would act on it: the field
+    // draws a blank Cell for it, as it does for a tab, so the text after
+    // it stays under the Cells the caret and the selection count.
+    let (mut view, mut terminal, rx) = field("");
+    view.handle(Input::Paste("a\u{1b}b".into()));
+    draw_until(&mut view, &mut terminal, &rx, "changes:1 sel:3-3");
+    terminal.backend_mut().assert_cursor_position((3, 0));
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "a");
+    assert_eq!(buffer[(1, 0)].symbol(), " ");
+    assert_eq!(buffer[(2, 0)].symbol(), "b");
 }
 
 #[test]
@@ -617,6 +741,49 @@ fn the_cursor_is_a_bar_while_a_field_is_edited() {
         .unwrap();
     assert_eq!(view.cursor_style(), CursorStyle::Default);
     assert_eq!(changes.take(), [CursorStyle::Bar, CursorStyle::Default]);
+}
+
+#[test]
+fn system_dialogs_and_popup_menus_hide_the_field_cursor_until_they_close() {
+    use nsh_platform_tui::{AppView, CursorStyle};
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { keymap, mount, View } from "nsh";
+        import { AlertDialog, Input } from "nsh/base";
+        import { Menu } from "nsh/desktop";
+        keymap.bind("f1", () => AlertDialog.show({
+            title: "Help", actions: [{ label: "Done", id: "done" }],
+        }));
+        keymap.bind("f2", () => Menu.popup([{ label: "Copy" }], { x: 128, y: 64 }));
+        mount(() => <View style={{ flex: 1 }}>
+            <Input defaultValue="Draft" style={{ position: "absolute", left: 120, top: 80, width: 120, height: 16 }} />
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Draft");
+    view.handle(key("Tab"));
+    let check_field = |view: &mut AppView, terminal: &mut Terminal<TestBackend>| {
+        draw_until(view, terminal, &rx, "Draft");
+        assert_eq!(view.cursor_style(), CursorStyle::Bar);
+        assert!(terminal.backend().cursor_visible());
+        terminal.backend_mut().assert_cursor_position((20, 5));
+    };
+    check_field(&mut view, &mut terminal);
+    for (open, label, close) in [("F1", "Done", "Enter"), ("F2", "Copy", "Escape")] {
+        view.handle(key(open));
+        draw_until(&mut view, &mut terminal, &rx, label);
+        assert_eq!(view.cursor_style(), CursorStyle::Default);
+        assert!(!terminal.backend().cursor_visible());
+        view.handle(key(close));
+        check_field(&mut view, &mut terminal);
+    }
 }
 
 /// A field with a clear `×` and a mask toggle after its text, each in a

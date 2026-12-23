@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::store::invalid;
-use maka_agent_facts::session::ForkPosition;
+use maka_agent_facts::{cells::CellView, session::ForkPosition};
 use maka_plugin_core::operation::OperationCleanup;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -162,6 +162,7 @@ fn validate_ranges(
         // The canonical writer maintains pending indexes. Do not replay every
         // completed model item or materialize the source transcript to fork it.
         let view = crate::sql::load(c, range.run, &[], false)?;
+        let retired_bridge = view.settled_interrupted_host_calls();
         // Unknown policy is shared with the catalog, except a terminal native external
         // process whose physical exit is confirmed may fork without losing its catalog flag.
         let unknown = crate::session_catalog::has_unknown_effects(&view, true);
@@ -172,16 +173,21 @@ fn validate_ranges(
                     || attempt.cleanup != OperationCleanup::Confirmed
             })
             || view.tools.values().any(crate::fold::tool_pending)
-            || view.cells.values().any(|cell| match view.terminal {
-                Some(Terminal::Completed) => cell.settlement_pending(),
-                _ => cell.pending(),
-            })
+            || (!retired_bridge
+                && view
+                    .cells
+                    .values()
+                    .any(|cell| cell_blocks_fork(cell, view.terminal.as_ref())))
             || view.external.as_ref().is_some_and(|task| {
-                (task.closed.is_none()
-                    && !view.closed_native_process()
-                    && view.terminal != Some(maka_agent_facts::durable::Terminal::Cancelled))
-                    || task.cleanup != OperationCleanup::Confirmed
-                    || task.effects.values().any(|effect| effect.unsettled())
+                task.admitted
+                    && ((task.closed.is_none()
+                        && !view.closed_native_process()
+                        && view.terminal != Some(maka_agent_facts::durable::Terminal::Cancelled))
+                        || task.cleanup != OperationCleanup::Confirmed
+                        || task
+                            .effects
+                            .values()
+                            .any(|effect| !view.external_effect_retired(effect)))
             })
         {
             return Err(invalid(
@@ -190,6 +196,14 @@ fn validate_ranges(
         }
     }
     Ok(())
+}
+
+fn cell_blocks_fork(cell: &CellView, terminal: Option<&Terminal>) -> bool {
+    match terminal {
+        Some(Terminal::Cancelled | Terminal::Failed) => cell.has_unsettled_effects(),
+        Some(Terminal::Completed) => cell.settlement_pending(),
+        None => true,
+    }
 }
 
 pub struct GuardedFork<S> {
@@ -304,4 +318,85 @@ pub(in crate::session_history) fn validate_baseline(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        cells::{CellEvent, CellOwner},
+        tool_call::ToolSettlement,
+        tools::ToolSemantics,
+    };
+
+    #[test]
+    fn interrupted_cell_needs_a_known_child_outcome_but_no_delivery_to_a_stopped_model() {
+        let owner = CellOwner::Agent {
+            link: AgentStepLink {
+                run: RunId::new(),
+                step: StepId::new(),
+                attempt: ModelAttemptId::new(),
+            },
+            call: "call".into(),
+        };
+        let cell = owner.cell_id().unwrap();
+        let content = crate::ContentBlob::json(&"value").unwrap();
+        let evidence = || content.reference().clone();
+        let mut view = CellView::started(&CellEvent::Started {
+            cell,
+            owner,
+            source: evidence(),
+        })
+        .unwrap();
+        assert!(cell_blocks_fork(&view, None));
+        view.apply(&CellEvent::VmCleanupUnconfirmed {
+            cell,
+            binding: None,
+            diagnostic: "unconfirmed".into(),
+        })
+        .unwrap();
+        assert!(cell_blocks_fork(&view, Some(&Terminal::Cancelled)));
+        let operation = uuid::Uuid::new_v4();
+        view.apply(&CellEvent::ChildPrepared {
+            cell,
+            operation,
+            name: "Read".into(),
+            semantics: ToolSemantics::Parallel,
+            input: evidence(),
+            resources: vec![],
+        })
+        .unwrap();
+        view.apply(&CellEvent::ChildAdmitted { cell, operation })
+            .unwrap();
+        view.apply(&CellEvent::Interrupted {
+            cell,
+            report: evidence(),
+        })
+        .unwrap();
+        for settlement in [ToolSettlement::Unknown, ToolSettlement::Returned] {
+            view.apply(&CellEvent::LocalChildReturned {
+                cell,
+                operation,
+                result: evidence(),
+                is_error: false,
+                settlement,
+            })
+            .unwrap();
+            assert!(view.pending());
+            for terminal in [Terminal::Cancelled, Terminal::Failed] {
+                assert_eq!(
+                    cell_blocks_fork(&view, Some(&terminal)),
+                    settlement == ToolSettlement::Unknown
+                );
+            }
+        }
+        view.apply(&CellEvent::FinalNotificationQueued {
+            cell,
+            notification: FactId::new(),
+            content: evidence(),
+        })
+        .unwrap();
+        assert!(view.pending());
+        assert!(!cell_blocks_fork(&view, Some(&Terminal::Cancelled)));
+    }
 }

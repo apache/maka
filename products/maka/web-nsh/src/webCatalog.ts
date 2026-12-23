@@ -18,6 +18,7 @@
  */
 
 import * as workbenchUi from '../../workbench/app/App';
+import { managementCommands } from '../../../../plugins/agent/conversations/managementCommands';
 import * as conversationsUi from '../../../../plugins/agent/conversations/ui/index';
 import * as composerUi from '../../../../plugins/agent/composer/ui/index';
 import * as workspaceFilesUi from '../../../../plugins/workspace/workspace-files/ui/index';
@@ -126,8 +127,8 @@ export function buildWebUiCatalog() {
           },
           bot: {
             kind: 'command',
-            title: text('Open Bot'),
-            description: text('Your persistent Bot conversation, created on first use'),
+            title: text('Open Baka'),
+            description: text('Your persistent Baka conversation, created on first use'),
             order: 25,
             trigger: 'bot',
           },
@@ -153,6 +154,7 @@ export function buildWebUiCatalog() {
             order: 50,
             trigger: 'settings',
           },
+          ...managementCommands,
           files: {
             kind: 'command',
             title: text('Files'),
@@ -174,6 +176,14 @@ export function buildWebUiCatalog() {
             description: text('Summarize context for the next request'),
             order: 70,
             trigger: 'compact',
+            takesArgument: true,
+          },
+          copy: {
+            kind: 'command',
+            title: localizedTitle('Copy reply'),
+            description: localizedTitle('Copy the latest reply or use /copy N to count back'),
+            order: 75,
+            trigger: 'copy',
             takesArgument: true,
           },
           latest: {
@@ -253,17 +263,9 @@ export function buildWebUiCatalog() {
         },
         contributions: {
           workspace: { kind: 'view', contract: 'maka.workspace.preview' },
-          terminals: {
-            kind: 'stage',
-            title: text('Terminal'),
-            icon: 'terminal',
-            order: 20,
-            singleton: true,
-            launchpad: true,
-          },
           'agent-terminals': {
             kind: 'stage',
-            title: text('Agent terminals'),
+            title: text('Agent commands'),
             icon: 'app',
             order: 30,
             singleton: true,
@@ -380,6 +382,7 @@ export function buildWebUiCatalog() {
           Settings: { kind: 'view', contract: 'maka.settings' },
           general: { kind: 'settings', title: text('General') },
           connections: { kind: 'settings', title: text('Models') },
+          memory: { kind: 'settings', title: text('Memory') },
           roles: { kind: 'settings', title: text('Roles') },
           skills: { kind: 'settings', title: text('Skills') },
           mcp: { kind: 'settings', title: text('MCP servers') },
@@ -387,6 +390,7 @@ export function buildWebUiCatalog() {
           channels: { kind: 'settings', title: text('Channels') },
           network: { kind: 'settings', title: text('Network') },
           storage: { kind: 'settings', title: text('Storage') },
+          imports: { kind: 'settings', title: localizedTitle('Import') },
           'system-permissions': { kind: 'settings', title: text('System permissions') },
           'remote-access': { kind: 'settings', title: text('Remote Access') },
           plugins: { kind: 'settings', title: text('Plugins') },

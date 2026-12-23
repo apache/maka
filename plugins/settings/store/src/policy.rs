@@ -35,6 +35,14 @@ pub struct MemoryAuthority {
     _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
+#[derive(Clone, Debug)]
+pub struct DictationCatalogSnapshot {
+    pub policy_revision: u64,
+    pub policy: maka_agent_facts::configuration::policy::DictationPolicy,
+    pub connections: Vec<maka_agent_facts::configuration::ConnectionCatalogEntry>,
+    pub provider_credential_ids: std::collections::BTreeSet<String>,
+}
+
 impl ConfigurationStore {
     fn policy_root(&self) -> Result<std::sync::Arc<maka_event_log::root::RootOwner>> {
         self.owner
@@ -58,9 +66,12 @@ impl ConfigurationStore {
 
     pub async fn memory_state(&self) -> Result<(bool, u64)> {
         self.transaction(TransactionMode::Deferred, |connection| {
-            let (enabled, epoch) = connection.prepare_cached("SELECT document->>'$.policy.memory.enabled', memory_epoch FROM runtime_policy WHERE singleton=1")?
+            let (enabled, epoch) = connection.prepare_cached(
+                "SELECT (document->>'$.policy.memory.enabled') AND (document->>'$.policy.memory.agentReadEnabled'),
+                        memory_epoch FROM runtime_policy WHERE singleton=1"
+            )?
                 .query_row([], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
-                .unwrap_or_else(|| (RuntimePolicy::default().memory.enabled, 0));
+                .unwrap_or((false, 0));
             Ok((enabled, crate::database::unsigned(epoch)?))
         }).await
     }
@@ -275,6 +286,66 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn set_remote_model_sharing(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::RemoteModelSharingPolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_remote_model_sharing", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetRemoteModelSharing {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_remote_model_sharing operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.remote_model_sharing = value
+        })
+        .await
+    }
+
+    pub async fn set_dictation(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::DictationPolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_dictation", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetDictation { value } =
+            input.operation
+        else {
+            unreachable!("normalized set_dictation operation")
+        };
+        self.update_policy(expected_revision, move |policy| policy.dictation = value)
+            .await
+    }
+
+    /// Reads the dictation policy, connection catalog, and provider credential
+    /// presence atomically in a single deferred SQLite transaction.
+    pub async fn dictation_catalog_snapshot(&self) -> Result<DictationCatalogSnapshot> {
+        self.transaction(TransactionMode::Deferred, |tx| {
+            let runtime = read(tx)?;
+            let catalog = crate::catalog::read(tx)?;
+            let provider_credential_ids = crate::vault::provider_credential_connection_ids(tx)?;
+            Ok(DictationCatalogSnapshot {
+                policy_revision: runtime.revision,
+                policy: runtime.policy.dictation,
+                connections: catalog.connections,
+                provider_credential_ids,
+            })
+        })
+        .await
+    }
+
     pub async fn set_shell(
         &self,
         expected_revision: u64,
@@ -352,9 +423,10 @@ pub(crate) fn write(connection: &Connection, snapshot: &RuntimePolicySnapshot) -
     connection.execute(
         "INSERT INTO runtime_policy(singleton, document, memory_epoch) VALUES (1, ?1, ?2)
          ON CONFLICT(singleton) DO UPDATE SET document=excluded.document, memory_epoch=CASE
-           WHEN runtime_policy.document->>'$.policy.memory.enabled' <> excluded.document->>'$.policy.memory.enabled'
+           WHEN ((runtime_policy.document->>'$.policy.memory.enabled') AND (runtime_policy.document->>'$.policy.memory.agentReadEnabled'))
+             <> ((excluded.document->>'$.policy.memory.enabled') AND (excluded.document->>'$.policy.memory.agentReadEnabled'))
            THEN ?3 ELSE runtime_policy.memory_epoch END",
-        rusqlite::params![document, if snapshot.policy.memory.enabled { 0 } else { revision }, revision],
+        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { revision } else { 0 }, revision],
     )?;
     Ok(())
 }

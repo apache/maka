@@ -19,8 +19,15 @@ fn Counter() -> impl IntoElement {
 }
 
 pub(super) fn surface() -> (AppView, crossbeam_channel::Receiver<()>) {
+    surface_with_cells(Default::default())
+}
+
+pub(super) fn surface_with_cells(
+    cells: nsh_platform_tui::CellSize,
+) -> (AppView, crossbeam_channel::Receiver<()>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut options = AppOptions::default();
+    options.cells = cells;
     options.wake = Some(Arc::new(move || {
         let _ = tx.send(());
     }));
@@ -474,34 +481,67 @@ fn NativeLabel() -> impl IntoElement {
         .h(px(16.0))
 }
 
+/// A native component that draws its text.
+pub(crate) struct Label(pub(crate) &'static str);
+
+impl nsh_platform_tui::NativeComponent for Label {
+    fn render(
+        &mut self,
+        area: ratatui_core::layout::Rect,
+        buffer: &mut ratatui_core::buffer::Buffer,
+    ) {
+        use ratatui_core::widgets::Widget;
+        ratatui_widgets::paragraph::Paragraph::new(self.0).render(area, buffer);
+    }
+    fn set_props(&mut self, _: &[(Arc<str>, Option<nsh_core::JsonValue>)]) {}
+    fn command(&mut self, _: &nsh_core::Command) -> bool {
+        false
+    }
+}
+
 #[test]
 fn registered_components_draw_in_their_assigned_area() {
-    struct Label;
-    impl nsh_platform_tui::NativeComponent for Label {
-        fn render(
-            &mut self,
-            area: ratatui_core::layout::Rect,
-            buffer: &mut ratatui_core::buffer::Buffer,
-        ) {
-            use ratatui_core::widgets::Widget;
-            ratatui_widgets::paragraph::Paragraph::new("Native").render(area, buffer);
-        }
-        fn set_props(&mut self, _: &[(Arc<str>, Option<nsh_core::JsonValue>)]) {}
-        fn command(&mut self, _: &nsh_core::Command) -> bool {
-            false
-        }
-    }
     let (mut view, rx) = surface();
     assert!(
-        view.register_component("nsh/reserved", Box::new(|| Box::new(Label)))
+        view.register_component("nsh/reserved", Box::new(|| Box::new(Label("Native"))))
             .is_err()
     );
-    view.register_component("example.label", Box::new(|| Box::new(Label)))
+    view.register_component("example.label", Box::new(|| Box::new(Label("Native"))))
         .unwrap();
     let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
     view.load(App::Rust(Root::new::<NativeLabel>(|| ())))
         .unwrap();
     draw_until(&mut view, &mut terminal, &rx, "Native");
+}
+
+#[component]
+fn CrateLabel() -> impl IntoElement {
+    nsh_core::element::native("example.crate_label")
+        .w(px(80.0))
+        .h(px(16.0))
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn the_app_crates_components_draw_and_the_views_replace_them() {
+    // As the terminal host nsh generates for an app's crate does: the
+    // entry `#[native_components(tui)]` made at the root (`main.rs`).
+    // Process-wide; the other tests' views do not mount its component.
+    nsh_platform_tui::set_components(crate::__nsh_native_components_tui);
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+    view.load(App::Rust(Root::new::<CrateLabel>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Crate");
+
+    // A name the code holding the view registers replaces the crate's.
+    let (mut view, rx) = surface();
+    view.register_component("example.crate_label", Box::new(|| Box::new(Label("View"))))
+        .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+    view.load(App::Rust(Root::new::<CrateLabel>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "View");
 }
 
 #[component]

@@ -96,9 +96,10 @@ pub(crate) enum Class {
     ListFormat,
     RelativeTimeFormat,
     PluralRules,
+    Collator,
 }
 
-const CLASS_COUNT: usize = Class::PluralRules as usize + 1;
+const CLASS_COUNT: usize = Class::Collator as usize + 1;
 
 /// A method key: a name or a well-known symbol.
 pub(crate) enum Key {
@@ -286,7 +287,7 @@ pub(crate) fn web<'a>(cx: Ctx) -> &'a mut Web {
 /// What an object's opaque points to.
 struct Slot(RefCell<Box<dyn Object>>);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The finalizers running on this thread: in a collection, or freeing
     /// an object whose last reference went (any release of a JS value may
     /// run one). No JS may run and no op be made until they return.
@@ -901,9 +902,21 @@ pub(crate) fn install(cx: Ctx) -> rquickjs::Result<()> {
         unsafe {
             let get =
                 qjs::JS_NewCFunctionData(cx, Some(lazy_get), 0, i as c_int, 0, ptr::null_mut());
+            if qjs::JS_IsException(get) {
+                return Err(rquickjs::Error::Exception);
+            }
             let set =
                 qjs::JS_NewCFunctionData(cx, Some(lazy_set), 1, i as c_int, 0, ptr::null_mut());
+            if qjs::JS_IsException(set) {
+                qjs::JS_FreeValue(cx, get);
+                return Err(rquickjs::Error::Exception);
+            }
             let atom = qjs::JS_NewAtom(cx, name.as_ptr());
+            if atom == qjs::JS_ATOM_NULL {
+                qjs::JS_FreeValue(cx, get);
+                qjs::JS_FreeValue(cx, set);
+                return Err(rquickjs::Error::Exception);
+            }
             let r = qjs::JS_DefinePropertyGetSet(
                 cx,
                 g.raw(),

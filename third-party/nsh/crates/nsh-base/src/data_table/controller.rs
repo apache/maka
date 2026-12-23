@@ -162,6 +162,9 @@ pub(crate) struct Dt {
     pub(super) web_desktop: bool,
     drag_x: Signal<Option<Anchor>>,
     drag_y: Signal<Option<Anchor>>,
+    /// The content offset an animated explicit scroll is headed to, until
+    /// it comes to rest there.
+    scroll_goal_y: Rc<Cell<Option<f64>>>,
     rows_window: RowWindow,
     cols_window: RowWindow,
     /// The width a resize drag started from.
@@ -169,6 +172,10 @@ pub(crate) struct Dt {
     /// The column whose handle was last pressed without a drag, and when:
     /// a second press within `DOUBLE_PRESS` fits the column.
     handle_tap: Rc<RefCell<Option<(usize, nsh_core::time::Instant)>>>,
+    /// What the last press of a row, cell or title hit, and its clicks as
+    /// reported: the platform counts presses in a row wherever they land,
+    /// so a press of another target starts over at one ([`Dt::clicks_on`]).
+    last_press: Rc<Cell<Option<(Hit, u32)>>>,
     /// The cells `renderCell` draws, which the hit layer passes presses
     /// on to ([`Dt::press_with`]).
     pub(crate) custom_cells: Rc<RefCell<CustomCells>>,
@@ -244,7 +251,10 @@ fn spec_of(column: &DataTableColumn) -> Spec {
     let min = column.min_width.map_or(MIN_WIDTH, |w| w.0).max(0.0);
     let max = column.max_width.map_or(MAX_WIDTH, |w| w.0).max(min);
     Spec {
-        width: column.width.map_or(DEFAULT_WIDTH, |w| w.0),
+        width: column
+            .width
+            .filter(|w| !w.0.is_nan())
+            .map_or(DEFAULT_WIDTH, |w| w.0),
         min,
         max,
         fixed: column.fixed,
@@ -304,12 +314,14 @@ impl Dt {
                 && nsh_core::element::os() == nsh_core::platform::Os::Web,
             drag_x: signal(None),
             drag_y: signal(None),
+            scroll_goal_y: Rc::default(),
             // Rows are short, columns wide: a window of columns reaches
             // less far.
             rows_window: RowWindow::following(4),
             cols_window: RowWindow::following(1),
             resizing: Rc::default(),
             handle_tap: Rc::default(),
+            last_press: Rc::default(),
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
             cell_classes,
@@ -318,6 +330,7 @@ impl Dt {
         dt.sync_room();
         dt.sync_auto_fit();
         dt.sync_selection();
+        dt.sync_rows_axis();
         dt.report();
         dt.bind_keys();
         dt
@@ -414,8 +427,23 @@ impl Dt {
                         }
                         other => other,
                     };
+                    // Keep a column context-menu mark on its column while it stays visible.
+                    st.active = match st.active {
+                        Some((row, Some(c))) => kept(c)
+                            .filter(|&c| st.columns.display_of(c).is_some())
+                            .map(|c| (row, Some(c))),
+                        other => other,
+                    };
                     st.defs = defs;
                 }
+                // Cancel active column drags, resizes and pending double-press
+                // fits because their display/definition indexes belong to the
+                // previous column set.
+                if dt.column_drag.get_untracked().is_some() {
+                    dt.column_drag.set(None);
+                }
+                dt.resizing.borrow_mut().take();
+                dt.handle_tap.borrow_mut().take();
                 dt.bump_layout();
                 dt.bump_data();
                 dt.auto_fit();
@@ -463,25 +491,20 @@ impl Dt {
         if self.row_count() == 0 || self.props.data.with_untracked(|d| d.is_empty()) {
             return;
         }
-        let pending: Vec<usize> = {
-            let st = self.st.borrow();
-            (0..st.defs.len())
-                .filter(|&def| st.defs[def].auto_fit && !st.columns.fitted(def))
-                .collect()
-        };
-        if pending.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        for def in pending {
-            let Some((width, true)) = self.measure(def) else {
-                continue;
-            };
-            let mut st = self.st.borrow_mut();
-            st.columns.mark_fitted(def);
-            changed |= st.columns.set_base(def, width);
-        }
-        if changed {
+        // Measuring uses the visible rows and cell contents, independent
+        // of the other columns' widths. Lay out once after the last fit.
+        let count = self.st.borrow().defs.len();
+        let fits: Vec<_> = (0..count)
+            .filter(|&def| {
+                let st = self.st.borrow();
+                st.defs[def].auto_fit && !st.columns.fitted(def)
+            })
+            .filter_map(|def| {
+                let (width, any) = self.measure(def)?;
+                any.then_some((def, width))
+            })
+            .collect();
+        if self.st.borrow_mut().columns.apply_fits(&fits) {
             self.bump_layout();
         }
     }
@@ -513,6 +536,54 @@ impl Dt {
             let allowed = dt.selectable_kinds();
             untracked(|| dt.clamp_selection(allowed));
         });
+    }
+
+    fn sync_rows_axis(&self) {
+        if self.anchored {
+            return;
+        }
+        let previous = Cell::new(None);
+        let dt = self.clone();
+        effect(move || {
+            let rows = dt.row_count();
+            if let Some(old) = previous.replace(Some(rows))
+                && old != rows
+            {
+                untracked(|| dt.reproject_rows(old));
+            }
+        });
+    }
+
+    // A native desktop bar is proportional. Changing the row count changes
+    // what its offset means, even if the scroll view itself hasn't moved.
+    fn reproject_rows(&self, old_rows: usize) {
+        let g = self.geo();
+        let old = Axis::new(old_rows as f64 * f64::from(g.row_height), g.y.viewport);
+        if !old.scaled() && !g.y.scaled() {
+            return;
+        }
+        let goal = self.scroll_goal_y.get();
+        let pending = self.wheel_y.get_untracked();
+        let current = pending.unwrap_or_else(|| self.scroll_y.get_untracked());
+        let content = goal.unwrap_or_else(|| {
+            old.projected_content(f64::from(current.0), self.anchor_y.get_untracked())
+        });
+        let projection = g.y.project(content);
+        self.anchor_y.set(projection);
+        let y = Points(projection.scroll as f32);
+        if goal.is_some() {
+            self.scroll_goal_y.set(Some(projection.content));
+        } else {
+            if pending.is_some() {
+                self.wheel_y.set(Some(y));
+            }
+            self.scroll_y.set(y);
+            if current == y {
+                return;
+            }
+        }
+        self.vscroll
+            .scroll_to(point(Points::ZERO, y), goal.is_some());
     }
 
     /// What presses and keys select (tracked).
@@ -1142,8 +1213,7 @@ impl Dt {
             let esc = dt.clone();
             on_key_with("escape", KeyOptions::default(), move |_| {
                 if esc.st.borrow().selection == Selection::None {
-                    esc.set_focus(false);
-                    esc.hit.blur();
+                    esc.give_up_focus();
                 } else {
                     esc.set_selection(Selection::None, true);
                 }
@@ -1191,6 +1261,22 @@ impl Dt {
         if self.focused.get_untracked() != focused {
             self.focused.set(focused);
         }
+    }
+
+    /// Gives the table the keyboard and its hit layer the platform focus,
+    /// as a drag over the cells does: a press elsewhere then blurs it, so
+    /// its keys (the copy shortcut, the arrows) stop acting (#6664). Asked
+    /// for even when `focused` is set: `DataTableApi::focus` may have set
+    /// it with the platform focus elsewhere.
+    pub(crate) fn take_focus(&self) {
+        self.set_focus(true);
+        self.hit.focus();
+    }
+
+    /// Takes the keyboard and the platform focus from the table.
+    pub(crate) fn give_up_focus(&self) {
+        self.set_focus(false);
+        self.hit.blur();
     }
 
     /// Scrolls the selection into view.
@@ -1277,7 +1363,7 @@ impl Dt {
         } else if self.anchored {
             axis.content_offset_from(scroll, anchor.get())
         } else {
-            axis.content_offset(scroll)
+            axis.projected_content(scroll, anchor.get())
         }
     }
 
@@ -1288,6 +1374,7 @@ impl Dt {
             self.wheel_x.set(None);
         } else {
             self.wheel_y.set(None);
+            self.scroll_goal_y.set(None);
         }
         if !self.web_desktop {
             return;
@@ -1329,7 +1416,10 @@ impl Dt {
     /// The two axes of one touchpad event move the same viewport together.
     pub(super) fn pan_by_wheel(&self, event: &nsh_core::WheelEvent) {
         let g = untracked(|| self.geo());
-        let delta = event.delta.points(px(g.row_height));
+        let delta = wheel_points(event, px(g.row_height));
+        if delta.y != Points::ZERO {
+            self.scroll_goal_y.set(None);
+        }
         let advance =
             |axis: &Axis, by: Points, pending: Signal<Option<Points>>, current: Signal<Points>| {
                 if by == Points::ZERO {
@@ -1357,7 +1447,14 @@ impl Dt {
     /// Scrolls the rows to content offset `content` at the top.
     pub(super) fn scroll_rows_to(&self, g: &Geo, content: f64, animated: bool) {
         self.wheel_y.set(None);
+        self.scroll_goal_y.set(
+            (animated && !self.anchored)
+                .then_some(content.clamp(0.0, (g.y.total - g.y.viewport).max(0.0))),
+        );
         let y = self.offset_to(&g.y, g.cy, content, animated, self.anchor_y, self.scroll_y);
+        if !self.anchored {
+            self.anchor_y.set(Anchor::default());
+        }
         self.vscroll
             .scroll_to(Point { x: Points::ZERO, y }, animated);
     }
@@ -1413,6 +1510,12 @@ impl Dt {
     /// reserved near either end. The scroll views move to that anchor,
     /// unseen, when they are not already there ([`settle`]).
     pub(crate) fn rest(&self) {
+        if let Some(goal) = self.scroll_goal_y.get() {
+            let g = untracked(|| self.geo());
+            if (g.cy - goal).abs() < 0.5 {
+                self.scroll_goal_y.set(None);
+            }
+        }
         if !self.anchored {
             return;
         }
@@ -1627,7 +1730,9 @@ impl Dt {
     /// pointer); else it presses the row or cell.
     pub(crate) fn press_with(&self, press: &PressEvent) {
         let hit = self.target_at(press.position);
-        let (clicks, modifiers) = (press.clicks, press.modifiers);
+        // Counted before a cell of the app's takes it, so a press there
+        // breaks a streak on another target too.
+        let (clicks, modifiers) = (self.clicks_on(hit, press.clicks), press.modifiers);
         let cell = match (hit.row, hit.column) {
             (Some(row), Some(def)) if !hit.header => self.custom_cells.borrow().showing(row, def),
             _ => None,
@@ -1659,7 +1764,7 @@ impl Dt {
         modifiers: Modifiers,
     ) {
         let hit = self.row_hit(row, region, x);
-        self.press_hit(hit, clicks, modifiers);
+        self.press_hit(hit, self.clicks_on(hit, clicks), modifiers);
     }
 
     /// A context menu asked for at `x` in row `row`'s `region`, at `page`
@@ -1722,7 +1827,7 @@ impl Dt {
     /// cells do not select. Shift or the secondary modifier selects only
     /// when `selectOnModifierPress`; the press is reported either way.
     fn press_hit(&self, hit: Hit, clicks: u32, modifiers: Modifiers) {
-        self.set_focus(true);
+        self.take_focus();
         let cleared_active = self.st.borrow_mut().active.take().is_some();
         let Some(row) = hit.row else {
             if cleared_active {
@@ -1787,6 +1892,20 @@ impl Dt {
         }
     }
 
+    /// The clicks of a press of `hit` that the platform counted `clicks`:
+    /// a streak counts only presses of the same target (as native tables'
+    /// double click), so a quick press of another row, cell or title is a
+    /// first press.
+    fn clicks_on(&self, hit: Hit, clicks: u32) -> u32 {
+        if clicks == 0 {
+            // Not from a pointer (assistive technologies): no streak.
+            return 0;
+        }
+        let counted = streak_clicks(self.last_press.get(), hit, clicks);
+        self.last_press.set(Some((hit, counted)));
+        counted
+    }
+
     /// The context menu's mark (the ref's `menuTarget`).
     pub(crate) fn menu_target(&self) -> Option<DataTableTarget> {
         self.st
@@ -1814,7 +1933,7 @@ impl Dt {
     /// Marks what `hit` names as the menu's and tells the app
     /// (`onContextMenu`).
     fn open_context_menu(&self, hit: Hit, page: Point<Points>) {
-        self.set_focus(true);
+        self.take_focus();
         let column = hit.column.filter(|_| !hit.header);
         // Where rows select and cells do not, the row is the menu's, as
         // gpui-component marks it.
@@ -1894,7 +2013,13 @@ impl Dt {
     /// (`selectOnModifierPress`). Sorting is the sort button's. The press
     /// is reported either way (`onColumnPress`).
     pub(crate) fn header_press(&self, def: usize, clicks: u32, modifiers: Modifiers) {
-        self.set_focus(true);
+        let title = Hit {
+            row: None,
+            column: Some(def),
+            header: true,
+        };
+        let clicks = self.clicks_on(title, clicks);
+        self.take_focus();
         if self.props.column_selectable.get_untracked()
             && self.selectable(def)
             && self.selects_on(modifiers)
@@ -1965,7 +2090,13 @@ impl Dt {
     }
 
     pub(crate) fn resize_start(&self, def: usize) {
-        let width = self.st.borrow().columns.width(def);
+        let width = {
+            let st = self.st.borrow();
+            if st.columns.display_of(def).is_none() {
+                return;
+            }
+            st.columns.width(def)
+        };
         *self.resizing.borrow_mut() = Some((def, width));
     }
 
@@ -1973,6 +2104,10 @@ impl Dt {
         let Some((def, from)) = *self.resizing.borrow() else {
             return;
         };
+        if self.st.borrow().columns.display_of(def).is_none() {
+            self.resizing.borrow_mut().take();
+            return;
+        }
         self.set_width(def, from + offset.0, true);
         // As gpui-component's: the edge being dragged stays in view, the
         // table scrolling as it passes the viewport's end.
@@ -2007,7 +2142,7 @@ impl Dt {
         let Some((def, _)) = self.resizing.borrow_mut().take() else {
             return;
         };
-        if offset.0.abs() > MOVE_SLOP {
+        if offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none() {
             *self.handle_tap.borrow_mut() = None;
             return;
         }
@@ -2119,6 +2254,9 @@ impl Dt {
 
     /// A title was grabbed to move its column.
     pub(crate) fn move_start(&self, display: usize) {
+        if display >= self.st.borrow().columns.len() {
+            return;
+        }
         self.column_drag.set(Some(MoveDrag {
             from: display,
             to: display,
@@ -2134,6 +2272,11 @@ impl Dt {
         let g = untracked(|| self.geo());
         let to = {
             let st = self.st.borrow();
+            if drag.from >= st.columns.len() {
+                drop(st);
+                self.column_drag.set(None);
+                return;
+            }
             let table_x = (x - g.lead) as f64;
             let at = st
                 .columns
@@ -2155,17 +2298,23 @@ impl Dt {
     }
 
     pub(crate) fn move_end(&self, drop: bool) {
-        let drag = self.column_drag.get_untracked();
-        self.column_drag.set(None);
-        let Some(drag) = drag else {
+        let Some(drag) = self.column_drag.get_untracked() else {
             return;
         };
+        self.column_drag.set(None);
         if !drop || !drag.moving || drag.from == drag.to {
             return;
         }
         let event = {
             let mut st = self.st.borrow_mut();
-            let key = st.defs[st.columns.def(drag.from)].key.clone();
+            if drag.from >= st.columns.len() || drag.to >= st.columns.len() {
+                return;
+            }
+            let def = st.columns.def(drag.from);
+            let Some(column) = st.defs.get(def) else {
+                return;
+            };
+            let key = column.key.clone();
             if !st.columns.move_to(drag.from, drag.to) {
                 return;
             }
@@ -2299,8 +2448,18 @@ pub(crate) enum PressRegion {
     },
 }
 
+/// The clicks of a press of `hit` the platform counted `clicks` (one or
+/// more), after the last press `last` (its target and counted clicks): a
+/// press of the same target goes on the streak, another starts over.
+fn streak_clicks(last: Option<(Hit, u32)>, hit: Hit, clicks: u32) -> u32 {
+    match last {
+        Some((last, n)) if clicks > 1 && last == hit => (n + 1).min(clicks),
+        _ => 1,
+    }
+}
+
 /// What a press landed on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Hit {
     row: Option<usize>,
     /// The column's definition index.
@@ -2382,6 +2541,33 @@ fn settle(
 mod tests {
     use super::*;
 
+    /// #5858: the platform counts presses in a row wherever they land; a
+    /// quick press of another row (or cell, or title) is a first press.
+    #[test]
+    fn a_click_streak_counts_presses_of_one_target() {
+        let at = |row, column| Hit {
+            row,
+            column,
+            header: false,
+        };
+        let (r3, r4) = (at(Some(3), Some(0)), at(Some(4), Some(0)));
+        let first = streak_clicks(None, r3, 1);
+        assert_eq!(first, 1);
+        assert_eq!(streak_clicks(Some((r3, first)), r4, 2), 1);
+        assert_eq!(streak_clicks(Some((r3, first)), at(Some(3), Some(1)), 2), 1);
+        assert_eq!(streak_clicks(Some((r3, first)), r3, 2), 2);
+        assert_eq!(streak_clicks(Some((r3, 2)), r3, 3), 3);
+        // Row 3, row 4, row 4: the third press is row 4's second.
+        assert_eq!(streak_clicks(Some((r4, 1)), r4, 3), 2);
+        // A title and the row header of no row differ.
+        let title = Hit {
+            row: None,
+            column: Some(0),
+            header: true,
+        };
+        assert_eq!(streak_clicks(Some((title, 1)), at(None, Some(0)), 2), 1);
+    }
+
     #[test]
     fn selections_convert_both_ways() {
         for s in [
@@ -2405,6 +2591,17 @@ mod tests {
         };
         let spec = spec_of(&column);
         assert!(spec.max >= spec.min);
+    }
+
+    #[test]
+    fn a_column_width_that_is_not_a_number_is_the_default() {
+        let column = DataTableColumn {
+            width: Some(Points(f32::NAN)),
+            ..Default::default()
+        };
+        assert_eq!(spec_of(&column).width, DEFAULT_WIDTH);
+        let columns = Columns::new(vec![spec_of(&column)]);
+        assert!(columns.total().is_finite());
     }
 
     #[test]
@@ -2466,5 +2663,65 @@ mod tests {
         let at = Points(anchor.scroll as f32);
         let again = settle(&axis, content, 2.0, &mut anchor, at);
         assert_eq!(again, None, "once there, it stays");
+    }
+}
+
+/// A wheel's delta in points, a line being `line_height`. Shift turns a
+/// mouse's vertical notches horizontal, as scroll views take them on
+/// Windows and Linux (AppKit already reports them horizontal).
+pub(super) fn wheel_points(event: &nsh_core::WheelEvent, line_height: Points) -> Point<Points> {
+    let delta = event.delta.points(line_height);
+    if event.modifiers.shift && !event.delta.precise() && delta.x == Points::ZERO {
+        Point {
+            x: delta.y,
+            y: Points::ZERO,
+        }
+    } else {
+        delta
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use nsh_core::{WheelDelta, WheelEvent, geometry::point, keymap::Modifiers};
+
+    use super::*;
+
+    fn wheel(delta: WheelDelta, shift: bool) -> WheelEvent {
+        let at = point(Points::ZERO, Points::ZERO);
+        WheelEvent::new(
+            at,
+            at,
+            delta,
+            Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+        )
+    }
+
+    #[test]
+    fn shift_turns_mouse_notches_horizontal() {
+        let line = px(20.0);
+        let notch = WheelDelta::Lines(point(0.0, 3.0));
+        assert_eq!(
+            wheel_points(&wheel(notch, true), line),
+            point(px(60.0), Points::ZERO)
+        );
+        assert_eq!(
+            wheel_points(&wheel(notch, false), line),
+            point(Points::ZERO, px(60.0))
+        );
+        // Precise and already horizontal deltas are left as they are.
+        let precise = WheelDelta::Points(point(Points::ZERO, px(7.0)));
+        assert_eq!(
+            wheel_points(&wheel(precise, true), line),
+            point(Points::ZERO, px(7.0))
+        );
+        let sideways = WheelDelta::Lines(point(2.0, 0.0));
+        assert_eq!(
+            wheel_points(&wheel(sideways, true), line),
+            point(px(40.0), Points::ZERO)
+        );
     }
 }

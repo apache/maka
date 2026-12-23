@@ -59,6 +59,7 @@ fn modifiers(m: &nsh_core::keymap::Modifiers) -> Result<Value, PropError> {
         ("alt", boolean(m.alt)),
         ("shift", boolean(m.shift)),
         ("platform", boolean(m.cmd)),
+        ("altGraph", boolean(m.alt_graph)),
     ])
 }
 fn scalar(v: &PayloadValue) -> Result<Value, PropError> {
@@ -85,6 +86,32 @@ fn file_mime_types(uris: &[String]) -> Vec<String> {
     uris.iter()
         .map(|uri| nsh_core::platform::file_mime_type(uri).to_owned())
         .collect()
+}
+
+/// A drop destination's drag event, as nsh-js builds it: `{ value }`, with
+/// where the pointer is in it for `onDragOver` and `onDrop` (`x`, `y`,
+/// `width`, `height`). The value is a new
+/// one equal to the app's; `undefined` for a Rust one.
+pub(super) fn drag_event(
+    host: &Bindings,
+    kind: nsh_core::EventKind,
+    drag: &nsh_core::DragEvent,
+) -> Result<Value, PropError> {
+    let value = match drag.value.json() {
+        Some(json) => Value(host.json(json)?.0[0] as u32),
+        None => Value(0),
+    };
+    let mut fields = vec![("value", value)];
+    match kind {
+        nsh_core::EventKind::DragOver | nsh_core::EventKind::Drop => fields.extend([
+            ("x", number(drag.position.x.0)),
+            ("y", number(drag.position.y.0)),
+            ("width", number(drag.size.width.0)),
+            ("height", number(drag.size.height.0)),
+        ]),
+        _ => {}
+    }
+    object(fields)
 }
 
 pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, PropError> {
@@ -126,6 +153,18 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                 },
             ),
         ])?,
+        EventPayload::AuxClick(a) => {
+            let out = object([
+                ("position", point(a.position)?),
+                ("pagePosition", point(a.page_position)?),
+                ("modifiers", modifiers(&a.modifiers)?),
+                ("button", Value::string(a.button.name())?),
+            ])?;
+            if let Some(native_button) = a.button.native_button() {
+                out.set("nativeButton", &number(native_button))?;
+            }
+            out
+        }
         EventPayload::Pinch(p) => object([
             ("position", point(p.position)?),
             ("pagePosition", point(p.page_position)?),
@@ -219,6 +258,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             }
             out
         }
+        EventPayload::Drag(drag) => drag_event(host, nsh_core::EventKind::Drop, drag)?,
         EventPayload::TextDrop(drop) => object([
             ("text", Value::string(&drop.text)?),
             ("html", Value::string(&drop.html)?),
@@ -386,5 +426,6 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                 ("points", Value::array(points)?),
             ])?
         }
+        EventPayload::Binary(bytes) => Value::bytes(bytes)?,
     })
 }

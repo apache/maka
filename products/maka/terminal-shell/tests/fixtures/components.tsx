@@ -86,9 +86,9 @@ function Consent() {
         providerId: 'maka_workspace_computer',
         contractId: 'maka_workspace_computer_v1',
         serverId: 'maka_workspace_computer',
-        toolName: 'cua_repl',
-        capability: 'computer_use',
-        scope: { kind: 'capability' },
+        toolName: 'Browser',
+        capability: 'browser',
+        scope: { kind: 'browser_origin', origin: 'https://example.org' },
       },
       basis: {
         boundaryRevision: 3,
@@ -227,11 +227,8 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
       error: () => '',
       notice: () => '',
       trust: unexpected,
+      decline: unexpected,
       dismiss: unexpected,
-    },
-    computerAccess: {
-      snapshot: () => ({ entries: [] }),
-      stop: unexpected,
     },
     checklist: {
       read: unexpected,
@@ -370,6 +367,7 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
 function WorkspacePages(props: { busy: boolean }) {
   const session = (workspace: string, index: number): BrowserSession => ({
     id: `${workspace}-${index}`,
+    kind: 'agent',
     parentSessionId: null,
     title: `${workspace} conversation ${index}`,
     revision: 1,
@@ -405,7 +403,6 @@ function WorkspacePages(props: { busy: boolean }) {
     needsYouCount: () => 0,
     sessions,
     hasMore: () => page < 3,
-    waitingForRevision: () => false,
     loading,
     projects: () =>
       props.busy
@@ -422,7 +419,7 @@ function WorkspacePages(props: { busy: boolean }) {
     sessionGroups: () => [],
     sessionGroupsLoaded: () => true,
     sessionGroupsError: () => '',
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     projectError: () => '',
     setScope() {},
     setFilter() {},
@@ -544,6 +541,8 @@ function ActivityFollow() {
             timing: null,
             active: true,
             finalOutputIds: [],
+            answerOutputIds: [],
+            finalAnswerStarted: false,
             interleavedInput: false,
             worked: true,
           })}
@@ -574,11 +573,11 @@ function ActivityFollow() {
           through={() => 1}
           viewport={windowSize}
           activity={() => ({ kind: 'working', detail: '' })}
-          reveal={() => {}}
           previewImage={() => {}}
           openLink={async () => {}}
           userScroll={() => {}}
           reading={(away) => reading.set(away)}
+          resumed={() => reading.set(false)}
           settled={(end) => atEnd.set(end)}
         />
       </View>

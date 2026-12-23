@@ -27,6 +27,8 @@ import type {
   RoleWorkspace,
   SkillLibraryEntry,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
+import { watchHost } from '../../bridge';
 import { thinkingLevelLabel, tr } from '../../locale';
 import { activeHostInfo } from '../../state/hostPool';
 import { listHostModels } from '../../state/sessions';
@@ -92,7 +94,12 @@ function roleBackendLabel(role: RoleSummary): string {
   const thinking = role.backendDisplay.thinkingLevel
     ? thinkingLevelLabel(role.backendDisplay.thinkingLevel)
     : null;
-  return [role.backendDisplay.label, role.backendDisplay.sourceName, thinking]
+  return [
+    role.backendDisplay.label,
+    role.backendDisplay.hostName,
+    role.backendDisplay.sourceName,
+    thinking,
+  ]
     .filter(Boolean)
     .join(' · ');
 }
@@ -150,6 +157,26 @@ export function RolesSettingsScreen(
     if (connected === undefined || work.busy() || requested === connected) return;
     requested = connected;
     untracked(reload);
+  });
+
+  effect(() => {
+    if (props.active?.() === false) return;
+    const connected = generation();
+    if (connected === undefined) return;
+    const workspace = workspaceSelectionFromAgent(scope.workspace());
+    const stop = watchHost(
+      props.rootId,
+      connected,
+      crypto.randomUUID(),
+      'watchRoles',
+      { workspace },
+      (view: ServiceMethods['agent']['watchRoles']['output']) => {
+        if (generation() !== connected) return;
+        snapshot.set({ generation: connected, roles: view.roles });
+      },
+      () => {},
+    );
+    cleanup(stop);
   });
 
   const projectRoles = () => (snapshot()?.roles ?? []).filter((role) => role.scope === 'project');
@@ -314,6 +341,27 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     }
   };
 
+  let connectionLabels: ReadonlyMap<string, string> = new Map();
+  let latestRawModels: AgentModelChoice[] | null = null;
+  let modelRefreshSeq = 0;
+
+  const applyModels = (rawModels: AgentModelChoice[]) => {
+    latestRawModels = rawModels;
+    choices.set(labelModelChoices(rawModels, connectionLabels));
+  };
+
+  const refreshModels = async () => {
+    const seq = ++modelRefreshSeq;
+    const current = () => alive && seq === modelRefreshSeq;
+    try {
+      const rawModels = await listHostModels(props.rootId, current);
+      if (!current()) return;
+      applyModels(rawModels);
+    } catch {
+      // Retain existing model choices when a background refresh fails transiently.
+    }
+  };
+
   const load = () =>
     void work.run(async () => {
       const ws = workspaceSelectionFromAgent(props.target.workspace);
@@ -325,12 +373,14 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
               workspace: ws,
             })
           : Promise.resolve(null),
-        listHostModels(props.rootId, work.canWrite).catch(() => [] as AgentModelChoice[]),
+        listHostModels(props.rootId, work.canWrite).catch(() => null),
         loadModelCatalog(rpc),
       ]);
       if (!work.canWrite()) return;
-      const labels = modelConnectionLabels(catalog);
-      const labeled = labelModelChoices(rawModels, labels);
+      connectionLabels = modelConnectionLabels(catalog);
+      const effectiveRaw = latestRawModels ?? rawModels;
+      if (effectiveRaw) latestRawModels = effectiveRaw;
+      const labeled = effectiveRaw ? labelModelChoices(effectiveRaw, connectionLabels) : choices();
       if (props.target.slug && !detail) throw new Error(tr('Role not found.'));
       const value: RoleDraft = detail
         ? {
@@ -370,6 +420,32 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       loaded = true;
       untracked(load);
     }
+  });
+
+  effect(() => {
+    if (props.active?.() === false) return;
+    const connected = activeHostInfo(props.rootId)?.generation;
+    if (connected === undefined) return;
+    let lastRevision: string | null = null;
+    const stop = watchHost(
+      props.rootId,
+      connected,
+      crypto.randomUUID(),
+      'watchModels',
+      { query: '' },
+      (page: ServiceMethods['agent']['watchModels']['output']) => {
+        if (!alive || page.kind !== 'ready') return;
+        if (lastRevision === page.revision) return;
+        lastRevision = page.revision;
+        if (page.complete) {
+          applyModels(page.choices);
+        } else {
+          void refreshModels();
+        }
+      },
+      () => {},
+    );
+    cleanup(stop);
   });
 
   const edit = (changes: Partial<RoleDraft>) => {
@@ -510,29 +586,54 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   const currentChoice = () => {
     const backend = draft()?.backend;
     if (!backend) return undefined;
-    const key = roleBackendKey(backend);
-    const direct = choices().find((choice) => choiceBackendKey(choice) === key);
+    const key = roleBackendKey(backend, props.rootId);
+    const direct = choices().find((choice) => choiceBackendKey(choice, props.rootId) === key);
     if (direct) return direct;
+    const originalBackend = original()?.summary.backend;
     const resolved = original()?.summary.backendDisplay?.backend;
+    const backendHost =
+      backend.kind === 'model' && backend.hostRootId !== props.rootId
+        ? (backend.hostRootId ?? '')
+        : '';
+    const originalHost =
+      originalBackend?.kind === 'model' && originalBackend.hostRootId !== props.rootId
+        ? (originalBackend.hostRootId ?? '')
+        : '';
+    const resolvedHost =
+      resolved?.kind === 'model' && resolved.hostRootId !== props.rootId
+        ? (resolved.hostRootId ?? '')
+        : '';
     if (
       backend.kind === 'model' &&
+      originalBackend?.kind === 'model' &&
+      originalHost === backendHost &&
+      originalBackend.connection === backend.connection &&
       resolved?.kind === 'model' &&
+      resolvedHost === backendHost &&
       resolved.modelId === backend.modelId
     ) {
-      const resolvedKey = `model:${resolved.connectionId}:${resolved.modelId}:${resolved.serviceTier ?? ''}`;
-      return choices().find((choice) => choiceBackendKey(choice) === resolvedKey);
+      const resolvedKey = `model:${resolvedHost}:${resolved.connectionId}:${resolved.modelId}:${resolved.serviceTier ?? ''}`;
+      return choices().find((choice) => choiceBackendKey(choice, props.rootId) === resolvedKey);
     }
     return undefined;
   };
 
   const fallbackBackendLabel = () => {
+    const backend = draft()?.backend;
     const detail = original();
-    if (detail?.summary.backendDisplay) {
-      return [detail.summary.backendDisplay.label, detail.summary.backendDisplay.sourceName]
+    if (
+      detail?.summary.backendDisplay &&
+      roleBackendKey(detail.summary.backend ?? null, props.rootId) ===
+        roleBackendKey(backend ?? null, props.rootId)
+    ) {
+      return [
+        detail.summary.backendDisplay.label,
+        detail.summary.backendDisplay.hostName,
+        detail.summary.backendDisplay.sourceName,
+      ]
         .filter(Boolean)
         .join(' · ');
     }
-    const backend = draft()?.backend;
     if (!backend) return tr('Follow default');
     if (backend.kind === 'model') return `${backend.modelId} (${backend.connection})`;
     return (
@@ -655,19 +756,19 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       <InsetGroup>
         <SettingChoice
           title={tr('Model')}
-          value={roleBackendKey(draft()!.backend)}
+          value={roleBackendKey(draft()!.backend, props.rootId)}
           options={[
             { id: '', label: tr('Follow default') },
             ...(!currentChoice() && draft()!.backend
               ? [
                   {
-                    id: roleBackendKey(draft()!.backend),
+                    id: roleBackendKey(draft()!.backend, props.rootId),
                     label: fallbackBackendLabel(),
                   },
                 ]
               : []),
             ...choices().map((choice) => ({
-              id: choiceBackendKey(choice),
+              id: choiceBackendKey(choice, props.rootId),
               label: choice.label,
             })),
           ]}
@@ -678,8 +779,10 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
               edit({ backend: null });
               return;
             }
-            if (id === roleBackendKey(draft()!.backend)) return;
-            const matched = choices().find((choice) => choiceBackendKey(choice) === id);
+            if (id === roleBackendKey(draft()!.backend, props.rootId)) return;
+            const matched = choices().find(
+              (choice) => choiceBackendKey(choice, props.rootId) === id,
+            );
             if (matched) edit({ backend: roleBackendFromChoice(matched) });
           }}
         />
@@ -804,8 +907,7 @@ function RoleSkillsSheet(props: {
     <Sheet
       open
       accessibilityLabel={tr('Skills')}
-      detents={['medium', 'large']}
-      grabber
+      detents={['large']}
       closeOnSwipe
       onOpenChange={({ open }) => {
         if (!open) props.onClose();

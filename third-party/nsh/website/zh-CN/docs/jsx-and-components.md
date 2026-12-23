@@ -1,7 +1,7 @@
 ---
 title: JSX 与组件
 description: NSH 如何用 TSX 和 Rust 描述界面：元素、组件、props、children、控制流、ref 和展开，以及 JSX 编译器和 Rust 的构建方法如何生成同样的原生元素。
-order: 30
+order: 10
 group: ui
 demo: guide-components
 ---
@@ -359,7 +359,7 @@ ref 在元素创建时就被设置，早于组件返回，因此在 [effect](./r
 
 在 Rust 中，父组件调用需要的 prop 的设置方法，其余保持默认，包装组件把自己的 `Prop` 原样传下去（`card().title(props.title)`）：`Prop` 会继续跟随它被赋予的内容。
 
-在 TSX 中，用 `{...props}` 把一个 props 对象展开到元素或组件上。getter 仍然是 getter，所以展开的 props 会继续跟随它们读取的内容。要取出一部分 props 自己用、把其余的传下去，使用 `split`：
+在 TSX 中，用 `{...props}` 把一个 props 对象展开到元素或组件上。getter 仍然是 getter，所以展开的 props 会继续跟随它们读取的内容。调用了函数或读取了成员的展开，例如 `{...props()}` 或 `{...p.inner}`，在每次访问时都会重新读取，因此会像表达式 prop 一样跟随变化。要取出一部分 props 自己用、把其余的传下去，使用 `split`：
 
 ```tsx
 import { split, Text, View } from "nsh";

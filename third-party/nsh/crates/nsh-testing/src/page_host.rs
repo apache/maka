@@ -250,9 +250,14 @@ fn run(
         if next >= 0.0 && alarm.is_none_or(|at| next < at) {
             alarm = Some(next);
             let wake = wake.clone();
-            clock.at(origin + Duration::from_secs_f64(next / 1000.0), move || {
-                let _ = wake.send(());
-            });
+            let at = Duration::try_from_secs_f64(next / 1000.0)
+                .ok()
+                .and_then(|after| origin.checked_add(after));
+            if let Some(at) = at {
+                clock.at(at, move || {
+                    let _ = wake.send(());
+                });
+            }
         }
         crossbeam_channel::select! {
             recv(calls) -> call => {

@@ -17,6 +17,21 @@ them. It is not an all-in-one application platform in the manner of Electron. Sm
 start-up are part of its design, and every feature added to NSH costs all of them for every app, including the
 apps that never use it.
 
+### Principles
+
+- **NSH has its own direction.** Its design does not follow Electron, React Native, Flutter or other
+  frameworks. "Framework X has it" is not a reason to add a feature or match an API; a proposal stands on what
+  NSH apps need.
+- **Lightweight and minimal.** NSH keeps only what a cross-platform GUI framework must have. A feature that is
+  not essential stays out of NSH, even when it is useful.
+- **Grow nshm, not NSH.** Complex extensions are written in Rust as nshm. When an extension is hard to build,
+  the fix is to improve nshm and the extension points it uses, so apps can build it themselves, rather than to
+  move the feature into NSH.
+- **Single-platform features face a higher bar.** A feature that works on only one platform (iOS only, macOS
+  only and so on) is reviewed with extra care. It must close a real gap that apps cannot fill with an nshm, and
+  the PR must explain how other platforms behave. NSH does not become a framework that accepts every feature;
+  platform-only capabilities normally belong in an nshm.
+
 Apps extend NSH in Rust. An app's own crate can export Rust components, modules and classes to its TSX, register
 native components, and call any platform API directly ([Building with Rust](website/docs/rust.md),
 [Native components](website/docs/native-components.md), [Platform extensions](website/docs/platform-extensions.md)).
@@ -100,6 +115,11 @@ checklist are in [docs/dev/gpui.md](docs/dev/gpui.md#scope).
 
 ### What NSH does not accept
 
+NSH accepts changes that implement cross-platform GUI only. Anything else, however useful, starts as an nshm: an
+nshm can call any Rust crate and any platform API, so it can implement every non-GUI feature an app needs, and NSH
+does not need to change for it. Open an NSH issue only when an nshm cannot do the job because the core, layout,
+rendering or a platform backend has to change.
+
 A quick test: NSH helps apps draw, lay out, animate, take input and get delivered. If a feature is not about the
 GUI, or is about what an app does for its users (signs them in, takes payments, speaks text, tracks uploads), it belongs in the app or in an
 nshm, however many apps would use it.
@@ -112,7 +132,9 @@ These are not accepted in NSH. Most of them make a good nshm:
   responsibility. Apps choose their own solution for these, using a crate or platform API directly from their Rust
   code. NSH does not ship them and its maintainers do not build them as nshm either.
 - **App and business features.** Sign-in flows and OAuth 2, accounts, payments, analytics, clients for push or
-  cloud services, text-to-speech, upload progress and similar. A popular protocol or service is still an app
+  cloud services, text-to-speech, upload progress and similar.
+- **System integration outside the app's windows.** Launch at login, autostart, file associations, default-app
+  registration, system services and similar settings of the operating system. Build them in an nshm. A popular protocol or service is still an app
   feature: OAuth 2 is everywhere, and it is still an nshm, not part of a UI framework.
 - **Linking a third-party framework or SDK into NSH**, above all one that exists on a single platform (a
   macOS-only framework, for example). NSH would carry its size, licence and release schedule for every app. Call it
@@ -126,6 +148,9 @@ These are not accepted in NSH. Most of them make a good nshm:
   multi-line input does what a native text field does there; NSH does not give it a meaning of its own.
 - **A second, system-styled version of a shared control**, or a React Native compatibility wrapper or alias. See
   [Component design standards](#component-design-standards) and [NSH and React Native](#nsh-and-react-native).
+- **Compatibility layers for the React or Node.js ecosystems.** NSH uses TSX syntax only. APIs or semantics added
+  so that React components, React libraries or Node.js packages run unchanged are declined. See
+  [NSH and the JavaScript ecosystem](#nsh-and-the-javascript-ecosystem).
 
 App features and third-party frameworks stay out of NSH, whatever the design. For the platform API wrappers and
 partial-platform features, only a complete design that meets all four points of the new-feature list above changes
@@ -185,6 +210,11 @@ NSH's public API follows [GPUI Kit](https://gpui-kit.com)'s coding guides: an AP
 by how a feature works today. [docs/dev/api-naming.md](docs/dev/api-naming.md) records each name and why it was
 chosen; these rules apply when adding one.
 
+- **The shape comes first.** Before the name, check the shape ([the list](docs/dev/api-naming.md#the-shape-comes-first)):
+  could existing API do it; does it extend what exists (a field on an existing event before a new event, prop or
+  type); does it add at most one new name, with no mode enum for a one-bit behavior; does it use the words its
+  sibling components use and solve the problem the way they do; does one sentence describe it; which two or three
+  mature projects did the same. Matching the shape suggested in an issue does not settle this; the review judges it.
 - **Short, accurate, neutral names.** Name an API by what it does in one plain word where one exists, never by a
   phrase describing the feature or its mechanism: such a name ties the API to today's implementation and is longer
   to read and write. Reuse the project's word for the same concept before borrowing the web's: a ref's method that
@@ -220,6 +250,30 @@ accepted.
 The runtime (`nsh`, `nsh/<module>`) provides primitives and capabilities, and `nsh/base` the unstyled foundation of
 an app's UI (navigation, safe areas, system dialogs, the keyboard, the status bar); the look of an app is the app's
 own, drawn from those primitives or with Rust components in the app's crate. See "Where new things go" in [docs/dev/js-modules.md](docs/dev/js-modules.md).
+
+## NSH and the JavaScript ecosystem
+
+NSH uses TSX as a syntax for describing UI. It is not React, and it does not aim to be compatible with React or
+Node.js. This was a deliberate choice from the first design: NSH has its own reactive model, its own runtime
+and its own layout and event semantics, and it stays independent of the JavaScript ecosystem's conventions.
+
+So NSH does not add an API, a global or a behavior whose purpose is to let existing React components, React
+libraries or Node.js packages run unchanged. Examples are synchronous DOM-style layout reads (such as
+`getBoundingClientRect` or `offsetWidth` called in the middle of an event), React-specific hooks or lifecycle
+semantics, Node.js built-in modules, and browser or DOM globals added only for library compatibility. Each one
+looks small, but every one of them invites the next, and the framework would slowly turn into a compatibility
+layer for another ecosystem. Pull requests of this kind are declined, even when they are well implemented.
+
+Write the feature with NSH's own APIs (for layout, `onLayout`, `await ref.measure()` and Overlay anchors), or
+port the library to them. A capability NSH genuinely lacks is judged on its own merits under
+[API design](#api-design), not by whether a JavaScript library expects it.
+
+NSH's standard library (`buffer`, `fs/promises`, `path`, `process` and the other
+[standard modules](https://nsh.dev/modules/standard-modules)) gives the TSX layer basic capabilities on top of
+JavaScript. Some of its names and shapes follow Node.js because they are familiar, but it is not Node.js
+compatibility: it covers what apps need, not what Node packages expect, and a gap between it and Node.js is not a
+reason to add an API. Plain JavaScript packages from npm can still be bundled when they only use what NSH
+provides; NSH adds nothing to make the others work.
 
 ## AI-Assisted Contributions
 

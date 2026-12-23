@@ -1,0 +1,63 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one
+  or more contributor license agreements.  See the NOTICE file
+  distributed with this work for additional information
+  regarding copyright ownership.  The ASF licenses this file
+  to you under the Apache License, Version 2.0 (the
+  "License"); you may not use this file except in compliance
+  with the License.  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing,
+  software distributed under the License is distributed on an
+  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+  KIND, either express or implied.  See the License for the
+  specific language governing permissions and limitations
+  under the License.
+-->
+
+# iOS conversations
+
+Follow the iOS section of the repository design specification. Keep the transcript
+readable while addressing people, revisiting a turn or changing a Room. Keep the
+floating context switcher above the transcript and reserve its measured height for
+jumps. Room pins take a separate lane below it, never an overlay. Use the
+shell's SF type scale, 16 pt page inset, inset groups, opaque message actions and
+44 pt minimum touch targets. Pair sender colors with names and role labels.
+
+The conversation controller owns Host state and the per-conversation draft. The page
+owns list navigation and sheet presentation. A held press and a visible menu offer
+the same message commands. Keep the system back gesture free; picking a mention
+replaces the range at the caret without submitting. Use system keyboard activation
+and dismissal, and return to the composer for replies.
+
+Keep the Room’s New messages line with the first incoming row of the visit, not
+with the live read cursor. Opening uses native list positioning with context above
+the row, without animation. A drag, a specific jump or a return to latest wins.
+Read position is shared with other clients of the same Host identity. This visit is
+read-only: native visibility alone cannot prove a row behind a system menu was read.
+A watch replay, app activation or list layout must not clear desktop unread state.
+
+## Motion inventory
+
+| Change | Motion and Reduce Motion |
+| --- | --- |
+| Tabs and running chats | UIKit owns selection, scroll minimization, push and interactive pop, including cancellation. Keep the accessory mounted while navigating. Let system motion preferences govern these transitions. |
+| Running chat actions | A single chat opens directly. For multiple chats, the body opens a native, expandable sheet from the pill; the trailing button opens the first chat. Use native dismissal or Close, with system reduced motion. Press feedback without a glass overlay; update the status, count and rows in place. |
+| New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
+| Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
+| Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
+| Swipe to reply | A left pan moves the message and reveals local time at the touch height, even when quoting is unavailable. For eligible replies, reveal the arrow near 80 pt and tick once at that mark. Scale the arrow with the drag unless Reduce Motion is on. Release past that mark to quote or reply; retreat or cancel to dismiss. Spring home, or reset immediately under Reduce Motion. |
+| Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
+| Chat search | Replace the context pill in place, focus the field and use native keyboard dismissal. Keep one row visible above the keyboard by hiding the dock in place when needed. Update the count and row outline without animation. Scroll to a selected result natively, instantly under Reduce Motion; keep the reading position as history arrives. |
+| Roster activity, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
+| Outgoing messages | A neutral pending bubble rises into the composer dock using the normal entrance. On a matching confirmed history row, shared bounds move and crossfade to the transcript in 340 ms; if either end is offscreen, reveal the row in place. Failure and uncertain states stay in the dock, with a native menu on the warning. Under Reduce Motion both transitions are immediate. |
+| Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
+| Quote return and latest controls | Shift the return button toward the unbadged arrow with the normal ease-out timing; place it immediately under Reduce Motion. Reserve a separate row below the floating computer preview. |
+| Code blocks | Present the reader full screen with a fade, immediately under Reduce Motion. Keep wrap, line numbers and copy feedback in place; the editor owns scrolling. |
+| Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. UIKit owns Quick Look and Markup transitions. Update the draft strip in place. |
+| Inline requests | Preserve the focused request across reorder. On replacement, keep actions disabled through handoff, including under Reduce Motion. Update the position and result in place; never animate a decision into the next button. |
+| Selection and receipts | Tick only a changed user selection or settled page, never frame updates, sheet motion or scroll offsets. Acknowledge a current send once. Feedback is optional and independent of Reduce Motion. |
+| Chat selection | Replace the tab bar and running accessory with the selection toolbar above the safe area or keyboard, even before the first check. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |
+| Notification categories and authorization | Native switches, system prompt and Settings transition follow iOS motion preferences. Keep rows fixed during saves; show the Settings action in place on denial. |

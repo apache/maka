@@ -80,6 +80,17 @@ pub(crate) fn value(text: &str, key: &str) -> Option<String> {
     found.map(unescape)
 }
 
+/// Boolean value `key` of the entry's `[Desktop Entry]` group, as GLib's key
+/// files read it (the desktop's reader): `true` or `1`, `false` or `0`;
+/// `None` when the key is missing or holds neither.
+pub(crate) fn boolean(text: &str, key: &str) -> Option<bool> {
+    match value(text, key)?.as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// A string value as the Desktop Entry specification writes it: a
 /// backslash escaped, a line break as `\n` or `\r` (it would end the
 /// line), and a space or tab at either end, which readers trim, as `\s` or
@@ -124,10 +135,19 @@ pub(crate) fn unescape(value: &str) -> String {
     out
 }
 
-/// One argument of `Exec`: quoted, `"`, `` ` ``, `$` and `\` escaped inside
-/// the quotes, `%` doubled (a field code otherwise), then escaped as every
-/// string value is (so a backslash is four).
+/// One argument of `Exec`: as it is when it has no reserved character (some
+/// launchers, xdg-open's generic one among them, run the first word as
+/// written, quotes included), else quoted, `"`, `` ` ``, `$` and `\` escaped
+/// inside the quotes, `%` doubled (a field code otherwise), then escaped as
+/// every string value is (so a backslash is four).
 pub(crate) fn exec_arg(arg: &str) -> String {
+    const RESERVED: &[char] = &[
+        ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
+        '(', ')', '`', '%', '=',
+    ];
+    if !arg.is_empty() && !arg.contains(RESERVED) {
+        return arg.to_owned();
+    }
     let mut quoted = String::from("\"");
     for c in arg.chars() {
         match c {

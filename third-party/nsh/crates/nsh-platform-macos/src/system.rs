@@ -36,6 +36,9 @@
 //! - right to left: the user's first preferred language;
 //! - reduce motion and VoiceOver: `NSWorkspace`'s accessibility settings,
 //!   live;
+//! - the accent color (`accentColor()`): `NSColor.controlAccentColor` drawn
+//!   in the light and the dark appearance, live
+//!   (`NSSystemColorsDidChangeNotification`);
 //! - whether the app is in use (`lifecycle()`): `background` while none of
 //!   it shows (hidden, or `NSApplication.occlusionState` without
 //!   `visible`: its windows minimized or covered), `active` while it is the
@@ -83,15 +86,16 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use block2::RcBlock;
+use block2::{RcBlock, StackBlock};
 use dispatch2::{
     _dispatch_source_type_memorypressure, DispatchObject, DispatchQoS, DispatchQueue,
     DispatchRetained, DispatchSource, GlobalQueueIdentifier, dispatch_function_t,
     dispatch_source_memorypressure_flags_t,
 };
 use nsh_core::{
-    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    ROOT_ID, geometry::px, platform::clipboard,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, Haptic,
+    HapticNotification, Hsla, NodeId, PayloadValue, ROOT_ID, Rgba, element::AdaptiveColor,
+    geometry::px, platform::clipboard,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
@@ -104,16 +108,19 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibilityPriorityLevel, NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationDidBecomeActiveNotification, NSApplicationDidChangeOcclusionStateNotification,
+    NSAppearanceCustomization, NSAppearanceName, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSApplication, NSApplicationDidBecomeActiveNotification,
+    NSApplicationDidChangeOcclusionStateNotification,
     NSApplicationDidChangeScreenParametersNotification, NSApplicationDidHideNotification,
     NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification,
     NSApplicationOcclusionState, NSAttributedStringAppKitDocumentFormats,
-    NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep,
-    NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
-    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
-    NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSView, NSWorkspace,
+    NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep, NSColor,
+    NSColorSpace, NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
+    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSHapticFeedbackManager,
+    NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
+    NSModalPanelRunLoopMode, NSModalResponse, NSModalResponseAbort, NSPasteboard,
+    NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
+    NSScreen, NSSystemColorsDidChangeNotification, NSTextField, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
@@ -216,6 +223,9 @@ struct System {
     /// `NSSystemTimeZoneDidChangeNotification` so appearance, window, and
     /// lifecycle updates do not re-query Foundation/ICU.
     locale_cache: Option<(Locale, LocaleSettings, bool)>,
+    /// The accent color's shades, read once until
+    /// `NSSystemColorsDidChangeNotification` clears them.
+    accent_cache: Option<Option<AdaptiveColor>>,
 }
 
 thread_local! {
@@ -266,11 +276,27 @@ pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
             .any(|w| w.as_ptr() == Rc::as_ptr(surface))
     });
     if watched {
+        if appearance(surface) == nsh_core::platform::Appearance::System {
+            crate::popup::set_appearance(surface, None);
+        }
         update(surface);
     }
 }
 
-/// The color scheme: the app's appearance, else the root view's.
+/// The appearance AppKit is given for the surface: the app's own
+/// (`nsh.json`, `setColorScheme`), else the embedding app's
+/// ([`crate::AppView::set_appearance`]), else `System`: the host window's.
+pub(crate) fn appearance(surface: &Surface) -> nsh_core::platform::Appearance {
+    use nsh_core::platform::Appearance;
+    match (surface.appearance.get(), surface.host_dark.get()) {
+        (Appearance::System, Some(true)) => Appearance::Dark,
+        (Appearance::System, Some(false)) => Appearance::Light,
+        (appearance, _) => appearance,
+    }
+}
+
+/// The color scheme: the app's appearance, else the embedding app's, else
+/// the root view's.
 pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
     let system = if surface
         .root
@@ -284,7 +310,7 @@ pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
     } else {
         ColorScheme::Light
     };
-    surface.appearance.get().resolve(system)
+    appearance(surface).resolve(system)
 }
 
 /// Starts following the system's settings.
@@ -312,6 +338,10 @@ fn install(mtm: MainThreadMarker) {
         SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
         system_changed();
     });
+    let colors_changed = RcBlock::new(|_: NonNull<NSNotification>| {
+        SYSTEM.with(|s| s.borrow_mut().accent_cache = None);
+        system_changed();
+    });
     // SAFETY: immutable constants; the block is called on the main queue,
     // and the observers are kept (and never removed) while the thread runs.
     let observers = unsafe {
@@ -334,6 +364,13 @@ fn install(mtm: MainThreadMarker) {
                     Some(&queue),
                     &block,
                 ),
+            // The user chose another accent color (`accentColor()`).
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(NSSystemColorsDidChangeNotification),
+                None,
+                Some(&queue),
+                &colors_changed,
+            ),
             NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                 Some(NSCurrentLocaleDidChangeNotification),
                 None,
@@ -395,7 +432,8 @@ fn install(mtm: MainThreadMarker) {
     let screens = RcBlock::new(|_: NonNull<NSNotification>| screens_changed());
     // Another app came in front (or this one hid): the keys held are no
     // longer held, and their releases may never come. No release is made
-    // up for them.
+    // up for them. Retained pointer ownership and hover also end so later
+    // commits do not repick stale coordinates while another app is in front.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
         let far = nsh_core::geometry::point(
             nsh_core::geometry::Points(-1.0e6),
@@ -404,6 +442,7 @@ fn install(mtm: MainThreadMarker) {
         for surface in surfaces() {
             surface.control(|c| c.press_beyond_root(far));
             crate::keyboard::deactivated(&surface);
+            crate::input::app_deactivated(&surface);
         }
     });
     // SAFETY: as above.
@@ -470,6 +509,9 @@ fn system_changed() {
 /// state: tells every surface, and trims idle caches once every live surface
 /// is in the background.
 fn lifecycle_changed() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        crate::window::activity_changed(mtm);
+    }
     let surfaces = surfaces();
     let mut background = !surfaces.is_empty();
     for surface in &surfaces {
@@ -513,20 +555,28 @@ fn trim_background(background: bool) {
 }
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
-/// occluded: unleased decoded images (L4) and idle text-raster surfaces.
+/// occluded: unleased decoded images (L4), idle text-raster surfaces,
+/// cached canvas shadows and the bitmaps shader pictures are drawn into.
 fn trim_background_caches() {
-    nsh_core::image::budget().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
+    for surface in surfaces() {
+        crate::shader::trim(&surface.shaders);
+    }
+    // Last, so the memory it hands back (`Budget::clear`) includes what the
+    // trims above freed (as on iOS, #5117).
+    nsh_core::image::budget().clear();
 }
 
 /// Releases rebuildable caches under OS memory pressure
 /// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
-/// (L4), encoded image bytes and cached failures (L3), and idle text-raster
-/// surfaces.
+/// (L4), encoded image bytes and cached failures (L3), idle text-raster
+/// surfaces and cached canvas shadows.
 fn trim_on_memory_pressure() {
-    nsh_core::image::budget().clear();
     nsh_core::image::loader::loader().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
+    nsh_core::image::budget().clear();
 }
 
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).
@@ -564,6 +614,13 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface);
 }
 
+/// The embedding app set its appearance ([`crate::AppView::set_appearance`]):
+/// AppKit's views and the environment follow, unless the app set its own.
+pub(crate) fn host_appearance_changed(surface: &Surface) {
+    apply_appearance(surface);
+    update(surface);
+}
+
 /// `nsh test --target macos` started driving the surface: its lifecycle
 /// no longer follows a locked screen (`lifecycle`).
 #[cfg(feature = "dev")]
@@ -583,6 +640,40 @@ fn cached_locale() -> (Locale, LocaleSettings, bool) {
     cached
 }
 
+/// The user's accent color, in the shade AppKit draws it in the light and
+/// in the dark appearance (cached until the system's colors change).
+fn accent_color() -> Option<AdaptiveColor> {
+    if let Some(cached) = SYSTEM.with(|s| s.borrow().accent_cache) {
+        return cached;
+    }
+    let accent = NSColor::controlAccentColor();
+    let shade = |name: &NSAppearanceName| -> Option<Hsla> {
+        let appearance = NSAppearance::appearanceNamed(name)?;
+        let shade = Cell::new(None);
+        // A dynamic color resolves in the current drawing appearance.
+        appearance.performAsCurrentDrawingAppearance(&StackBlock::new(|| {
+            shade.set(
+                accent
+                    .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                    .map(|c| Rgba {
+                        r: c.redComponent() as f32,
+                        g: c.greenComponent() as f32,
+                        b: c.blueComponent() as f32,
+                        a: 1.0,
+                    }),
+            );
+        }));
+        shade.get().map(Hsla::from)
+    };
+    // SAFETY: immutable AppKit constants.
+    let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let accent = shade(light)
+        .zip(shade(dark))
+        .map(|(light, dark)| AdaptiveColor::new(light, dark));
+    SYSTEM.with(|s| s.borrow_mut().accent_cache = Some(accent));
+    accent
+}
+
 /// Writes the system's settings and the surface's own values into its
 /// environment, returning the resulting [`Lifecycle`].
 fn update(surface: &Surface) -> Lifecycle {
@@ -590,6 +681,7 @@ fn update(surface: &Surface) -> Lifecycle {
     let mut env: Environment = surface.environment.get();
     let (locale, settings, rtl) = cached_locale();
     env.color_scheme = color_scheme(surface);
+    env.accent_color = accent_color();
     env.locale = locale;
     env.locale_settings = settings;
     env.font_scale = 1.0;
@@ -609,6 +701,8 @@ fn update(surface: &Surface) -> Lifecycle {
         env.window_state = crate::window_state::read(surface);
     }
     env.network = nsh_platform_apple::network::network(surface.mtm);
+    // Chinese and Japanese words for double clicks (once per process).
+    nsh_platform_apple::words::install();
     surface.set_environment(env);
     if env.lifecycle != Lifecycle::Background {
         TRIMMED.with(|t| t.set(false));
@@ -726,7 +820,7 @@ fn follow_background(surface: &Surface) {
         surface.background.set(None);
         return;
     };
-    if surface.main_window.transparent() {
+    if surface.main_window.shows_through() {
         return;
     }
     crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
@@ -743,6 +837,12 @@ fn pixel_ratio(surface: &Surface) -> f32 {
         None => NSScreen::mainScreen(surface.mtm).map_or(2.0, |s| s.backingScaleFactor()),
     };
     scale as f32
+}
+
+/// The host's current locale and regional preferences.
+pub fn system_locale_settings() -> (Locale, LocaleSettings) {
+    let locale = current_locale();
+    (locale, locale_settings(locale))
 }
 
 /// The user's region format (`NSLocale.currentLocale`), `Intl`'s default.
@@ -763,8 +863,8 @@ fn preferred_languages(locale: Locale) -> Languages {
 
 /// The user's locale settings (`localeSettings()`): the preferred languages
 /// (`locale` alone when the list names none), the time zone, and System
-/// Settings' time format, first day of the week, measurement system and
-/// temperature unit, over the region's.
+/// Settings' time format, short date format, first day of the week,
+/// measurement system and temperature unit, over the region's.
 fn locale_settings(user_locale: Locale) -> LocaleSettings {
     let locale = NSLocale::currentLocale();
     let mut preferences = LocaleSettings::parse(&locale.localeIdentifier().to_string());
@@ -782,6 +882,9 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
         && !preferences.hour_cycle.twelve_hour()
     {
         preferences.hour_cycle = HourCycle::H12;
+    }
+    if let Some(pattern) = nsh_platform_apple::locale::short_date_pattern(&locale) {
+        preferences.short_date_pattern = pattern;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
@@ -923,6 +1026,9 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::Notification(command) => {
             surface.control(|c| crate::notifications::command(c, command))
         }
+        Command::MediaSession(command) => {
+            surface.control(|c| crate::media_session::command(&surface.media_session, c, command))
+        }
         Command::FileRequest { id, request } => {
             crate::file_requests::request(surface, *id, request)
         }
@@ -937,6 +1043,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 ]),
             );
         }
+        Command::Haptic(haptic) => perform_haptic(*haptic),
         Command::Back => crate::navigation::default_back(surface),
         Command::ExitApp if surface.terminal.get() => surface.terminal_quit.set(true),
         Command::ExitApp => {
@@ -964,6 +1071,20 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
+}
+
+/// Plays `haptic` on the trackpad. A selection is the alignment tick, a
+/// level change marks a success, and every other haptic is the generic
+/// tap. The system plays nothing without a Force Touch trackpad under the
+/// user's finger, nor when "Force Click and haptic feedback" is off.
+fn perform_haptic(haptic: Haptic) {
+    let pattern = match haptic {
+        Haptic::Selection => NSHapticFeedbackPattern::Alignment,
+        Haptic::Notification(HapticNotification::Success) => NSHapticFeedbackPattern::LevelChange,
+        _ => NSHapticFeedbackPattern::Generic,
+    };
+    NSHapticFeedbackManager::defaultPerformer()
+        .performFeedbackPattern_performanceTime(pattern, NSHapticFeedbackPerformanceTime::Now);
 }
 
 /// A batch was applied.
@@ -1044,15 +1165,17 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 }
 
 /// Gives AppKit the surface's appearance: its root view (the AppKit views
-/// it hosts, the dialogs, which take the root's), the app's own windows
-/// and, in the standalone runner, the application. The application's is
-/// what AppKit draws the UI it owns in (the dimming behind a sheet, a
-/// window it opens itself); an embedded `AppView` leaves its host app's
-/// alone. `System` clears them all: they follow the system's again.
+/// it hosts, the dialogs, which take the root's), the app's own windows,
+/// open popup panels and, in the standalone runner, the application. The
+/// application's is what AppKit draws the UI it owns in (the dimming behind
+/// a sheet, a window it opens itself); an embedded `AppView` leaves its host
+/// app's alone. `System` clears them all: they follow the host window's or
+/// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
-    let appearance = ns_appearance(surface.appearance.get());
+    let appearance = ns_appearance(appearance(surface));
     surface.root.ns().setAppearance(appearance.as_deref());
     crate::window::set_appearance(surface, appearance.as_deref());
+    crate::popup::set_appearance(surface, appearance.as_deref());
     if surface.standalone.get() {
         NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
     }

@@ -17,10 +17,11 @@
  * under the License.
  */
 
-import { cleanup, inputAction, signal, Text, View, Image } from 'nsh';
+import { cleanup, inputAction, platform, signal, Text, View, Image } from 'nsh';
 import type { ViewRef } from 'nsh';
 import type { TextViewImage } from 'nsh/base';
 import { useHost, type Host } from './host';
+import { diskFileActions, type FileActions } from './fileActions';
 import { ImageViewer } from './ImageViewer';
 import { createText, errorText, UiError } from './text';
 import { tr } from './locale';
@@ -45,7 +46,7 @@ export function MarkdownImageView(props: {
   const host = useHost();
   const target = props.image().src;
   const sessionId = props.sessionId;
-  const source = signal<{ uri: string } | null>(null);
+  const source = signal<{ uri: string; actions?: FileActions } | null>(null);
   const dimensions = signal<{ width: number; height: number } | null>(null);
   const error = createText();
   const viewing = signal(false);
@@ -92,7 +93,10 @@ export function MarkdownImageView(props: {
             'This file changed while it was being read. Refresh to capture it again.',
           );
         if (captured.kind !== 'image') throw new UiError('This file is not a supported image.');
-        source.set({ uri: captured.uri });
+        source.set({
+          uri: captured.uri,
+          actions: diskFileActions(host, platform.idiom, sessionId, selected.path),
+        });
       } finally {
         await close(request);
       }
@@ -109,7 +113,7 @@ export function MarkdownImageView(props: {
   const width = () => dimensions()?.width;
   const aspectRatio = () => {
     const size = dimensions();
-    return size ? size.width / size.height : undefined;
+    return size && size.width > 0 && size.height > 0 ? size.width / size.height : undefined;
   };
   const activate = (selected: { sessionId: string; target: string }) => {
     if (!owns() || selected.sessionId !== sessionId || selected.target !== target) return;
@@ -184,7 +188,12 @@ export function MarkdownImageView(props: {
           })}
           disabled={!error() && !dimensions()}
           onPress={inputAction(activate, { sessionId, target })}
-          style={{ padding: 0, alignItems: 'flex-start', backgroundColor: 'transparent' }}
+          style={{
+            padding: 0,
+            maxWidth: '100%',
+            alignItems: 'flex-start',
+            backgroundColor: 'transparent',
+          }}
           focusStyle={quietFocusStyle()}
         >
           {content()}
@@ -192,7 +201,7 @@ export function MarkdownImageView(props: {
       </If>
       <If when={viewing() && source() && dimensions()}>
         <ImageViewer
-          images={[{ uri: source()!.uri, ...dimensions()!, title: name() }]}
+          images={[{ ...source()!, ...dimensions()!, title: name() }]}
           close={() => {
             viewing.set(false);
             if (owns()) button?.focus();

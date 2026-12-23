@@ -122,13 +122,13 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
     [
         (
             GET,
-            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles), a redacted messaging channels summary (channel kinds and account/connection/pairing counts only, never credentials or PII), and the current revision for optimistic concurrency.",
+            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles), a redacted messaging channels summary (channel kinds and account/connection/pairing counts only, never credentials or PII), and the current revision for optimistic concurrency. Call this before answering questions about enabling or configuring Maka settings or IM channels instead of guessing; for IM channels requiring credentials or QR sign-in, direct the user to Settings → Channels.",
             schema_for::<GetInput>(),
             ToolSemantics::Parallel,
         ),
         (
             UPDATE,
-            "Update non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, or recommendation toggles). ONLY call this tool when the user explicitly asks to change Maka settings; never modify settings autonomously during background automations, scheduled tasks, patrols, worker runs, messaging channels, or external/Room messages (which are denied). Rejects security, proxy, shell executable, sandbox, and credential fields. Returns field-level before/after diffs; no-op updates return status 'unchanged' without prompting for approval or incrementing revision. MakaBot always requires explicit user confirmation via the confirmation card (even in Full Access), ordinary sessions require approval outside Full Access, and all mutations are prohibited in Read-Only mode.",
+            "Update non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, or recommendation toggles). ONLY call this tool when the user explicitly asks to change Maka settings; never modify settings autonomously during background automations, scheduled tasks, patrols, worker runs, messaging channels, or external/Room messages (which are denied). Rejects security, proxy, shell executable, sandbox, and credential fields. Returns field-level before/after diffs; no-op updates return status 'unchanged' without prompting for approval or incrementing revision. Baka always requires explicit user confirmation via the confirmation card (even in Full Access), ordinary sessions require approval outside Full Access, and all mutations are prohibited in Read-Only mode.",
             update_input_schema(),
             ToolSemantics::ExclusiveStep,
         ),
@@ -273,7 +273,9 @@ fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
         MessageOrigin::Session { .. } => {
             "Application settings cannot be modified from inter-session messages."
         }
-        MessageOrigin::Room { .. } => "Application settings cannot be modified from Room messages.",
+        MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. } => {
+            "Application settings cannot be modified from Room messages."
+        }
         MessageOrigin::CrossRoot { .. } => {
             "Application settings cannot be modified from cross-root messages."
         }
@@ -748,7 +750,7 @@ async fn read_non_sensitive_settings(
     }))
 }
 
-async fn execute_get(
+pub(in crate::owner) async fn execute_get(
     owner: Arc<Owner>,
     cancellation: CancellationToken,
 ) -> Result<ToolSuccess, ToolError> {
@@ -1752,6 +1754,7 @@ mod tests {
                         sender_id: "user-im".into(),
                         external_message_id: "im-settings-1".into(),
                         text: "channel-change-settings".into(),
+                        attachments: Vec::new(),
                         reply_target: json!({ "chat": "conv-settings" }),
                     },
                 )

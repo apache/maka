@@ -1,8 +1,8 @@
 ---
 title: 滚动
 description: TSX 和 Rust 中的滚动视图：分页与吸附、缩放、下拉刷新、滚动事件、用 scrollValue 实现滚动联动效果、滚动视图中的键盘，以及从代码滚动。
-order: 39
-group: ui
+order: 20
+group: interaction
 demo: guide-scrolling
 ---
 
@@ -15,6 +15,8 @@ demo: guide-scrolling
 ## 滚动视图
 
 滚动视图本身是视口，它的子元素是内容。视口需要父元素给出尺寸（通常是 `flex: 1`、`.flex_1()`）；内容按视口的宽度（纵向）或高度（横向）排版，长度按需延伸。
+
+在原生桌面应用中，Home 和 End 可移至纵向文档的开头或末尾。目标距离超过三个视口高度时会直接跳转。距离较近且系统允许动态效果时，视图会平滑滚动。
 
 ```tsx tabs
 import { mount, Scroll, Text, View } from "nsh";
@@ -111,6 +113,7 @@ scroll().horizontal().scrollbar(false).child(
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | 显示滚动条。 |
 | `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 内容四周可以滚动进入的留白。 |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动指示条与视图各边保持的距离。 |
+| `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | 在还有更多内容的边缘，让内容在这段距离内渐隐（`start`：上或左，`end`：下或右）；滚动指示条不受影响。 |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | 初始位置。 |
 | `decelerationRate` | `.deceleration(rate)` | `"normal" \| "fast" \| number` | 平台默认 | 惯性滑动减速的快慢：`"normal"`、`"fast"`，或每毫秒保留的速度比例（`0.998` 为 normal，`0.99` 为 fast；`0` 表示平台默认）。 |
 
@@ -644,7 +647,7 @@ Rust 中在浮着的视图上调用 `.scroll_edge_element(Some(list), ScrollEdge
 
 ## 嵌套滚动视图
 
-纵向滚动视图里放横向滚动视图会如预期工作：各自接管自己方向上的拖动。同方向的两个滚动视图也可以嵌套（内层先滚动）。需要独占手指的响应者，比如滚动视图里的绘图画布，会阻止外层滚动视图接管触摸：Rust 中用 `.keep_touches(true)`，TSX 中在 `onResponderGrant` 中返回 `true`；见[触摸与手势](./touch-and-gestures.md#手势响应者系统)。
+纵向滚动视图里放横向滚动视图会如预期工作：各自接管自己方向上的拖动。同方向的两个滚动视图也可以嵌套：内层先滚动，在触屏上（iOS 和 Android）拖到内层边缘后，这次拖动会接着带动外层。比如横向分页里某一页的宽表格，一次滑动先滚完它的列，再翻到下一页。桌面端和 Web 上，一次滚动手势始终停留在开始时的那个视图上，与系统行为一致。需要独占手指的响应者，比如滚动视图里的绘图画布，会阻止外层滚动视图接管触摸：Rust 中用 `.keep_touches(true)`，TSX 中在 `onResponderGrant` 中返回 `true`；见[触摸与手势](./touch-and-gestures.md#手势响应者系统)。
 
 ## 相关内容
 

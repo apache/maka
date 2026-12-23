@@ -22,11 +22,16 @@ import {
   batch,
   cleanup,
   computed,
+  createAnimatedValue,
+  Easing,
   effect,
   Image,
   keymap,
+  LayoutAnimation,
+  lifecycle,
   host as shell,
   platform,
+  reduceMotion,
   Scroll,
   signal,
   Storage,
@@ -46,6 +51,7 @@ import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
+import { useLocalDayClock } from './localDayClock';
 import { rememberInput, historyAtSelection, shouldRememberQuery } from './quick-input-history';
 import {
   clearUnavailableQuickToolSurfaces,
@@ -65,6 +71,7 @@ import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/work
 import {
   quickPanelView,
   quickToolView,
+  type QuickBotDraftInput,
   type QuickFallback,
   type QuickIcon,
   type QuickInlineScope,
@@ -76,7 +83,10 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
-import { loadDraft, saveDraft } from './host';
+import { loadDraft, saveDraft, type Output } from './host';
+import { createNavigationGuard, stageBotDraft } from './quick-bot-draft';
+import { roomResult } from './roomMessage';
+import { getToastStore } from './toastStore';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import {
   MakaMark,
@@ -115,10 +125,13 @@ import {
 } from './QuickTools';
 import {
   createFrontmostTracker,
+  entryRecommendedAt,
+  entryTrailing,
   hasLegacyLibraryItemUsage,
   homeRecommendations,
   LEGACY_LIBRARY_ITEMS_KEY,
   selectedRowIndex,
+  selectionAfterAction,
   type RowSelection,
   isFrequent,
   migrateUsage,
@@ -131,10 +144,13 @@ import {
   type UsageContext,
 } from './quick-results';
 import { errorText, renderText } from './text';
+import { shouldSuppressTrayLauncherReopen } from './trayMenuCore';
+import type { TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
   Button,
   bodyTextStyle,
   C,
+  dropdownMotionProps,
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
@@ -144,6 +160,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  motion,
   PILL,
   radius,
   selectedRowStyle,
@@ -259,7 +276,7 @@ function createUsageStore(prepare?: () => Promise<void>): UsageStore {
 }
 
 type Row = {
-  actions?: (() => Promise<readonly QuickAction[]>) | undefined;
+  actions?: readonly QuickAction[] | (() => Promise<readonly QuickAction[]>) | undefined;
   itemId?: string;
   privateQuery?: boolean | undefined;
   key: string;
@@ -270,11 +287,13 @@ type Row = {
   detail?: string | undefined;
   trailing?: string | undefined;
   badge?: string | undefined;
+  section?: string | undefined;
+  pinned?: boolean | undefined;
   unread?: boolean;
-  action: string;
+  action?: string | undefined;
   /** The tool behind the row, whose settings the row opens. */
   tool?: UiContributionRef | undefined;
-  run(): void;
+  run?: (() => void) | undefined;
 };
 
 type Section = LauncherSection<Row>;
@@ -304,6 +323,7 @@ function LauncherRow(props: {
       badge={props.shortcut ?? props.row.badge}
       icon={props.row.icon}
       image={props.row.image?.()}
+      pinned={props.row.pinned === true}
       unread={props.row.unread === true}
       selected={props.selected}
       previewRow={props.select !== undefined}
@@ -323,6 +343,9 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
       style={{
         flex: 1,
         minWidth: 0,
+        height: '100%',
+        minHeight: 0,
+        overflow: 'hidden',
         padding: 16,
         gap: 12,
         backgroundColor: C.chrome,
@@ -352,8 +375,16 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
             </View>
           </If>
           <If when={props.value?.text}>
-            <Scroll style={{ maxHeight: props.value?.image ? 48 : '100%' }}>
-              <Text style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}>
+            <Scroll
+              testID="quick-preview-scroll"
+              style={
+                props.value?.image ? { maxHeight: 48, flexShrink: 0 } : { flex: 1, minHeight: 0 }
+              }
+            >
+              <Text
+                testID="quick-preview-text"
+                style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}
+              >
                 {props.value?.text}
               </Text>
             </Scroll>
@@ -361,7 +392,9 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
         </View>
         <If when={(props.value?.fields?.length ?? 0) > 0}>
           <View
+            testID="quick-preview-fields"
             style={{
+              flexShrink: 0,
               gap: 4,
               paddingTop: 12,
               borderTopWidth: lineWidth(),
@@ -591,6 +624,8 @@ export function Launcher(props: {
             pluginName,
             detail: item.detail,
             badge: item.badge,
+            section: item.section,
+            pinned: item.pinned === true,
             trailing: !item.source || item.source === pluginName ? undefined : item.source,
             action: item.action,
             tool: quick.configurable(tool) ? tool : undefined,
@@ -598,10 +633,12 @@ export function Launcher(props: {
             recommendedAt: item.recommendedAt,
             unread: item.recommendedAt !== undefined,
             remembered: item.remembered === true,
-            run() {
-              if (item.remembered) props.usage.record(key, props.context?.());
-              item.run();
-            },
+            run: item.run
+              ? () => {
+                  if (item.remembered) props.usage.record(key, props.context?.());
+                  item.run?.();
+                }
+              : undefined,
           };
         });
       }),
@@ -632,10 +669,14 @@ export function Launcher(props: {
         detail: entry.detail,
         image: entry.image,
         unread: entry.unread,
-        // As Raycast does: the kind of row, after its shortcut.
-        trailing: choice?.shortcut
-          ? `${keymap.label(choice.shortcut)}   ${tr('Command')}`
-          : (entry.trailing ?? tr('Command')),
+        recommendedAt: entryRecommendedAt(entry),
+        // As Raycast does: the kind of row, after its shortcut, without hiding an unread timestamp.
+        trailing: entryTrailing({
+          unread: entry.unread,
+          trailing: entry.trailing,
+          shortcutLabel: choice?.shortcut ? keymap.label(choice.shortcut) : undefined,
+          commandLabel: tr('Command'),
+        }),
         action: tr('Open'),
         tool,
         run() {
@@ -711,7 +752,6 @@ export function Launcher(props: {
       ...entries().map((row) => ({
         ...row,
         remembered: true,
-        recommendedAt: undefined as number | undefined,
       })),
     ];
     return recommended(pool, usage, props.context?.()).map((row) => {
@@ -746,6 +786,7 @@ export function Launcher(props: {
           results: results(),
           fallbacks: rowFallbacks(),
           fallbackTitle: tr('Use "{query}" with…', { query: formatFallbackQuery(query()) }),
+          grouped: props.scope() !== null,
         }),
   );
   const rows = computed(() => sections().flatMap((section) => section.rows));
@@ -840,7 +881,7 @@ export function Launcher(props: {
     }
   };
   const executeRow = (row: Row) => {
-    if (menuOpen() || confirm()) return;
+    if (!row.run || menuOpen() || confirm()) return;
     cancelVoice();
     if (shouldRememberQuery(props.scope() !== null, row.privateQuery)) props.remember(query());
     row.run();
@@ -985,11 +1026,16 @@ export function Launcher(props: {
     }
     const row = rows()[selected()];
     if (!row) return;
-    const first: QuickAction = {
-      icon: row.icon === 'maka' ? 'command' : row.icon,
-      title: row.action,
-      run: () => executeRow(row),
-    };
+    const primary: QuickAction[] =
+      row.run && row.action
+        ? [
+            {
+              icon: row.icon === 'maka' ? 'command' : row.icon,
+              title: row.action,
+              run: () => executeRow(row),
+            },
+          ]
+        : [];
     const settings: QuickAction[] = row.tool
       ? [
           {
@@ -1000,21 +1046,56 @@ export function Launcher(props: {
           },
         ]
       : [];
-    choices.set([first, ...settings]);
-    if (row.actions)
+    if (Array.isArray(row.actions)) {
+      choices.set([...primary, ...row.actions, ...settings]);
+      return;
+    }
+    choices.set([...primary, ...settings]);
+    if (typeof row.actions === 'function')
       void row.actions().then(
         (extra) => {
-          if (ticket === menuRequest) choices.set([first, ...extra, ...settings]);
+          if (ticket === menuRequest) choices.set([...primary, ...extra, ...settings]);
         },
         (reason) => failure.set(errorText(reason, 'Could not run {tool}.', { tool: row.title })),
       );
+  };
+  const runAction = (action: QuickAction) => {
+    const previousIndex = selected();
+    const previousKey = rows()[previousIndex]?.key;
+    action.run();
+    const next = selectionAfterAction(rows(), previousKey, previousIndex);
+    if (next !== undefined) selection.set(next);
   };
   const selectAction = (action: QuickAction | undefined) => {
     if (!action) return;
     setMenu(false);
     if (action.confirm) confirm.set(action);
-    else action.run();
+    else runAction(action);
   };
+  effect(() => {
+    if (props.page() || confirm() || composing() || actionComposing()) return;
+    const inMenu = menuOpen();
+    const list = inMenu
+      ? choices()
+      : (() => {
+          const row = rows()[selected()];
+          return Array.isArray(row?.actions) ? row.actions : [];
+        })();
+    for (const action of list) {
+      // In the open menu, only bind modifier shortcuts so plain letters still filter Search actions.
+      if (!action.shortcut || (inMenu && !action.shortcut.includes('+'))) continue;
+      cleanup(
+        keymap.bind(
+          action.shortcut,
+          () => {
+            cancelVoice();
+            selectAction(action);
+          },
+          { when: 'always' },
+        ),
+      );
+    }
+  });
   effect(() => {
     if (props.page() || menuOpen() || confirm() || composing()) return;
     const options = { when: 'notEditing', repeat: true } as const;
@@ -1113,475 +1194,522 @@ export function Launcher(props: {
     returningFromSettings = true;
     props.page.set(null);
   };
+  let lastResizeKey = '';
+  effect(() => {
+    const key = `${props.page() ? 'settings' : 'search'}:${previewer() ? 'split' : 'list'}:${props.scope()?.key ?? ''}`;
+    if (
+      lastResizeKey &&
+      lastResizeKey !== key &&
+      !reduceMotion() &&
+      platform.idiom !== 'terminal'
+    ) {
+      LayoutAnimation.configureNext({
+        duration: motion.slide,
+        update: { type: 'bezier', bezier: [...motion.easeCurve] },
+      });
+    }
+    lastResizeKey = key;
+  });
   return (
-    <View style={frameStyle()}>
-      <If
-        when={props.page() === null}
-        else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
+    <View testID="quick-launcher-frame" style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
+      <QuickPageSlide
+        pageKey={() => (props.page() ? `settings:${props.page()!.key}` : 'search')}
+        depth={() => (props.page() ? 1 : 0)}
       >
-        <View style={quickBarStyle}>
-          <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
-            <MakaMark />
-          </View>
-          <If when={props.scope() !== null}>
+        <If
+          when={props.page() === null}
+          else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
+        >
+          <View style={quickBarStyle}>
             <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
-              <Button
-                focusable={false}
-                surface="filled"
-                fill={C.floatingRaised}
-                accessibilityLabel={`${props.scope()!.entry.title} · ${tr('Back')}`}
-                tooltip={textTooltip(() => `${tr('Back')} (${keymap.label('escape')})`)}
-                onPress={() => {
-                  props.leave();
-                  refocus();
-                }}
-                style={{
-                  height: 28,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(PILL),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                  backgroundColor: C.floatingRaised,
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
-                }}
-              >
-                <If
-                  when={props.scope()!.entry.image?.() !== undefined}
-                  else={
-                    <If
-                      when={props.scope()!.entry.icon === 'maka'}
-                      else={
-                        <Icon
-                          name={props.scope()!.entry.icon as QuickIcon}
-                          size={14}
-                          color={C.secondary}
-                        />
-                      }
-                    >
-                      <MakaMark size={14} />
-                    </If>
-                  }
-                >
-                  <Image
-                    src={props.scope()!.entry.image!()!}
-                    style={[
-                      { width: 14, height: 14, borderRadius: radius(4), flexShrink: 0 },
-                      { objectFit: 'contain' },
-                    ]}
-                  />
-                </If>
-                <Text
+              <MakaMark />
+            </View>
+            <If when={props.scope() !== null}>
+              <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+                <Button
+                  focusable={false}
+                  surface="filled"
+                  fill={C.floatingRaised}
+                  accessibilityLabel={`${props.scope()!.entry.title} · ${tr('Back')}`}
+                  tooltip={textTooltip(() => `${tr('Back')} (${keymap.label('escape')})`)}
+                  onPress={() => {
+                    props.leave();
+                    refocus();
+                  }}
                   style={{
-                    fontSize: fontSizes.small,
-                    lineHeight: 16,
-                    fontWeight: fontWeights.medium,
-                    color: C.text,
+                    height: 28,
+                    paddingHorizontal: 8,
+                    borderRadius: radius(PILL),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    backgroundColor: C.floatingRaised,
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
                   }}
                 >
-                  {props.scope()!.entry.title}
-                </Text>
-                <Icon name="close" size={12} color={C.muted} />
-              </Button>
-            </View>
-          </If>
-          <Input
-            ref={input.set}
-            onFocus={() => inputFocused.set(true)}
-            onBlur={() => inputFocused.set(false)}
-            onLayout={() => {
-              if (!returningFromSettings) return;
-              returningFromSettings = false;
-              popup?.focus();
-              refocus();
-            }}
-            submitBehavior="submit"
-            autoFocus
-            accessibilityLabel={placeholder()}
-            placeholder={placeholder()}
-            value={syncedValue() ?? query()}
-            onSelectionChange={({ start, end }) => voiceRange.set({ start, end })}
-            onCompositionChange={(event) => {
-              composing.set(event.composing);
-              if (event.composing) cancelVoice();
-            }}
-            onChange={({ value }) => {
-              if (value !== query()) cancelVoice();
-              if (menuOpen()) setMenu(false);
-              cursor = { index: -1, draft: '', text: '' };
-              failure.set(null);
-              if (!props.scope() && !composing()) {
-                const matched = matchScopePrefix(
-                  value,
-                  entries().map((row) => ({
-                    key: row.key,
-                    alias: row.alias,
-                    keywords: row.entry.keywords,
-                    scopeable: isEntryScopeable(row.entry),
-                    item: row.item,
-                  })),
-                  inlineScopes(),
-                );
-                if (matched) {
-                  if (matched.rest === query()) {
-                    // Reusing the native field leaves `value` on screen if `query` stays equal.
-                    syncedValue.set(value);
-                    syncedValue.set(null);
-                  }
-                  if (matched.kind === 'entry') {
-                    props.usage.record(matched.candidate.key, props.context?.());
-                  }
-                  props.enter(matched.candidate.item, matched.rest);
-                  return;
-                }
-              }
-              selection.set(null);
-              query.set(value);
-            }}
-            onSubmit={() => {
-              if (confirm() || composing()) return;
-              if (voice.phase() !== 'idle') useVoice();
-              else activate();
-            }}
-            style={{ ...quickInputStyle(), flex: 1, minWidth: 0, marginTop: 8 }}
-          />
-          <If when={voiceAvailable()}>
-            <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
-              <Button
-                accessibilityLabel={voiceLabel()}
-                tooltip={textTooltip(() =>
-                  voice.phase() === 'recording' ? tr('Finish and transcribe') : voiceLabel(),
-                )}
-                selected={voice.phase() !== 'idle'}
-                onPress={useVoice}
-                style={{
-                  height: 28,
-                  minWidth: 28,
-                  paddingHorizontal: voice.phase() !== 'idle' ? 8 : 0,
-                  borderRadius: radius(PILL),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 4,
-                }}
-                selectedStyle={selectedRowStyle()}
-              >
-                <Icon
-                  name="mic"
-                  size={16}
-                  filled={voice.phase() === 'recording'}
-                  color={voice.phase() === 'recording' ? C.danger : C.muted}
-                />
-                <If when={voice.phase() !== 'idle'}>
+                  <If
+                    when={props.scope()!.entry.image?.() !== undefined}
+                    else={
+                      <If
+                        when={props.scope()!.entry.icon === 'maka'}
+                        else={
+                          <Icon
+                            name={props.scope()!.entry.icon as QuickIcon}
+                            size={14}
+                            color={C.secondary}
+                          />
+                        }
+                      >
+                        <MakaMark size={14} />
+                      </If>
+                    }
+                  >
+                    <Image
+                      src={props.scope()!.entry.image!()!}
+                      style={[
+                        { width: 14, height: 14, borderRadius: radius(4), flexShrink: 0 },
+                        { objectFit: 'contain' },
+                      ]}
+                    />
+                  </If>
                   <Text
                     style={{
-                      color: C.text,
                       fontSize: fontSizes.small,
                       lineHeight: 16,
                       fontWeight: fontWeights.medium,
+                      color: C.text,
                     }}
                   >
-                    {voiceLabel()}
+                    {props.scope()!.entry.title}
                   </Text>
-                </If>
-              </Button>
-            </View>
-          </If>
-          <If when={barFallbacks().length > 0}>
-            <Each of={barFallbacks()} key={(item) => item.key}>
-              {(item) => (
-                <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', flexShrink: 0 }}>
-                  <Button
-                    accessibilityLabel={item().fallback.title}
-                    onPress={() => runFallback(item())}
-                    style={{
-                      height: 28,
-                      paddingHorizontal: 8,
-                      borderRadius: radius(PILL),
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 4,
-                    }}
-                  >
+                  <Icon name="close" size={12} color={C.muted} />
+                </Button>
+              </View>
+            </If>
+            <Input
+              ref={input.set}
+              onFocus={() => inputFocused.set(true)}
+              onBlur={() => inputFocused.set(false)}
+              onLayout={() => {
+                if (!returningFromSettings) return;
+                returningFromSettings = false;
+                popup?.focus();
+                refocus();
+              }}
+              submitBehavior="submit"
+              autoFocus
+              accessibilityLabel={placeholder()}
+              placeholder={placeholder()}
+              value={syncedValue() ?? query()}
+              onSelectionChange={({ start, end }) => voiceRange.set({ start, end })}
+              onCompositionChange={(event) => {
+                composing.set(event.composing);
+                if (event.composing) cancelVoice();
+              }}
+              onChange={({ value }) => {
+                if (value !== query()) cancelVoice();
+                if (menuOpen()) setMenu(false);
+                cursor = { index: -1, draft: '', text: '' };
+                failure.set(null);
+                if (!props.scope() && !composing()) {
+                  const matched = matchScopePrefix(
+                    value,
+                    entries().map((row) => ({
+                      key: row.key,
+                      alias: row.alias,
+                      keywords: row.entry.keywords,
+                      scopeable: isEntryScopeable(row.entry),
+                      item: row.item,
+                    })),
+                    inlineScopes(),
+                  );
+                  if (matched) {
+                    if (matched.rest === query()) {
+                      // Reusing the native field leaves `value` on screen if `query` stays equal.
+                      syncedValue.set(value);
+                      syncedValue.set(null);
+                    }
+                    if (matched.kind === 'entry') {
+                      props.usage.record(matched.candidate.key, props.context?.());
+                    }
+                    props.enter(matched.candidate.item, matched.rest);
+                    return;
+                  }
+                }
+                selection.set(null);
+                query.set(value);
+              }}
+              onSubmit={() => {
+                if (confirm() || composing()) return;
+                if (voice.phase() !== 'idle') useVoice();
+                else activate();
+              }}
+              style={{ ...quickInputStyle(), flex: 1, minWidth: 0, marginTop: 8 }}
+            />
+            <If when={voiceAvailable()}>
+              <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+                <Button
+                  accessibilityLabel={voiceLabel()}
+                  tooltip={textTooltip(() =>
+                    voice.phase() === 'recording' ? tr('Finish and transcribe') : voiceLabel(),
+                  )}
+                  selected={voice.phase() !== 'idle'}
+                  onPress={useVoice}
+                  style={{
+                    height: 28,
+                    minWidth: 28,
+                    paddingHorizontal: voice.phase() !== 'idle' ? 8 : 0,
+                    borderRadius: radius(PILL),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 4,
+                  }}
+                  selectedStyle={selectedRowStyle()}
+                >
+                  <Icon
+                    name="mic"
+                    size={16}
+                    filled={voice.phase() === 'recording'}
+                    color={voice.phase() === 'recording' ? C.danger : C.muted}
+                  />
+                  <If when={voice.phase() !== 'idle'}>
                     <Text
                       style={{
-                        color: C.secondary,
+                        color: C.text,
                         fontSize: fontSizes.small,
                         lineHeight: 16,
                         fontWeight: fontWeights.medium,
                       }}
                     >
-                      {item().fallback.title}
+                      {voiceLabel()}
                     </Text>
-                    <If when={modEnterFallback()?.key === item().key}>
-                      <QuickKeycap label={keymap.label('mod+enter')} />
-                    </If>
-                  </Button>
-                </View>
-              )}
-            </Each>
-          </If>
-        </View>
-        <View
-          style={{
-            // A content-sized launcher must also fit the overlay above its footer.
-            minHeight: menuOpen()
-              ? Math.min(
-                  MAX_LIST_HEIGHT,
-                  Math.max(1, visibleActions().length) * menuRowStyle().minHeight +
-                    64 +
-                    visibleActions().filter(({ action }) => action.startsGroup).length * 9,
-                )
-              : 0,
-            borderTopWidth: lineWidth(),
-            borderTopColor: C.lineSoft,
-            flexDirection: previewer() ? 'row' : 'column',
-          }}
-        >
-          <View style={{ width: previewer() ? 264 : '100%' }}>
-            <Scroll
-              ref={(node) => {
-                list = node;
-              }}
-              onScroll={({ offset }) => {
-                scrolled = offset.y;
-              }}
-              style={{ height: previewer() ? MAX_LIST_HEIGHT : listHeight() }}
-              contentStyle={{
-                paddingHorizontal: 8,
-                paddingVertical: sections().length ? LIST_PADDING_Y : 0,
-              }}
-            >
-              <Each of={sections()} key={(section: Section) => section.key}>
-                {(section) => (
-                  <>
-                    <If when={section().title !== null}>
-                      <QuickSectionTitle title={section().title!} />
-                    </If>
-                    <Each of={section().rows} key={(row: Row) => row.key}>
-                      {(row, index) => (
-                        <LauncherRow
-                          row={row()}
-                          shortcut={menuOpen() ? undefined : shortcut(section().start + index())}
-                          selected={selected() === section().start + index()}
-                          select={previewer() ? () => select(section().start + index()) : undefined}
-                          pressed={refocus}
-                          activate={executeRow}
-                        />
-                      )}
-                    </Each>
-                  </>
+                  </If>
+                </Button>
+              </View>
+            </If>
+            <If when={barFallbacks().length > 0}>
+              <Each of={barFallbacks()} key={(item) => item.key}>
+                {(item) => (
+                  <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', flexShrink: 0 }}>
+                    <Button
+                      accessibilityLabel={item().fallback.title}
+                      onPress={() => runFallback(item())}
+                      style={{
+                        height: 28,
+                        paddingHorizontal: 8,
+                        borderRadius: radius(PILL),
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: C.secondary,
+                          fontSize: fontSizes.small,
+                          lineHeight: 16,
+                          fontWeight: fontWeights.medium,
+                        }}
+                      >
+                        {item().fallback.title}
+                      </Text>
+                      <If when={modEnterFallback()?.key === item().key}>
+                        <QuickKeycap label={keymap.label('mod+enter')} />
+                      </If>
+                    </Button>
+                  </View>
                 )}
               </Each>
-            </Scroll>
+            </If>
           </View>
-          <If when={previewer() !== undefined}>
-            <ResultPreview value={preview()} />
-          </If>
-        </View>
-        <If when={problem() !== null}>
-          <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
-            <InlineCallout
-              tone="danger"
-              message={renderText(problem()!)}
-              onDismiss={failure() !== null ? () => failure.set(null) : undefined}
-            />
-          </View>
-        </If>
-        <If
-          when={rows().length > 0}
-          else={
-            <Text
-              style={{
-                ...secondaryTextStyle,
-                paddingHorizontal: 16,
-                paddingVertical: 24,
-                color: C.muted,
-              }}
-            >
-              {quick
-                .handles()
-                .get(props.scope()?.tool.key ?? '')
-                ?.emptyMessage?.() || tr('No matches.')}
-            </Text>
-          }
-        >
-          <If when={confirm() !== null}>
+          <View
+            testID="quick-launcher-split"
+            style={{
+              // A content-sized launcher must also fit the overlay above its footer; in
+              // split-view mode allow shrinking below MAX_LIST_HEIGHT so problem/confirm
+              // banners never clip QuickFooter.
+              ...(previewer()
+                ? {
+                    flexDirection: 'row' as const,
+                    height: MAX_LIST_HEIGHT,
+                    flexShrink: 1,
+                    minHeight: 0,
+                    overflow: 'hidden' as const,
+                  }
+                : {
+                    flexDirection: 'column' as const,
+                    minHeight: menuOpen()
+                      ? Math.min(
+                          MAX_LIST_HEIGHT,
+                          Math.max(1, visibleActions().length) * menuRowStyle().minHeight +
+                            64 +
+                            visibleActions().filter(({ action }) => action.startsGroup).length * 9,
+                        )
+                      : 0,
+                  }),
+              borderTopWidth: lineWidth(),
+              borderTopColor: C.lineSoft,
+            }}
+          >
             <View
-              style={{
-                paddingHorizontal: 16,
-                paddingVertical: 12,
-                gap: 12,
-                backgroundColor: C.chrome,
-                borderTopWidth: lineWidth(),
-                borderTopColor: C.lineSoft,
-              }}
+              style={previewer() ? { width: 264, height: '100%', minHeight: 0 } : { width: '100%' }}
             >
-              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
-                {confirm()?.confirm}
-              </Text>
-              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-                <SettingsButton
-                  label={tr('Cancel')}
-                  tone="quiet"
-                  onPress={() => confirm.set(null)}
-                />
-                <SettingsButton
-                  label={confirm()?.title ?? tr('Confirm')}
-                  tone="danger"
-                  onPress={() => {
-                    const action = confirm();
-                    confirm.set(null);
-                    action?.run();
-                  }}
-                />
-              </View>
+              <Scroll
+                ref={(node) => {
+                  list = node;
+                }}
+                onScroll={({ offset }) => {
+                  scrolled = offset.y;
+                }}
+                style={previewer() ? { flex: 1, minHeight: 0 } : { height: listHeight() }}
+                contentStyle={{
+                  paddingHorizontal: 8,
+                  paddingVertical: sections().length ? LIST_PADDING_Y : 0,
+                }}
+              >
+                <Each of={sections()} key={(section: Section) => section.key}>
+                  {(section) => (
+                    <>
+                      <If when={section().title !== null}>
+                        <QuickSectionTitle title={section().title!} />
+                      </If>
+                      <Each of={section().rows} key={(row: Row) => row.key}>
+                        {(row, index) => (
+                          <LauncherRow
+                            row={row()}
+                            shortcut={menuOpen() ? undefined : shortcut(section().start + index())}
+                            selected={selected() === section().start + index()}
+                            select={
+                              previewer() ? () => select(section().start + index()) : undefined
+                            }
+                            pressed={refocus}
+                            activate={executeRow}
+                          />
+                        )}
+                      </Each>
+                    </>
+                  )}
+                </Each>
+              </Scroll>
+            </View>
+            <If when={previewer() !== undefined}>
+              <ResultPreview value={preview()} />
+            </If>
+          </View>
+          <If when={problem() !== null}>
+            <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
+              <InlineCallout
+                tone="danger"
+                message={renderText(problem()!)}
+                onDismiss={failure() !== null ? () => failure.set(null) : undefined}
+              />
             </View>
           </If>
-          <QuickFooter
-            menuOpen={menuOpen()}
-            title={rows()[selected()]?.title ?? ''}
-            onAction={activate}
-            action={rows()[selected()]?.action ?? ''}
-            menu={
-              <Menu
-                open={menuOpen()}
-                onOpenChange={({ open }) => {
-                  if (!actionComposing()) setMenu(open);
+          <If
+            when={rows().length > 0}
+            else={
+              <Text
+                style={{
+                  ...secondaryTextStyle,
+                  paddingHorizontal: 16,
+                  paddingVertical: 24,
+                  color: C.muted,
                 }}
-                popupStyle={{ ...floatingStyle(), width: 224 }}
-                offset={-32}
-                margin={0}
-                placement="top"
-                align="end"
-                trigger={
-                  <Button
-                    accessibilityLabel={tr('Launcher actions')}
-                    selected={menuOpen()}
-                    style={{
-                      height: 28,
-                      paddingHorizontal: 8,
-                      borderRadius: radius(PILL),
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 4,
-                    }}
-                    selectedStyle={selectedRowStyle()}
-                  >
-                    <Text
-                      style={{
-                        color: C.secondary,
-                        fontSize: fontSizes.small,
-                        lineHeight: 16,
-                        fontWeight: fontWeights.medium,
-                      }}
-                    >
-                      {tr('Launcher actions')}
-                    </Text>
-                    <QuickKeycap label={keymap.label('mod+k')} />
-                  </Button>
-                }
               >
-                <Text style={{ ...menuLabelStyle(), numberOfLines: 1, textOverflow: 'ellipsis' }}>
-                  {rows()[selected()]?.title}
-                </Text>
-                <View style={{ justifyContent: 'center', marginBottom: 4 }}>
-                  <Input
-                    ref={actionInput.set}
-                    onFocus={() => actionFocused.set(true)}
-                    onBlur={() => actionFocused.set(false)}
-                    autoFocus
-                    accessibilityLabel={tr('Search actions')}
-                    placeholder={tr('Search actions')}
-                    value={actionQuery()}
-                    submitBehavior="submit"
-                    onChange={({ value }) => {
-                      actionQuery.set(value);
-                      activeAction.set(0);
-                    }}
-                    onCompositionChange={({ composing }) => actionComposing.set(composing)}
-                    onSubmit={() => {
-                      if (!actionComposing())
-                        selectAction(visibleActions()[activeAction()]?.action);
-                    }}
-                    style={{
-                      ...inputTextStyle,
-                      height: 32,
-                      paddingLeft: 32 - lineWidth(),
-                      paddingRight: 8,
-                      color: C.text,
-                      placeholderColor: C.muted,
-                      backgroundColor: C.background,
-                      borderWidth: lineWidth(),
-                      borderColor: C.line,
-                      borderRadius: inputBorderRadius(),
-                    }}
-                    focusStyle={{ borderColor: C.accent }}
-                  />
-                  <View style={{ position: 'absolute', left: 8, pointerEvents: 'none' }}>
-                    <Icon name="search" size={16} color={C.muted} />
-                  </View>
-                </View>
-                <If when={!visibleActions().length}>
-                  <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
-                </If>
-                <Each of={visibleActions()} key={(item) => item.slot}>
-                  {(item, index) => {
-                    const destructive = () => Boolean(item().action.confirm);
-                    const active = () => activeAction() === index();
-                    return (
-                      <>
-                        <If when={item().action.startsGroup}>
-                          <MenuSeparator style={menuSeparatorStyle()} />
-                        </If>
-                        <MenuItem
-                          ref={(node) =>
-                            effect(() => {
-                              if (activeAction() === index()) node.reveal({ vertical: 'nearest' });
-                            })
-                          }
-                          accessibilityLabel={item().action.title}
-                          style={{
-                            ...menuRowStyle(),
-                            paddingVertical: 2,
-                            minWidth: 184,
-                            ...(active() ? menuRowHoverStyle() : {}),
-                          }}
-                          hoverStyle={menuRowHoverStyle()}
-                          focusStyle={menuRowHoverStyle()}
-                          onSelect={() => selectAction(item().action)}
-                        >
-                          <Icon
-                            name={item().action.icon ?? 'command'}
-                            size={16}
-                            filled={active()}
-                            color={destructive() ? C.danger : active() ? C.text : C.secondary}
-                          />
-                          <Text
-                            style={{
-                              ...menuDetailTextStyle,
-                              color: destructive() ? C.danger : C.text,
-                              flex: 1,
-                              minWidth: 0,
-                            }}
-                          >
-                            {item().action.title}
-                            {item().action.confirm ? '…' : ''}
-                          </Text>
-                          <If when={active() || shortcut(item().slot) !== undefined}>
-                            <QuickKeycap label={shortcut(item().slot) ?? '↵'} />
-                          </If>
-                        </MenuItem>
-                      </>
-                    );
-                  }}
-                </Each>
-              </Menu>
+                {quick
+                  .handles()
+                  .get(props.scope()?.tool.key ?? '')
+                  ?.emptyMessage?.() || tr('No matches.')}
+              </Text>
             }
-          />
+          >
+            <If when={confirm() !== null}>
+              <View
+                style={{
+                  paddingHorizontal: 16,
+                  paddingVertical: 12,
+                  gap: 12,
+                  backgroundColor: C.chrome,
+                  borderTopWidth: lineWidth(),
+                  borderTopColor: C.lineSoft,
+                }}
+              >
+                <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+                  {confirm()?.confirm}
+                </Text>
+                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                  <SettingsButton
+                    label={tr('Cancel')}
+                    tone="quiet"
+                    onPress={() => confirm.set(null)}
+                  />
+                  <SettingsButton
+                    label={confirm()?.title ?? tr('Confirm')}
+                    tone="danger"
+                    onPress={() => {
+                      const action = confirm();
+                      confirm.set(null);
+                      if (action) runAction(action);
+                    }}
+                  />
+                </View>
+              </View>
+            </If>
+            <QuickFooter
+              menuOpen={menuOpen()}
+              title={rows()[selected()]?.title ?? ''}
+              onAction={rows()[selected()]?.run ? activate : undefined}
+              action={rows()[selected()]?.action ?? ''}
+              menu={
+                <Menu
+                  open={menuOpen()}
+                  onOpenChange={({ open }) => {
+                    if (!actionComposing()) setMenu(open);
+                  }}
+                  popupStyle={{ ...floatingStyle(), width: 256 }}
+                  offset={-32}
+                  margin={0}
+                  placement="top"
+                  align="end"
+                  {...dropdownMotionProps('top', 'end')}
+                  trigger={
+                    <Button
+                      accessibilityLabel={tr('Launcher actions')}
+                      selected={menuOpen()}
+                      style={{
+                        height: 28,
+                        paddingHorizontal: 8,
+                        borderRadius: radius(PILL),
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                      }}
+                      selectedStyle={selectedRowStyle()}
+                    >
+                      <Text
+                        style={{
+                          color: C.secondary,
+                          fontSize: fontSizes.small,
+                          lineHeight: 16,
+                          fontWeight: fontWeights.medium,
+                        }}
+                      >
+                        {tr('Launcher actions')}
+                      </Text>
+                      <QuickKeycap label={keymap.label('mod+k')} />
+                    </Button>
+                  }
+                >
+                  <Text style={{ ...menuLabelStyle(), numberOfLines: 1, textOverflow: 'ellipsis' }}>
+                    {rows()[selected()]?.title}
+                  </Text>
+                  <View style={{ justifyContent: 'center', marginBottom: 4 }}>
+                    <Input
+                      ref={actionInput.set}
+                      onFocus={() => actionFocused.set(true)}
+                      onBlur={() => actionFocused.set(false)}
+                      autoFocus
+                      accessibilityLabel={tr('Search actions')}
+                      placeholder={tr('Search actions')}
+                      value={actionQuery()}
+                      submitBehavior="submit"
+                      onChange={({ value }) => {
+                        actionQuery.set(value);
+                        activeAction.set(0);
+                      }}
+                      onCompositionChange={({ composing }) => actionComposing.set(composing)}
+                      onSubmit={() => {
+                        if (!actionComposing())
+                          selectAction(visibleActions()[activeAction()]?.action);
+                      }}
+                      style={{
+                        ...inputTextStyle,
+                        height: 32,
+                        paddingLeft: 32 - lineWidth(),
+                        paddingRight: 8,
+                        color: C.text,
+                        placeholderColor: C.muted,
+                        backgroundColor: C.background,
+                        borderWidth: lineWidth(),
+                        borderColor: C.line,
+                        borderRadius: inputBorderRadius(),
+                      }}
+                      focusStyle={{ borderColor: C.accent }}
+                    />
+                    <View style={{ position: 'absolute', left: 8, pointerEvents: 'none' }}>
+                      <Icon name="search" size={16} color={C.muted} />
+                    </View>
+                  </View>
+                  <If when={!visibleActions().length}>
+                    <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
+                  </If>
+                  <Each of={visibleActions()} key={(item) => item.slot}>
+                    {(item, index) => {
+                      const destructive = () =>
+                        Boolean(item().action.confirm || item().action.destructive);
+                      const active = () => activeAction() === index();
+                      const actionKeycap = () =>
+                        shortcut(item().slot) ??
+                        (item().action.shortcut
+                          ? keymap.label(item().action.shortcut!)
+                          : undefined) ??
+                        (active() ? '↵' : undefined);
+                      return (
+                        <>
+                          <If when={item().action.startsGroup}>
+                            <MenuSeparator style={menuSeparatorStyle()} />
+                          </If>
+                          <MenuItem
+                            ref={(node) =>
+                              effect(() => {
+                                if (activeAction() === index())
+                                  node.reveal({ vertical: 'nearest' });
+                              })
+                            }
+                            accessibilityLabel={item().action.title}
+                            style={{
+                              ...menuRowStyle(),
+                              paddingVertical: 2,
+                              minWidth: 184,
+                              ...(active() ? menuRowHoverStyle() : {}),
+                            }}
+                            hoverStyle={menuRowHoverStyle()}
+                            focusStyle={menuRowHoverStyle()}
+                            onSelect={() => selectAction(item().action)}
+                          >
+                            <Icon
+                              name={item().action.icon ?? 'command'}
+                              size={16}
+                              filled={active()}
+                              color={destructive() ? C.danger : active() ? C.text : C.secondary}
+                            />
+                            <Text
+                              style={{
+                                ...menuDetailTextStyle,
+                                color: destructive() ? C.danger : C.text,
+                                flex: 1,
+                                minWidth: 0,
+                              }}
+                            >
+                              {item().action.title}
+                              {item().action.confirm ? '…' : ''}
+                            </Text>
+                            <If when={actionKeycap() !== undefined}>
+                              <QuickKeycap label={actionKeycap()!} />
+                            </If>
+                          </MenuItem>
+                        </>
+                      );
+                    }}
+                  </Each>
+                </Menu>
+              }
+            />
+          </If>
         </If>
-      </If>
+      </QuickPageSlide>
     </View>
   );
 }
@@ -1615,15 +1743,129 @@ function QuickToolPanel(props: {
   );
 }
 
-function QuickPopupSurface(props: { visible(): boolean; children: JSX.Element }) {
+/** Side-by-side 8px slide + opacity swap between QuickLauncher sub-pages (silent on first mount). */
+function QuickPageSlide(props: { pageKey(): string; depth(): number; children: JSX.Element }) {
+  const terminal = platform.idiom === 'terminal';
+  if (terminal)
+    return <View style={{ width: '100%', flexShrink: 1, minHeight: 0 }}>{props.children}</View>;
+  const progress = createAnimatedValue(1);
+  const direction = signal<1 | -1>(1);
+  let lastKey = untracked(props.pageKey);
+  let lastDepth = untracked(props.depth);
+  effect(() => {
+    const nextKey = props.pageKey();
+    const nextDepth = props.depth();
+    if (nextKey === lastKey) return;
+    direction.set(nextDepth < lastDepth ? -1 : 1);
+    lastKey = nextKey;
+    lastDepth = nextDepth;
+    if (reduceMotion()) {
+      progress.stop();
+      progress.set(1);
+      return;
+    }
+    progress.stop();
+    progress.set(0);
+    void progress.timing(1, {
+      duration: motion.slide,
+      easing: Easing.bezier(...motion.easeCurve),
+    });
+  });
+  cleanup(() => progress.stop());
+  return (
+    <View
+      style={{
+        width: '100%',
+        flexShrink: 1,
+        minHeight: 0,
+        opacity: progress,
+        transform: [
+          {
+            translateX: progress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [direction() * 8, 0],
+            }),
+          },
+        ],
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+function QuickPopupSurface(props: {
+  visible(): boolean;
+  surfaceKey?: () => string;
+  surfaceDepth?: () => number;
+  children: JSX.Element;
+}) {
+  const terminal = platform.idiom === 'terminal';
   // A window that does not activate leaves the keyboard with the app in use until focused.
   const popup = desktopAvailable ? currentWindow() : null;
-  if (popup) {
-    effect(() => {
-      if (props.visible()) popup.focus();
-    });
-  }
-  return <View style={{ width: '100%' }}>{props.children}</View>;
+  const openProgress = createAnimatedValue(1);
+  let wasVisible = untracked(props.visible);
+  let lastSurface = untracked(() => props.surfaceKey?.() ?? '');
+  effect(() => {
+    const visible = props.visible();
+    if (visible && popup) popup.focus();
+    if (visible && !wasVisible && !terminal && !reduceMotion()) {
+      openProgress.stop();
+      openProgress.set(0);
+      void openProgress.timing(1, {
+        duration: motion.overlayEnter,
+        easing: Easing.bezier(...motion.easeCurve),
+      });
+    } else if (!visible) {
+      openProgress.stop();
+      openProgress.set(1);
+    }
+    wasVisible = visible;
+  });
+  effect(() => {
+    const nextSurface = props.surfaceKey?.() ?? '';
+    if (lastSurface && nextSurface && nextSurface !== lastSurface && !terminal && !reduceMotion()) {
+      LayoutAnimation.configureNext({
+        duration: motion.slide,
+        update: { type: 'bezier', bezier: [...motion.easeCurve] },
+      });
+    }
+    lastSurface = nextSurface;
+  });
+  cleanup(() => openProgress.stop());
+  const content = () =>
+    props.surfaceKey && props.surfaceDepth ? (
+      <QuickPageSlide pageKey={props.surfaceKey} depth={props.surfaceDepth}>
+        {props.children}
+      </QuickPageSlide>
+    ) : (
+      props.children
+    );
+  if (terminal) return <View style={{ width: '100%' }}>{content()}</View>;
+  return (
+    <View
+      style={{
+        width: '100%',
+        opacity: openProgress,
+        transform: [
+          {
+            scale: openProgress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [motion.scaleModal, 1],
+            }),
+          },
+          {
+            translateY: openProgress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [-motion.distanceEnter, 0],
+            }),
+          },
+        ],
+      }}
+    >
+      {content()}
+    </View>
+  );
 }
 
 export function QuickLauncher(
@@ -1640,16 +1882,21 @@ export function QuickLauncher(
     close(): Promise<boolean>;
     closed(): void;
     quick: QuickTools;
+    registerTrayLauncher?: (controls: {
+      toggle(options?: TrayLauncherToggleOptions): void;
+      launch(key: string): void;
+    }) => () => void;
   },
 ) {
   const { quick } = props;
   const { commands, handles } = quick;
+  useLocalDayClock(() => props.opened() && quick.enabled() && lifecycle() !== 'background');
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const usage = createUsageStore(props.prepareUsage);
   const launcherOverlay = signal(false);
   const frontmostApp = signal<string | null>(null);
   const openAt = signal(Date.now());
-  let creating = false;
+  const navigation = createNavigationGuard();
   const inputs = signal<string[]>([]);
   const historyKey = 'maka.quick-launcher.search-history';
   let saves = Storage.getItem(historyKey)
@@ -1845,22 +2092,27 @@ export function QuickLauncher(
     options?: QuickOpenSessionOptions,
   ): Promise<boolean> => {
     const id = sessionId.trim();
-    if (creating || !id || !quick.enabled() || !hasActiveTool(target)) return false;
-    creating = true;
+    if (!id || !quick.enabled() || !hasActiveTool(target)) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
+    const active = () =>
+      lease.isCurrent() &&
+      props.opened() &&
+      !props.conversing() &&
+      quick.enabled() &&
+      hasActiveTool(target);
     try {
       if (options?.target === 'main') {
         return await props.openMainSession(id);
       }
-      if (!props.opened() || props.conversing()) return false;
+      if (!active()) return false;
       if (!(await props.vacate(id))) return false;
-      if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-        return false;
+      if (!active()) return false;
       let message = options?.initialMessage;
       if (message && options?.preserveDraft) {
         const session = host.session(id);
         const draft = await loadDraft(session);
-        if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-          return false;
+        if (!active()) return false;
         // A saved draft is unfinished work and a slash command needs the composer: neither is sent.
         if (
           hasComposerContent(draft.text, draft.attachments, draft.quotes) ||
@@ -1874,8 +2126,7 @@ export function QuickLauncher(
           // The draft holds it now; a retry after refused navigation must not append it again.
           if (query().trim() === message) query.set('');
           message = undefined;
-          if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-            return false;
+          if (!active()) return false;
         }
       }
       let opened = false;
@@ -1887,17 +2138,69 @@ export function QuickLauncher(
       });
       return opened;
     } finally {
-      creating = false;
+      lease.release();
+    }
+  };
+  const stageToolBotDraft = async (
+    target: UiContributionRef,
+    draft: QuickBotDraftInput,
+  ): Promise<boolean> => {
+    const canStart =
+      props.opened() && !props.conversing() && quick.enabled() && hasActiveTool(target);
+    if (!canStart) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
+    const active = () =>
+      lease.isCurrent() &&
+      props.opened() &&
+      !props.conversing() &&
+      quick.enabled() &&
+      hasActiveTool(target);
+    try {
+      return await stageBotDraft(draft, {
+        isActive: active,
+        openBotSession: async () => {
+          const observed = (await host.control('openBot', {})) as { reply: unknown };
+          const result = roomResult<Output<'agent', 'openBot'>>(observed.reply);
+          if (result.kind !== 'opened') throw Error(result.reason);
+          return result.sessionId;
+        },
+        vacate: props.vacate,
+        loadDraft: (sessionId) => loadDraft(host.session(sessionId)),
+        saveDraft: (sessionId, revision, edit) =>
+          saveDraft(host.session(sessionId), revision, edit),
+        beginIntake: (sessionId, intake) => host.session(sessionId).beginIntake(intake),
+        open: (sessionId) => {
+          let opened = false;
+          batch(() => {
+            if (!props.open(sessionId, undefined)) return;
+            back();
+            page.set(null);
+            opened = true;
+          });
+          return opened;
+        },
+        onPartialFailure: (failed) => {
+          const files = failed.map((item) => item.name ?? item.error).join(', ');
+          getToastStore().show({
+            tone: 'warning',
+            message: tr('Could not attach: {files}', { files }),
+          });
+        },
+      });
+    } finally {
+      lease.release();
     }
   };
   const openToolStageUri = async (target: UiContributionRef, uri: string): Promise<boolean> => {
     const trimmed = uri.trim();
-    if (creating || !trimmed || !quick.enabled() || !hasActiveTool(target)) return false;
-    creating = true;
+    if (!trimmed || !quick.enabled() || !hasActiveTool(target)) return false;
+    const lease = navigation.acquire();
+    if (!lease) return false;
     try {
       return await props.openMainStageUri(trimmed);
     } finally {
-      creating = false;
+      lease.release();
     }
   };
   function renderPanel(current: Panel) {
@@ -1955,6 +2258,7 @@ export function QuickLauncher(
         openSettings: () => openToolSettings(tool),
         openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
         openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
+        stageBotDraft: (draft) => stageToolBotDraft(tool, draft),
         openStageUri: (uri) => openToolStageUri(tool, uri),
         currentSession: props.currentSession,
         visible: props.opened,
@@ -1976,7 +2280,10 @@ export function QuickLauncher(
       { loading: false },
     );
   };
+  let lastBlurCloseAt: number | null = null;
   const show = (entered: ToolEntry | null, listen: VoiceRequest = null) => {
+    lastBlurCloseAt = null;
+    navigation.bump();
     if (!untracked(props.opened)) void frontmost.refresh();
     batch(() => {
       panelBlurred.set(false);
@@ -1991,15 +2298,29 @@ export function QuickLauncher(
       props.opened.set(true);
     });
   };
-  const toggle = () => {
-    if (props.opened()) void props.close();
-    else show(null, 'automatic');
+  const toggle = (options?: TrayLauncherToggleOptions) => {
+    if (!untracked(quick.enabled)) return;
+    if (untracked(props.opened)) {
+      lastBlurCloseAt = null;
+      void props.close();
+      return;
+    }
+    if (options?.fromTrayClick && shouldSuppressTrayLauncherReopen(lastBlurCloseAt, Date.now())) {
+      lastBlurCloseAt = null;
+      return;
+    }
+    show(null, 'automatic');
   };
+  let wasVisible = false;
   effect(() => {
+    const isVisible = props.opened() && quick.enabled();
+    if (wasVisible && !isVisible) navigation.bump();
+    wasVisible = isVisible;
     frontmost.sync(props.opened(), quick.enabled());
   });
   /** A command's shortcut: runs it, or opens the launcher inside its tool. */
   const launch = (key: string) => {
+    if (!untracked(quick.enabled)) return;
     const found = untracked(quick.entries).find((item) => item.key === key);
     if (!found) return;
     if (found.entry.run) {
@@ -2011,6 +2332,9 @@ export function QuickLauncher(
     show(found);
     void frontmost.currentOrCapture().then((app) => usage.record(key, { app }));
   };
+  if (props.registerTrayLauncher) {
+    cleanup(props.registerTrayLauncher({ toggle, launch }));
+  }
   const shortcutCoordinator = createShortcutCoordinator(GlobalShortcut);
   const buildShortcutTargets = (
     enabled: boolean,
@@ -2023,7 +2347,7 @@ export function QuickLauncher(
         shortcut: launcherShortcut,
         field: 'launcherShortcut',
         ownerId: 'launcher',
-        onPress: toggle,
+        onPress: () => toggle(),
       },
     ];
     for (const item of commandList) {
@@ -2114,6 +2438,7 @@ export function QuickLauncher(
         transparent
         defaultPosition="center"
         defaultSize={{ width: 680, height: 400 }}
+        maxSize={{ width: 680, height: MAX_HEIGHT }}
         sizeToContent="height"
         // Escape stops a running reply, and every way out has to save the draft first. In a tool's
         // settings Escape goes back, and a picker the page opens must not close it.
@@ -2130,13 +2455,18 @@ export function QuickLauncher(
           panelBlurred.set(!focused);
           if (!focused) frontmost.clear();
           // Keep the conversation mounted until its pending draft has been saved.
-          if (!focused && props.opened() && props.conversing()) void props.close();
+          if (!focused && props.opened() && props.conversing()) {
+            lastBlurCloseAt = Date.now();
+            void props.close();
+          }
         }}
         closeOnPress={!props.conversing()}
         onClosePress={() => void props.close()}
         open={props.opened() && quick.enabled()}
-        onOpenChange={({ open }) => {
+        onOpenChange={({ open, reason }) => {
           if (open) return;
+          if (reason === 'blur') lastBlurCloseAt = Date.now();
+          navigation.bump();
           frontmost.clear();
           listenOnOpen.set(null);
           panelBlurred.set(true);
@@ -2146,7 +2476,17 @@ export function QuickLauncher(
           props.closed();
         }}
       >
-        <QuickPopupSurface visible={() => props.opened() && quick.enabled()}>
+        <QuickPopupSurface
+          visible={() => props.opened() && quick.enabled()}
+          surfaceKey={() =>
+            props.conversing()
+              ? 'conversing'
+              : panel() !== null
+                ? `panel:${panel()!.id}`
+                : 'launcher'
+          }
+          surfaceDepth={() => (props.conversing() || panel() !== null ? 1 : 0)}
+        >
           <If
             when={props.conversing()}
             else={

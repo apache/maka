@@ -1,7 +1,7 @@
 ---
 title: macOS
 description: Run TSX and Rust NSH apps on macOS in AppKit windows, package them as .app bundles, embed them in a Mac app with AppView, and what differs on macOS.
-order: 13
+order: 50
 group: platforms
 ---
 
@@ -138,7 +138,9 @@ Writes an app bundle:
   Resources/AppIcon.icns     the icon, when nsh.json names one (converted with sips)
 ```
 
-Without `--sign`, the `.app` is signed ad hoc so it runs on the Mac that built it. Pass `--sign <identity>` (for
+Without `--sign`, the `.app` is left unsigned, with no update archive, for a pipeline that signs it elsewhere
+([Unsigned packages](./packaging.md#unsigned-packages)); it still opens on the Mac that built it. `--sign -` signs it ad
+hoc. Pass `--sign <identity>` (for
 example `"Developer ID Application: …"`) to sign any nested extensions and the app with Hardened Runtime and a secure
 timestamp (`codesign --options runtime --timestamp`), ready to notarize and distribute; NSH verifies the signed bundle
 with `codesign --verify --deep --strict`. `--run` opens the app after packaging it. See
@@ -309,11 +311,24 @@ cache directory and 256 MiB of images by default).
 
 The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
 window's edges, each in a borderless panel of its own over it, as the system's menus show. The panels are child windows
-of your window and move with it.
+of your window, at its level, and move with it. They stay clear of the menu bar and the Dock, unless your window is
+above them: then they reach over them too.
 
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
+
+`AppView::set_appearance(Appearance::Dark)` (or `Light`) gives the app your app's light or dark mode in place of the
+system's, at once and for every app loaded later; `Appearance::System` follows the system's again. An appearance the
+app sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins, as it does over the system's.
+
+With the `dev` feature, `view.connect_dev_server(url)` loads the app from a `nsh dev` server (`ws://host:port/ws`)
+and reloads it as you edit, with errors shown over the view (Cmd+R loads the latest build again). Call
+`nsh_platform_macos::dev::init_logging()` first for the app's logs to reach the `nsh dev` terminal.
+
+`AppView::set_ui_scale(scale)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text, spacing,
+sizes, borders and images grow together, and the app lays out in a window that many times smaller
+([Interface zoom](./device-and-environment.md#interface-zoom)).
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file
 in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light and dark mode
@@ -350,6 +365,9 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 [Device and environment](./device-and-environment.md).
 
 Input is a desktop's: the mouse, the trackpad (scrolling, a flick's glide, stretching past the edges and springing back, all as in AppKit's scroll views; pinch and rotation) and the keyboard.
+A view with a `grabbing` pressed style shows the closed hand as soon as the mouse button is held, even before the pointer moves.
+A native pan whose view switches to `cursor: "grabbing"` when the pan starts (from `onPanStart`) shows the closed hand
+until the button is released, wherever the pointer goes; the release shows the cursor of what is underneath.
 During a drag handled by a JS responder, a view under the pointer with `cursor: "grabbing"` can show the
 closed hand while the button is held. When the drag ends and that view is removed, the cursor refreshes
 for what is underneath.
@@ -384,7 +402,7 @@ press action and their row role, and labels and text children remain available t
 | Return, keypad Enter, Space | Activate a focused view with `onPress` once on key-down; auto-repeat is consumed |
 | Shift+Return, Option+Return, Ctrl+Return | A new line in a multiline input whose return submits |
 | Tab, Shift+Tab (Ctrl too) | The next / previous field or pressable view in screen order, within the newest dialog; Option+Tab types a tab in a multiline input |
-| Escape | Cancels an active composition; else in a focused field, goes back or closes the window when `closeOnEscape` is set, otherwise leaves the field; else clears a text selection, then closes the newest dialog or goes back |
+| Escape | Cancels an active composition; else in a focused field, closes the dialog it is in, or goes back or closes the window when `closeOnEscape` is set, otherwise leaves the field; else clears a text selection, then closes the newest dialog or goes back |
 | Option+Left, Cmd+[, mouse back button | Go back (not while a field has the focus: there Option+Left moves the caret) |
 | Option / Cmd + arrows, with Shift; Option+Delete, Cmd+Delete; Ctrl+A / E / K | Move, select and delete by word and line in a field, as in every Mac app |
 | Cmd+Z, Shift+Cmd+Z, Cmd+X / C / V / A | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Cmd+A / Cmd+C select and copy selectable text |

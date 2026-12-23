@@ -27,20 +27,20 @@ append-only-vec@0.1.10		X										X
 apple-cf@0.9.3		X										X							
 apple-metal@0.8.8		X										X							
 apple-native-keyring-store@1.0.2		X										X							
-apply-patch@0.3.0		X																	
+apply-patch@0.4.0		X																	
 ar_archive_writer@0.5.3			X																
 arc-swap@1.9.3		X										X							
 arcstr@1.2.0		X										X							X
 arraydeque@0.5.1		X										X							
 arrayref@0.3.9				X															
 arrayvec@0.7.8		X										X							
+ash@0.38.0+1.3.281		X										X							
 ashpd@0.13.13												X							
 asn1-rs-derive@0.6.0		X										X							
 asn1-rs-impl@0.2.0		X										X							
 asn1-rs@0.7.2		X										X							
 async-broadcast@0.7.2		X										X							
 async-channel@2.5.0		X										X							
-async-compat@0.2.6		X										X							
 async-compression@0.4.51		X										X							
 async-executor@1.14.0		X										X							
 async-io@2.6.0		X										X							
@@ -76,10 +76,12 @@ base64@0.23.1		X										X
 base64ct@1.8.3		X										X							
 bincode@1.3.3												X							
 bindgen@0.72.1					X														
+bit-set@0.10.0		X										X							
 bit-set@0.11.1		X										X							
 bit-set@0.8.0		X										X							
 bit-vec@0.10.2		X										X							
 bit-vec@0.8.0		X										X							
+bit-vec@0.9.1		X										X							
 bitflags@1.3.2		X										X							
 bitflags@2.13.2		X										X							
 bitvec@1.1.1												X							
@@ -145,6 +147,7 @@ cmake@0.1.58		X										X
 cmov@0.5.4		X										X							
 cobs@0.3.0		X										X							
 codepage@0.1.3		X										X							
+codespan-reporting@0.13.1		X																	
 collection_literals@1.0.3												X							
 color_quant@1.1.0												X							
 colorchoice@1.0.5		X										X							
@@ -196,12 +199,11 @@ cssparser@0.36.0														X
 cssparser@0.38.0														X					
 ctr@0.10.1		X										X							
 ctutils@0.4.5		X										X							
-cua-cursor-motion@0.54.0												X							
-cua-driver-contract@0.54.0												X							
-cua-driver-core@0.54.0		X										X							
-cua-driver-sdk@0.54.0												X							
+cua-cursor-motion@0.79.1												X							
+cua-driver-contract@0.79.1												X							
+cua-driver-core@0.79.1		X										X							
 cursor-icon@1.2.0		X										X							X
-cursor-overlay@0.54.0												X							
+cursor-overlay@0.79.1												X							
 curve25519-dalek-derive@0.1.1		X										X							
 curve25519-dalek@5.0.0					X														
 darling_core@0.24.1												X							
@@ -241,6 +243,7 @@ dirs@5.0.1		X										X
 dirs@7.0.0		X										X							
 dispatch2@0.3.1		X										X							X
 displaydoc@0.2.7		X										X							
+dlib@0.5.3												X							
 document-features@0.2.12		X										X							
 dom_query@0.30.0												X							
 dom_smoothie@0.20.0												X							
@@ -405,13 +408,17 @@ gix-worktree@0.60.0		X										X
 gix-zlib@0.4.1		X										X							
 gix@0.91.0		X										X							
 gjson@0.8.1												X							
+gl_generator@0.14.0		X																	
 glib-macros@0.22.9												X							
 glib-sys@0.22.9												X							
 glib@0.22.10												X							
 glob@0.3.4		X										X							
 globset@0.4.22												X						X	
 globwalk@0.8.1												X							
+glow@0.17.0		X										X							X
+glutin_wgl_sys@0.6.1		X																	
 gobject-sys@0.22.9												X							
+gpu-allocator@0.28.0		X										X							
 granit-parser@1.3.0		X										X							
 graphene-rs@0.22.8												X							
 graphene-sys@0.22.9												X							
@@ -508,7 +515,6 @@ is-docker@0.2.0												X
 is-macro@0.3.8		X																	
 is-wsl@0.4.0												X							
 itertools@0.11.0		X										X							
-itertools@0.13.0		X										X							
 itertools@0.14.0		X										X							
 itertools@0.15.0		X										X							
 itoa@1.0.18		X										X							
@@ -530,6 +536,8 @@ kasuari@0.4.13		X										X
 keccak@0.2.2		X										X							
 keyring-core@1.0.1		X										X							
 keyring@4.2.0		X										X							
+khronos_api@3.1.0		X																	
+khronos-egl@6.0.0		X										X							
 kqueue-sys@1.1.2												X							
 kqueue@1.2.1												X							
 kurbo@0.13.1		X										X							
@@ -557,82 +565,84 @@ lru@0.19.2												X
 mac-addr@0.3.0												X							
 mac@0.1.1		X										X							
 mach2@0.6.0		X		X								X							
-maka-acp-native@0.3.0		X																	
-maka-acp@0.3.0		X																	
-maka-agent-api@0.3.0		X																	
-maka-agent-authority@0.3.0		X																	
-maka-agent-engine@0.3.0		X																	
-maka-agent-facts@0.3.0		X																	
-maka-agent-native@0.3.0		X																	
-maka-agent-ports@0.3.0		X																	
-maka-agent-state@0.3.0		X																	
-maka-app-client@0.3.0		X																	
-maka-assistant@0.3.0		X																	
-maka-capabilities@0.3.0		X																	
-maka-cli@0.3.0		X																	
-maka-code-runtime@0.3.0		X																	
-maka-computer-native@0.3.0		X																	
-maka-computer-use@0.3.0		X																	
-maka-config@0.3.0		X																	
-maka-decisions-api-native@0.3.0		X																	
-maka-decisions-api@0.3.0		X																	
-maka-desktop-shell@0.3.0		X																	
-maka-docx-preview@0.3.0		X																	
-maka-event-log@0.3.0		X																	
-maka-external-agent@0.3.0		X																	
-maka-files-native@0.3.0		X																	
-maka-fs-tools@0.3.0		X																	
-maka-goal@0.3.0		X																	
-maka-host-js@0.3.0		X																	
-maka-host-runtime@0.3.0		X																	
-maka-i18n-build@0.3.0		X																	
-maka-i18n@0.3.0		X																	
-maka-interactions-api@0.3.0		X																	
-maka-interactions-native@0.3.0		X																	
-maka-ios-shell@0.3.0		X																	
-maka-js-runtime@0.3.0		X																	
-maka-mcp@0.3.0		X																	
-maka-model@0.3.0		X																	
-maka-network@0.3.0		X																	
-maka-notes-api@0.3.0		X																	
-maka-notes-native@0.3.0		X																	
-maka-operation-id@0.3.0		X																	
-maka-packages@0.3.0		X																	
-maka-plugin-core@0.3.0		X																	
-maka-presentation@0.3.0		X																	
-maka-process@0.3.0		X																	
-maka-processes-native@0.3.0		X																	
-maka-product-native@0.3.0		X																	
-maka-provider-protocol@0.3.0		X																	
-maka-providers@0.3.0		X																	
-maka-python-runtime@0.3.0		X																	
-maka-remote-client@0.3.0		X																	
-maka-remote-pairing@0.3.0		X																	
-maka-remote-transport@0.3.0		X																	
-maka-sandbox@0.3.0		X																	
-maka-scheduler@0.3.0		X																	
-maka-schema@0.3.0		X																	
-maka-server-web@0.3.0		X																	
-maka-session-import@0.3.0		X																	
-maka-session-state@0.3.0		X																	
-maka-session-title@0.3.0		X																	
-maka-settings-native@0.3.0		X																	
-maka-skills-api@0.3.0		X																	
-maka-skills-native@0.3.0		X																	
-maka-skills@0.3.0		X																	
-maka-terminal-shell@0.3.0		X																	
-maka-tool-catalog@0.3.0		X																	
-maka-tools@0.3.0		X																	
-maka-transport@0.3.0		X																	
-maka-ui-build@0.3.0		X																	
-maka-ui-support@0.3.0		X																	
-maka-updater@0.3.0		X																	
-maka-web-api@0.3.0		X																	
-maka-web@0.3.0		X																	
-maka-workbench@0.3.0		X																	
-maka-workspace-api@0.3.0		X																	
-maka-workspace-support@0.3.0		X																	
-maka-wsl-bridge@0.3.0		X																	
+maka-acp-native@0.4.0		X																	
+maka-acp@0.4.0		X																	
+maka-agent-api@0.4.0		X																	
+maka-agent-authority@0.4.0		X																	
+maka-agent-engine@0.4.0		X																	
+maka-agent-facts@0.4.0		X																	
+maka-agent-native@0.4.0		X																	
+maka-agent-ports@0.4.0		X																	
+maka-agent-state@0.4.0		X																	
+maka-app-client@0.4.0		X																	
+maka-assistant@0.4.0		X																	
+maka-capabilities@0.4.0		X																	
+maka-cli@0.4.0		X																	
+maka-code-runtime@0.4.0		X																	
+maka-computer-native@0.4.0		X																	
+maka-computer-use@0.4.0		X																	
+maka-config@0.4.0		X																	
+maka-decisions-api-native@0.4.0		X																	
+maka-decisions-api@0.4.0		X																	
+maka-desktop-shell@0.4.0		X																	
+maka-docx-preview@0.4.0		X																	
+maka-event-log@0.4.0		X																	
+maka-external-agent@0.4.0		X																	
+maka-files-native@0.4.0		X																	
+maka-fs-tools@0.4.0		X																	
+maka-goal@0.4.0		X																	
+maka-host-js@0.4.0		X																	
+maka-host-runtime@0.4.0		X																	
+maka-i18n-build@0.4.0		X																	
+maka-i18n@0.4.0		X																	
+maka-interactions-api@0.4.0		X																	
+maka-interactions-native@0.4.0		X																	
+maka-ios-shell@0.4.0		X																	
+maka-js-runtime@0.4.0		X																	
+maka-mcp@0.4.0		X																	
+maka-model@0.4.0		X																	
+maka-network@0.4.0		X																	
+maka-notes-api@0.4.0		X																	
+maka-notes-native@0.4.0		X																	
+maka-operation-id@0.4.0		X																	
+maka-packages@0.4.0		X																	
+maka-plugin-core@0.4.0		X																	
+maka-presentation@0.4.0		X																	
+maka-process@0.4.0		X																	
+maka-processes-native@0.4.0		X																	
+maka-product-native@0.4.0		X																	
+maka-provider-protocol@0.4.0		X																	
+maka-providers@0.4.0		X																	
+maka-python-runtime@0.4.0		X																	
+maka-remote-client@0.4.0		X																	
+maka-remote-pairing@0.4.0		X																	
+maka-remote-transport@0.4.0		X																	
+maka-room-media@0.4.0		X																	
+maka-room-runtime@0.4.0		X																	
+maka-sandbox@0.4.0		X																	
+maka-scheduler@0.4.0		X																	
+maka-schema@0.4.0		X																	
+maka-server-web@0.4.0		X																	
+maka-session-import@0.4.0		X																	
+maka-session-state@0.4.0		X																	
+maka-session-title@0.4.0		X																	
+maka-settings-native@0.4.0		X																	
+maka-skills-api@0.4.0		X																	
+maka-skills-native@0.4.0		X																	
+maka-skills@0.4.0		X																	
+maka-terminal-shell@0.4.0		X																	
+maka-tool-catalog@0.4.0		X																	
+maka-tools@0.4.0		X																	
+maka-transport@0.4.0		X																	
+maka-ui-build@0.4.0		X																	
+maka-ui-support@0.4.0		X																	
+maka-updater@0.4.0		X																	
+maka-web-api@0.4.0		X																	
+maka-web@0.4.0		X																	
+maka-workbench@0.4.0		X																	
+maka-workspace-api@0.4.0		X																	
+maka-workspace-support@0.4.0		X																	
+maka-wsl-bridge@0.4.0		X																	
 manyhow-macros@0.14.1		X										X							
 manyhow@0.14.1		X										X							
 markdown@1.0.0												X							
@@ -670,6 +680,8 @@ n0-error-macros@1.0.3		X										X
 n0-error@1.0.3		X										X							
 n0-future@0.3.2		X										X							
 n0-watcher@1.0.1		X										X							
+naga-types@30.0.2		X										X							
+naga@30.0.2		X										X							
 native-tls@0.2.18		X										X							
 netdev@0.48.1												X							
 netlink-packet-core@0.9.0												X							
@@ -695,25 +707,25 @@ noq@1.7.0		X										X
 normpath@1.5.2		X										X							
 notify-types@2.3.1		X										X							
 notify@9.0.0								X											
-nsh-base@0.9.0		X																	
-nsh-bundler@0.9.0		X																	
-nsh-core@0.9.0		X																	
-nsh-engine@0.9.0		X																	
-nsh-extra@0.9.0		X																	
-nsh-i18n@0.9.0		X																	
-nsh-js@0.9.0		X																	
-nsh-macros@0.9.0		X																	
-nsh-package@0.9.0		X																	
-nsh-platform-apple@0.9.0		X																	
-nsh-platform-ios@0.9.0		X																	
-nsh-platform-linux@0.9.0		X																	
-nsh-platform-macos@0.9.0		X																	
-nsh-platform-tui@0.9.0		X																	
-nsh-platform-windows@0.9.0		X																	
+nsh-base@0.10.0		X																	
+nsh-bundler@0.10.0		X																	
+nsh-core@0.10.0		X																	
+nsh-engine@0.10.0		X																	
+nsh-extra@0.10.0		X																	
+nsh-gpu@0.10.0		X																	
+nsh-i18n@0.10.0		X																	
+nsh-js@0.10.0		X																	
+nsh-macros@0.10.0		X																	
+nsh-package@0.10.0		X																	
+nsh-platform-apple@0.10.0		X																	
+nsh-platform-ios@0.10.0		X																	
+nsh-platform-linux@0.10.0		X																	
+nsh-platform-macos@0.10.0		X																	
+nsh-platform-tui@0.10.0		X																	
+nsh-platform-windows@0.10.0		X																	
 nsh-system-controls@0.2.0		X																	
-nsh-terminal@0.9.0		X																	
-nsh-updater@0.9.0		X																	
-ntapi@0.4.3		X										X							
+nsh-terminal@0.10.0		X																	
+nsh-updater@0.10.0		X																	
 nu-ansi-term@0.50.3												X							
 num_enum_derive@0.7.6		X			X							X							
 num_enum@0.7.6		X			X							X							
@@ -748,6 +760,7 @@ objc2-foundation@0.3.2												X
 objc2-image-io@0.3.2		X										X							X
 objc2-io-kit@0.3.2		X										X							X
 objc2-io-surface@0.3.2		X										X							X
+objc2-metal@0.3.2		X										X							X
 objc2-quartz-core@0.2.2												X							
 objc2-quartz-core@0.3.2		X										X							X
 objc2-screen-capture-kit@0.3.2		X										X							X
@@ -848,13 +861,14 @@ piper@0.2.5		X										X
 pkcs1@0.8.0-rc.5		X										X							
 pkcs8@0.11.0		X										X							
 pkg-config@0.3.34		X										X							
-platform-linux@0.54.0												X							
-platform-macos@0.54.0												X							
-platform-windows@0.54.0												X							
+platform-linux@0.79.1												X							
+platform-macos@0.79.1												X							
+platform-windows@0.79.1												X							
 plist@1.10.4												X							
 png@0.18.1		X										X							
 pnp@0.12.12				X															
 polling@3.11.0		X										X							
+pollster@0.4.0		X										X							
 poly1305@0.9.1		X										X							
 polycool@0.4.0		X										X							
 polyval@0.7.3		X										X							
@@ -866,6 +880,7 @@ potential_utf@0.1.6																X
 powerfmt@0.2.1		X										X							
 ppv-lite86@0.2.21		X										X							
 precomputed-hash@0.1.1												X							
+presser@0.3.1		X										X							
 prettyplease@0.2.37		X										X							
 primefield@0.14.0		X										X							
 primeorder@0.14.0		X										X							
@@ -873,17 +888,18 @@ proc-macro-crate@3.5.0		X										X
 proc-macro-utils@0.10.0		X										X							
 proc-macro2@1.0.107		X										X							
 prodash@31.0.1												X							
+profiling@1.0.18		X										X							
 psm@0.1.32		X										X							
 pxfm@0.1.30		X			X														
 quantette@0.6.0		X										X							
 quick-error@2.0.1		X										X							
 quick-xml@0.41.0												X							
 quick-xml@0.42.0												X							
-quickjs-jit-core@0.14.2												X							
-quickjs-jit-macro@0.14.2												X							
-quickjs-jit-stdlib@0.14.2		X																	
-quickjs-jit-sys@0.14.2												X							
-quickjs-jit@0.14.2												X							
+quickjs-jit-core@0.15.1												X							
+quickjs-jit-macro@0.15.1												X							
+quickjs-jit-stdlib@0.15.1		X																	
+quickjs-jit-sys@0.15.1												X							
+quickjs-jit@0.15.1												X							
 quote-use-macros@0.9.0												X							
 quote-use@0.9.0												X							
 quote@1.0.47		X										X							
@@ -899,6 +915,7 @@ rand_xoshiro@0.8.1		X										X
 rand@0.10.3		X										X							
 rand@0.8.5		X										X							
 rand@0.9.5		X										X							
+range-alloc@0.1.5		X										X							
 ratatui-core@0.1.2												X							
 ratatui-crossterm@0.1.2												X							
 ratatui-widgets@0.3.2												X							
@@ -908,6 +925,8 @@ ratex-layout@0.1.15												X
 ratex-lexer@0.1.15												X							
 ratex-parser@0.1.15												X							
 ratex-types@0.1.15												X							
+raw-window-handle@0.6.2		X										X							X
+raw-window-metal@1.1.0		X										X							
 rayon-core@1.13.0		X										X							
 rayon@1.12.0		X										X							
 rcgen@0.14.10		X										X							
@@ -927,6 +946,7 @@ regress@0.12.0		X										X
 relative-path@2.0.3		X										X							
 reloadable-core@0.1.0												X							
 reloadable-state@0.1.0												X							
+renderdoc-sys@1.1.0		X										X							
 reqwest@0.13.5		X										X							
 resb@0.1.2																X			
 resvg@0.48.1		X										X							
@@ -977,6 +997,7 @@ rust-i18n-macro@4.2.4												X
 rust-i18n-support@4.2.4												X							
 rust-i18n@4.2.4												X							
 rustc_version@0.4.1		X										X							
+rustc-hash@1.1.0		X										X							
 rustc-hash@2.1.3		X										X							
 rusticata-macros@4.1.0		X										X							
 rustix-linux-procfs@0.1.1		X	X									X							
@@ -1064,6 +1085,7 @@ speedate@0.18.0												X
 spez@0.1.2				X															
 spin@0.10.1												X							
 spin@0.9.9												X							
+spirv@0.4.0+sdk-1.4.341.0		X																	
 spki@0.8.1		X										X							
 sponge-cursor@0.1.0		X										X							
 sqlx-core@0.9.1		X										X							
@@ -1103,12 +1125,11 @@ syntect@5.3.0												X
 sys_traits_macros@0.1.0												X							
 sys_traits@0.1.29												X							
 sys-locale@0.3.2		X										X							
-sysinfo@0.40.4												X							
 system-configuration-sys@0.6.0		X										X							
 system-configuration@0.7.0		X										X							
 system-configuration@0.8.0		X										X							
 system-deps@9.0.1		X										X							
-taffy@0.16.0												X							
+taffy@0.17.0												X							
 tap@1.0.1												X							
 tar@0.4.46		X										X							
 target-lexicon@0.13.5			X																
@@ -1252,6 +1273,13 @@ webview2-com-macros@0.8.1												X
 webview2-com-sys@0.39.1												X							
 webview2-com@0.39.1												X							
 weezl@0.1.12		X										X							
+wgpu-core-deps-apple@30.0.2		X										X							
+wgpu-core-deps-windows-linux-android@30.0.2		X										X							
+wgpu-core@30.0.2		X										X							
+wgpu-hal@30.0.2		X										X							
+wgpu-naga-bridge@30.0.2		X										X							
+wgpu-types@30.0.2		X										X							
+wgpu@30.0.2		X										X							
 which@6.0.3												X							
 which@8.0.6												X							
 wide@1.7.1		X										X							X
@@ -1264,10 +1292,13 @@ windows_x86_64_gnu@0.53.1		X										X
 windows_x86_64_msvc@0.48.5		X										X							
 windows_x86_64_msvc@0.52.6		X										X							
 windows_x86_64_msvc@0.53.1		X										X							
+windows-collections@0.2.0		X										X							
 windows-collections@0.3.2		X										X							
 windows-core@0.58.0		X										X							
 windows-core@0.59.0		X										X							
+windows-core@0.61.2		X										X							
 windows-core@0.62.2		X										X							
+windows-future@0.2.1		X										X							
 windows-future@0.3.2		X										X							
 windows-implement@0.58.0		X										X							
 windows-implement@0.59.0		X										X							
@@ -1277,6 +1308,7 @@ windows-interface@0.59.3		X										X
 windows-link@0.1.3		X										X							
 windows-link@0.2.1		X										X							
 windows-native-keyring-store@1.1.0		X										X							
+windows-numerics@0.2.0		X										X							
 windows-numerics@0.3.1		X										X							
 windows-registry@0.6.1		X										X							
 windows-result@0.2.0		X										X							
@@ -1284,6 +1316,7 @@ windows-result@0.3.4		X										X
 windows-result@0.4.1		X										X							
 windows-strings@0.1.0		X										X							
 windows-strings@0.3.1		X										X							
+windows-strings@0.4.2		X										X							
 windows-strings@0.5.1		X										X							
 windows-sys@0.48.0		X										X							
 windows-sys@0.59.0		X										X							
@@ -1291,10 +1324,12 @@ windows-sys@0.61.2		X										X
 windows-targets@0.48.5		X										X							
 windows-targets@0.52.6		X										X							
 windows-targets@0.53.5		X										X							
+windows-threading@0.1.0		X										X							
 windows-threading@0.2.1		X										X							
 windows-win@3.0.0						X													
 windows@0.58.0		X										X							
 windows@0.59.0		X										X							
+windows@0.61.3		X										X							
 windows@0.62.2		X										X							
 winnow@0.7.15												X							
 winnow@1.0.4												X							
@@ -1314,7 +1349,6 @@ x11rb-protocol@0.13.2		X										X
 x11rb@0.13.2		X										X							
 x25519-dalek@3.0.0					X														
 x509-parser@0.18.1		X										X							
-xkbcommon@0.9.0												X							
 xkeysym@0.2.1		X										X							X
 xml-rs@0.8.29												X							
 xml5ever@0.18.1		X										X							

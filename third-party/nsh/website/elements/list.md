@@ -108,7 +108,7 @@ touches and UI tests meet each row once.
 | `viewport` | `.viewport(ListViewport::..)` | `"own" \| "parent"` | `"own"` | `"own"`: the list scrolls in a scroll view of its own. `"parent"`: it lies at its full length in its parent's layout and renders the rows near the viewport of the scroll view around it, which scrolls it with the rest of the page (see [lists in a page](../docs/lists.md#lists-in-a-page-viewportparent)). Chosen when the list is made. |
 | `numColumns` | `.columns(n)` | `number` | `1` | Items per row (vertical lists). |
 | `inverted` | `.inverted()` | `boolean` | `false` | Laid out from the end, item 0 last (chat style): starts scrolled to the end and keeps its distance from the end as content changes. |
-| `maintainVisibleContentPosition` | `.follow_end(px(threshold))`, `.follow_end_animated(animated)` | `{ autoscrollToBottomThreshold?: number; animated?: boolean }` | | For lists that are not inverted: at the end of the content, or within that many points of it, the list stays at the end as the content grows or the viewport shrinks; scrolled further up, the visible content stays. With `animated`, an end that moves away by a quarter of the list's height or more at once is followed by an animated scroll. |
+| `maintainVisibleContentPosition` | `.follow_end(px(threshold))`, `.follow_end_animated(animated)` | `{ autoscrollToBottomThreshold?: number; animated?: boolean }` | | For lists that are not inverted: at the end of the content, or within that many points of it, the list stays at the end as the content grows or the viewport shrinks; scrolled further up, the visible content stays. While a drag or a settling glide owns the scroll, following pauses until the gesture rests. With `animated`, an end that moves away by a quarter of the list's height or more at once is followed by an animated scroll. |
 | `stickyHeaderIndices` | `.sticky_header_indices([..])` | `number[]` | | Items that stick to the start while scrolled past (one column, not inverted). |
 | `contentStyle` | `.content_padding(..)`, `.content_padding_x(..)`, `.row_gap(..)`, `.column_gap(..)`, … | `ListContentStyle` | | Padding and gaps of the content, in points: `padding`, `paddingHorizontal`, `paddingVertical`, `paddingTop`, `paddingRight`, `paddingBottom`, `paddingLeft`, `gap`, `rowGap`, `columnGap`. `alignItems` aligns cells on the cross axis: `stretch` (default), `flex-start`, `center` or `flex-end`. |
 | `contentClass` | | `string` | | Padding, gaps and cross-axis alignment as classes (`p-*`, `gap-*`, `items-start`, `items-center`, `items-end`, `items-stretch`); `contentStyle` wins over them. |
@@ -123,6 +123,7 @@ touches and UI tests meet each row once.
 | `loadMoreThreshold` | `.load_more_threshold(viewports)` | `number` | `1` | How close to the end (in viewports) `onLoadMore` fires. |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | The start is near, after the user or a scroll command moved the list: load what comes before the first item. |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(viewports)` | `number` | `1` | How close to the start (in viewports) `onLoadMoreAtStart` fires. |
+| `onPrefetch` | `.on_prefetch(..)` | `(e: { first: number; last: number }) => void` | | Items `first` to `last` come next, past the rows the list renders in the direction it scrolls: warm their images (`Image.prefetch`) or prepare their text now. |
 | `onViewableItemsChange` | `.on_viewable_items_change(..)` | `(info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void` | | Items became viewable or stopped being viewable. |
 | `viewabilityConfig` | `.viewability(..)`, `.minimum_view_time(..)` | `ViewabilityConfig` | | When items count as viewable (below). |
 | `refreshing` | `.refreshing(..)` | `boolean` | | The pull-to-refresh spinner shows. |
@@ -138,7 +139,7 @@ touches and UI tests meet each row once.
 
 Lists also take the scrolling props of [`Scroll`](./scroll.md#scrolling) (the `Scrollable` methods in Rust):
 `pagingEnabled`, `snapToInterval`, `snapToOffsets`, `snapToAlignment`, `disableIntervalMomentum`, `decelerationRate`,
-`bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`, `scrollEventThrottle`,
+`bounces`, `contentInset`, `scrollbarInset`, `fadingEdgeLength`, `contentOffset`, `keyboardShouldPersistTaps`, `scrollEventThrottle`,
 `scrollable`, `smoothWheel` and `wheelLineHeight`.
 Lists keep their scale.
 
@@ -146,10 +147,11 @@ The props every element takes ([common props](./index.md#common-props)) go to th
 `testID`, `accessibilityLabel` and the other accessibility props, the styles, `onLayout`, touch and responder props.
 UI tests find a list by its `testID` as they find any view.
 
-`ViewabilityConfig` (Rust: `Viewability { item_visible_threshold, view_area_coverage_threshold }` and `.minimum_view_time(..)`):
+`ViewabilityConfig` (Rust: `Viewability { item_visible_threshold, view_area_coverage_threshold, viewport_inset }` and `.minimum_view_time(..)`):
 
 | Field | Type | Description |
 |---|---|---|
+| `viewportInset` | `Partial<Edges>` | Points obscured by overlays along the scroll axis (default zero). Only the uncovered viewport counts for visibility and coverage; layout and scrolling are unchanged. |
 | `itemVisibleThreshold` | `number` | How much of an item must be visible, from 0 to 1. |
 | `viewAreaCoverageThreshold` | `number` | How much of the viewport an item must cover, from 0 to 1. Without either threshold, any visible pixel counts. |
 | `minimumViewTime` | `number` | Milliseconds items must stay viewable before they are reported. |
@@ -162,11 +164,13 @@ viewable rows, `changed()` the rows that came or went.
 | Event | Rust | Payload | When |
 |---|---|---|---|
 | `onScroll` | `.on_scroll` | `ScrollEvent` | The offset changed. |
+| `onContentSizeChange` | `.on_content_size_change` | `{ size }` (`Size<Points>`) | The laid-out content's size changed (at most once per commit, after visible rows finish measuring, without requiring a scroll). |
 | `onScrollDragStart` / `onScrollDragEnd` | `.on_scroll_drag_start` / `.on_scroll_drag_end` | `{ offset }` | Dragging started / stopped. |
 | `onMomentumStart` / `onMomentumEnd` | `.on_momentum_start` / `.on_momentum_end` | `{ offset }` | A glide started / stopped. |
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | Scrolling came to rest. |
 | `onLoadMore` | `.on_load_more` | none | Within `loadMoreThreshold` viewports of the end. |
 | `onLoadMoreAtStart` | `.on_load_more_at_start` | none | Within `loadMoreAtStartThreshold` viewports of the start, once per approach after a scroll. |
+| `onPrefetch` | `.on_prefetch` | `{ first, last }` (`RangeInclusive<usize>`) | Rows came within a few rows past the rendered ones, in the direction of travel (towards the end as the list opens). Each row once as it enters; one that leaves and comes back is reported again, and a change of the items starts over. An idle list reports nothing. |
 | `onViewableItemsChange` | `.on_viewable_items_change` | `{ viewableItems, changed }` (`ViewableItems`) | Viewability changed. |
 | `onRefresh` | `.on_refresh` | none | Pulled to refresh. |
 

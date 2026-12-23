@@ -225,6 +225,8 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 | `strikethrough` | `Strikethrough` | 删除线文本。 |
 | `underline` | `Underline` | 下划线文本（`<u>`、`<ins>`）。 |
 | `highlight` | `Highlight` | 高亮文本（`<mark>`，圆角黄色底）。 |
+| `searchMatch` | `SearchMatch` | 搜索匹配项（`searchMatches`，半透明琥珀色底）。 |
+| `currentSearchMatch` | `CurrentSearchMatch` | 当前搜索匹配项（`currentSearchMatch`，更醒目的琥珀色底），在 `searchMatch` 之后应用。 |
 | `textStyle` | `TextStyle` | 带文档自己颜色的文字（`<span style="color: …">`、`<font color>`、`textStyle` 节点），浅色和深色外观下相同。它的类名和样式优先于文档的颜色，应用可以借此保留自己的颜色：`classes={{ textStyle: "dark:text-foreground" }}` 让这些文字在深色外观下用正文颜色。 |
 | `superscript`、`subscript` | `Superscript`, `Subscript` | 上标和下标（字号更小）。 |
 | `link` | `Link` | 链接（主题的 `primary` 色，带下划线）。 |
@@ -233,7 +235,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 | `mathBlock` | `MathBlock` | 公式块；没有 `renderMath` 时由 TextView 排版并居中。 |
 | `table` | `Table` | 表格：`renderTableActions` 的内容，然后是单元格的滚动视图。 |
 | `tableScroll` | `TableScroll` | 表格单元格的横向滚动视图：空间足够时各列适应内容宽度，较窄时换行收缩到每列的下限，再窄则横向滚动。 |
-| `tableGrid` | `TableGrid` | 表格单元格所在的网格，位于 `tableScroll` 内。它绘制表格的上边线和左边线，每个单元格绘制自己的右边线和下边线；应用自己的外框（四边、圆角）设在这里。 |
+| `tableGrid` | `TableGrid` | 表格单元格所在的网格，位于 `tableScroll` 内。它绘制表格的上边线和左边线，每个单元格绘制自己的右边线和下边线；应用自己的外框（四边、圆角）设在这里。表格流式输出时，行分块放在这个视图里，`gap` 等网格设置不作用于这些行；线条请通过 `tableCell` 设置。 |
 | `tableRow` | `TableRow` | 表格的每一行：位于单元格后面的视图，用于背景和边框（文本样式设在 `tableCell` 上）。 |
 | `tableHead` | `TableHead` | 表头行，在 `tableRow` 之后。 |
 | `tableCell` | `TableCell` | 每个单元格。 |
@@ -249,6 +251,26 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 | `custom` | `Custom` | 显示为其内容的自定义节点（没有渲染函数显示它们时）。 |
 
 <a id="streaming-ai-replies"></a>
+
+## 查找文字
+
+`searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。文字保持原有样式（加粗、链接、行内代码），跨行的匹配会在每一行上绘制，并且不会重新排版：修改范围或当前匹配项只会重绘匹配项。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealRange(range)` 会滚动周围的滚动视图，让包含纯文本中某个范围（传入当前匹配项的范围）的段落显示在中间。
+
+范围是 `TextView.plainText(document)` 中以 UTF-16 码元计的偏移量，也就是 JS 字符串的索引方式，因此普通 `indexOf` 循环得到的匹配可以直接传入。由两个码元组成的 emoji 等字符不会被拆开：切到它的范围会包含整个字符。代码块、公式、图片和自定义节点中的范围计入偏移量但不会绘制。范围属于传入时的文本：文本变化后，这些范围不再显示，直到传入新的范围。
+
+```tsx
+const text = TextView.plainText(TextView.parse(reply));
+const matches = () => rangesOf(text, query()); // [{ start, end }, …]
+
+<TextView
+  ref={(r) => (view = r)}
+  markdown={reply}
+  searchMatches={matches()}
+  currentSearchMatch={current()}
+  styles={{ currentSearchMatch: { backgroundColor: "#facc15" } }}
+/>
+// 下一个：current.set(current() + 1); view.revealRange(matches()[current()]);
+```
 
 ## 流式 AI 回复
 
@@ -343,11 +365,13 @@ text_view().markdown(doc).links(TextViewLinks::Open)
 
 在桌面平台和桌面形态的 Web 上，指针停在链接上会在指针下方显示它去往哪里：链接有标题时先显示标题（`[docs](https://example.com/docs "The guide")`，或 HTML 链接的 `title`），下面一行是用主题 `muted-foreground` 颜色显示的目的地。URL 按解析后的样子显示，协议、主机和端口始终完整（国际化域名显示为 ASCII 形式，冒充的字母会显示出本来面目），过长的路径从中间截断；路径和文档内的锚点（`#…`）按原样显示。链接里的图片也以同样方式在图片下方显示链接的目的地和标题。这与 [Link](./link.md#去往哪里) 的核对相同。
 
+在支持 OSC 8 的终端里，你可以用终端的快捷操作直接打开 URL，通常是按住修饰键再点击。点击相对路径或 `#section` 这样的文档锚点时，仍由应用处理。
+
 在 Web 上，指向网页、站内路径、邮件地址或电话号码的链接（`https:`、`http:`、路径、`mailto:`、`tel:`）在页面中是一个 `<a href>`，与带 `href` 的 [Link](./link.md#平台说明) 相同：爬虫会跟随它，浏览器会显示它去往哪里，按住修饰键点击或用鼠标中键点击时由浏览器在新标签页或新窗口中打开，不触发 `onLinkPress`；右键点击显示浏览器的链接菜单。普通点击由应用处理，由 `onLinkPress` 报告。路径与 `Link` 的 `href` 一样，放在站点的基础地址下。文档内的锚点（`#…`）和指向应用自身路由的链接（应用自己的 scheme，如 `myapp:`）是可点击的文字，每次点击都会连同修饰键一起报告。
 
 ## 右键菜单
 
-在桌面平台上，右键点击链接会打开一个菜单，用来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：应用的项在视图内每次右键点击时都会显示，无论是否在链接上；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制）；`label` 可替换它们自带的文字。
+在桌面平台上，右键点击链接会打开一个菜单，用来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：应用的项在视图内每次右键点击时都会显示，无论是否在链接上；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制）；`label` 可替换它们自带的文字。`linkSchemes` 让菜单项只在链接的 URI scheme 属于所列之一时显示，`"path"` 匹配路径（包括 Windows 盘符路径）；带它的项只在匹配的链接上显示，不带时在任意链接上显示（内置的链接项）或始终显示（应用的项和 `copy`）。
 
 ```tsx tabs
 <TextView
@@ -475,6 +499,8 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 ```
 
 单独成段的图片（一段或一个表格单元格里只有图片）放在与正文同宽的框里：`w-full` 填满这个宽度，`max-w-full` 让更宽的图片收在其中，固定宽度的图片保持自己的宽度，靠行首排列。位于一行文字中的图片保持它要求的尺寸。
+
+如果 `renderImage` 只显示图片，读屏软件会把它读作按钮，用图片的替代文本作为名称。激活按钮会触发 `onImagePress`。如果你在图片里加入控件，读屏软件就能逐个访问这些控件。链接里的图片仍按链接处理。
 
 `Highlighted` 和 `MathView`（Rust 中是 `highlighted` 和 `math_view`）代表应用自己的组件（高亮器、公式渲染器，或应用 Rust crate 中的组件）。没有 `renderMath` 时，`TextView` 自己排版公式（`math` 和 `mathBlock` 部件）：支持 KaTeX 的 TeX 语法并使用 KaTeX 字体，颜色跟随文本，在各平台上效果一致；无法解析的 TeX 以等宽字体显示其源码。
 
@@ -849,8 +875,10 @@ impl Abbreviations {
 | `classes` | `.classes(..)` | `TextViewClasses` | `{}` | 按部件设定的 Tailwind 类。 |
 | `styles` | `.styles(..)` | `TextViewStyles` | `{}` | 按部件设定的内联样式（每个都是 `StyleProp<TextStyle>`），优先于类。 |
 | `selectable` | `.selectable(..)` | `boolean` | `false` | 整个文档作为一体可选择：选区可以跨越它的段落、标题、单元格和代码块（[文字选择](./text-selection.md)）。 |
+| `searchMatches` | `.search_matches(..)` | `TextViewRange[]` | `[]` | `TextView.plainText(document)` 中以 UTF-16 码元计的范围 `{ start, end }`，作为搜索匹配项绘制在字形后面（[查找文字](#查找文字)）。 |
+| `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | `searchMatches` 中哪一项（从 0 开始）是当前匹配项，绘制得更醒目。 |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | 按下链接时的行为：报告它（`onLinkPress`），设为 `"open"` 时还会在应用之外打开指向其他网站或应用的链接（[链接](#链接)）。 |
-| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label?, linkSchemes? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | 代码块显示其水平滚动指示器。 |
 | `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | 在终端里，代码块在代码上方标出它的语言。应用在视图外自己画了写有语言的表头时关掉它；代码仍按语言高亮。 |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | 表格显示其水平滚动指示器。 |
@@ -887,6 +915,7 @@ impl Abbreviations {
 
 | 方法 | Rust | 说明 |
 |---|---|---|
+| `revealRange(range)` | `reveal_range(TextViewRange)` | 从下一帧起滚动周围的滚动视图，让纯文本中的 `range`（与 `searchMatches` 相同的偏移）显示在中间，因此紧挨着之前设置的 `currentSearchMatch` 也会生效：优先显示它碰到的第一个搜索匹配项所在的段落（标题、列表项、表格单元格），否则显示它起始处所在的块。 |
 | `selectedText({ format? })` | `selected_text(Option<TextSelectionOptions>)` | 读取 `selectable` 视图的选区：`format` 为 `"plain"`（默认，与复制相同）、`"markdown"` 或 `"html"`，由选中的节点重新生成；选中全部时返回原样的源文（[读取为 Markdown 或 HTML](./text-selection.md#读取为-markdown-或-html)）。没有选中内容时返回 `""`。 |
 
 <a id="accessibility"></a>
@@ -895,8 +924,9 @@ impl Abbreviations {
 
 读屏软件按顺序逐个文本朗读文档。`TextView` 为结构赋予角色：标题是标题（header），链接是链接（其 title 作为提示），任务标记是带勾选状态的复选框，折叠块的摘要是会说明是否展开的按钮，图片按其替代文本（alt）朗读。
 
-<a id="related"></a>
+搜索匹配项仅用于绘制：任何平台的文本都不会把片段背景提供给辅助技术，因此查找栏应自行播报匹配数量和当前匹配项（通过朗读通知或标签）。
 
+<a id="related"></a>
 ## 相关内容
 
 - [Text](./text.md)：`TextView` 中每段文本所用的元素，包括它的片段、链接、行内附件和选择。

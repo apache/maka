@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use nsh_updater::{
-    Asset, CONFIG_ASSET, Config, MANIFEST, Manifest, PackageAsset, Packages, SIGNATURE,
+    Asset, CONFIG_ASSET, Config, Extensions, MANIFEST, Manifest, PackageAsset, Packages, SIGNATURE,
 };
 use serde::Deserialize;
 
@@ -56,17 +56,74 @@ pub(crate) struct PackagesConfig {
     pub(crate) allow_http: bool,
 }
 
+/// `nsh.json`'s `"extensions"`: the extension API the app offers and the
+/// roots it trusts for extension packages (`docs/dev/extensions.md`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExtensionsConfig {
+    /// The API, `MAJOR.MINOR`: extensions built for the same major and a
+    /// minor up to this one run.
+    pub(crate) api: String,
+    /// The roots (`nsh keygen`'s `root.pub`, base64) whose certified
+    /// release keys sign the app's extensions.
+    #[serde(default)]
+    pub(crate) roots: Vec<String>,
+    /// `"runtime"`: the app's code names each extension's feed at each
+    /// check (`checkForExtension(id, { url })`).
+    pub(crate) source: Option<nsh_updater::PackageSource>,
+}
+
 /// The app's version, as packages have it.
-fn version(config: &AppConfig) -> &str {
+pub(crate) fn version(config: &AppConfig) -> &str {
     config.version.as_deref().unwrap_or("1.0.0")
 }
 
-/// The checked configuration of an app with `"updater"`.
+/// Whether `config` configures whole-app self-updates (a feed for app archives
+/// or APKs, rather than OTA packages alone).
+pub(crate) fn has_app_updater(config: &AppConfig) -> bool {
+    config.updater.as_ref().is_some_and(|u| {
+        u.github.is_some() || u.url.is_some() || !u.channels.is_empty() || u.source.is_some()
+    })
+}
+
+/// The updater platform keys for an Android APK holding `abis`
+/// (`android-aarch64`, `android-arm`, `android-x86_64`, `android-x86`),
+/// sorted and deduplicated: a multi-ABI APK is emitted for each ABI it
+/// carries so ARM-only builds are never offered to `x86_64` devices and never
+/// collide with an `"android"` Play Store link.
+pub(crate) fn android_update_platforms(abis: &[String]) -> Vec<&'static str> {
+    let mut platforms: Vec<&'static str> = abis
+        .iter()
+        .filter_map(|abi| match abi.as_str() {
+            "arm64-v8a" => Some("android-aarch64"),
+            "armeabi-v7a" => Some("android-arm"),
+            "x86_64" => Some("android-x86_64"),
+            "x86" => Some("android-x86"),
+            _ => None,
+        })
+        .collect();
+    platforms.sort_unstable();
+    platforms.dedup();
+    platforms
+}
+
+/// The checked configuration of an app with `"updater"` or `"extensions"`.
 fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>> {
-    let Some(updater) = &config.updater else {
-        return Ok(None);
+    let extensions = config
+        .extensions
+        .as_ref()
+        .map(runtime_extensions)
+        .transpose()?;
+    // A host that runs extensions has the configuration without an
+    // update feed of its own.
+    let none = UpdaterConfig::default();
+    let updater = match (&config.updater, &extensions) {
+        (Some(updater), _) => updater,
+        (None, Some(_)) => &none,
+        (None, None) => return Ok(None),
     };
     let mut runtime = Config::default();
+    runtime.extensions = extensions;
     runtime.id = id.to_owned();
     runtime.version = version(config).to_owned();
     runtime.name = config.name.clone();
@@ -88,11 +145,44 @@ fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>
     Ok(Some(runtime))
 }
 
+/// `nsh.json`'s `"extensions"` as the launcher reads it.
+fn runtime_extensions(extensions: &ExtensionsConfig) -> anyhow::Result<Extensions> {
+    let mut runtime = Extensions::default();
+    runtime.api = extensions
+        .api
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("nsh.json: extensions.api: {e}"))?;
+    runtime.roots = extensions
+        .roots
+        .iter()
+        .map(|r| r.trim().to_owned())
+        .collect();
+    runtime.source = extensions.source;
+    Ok(runtime)
+}
+
+/// The extension API `config`'s app offers (`"extensions": { "api" }`);
+/// `None` when it offers none.
+pub(crate) fn extension_api(config: &AppConfig) -> anyhow::Result<Option<nsh_package::ApiVersion>> {
+    config
+        .extensions
+        .as_ref()
+        .map(|e| runtime_extensions(e).map(|e| e.api))
+        .transpose()
+}
+
+/// The directory beside `nsh.json` whose extension packages an app ships
+/// (`extensions/*.nshpkg`), installed at its first start.
+pub(crate) const SHIPPED_EXTENSIONS: &str = "extensions";
+
 /// Adds the configuration to the package's assets, where `nsh/updater` reads
-/// it on every platform.
+/// it on every platform, and the extension packages the app ships
+/// ([`SHIPPED_EXTENSIONS`] in `dir`, its `nsh.json`'s directory), each
+/// checked as the app will check it.
 pub(crate) fn add_config(
     config: &AppConfig,
     id: &str,
+    dir: &Path,
     out: &Path,
     built: &mut crate::build::Built,
 ) -> anyhow::Result<()> {
@@ -107,7 +197,72 @@ pub(crate) fn add_config(
         source,
         targets: Vec::new(),
     });
+    for package in shipped_extensions(dir, &runtime)? {
+        let name = package
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("an extension package has no name")?
+            .to_owned();
+        built.assets.push(crate::build::Asset {
+            path: format!("{SHIPPED_EXTENSIONS}/{name}"),
+            source: package,
+            targets: Vec::new(),
+        });
+    }
     Ok(())
+}
+
+/// The extension packages in `dir`'s [`SHIPPED_EXTENSIONS`], each checked as
+/// the app (`runtime`) checks one at its first start: an extension of this
+/// app, signed by a key its `extensions.roots` certify, for an API it offers.
+fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBuf>> {
+    let Ok(entries) = fs::read_dir(dir.join(SHIPPED_EXTENSIONS)) else {
+        return Ok(Vec::new());
+    };
+    let mut packages: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "nshpkg"))
+        .collect();
+    packages.sort();
+    if packages.is_empty() {
+        return Ok(packages);
+    }
+    let Some(extensions) = &runtime.extensions else {
+        bail!(
+            "{}: the app ships extension packages but declares no extension API (nsh.json \"extensions\")",
+            dir.join(SHIPPED_EXTENSIONS).display()
+        );
+    };
+    let mut trust = nsh_package::TrustStore::new();
+    for root in &extensions.roots {
+        trust.add_root(nsh_package::PublicKey::from_base64(root)?);
+    }
+    for package in &packages {
+        let bytes = fs::read(package).with_context(|| format!("read {}", package.display()))?;
+        let file = package.display();
+        let verified = trust
+            .verify(&bytes, "")
+            .with_context(|| format!("{file}: the app's extensions.roots refuse it"))?;
+        let Some(extension) = &verified.extension else {
+            bail!("{file} is a package of an app, not an extension");
+        };
+        if extension.host != runtime.id {
+            bail!(
+                "{file} is an extension of {}, the app is {}",
+                extension.host,
+                runtime.id
+            );
+        }
+        if !extensions.api.accepts(extension.api) {
+            bail!(
+                "{file} is built for API {}, which the app's API {} does not run",
+                extension.api,
+                extensions.api
+            );
+        }
+    }
+    Ok(packages)
 }
 
 /// `<name>-<version>-<os>-<arch>.<extension>`: what a release publishes, one
@@ -119,7 +274,12 @@ fn archive_name(name: &str, version: &str, extension: &str) -> String {
 
 /// [`archive_name`] for `platform` (`macos-x86_64`): a macOS package built
 /// for another processor (`nsh package --arch`).
-fn platform_archive_name(name: &str, version: &str, platform: &str, extension: &str) -> String {
+pub(crate) fn platform_archive_name(
+    name: &str,
+    version: &str,
+    platform: &str,
+    extension: &str,
+) -> String {
     let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -142,6 +302,7 @@ pub(crate) fn copy_archive(
     }
     let extension = match archive.extension().and_then(|e| e.to_str()) {
         Some("zip") => "zip",
+        Some("apk") => "apk",
         _ => "tar.gz",
     };
     let release = out.join(platform_archive_name(
@@ -232,7 +393,8 @@ fn archive_platform(file: &str, version: &str) -> Option<String> {
     let rest = &file[start..];
     let platform = rest
         .strip_suffix(".tar.gz")
-        .or_else(|| rest.strip_suffix(".zip"))?;
+        .or_else(|| rest.strip_suffix(".zip"))
+        .or_else(|| rest.strip_suffix(".apk"))?;
     (!platform.is_empty()).then(|| platform.to_owned())
 }
 
@@ -425,7 +587,7 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
             .with_context(|| format!("{} has no file name", archive.display()))?;
         let Some(platform) = archive_platform(file, version) else {
             bail!(
-                "{file}: expected <name>-{version}-<os>-<arch>.tar.gz or .zip, as `nsh package` names them"
+                "{file}: expected <name>-{version}-<platform>.tar.gz, .zip or .apk, as `nsh package` names them"
             );
         };
         let bytes = fs::read(archive).with_context(|| format!("read {}", archive.display()))?;
@@ -437,13 +599,16 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         asset.url = url;
         asset.sha256 = Some(nsh_updater::sha256(&bytes));
         asset.size = Some(bytes.len() as u64);
-        for previous in options.previous {
-            let Some(from) = previous_version(previous, &name, &platform) else {
-                continue;
-            };
-            fs::create_dir_all(options.out)?;
-            if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
-                asset.deltas.push(delta);
+        let is_apk = archive.extension().is_some_and(|e| e == "apk");
+        if !is_apk {
+            for previous in options.previous {
+                let Some(from) = previous_version(previous, &name, &platform) else {
+                    continue;
+                };
+                fs::create_dir_all(options.out)?;
+                if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
+                    asset.deltas.push(delta);
+                }
             }
         }
         platforms.insert(platform, asset);
@@ -452,6 +617,11 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         let Some((platform @ ("ios" | "android"), url)) = link.split_once('=') else {
             bail!("--link {link}: expected ios=<url> or android=<url>");
         };
+        if platforms.contains_key(platform) {
+            bail!(
+                "--link {platform}={url}: conflicts with an archive already given for {platform}"
+            );
+        }
         let mut asset = Asset::default();
         asset.url = url.to_owned();
         platforms.insert(platform.to_owned(), asset);
@@ -539,7 +709,14 @@ fn package_asset(
         );
     }
     let roots = runtime.package_roots();
-    if roots.is_empty() {
+    if roots.is_empty() && header.extension().is_some() {
+        // Its hosts verify it with their `extensions.roots`, which its own
+        // `nsh.json` may repeat as `updater.packages.roots` to be checked here.
+        ui::warn(format!(
+            "{file} is an extension: the roots in its hosts' extensions.roots must certify its \
+             key (list them as this nsh.json's updater.packages.roots to check it here)"
+        ));
+    } else if roots.is_empty() {
         ui::warn(
             "nsh.json has no updater.packages.roots: apps of this build run no packages, newer \
              ones will",
@@ -563,6 +740,11 @@ fn package_asset(
     asset.sha256 = nsh_updater::sha256(&bytes);
     asset.size = Some(bytes.len() as u64);
     asset.min_runtime = header.min_runtime().to_owned();
+    // Its other requirements of a host, so a client (and any service that
+    // distributes it) offers it only to hosts that run it.
+    let requirements = header.requirements();
+    asset.requires = requirements.requires;
+    asset.parts = requirements.parts;
     Ok(asset)
 }
 
@@ -611,30 +793,186 @@ mod tests {
             Some("windows-aarch64")
         );
         assert_eq!(
+            archive_platform("App-1.2.0-android-aarch64.apk", "1.2.0").as_deref(),
+            Some("android-aarch64")
+        );
+        assert_eq!(
+            archive_platform("App-1.2.0-android.apk", "1.2.0").as_deref(),
+            Some("android")
+        );
+        assert_eq!(
             archive_platform("App-1.1.0-linux-x86_64.tar.gz", "1.2.0"),
             None
         );
         assert_eq!(archive_platform("App-1.2.0-linux.dmg", "1.2.0"), None);
     }
 
+    #[test]
+    fn android_update_platforms_maps_each_contained_abi_without_wildcarding_omitted_abis() {
+        assert_eq!(
+            android_update_platforms(&["arm64-v8a".to_owned()]),
+            ["android-aarch64"]
+        );
+        assert_eq!(
+            android_update_platforms(&["armeabi-v7a".to_owned()]),
+            ["android-arm"]
+        );
+        assert_eq!(
+            android_update_platforms(&["x86_64".to_owned()]),
+            ["android-x86_64"]
+        );
+        // Default phone APK (`arm64-v8a` + `armeabi-v7a`) emits per-ABI keys,
+        // never `"android"` (so `x86_64` is never offered an ARM-only APK).
+        assert_eq!(
+            android_update_platforms(&["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()]),
+            ["android-aarch64", "android-arm"]
+        );
+        assert_eq!(
+            android_update_platforms(&[
+                "x86_64".to_owned(),
+                "arm64-v8a".to_owned(),
+                "armeabi-v7a".to_owned(),
+                "arm64-v8a".to_owned(),
+            ]),
+            ["android-aarch64", "android-arm", "android-x86_64"]
+        );
+        assert!(android_update_platforms(&[]).is_empty());
+    }
+
+    #[test]
+    fn has_app_updater_distinguishes_app_feeds_from_ota_only_configs() {
+        let none: AppConfig = serde_json::from_str(r#"{ "version": "1.0.0" }"#).unwrap();
+        assert!(!has_app_updater(&none));
+
+        let ota_only: AppConfig = serde_json::from_str(
+            r#"{
+                "version": "1.0.0",
+                "updater": {
+                    "publicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+                    "packages": {
+                        "roots": ["iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="],
+                        "source": "runtime"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!has_app_updater(&ota_only));
+
+        let github: AppConfig = serde_json::from_str(
+            r#"{ "version": "1.0.0", "updater": { "github": "owner/repo" } }"#,
+        )
+        .unwrap();
+        assert!(has_app_updater(&github));
+
+        let runtime: AppConfig = serde_json::from_str(
+            r#"{
+                "version": "1.0.0",
+                "updater": {
+                    "source": "runtime",
+                    "publicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(has_app_updater(&runtime));
+    }
+
+    #[test]
+    fn copy_archive_and_manifest_support_android_apks() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-apk-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("App.tsx"), "export default () => null;").unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{ "id": "com.example.app", "name": "My App", "version": "1.3.0", "updater": { "github": "owner/repo" } }"#,
+        )
+        .unwrap();
+        let config: AppConfig =
+            serde_json::from_str(&fs::read_to_string(dir.join("nsh.json")).unwrap()).unwrap();
+        let built_apk = dir.join("My App.apk");
+        let apk_bytes = b"PK\x03\x04fake-apk-payload";
+        fs::write(&built_apk, apk_bytes).unwrap();
+
+        let mut archives = Vec::new();
+        for platform in
+            android_update_platforms(&["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()])
+        {
+            copy_archive(&config, "My App", platform, &built_apk, &dir).unwrap();
+            let release_apk = dir.join(format!("My-App-1.3.0-{platform}.apk"));
+            assert!(release_apk.is_file());
+            archives.push(release_apk);
+        }
+
+        let out = dir.join("out");
+        manifest(ManifestOptions {
+            archives: &archives,
+            package: None,
+            entry: &dir,
+            key: None,
+            notes: &[],
+            links: &[
+                "android=https://play.google.com/store/apps/details?id=com.example.app".to_owned(),
+            ],
+            previous: &[],
+            base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
+            out: &out,
+        })
+        .unwrap();
+        let written: Manifest =
+            serde_json::from_slice(&fs::read(out.join(MANIFEST)).unwrap()).unwrap();
+        let arm64 = written.platforms.get("android-aarch64").unwrap();
+        assert_eq!(
+            arm64.url,
+            "https://github.com/owner/repo/releases/download/v1.3.0/My-App-1.3.0-android-aarch64.apk"
+        );
+        assert_eq!(
+            arm64.sha256.as_deref(),
+            Some(nsh_updater::sha256(apk_bytes).as_str())
+        );
+        assert_eq!(arm64.size, Some(apk_bytes.len() as u64));
+        assert!(written.platforms.contains_key("android-arm"));
+        assert!(!written.platforms.contains_key("android-x86_64"));
+        assert_eq!(
+            written.platforms.get("android").unwrap().url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A package of `id` signed by a release key `root` certifies, in `dir`.
     fn signed_package(dir: &Path, root: &nsh_package::SecretKey, id: &str) -> PathBuf {
+        needy_package(dir, root, id, nsh_package::Requirements::new("0.1.0"))
+    }
+
+    /// [`signed_package`] needing `needs` of its host.
+    fn needy_package(
+        dir: &Path,
+        root: &nsh_package::SecretKey,
+        id: &str,
+        needs: nsh_package::Requirements,
+    ) -> PathBuf {
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(root, &release.public(), &["*".into()], 0, u64::MAX);
-        let contents = nsh_package::Contents {
-            app: nsh_package::App {
+        let mut contents = nsh_package::Contents::new(
+            nsh_package::App {
                 id: id.into(),
                 name: "App".into(),
                 version: "1.2.1".into(),
                 build: 7,
             },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: Some("0.1.0".into()),
-        };
+            "1",
+        );
+        if let Some(min_runtime) = needs.min_runtime {
+            contents = contents.min_runtime(min_runtime);
+        }
+        for (name, requirement) in needs.requires {
+            contents = contents.require(name, requirement);
+        }
+        for part in needs.parts {
+            contents = contents.part(part);
+        }
         let bytes = nsh_package::build(&contents, &release, &cert).unwrap();
         let path = dir.join(format!("{id}-7.nshpkg"));
         fs::write(&path, bytes).unwrap();
@@ -746,6 +1084,160 @@ mod tests {
     }
 
     #[test]
+    fn the_package_keeps_the_extension_api_and_roots() {
+        let key = "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=";
+        let config = |extensions: &str| -> AppConfig {
+            serde_json::from_str(&format!(
+                r#"{{ "version": "1.2.0", "updater": {{ "github": "owner/repo" }},
+                    "extensions": {extensions} }}"#
+            ))
+            .unwrap()
+        };
+        let runtime = runtime_config(
+            &config(&format!(r#"{{ "api": "1.4", "roots": [" {key}\n"] }}"#)),
+            "dev.app",
+        )
+        .unwrap()
+        .unwrap();
+        let shipped = Config::parse(&serde_json::to_vec(&runtime).unwrap()).unwrap();
+        let extensions = shipped.extensions.as_ref().unwrap();
+        assert_eq!(extensions.api, nsh_package::ApiVersion::new(1, 4));
+        assert_eq!(shipped.extension_roots(), [key]);
+        assert!(!shipped.runtime_extensions());
+        assert_eq!(
+            extension_api(&config(&format!(
+                r#"{{ "api": "2.0", "roots": ["{key}"] }}"#
+            )))
+            .unwrap(),
+            Some(nsh_package::ApiVersion::new(2, 0))
+        );
+        // An API that is not MAJOR.MINOR, a root that is not a key, none.
+        for bad in [
+            format!(r#"{{ "api": "1", "roots": ["{key}"] }}"#),
+            r#"{ "api": "1.4", "roots": ["nope"] }"#.to_owned(),
+            r#"{ "api": "1.4", "roots": [] }"#.to_owned(),
+        ] {
+            assert!(runtime_config(&config(&bad), "dev.app").is_err(), "{bad}");
+        }
+        // An unknown key is warned of, as `packages`' are.
+        let (read, ignored) = crate::package::parse_config(&format!(
+            r#"{{ "extensions": {{ "api": "1.4", "roots": ["{key}"], "root": "x" }} }}"#
+        ))
+        .unwrap();
+        assert_eq!(read.extensions.unwrap().api, "1.4");
+        assert!(
+            ignored.iter().any(|i| i.contains("extensions.root")),
+            "{ignored:?}"
+        );
+    }
+
+    /// `nsh update-manifest --package` of an extension, run in the
+    /// extension's directory: the manifest offers it by its own id.
+    #[test]
+    fn manifests_offer_an_extension() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-ext-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = nsh_package::SecretKey::generate().unwrap();
+        let release = nsh_package::SecretKey::generate().unwrap();
+        let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+        let contents = nsh_package::Contents::new(
+            nsh_package::App {
+                id: "com.example.app.tools".into(),
+                name: "Tools".into(),
+                version: "1.0.0".into(),
+                build: 2,
+            },
+            "export default () => {}",
+        )
+        .min_runtime("0.1.0")
+        .extension(nsh_package::Extension::new(
+            "com.example.app",
+            nsh_package::ApiVersion::new(1, 2),
+        ));
+        let path = dir.join("tools-2.nshpkg");
+        fs::write(
+            &path,
+            nsh_package::build(&contents, &release, &cert).unwrap(),
+        )
+        .unwrap();
+        let mut runtime = Config::default();
+        runtime.id = "com.example.app.tools".into();
+        runtime.version = "1.0.0".into();
+        runtime.github = Some("owner/repo".into());
+        let asset = package_asset(&path, &runtime, None).unwrap();
+        assert_eq!((asset.version.as_str(), asset.build), ("1.0.0", 2));
+        let mut packages = Packages::default();
+        packages.roots = vec![root.public().to_base64()];
+        runtime.packages = Some(packages);
+        assert!(package_asset(&path, &runtime, None).is_ok());
+        // Its host's manifest does not offer it.
+        runtime.id = "com.example.app".into();
+        assert!(package_asset(&path, &runtime, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `nsh package` ships the extensions in `extensions/` that the app
+    /// would install: its own, signed under its extension roots, for an API
+    /// it offers.
+    #[test]
+    fn apps_ship_the_extensions_they_run() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-shipped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(SHIPPED_EXTENSIONS)).unwrap();
+        let root = nsh_package::SecretKey::generate().unwrap();
+        let release = nsh_package::SecretKey::generate().unwrap();
+        let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+        let write = |name: &str, host: &str, api: (u32, u32)| {
+            let contents = nsh_package::Contents::new(
+                nsh_package::App {
+                    id: "com.example.app.tools".into(),
+                    name: "Tools".into(),
+                    version: "1.0.0".into(),
+                    build: 1,
+                },
+                "export default () => {}",
+            )
+            .extension(nsh_package::Extension::new(
+                host,
+                nsh_package::ApiVersion::new(api.0, api.1),
+            ));
+            let path = dir.join(SHIPPED_EXTENSIONS).join(name);
+            fs::write(
+                &path,
+                nsh_package::build(&contents, &release, &cert).unwrap(),
+            )
+            .unwrap();
+            path
+        };
+        let mut runtime = Config::default();
+        runtime.id = "com.example.app".into();
+        let mut extensions = Extensions::default();
+        extensions.api = nsh_package::ApiVersion::new(1, 4);
+        extensions.roots = vec![root.public().to_base64()];
+        runtime.extensions = Some(extensions);
+
+        let tools = write("tools.nshpkg", "com.example.app", (1, 2));
+        assert_eq!(shipped_extensions(&dir, &runtime).unwrap(), [tools]);
+        // Another host's, an API the app does not offer, other roots.
+        let other = write("other.nshpkg", "com.example.other", (1, 2));
+        assert!(shipped_extensions(&dir, &runtime).is_err());
+        fs::remove_file(other).unwrap();
+        let newer = write("newer.nshpkg", "com.example.app", (1, 5));
+        assert!(shipped_extensions(&dir, &runtime).is_err());
+        fs::remove_file(newer).unwrap();
+        runtime.extensions.as_mut().unwrap().roots = vec![
+            nsh_package::SecretKey::generate()
+                .unwrap()
+                .public()
+                .to_base64(),
+        ];
+        assert!(shipped_extensions(&dir, &runtime).is_err());
+        runtime.extensions = None;
+        assert!(shipped_extensions(&dir, &runtime).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_package_keeps_a_runtime_package_source() {
         let key = "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=";
         let config = |packages: &str| -> serde_json::Result<AppConfig> {
@@ -794,6 +1286,9 @@ mod tests {
         manifest.package = Some(asset);
         let json = serde_json::to_value(&manifest).unwrap();
         assert_eq!(json["package"]["minRuntime"], "0.1.0");
+        // A package that needs no nshm and no parts says nothing of them.
+        assert!(json["package"].get("requires").is_none(), "{json}");
+        assert!(json["package"].get("parts").is_none(), "{json}");
         assert_eq!(json["platforms"], serde_json::json!({}));
 
         // Another app's, signed under another root, tampered with.
@@ -807,6 +1302,46 @@ mod tests {
         bytes[at] ^= 1;
         fs::write(&path, bytes).unwrap();
         assert!(package_asset(&path, &runtime, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest's entry states what the package needs of its host, as
+    /// its header does.
+    #[test]
+    fn manifests_carry_what_a_package_needs() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-needs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = nsh_package::SecretKey::generate().unwrap();
+        let mut runtime = Config::default();
+        runtime.id = "com.example.app".into();
+        runtime.version = "1.2.0".into();
+        runtime.github = Some("owner/repo".into());
+        let mut packages = Packages::default();
+        packages.roots = vec![root.public().to_base64()];
+        runtime.packages = Some(packages);
+        let needs = nsh_package::Requirements::new("0.2.0")
+            .require("acme-ui", nsh_package::NshmRequirement::new("0.3.0"))
+            .require(
+                "acme-charts",
+                nsh_package::NshmRequirement::new("1.1.0").optional(true),
+            )
+            .part("plot");
+        let path = needy_package(&dir, &root, "com.example.app", needs.clone());
+
+        let asset = package_asset(&path, &runtime, None).unwrap();
+        assert_eq!(asset.requirements(), needs);
+        let mut manifest = Manifest::default();
+        manifest.package = Some(asset);
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(
+            json["package"]["requires"],
+            serde_json::json!({
+                "acme-charts": { "version": "1.1.0", "optional": true },
+                "acme-ui": { "version": "0.3.0" },
+            })
+        );
+        assert_eq!(json["package"]["parts"], serde_json::json!(["plot"]));
+        assert_eq!(json["package"]["minRuntime"], "0.2.0");
         let _ = fs::remove_dir_all(&dir);
     }
 

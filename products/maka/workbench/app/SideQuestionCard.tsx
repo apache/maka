@@ -19,11 +19,13 @@
 
 import {
   cleanup,
-  effect,
   createAnimatedValue,
+  effect,
   keymap,
+  Scroll,
   signal,
   Text,
+  untracked,
   View,
   type InputRef,
   type JSX,
@@ -37,8 +39,9 @@ import {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import { Icon } from './Icon';
+import { STREAM_TOKENS } from './streamPacing';
 import { sendBlockNotice } from '../../../../plugins/agent/composer/ui/sendBlockNotice';
-import { LoadingIndicator } from './Loading';
+import { AgentLoader, createRiseMotion } from './Loading';
 import { tr } from './locale';
 import { RoomReactionBurst } from './RoomReactions';
 import { sessionStatusCaption } from './sessionStatus';
@@ -51,6 +54,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  floatingElevation,
   IconButton,
   layered,
   lineWidth,
@@ -86,6 +90,7 @@ export function SideCardFrame(props: { children: JSX.Element }) {
         // Beside the conversation, in the tone of what stands beside it (the
         // sidebar's); what is said inside steps back up to the panel's.
         backgroundColor: C.chrome,
+        boxShadow: floatingElevation(),
         overflow: 'hidden',
         opacity: shown,
         transform: [
@@ -107,7 +112,7 @@ export function SideQuotes(props: { quotes: readonly QuoteRef[] }) {
           <View style={{ borderLeftWidth: 2, borderColor: C.accent, paddingLeft: 10 }}>
             <Text
               style={[
-                { ...captionTextStyle, lineHeight: 20, color: C.secondary },
+                { ...captionTextStyle, color: C.secondary },
                 { numberOfLines: 3, textOverflow: 'ellipsis', userSelect: 'text' },
               ]}
             >
@@ -146,6 +151,7 @@ function InputRow(props: {
       style={{
         flexDirection: 'row',
         alignItems: 'flex-end',
+        flexShrink: 0,
         gap: 8,
         paddingLeft: INSET,
         paddingRight: 8,
@@ -201,12 +207,18 @@ export function SideAskCard(props: {
     });
   };
   return (
-    <View onFocusIn={() => focused.set(true)} onFocusOut={() => focused.set(false)}>
+    <View
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
+      style={{ flexShrink: 1, minHeight: 0 }}
+    >
       <SideHeader title={() => ''} close={props.close} />
       <If when={props.quotes.length > 0}>
-        <View style={{ paddingTop: INSET, paddingHorizontal: INSET }}>
-          <SideQuotes quotes={props.quotes} />
-        </View>
+        <Scroll style={{ flexShrink: 1, minHeight: 0, maxHeight: 160 }}>
+          <View style={{ paddingTop: INSET, paddingHorizontal: INSET }}>
+            <SideQuotes quotes={props.quotes} />
+          </View>
+        </Scroll>
       </If>
       <InputRow
         label={tr('Ask a side question')}
@@ -240,6 +252,18 @@ export function SideAskCard(props: {
 
 /** A side question card's first row: what it is, and the ways out of it. */
 export function SideHeader(props: { title(): string; expand?(): void; close(): void }) {
+  const label = () => props.title() || tr('Side question');
+  const rise = createRiseMotion({
+    distance: captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
+    initialVisible: true,
+  });
+  let lastLabel = untracked(label);
+  effect(() => {
+    const next = label();
+    if (next === lastLabel) return;
+    lastLabel = next;
+    rise.play();
+  });
   return (
     <View
       style={{
@@ -254,20 +278,26 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
       }}
     >
       <Icon name="ask" color={C.secondary} size={14} />
-      <Text
-        style={[
-          {
-            ...captionTextStyle,
-            flex: 1,
-            minWidth: 0,
-            color: C.secondary,
-            fontWeight: fontWeights.medium,
-          },
-          { numberOfLines: 1, textOverflow: 'ellipsis' },
-        ]}
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          opacity: rise.opacity,
+          transform: [{ translateY: rise.translateY }],
+        }}
       >
-        {props.title() || tr('Side question')}
-      </Text>
+        <Text
+          style={{
+            ...captionTextStyle,
+            fontWeight: fontWeights.medium,
+            color: C.secondary,
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {label()}
+        </Text>
+      </View>
       <If when={props.expand !== undefined}>
         <IconButton label={tr('Open as a conversation')} icon="expand" onPress={props.expand!} />
       </If>
@@ -552,12 +582,20 @@ export function SideNotes(props: {
               </Text>
               {/* The same states the sidebar shows for a conversation. */}
               <If when={item().activity === 'waiting'}>
-                <Text style={{ ...captionTextStyle, color: C.warning, flexShrink: 0 }}>
-                  {sessionStatusCaption.waiting}
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                  <AgentLoader
+                    state={() => 'waiting'}
+                    size={13}
+                    surface={() => C.card}
+                    nudgeY={0}
+                  />
+                  <Text style={{ ...captionTextStyle, color: C.warning }}>
+                    {sessionStatusCaption.waiting}
+                  </Text>
+                </View>
               </If>
               <If when={item().activity === 'working'}>
-                <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                <AgentLoader state={() => 'working'} size={13} surface={() => C.card} nudgeY={0} />
               </If>
               <If
                 when={

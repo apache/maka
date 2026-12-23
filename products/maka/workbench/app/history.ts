@@ -157,6 +157,21 @@ export function isReplyWithActions(
   );
 }
 
+export function recentReplyTarget(ordinal: number) {
+  let lastKey: string | undefined;
+  return (chunks: readonly AgentHistoryChunk[]) => {
+    for (let i = chunks.length - 1; i >= 0; i--) {
+      const chunk = chunks[i]!;
+      if (!isReplyWithActions(chunk) || !chunk.totalBytes) continue;
+      const key = historyRowKey(chunk.position);
+      if (key === lastKey) continue;
+      lastKey = key;
+      if (--ordinal === 0) return chunk.position;
+    }
+    return null;
+  };
+}
+
 export function modelPartRowId({ stepId, attemptId, ordinal }: NonNullable<Row['modelPart']>) {
   return `model/${stepId}/${attemptId}/${ordinal}`;
 }
@@ -178,6 +193,23 @@ export function activityMessage(origin: MessageOrigin | null | undefined): boole
   return origin?.kind === 'automation' || senderSession(origin) !== null;
 }
 
+/** Turns initiated solely by Room traffic stay in the Room and Trajectory, not direct Chat. */
+export function roomOnlyTurns(
+  rows: Iterable<Pick<Row, 'role' | 'field' | 'origin' | 'turnId' | 'position'>>,
+): Set<string> {
+  const room = new Set<string>();
+  const nonRoom = new Set<string>();
+  for (const row of rows) {
+    if (row.role !== 'user' || row.field !== 'body') continue;
+    const key = historyTurnKey(row);
+    if (key === undefined) continue;
+    if (row.origin?.kind === 'room') room.add(key);
+    else nonRoom.add(key);
+  }
+  for (const key of nonRoom) room.delete(key);
+  return room;
+}
+
 /** Expanded rows can come from a newer read than the surrounding window. */
 export function historyRowThrough(
   row: Pick<Row, 'metadataThrough'>,
@@ -189,6 +221,7 @@ export function historyRowThrough(
 export function historyFollowTail(
   rows: readonly Row[],
   view: 'chat' | 'conversation' = 'chat',
+  botChat = false,
 ): Row | undefined {
   if (view === 'conversation') return rows.at(-1);
   return rows.findLast(
@@ -200,7 +233,7 @@ export function historyFollowTail(
         (row.role === 'assistant' ||
           row.role === 'failure' ||
           row.role === 'compaction' ||
-          (row.role === 'user' && !activityMessage(row.origin)))),
+          (row.role === 'user' && (botChat || !activityMessage(row.origin))))),
   );
 }
 
@@ -228,7 +261,14 @@ export function historyFollowPosition(
   };
   for (const row of live) if (!row.preview && row.closedAt != null) consider(row.startSequence);
   for (const sequence of closedStarts) consider(sequence);
-  if (start !== undefined) return { kind: 'event', sequence: start };
+  const tailSequence =
+    last?.work?.end.position.kind === 'live'
+      ? last.work.end.position.sequence
+      : last?.position?.kind === 'live'
+        ? last.position.sequence
+        : undefined;
+  if (last && start !== undefined && (tailSequence === undefined || start <= tailSequence))
+    return { kind: 'event', sequence: start };
   if (last?.work) return { kind: 'after', cursor: last.work.end };
   return last
     ? {
@@ -303,14 +343,26 @@ export function messageBytes(text: string): number {
 }
 
 // History windows can contain tails or gaps; previews are assembled from byte zero.
-export function hasTextPrefix(row: Row): boolean {
-  if (!row.fragments) return row.prefix === true;
+function prefixBytes(row: Row): number | null {
+  if (!row.fragments?.length || row.totalBytes === undefined) return null;
   let offset = 0;
   for (const fragment of row.fragments) {
-    if (fragment.offset !== offset) return false;
+    if (fragment.offset !== offset) return null;
     offset += messageBytes(fragment.text);
   }
-  return row.fragments.length > 0 && row.totalBytes !== undefined && offset <= row.totalBytes;
+  return offset <= row.totalBytes ? offset : null;
+}
+
+export function hasTextPrefix(row: Row): boolean {
+  return row.fragments ? prefixBytes(row) !== null : row.prefix === true;
+}
+
+export function hasCompleteBody(row: Row): boolean {
+  if (row.fragments) return prefixBytes(row) === row.totalBytes;
+  return (
+    row.prefix === true &&
+    (row.totalBytes === undefined || messageBytes(row.text) === row.totalBytes)
+  );
 }
 
 export function historyMetadata(
@@ -404,6 +456,12 @@ export function applyWorkTailThought(
       },
     },
   };
+}
+
+/** Advance a tail WorkGroup's checked metadata fence after a confirmed empty/tailThought follow. */
+export function advanceWorkMetadataThrough(row: Row, through: number): Row {
+  if (!row.work || (row.metadataThrough != null && row.metadataThrough >= through)) return row;
+  return { ...row, metadataThrough: through };
 }
 
 /** Return the next `after` cursor for an open steps window at tail, catching up stale thoughts before `window.last`. */
@@ -810,4 +868,84 @@ export function acceptedSend(reply: any, sessionId: string): any | null {
   if (result.kind === 'queued' && Number.isSafeInteger(result.revision) && result.revision >= 0)
     return result;
   return null;
+}
+
+export interface PrunableRowState {
+  expanded(): boolean;
+  sourceMode(): boolean;
+  edit?: () => unknown;
+}
+
+export interface PrunableTurnState {
+  expanded(): boolean | null;
+}
+
+export interface PrunableGroupState {
+  open(): boolean;
+  following(): boolean;
+  revealRow?: unknown;
+  list?: unknown;
+}
+
+export function pruneConversationWindowStates(input: {
+  rowStates: Map<string, PrunableRowState>;
+  turnStates: Map<string, PrunableTurnState>;
+  groupStates: Map<string, PrunableGroupState>;
+  history: Pick<HistoryRows, 'byId' | 'byKey' | 'byTurn'>;
+  liveById: ReadonlyMap<string, Row>;
+  liveRows: readonly Row[];
+  pendingIds: ReadonlySet<string>;
+  entriesByKey: ReadonlyMap<string, unknown>;
+  projectedTurns: ReadonlySet<string>;
+}): void {
+  const {
+    rowStates,
+    turnStates,
+    groupStates,
+    history,
+    liveById,
+    liveRows,
+    pendingIds,
+    entriesByKey,
+    projectedTurns,
+  } = input;
+
+  for (const [id, state] of rowStates) {
+    if (
+      !history.byId.has(id) &&
+      !history.byKey.has(id) &&
+      !liveById.has(id) &&
+      !pendingIds.has(id) &&
+      !entriesByKey.has(id) &&
+      !state.expanded() &&
+      !state.sourceMode() &&
+      (state.edit?.() ?? null) === null
+    ) {
+      rowStates.delete(id);
+    }
+  }
+
+  const activeTurns = new Set<string>(projectedTurns);
+  for (const key of history.byTurn.keys()) activeTurns.add(key);
+  for (const row of liveRows) {
+    const key = historyTurnKey(row);
+    if (key !== undefined) activeTurns.add(key);
+  }
+  for (const [key, state] of turnStates) {
+    if (!activeTurns.has(key) && state.expanded() === null) {
+      turnStates.delete(key);
+    }
+  }
+
+  for (const [key, state] of groupStates) {
+    if (
+      !entriesByKey.has(key) &&
+      !state.open() &&
+      !state.following() &&
+      state.revealRow === undefined &&
+      !state.list
+    ) {
+      groupStates.delete(key);
+    }
+  }
 }

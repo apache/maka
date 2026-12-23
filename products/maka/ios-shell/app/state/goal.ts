@@ -71,6 +71,7 @@ type GoalCommand =
       expected: AgentGoalDetail;
       tokenBudget?: number | null;
     }
+  | { action: 'edit'; expected: AgentGoalDetail; objective: string }
   | { action: 'set_budget'; expected: AgentGoalDetail; tokenBudget: number | null };
 
 function allowed(command: GoalCommand, goal: AgentGoalDetail | null): boolean {
@@ -81,6 +82,8 @@ function allowed(command: GoalCommand, goal: AgentGoalDetail | null): boolean {
   }
   if (!goal) return false;
   switch (command.action) {
+    case 'edit':
+      return !terminalGoal(goal) && !!trimHostWhitespace(command.objective);
     case 'pause':
       return goal.status === 'active';
     case 'resume':
@@ -275,29 +278,37 @@ export function createGoalController(options: {
               start: true,
               approval: approval!,
             }
-          : {
-              kind: 'control',
-              sessionId,
-              goalId: command.expected.id,
-              revision: command.expected.revision,
-              action: command.action,
-              ...(command.tokenBudget !== undefined
-                ? { budget: { tokenBudget: command.tokenBudget } }
-                : {}),
-              ...(approval ? { approval } : {}),
-            };
+          : command.action === 'edit'
+            ? {
+                kind: 'edit',
+                sessionId,
+                goalId: command.expected.id,
+                revision: command.expected.revision,
+                objective: trimHostWhitespace(command.objective),
+              }
+            : {
+                kind: 'control',
+                sessionId,
+                goalId: command.expected.id,
+                revision: command.expected.revision,
+                action: command.action,
+                ...(command.tokenBudget !== undefined
+                  ? { budget: { tokenBudget: command.tokenBudget } }
+                  : {}),
+                ...(approval ? { approval } : {}),
+              };
       submitted = true;
       const result = await goalHost.change(rootId, gen, request);
       if (!alive) return false;
       if (result.kind === 'committed') {
-        hapticNotification('success');
+        if (generation() === gen) hapticNotification('success');
         if (generation() === gen && (current()?.revision ?? 0) < result.revision)
           operation.set({ generation: gen, through: result.revision });
         if (generation() === gen) await refresh(gen);
         return true;
       }
       notice.set(result.kind === 'conflict' ? changed() : goalRejection(result.reason));
-      hapticNotification('warning');
+      if (generation() === gen) hapticNotification('warning');
       if (generation() === gen) await refresh(gen);
       return false;
     } catch (cause) {
@@ -309,7 +320,7 @@ export function createGoalController(options: {
         notice.set(tr('Could not confirm the goal change. Check its status before trying again.'));
         if (generation() === gen) await refresh(gen);
       }
-      hapticNotification('warning');
+      if (generation() === gen) hapticNotification('warning');
       return false;
     } finally {
       if (alive && operation() === flight) operation.set(null);

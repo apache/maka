@@ -10,7 +10,6 @@
 use std::ops::Range;
 
 use imara_diff::{Algorithm, Diff, InternedInput};
-use rustc_hash::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// One hunk: lines `old.start..old.end` of the old text became `new.start..new.end` of the new one (either may be
@@ -126,6 +125,16 @@ impl DiffModel {
         line_in(new, &self.new_starts, line)
     }
 
+    /// Bytes of the requested old lines, with their line breaks.
+    pub(super) fn old_bytes(&self, old: &str, lines: Range<usize>) -> Range<usize> {
+        lines_span(old, &self.old_starts, lines)
+    }
+
+    /// Bytes of the requested new lines, with their line breaks.
+    pub(super) fn new_bytes(&self, new: &str, lines: Range<usize>) -> Range<usize> {
+        lines_span(new, &self.new_starts, lines)
+    }
+
     /// The byte range of old line `line` without its line break (the end of the text past the last line).
     #[cfg(test)]
     pub(crate) fn old_line_range(&self, old: &str, line: usize) -> Range<usize> {
@@ -147,23 +156,30 @@ impl DiffModel {
         let Some(hunk) = self.hunks.get(index) else {
             return Vec::new();
         };
-        let a: Vec<&str> = hunk
-            .old
-            .clone()
-            .map(|line| self.old_line(old, line))
-            .collect();
-        let b: Vec<&str> = hunk
-            .new
-            .clone()
-            .map(|line| self.new_line(new, line))
-            .collect();
-        let anchors = align(&a, &b);
-        let mut out = Vec::with_capacity(a.len().max(b.len()));
+        let (n, m) = (hunk.old.len(), hunk.new.len());
+        // For a single replacement there is only one possible pair. As
+        // for one-sided and oversized hunks, no line text is needed.
+        let anchors = if n == 0 || m == 0 || n.max(m) > PAIR_CAP || (n == 1 && m == 1) {
+            Vec::new()
+        } else {
+            let a: Vec<_> = hunk
+                .old
+                .clone()
+                .map(|line| self.old_line(old, line))
+                .collect();
+            let b: Vec<_> = hunk
+                .new
+                .clone()
+                .map(|line| self.new_line(new, line))
+                .collect();
+            align(&a, &b)
+        };
+        let mut out = Vec::with_capacity(n.max(m));
         let (mut i, mut j) = (0, 0);
         let ends = anchors
             .iter()
             .map(|&(x, y)| (x, y, true))
-            .chain([(a.len(), b.len(), false)]);
+            .chain([(n, m, false)]);
         for (x, y, anchor) in ends {
             let both = (x - i).min(y - j);
             for k in 0..both {
@@ -252,6 +268,40 @@ impl DiffModel {
             return none;
         }
         (ra, rb)
+    }
+
+    /// A model of `old` and `new` whose changes are `blocks`, those of a patch ([`FilePatch::blocks`](super::patch::FilePatch::blocks)):
+    /// each block's lines are diffed alone, as [`DiffModel::compute`] does, to
+    /// leave out the lines both sides have in it. The lines between blocks
+    /// are equal, so no diff runs over them.
+    pub(crate) fn within(old: &str, new: &str, blocks: &[Hunk]) -> DiffModel {
+        let mut model = DiffModel::joined(old, new, Vec::new());
+        let mut hunks = Vec::with_capacity(blocks.len());
+        // A malformed patch can count a line the text does not have.
+        let clamp =
+            |lines: &Range<usize>, count: usize| lines.start.min(count)..lines.end.min(count);
+        for block in blocks {
+            let block = Hunk {
+                old: clamp(&block.old, model.old_lines),
+                new: clamp(&block.new, model.new_lines),
+            };
+            if block.old.is_empty() && block.new.is_empty() {
+                continue;
+            }
+            if block.old.is_empty() || block.new.is_empty() {
+                hunks.push(block);
+                continue;
+            }
+            let before = &old[lines_span(old, &model.old_starts, block.old.clone())];
+            let after = &new[lines_span(new, &model.new_starts, block.new.clone())];
+            let input = InternedInput::new(before, after);
+            hunks.extend(diff_hunks(&input).into_iter().map(|hunk| Hunk {
+                old: hunk.old.start + block.old.start..hunk.old.end + block.old.start,
+                new: hunk.new.start + block.new.start..hunk.new.end + block.new.start,
+            }));
+        }
+        model.hunks = hunks;
+        model
     }
 
     /// A model of `old` and `new` whose hunks are given, not computed: the
@@ -418,9 +468,6 @@ fn splice(into: &str, lines: Range<usize>, from: &str, from_lines: Range<usize>)
 /// the most total similarity (a weighted longest common subsequence).
 fn align(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
     let (n, m) = (a.len(), b.len());
-    if n == 0 || m == 0 || n > PAIR_CAP || m > PAIR_CAP {
-        return Vec::new();
-    }
     let ta: Vec<Vec<&str>> = a.iter().map(|line| content_tokens(line)).collect();
     let tb: Vec<Vec<&str>> = b.iter().map(|line| content_tokens(line)).collect();
     let width = m + 1;
@@ -491,30 +538,34 @@ fn similarity(a: &str, b: &str, ta: &[&str], tb: &[&str]) -> f32 {
     if ta.is_empty() || tb.is_empty() {
         return affix;
     }
-    let mut counts: FxHashMap<&str, i32> = FxHashMap::default();
-    for token in ta {
-        *counts.entry(*token).or_default() += 1;
-    }
-    let mut common = 0;
-    for token in tb {
-        if let Some(count) = counts.get_mut(token)
-            && *count > 0
-        {
-            *count -= 1;
-            common += 1;
+    // Each line participates in many comparisons. Merge its sorted
+    // tokens with the other's, consuming each occurrence at most once.
+    let (mut left, mut right) = (ta, tb);
+    let mut common = 0usize;
+    while let ([x, xs @ ..], [y, ys @ ..]) = (left, right) {
+        match x.cmp(y) {
+            std::cmp::Ordering::Less => left = xs,
+            std::cmp::Ordering::Greater => right = ys,
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                left = xs;
+                right = ys;
+            }
         }
     }
     let dice = (2 * common) as f32 / (ta.len() + tb.len()) as f32;
     affix.max(dice)
 }
 
-/// A line's word tokens without its whitespace (for similarity).
+/// A line's non-whitespace tokens in sorted order, including repeats.
 fn content_tokens(line: &str) -> Vec<&str> {
-    word_tokens(line)
+    let mut tokens: Vec<_> = word_tokens(line)
         .into_iter()
         .map(|range| &line[range])
         .filter(|token| !token.trim().is_empty())
-        .collect()
+        .collect();
+    tokens.sort_unstable();
+    tokens
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -752,6 +803,39 @@ mod tests {
         assert_eq!(model.hunk_at_old(4), Some(1));
         assert_eq!(model.hunk_at_old(3), Some(0));
         assert_eq!(model.hunk_at_old(0), None);
+    }
+
+    #[test]
+    fn similarity_counts_each_repeated_word_only_as_often_as_both_lines_have_it() {
+        let score = |a: &str, b: &str| similarity(a, b, &content_tokens(a), &content_tokens(b));
+        // No common prefix or suffix. One x and one y are shared, even
+        // when the other line has several copies of one of them.
+        assert_eq!(score("a x x x y b", "c y y x d"), 4.0 / 11.0);
+        assert_eq!(score("c y y x d", "a x x x y b"), 4.0 / 11.0);
+        assert_eq!(score("a 甲甲乙 b", "c 乙甲甲 d"), 6.0 / 10.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_diff_line_pairing() {
+        use std::hint::black_box;
+
+        for count in [1, 8, PAIR_CAP, 10_000] {
+            let text = |name: &str| {
+                (0..count)
+                    .map(|i| format!("    let item_{i} = {name}(rows[{i}], value, value);\n"))
+                    .collect::<String>()
+            };
+            let (old, new) = (text("before"), text("after"));
+            let model = DiffModel::compute(&old, &new);
+            assert_eq!(model.hunks, [hunk(0..count, 0..count)]);
+            let repeats = (2_000 / count).max(10);
+            let start = std::time::Instant::now();
+            for _ in 0..repeats {
+                black_box(model.pairs(0, &old, &new));
+            }
+            eprintln!("pair {count}: {:?}", start.elapsed() / repeats as u32);
+        }
     }
 
     #[test]

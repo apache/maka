@@ -44,6 +44,10 @@ const FRAME: Duration = Duration::from_millis(16);
 /// commit (three frames at 60 Hz): a picture taken at once was of the
 /// frame before it.
 const PRESENT: Duration = Duration::from_millis(50);
+/// How long a screenshot waits for the images it shows at most.
+const IMAGES: Duration = Duration::from_secs(5);
+/// How often a screenshot looks again at images still loading.
+const IMAGE_POLL: Duration = Duration::from_millis(10);
 /// How far one gesture event scrolls at most, in points.
 const GESTURE_STEP: f64 = 20.0;
 /// How far a press may land from the last one, in points, and still count
@@ -141,15 +145,86 @@ impl MacNative {
             let Some(surface) = Surface::with_key(key) else {
                 return;
             };
-            let window = match which {
-                Which::Main => surface.root.ns().window(),
-                Which::Target(id) => crate::window::window_of(&surface, id),
-                Which::Key => crate::window::key_window(&surface),
-            };
-            let Some(window) = window else {
+            let Some(window) = window(&surface, which) else {
                 return;
             };
             *slot = Some(f(&surface, &window));
+        });
+        out
+    }
+
+    /// A picture of the window `find` names, once the window server shows
+    /// what changed so far and the images it shows are in it: while one
+    /// is still loading ([`crate::image::loading`]: read, decoded, handed
+    /// to its view, faded in), checked again once the last commit shows,
+    /// the picture waits, [`IMAGES`] at most; then it is taken as it is,
+    /// the images it lacks logged. The main thread goes on meanwhile.
+    fn shot(
+        &self,
+        find: impl Fn(&Rc<Surface>) -> Result<Retained<NSWindow>, String> + Send + Copy,
+    ) -> Result<Vec<u8>, String> {
+        enum Shot {
+            Loading,
+            Taken(Result<Vec<u8>, String>),
+        }
+        let deadline = Instant::now() + IMAGES;
+        let missing = |surface: &Rc<Surface>, window: &NSWindow| {
+            let mut windows = Vec::new();
+            synth::front_to_back(window, &mut windows);
+            crate::image::loading(surface, &windows)
+        };
+        loop {
+            let last = Instant::now() >= deadline;
+            let loading = self
+                .on_surface(move |surface| -> Result<bool, String> {
+                    let window = find(surface)?;
+                    Ok(!last && !missing(surface, &window).is_empty())
+                })
+                .unwrap_or_else(|| Err("the window is gone".into()))?;
+            if loading {
+                std::thread::sleep(IMAGE_POLL);
+                continue;
+            }
+            // The window server shows a commit a frame or two after it is
+            // made: let it show the last one before taking its picture.
+            self.on_surface(|_| objc2_quartz_core::CATransaction::flush());
+            std::thread::sleep(PRESENT);
+            let shot = self
+                .on_surface(move |surface| -> Result<Shot, String> {
+                    let window = find(surface)?;
+                    // The frame may have started loads of its own (a view
+                    // laid out larger).
+                    let loading = missing(surface, &window);
+                    if !loading.is_empty() && !last {
+                        return Ok(Shot::Loading);
+                    }
+                    if !loading.is_empty() {
+                        log::warn!(
+                            "screenshot taken without the images still loading after {} s: {}",
+                            IMAGES.as_secs(),
+                            loading.join(", ")
+                        );
+                    }
+                    Ok(Shot::Taken(synth::shot(&window)))
+                })
+                .unwrap_or_else(|| Err("the window is gone".into()))?;
+            match shot {
+                Shot::Loading => std::thread::sleep(IMAGE_POLL),
+                Shot::Taken(shot) => return shot,
+            }
+        }
+    }
+
+    /// `f` with the surface, on the main queue, waited for; `None` once
+    /// it is gone.
+    fn on_surface<R: Send>(&self, f: impl FnOnce(&Rc<Surface>) -> R + Send) -> Option<R> {
+        let key = self.key;
+        let mut out = None;
+        let slot = &mut out;
+        DispatchQueue::main().exec_sync(move || {
+            if let Some(surface) = Surface::with_key(key) {
+                *slot = Some(f(&surface));
+            }
         });
         out
     }
@@ -283,6 +358,15 @@ enum Which {
     Key,
 }
 
+/// The window `which` names.
+fn window(surface: &Rc<Surface>, which: Which) -> Option<Retained<NSWindow>> {
+    match which {
+        Which::Main => surface.root.ns().window(),
+        Which::Target(id) => crate::window::window_of(surface, id),
+        Which::Key => crate::window::key_window(surface),
+    }
+}
+
 /// The window the app shows that a call about the app's window acts in
 /// (a screenshot, a resize), with the agent targeting `target`: that
 /// window, else the key one (the frontmost of the app's own). In window
@@ -323,30 +407,40 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
     ))
 }
 
-/// `rect` of `view` (its coordinates) in the window's content, where it is
-/// drawn: AppKit's conversion ([`in_window`]) places it as the frames and
-/// scroll offsets do but leaves the views' layer transforms out, which
-/// hit testing heeds, so each corner moves by what the transforms on the
-/// way shift it ([`crate::input::to_top`]) and the box around them is
-/// where it shows. A thumb centered with a `translate(-50%)` is pressed on
-/// its middle.
-fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
-    crate::scroll::commit_ancestors(view);
+/// The view-backed `NSView` and local rect representing `view`, or `None` when
+/// `view` or a leaf-box ancestor is hidden.
+fn host_rect(view: &crate::view::NshView, rect: NSRect) -> Option<(Retained<NSView>, NSRect)> {
     // A leaf (#2066) is in no window: walk up nested leaf boxes to the nearest
     // view-backed ancestor's container, accumulating each leaf's origin.
-    let plain = if view.is_leaf_layer() {
+    if view.is_leaf_layer() {
         let mut cur = view.clone();
         let mut at = rect;
         while cur.is_leaf_layer() {
+            if cur.ns().isHidden() {
+                return None;
+            }
             let o = cur.ns().frame().origin;
             at.origin.x += o.x;
             at.origin.y += o.y;
             cur = cur.parent_view()?;
         }
-        in_window(&cur.container(), at)?
+        Some((cur.container(), at))
     } else {
-        in_window(view.ns(), rect)?
-    };
+        Some((Retained::from(view.ns()), rect))
+    }
+}
+
+/// The layout box in the window, including native scroll offsets and zoom.
+fn layout_box(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
+    crate::scroll::commit_ancestors(view);
+    let (ns, at) = host_rect(view, rect)?;
+    in_window(&ns, at)
+}
+
+/// The visual bounds used for input. AppKit's window conversion leaves out
+/// layer transforms, so hit testing maps every corner through them.
+fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
+    let plain = layout_box(view, rect)?;
     let (x0, y0) = (rect.origin.x as f32, rect.origin.y as f32);
     let (w, h) = (rect.size.width as f32, rect.size.height as f32);
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -382,21 +476,33 @@ impl Native for MacNative {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
             let view = mounter.views.get(&id)?;
-            if !view.is_shown_in_tree() {
-                return None;
-            }
             mapped(view, view.ns().bounds())
         })
         .flatten()
+    }
+
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.on_main(|surface, _| {
+            let mounter = surface.mounter.borrow();
+            let view = mounter.views.get(&id)?;
+            layout_box(view, view.ns().bounds())
+        })
+        .flatten()
+    }
+
+    fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
+        self.on_main(move |surface, _| {
+            let mounter = surface.mounter.borrow();
+            crate::scroll::room(mounter.views.get(&id)?, horizontal)
+        })
+        .flatten()
+        .map(|(back, on)| (Points(back), Points(on)))
     }
 
     fn text_bounds(&self, text: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
             let view = mounter.views.get(&text)?;
-            if !view.is_shown_in_tree() {
-                return None;
-            }
             let rect = *crate::text::range_rects(&view.state(), start, end).first()?;
             mapped(view, rect)
         })
@@ -709,12 +815,8 @@ impl Native for MacNative {
     }
 
     fn screenshot(&self) -> Result<Vec<u8>, String> {
-        // The window server shows a commit a frame or two after it is
-        // made: let it show the last one before taking its picture.
-        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
-        std::thread::sleep(PRESENT);
-        self.on_window(shown(self.target()), |_, window| synth::shot(window))
-            .unwrap_or_else(|| Err("the window is gone".into()))
+        let which = shown(self.target());
+        self.shot(move |surface| window(surface, which).ok_or_else(|| "the window is gone".into()))
     }
 
     fn resize(&self, width: Points, height: Points) -> Result<(), String> {
@@ -761,21 +863,15 @@ impl Native for MacNative {
             NSApplication::sharedApplication(MainThreadMarker::from(window))
                 .setAppearance(appearance.as_deref());
             crate::window::set_appearance(surface, appearance.as_deref());
+            crate::popup::set_appearance(surface, appearance.as_deref());
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
-        // As with the main window: the window server shows a commit a
-        // frame or two after it is made.
-        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
-        std::thread::sleep(PRESENT);
-        self.on_main(move |surface, _| {
-            let window =
-                crate::window::window_of(surface, window).ok_or("no such window is open")?;
-            synth::shot(&window)
+        self.shot(move |surface| {
+            crate::window::window_of(surface, window).ok_or_else(|| "no such window is open".into())
         })
-        .unwrap_or_else(|| Err("the window is gone".into()))
     }
 
     fn target_window(&self, window: NodeId) -> Result<(), String> {
@@ -814,5 +910,131 @@ mod tests {
         // target, the window with the keyboard (the frontmost shown one).
         assert_eq!(shown(ROOT_ID), Which::Key);
         assert_eq!(shown(7), Which::Target(7));
+    }
+
+    #[test]
+    fn hidden_leaf_layers_report_no_host_rect() {
+        use nsh_core::{MountItem, ViewKind, ViewStyle};
+        use nsh_engine::Environment;
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+        };
+        let root_frame = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            Size::new(Points(200.0), Points(100.0)),
+        );
+        let box_frame = Bounds::new(
+            point(Points(10.0), Points(20.0)),
+            Size::new(Points(100.0), Points(40.0)),
+        );
+        let text_frame = Bounds::new(
+            point(Points(5.0), Points(6.0)),
+            Size::new(Points(50.0), Points(20.0)),
+        );
+        apply(&[
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 11,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 12,
+                kind: ViewKind::Text,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 11,
+                child: 12,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 10,
+                frame: root_frame,
+            },
+            MountItem::Frame {
+                id: 11,
+                frame: box_frame,
+            },
+            MountItem::Frame {
+                id: 12,
+                frame: text_frame,
+            },
+        ]);
+        let leaf_box = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&11)
+            .cloned()
+            .expect("leaf box");
+        let leaf_text = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&12)
+            .cloned()
+            .expect("leaf text");
+        assert!(leaf_box.is_leaf_layer(), "box is a leaf layer");
+        assert!(leaf_text.is_leaf_layer(), "text is a leaf layer");
+
+        let (host, rect) = host_rect(&leaf_text, leaf_text.ns().bounds()).expect("visible leaf");
+        assert_eq!(&*host, &*surface.root.container());
+        assert_eq!(rect.origin.x, 15.0);
+        assert_eq!(rect.origin.y, 26.0);
+
+        // Hiding the leaf text itself must suppress its bounds.
+        apply(&[MountItem::ViewStyle {
+            id: 12,
+            style: Box::new(ViewStyle {
+                hidden: true,
+                ..ViewStyle::default()
+            }),
+        }]);
+        assert!(
+            leaf_text.is_leaf_layer(),
+            "hidden text remains a leaf layer"
+        );
+        assert!(
+            host_rect(&leaf_text, leaf_text.ns().bounds()).is_none(),
+            "visibility: hidden leaf text must not report bounds"
+        );
+
+        // Unhiding the text while hiding its enclosing leaf box must also suppress bounds.
+        apply(&[
+            MountItem::ViewStyle {
+                id: 12,
+                style: Box::new(ViewStyle::default()),
+            },
+            MountItem::ViewStyle {
+                id: 11,
+                style: Box::new(ViewStyle {
+                    hidden: true,
+                    ..ViewStyle::default()
+                }),
+            },
+        ]);
+        assert!(leaf_box.is_leaf_layer(), "hidden box remains a leaf layer");
+        assert!(
+            host_rect(&leaf_text, leaf_text.ns().bounds()).is_none(),
+            "leaf inside visibility: hidden leaf box must not report bounds"
+        );
     }
 }

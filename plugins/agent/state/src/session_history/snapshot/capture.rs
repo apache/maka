@@ -133,7 +133,16 @@ impl Statement for Capture {
         let namespace_id = crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?;
         let mut prefix = super::super::sql::seed(&self.0.owner, &self.0.session)?;
         if let Some(namespace_id) = namespace_id {
-            let mut statement=c.prepare_cached("SELECT h.run,h.sequence,h.admission_sequence,h.step,h.attempt,f.id,f.revision,f.body_content_id,h.prefix_digest,h.tool_use_id,h.fact_id,f.run FROM agent_session_history h JOIN agent_facts f ON f.sequence=h.sequence JOIN agent_run_specs s ON s.run=f.run AND s.owner=?1 AND s.session=?2 WHERE h.namespace_id=?3 AND h.sequence<=?4 ORDER BY h.sequence")?;
+            let mut statement = c.prepare_cached(
+                "SELECT h.run,h.sequence,h.admission_sequence,h.step,h.attempt,f.id,f.revision,
+                        f.body_content_id,h.prefix_digest,h.tool_use_id,h.fact_id,f.run,f.schema_version,
+                        EXISTS(SELECT 1 FROM agent_queue_events q WHERE q.session=?2 AND q.id=f.id),
+                        h.kind,b.content_sha256,COALESCE(b.logical_bytes,length(b.payload))
+                 FROM agent_session_history h JOIN agent_facts f ON f.sequence=h.sequence
+                 JOIN contents b ON b.id=f.body_content_id
+                 JOIN agent_run_specs s ON s.run=f.run AND s.owner=?1 AND s.session=?2
+                 WHERE h.namespace_id=?3 AND h.sequence<=?4 ORDER BY h.sequence",
+            )?;
             let mut rows = statement.query(params![
                 owner,
                 self.0.session,
@@ -143,11 +152,19 @@ impl Statement for Capture {
             while let Some(row) = rows.next()? {
                 let run = super::super::sql::identity(row.get(0)?)?;
                 let sequence = read_u64(row, 1)?;
-                let body = reference(c, row.get(7)?)?;
+                let body_id = row.get(7)?;
+                let body = ContentRef {
+                    digest: row.get(15)?,
+                    bytes: read_u64(row, 16)?,
+                };
+                let tool_use_id: Option<String> = row.get(9)?;
                 let fact = super::super::sql::identity(row.get(10)?)?;
                 let actual_fact: FactId = super::super::sql::identity(row.get(5)?)?;
                 let actual_run: RunId = super::super::sql::identity(row.get(11)?)?;
-                if fact != actual_fact || run != actual_run {
+                if fact != actual_fact
+                    || run != actual_run
+                    || row.get::<_, u32>(12)? != SCHEMA_VERSION
+                {
                     return Err(invalid(
                         "canonical history header identity differs from its original fact",
                     ));
@@ -163,22 +180,27 @@ impl Statement for Capture {
                         .map(super::super::sql::identity)
                         .transpose()?,
                 };
-                pin(c, self.1.id, &body, Some(run))?;
-                let original: RecordedFact = metrics_metadata::original(c, self.1.id, run, &body)?;
-                super::super::sql::validate_source_record(
-                    c,
-                    run,
-                    fact,
-                    admission_sequence,
-                    &scope,
-                    &original,
-                )?;
-                if original.revision != read_u64(row, 6)? {
-                    return Err(invalid("canonical history original revision differs"));
-                }
                 let admitted = admissions
                     .get_mut(&run)
                     .ok_or_else(|| invalid("snapshot fact has no original owned Run admission"))?;
+                let original: RecordedFact = super::super::sql::decode_original(c, body_id, &body)?;
+                if admitted.1 != admission_sequence
+                    || original.run != run
+                    || original.id != fact
+                    || original.schema_version != SCHEMA_VERSION
+                    || original.revision != read_u64(row, 6)?
+                {
+                    return Err(invalid(
+                        "canonical history original identity, admission or revision differs",
+                    ));
+                }
+                super::super::sql::validate_source_fields(
+                    c,
+                    &original,
+                    &scope,
+                    &row.get::<_, String>(14)?,
+                    tool_use_id.as_deref(),
+                )?;
                 if let Fact::RunAdmitted { spec } = &original.fact {
                     if admitted.0 != original.id
                         || admitted.1 != sequence
@@ -195,17 +217,23 @@ impl Statement for Capture {
                         "snapshot source prefix index is incomplete; explicit history rebuild required",
                     ));
                 }
-                builder.add(Entry::Fact {
-                    run,
-                    sequence,
-                    admission_sequence,
-                    step: scope.step,
-                    attempt: scope.attempt,
-                    tool_use_id: row.get(9)?,
-                    id: fact,
-                    revision: read_u64(row, 6)?,
-                    body,
-                })?;
+                builder.add_entry(
+                    Entry::Fact {
+                        run,
+                        sequence,
+                        admission_sequence,
+                        step: scope.step,
+                        attempt: scope.attempt,
+                        tool_use_id,
+                        id: fact,
+                        revision: read_u64(row, 6)?,
+                        body,
+                    },
+                    Some((body_id, &original)),
+                )?;
+                if !row.get::<_, bool>(13)? {
+                    continue;
+                }
                 let mut after = None;
                 loop {
                     let page = super::super::sql::sources_at(
@@ -250,7 +278,7 @@ impl Statement for Capture {
             let mut runs = runs.query(params![owner, self.0.session])?;
             let mut members = c.prepare_cached(
                 "SELECT b.content_sha256,COALESCE(b.logical_bytes,length(b.payload)),r.first_sequence,
-                        r.inherited=1 OR EXISTS(SELECT 1 FROM agent_run_content p WHERE p.run=r.run AND p.content_id=r.content_id)
+                        r.inherited=1 OR EXISTS(SELECT 1 FROM agent_run_content p WHERE p.run=r.run AND p.content_id=r.content_id),r.content_id
                  FROM agent_history_content r JOIN contents b ON b.id=r.content_id
                  WHERE r.owner=? AND r.session=? AND r.run=? AND r.first_sequence<=?
                  ORDER BY r.content_id",
@@ -270,7 +298,8 @@ impl Statement for Capture {
                             "snapshot payload lost its original Run content custody",
                         ));
                     }
-                    builder.add(Entry::Payload {
+                    pin_row(c, self.1.id, row.get(4)?, Some(run))?;
+                    builder.append_indexed(Entry::Payload {
                         run: Some(run),
                         introduced_sequence: Some(read_u64(row, 2)?),
                         content: ContentRef {
@@ -317,6 +346,16 @@ impl Statement for Capture {
         let mut manifest = builder.finish(Origin::Canonical {
             cut: self.1.cut.clone(),
         })?;
+        if continuation == Some(Continuation::OrdinaryNativeV1) {
+            let names = crate::cells::loaded(c, &self.0.session)?;
+            if Manifest::valid_loaded_tools(&names) {
+                manifest.loaded_tools = names;
+            } else {
+                continuation = Some(Continuation::Unavailable {
+                    reason: ContinuationRejection::LoadedTools,
+                });
+            }
+        }
         manifest.continuation = continuation;
         manifest.applied_role = c
             .query_row(
@@ -374,7 +413,6 @@ fn continuation_rejection(
          WHEN EXISTS(SELECT 1 FROM agent_rooms WHERE owner=?1 AND session=?2)
            OR EXISTS(SELECT 1 FROM agent_room_members WHERE member_session=?2) THEN 'room'
          WHEN EXISTS(SELECT 1 FROM agent_session_values WHERE session=?2) THEN 'saved_cell_state'
-         WHEN EXISTS(SELECT 1 FROM agent_session_loaded_tools WHERE session=?2) THEN 'loaded_tools'
          WHEN EXISTS(SELECT 1 FROM agent_standalone_cell_events WHERE session=?2)
            OR EXISTS(SELECT 1 FROM agent_cells WHERE session=?2 AND run IS NULL) THEN 'standalone_cell'
          WHEN EXISTS(SELECT 1 FROM session_control WHERE id=?2 AND archived=1) THEN 'archived'
@@ -398,16 +436,15 @@ fn continuation_rejection(
 }
 
 pub(super) fn reference(c: &Connection, row: i64) -> Result<ContentRef, StoreError> {
-    c.query_row(
+    c.prepare_cached(
         "SELECT content_sha256,COALESCE(logical_bytes,length(payload)) FROM contents WHERE id=?",
-        [row],
-        |r| {
-            Ok(ContentRef {
-                digest: r.get(0)?,
-                bytes: read_u64(r, 1)?,
-            })
-        },
-    )
+    )?
+    .query_row([row], |r| {
+        Ok(ContentRef {
+            digest: r.get(0)?,
+            bytes: read_u64(r, 1)?,
+        })
+    })
     .map_err(Into::into)
 }
 
@@ -429,7 +466,17 @@ impl<'a> Builder<'a> {
         }
     }
     pub(super) fn add(&mut self, entry: Entry) -> Result<(), StoreError> {
-        index_entry(self.c, self.id, self.ordinal, &entry)?;
+        self.add_entry(entry, None)
+    }
+    fn add_entry(
+        &mut self,
+        entry: Entry,
+        original: Option<(i64, &RecordedFact)>,
+    ) -> Result<(), StoreError> {
+        index_entry(self.c, self.id, self.ordinal, &entry, original)?;
+        self.append_indexed(entry)
+    }
+    fn append_indexed(&mut self, entry: Entry) -> Result<(), StoreError> {
         self.ordinal = self
             .ordinal
             .checked_add(1)
@@ -450,8 +497,8 @@ impl<'a> Builder<'a> {
         };
         page.validate().map_err(invalid)?;
         let blob = ContentBlob::json(&page)?;
-        blob.store(self.c)?;
-        pin(self.c, self.id, blob.reference(), None)?;
+        let row = blob.store(self.c)?;
+        pin_row(self.c, self.id, row, None)?;
         index_page(
             self.c,
             self.id,
@@ -473,6 +520,7 @@ impl<'a> Builder<'a> {
             id: self.id,
             origin,
             continuation: None,
+            loaded_tools: Vec::new(),
             applied_role: None,
             inventory: self.previous,
             objects: objects
@@ -500,6 +548,7 @@ pub(super) fn index_entry(
     id: SnapshotId,
     ordinal: u64,
     entry: &Entry,
+    original: Option<(i64, &RecordedFact)>,
 ) -> Result<(), StoreError> {
     let (kind, run, sequence, position) = match entry {
         Entry::Position { row, compact } => {
@@ -543,8 +592,12 @@ pub(super) fn index_entry(
         Entry::Imported { ordinal, .. } => ("imported", None, None, Some(*ordinal)),
         Entry::Payload { run, content, .. } => return pin(c, id, content, *run),
     };
-    for reference in entry.content_refs() {
-        pin(c, id, reference, run)?;
+    if let Some((body_id, _)) = original {
+        pin_row(c, id, body_id, run)?;
+    } else {
+        for reference in entry.content_refs() {
+            pin(c, id, reference, run)?;
+        }
     }
     let historical = if let Entry::Run { run, spec, .. } = entry {
         let value: RunSpec = read::decode_registered(c, id, spec, Some(*run))?;
@@ -556,11 +609,11 @@ pub(super) fn index_entry(
         c,
         id,
         entry,
-        super::metrics_metadata::IndexPhase::Inventory,
+        super::metrics_metadata::IndexPhase::Inventory(original.map(|(_, record)| record)),
     )?;
-    c.execute(
+    c.prepare_cached(
         "INSERT INTO agent_history_snapshot_entries(snapshot,ordinal,kind,run,sequence,position,entry_json,historical,fact_kind,model_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        params![
+    )?.execute(params![
             id.to_string(),
             bind_u64(ordinal)?,
             kind,

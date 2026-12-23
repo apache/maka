@@ -252,10 +252,22 @@ impl Owner {
             .executor
             .as_ref()
             .is_some_and(|executor| is_external_selection(&executor.selection))
-            && let Some(native_access) = configuration.native_access_before_external
         {
-            configuration.permissions.access = native_access;
+            Owner::apply_native_access(&mut configuration);
         }
+        let host_capabilities = if configuration.host_capabilities.is_empty()
+            || configuration.permissions.access == WorkspaceAccess::ReadOnly
+            || self.store.checkpoint_execution().is_some()
+            || self.scheduler.investigation_profile(session_id).is_some()
+        {
+            HostCapabilities::default()
+        } else if let Some(caller) = self.agent_caller(parent).await? {
+            configuration
+                .host_capabilities
+                .intersect(caller.host_capabilities)
+        } else {
+            configuration.host_capabilities
+        };
         let permission_ceiling = maka_sandbox::Permissions {
             sandbox: self
                 .capture_sandbox(&configuration, parent.sandbox_floor())
@@ -310,6 +322,13 @@ impl Owner {
                         .and_then(crate::executor::Accepted::editing_tools)
                 }),
         )?;
+        let excluded = match (host_capabilities.desktop, host_capabilities.browser) {
+            (true, true) => &[][..],
+            (false, true) => &["Desktop"][..],
+            (true, false) => &["Browser"][..],
+            (false, false) => &["Desktop", "Browser"][..],
+        };
+        let catalog = catalog.excluding(excluded);
         let selection = crate::tools::SelectionSnapshot {
             definitions: catalog.definitions().cloned().collect(),
             direct_only: catalog.direct_only_names().into_iter().collect(),
@@ -322,6 +341,7 @@ impl Owner {
             } else {
                 self.tool_basis
                     .iter()
+                    .filter(|tool| !excluded.contains(&tool.name()))
                     .map(crate::tools::SelectedTool::declaration)
                     .collect()
             },
@@ -378,6 +398,7 @@ impl Owner {
             workspace: configuration.workspace.path.clone(),
             permission_basis,
             permission_ceiling,
+            host_capabilities,
             network_approval_ceiling,
             filesystem_approval_ceiling,
             backend,

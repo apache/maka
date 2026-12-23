@@ -221,8 +221,10 @@ impl Ctl {
         let (up, n) = nudge.direction();
         let (min, max) = self.bounds();
         let step = numeric::steps(self.step_size(), n);
-        self.text
-            .with(|text| numeric::step_text(text, up, step, min, max))
+        self.text.with(|text| {
+            numeric::step_text(&numeric::normalize_number_text(text), up, step, min, max)
+                .map(|next| numeric::with_separator_of(next, text))
+        })
     }
 
     /// Whether a step can change the value (tracked): from the numbers,
@@ -234,8 +236,9 @@ impl Ctl {
         let (up, n) = nudge.direction();
         let (min, max) = self.bounds();
         let step = numeric::steps(self.step_size(), n);
-        self.text
-            .with(|text| numeric::can_step_text(text, up, step, min, max))
+        self.text.with(|text| {
+            numeric::can_step_text(&numeric::normalize_number_text(text), up, step, min, max)
+        })
     }
 
     /// Reports `n` when it is not the number the field holds.
@@ -253,15 +256,23 @@ impl Ctl {
         if let Some(task) = self.correction.replace(None) {
             task.cancel();
         }
-        let normalized = numeric::normalize_number_text(typed);
         let before = self.text.get_untracked();
+        if self.disabled.get_untracked() || self.readonly.get_untracked() {
+            // Disabled and read-only fields reject stray native text edits and
+            // restore the displayed text without emitting `Change`.
+            self.show(typed, before);
+            return;
+        }
+        let normalized = numeric::normalize_number_text(typed);
         if !numeric::is_number_text(&normalized) {
             self.show(typed, before);
             return;
         }
         let n = numeric::parse_number(&normalized);
         self.pending.replace(None);
-        self.show(typed, normalized);
+        // The field keeps the user's decimal separator; the number reads a
+        // comma as the point.
+        self.show(typed, numeric::ascii_number_text(typed));
         self.report(n);
     }
 
@@ -291,7 +302,7 @@ impl Ctl {
         let Some(next) = untracked(|| self.stepped(nudge)) else {
             return;
         };
-        let n = numeric::parse_number(&next);
+        let n = numeric::parse_number(&numeric::normalize_number_text(&next));
         if self.controlled.get() {
             if let Some(n) = n {
                 self.pending.replace(Some((n, next)));
@@ -310,7 +321,12 @@ impl Ctl {
     /// range (none for a text that reads as none).
     fn commit(self) -> Option<f64> {
         let text = self.text.get_untracked();
-        let typed = numeric::parse_number(&text);
+        let typed = numeric::parse_number(&numeric::normalize_number_text(&text));
+        if self.disabled.get_untracked() || self.readonly.get_untracked() {
+            // Disabled and read-only fields must not clamp, rewrite text, or
+            // emit `Change` on blur or submit.
+            return typed;
+        }
         let (min, max) = untracked(|| self.bounds());
         let held = typed.map(|v| numeric::clamp_to(v, min, max));
         if held.is_some() {
@@ -321,13 +337,19 @@ impl Ctl {
             let value = self.value.get_untracked().filter(|v| v.is_finite());
             self.held.replace(value);
             if typed != value {
-                self.text
-                    .set(value.map(numeric::number_text).unwrap_or_default());
+                self.text.set(
+                    value
+                        .map(|v| numeric::with_separator_of(numeric::number_text(v), &text))
+                        .unwrap_or_default(),
+                );
             }
         } else if let (Some(typed), Some(held)) = (typed, held)
             && typed != held
         {
-            self.text.set(numeric::number_text(held));
+            self.text.set(numeric::with_separator_of(
+                numeric::number_text(held),
+                &text,
+            ));
         }
         held
     }
@@ -344,9 +366,15 @@ impl Ctl {
         self.held.replace(value);
         let shown = match self.pending.replace(None) {
             Some((n, text)) if Some(n) == value => text,
-            _ => value.map(numeric::number_text).unwrap_or_default(),
+            _ => value
+                .map(|v| {
+                    let text = numeric::number_text(v);
+                    self.text
+                        .with_untracked(|like| numeric::with_separator_of(text, like))
+                })
+                .unwrap_or_default(),
         };
-        self.text.set(shown);
+        untracked(|| self.text.set(shown));
     }
 
     /// What screen readers get of the field: the number it reads as
@@ -357,8 +385,9 @@ impl Ctl {
         AccessibilityValue {
             min: min.map(|v| v as f32),
             max: max.map(|v| v as f32),
-            now: numeric::parse_number(&text).map(|v| v as f32),
+            now: numeric::parse_number(&numeric::normalize_number_text(&text)).map(|v| v as f32),
             text: (!text.is_empty()).then(|| text.into()),
+            ..Default::default()
         }
     }
 }
@@ -404,12 +433,25 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
     effect(move || ctl.follow(props.value.get().filter(|v| v.is_finite())));
     let focused = signal(false);
     bind_while_when(
-        move || focused.get(),
+        move || focused.get() && !props.disabled.get() && !props.readonly.get(),
         When::Always,
         KEYS,
         move |nudge| ctl.nudge(nudge),
     );
     let field = element_ref();
+    // Turning disabled while focused drops the keyboard focus immediately so
+    // no platform can leave a stale focus or active step key bindings behind.
+    effect(move || {
+        if props.disabled.get() {
+            untracked(move || {
+                if focused.get() {
+                    focused.set(false);
+                    field.blur();
+                    cx.emit(NumberInputEvent::Blur);
+                }
+            });
+        }
+    });
     cx.methods(NumberInputApi {
         field,
         disabled: props.disabled,
@@ -450,15 +492,25 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
         })
         .on_change(move |text: &str| ctl.edit(text))
         .on_focus(move || {
+            if props.disabled.get_untracked() {
+                field.blur();
+                return;
+            }
             focused.set(true);
             cx.emit(NumberInputEvent::Focus);
         })
         .on_blur(move || {
+            let was_focused = focused.get_untracked();
             focused.set(false);
-            let _ = ctl.commit();
-            cx.emit(NumberInputEvent::Blur);
+            if was_focused {
+                let _ = ctl.commit();
+                cx.emit(NumberInputEvent::Blur);
+            }
         })
         .on_submit(move |_: &str| {
+            if props.disabled.get_untracked() {
+                return;
+            }
             let value = ctl.commit();
             cx.emit(NumberInputEvent::Submit(value));
         })
@@ -492,8 +544,8 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
             .child(content.place(|c| c))
     };
     let root = view().disabled(props.disabled);
-    let prefix = props.prefix.place(|c| c);
-    let suffix = props.suffix.place(|c| c);
+    let prefix = props.prefix.place(move |c| c.disabled(props.disabled));
+    let suffix = props.suffix.place(move |c| c.disabled(props.disabled));
     if props.controls_right.get_untracked() {
         // A terminal sets the pair side by side on the field's row, − then
         // +, as a row reads, where a column of them would be two rows high

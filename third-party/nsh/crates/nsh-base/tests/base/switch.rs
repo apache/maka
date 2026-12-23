@@ -137,3 +137,81 @@ fn its_help_line_is_read_after_the_switch_name() {
         Ok(Some("Sent to your phone.".to_owned()))
     );
 }
+
+/// A switch whose thumb turns blue on `hover:`, with a label beside the
+/// track so the mouse can be over the switch and not the thumb.
+#[component]
+fn HoverThumb() -> impl IntoElement {
+    view().child(
+        switch()
+            .accessibility_label("Hover")
+            .track_class("w-20 h-5")
+            .thumb_class("w-2 h-2 bg-[#ff0000] hover:bg-[#0000ff]")
+            .child(text("Label")),
+    )
+}
+
+/// #5852: the thumb's `hover:` follows the switch, as its `checked:` and
+/// `active:` do, wherever on the switch the mouse is.
+#[test]
+fn the_thumbs_hover_follows_the_switch() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HoverThumb>())
+    };
+    config.environment.os = nsh_core::platform::Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    let seen = Seen::default();
+    let log = seen.clone();
+    app.observe(move |_: &str, batch: &MountBatch| {
+        log.lock().unwrap().extend(batch.items.iter().cloned());
+    });
+    app.first_render().unwrap();
+    // The last background each view was sent is blue (0xRRGGBBAA).
+    let blue_now = |seen: &Seen| {
+        let mut last = std::collections::HashMap::new();
+        for item in seen.lock().unwrap().iter() {
+            if let MountItem::ViewStyle { id, style } = item {
+                last.insert(*id, style.background_color.0);
+            }
+        }
+        last.values().any(|&c| c >> 8 == 0xff)
+    };
+    assert!(!blue_now(&seen));
+    app.hover("text:Label").unwrap();
+    app.settle();
+    assert!(blue_now(&seen), "the thumb takes its hover: class");
+}
+
+/// A required switch, invalid once Submit is pressed.
+#[component]
+fn RequiredSwitch() -> impl IntoElement {
+    let error = signal(false);
+    view()
+        .child(
+            switch()
+                .accessibility_label("Alerts")
+                .invalid(Prop::bind(move || error.get()))
+                .child(text("Alerts option")),
+        )
+        .child(
+            view()
+                .on_press(move |_: &()| error.set(true))
+                .child(text("Submit")),
+        )
+}
+
+#[test]
+fn invalid_reaches_the_switch_screen_readers_focus() {
+    let (mut app, _seen) = start::<RequiredSwitch>();
+    assert!(
+        !app.screen()
+            .accessibility_state("label:Alerts")
+            .unwrap()
+            .invalid
+    );
+    app.press("text:Submit").unwrap();
+    let state = app.screen().accessibility_state("label:Alerts").unwrap();
+    assert!(state.invalid, "screen readers hear the switch is invalid");
+    assert!(state.checked.is_some(), "and its value stays");
+}

@@ -31,7 +31,8 @@
 //! their rasterized bitmap.
 //!
 //! Animated GIF / PNG / WebP images play through a keyframe animation of the
-//! layer's `contents`. The `placeholder` shows until the image arrives (and
+//! layer's `contents`. GIF and WebP stop on the last frame after a finite
+//! number of plays. The `placeholder` shows until the image arrives (and
 //! stays on error); an image that had to load fades in over `fadeDuration`
 //! (default 0, as iOS).
 
@@ -570,6 +571,8 @@ pub(crate) struct Picture {
     pub(crate) key_times: Arc<[f64]>,
     /// One loop of the animation, in seconds.
     pub(crate) duration: f64,
+    /// Total plays, or zero to repeat forever.
+    pub(crate) plays: u32,
     /// Its own size (an SVG's in points: what it lays out at and reports,
     /// whatever its file name says), whatever size it was decoded at.
     natural: Natural,
@@ -588,6 +591,7 @@ impl Picture {
             backing: PictureBacking::Surface(surface),
             key_times: Arc::new([0.0, 1.0]),
             duration: 0.0,
+            plays: 1,
             natural,
         }
     }
@@ -596,12 +600,14 @@ impl Picture {
         frames: Arc<[CFRetained<CGImage>]>,
         key_times: Arc<[f64]>,
         duration: f64,
+        plays: u32,
         natural: Natural,
     ) -> Self {
         Self {
             backing: PictureBacking::Images(frames),
             key_times,
             duration,
+            plays,
             natural,
         }
     }
@@ -1053,6 +1059,7 @@ impl Look {
                     Arc::new([filtered]),
                     picture.key_times.clone(),
                     picture.duration,
+                    picture.plays,
                     picture.natural,
                 )
             }
@@ -1068,6 +1075,7 @@ impl Look {
                     frames.into(),
                     picture.key_times.clone(),
                     picture.duration,
+                    picture.plays,
                     picture.natural,
                 )
             }
@@ -1305,6 +1313,43 @@ fn fetch(
     })
 }
 
+/// ImageIO reports total plays for both formats, including the first
+/// pass for a GIF. A GIF without a looping extension plays once.
+fn animation_plays(source: &CGImageSource) -> u32 {
+    use objc2_image_io::{
+        kCGImagePropertyGIFDictionary, kCGImagePropertyGIFLoopCount,
+        kCGImagePropertyWebPDictionary, kCGImagePropertyWebPLoopCount,
+    };
+
+    // SAFETY: ImageIO documents these dictionaries with CFString keys
+    // and the loop counts as CFNumbers.
+    unsafe {
+        let Some(props) = source.properties(None) else {
+            return 0;
+        };
+        let props: &CFDictionary<CFString, CFType> = props.cast_unchecked();
+        for (format, key) in [
+            (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFLoopCount),
+            (
+                kCGImagePropertyWebPDictionary,
+                kCGImagePropertyWebPLoopCount,
+            ),
+        ] {
+            if let Some(dict) = props.get(format)
+                && let Some(dict) = dict.downcast_ref::<CFDictionary>()
+            {
+                let dict: &CFDictionary<CFString, CFType> = dict.cast_unchecked();
+                return dict
+                    .get(key)
+                    .and_then(|v| v.downcast_ref::<CFNumber>().and_then(|n| n.as_i64()))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(1);
+            }
+        }
+    }
+    0
+}
+
 /// Decodes `bytes` at `target` with ImageIO (a thumbnail when it shrinks:
 /// `CGImageSourceCreateThumbnailAtIndex`), every frame of an animation
 /// when it asks, the one image of a still file of several (an icon's that
@@ -1380,10 +1425,16 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             at += delay;
         }
         key_times.push(1.0);
+        let plays = if frames.len() > 1 {
+            animation_plays(&source)
+        } else {
+            1
+        };
         Ok(Picture::from_images(
             frames.into(),
             key_times.into(),
             total as f64 / 100.0,
+            plays,
             natural,
         ))
     }
@@ -1392,95 +1443,31 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
 /// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)),
 /// taken as it is: no decode, at its own size; any thread.
 fn from_rgba(data: &ImageData) -> Result<Picture, String> {
-    let (width, height, rgba) = data.rgba().ok_or("not an RGBA image")?;
+    use nsh_platform_apple::rgba;
+
+    let (width, height, pixels) = data.rgba().ok_or("not an RGBA image")?;
     let natural = Natural::Pixels(width, height);
-    if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
-        let image = opaque_image(data).ok_or("cannot make a CGImage")?;
+    if rgba::is_opaque(pixels) {
+        let image = rgba::opaque_image(data).ok_or("cannot make a CGImage")?;
         return Ok(Picture::from_images(
             Arc::new([image]),
             Arc::new([0.0, 1.0]),
             0.0,
+            1,
             natural,
         ));
     }
-    if let Some(surface) = rgba_surface(width as usize, height as usize, rgba, true) {
+    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, true) {
         return Ok(Picture::from_surface(surface, natural));
     }
-    let image = premultiplied_image(width, height, rgba).ok_or("cannot make a CGImage")?;
+    let image = rgba::premultiplied_image(width, height, pixels).ok_or("cannot make a CGImage")?;
     Ok(Picture::from_images(
         Arc::new([image]),
         Arc::new([0.0, 1.0]),
         0.0,
+        1,
         natural,
     ))
-}
-
-/// Keep the source alive until CoreGraphics releases its last reference.
-fn opaque_image(source: &ImageData) -> Option<CFRetained<CGImage>> {
-    let (width, height, rgba) = source.rgba()?;
-    use std::{ffi::c_void, ptr::NonNull};
-
-    use objc2_core_graphics::{
-        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImageAlphaInfo,
-        CGImageByteOrderInfo, kCGColorSpaceSRGB,
-    };
-
-    unsafe extern "C-unwind" fn release(info: *mut c_void, _: NonNull<c_void>, _: usize) {
-        // SAFETY: `info` is the Box transferred to this provider below,
-        // and CoreGraphics calls this exactly once when it releases it.
-        drop(unsafe { Box::from_raw(info.cast::<ImageData>()) });
-    }
-
-    // SAFETY: a constant of CoreGraphics.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
-    let owner = Box::into_raw(Box::new(source.clone()));
-    // SAFETY: ImageData shares the immutable pixels with `source`. The
-    // provider owns that clone, so the bytes outlive all its readers.
-    let provider = unsafe {
-        CGDataProvider::with_data(
-            owner.cast(),
-            rgba.as_ptr().cast(),
-            rgba.len(),
-            Some(release),
-        )
-    };
-    let Some(provider) = provider else {
-        // SAFETY: no provider was created to take ownership of the Box.
-        drop(unsafe { Box::from_raw(owner) });
-        return None;
-    };
-    // SAFETY: ImageData validates the dimensions and buffer length. The
-    // image retains the provider; null decode uses the default mapping.
-    unsafe {
-        CGImage::new(
-            width as usize,
-            height as usize,
-            8,
-            32,
-            width as usize * 4,
-            Some(&space),
-            CGBitmapInfo(CGImageAlphaInfo::NoneSkipLast.0 | CGImageByteOrderInfo::Order32Big.0),
-            Some(&provider),
-            std::ptr::null(),
-            true,
-            CGColorRenderingIntent::RenderingIntentDefault,
-        )
-    }
-}
-
-fn premultiplied_image(width: u32, height: u32, rgba: &[u8]) -> Option<CFRetained<CGImage>> {
-    let mut pixels = rgba.to_vec();
-    for px in pixels.as_chunks_mut::<4>().0 {
-        let a = u16::from(px[3]);
-        for c in &mut px[..3] {
-            *c = ((u16::from(*c) * a + 127) / 255) as u8;
-        }
-    }
-    let mut raster = nsh_core::svg::Raster::default();
-    raster.width = width;
-    raster.height = height;
-    raster.pixels = pixels;
-    rgba_image(&raster)
 }
 
 /// Draws an SVG, its longest side `longest` pixels; any thread.
@@ -1500,6 +1487,7 @@ fn decode_svg(bytes: &[u8], longest: u32) -> Result<Picture, String> {
         Arc::new([image]),
         Arc::new([0.0, 1.0]),
         0.0,
+        1,
         natural,
     ))
 }
@@ -1788,7 +1776,8 @@ pub(crate) fn set(
     let restart = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
-        s.decor_mut().set_fit(mode, options.position);
+        s.decor_mut()
+            .set_fit(mode, options.position, options.rendering);
         let image = s.image.get_or_insert_with(Box::default);
         image.surface = surface.key();
         let same_source = image.source.as_ref().map(|i| &i.uri) == source.map(|i| &i.uri);
@@ -2152,7 +2141,10 @@ fn loaded(
                 quiet(|| s.decor_mut().set_image(Some((picture, natural)), fade));
             }
             // The placeholder (if any) stays.
-            Err(message) => log::warn!("image failed: {message}"),
+            Err(message) => {
+                let uri = image.source.as_ref().map_or("", |s| &*s.uri);
+                log::warn!("image `{uri}` failed: {message}");
+            }
         }
         (events, id)
     };
@@ -2181,6 +2173,64 @@ fn loaded(
     }
 }
 
+/// The images a picture of `windows` would miss, by URI: those [`missing`]
+/// from the image views and canvases shown in them. Views out of sight
+/// (hidden, a screen under the top one, clipped away) are left out. A
+/// test's screenshot waits for none to be left ([`crate::agent`]).
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(
+    surface: &Surface,
+    windows: &[Retained<objc2_app_kit::NSWindow>],
+) -> Vec<String> {
+    let views: Vec<NshView> = surface.mounter.borrow().views.values().cloned().collect();
+    let mut uris = Vec::new();
+    for view in views {
+        let missing = missing(&view);
+        if missing.is_empty() {
+            continue;
+        }
+        // A leaf is in no view hierarchy: its window is its host's.
+        let mut host = view.clone();
+        while host.is_leaf_layer() {
+            let Some(parent) = host.parent_view() else {
+                break;
+            };
+            host = parent;
+        }
+        let Some(window) = host.ns().window() else {
+            continue;
+        };
+        if windows
+            .iter()
+            .any(|w| std::ptr::eq::<objc2_app_kit::NSWindow>(&**w, &*window))
+            && view.shown()
+        {
+            uris.extend(missing);
+        }
+    }
+    uris
+}
+
+/// What `view` does not show yet of what it will, by URI: its source while
+/// it waits for a size to decode at, loads (a first load or a larger size)
+/// or fades in, and the bitmaps its canvas still loads. A failed image is
+/// not missing: the view shows what it shows on error.
+#[cfg(any(feature = "dev", test))]
+fn missing(view: &NshView) -> Vec<String> {
+    let s = view.state();
+    let image = s.image.as_ref().and_then(|image| {
+        let source = image.source.as_ref()?;
+        let fading = || s.decor().is_some_and(crate::decor::Decor::fading);
+        (image.pending || image.load.is_some() || fading()).then(|| source.uri.to_string())
+    });
+    let canvas = s
+        .canvas
+        .as_deref()
+        .into_iter()
+        .flat_map(crate::canvas::loading);
+    image.into_iter().chain(canvas).collect()
+}
+
 /// The natural size in points of a picture of `own` size loaded from
 /// `source`: the size the source declares, an SVG's intrinsic size, or its
 /// pixels over the file name's density.
@@ -2205,6 +2255,107 @@ mod tests {
 
     const SVG_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#000"/></svg>"##;
     const SVG_LOGO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"><rect width="24" height="24" fill="#f00"/><rect x="24" width="24" height="24" fill="#00f"/></svg>"##;
+
+    #[test]
+    fn missing_lists_what_an_image_view_still_loads() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+        use nsh_engine::Environment;
+
+        // SAFETY: a detached hierarchy with no windows, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = Surface::detached_for_tests(mtm, Environment::default());
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ] {
+                mounter.apply(&surface, &item);
+            }
+        }
+        let view = surface.mounter.borrow().views.get(&2).cloned().unwrap();
+        let uri = "https://example.com/a.png";
+        let source = ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        // Waiting for a size to decode at.
+        assert!(view.state().image.as_ref().unwrap().pending);
+        assert_eq!(missing(&view), [uri]);
+
+        // Loading, as `start` leaves it.
+        {
+            let mut s = view.state_mut();
+            let image = s.image.as_mut().unwrap();
+            image.pending = false;
+            image.load = Some(Load {
+                ticket: None,
+                ids: (0, 0),
+            });
+        }
+        assert_eq!(missing(&view), [uri]);
+
+        // Fading in, until Core Animation is done with the fade.
+        let generation = view.state().image.as_ref().unwrap().generation;
+        let picture = decoded(SVG_LOGO, 0).unwrap();
+        let lease = DisplayLease::none();
+        view.state_mut().image.as_mut().unwrap().options.fade_ms = Some(300.0);
+        loaded(&surface, &view, generation, Ok((picture, lease)), true);
+        assert!(view.state().image.as_ref().unwrap().load.is_none());
+        assert_eq!(missing(&view), [uri]);
+
+        // A failed image is not waited for: the view shows its error.
+        let view = {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+            ] {
+                mounter.apply(&surface, &item);
+            }
+            mounter.views.get(&3).cloned().unwrap()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&ImageSource {
+                uri: "asset:/missing.png".into(),
+                ..Default::default()
+            }),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert_eq!(missing(&view), ["asset:/missing.png"]);
+        let generation = {
+            let mut s = view.state_mut();
+            let image = s.image.as_mut().unwrap();
+            image.pending = false;
+            image.generation
+        };
+        loaded(&surface, &view, generation, Err("not found".into()), false);
+        assert!(missing(&view).is_empty());
+    }
 
     /// `bytes` decoded with its longest side `longest` pixels (0: its own).
     fn decoded(bytes: &[u8], longest: u32) -> Result<Picture, String> {
@@ -2365,8 +2516,12 @@ mod tests {
         for _ in 0..30 {
             let start = Instant::now();
             let image = if baseline {
-                premultiplied_image(width, height, std::hint::black_box(data.rgba().unwrap().2))
-                    .unwrap()
+                nsh_platform_apple::rgba::premultiplied_image(
+                    width,
+                    height,
+                    std::hint::black_box(data.rgba().unwrap().2),
+                )
+                .unwrap()
             } else {
                 from_rgba(std::hint::black_box(&data))
                     .unwrap()
@@ -2404,6 +2559,7 @@ mod tests {
             Arc::new([cg.clone()]),
             Arc::new([0.0, 1.0]),
             0.0,
+            1,
             picture.natural,
         );
         assert!(!cg_picture.is_surface());
@@ -2412,6 +2568,7 @@ mod tests {
             vec![cg; 3].into(),
             Arc::new([0.0, 0.33, 0.66, 1.0]),
             0.3,
+            1,
             picture.natural,
         );
         assert_eq!(animated.cost(), cg_picture.cost() * 3);
@@ -3003,6 +3160,60 @@ mod tests {
         let space = CGImage::color_space(Some(&cg)).expect("color space");
         let name = CGColorSpace::name(Some(&space)).expect("named space");
         assert_eq!(&*name, p3);
+    }
+
+    #[test]
+    fn animated_webp_keeps_its_play_count_through_filters() {
+        // Two 1x1 lossless frames (red, blue), 100 ms each, two plays.
+        let webp = b"RIFF\x84\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0\0\
+                     ANIM\x06\0\0\0\xff\xff\xff\xff\x02\0\
+                     ANMF(\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0d\0\0\x02\
+                     VP8L\x0f\0\0\0/\0\0\0\0\x07\x10\xfd\x8f\xfe\x07\x22\xa2\xff\x01\0\
+                     ANMF(\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0d\0\0\0\
+                     VP8L\x0f\0\0\0/\0\0\0\0\x07\x10\xd1\xff\xfe\x07\x22\xa2\xff\x01\0";
+        let picture = decoded(webp, 0).unwrap();
+        assert_eq!(picture.frame_count(), 2);
+        assert_eq!(picture.plays, 2);
+        let filtered = Look {
+            blur: 1.0,
+            ..Look::default()
+        }
+        .apply(&picture);
+        assert_eq!(filtered.plays, 2);
+    }
+
+    #[test]
+    fn animated_gif_respects_play_count_and_holds_last_frame() {
+        use objc2_foundation::ns_string;
+        use objc2_quartz_core::CAMediaTiming;
+
+        let mut decor = crate::decor::Decor::default();
+        let key = ns_string!("frames");
+        for (repeats, plays) in [(None, 1.0), (Some(2), 3.0), (Some(0), f32::INFINITY)] {
+            let mut gif = animated_gif_two_frames();
+            // The Netscape extension starts after the 19-byte header and color table.
+            if let Some(count) = repeats {
+                gif[35] = count;
+            } else {
+                gif.drain(19..38);
+            }
+            let picture = decoded(&gif, 0).unwrap();
+            let frames = picture.animation_objects().unwrap();
+            decor.set_image(Some((&picture, (1.0, 1.0))), 0.0);
+            let layer = decor.picture_layer();
+            // SAFETY: set_image installed the animation and a CGImage on this layer.
+            let animation = unsafe { layer.animationForKey(key) }.unwrap();
+            assert_eq!(animation.repeatCount(), plays);
+            if plays.is_finite() {
+                assert!(animation.isRemovedOnCompletion());
+                // SAFETY: the contents are a CGImage retained by the picture.
+                let contents = unsafe { layer.contents() }.unwrap();
+                assert!(std::ptr::eq(&*contents, &*frames[1]));
+            }
+        }
+        decor.set_image(None, 0.0);
+        // SAFETY: querying the same layer after clearing the image.
+        assert!(unsafe { decor.picture_layer().animationForKey(key) }.is_none());
     }
 
     #[test]

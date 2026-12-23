@@ -131,9 +131,14 @@ fn slice_classes(
         let run = generation.get() + 1;
         generation.replace(run);
         match class {
-            None => out.set(None),
-            Some(SliceClass::All(class)) => out.set(Some(vec![class; rows.len()].into())),
-            Some(SliceClass::Rust(f)) => out.set(Some((0..rows.len()).map(|i| f(i)).collect())),
+            None => untracked(|| out.set(None)),
+            Some(SliceClass::All(class)) => {
+                untracked(|| out.set(Some(vec![class; rows.len()].into())));
+            }
+            Some(SliceClass::Rust(f)) => {
+                let classes = (0..rows.len()).map(|i| f(i)).collect();
+                untracked(|| out.set(Some(classes)));
+            }
             Some(SliceClass::Js(f)) => {
                 let answers: Vec<_> = (0..rows.len())
                     .filter_map(|i| rows.row(i).map(|row| f.call_async((row, i as u32))))
@@ -575,6 +580,16 @@ pub(super) enum Var {
 }
 
 impl Var {
+    /// `a` on the way to `b` as `q` runs from 0 to 1: `a` itself where the
+    /// two are equal, so a number a move leaves alone takes no node of the
+    /// graph (a dot's x when only its value changes).
+    pub(super) fn between(a: f32, b: f32, q: &Var) -> Var {
+        if a == b {
+            return Var::Const(a);
+        }
+        Var::Const(b - a).mul(q).add(&Var::Const(a))
+    }
+
     pub(super) fn add(&self, other: &Var) -> Var {
         match (self, other) {
             (Var::Const(a), Var::Const(b)) => Var::Const(a + b),
@@ -857,7 +872,7 @@ impl<P: Pose> Update<P> {
             let to = pose();
             let Some(before) = last.replace(Some(to.clone())) else {
                 if shown.with_untracked(|(at, from)| *at != to || from.is_some()) {
-                    shown.set((to, None));
+                    untracked(|| shown.set((to, None)));
                 }
                 return;
             };
@@ -871,7 +886,8 @@ impl<P: Pose> Update<P> {
             let timing = untracked(|| plot.motion.get().and_then(|m| m.update))
                 .filter(|t| t.duration_ms > 0.0 && !reduce_motion());
             let Some(timing) = timing else {
-                return shown.set((to, None));
+                untracked(|| shown.set((to, None)));
+                return;
             };
             let (at, moving) = shown.with_untracked(|(at, from)| (at.clone(), from.is_some()));
             if !moving {
@@ -897,7 +913,7 @@ impl<P: Pose> Update<P> {
 
     /// Moves from `from` to `to` over `timing`.
     fn run(shown: Signal<(P, Option<P>)>, progress: AnimatedValue, from: P, to: P, timing: Timing) {
-        shown.set((to, Some(from)));
+        untracked(|| shown.set((to, Some(from))));
         progress.set(0.0);
         let end = progress.timing_with(1.0, timing);
         spawn(async move {

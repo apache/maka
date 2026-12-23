@@ -61,6 +61,14 @@ pub(super) const PACE_VIEWS: usize = 32;
 /// The time a turn spends making waiting views out of sight.
 pub(super) const PACE_TIME: Duration = Duration::from_millis(4);
 
+/// The turn's time limits ([`PACE_TIME`], [`STARTUP_PACE_TIME`]) are off
+/// in this crate's unit tests: they read the machine's clock, so a busy
+/// runner (an unoptimized build beside other tests' threads) ends a turn
+/// after fewer views than a fast machine, and a test counting the views a
+/// commit makes sees the rest a commit later. Tests pace by the view
+/// count alone.
+const UNTIMED: bool = cfg!(test);
+
 /// Off-screen view budget for the initial mount before the platform starts
 /// sending display frames ([`Core::begin_startup_mount_turn`]): large enough
 /// that a typical list's initial overscan settles on Frame 1 instead of
@@ -117,7 +125,8 @@ impl Default for Pace {
 impl Pace {
     /// Whether the turn may make another waiting view out of sight.
     fn left(&self) -> bool {
-        self.paced < self.limit_views && self.started.is_none_or(|s| s.elapsed() < self.limit_time)
+        self.paced < self.limit_views
+            && (UNTIMED || self.started.is_none_or(|s| s.elapsed() < self.limit_time))
     }
 }
 
@@ -299,7 +308,7 @@ impl<M: TextEngine> Core<M> {
                 if scroll.behavior.zooms() {
                     return far;
                 }
-                (ox, oy) = scroll.offset;
+                (ox, oy) = scroll.edge_offset();
                 // Where the scroll goes in its next frames shows as soon.
                 let sight =
                     scroll

@@ -96,7 +96,7 @@ list(move || messages.with(|m| m.len()), move |at| {
 | `viewport` | `.viewport(ListViewport::..)` | `"own" \| "parent"` | `"own"` | `"own"`：列表在自己的滚动视图中滚动。`"parent"`：列表没有自己的滚动视图，以完整长度排在父视图的布局中，只渲染外层滚动视图视口附近的行，随页面一起滚动（见[页面中的列表](../docs/lists.md#页面中的列表viewportparent)）。在列表创建时确定。 |
 | `numColumns` | `.columns(n)` | `number` | `1` | 每行的条目数（纵向列表）。 |
 | `inverted` | `.inverted()` | `boolean` | `false` | 从末端开始布局，第 0 项在最后（聊天样式）：初始滚动到末端，内容变化时保持与末端的距离。 |
-| `maintainVisibleContentPosition` | `.follow_end(px(threshold))`、`.follow_end_animated(animated)` | `{ autoscrollToBottomThreshold?: number; animated?: boolean }` | | 用于非倒序列表：位于内容末端或距末端不超过该点数时，内容增长或视口缩小时列表保持在末端；向上滚得更远时，可见内容保持不动。设置 `animated` 后，末端一次后移达到列表高度的四分之一或更多时，以动画滚动跟随。 |
+| `maintainVisibleContentPosition` | `.follow_end(px(threshold))`、`.follow_end_animated(animated)` | `{ autoscrollToBottomThreshold?: number; animated?: boolean }` | | 用于非倒序列表：位于内容末端或距末端不超过该点数时，内容增长或视口缩小时列表保持在末端；向上滚得更远时，可见内容保持不动。拖拽或未停稳的惯性滑行持有滚动时，跟随会暂停到手势结束。设置 `animated` 后，末端一次后移达到列表高度的四分之一或更多时，以动画滚动跟随。 |
 | `stickyHeaderIndices` | `.sticky_header_indices([..])` | `number[]` | | 滚动经过时吸附在起始端的条目（单列、非倒序）。 |
 | `contentStyle` | `.content_padding(..)`、`.content_padding_x(..)`、`.row_gap(..)`、`.column_gap(..)` 等 | `ListContentStyle` | | 内容的内边距和间距（点）：`padding`、`paddingHorizontal`、`paddingVertical`、`paddingTop`、`paddingRight`、`paddingBottom`、`paddingLeft`、`gap`、`rowGap`、`columnGap`。`alignItems` 在交叉轴上对齐单元格：`stretch`（默认）、`flex-start`、`center` 或 `flex-end`。 |
 | `contentClass` | | `string` | | 以类名给出的内容内边距、间距和交叉轴对齐（`p-*`、`gap-*`、`items-start`、`items-center`、`items-end`、`items-stretch`）；`contentStyle` 优先。 |
@@ -111,6 +111,7 @@ list(move || messages.with(|m| m.len()), move |at| {
 | `loadMoreThreshold` | `.load_more_threshold(viewports)` | `number` | `1` | 距末端多近（以视口为单位）时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | 用户或滚动命令移动列表后快到开头了：加载第一项之前的内容。 |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(viewports)` | `number` | `1` | 距开头多近（以视口为单位）时触发 `onLoadMoreAtStart`。 |
+| `onPrefetch` | `.on_prefetch(..)` | `(e: { first: number; last: number }) => void` | | 沿滚动方向、在已渲染的行之后即将出现第 `first` 到 `last` 项：现在就预热它们的图片（`Image.prefetch`）或准备它们的文本。 |
 | `onViewableItemsChange` | `.on_viewable_items_change(..)` | `(info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void` | | 有条目变为可见或不再可见。 |
 | `viewabilityConfig` | `.viewability(..)`、`.minimum_view_time(..)` | `ViewabilityConfig` | | 条目何时算作可见（见下文）。 |
 | `refreshing` | `.refreshing(..)` | `boolean` | | 显示下拉刷新的转圈。 |
@@ -124,14 +125,15 @@ list(move || messages.with(|m| m.len()), move |at| {
 | `testID` | `.test_id(id)` | `string` | | UI 测试查找列表滚动视图所用的 id（`nsh test` 的 `id:`、XCUITest、UI Automator）。 |
 | `ref` | `.element_ref(&handle)` | `ListRef \| (node: ListRef) => void` | | 列表的 ref（见 [ref 方法](#ref-方法)）。 |
 
-列表同样支持 [`Scroll`](./scroll.md#滚动) 的滚动属性（Rust 中为 `Scrollable` 方法）：`pagingEnabled`、`snapToInterval`、`snapToOffsets`、`snapToAlignment`、`disableIntervalMomentum`、`decelerationRate`、`bounces`、`contentInset`、`scrollbarInset`、`contentOffset`、`keyboardShouldPersistTaps`、`scrollEventThrottle`、`scrollable`、`smoothWheel` 和 `wheelLineHeight`。列表保持原有比例。
+列表同样支持 [`Scroll`](./scroll.md#滚动) 的滚动属性（Rust 中为 `Scrollable` 方法）：`pagingEnabled`、`snapToInterval`、`snapToOffsets`、`snapToAlignment`、`disableIntervalMomentum`、`decelerationRate`、`bounces`、`contentInset`、`scrollbarInset`、`fadingEdgeLength`、`contentOffset`、`keyboardShouldPersistTaps`、`scrollEventThrottle`、`scrollable`、`smoothWheel` 和 `wheelLineHeight`。列表保持原有比例。
 
 所有元素通用的属性（[通用属性](./index.md#通用属性)）原样传给列表的滚动视图：`testID`、`accessibilityLabel` 等无障碍属性、样式、`onLayout`、触摸和响应者属性。UI 测试按 `testID` 找到列表，和找其他视图一样。
 
-`ViewabilityConfig`（Rust：`Viewability { item_visible_threshold, view_area_coverage_threshold }` 与 `.minimum_view_time(..)`）：
+`ViewabilityConfig`（Rust：`Viewability { item_visible_threshold, view_area_coverage_threshold, viewport_inset }` 与 `.minimum_view_time(..)`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
+| `viewportInset` | `Partial<Edges>` | 沿滚动轴被浮层遮挡的点数（默认 0）。可见性和覆盖比例只按未遮挡的视口计算，不影响布局或滚动。 |
 | `itemVisibleThreshold` | `number` | 条目可见部分须达到的比例，0 到 1。 |
 | `viewAreaCoverageThreshold` | `number` | 条目须覆盖视口的比例，0 到 1。两个阈值都不设时，露出任何一个像素都算可见。 |
 | `minimumViewTime` | `number` | 条目须保持可见多少毫秒才会上报。 |
@@ -143,11 +145,13 @@ list(move || messages.with(|m| m.len()), move |at| {
 | 事件 | Rust | 载荷 | 时机 |
 |---|---|---|---|
 | `onScroll` | `.on_scroll` | `ScrollEvent` | 偏移发生变化。 |
+| `onContentSizeChange` | `.on_content_size_change` | `{ size }`（`Size<Points>`） | 排版后的内容尺寸变化（在可见行完成测量后触发，每次提交最多一次，无需发生滚动）。 |
 | `onScrollDragStart` / `onScrollDragEnd` | `.on_scroll_drag_start` / `.on_scroll_drag_end` | `{ offset }` | 开始 / 结束拖动。 |
 | `onMomentumStart` / `onMomentumEnd` | `.on_momentum_start` / `.on_momentum_end` | `{ offset }` | 惯性滑动开始 / 结束。 |
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | 滚动停止。 |
 | `onLoadMore` | `.on_load_more` | 无 | 距末端不足 `loadMoreThreshold` 个视口。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start` | 无 | 滚动后距开头不足 `loadMoreAtStartThreshold` 个视口，每次接近触发一次。 |
+| `onPrefetch` | `.on_prefetch` | `{ first, last }`（`RangeInclusive<usize>`） | 沿滚动方向（列表刚打开时朝末尾）、渲染范围之外的几行内出现了新行。每行进入时报告一次；离开后再回来会再次报告，条目变化后重新开始。静止的列表不报告。 |
 | `onViewableItemsChange` | `.on_viewable_items_change` | `{ viewableItems, changed }`（`ViewableItems`） | 可见性变化。 |
 | `onRefresh` | `.on_refresh` | 无 | 下拉刷新。 |
 

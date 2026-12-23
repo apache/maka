@@ -26,6 +26,8 @@ mod context;
 #[cfg(feature = "dev")]
 mod dev;
 mod encode;
+mod fps;
+mod gpu;
 mod host;
 mod image_cache;
 mod java;
@@ -37,6 +39,8 @@ pub mod notifications;
 mod package;
 pub mod permissions;
 pub mod picker;
+mod pixels;
+mod plugin_surface;
 mod presenting;
 pub mod proxy;
 pub mod receiver;
@@ -44,12 +48,18 @@ mod selectable_view;
 mod shader;
 mod svg;
 mod text;
+#[cfg(feature = "updater")]
+mod updater;
+#[cfg(feature = "shader")]
+mod vulkan_guard;
+mod words;
 
 use std::ffi::c_void;
 
 pub use component::{ComponentContext, ComponentFactory, Components, NativeComponent};
 pub use host::{run_root, set_runtime};
 /// What [`ui_sets!`] gives.
+pub use nsh_core::FocusDirection;
 pub use nsh_core::element::Registry;
 /// What [`root!`] gives.
 pub use nsh_engine::Root;
@@ -81,6 +91,16 @@ fn ui_sets() -> Vec<nsh_core::element::Registry> {
         return sets();
     }
     fallback_sets()
+}
+
+/// What this library offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`ui_sets`]). Verifying a package (`NshTrust.openPackage`) and choosing
+/// a downloaded one checks against it, and `NshTrust.getHostProfile` hands
+/// it to Java.
+#[cfg(feature = "js")]
+pub(crate) fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
 }
 
 /// `nsh/base` for a library that exports no sets: every part for JS apps,
@@ -170,8 +190,9 @@ pub use jni;
 /// Runs `f` with the current thread's JNI env (attaching the thread to the
 /// VM for good), inside a local frame, for Rust code that calls into Java
 /// ([`activity`], an nshm's own calls): what `f` returns, or why it failed
-/// (a Java exception is described to the log and cleared, so later calls
-/// work). Any thread, once the library is loaded.
+/// (returns `Err(jni::errors::Error::NullPtr(_))` before `JNI_OnLoad`
+/// initializes JNI state; a Java exception is described to the log and
+/// cleared, so later calls work). Any thread, once the library is loaded.
 pub fn with_env<R>(
     f: impl FnOnce(&mut jni::JNIEnv<'_>) -> jni::errors::Result<R>,
 ) -> jni::errors::Result<R> {
@@ -183,8 +204,14 @@ use jni::{JavaVM, sys::jint};
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
     logger::init();
-    if let Err(err) = java::init(vm) {
-        log::error!("nsh: JNI setup failed: {err}");
+    match java::init(vm) {
+        // Chinese and Japanese words for long presses and double taps.
+        Ok(()) => {
+            nsh_core::words::install(words::word_at);
+            #[cfg(feature = "updater")]
+            nsh_core::runtime::set_android_updater(std::sync::Arc::new(updater::AndroidUpdater));
+        }
+        Err(err) => log::error!("nsh: JNI setup failed: {err}"),
     }
     jni::sys::JNI_VERSION_1_6
 }

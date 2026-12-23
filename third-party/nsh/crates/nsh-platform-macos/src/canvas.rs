@@ -35,7 +35,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    f64::consts::TAU,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -45,19 +44,19 @@ use nsh_core::{
     Color, FontVariant,
     animation::AnimationValue,
     canvas::{
-        CanvasFont, CanvasGradient, CanvasOp, CanvasTextAlign, CanvasTextBaseline, Composite,
-        Damage, DamageScan, Drawing, FillRule, GradientShape, LineCap, LineJoin, Num, Paint,
-        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed, tiles::pan_zoom,
+        CanvasFont, CanvasOp, CanvasTextAlign, CanvasTextBaseline, Composite, Damage, DamageScan,
+        Drawing, FillRule, LineCap, LineJoin, Num, Paint, PathOp, arc_sweep, first_animated,
+        fit_radii, prefix_path_needed, tiles::pan_zoom,
     },
     geometry::{Corners, Points, Radians, size},
 };
-use nsh_platform_apple::canvas_colors::{DrawingColors, srgb};
+use nsh_platform_apple::canvas_colors::{DrawingColors, draw_gradient, srgb};
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBlendMode, CGColor, CGContext, CGGradient, CGGradientDrawingOptions, CGImage, CGLayer,
-    CGLineCap, CGLineJoin, CGMutablePath, CGPath, CGTextDrawingMode,
+    CGBlendMode, CGColor, CGContext, CGImage, CGLayer, CGLineCap, CGLineJoin, CGMutablePath,
+    CGPath, CGTextDrawingMode,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 mod lines;
 mod offscreen;
@@ -90,6 +89,8 @@ pub(crate) struct CanvasState {
     /// The images the drawing names, by URI: `None` while loading (or
     /// when they failed to load).
     images: FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    /// Those of `images` that failed to load.
+    failed: FxHashSet<Arc<str>>,
     /// The parts of `images` that `drawImage`s with a source rectangle
     /// draw ([`ImageParts`]).
     parts: RefCell<ImageParts>,
@@ -241,7 +242,12 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             let image = match result {
                 Ok(image) => image,
                 Err(e) => {
-                    log::warn!("canvas: {e}");
+                    log::warn!("canvas: image `{key}` failed: {e}");
+                    if let Some(c) = view.state_mut().canvas.as_mut()
+                        && c.images.contains_key(&key)
+                    {
+                        c.failed.insert(key);
+                    }
                     return;
                 }
             };
@@ -264,6 +270,16 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
     }
     // The mounter draws it, when it shows.
     view.restyle();
+}
+
+/// The bitmaps `canvas`'s drawing names that are still loading, by URI.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(canvas: &CanvasState) -> impl Iterator<Item = String> + '_ {
+    canvas
+        .images
+        .iter()
+        .filter(|(uri, image)| image.is_none() && !canvas.failed.contains(*uri))
+        .map(|(uri, _)| uri.to_string())
 }
 
 /// Animated value slots changed (`(slot, value)`, every bound slot on each
@@ -408,6 +424,7 @@ impl CanvasState {
         self.images
             .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
         let images = &self.images;
+        self.failed.retain(|uri| images.contains_key(uri));
         self.parts.get_mut().retain(|whole| {
             images
                 .values()
@@ -1077,6 +1094,8 @@ impl<'a> Replay<'a> {
     ) -> Self {
         #[cfg(test)]
         REPLAYS.with(|n| n.set(n.get() + 1));
+        // Shadow images a drawing stopped using go, shadows drawn here or not.
+        nsh_platform_apple::canvas_shadow::sweep();
         Replay {
             c,
             args,
@@ -1441,7 +1460,6 @@ impl<'a> Replay<'a> {
                     path,
                     m,
                     rule == FillRule::EvenOdd,
-                    color.0,
                     &cg,
                     (shape.0 & 0xff) as u8,
                     blur * scale,
@@ -1512,7 +1530,7 @@ impl<'a> Replay<'a> {
                         if let Shape::Path(_) = shape {
                             CGContext::concat_ctm(c, s.ctm.cg());
                         }
-                        self.gradient(paint);
+                        draw_gradient(c, paint);
                     }
                 }
             }
@@ -1567,7 +1585,7 @@ impl<'a> Replay<'a> {
                     None => {
                         CGContext::replace_path_with_stroked_path(c);
                         CGContext::clip(c);
-                        self.gradient(paint);
+                        draw_gradient(c, paint);
                     }
                 }
             }
@@ -1576,63 +1594,6 @@ impl<'a> Replay<'a> {
             CGContext::end_transparency_layer(c);
         }
         CGContext::restore_g_state(c);
-    }
-
-    /// Draws a gradient paint over the clip (in user space).
-    fn gradient(&self, paint: &Paint) {
-        let Paint::Gradient(g) = paint else { return };
-        let c = self.cx();
-        if g.stops.is_empty() {
-            return;
-        }
-        let options = CGGradientDrawingOptions::DrawsBeforeStartLocation
-            | CGGradientDrawingOptions::DrawsAfterEndLocation;
-        match g.shape {
-            GradientShape::Linear { start, end } => {
-                let [x0, y0, x1, y1] = [start.x, start.y, end.x, end.y].map(|v| v.0);
-                let Some(gradient) = cg_gradient(g) else {
-                    return;
-                };
-                CGContext::draw_linear_gradient(
-                    c,
-                    Some(&gradient),
-                    CGPoint::new(x0 as f64, y0 as f64),
-                    CGPoint::new(x1 as f64, y1 as f64),
-                    options,
-                );
-            }
-            GradientShape::Radial {
-                start,
-                start_radius,
-                end,
-                end_radius,
-            } => {
-                let [x0, y0, r0, x1, y1, r1] =
-                    [start.x, start.y, start_radius, end.x, end.y, end_radius].map(|v| v.0);
-                let Some(gradient) = cg_gradient(g) else {
-                    return;
-                };
-                CGContext::draw_radial_gradient(
-                    c,
-                    Some(&gradient),
-                    CGPoint::new(x0 as f64, y0 as f64),
-                    r0 as f64,
-                    CGPoint::new(x1 as f64, y1 as f64),
-                    r1 as f64,
-                    options,
-                );
-            }
-            GradientShape::Conic {
-                start_angle,
-                center,
-            } => conic(
-                c,
-                g,
-                start_angle.0 as f64,
-                center.x.0 as f64,
-                center.y.0 as f64,
-            ),
-        }
     }
 
     fn text(&self, text: &Arc<str>, x: f64, y: f64, max_width: Option<f32>, stroke: bool) {
@@ -1704,7 +1665,7 @@ impl<'a> Replay<'a> {
                 // Back to canvas space for the gradient's coordinates.
                 CGContext::scale_ctm(c, 1.0 / squeeze, -1.0);
                 CGContext::translate_ctm(c, -x, -(y + down));
-                self.gradient(paint);
+                draw_gradient(c, paint);
             }
         }
         CGContext::restore_g_state(c);
@@ -1855,89 +1816,6 @@ fn blend(c: Composite) -> CGBlendMode {
     }
 }
 
-/// The gradient's stops as a CoreGraphics gradient (sRGB).
-fn cg_gradient(g: &CanvasGradient) -> Option<CFRetained<CGGradient>> {
-    let space = objc2_core_graphics::CGColorSpace::new_device_rgb()?;
-    let mut components = Vec::with_capacity(g.stops.len() * 4);
-    let mut locations = Vec::with_capacity(g.stops.len());
-    for (offset, color) in &g.stops {
-        let (r, gr, b, a) = color.to_f64();
-        components.extend_from_slice(&[r, gr, b, a]);
-        locations.push(offset.0 as CGFloat);
-    }
-    // SAFETY: four components per location, both arrays live for the call.
-    unsafe {
-        CGGradient::with_color_components(
-            Some(&space),
-            components.as_ptr(),
-            locations.as_ptr(),
-            locations.len(),
-        )
-    }
-}
-
-/// The gradient's color at `t` (0..1).
-fn stop_color(g: &CanvasGradient, t: f32) -> Color {
-    let stops = &g.stops;
-    if t <= stops[0].0.0 {
-        return stops[0].1;
-    }
-    for w in stops.windows(2) {
-        let ((o0, c0), (o1, c1)) = (w[0], w[1]);
-        let (o0, o1) = (o0.0, o1.0);
-        if t <= o1 {
-            let f = if o1 > o0 { (t - o0) / (o1 - o0) } else { 1.0 };
-            return lerp(c0, c1, f);
-        }
-    }
-    stops[stops.len() - 1].1
-}
-
-fn lerp(a: Color, b: Color, t: f32) -> Color {
-    let mut out = 0u32;
-    for shift in [24, 16, 8, 0] {
-        let (x, y) = (
-            ((a.0 >> shift) & 0xff) as f32,
-            ((b.0 >> shift) & 0xff) as f32,
-        );
-        out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
-    }
-    Color(out)
-}
-
-/// A conic gradient as thin wedges around `(x, y)`, over the clip
-/// (Core Graphics' own needs macOS 15).
-fn conic(c: Option<&CGContext>, g: &CanvasGradient, angle: f64, x: f64, y: f64) {
-    const WEDGES: usize = 360;
-    // Far enough to cover any clip.
-    let r = 1e5;
-    for i in 0..WEDGES {
-        let t0 = i as f64 / WEDGES as f64;
-        let t1 = (i + 1) as f64 / WEDGES as f64;
-        let color = stop_color(g, ((t0 + t1) / 2.0) as f32);
-        let p = CGMutablePath::new();
-        // SAFETY: a valid path; a null transform is the identity.
-        unsafe {
-            CGMutablePath::move_to_point(Some(&p), std::ptr::null(), x, y);
-            // Slightly overlapping wedges hide antialiasing seams.
-            CGMutablePath::add_arc(
-                Some(&p),
-                std::ptr::null(),
-                x,
-                y,
-                r,
-                angle + t0 * TAU,
-                angle + t1 * TAU + 0.002,
-                false,
-            );
-            CGMutablePath::close_subpath(Some(&p));
-            CGContext::add_path(c, Some(&p));
-        }
-        CGContext::set_fill_color_with_color(c, Some(&crate::text::cg_color(color)));
-        CGContext::fill_path(c);
-    }
-}
-
 /// [`fit_radii`] on CoreGraphics' numbers: top left, top right, bottom
 /// right, bottom left.
 fn fit_corners(w: f64, h: f64, radii: [f64; 4]) -> [f64; 4] {
@@ -1962,8 +1840,10 @@ fn fit_corners(w: f64, h: f64, radii: [f64; 4]) -> [f64; 4] {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::TAU;
+
     use nsh_core::{
-        canvas::{CanvasImage, PathOp},
+        canvas::{CanvasGradient, CanvasImage, PathOp},
         geometry::{Bounds, Percentage, Point, ScaledPixels, Size},
     };
     use objc2_core_graphics::{
@@ -1972,6 +1852,16 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn loading_leaves_out_loaded_and_failed_bitmaps() {
+        let mut canvas = CanvasState::default();
+        for uri in ["asset:/loading.png", "asset:/failed.png"] {
+            canvas.images.insert(uri.into(), None);
+        }
+        canvas.failed.insert("asset:/failed.png".into());
+        assert_eq!(loading(&canvas).collect::<Vec<_>>(), ["asset:/loading.png"]);
+    }
 
     /// A sparkline as the Stocks demo draws it: a gradient fill, faded in
     /// by `destination-out`, a stroke, then a pulsing ring (slots 0 and 1).

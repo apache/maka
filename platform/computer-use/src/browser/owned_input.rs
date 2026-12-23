@@ -142,29 +142,31 @@ struct State {
     cleanup_failure: Option<ToolError>,
     modifiers: u32,
     completion: Completion,
-    // This is the original admission/lifetime gate, not proof of release.
-    admission: Option<extension::OwnedInputAdmission>,
 }
 
 /// One actual resource on the existing canonical Host.tabs lease. No owner,
 /// session, target, public handle, or permission cache is allocated here.
 pub(super) struct Resource {
+    #[allow(dead_code)]
     turn: String,
+    #[allow(dead_code)]
     execution: crate::ExecutionCorrelation,
+    #[allow(dead_code)]
     epoch: crate::desktop::NativeEpochId,
     state: Mutex<State>,
+    settled: tokio::sync::Notify,
 }
 impl Resource {
     fn new(
-        admission: extension::OwnedInputAdmission,
         turn: &str,
         execution: &crate::ExecutionCorrelation,
-        epoch: crate::desktop::NativeEpochId,
+        #[allow(dead_code)] epoch: crate::desktop::NativeEpochId,
     ) -> Self {
         Self {
             turn: turn.to_owned(),
             execution: execution.clone(),
             epoch,
+            settled: tokio::sync::Notify::new(),
             state: Mutex::new(State {
                 held: Vec::new(),
                 dispatch: Dispatch::default(),
@@ -172,7 +174,6 @@ impl Resource {
                 cleanup_failure: None,
                 modifiers: 0,
                 completion: Completion::Running,
-                admission: Some(admission),
             }),
         }
     }
@@ -181,6 +182,7 @@ impl Resource {
             .lock()
             .expect("owned browser input lock poisoned")
     }
+    #[allow(dead_code)]
     pub(super) fn belongs(
         &self,
         turn: Option<&str>,
@@ -199,6 +201,13 @@ impl Resource {
             )),
             Completion::Unconfirmed(error) => Err(error.clone()),
         }
+    }
+    pub(super) async fn after_dialog(&self) -> Result<(), ToolError> {
+        let settled = self.settled.notified();
+        if matches!(self.state().completion, Completion::Running) {
+            settled.await;
+        }
+        self.check_settled()
     }
     fn interrupted(&self, message: &str) -> ToolError {
         let state = self.state();
@@ -225,10 +234,7 @@ impl Resource {
         held
     }
     fn press_finished(&self, held: Held, outcome: &anyhow::Result<Value>) {
-        use cua_driver_core::browser::{
-            CdpFailureDisposition,
-            cdp_ws::{CdpReplyError, ExtensionCdpRefusal},
-        };
+        use cua_driver_core::browser::{CdpFailureDisposition, cdp_ws::CdpReplyError};
         let mut state = self.state();
         state.dispatch.pending -= 1;
         let Err(error) = outcome else {
@@ -237,12 +243,7 @@ impl Resource {
         };
         let disposition = error
             .downcast_ref::<CdpReplyError>()
-            .map(CdpReplyError::disposition)
-            .or_else(|| {
-                error
-                    .downcast_ref::<ExtensionCdpRefusal>()
-                    .map(ExtensionCdpRefusal::disposition)
-            });
+            .map(CdpReplyError::disposition);
         match disposition {
             // Only the trusted producer can say this original call did not run.
             Some(CdpFailureDisposition::NotDispatched) => {
@@ -259,7 +260,7 @@ impl Resource {
             }
         }
     }
-    fn take_release(&self, held: Held) -> Option<ReleaseCommand> {
+    fn take_release(&self, held: Held, aborted: bool) -> Option<ReleaseCommand> {
         let mut state = self.state();
         let slot = state.held.get_mut(held.0)?;
         let release = match slot.take() {
@@ -272,7 +273,11 @@ impl Resource {
         if let Release::Key { modifier, .. } = &release {
             state.modifiers &= !modifier;
         }
-        let (session, _, params) = release.request(state.modifiers);
+        let (session, _, mut params) = release.request(state.modifiers);
+        if aborted && matches!(release, Release::Mouse { .. }) {
+            params["x"] = json!(-1);
+            params["y"] = json!(-1);
+        }
         let command = ReleaseCommand {
             session: session.map(str::to_owned),
             method: match release {
@@ -306,7 +311,7 @@ impl Resource {
     }
     fn finish(&self) -> Result<(), ToolError> {
         let mut state = self.state();
-        if state.held.iter().any(Option::is_some) || state.cleanup_failure.is_some() {
+        let result = if state.held.iter().any(Option::is_some) || state.cleanup_failure.is_some() {
             let error = state.cleanup_failure.clone().unwrap_or_else(|| {
                 let method = state
                     .held
@@ -325,9 +330,11 @@ impl Resource {
             Err(error)
         } else {
             state.completion = Completion::Confirmed;
-            drop(state.admission.take());
             Ok(())
-        }
+        };
+        drop(state);
+        self.settled.notify_waiters();
+        result
     }
 }
 
@@ -355,23 +362,13 @@ impl Sequence {
             dialogs.synchronize().await;
             dialogs.state.check_method("Page.startScreencast")?;
         }
-        let _admission = self.socket.preparation.before_request().await?;
         check_input(&self.cancellation)?;
         let held = self.resource.issued(Release::Screencast, None);
-        let result = match &self.socket.extension_context {
-            Some(context) => {
-                self.socket
-                    .connection
-                    .call_with_extension_context(context, None, "Page.startScreencast", params)
-                    .await
-            }
-            None => {
-                self.socket
-                    .connection
-                    .call(None, "Page.startScreencast", params)
-                    .await
-            }
-        };
+        let result = self
+            .socket
+            .connection
+            .call(None, "Page.startScreencast", params)
+            .await;
         self.resource.press_finished(held, &result);
         match result {
             Ok(_) => Ok(Some(held)),
@@ -420,24 +417,14 @@ impl Sequence {
             dialogs.synchronize().await;
             dialogs.state.check_method(method)?;
         }
-        // Each new DOWN retains the ordinary current permission check. This
-        // check precedes the issued entry and cannot authorize a cleanup UP.
-        let _admission = self.socket.preparation.before_request().await?;
+        // Each new DOWN checks cancellation before issuing.
         check_input(&self.cancellation)?;
         let modifiers = matches!(&release, Release::Key { .. })
             .then(|| params["modifiers"].as_u64().unwrap_or(0) as u32);
         let held = self.resource.issued(release, modifiers);
         // There is no observation timeout/select around this Required future.
         // Its one continuation is retained before any first poll can reach here.
-        let result = match &self.socket.extension_context {
-            Some(context) => {
-                self.socket
-                    .connection
-                    .call_with_extension_context(context, session, method, params)
-                    .await
-            }
-            None => self.socket.connection.call(session, method, params).await,
-        };
+        let result = self.socket.connection.call(session, method, params).await;
         self.resource.press_finished(held, &result);
         if let Some(dialogs) = &self.socket.dialogs {
             dialogs.synchronize().await;
@@ -490,7 +477,13 @@ impl Sequence {
         }
     }
     pub(super) async fn release(&self, held: Held) -> Result<(), ToolError> {
-        let Some(command) = self.resource.take_release(held) else {
+        self.release_inner(held, false).await
+    }
+    pub(super) async fn release_aborted(&self, held: Held) -> Result<(), ToolError> {
+        self.release_inner(held, true).await
+    }
+    async fn release_inner(&self, held: Held, aborted: bool) -> Result<(), ToolError> {
+        let Some(command) = self.resource.take_release(held, aborted) else {
             return Ok(());
         };
         let session = command.session.as_deref();
@@ -498,16 +491,12 @@ impl Sequence {
         let params = command.params;
         // SAME connection/session/wire and pre-issued operation admission. No
         // fresh Agent grant, Host lock, cancellation check, or arbitrary method.
-        let result = match &self.socket.extension_context {
-            Some(context) => {
-                self.socket
-                    .connection
-                    .call_with_extension_context(context, session, method, params)
-                    .await
-            }
-            None => self.socket.connection.call(session, method, params).await,
-        }
-        .map_err(Cdp::failure);
+        let result = self
+            .socket
+            .connection
+            .call(session, method, params)
+            .await
+            .map_err(Cdp::failure);
         self.resource.release_finished(held, &result);
         if let Some(dialogs) = &self.socket.dialogs {
             dialogs.synchronize().await;
@@ -519,7 +508,7 @@ impl Sequence {
         // Attempt every owned key/button even when a sibling UP failed. An
         // attempted/unknown UP is never reissued by this or a later Stop.
         for index in (0..count).rev() {
-            let _ = self.release(Held(index)).await;
+            let _ = self.release_inner(Held(index), true).await;
         }
         self.resource.finish()
     }
@@ -641,9 +630,7 @@ impl Tab {
             .map(TabConnection::socket)
             .ok_or_else(|| failed("tab connection unavailable"))?
             .clone();
-        let admission = socket.preparation.before_owned_input().await?;
         let resource = Arc::new(Resource::new(
-            admission,
             &self.last_turn,
             &self.last_execution,
             self.cursor_epoch,
@@ -651,17 +638,11 @@ impl Tab {
         let identity = self.identity()?;
         let mut branch = self.wait_observation_branch(socket.connection.subscribe())?;
         branch.origin_proof = self.origin_proof.clone();
-        branch.cursor_world = self.cursor_world.clone();
         let stop = cancellation.child_token();
-        self.cursor_host.lock().await.reserve_owned_input(
-            identity,
-            self.cursor_owner,
-            &self.last_turn,
-            &self.last_execution,
-            self.provider.clone(),
-            self.generation.clone(),
-            resource.clone(),
-        )?;
+        self.cursor_host
+            .lock()
+            .await
+            .reserve_owned_input(&identity, resource.clone())?;
         let sequence = Sequence {
             socket,
             resource: resource.clone(),

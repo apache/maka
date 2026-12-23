@@ -31,7 +31,8 @@ import {
   type QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createHost, type Host, type Output } from '../../../../products/maka/workbench/app/host';
-import { localizedKeywords, messageTime, tr } from '../../../../products/maka/workbench/app/locale';
+import { messageTime } from '../../../../products/maka/workbench/app/localDayClock';
+import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import { afterKeyword, search } from '../../../shared/quick-search';
 import {
@@ -45,6 +46,7 @@ import {
   stripFrontmatterForCopy,
   upsertPreviewCache,
 } from '../notes';
+import { QuickTodosTool } from './todos';
 
 type NoteSummary = Output<'notes', 'list'>['notes'][number];
 type NoteDocument = NonNullable<Output<'notes', 'read'>['note']>;
@@ -493,6 +495,16 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
           host ? (
             <QuickNotesTool input={input} host={host} />
+          ) : (
+            <UnavailableNotesTool input={input} />
+          ),
+      },
+      todos: {
+        kind: 'view',
+        contract: quickToolView.id,
+        render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
+          host ? (
+            <QuickTodosTool input={input} host={host} />
           ) : (
             <UnavailableNotesTool input={input} />
           ),

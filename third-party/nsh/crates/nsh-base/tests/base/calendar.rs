@@ -42,6 +42,8 @@ struct HarnessProps {
     weekends_disabled: bool,
     /// Controlled, the app sets `value` to a range's start too.
     holds_start: bool,
+    /// Controlled, `on_change` records the pick without updating `value`.
+    reject_change: bool,
     /// The years the year view pages through, else the default.
     years: Option<YearRange>,
     /// The month to show at first without a value, else today's.
@@ -57,6 +59,7 @@ fn props() -> HarnessProps {
         first_day: 0,
         weekends_disabled: false,
         holds_start: false,
+        reject_change: false,
         years: None,
         month: None,
     }
@@ -113,6 +116,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let started = signal(Vec::<String>::new());
     let controlled = props.controlled;
     let holds_start = props.holds_start;
+    let reject_change = props.reject_change;
     let mut el = calendar()
         .range(props.range)
         .number_of_months(props.months)
@@ -123,7 +127,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .render_item(|e: &CalendarEntry| text(item(e)))
         .on_change(move |v: &Date| {
             log.update(|l| l.push(show(v)));
-            if controlled {
+            if controlled && !reject_change {
                 value.set(*v);
             }
         })
@@ -838,6 +842,51 @@ fn a_month_picked_with_the_keyboard_takes_the_months_keys_away() {
 }
 
 #[test]
+fn leaving_the_day_view_takes_the_days_keys_away() {
+    let mut app = start(HarnessProps {
+        value: d(2026, 10, 31).into(),
+        ..props()
+    });
+    // Previous, the toggles, Next, then the selected day (2026-10-31).
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-31*^");
+    // Activate the month toggle without moving focus off the day cell first
+    // (as a macOS click or assistive-technology `AXPress` does): the days are
+    // torn down without firing `on_blur`, and their keys must unbind with them.
+    let month_toggle = app.screen().press_target("text:M10/2026").unwrap().unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(month_toggle, EventKind::Press, EventPayload::None);
+    see(&mut app, "m10*");
+    app.press_key("space").unwrap();
+    app.press_key("right").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "", "the days' Space picked a hidden day");
+    see(&mut app, "M10/2026*");
+    see(&mut app, "m10*");
+    // Same when entering the year view from a focused day.
+    app.press("text:M10/2026").unwrap();
+    see(&mut app, "10-31*");
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-31*^");
+    let year_toggle = app.screen().press_target("text:Y2026").unwrap().unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(year_toggle, EventKind::Press, EventPayload::None);
+    see(&mut app, "y2026*");
+    app.press_key("enter").unwrap();
+    app.press_key("right").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "", "the days' Enter picked a hidden day");
+    see(&mut app, "M10/2026");
+    see(&mut app, "y2026*");
+}
+
+#[test]
 fn a_year_picked_with_the_keyboard_leaves_the_months_their_stop() {
     let mut app = start(HarnessProps {
         value: d(2026, 10, 30).into(),
@@ -1361,22 +1410,26 @@ fn DynamicCalendar(props: DynamicCalendarProps) -> impl IntoElement {
     let value = signal(props.value);
     let months = signal(props.months);
     let matcher = signal(None::<Matcher>);
+    let log = signal(Vec::<String>::new());
     // Keys update reactive props without moving keyboard focus off the days grid.
     on_key("f5", move |_| value.set(d(2026, 12, 15).into()));
     on_key("f6", move |_| {
         matcher.set(Some(Matcher::interval(None, Some(d(2026, 10, 29)))));
     });
     on_key("f7", move |_| months.set(1));
-    view().child(
-        calendar()
-            .value(move || value.get())
-            .number_of_months(move || months.get())
-            .disabled_matcher(move || matcher.get())
-            .previous_accessibility_label("Previous month")
-            .next_accessibility_label("Next month")
-            .item_class(ITEM_CLASS)
-            .render_item(|e: &CalendarEntry| text(item(e))),
-    )
+    view()
+        .child(
+            calendar()
+                .value(move || value.get())
+                .number_of_months(move || months.get())
+                .disabled_matcher(move || matcher.get())
+                .previous_accessibility_label("Previous month")
+                .next_accessibility_label("Next month")
+                .item_class(ITEM_CLASS)
+                .on_change(move |v: &Date| log.update(|l| l.push(show(v))))
+                .render_item(|e: &CalendarEntry| text(item(e))),
+        )
+        .child(text(move || format!("Log: {}", log.get().join(" "))))
 }
 
 #[test]
@@ -1472,4 +1525,378 @@ fn disabling_the_focused_day_moves_the_tab_stop_to_an_enabled_day() {
         app.press_key("tab").unwrap();
     }
     see(&mut app, "10-29^");
+}
+
+#[test]
+fn shrinking_number_of_months_takes_the_dropped_months_keys_away() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicCalendar>(|| {
+        DynamicCalendarProps {
+            months: 2,
+            value: d(2026, 10, 31).into(),
+        }
+    }));
+    app.wait_for("text:prev").unwrap();
+    // With two months, the header titles are labels: Previous, Next, then the days.
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-31*^");
+    // Move focus into the second shown month (November).
+    app.press_key("right").unwrap();
+    see(&mut app, "11-1^");
+
+    // Shrinking `number_of_months` drops November without blurring its focused
+    // day cell, so the day shortcuts must unbind.
+    app.press_key("f7").unwrap();
+    see(&mut app, "Y2026");
+    see(&mut app, "10-31*");
+
+    app.press_key("space").unwrap();
+    app.press_key("right").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "", "the days' Space picked after month drop");
+    see(&mut app, "M10/2026");
+    see(&mut app, "10-31*");
+}
+
+#[test]
+fn shrinking_number_of_months_keeps_focus_on_a_kept_month() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicCalendar>(|| {
+        DynamicCalendarProps {
+            months: 2,
+            value: d(2026, 10, 31).into(),
+        }
+    }));
+    app.wait_for("text:prev").unwrap();
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-31*^");
+
+    // Shrinking from 2 to 1 keeps the first month's reconciled nodes and
+    // focus: arrow navigation must still work without re-tabbing.
+    app.press_key("f7").unwrap();
+    see(&mut app, "Y2026");
+    see(&mut app, "10-31*^");
+
+    app.press_key("right").unwrap();
+    see(&mut app, "M11/2026");
+    see(&mut app, "11-1^");
+}
+
+#[test]
+fn degenerate_year_ranges_fall_back_to_the_default_year_view() {
+    for years in [
+        YearRange::default(),
+        YearRange::new(2025, 2025),
+        YearRange::new(2030, 2020),
+        YearRange::new(i32::MIN, i32::MIN),
+    ] {
+        let mut app = start(HarnessProps {
+            value: d(2026, 10, 30).into(),
+            years: Some(years),
+            ..props()
+        });
+        app.press("text:Y2026").unwrap();
+        // Falls back to the default 100-year span around today (1976..2076),
+        // showing the 20-year page 2016..=2035 containing 2026.
+        see(&mut app, "y2026*");
+        see(&mut app, "y2016");
+        see(&mut app, "y2035");
+        // Previous, the toggles, Next, then the years on the shown one.
+        for _ in 0..5 {
+            app.press_key("tab").unwrap();
+        }
+        see(&mut app, "y2026*^");
+        app.press_key("end").unwrap();
+        see(&mut app, "y2030^");
+        app.press_key("home").unwrap();
+        see(&mut app, "y2026*^");
+        app.press_key("pagedown").unwrap();
+        see(&mut app, "y2046^");
+        app.press_key("end").unwrap();
+        see(&mut app, "y2050^");
+        app.press_key("enter").unwrap();
+        see(&mut app, "M10/2050");
+        see(&mut app, "10-1^");
+    }
+}
+
+#[test]
+fn a_controlled_calendar_stays_on_its_value_when_on_change_rejects_a_pick() {
+    let mut app = start(HarnessProps {
+        value: d(2026, 10, 14).into(),
+        controlled: true,
+        reject_change: true,
+        ..props()
+    });
+    see(&mut app, "M10/2026");
+    see(&mut app, "10-14*");
+
+    // Picking another day in the same month reports the attempt but leaves the
+    // controlled value selected when the app does not update `value`.
+    app.press("label:2026-10-20").unwrap();
+    assert_eq!(log(&app), "2026-10-20");
+    see(&mut app, "10-14*");
+    see(&mut app, "10-20");
+
+    // Picking an outside day from the previous month neither selects it nor
+    // jumps the shown month when `onChange` rejects the change.
+    app.press("label:2026-09-30").unwrap();
+    assert_eq!(log(&app), "2026-10-20 2026-09-30");
+    see(&mut app, "M10/2026");
+    see(&mut app, "10-14*");
+}
+
+#[test]
+fn a_controlled_range_calendar_reverts_when_on_change_rejects_a_completed_range() {
+    let mut app = start(HarnessProps {
+        value: (d(2026, 10, 5), d(2026, 10, 7)).into(),
+        controlled: true,
+        range: true,
+        reject_change: true,
+        ..props()
+    });
+    see(&mut app, "10-5*[");
+    see(&mut app, "10-6*~");
+    see(&mut app, "10-7*]");
+
+    // Starting a new range shows the half range locally and reports onChangeStart.
+    app.press("label:2026-10-20").unwrap();
+    assert_eq!(started(&app), "2026-10-20..-");
+    see(&mut app, "10-20*");
+    see(&mut app, "10-6");
+
+    // Completing the range reports onChange; when the app rejects it, the grid
+    // reverts to the controlled range instead of sticking on the rejected one.
+    app.press("label:2026-10-23").unwrap();
+    assert_eq!(log(&app), "2026-10-20..2026-10-23");
+    see(&mut app, "10-5*[");
+    see(&mut app, "10-6*~");
+    see(&mut app, "10-7*]");
+    see(&mut app, "10-20");
+    see(&mut app, "10-23");
+}
+
+#[test]
+fn repicking_the_committed_date_from_an_outside_cell_turns_to_its_month() {
+    for controlled in [false, true] {
+        let mut app = start(HarnessProps {
+            value: d(2026, 9, 30).into(),
+            controlled,
+            ..props()
+        });
+        see(&mut app, "M9/2026");
+        see(&mut app, "9-30*");
+
+        // October 2026 shows 2026-09-30 as a leading outside day.
+        app.press("label:Next month").unwrap();
+        see(&mut app, "M10/2026");
+
+        // Re-picking the already-committed date from that outside cell still
+        // turns back to its month even though `value` did not change.
+        app.press("label:2026-09-30").unwrap();
+        see(&mut app, "M9/2026");
+        see(&mut app, "9-30*");
+        assert_eq!(log(&app), "2026-09-30");
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct DynamicYearRangeProps {
+    value: Date,
+    years: Option<YearRange>,
+}
+
+#[component]
+fn DynamicYearRangeCalendar(props: DynamicYearRangeProps) -> impl IntoElement {
+    let years = signal(props.years);
+    // Keys update `year_range` reactively without moving keyboard focus off the year grid.
+    on_key("f5", move |_| years.set(Some(YearRange::new(1990, 2010))));
+    on_key("f6", move |_| years.set(Some(YearRange::new(2020, 2050))));
+    on_key("f7", move |_| years.set(Some(YearRange::new(1990, 2005))));
+    on_key("f8", move |_| years.set(Some(YearRange::new(2000, 2040))));
+    view().child(
+        calendar()
+            .default_value(props.value)
+            .year_range(move || years.get())
+            .previous_accessibility_label("Previous month")
+            .next_accessibility_label("Next month")
+            .item_class(ITEM_CLASS)
+            .render_item(|e: &CalendarEntry| text(item(e))),
+    )
+}
+
+fn shown_years(app: &Headless) -> Vec<i32> {
+    app.screen()
+        .texts()
+        .into_iter()
+        .filter_map(|t| t.strip_prefix('y')?.parse::<i32>().ok())
+        .collect()
+}
+
+#[test]
+fn shrinking_year_range_below_open_year_page_realigns_and_guards_navigation() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicYearRangeCalendar>(
+        || DynamicYearRangeProps {
+            value: d(2026, 10, 30).into(),
+            years: None,
+        },
+    ));
+    app.wait_for("text:prev").unwrap();
+    app.press("text:Y2026").unwrap();
+    see(&mut app, "y2026*");
+    see(&mut app, "y2016");
+    see(&mut app, "y2035");
+
+    // Previous, the toggles, Next, then the focused year (2026).
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2026*^");
+
+    // Dynamically shrink `year_range` below the open `year_page` (2016).
+    app.press_key("f5").unwrap();
+    see(&mut app, "y1990");
+    see(&mut app, "y2009^");
+    assert_eq!(shown_years(&app), (1990..2010).collect::<Vec<_>>());
+    {
+        let seen = app.seen.lock().unwrap();
+        assert_eq!(
+            seen.roles("prev"),
+            vec![(AccessibilityRole::Button, true)],
+            "Previous must be disabled at years.start"
+        );
+        assert_eq!(
+            seen.roles("next"),
+            vec![(AccessibilityRole::Button, true)],
+            "Next must be disabled when the single page covers the full range"
+        );
+    }
+    assert!(
+        app.press("label:Previous month").is_err(),
+        "Previous must not step before years.start"
+    );
+    assert_eq!(shown_years(&app), (1990..2010).collect::<Vec<_>>());
+
+    // Enter must pick the clamped in-range year (2009), never the stale 2016.
+    app.press_key("enter").unwrap();
+    see(&mut app, "M10/2009");
+    see(&mut app, "10-1^");
+}
+
+#[test]
+fn changing_year_range_while_unfocused_realigns_pages_and_prevents_underflow() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicYearRangeCalendar>(
+        || DynamicYearRangeProps {
+            value: d(2026, 10, 30).into(),
+            years: None,
+        },
+    ));
+    app.wait_for("text:prev").unwrap();
+    app.press("text:Y2026").unwrap();
+    see(&mut app, "y2016");
+    see(&mut app, "y2035");
+
+    // Change `year_range` to 2000..2040 (misaligned with `year_page = 2016`):
+    // the open page realigns to 2020..2040 and Previous steps cleanly to 2000..2020.
+    app.press_key("f8").unwrap();
+    see(&mut app, "y2020");
+    see(&mut app, "y2026*");
+    see(&mut app, "y2039");
+    assert_eq!(shown_years(&app), (2020..2040).collect::<Vec<_>>());
+
+    app.press("label:Previous month").unwrap();
+    see(&mut app, "y2000");
+    see(&mut app, "y2019");
+    assert_eq!(shown_years(&app), (2000..2020).collect::<Vec<_>>());
+    assert!(
+        app.press("label:Previous month").is_err(),
+        "Previous must stop at 2000 and never show years < start"
+    );
+
+    // Shrink below the open page while unfocused: grid stays non-empty and in range.
+    app.press_key("f5").unwrap();
+    see(&mut app, "y1990");
+    see(&mut app, "y2009");
+    assert_eq!(shown_years(&app), (1990..2010).collect::<Vec<_>>());
+    app.press("text:y1995").unwrap();
+    see(&mut app, "M10/1995");
+}
+
+#[test]
+fn shifting_year_range_above_open_year_page_realigns_immediately() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicYearRangeCalendar>(
+        || DynamicYearRangeProps {
+            value: d(2005, 6, 15).into(),
+            years: Some(YearRange::new(1996, 2016)),
+        },
+    ));
+    app.wait_for("text:prev").unwrap();
+    app.press("text:Y2005").unwrap();
+    see(&mut app, "y1996");
+    see(&mut app, "y2005*");
+    see(&mut app, "y2015");
+
+    // Previous and Next are disabled on a single 20-year page: MonthToggle,
+    // YearToggle, then the focused year (2005).
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2005*^");
+
+    // Shift `year_range` forward to 2020..2050: no years < 2020 remain shown
+    // or selectable, and focus clamps to 2020.
+    app.press_key("f6").unwrap();
+    see(&mut app, "y2020^");
+    see(&mut app, "y2039");
+    assert_eq!(shown_years(&app), (2020..2040).collect::<Vec<_>>());
+    assert!(
+        app.press("label:Previous month").is_err(),
+        "Previous must be disabled at the new start 2020"
+    );
+
+    app.press_key("enter").unwrap();
+    see(&mut app, "M6/2020");
+    see(&mut app, "6-1^");
+}
+
+#[test]
+fn realigning_and_cropping_year_range_keeps_keyboard_focus_in_range() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicYearRangeCalendar>(
+        || DynamicYearRangeProps {
+            value: d(2026, 10, 30).into(),
+            years: None,
+        },
+    ));
+    app.wait_for("text:prev").unwrap();
+    app.press("text:Y2026").unwrap();
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2026*^");
+
+    // Realign to 2000..2040 while 2026 is still in range: page shifts from
+    // 2016..2036 to 2020..2040 and focus follows 2026 to its new slot.
+    app.press_key("f8").unwrap();
+    see(&mut app, "y2020");
+    see(&mut app, "y2026*^");
+    app.press_key("right").unwrap();
+    see(&mut app, "y2027^");
+
+    // Move focus onto the last slot (at = 19, y2039) then crop to 1990..2005
+    // (15 years, slots 15..20 unmounted): focus clamps cleanly onto y2004.
+    app.press_key("end").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    see(&mut app, "y2039^");
+
+    app.press_key("f7").unwrap();
+    see(&mut app, "y1990");
+    see(&mut app, "y2004^");
+    assert_eq!(shown_years(&app), (1990..2005).collect::<Vec<_>>());
+
+    app.press_key("enter").unwrap();
+    see(&mut app, "M10/2004");
+    see(&mut app, "10-1^");
 }

@@ -28,9 +28,9 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { capabilityDescriptionKey, capabilityTitleKey } from './DesktopLeaseDialog';
 import { desktopCapabilitySupported, desktopLeaseHost } from './desktopLeaseHost';
-import { C, captionTextStyle, fontWeights, ink, PILL, radius } from './ui';
+import { C, captionTextStyle, fontWeights } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
-import { entryLabel, groupEnabledState } from './pluginGrouping';
+import { entryLabel, groupEnabledState, visibleDetailFieldSections } from './pluginGrouping';
 import {
   formatVersionLabel,
   groupInstalledVersion,
@@ -39,7 +39,6 @@ import {
 import { pluginDescription, pluginTitle, settingCaption } from './pluginSettingsState.ts';
 import type {
   MemberFields,
-  PluginAction,
   PluginEntryGroup,
   PluginSettingsOwner,
   PluginSettingsTab,
@@ -64,9 +63,8 @@ import {
   SettingsSegmented,
   SettingsSelect,
   SettingsSwitch,
+  SettingsTabs,
   SettingsTextArea,
-  settingsColumnStyle,
-  settingsInset,
 } from './SettingsPage';
 
 const terminal = platform.idiom === 'terminal';
@@ -90,63 +88,35 @@ function PluginsLoadingOrProblem(props: { owner: PluginSettingsOwner }) {
 
 export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: QuickToolCheck }) {
   const owner = props.owner;
+  const detailKey = () => {
+    const activeEditor = owner.editor();
+    const detail = owner.detailFields();
+    return JSON.stringify([
+      activeEditor?.instance.instance ?? owner.selected()?.instance ?? null,
+      activeEditor?.path ?? (detail?.kind === 'nested' ? detail.page.path : []),
+      activeEditor?.field.key ?? null,
+    ]);
+  };
   return (
     <>
       <If
         when={owner.selected()}
         else={
           <View style={{ flex: 1, minHeight: 0 }}>
-            <View
-              style={{
-                ...settingsColumnStyle(),
-                paddingBottom: terminal ? 16 : 4,
-              }}
-            >
-              <View style={{ paddingHorizontal: settingsInset, alignItems: 'flex-start' }}>
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    gap: terminal ? 4 : 2,
-                    ...(terminal
-                      ? {}
-                      : { padding: 2, borderRadius: radius(PILL), backgroundColor: ink(0.055) }),
-                  }}
-                >
-                  <Each<readonly [PluginSettingsTab, string]>
-                    of={[
-                      ['installed', tr('Installed')],
-                      ['marketplace', tr('Marketplace')],
-                    ]}
-                    key={([id]) => id}
-                  >
-                    {(item) => {
-                      const active = () => owner.tab() === item()[0];
-                      return (
-                        <SettingsButton
-                          label={item()[1]}
-                          selected={active()}
-                          tone={active() ? undefined : 'quiet'}
-                          onPress={() => owner.setTab(item()[0])}
-                        />
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </View>
+            <SettingsTabs<PluginSettingsTab>
+              items={[
+                { key: 'installed', label: tr('Installed') },
+                { key: 'marketplace', label: tr('Marketplace') },
+              ]}
+              value={owner.tab()}
+              accessibilityLabel={tr('Plugins')}
+              onChange={owner.setTab}
+            />
             <If
               when={owner.tab() === 'marketplace'}
               else={
                 <If when={owner.inventory()} else={<PluginsLoadingOrProblem owner={owner} />}>
-                  <Each of={[owner.navigation()]} key={(identity) => identity}>
-                    {() => (
-                      <PluginList
-                        owner={owner}
-                        request={owner.action()}
-                        quickTool={props.quickTool}
-                      />
-                    )}
-                  </Each>
+                  <PluginList owner={owner} quickTool={props.quickTool} />
                 </If>
               }
             >
@@ -156,15 +126,12 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
         }
       >
         <If when={owner.inventory()} else={<PluginsLoadingOrProblem owner={owner} />}>
-          <Each of={[owner.navigation()]} key={(identity) => identity}>
-            {() => {
-              const request = owner.action();
-              return (
-                <If when={owner.editor()} else={<PluginDetail owner={owner} request={request} />}>
-                  <PluginField owner={owner} request={request} />
-                </If>
-              );
-            }}
+          <Each of={[detailKey()]} key={(identity) => identity}>
+            {() => (
+              <If when={owner.editor()} else={<PluginDetail owner={owner} />}>
+                <PluginField owner={owner} />
+              </If>
+            )}
           </Each>
         </If>
       </If>
@@ -196,11 +163,7 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
   );
 }
 
-function PluginList(props: {
-  owner: PluginSettingsOwner;
-  request: PluginAction;
-  quickTool: QuickToolCheck;
-}) {
+function PluginList(props: { owner: PluginSettingsOwner; quickTool: QuickToolCheck }) {
   const owner = props.owner;
   return (
     <SettingsBody>
@@ -217,16 +180,13 @@ function PluginList(props: {
       <SettingsAnchor id="maka-plugins">
         <PluginGroup
           owner={owner}
-          request={props.request}
           title={tr('Maka plugins')}
-          note={tr('Manage plugins for this connection. Your conversation and draft stay open.')}
           groups={owner.filteredGroups().filter((group) => !group.members.some(props.quickTool))}
         />
       </SettingsAnchor>
       <SettingsAnchor id="quick-tools">
         <PluginGroup
           owner={owner}
-          request={props.request}
           title={tr('Quick tools')}
           note={tr(
             'Tools in the quick launcher. Their commands and settings are under Quick tools.',
@@ -245,9 +205,8 @@ function PluginList(props: {
 
 function PluginGroup(props: {
   owner: PluginSettingsOwner;
-  request: PluginAction;
   title: string;
-  note: string;
+  note?: string;
   groups: PluginEntryGroup[];
 }) {
   const owner = props.owner;
@@ -286,7 +245,7 @@ function PluginGroup(props: {
                 opens
                 disabled={owner.disabled()}
                 onPress={inputAction(owner.open, {
-                  request: props.request,
+                  request: owner.action(),
                   instance: primary().instance,
                 })}
               />
@@ -298,9 +257,8 @@ function PluginGroup(props: {
   );
 }
 
-function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction }) {
+function PluginDetail(props: { owner: PluginSettingsOwner }) {
   const owner = props.owner;
-  const request = props.request;
   const group = () => owner.selectedGroup()!;
   const plugin = () => group().primary;
   const members = () => group().members;
@@ -349,27 +307,13 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
     }
     return items;
   };
-  const visibleSections = (): MemberFields[] => {
-    const detail = owner.detailFields();
-    if (!detail) return [];
-    if (detail.kind === 'nested') {
-      return [{ instance: detail.instance, page: detail.page }];
-    }
-    if (detail.pages.length <= 1) return detail.pages;
-    const nonEmpty = detail.pages.filter((entry) => entry.page.fields.length > 0);
-    return nonEmpty.length > 0 ? nonEmpty : [detail.pages[0]];
-  };
+  const visibleSections = (): MemberFields[] => visibleDetailFieldSections(owner.detailFields());
   return (
     <SettingsBody>
       <If when={pluginDescription(plugin())}>
         <SettingsLede>{pluginDescription(plugin())!}</SettingsLede>
       </If>
-      <SettingsSection
-        note={tr(
-          'Saved configuration · revision {revision}. Enabled shows the saved setting. Changes may take a moment to apply.',
-          { revision: String(owner.inventory()!.source.revision) },
-        )}
-      >
+      <SettingsSection>
         <SettingsSwitch
           label={tr('Enabled')}
           status={
@@ -381,7 +325,10 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
           }
           checked={state().allEnabled}
           disabled={locked()}
-          onPress={inputAction(owner.toggle, { request, enabled: !state().allEnabled })}
+          onPress={inputAction(owner.toggle, {
+            request: owner.action(),
+            enabled: !state().allEnabled,
+          })}
         />
         <SettingsRow label={tr('Location')} description={locationText()} />
         <If when={installedVersion()}>
@@ -527,42 +474,42 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
                 each={page().fields}
                 keyExtractor={(field) => field.key}
                 estimatedItemSize={52}
-                onLoadMore={() => void owner.loadMore(request, targetInstance().instance)}
+                onLoadMore={() => void owner.loadMore(owner.action(), targetInstance().instance)}
               >
                 {(item) => (
                   <Each<SettingField> of={[item()]} key={(field) => field.key}>
                     {(row) => {
-                      const field = row();
-                      const isGroup = ['object', 'array'].includes(field.kind);
+                      const field = () => row();
+                      const isGroup = () => ['object', 'array'].includes(field().kind);
                       return (
                         <SettingsRow
-                          label={field.label}
+                          label={field().label}
                           description={
-                            isGroup
-                              ? field.kind === 'array'
+                            isGroup()
+                              ? field().kind === 'array'
                                 ? tr('List')
                                 : tr('Group')
-                              : field.editable
-                                ? settingCaption(field.value)
+                              : field().editable
+                                ? settingCaption(field().value)
                                 : tr('Read only or private')
                           }
                           accessibilityLabel={
-                            isGroup
-                              ? tr('Open plugin group {name}', { name: field.label })
-                              : tr('Edit plugin setting {name}', { name: field.label })
+                            isGroup()
+                              ? tr('Open plugin group {name}', { name: field().label })
+                              : tr('Edit plugin setting {name}', { name: field().label })
                           }
                           opens
-                          disabled={owner.disabled() || !field.editable}
+                          disabled={owner.disabled() || !field().editable}
                           onPress={
-                            isGroup
+                            isGroup()
                               ? inputAction(owner.group, {
-                                  request,
-                                  key: field.key,
+                                  request: owner.action(),
+                                  key: field().key,
                                   instance: targetInstance().instance,
                                 })
                               : inputAction(owner.edit, {
-                                  request,
-                                  key: field.key,
+                                  request: owner.action(),
+                                  key: field().key,
                                   instance: targetInstance().instance,
                                 })
                           }
@@ -579,8 +526,8 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
           );
         }}
       </Each>
-      <If when={!allStructural() && visibleSections().length === 0 && !owner.loading()}>
-        <SettingsProblem retry={inputAction(owner.reload, request)} />
+      <If when={!allStructural() && !owner.detailFields() && !owner.loading()}>
+        <SettingsProblem retry={inputAction(owner.reload, owner.action())} />
       </If>
       <If when={removable()}>
         <SettingsSection>
@@ -605,12 +552,12 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
   );
 }
 
-function PluginField(props: { owner: PluginSettingsOwner; request: PluginAction }) {
-  const owner = props.owner,
-    request = props.request;
+function PluginField(props: { owner: PluginSettingsOwner }) {
+  const owner = props.owner;
   const field = owner.editor()!.field;
   const value = () => owner.editor()?.value ?? null;
-  const change = (next: SettingValue | null) => owner.change({ request, value: next });
+  const change = (next: SettingValue | null) =>
+    owner.change({ request: owner.action(), value: next });
   const typed = () =>
     value()?.kind === 'text' || value()?.kind === 'number'
       ? (value() as { text: string }).text
@@ -637,7 +584,7 @@ function PluginField(props: { owner: PluginSettingsOwner; request: PluginAction 
           saveLabel={tr('Save Host plugin setting')}
           canSave={!owner.disabled()}
           busy={owner.busy()}
-          save={inputAction(owner.save, { request, value: value() })}
+          save={inputAction(owner.save, { request: owner.action(), value: value() })}
           cancel={owner.cancel}
         />
       }
@@ -671,7 +618,7 @@ function PluginField(props: { owner: PluginSettingsOwner; request: PluginAction 
         <If when={field.options.length === 0 && field.kind === 'number'}>
           <SettingsInput
             label={tr('Plugin value {name}', { name: field.label })}
-            description={tr('Enter a number. Decimal text is kept exactly.')}
+            description={tr('Enter a number.')}
             value={typed()}
             autoFocus
             disabled={owner.disabled()}

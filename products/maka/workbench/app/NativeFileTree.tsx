@@ -17,11 +17,29 @@
  * under the License.
  */
 
-import { type JSX, computed, effect, signal, Image, platform, Text, View } from 'nsh';
-import { Tree, type TreeItem } from 'nsh/base';
+import {
+  type JSX,
+  type TouchProps,
+  computed,
+  effect,
+  signal,
+  Image,
+  platform,
+  Text,
+  View,
+} from 'nsh';
+import { Tree, type TreeEntry, type TreeItem } from 'nsh/base';
+import type { FileActions } from './fileActions';
+import { FileMenuItems } from './FileActionMenu';
+import { ContextMenu } from './Workbench';
 import { fileIcon } from './pierreIcons.js';
-import { C, DisclosureChevron, focusRingColor, fontSizes, stateLayer } from './ui';
+import { C, DisclosureChevron, floatingStyle, focusRingColor, fontSizes, stateLayer } from './ui';
 import { Icon } from './Icon';
+
+export interface FileDrag {
+  enabled(): boolean;
+  handlers(entry: TreeEntry): TouchProps;
+}
 
 export function NativeFileTree(props: {
   label: string;
@@ -31,6 +49,8 @@ export function NativeFileTree(props: {
   open(id: string): void;
   demand?(id: string): void;
   detail?(id: string): JSX.Element;
+  actions?(entry: TreeEntry): FileActions;
+  dragFile?: FileDrag;
   selected?: string;
 }) {
   const open = computed(() => new Set(props.expanded));
@@ -53,11 +73,15 @@ export function NativeFileTree(props: {
       renderItem={(entry) => {
         const more = entry.id.startsWith('more:');
         const image = !entry.folder && !more ? fileIcon(entry.label) : undefined;
-        return (
+        const drag = !entry.folder && !entry.disabled && !more ? props.dragFile : undefined;
+        const handlers = drag?.handlers(entry);
+        const row = (
           <View
+            {...handlers}
             onLayout={more ? () => props.demand?.(entry.id) : undefined}
             style={{
               height: 28,
+              cursor: drag?.enabled() ? 'grab' : undefined,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 5,
@@ -94,6 +118,13 @@ export function NativeFileTree(props: {
             </Text>
             {props.detail?.(entry.id)}
           </View>
+        );
+        const actions = props.actions?.(entry);
+        if (!actions?.reveal && !actions?.openInDefaultApp) return row;
+        return (
+          <ContextMenu trigger={row} offset={4} margin={8} popupStyle={floatingStyle()}>
+            <FileMenuItems actions={actions} />
+          </ContextMenu>
         );
       }}
     />

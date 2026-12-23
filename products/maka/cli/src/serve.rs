@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Args)]
 pub(super) struct Serve {
     #[command(flatten)]
-    root: super::args::Root,
+    root: super::args::OptionalRoot,
     #[arg(long)]
     websocket: Option<SocketAddr>,
     /// Self-hosted relay URL (repeatable). Relay modifiers require a single URL.
@@ -109,7 +109,8 @@ impl Serve {
                 pairing_output: crate::logging::operator_stderr()?,
             })
         };
-        run(&self.root.root, self.websocket, None, remote).await
+        let root = self.root.resolve().await?;
+        run(&root, self.websocket, None, remote).await
     }
 }
 
@@ -123,17 +124,18 @@ pub(super) async fn run(
     let cancellation = CancellationToken::new();
     let _signals = super::signals::watch(cancellation.clone())?;
     let root_open_started = tokio::time::Instant::now();
-    let mut owner = open_owner(path, expected_root).await?;
+    let owner = open_owner(path, expected_root).await?;
     let root_open_elapsed = root_open_started.elapsed();
-    if expected_root.is_none() {
-        owner = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
-            let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
+    let capture_stderr = expected_root.is_none();
+    let (owner, log_source) = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
+        let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
+        if capture_stderr {
             eprintln!("Host diagnostics: {}", logs.path().display());
             crate::logging::capture(logs.open_capture()?)?;
-            Ok(owner)
-        })
-        .await??;
-    }
+        }
+        Ok((owner, logs))
+    })
+    .await??;
     run_owned_timed(
         owner,
         websocket,
@@ -142,8 +144,25 @@ pub(super) async fn run(
         cancellation,
         startup_started,
         root_open_elapsed,
+        Some(log_source),
     )
     .await
+}
+
+pub(crate) async fn open_existing_owner(path: &Path) -> Result<RootOwner, HostError> {
+    let path = path.to_owned();
+    let namespaces = tokio::task::spawn_blocking(RootNamespaces::for_current_account).await??;
+    tokio::task::spawn_blocking(move || -> Result<RootOwner, HostError> {
+        if !path.join(ROOT_MARKER).exists() {
+            return Err(format!(
+                "State Root is not initialized at {}; run `maka host setup` first",
+                path.display()
+            )
+            .into());
+        }
+        Ok(RootOwner::open(&path, &namespaces)?)
+    })
+    .await?
 }
 
 pub(super) async fn open_owner(
@@ -203,10 +222,12 @@ pub(super) async fn run_owned(
         cancellation,
         tokio::time::Instant::now(),
         std::time::Duration::ZERO,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_owned_timed(
     owner: RootOwner,
     websocket: Option<SocketAddr>,
@@ -215,15 +236,9 @@ async fn run_owned_timed(
     cancellation: CancellationToken,
     startup_started: tokio::time::Instant,
     root_open_elapsed: std::time::Duration,
+    log_source: Option<maka_host_runtime::logs::Source>,
 ) -> Result<(), HostError> {
     let background = BackgroundRouting::load(owner.canonical_path()).await;
-    let routing = match (remote, background) {
-        (Some(remote), BackgroundRouting::Saved) => Routing::Override(remote),
-        (Some(_), BackgroundRouting::Joined(_)) => {
-            return Err("this State Root uses Maka Server relay settings; omit --relay".into());
-        }
-        (_, background) => Routing::Background(background),
-    };
     let deployment = crate::deployment::admit(&owner, crate::deployment::Mode::Supervised).await?;
     if expected_root.is_some() && deployment.is_none() {
         return Err("service State Root must have a supervised deployment".into());
@@ -241,6 +256,9 @@ async fn run_owned_timed(
         owner,
         Options {
             lifecycle_mode: LifecycleMode::Service,
+            update: deployment
+                .as_ref()
+                .and_then(crate::deployment::remote_update::handler),
             generation: deployment
                 .as_ref()
                 .map(|deployment| deployment.generation()),
@@ -253,51 +271,49 @@ async fn run_owned_timed(
     serve_product(
         host,
         websocket,
-        routing,
+        (background, remote),
         cancellation,
         router,
         startup_started,
         root_open_elapsed,
+        log_source,
     )
     .await
 }
-enum Routing {
-    Override(Remote),
-    Background(BackgroundRouting),
-}
-
 pub(super) enum BackgroundRouting {
-    Saved,
+    None,
     Joined(Box<crate::server::Membership>),
-    InvalidMembership,
+    InvalidMembership(String),
 }
 
 impl BackgroundRouting {
     pub(super) async fn load(root: &Path) -> Self {
         match crate::server::Membership::load(root.to_owned()).await {
-            Ok(None) => Self::Saved,
+            Ok(None) => Self::None,
             Ok(Some(membership)) => Self::Joined(Box::new(membership)),
             Err(error) => {
                 log::warn!("could not read Maka Server membership: {error}");
-                Self::InvalidMembership
+                Self::InvalidMembership(format!("could not read Maka Server membership: {error}"))
             }
         }
     }
 }
 
-enum ReadyRouting {
-    Override(HostPeerTransport, std::sync::mpsc::SyncSender<String>),
-    Background(BackgroundRouting),
+struct ReadyRouting {
+    directory: BackgroundRouting,
+    relay: Option<(HostPeerTransport, remote_access::PublicRelay)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_product(
     mut product: crate::application::ProductHost,
     websocket: Option<WebSocketListener>,
-    routing: Routing,
+    (directory, remote): (BackgroundRouting, Option<Remote>),
     cancellation: CancellationToken,
     router: Arc<root_routes::DirectoryRouter>,
     startup_started: tokio::time::Instant,
     root_open_elapsed: std::time::Duration,
+    log_source: Option<maka_host_runtime::logs::Source>,
 ) -> Result<(), HostError> {
     let result = async {
         let host = &product.host;
@@ -307,14 +323,16 @@ async fn serve_product(
         if let Some(address) = websocket_addr {
             ready["websocketUrl"] = format!("ws://{address}/runtime-host").into();
         }
-        let routing = match routing {
-            Routing::Override(remote) => {
-                host.remote_access_reset(true, true);
+        let relay = match remote {
+            Some(remote) => {
+                host.set_cli_relay_override(remote.relay_only);
+                let relay_only = remote.relay_only || host.remote_transport_config().await?.relay_only;
                 let pairing_output = pairing_notices(remote.pairing_output)?;
-                let transport = HostPeerTransport::bind(host, &remote.relays, remote.relay_only).await.map_err(|_| "could not start relay transport; check relay configuration and local networking")?;
+                let transport = HostPeerTransport::bind(host, &remote.relays, relay_only).await.map_err(|_| "could not start relay transport; check relay configuration and local networking")?;
+                let dialer = transport.dialer();
                 let registered = tokio::select! {
                     () = cancellation.cancelled() => None,
-                    result = tokio::time::timeout(std::time::Duration::from_secs(30), transport.wait_for_relay()) => {
+                    result = tokio::time::timeout(std::time::Duration::from_secs(30), dialer.wait_for_relay()) => {
                         Some(result.unwrap_or_else(|_| Err("timed out waiting for a relay connection".into())))
                     },
                 };
@@ -331,13 +349,18 @@ async fn serve_product(
                 };
                 ready["peerId"] = host.device_identity().public_key().to_string().into();
                 ready["relays"] = serde_json::to_value(relays)?;
-                ReadyRouting::Override(transport, pairing_output)
+                Some((transport, remote_access::PublicRelay {
+                    relays: remote.relays,
+                    relay_only,
+                    force_relay_only: remote.relay_only,
+                    output: Some(pairing_output),
+                }))
             }
-            Routing::Background(routing) => {
-                if matches!(routing, BackgroundRouting::Joined(_)) {
+            None => {
+                if matches!(directory, BackgroundRouting::Joined(_)) {
                     ready["peerId"] = host.device_identity().public_key().to_string().into();
                 }
-                ReadyRouting::Background(routing)
+                None
             }
         };
         let publish_started = tokio::time::Instant::now();
@@ -349,7 +372,16 @@ async fn serve_product(
             startup_started.elapsed(),
         );
         println!("{ready}");
-        let result = listen_with_routing(endpoint, websocket, &product, cancellation, routing, router).await;
+        let result = listen_with_routing(
+            endpoint,
+            websocket,
+            &product,
+            cancellation,
+            ReadyRouting { directory, relay },
+            router,
+            log_source,
+        )
+        .await;
         result.and(registration.remove().map_err(Into::into))
     }.await;
     let cleanup = product.shutdown().await;
@@ -383,14 +415,19 @@ pub(super) async fn listen(
     cancellation: CancellationToken,
     routing: BackgroundRouting,
     router: Arc<root_routes::DirectoryRouter>,
+    log_source: Option<maka_host_runtime::logs::Source>,
 ) -> Result<(), HostError> {
     listen_with_routing(
         endpoint,
         websocket,
         product,
         cancellation,
-        ReadyRouting::Background(routing),
+        ReadyRouting {
+            directory: routing,
+            relay: None,
+        },
         router,
+        log_source,
     )
     .await
 }
@@ -402,6 +439,7 @@ async fn listen_with_routing(
     cancellation: CancellationToken,
     routing: ReadyRouting,
     router: Arc<root_routes::DirectoryRouter>,
+    log_source: Option<maka_host_runtime::logs::Source>,
 ) -> Result<(), HostError> {
     let host = &product.host;
     let (sender, ingress) = HostPeerTransport::ingress();
@@ -421,8 +459,9 @@ async fn listen_with_routing(
         routing,
         router,
     );
+    let log_maintenance = tokio::spawn(maintain_host_logs(log_source, cancellation.clone()));
     tokio::pin!(serving, managing);
-    tokio::select! {
+    let outcome = tokio::select! {
         result = &mut serving => {
             cancellation.cancel();
             result.map_err(HostError::from).and(managing.await)
@@ -430,6 +469,46 @@ async fn listen_with_routing(
         result = &mut managing => {
             cancellation.cancel();
             result.and(serving.await.map_err(Into::into))
+        }
+    };
+    let _ = log_maintenance.await;
+    outcome
+}
+
+const LOG_ROTATION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn maintain_host_logs(
+    source: Option<maka_host_runtime::logs::Source>,
+    cancellation: CancellationToken,
+) {
+    let Some(source) = source else {
+        return;
+    };
+    let mut interval = tokio::time::interval(LOG_ROTATION_CHECK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    let mut logged_error = false;
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        let probe = source.clone();
+        match tokio::task::spawn_blocking(move || {
+            probe.maintain_with_limit(maka_host_runtime::logs::MAX_CAPTURE_BYTES)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {
+                logged_error = false;
+            }
+            Ok(Err(error)) => {
+                if !logged_error {
+                    logged_error = true;
+                    log::warn!("Host log maintenance failed: {error}");
+                }
+            }
+            Err(_) => return,
         }
     }
 }

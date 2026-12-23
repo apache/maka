@@ -17,6 +17,8 @@
  * under the License.
  */
 
+pub(super) mod quick_look;
+
 use super::{Loaded, MediaBlob, Selection, Source, StagedFile, check_size, error, exported_video};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
@@ -292,9 +294,7 @@ fn library_item(provider: &NSItemProvider) -> Selection {
                     .path()
                     .ok_or_else(|| error("Missing media path"))?
                     .to_string();
-                let file = StagedFile::new(if video { "input.mov" } else { "input.image" })?;
-                std::fs::copy(path, &file.path).map_err(error)?;
-                Ok(file)
+                StagedFile::copy_from_provider(Path::new(&path))
             });
         prepare(tx, move || {
             let file = result?;
@@ -410,14 +410,41 @@ fn file_url(path: &Path) -> Retained<NSURL> {
 }
 
 fn inspect(file: Arc<StagedFile>) -> Result<Loaded, JsError> {
-    // SAFETY: the asset stays immutable and the generator is confined to this worker.
-    let (duration, image) = unsafe {
-        let asset = AVAsset::assetWithURL(&file_url(&file.path));
-        let time: Time = msg_send![&asset, duration];
-        if time.flags & 0x1d != 1 || time.scale <= 0 || time.value <= 0 {
-            return Err(error("Invalid movie duration"));
+    // SAFETY: the local asset is immutable and confined to the media worker.
+    let asset = unsafe { AVAsset::assetWithURL(&file_url(&file.path)) };
+    // SAFETY: AVAsset.duration returns the CMTime layout defined above.
+    let time: Time = unsafe { msg_send![&asset, duration] };
+    if time.flags & 0x1d != 1 || time.scale <= 0 || time.value <= 0 {
+        return Err(error("Invalid movie duration"));
+    }
+    let duration = time.value as f64 / f64::from(time.scale);
+    let thumbnail = match thumbnail(&asset) {
+        Ok(image) => Some(image),
+        Err(err) => {
+            // A still at time zero isn't required for export. Don't admit audio-only files.
+            // SAFETY: synchronous track lookup on the same worker, not the UI thread.
+            #[allow(deprecated)]
+            let tracks = unsafe {
+                let video = AVMediaTypeVideo.ok_or_else(|| error("Missing video type"))?;
+                asset.tracksWithMediaType(video)
+            };
+            if tracks.count() == 0 {
+                return Err(err);
+            }
+            log::warn!("Video thumbnail unavailable: {err:?}");
+            None
         }
-        let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset);
+    };
+    Ok(Loaded {
+        source: Source::Video(file),
+        metadata: json!({ "duration": duration, "thumbnail": thumbnail }),
+    })
+}
+
+fn thumbnail(asset: &AVAsset) -> Result<String, JsError> {
+    // SAFETY: the generator is confined to this worker and borrows a live asset.
+    let image = unsafe {
+        let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(asset);
         generator.setAppliesPreferredTrackTransform(true);
         let _: () = msg_send![&generator, setMaximumSize: CGSize::new(240.0, 240.0)];
         let start = Time {
@@ -438,19 +465,15 @@ fn inspect(file: Arc<StagedFile>) -> Result<Loaded, JsError> {
         // copyCGImage returns +1; UIImage retains its own reference.
         let image: Retained<UIImage> = msg_send![UIImage::class(), imageWithCGImage: frame];
         CGImageRelease(frame);
-        (time.value as f64 / f64::from(time.scale), image)
+        image
     };
     let jpeg = image
         .jpeg_representation(0.8)
         .ok_or_else(|| error("Thumbnail encoding failed"))?;
-    let thumbnail = format!(
+    Ok(format!(
         "data:image/jpeg;base64,{}",
         jpeg.base64EncodedStringWithOptions(objc2_foundation::NSDataBase64EncodingOptions::empty())
-    );
-    Ok(Loaded {
-        source: Source::Video(file),
-        metadata: json!({ "duration": duration, "thumbnail": thumbnail }),
-    })
+    ))
 }
 
 pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob, JsError> {

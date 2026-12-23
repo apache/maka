@@ -328,7 +328,10 @@ define_class!(
             };
             let at = touch.locationInView(None);
             // An edge pan starts only from its edge of the window.
-            if !starts_at(&self.ivars().activation.get(), &touch, at) {
+            let activation = self.ivars().activation.get();
+            if !starts_at(&activation, &touch, at)
+                || yields_to_content(self, activation, &touch)
+            {
                 self.set_state(UIGestureRecognizerState::Failed);
                 return;
             }
@@ -428,6 +431,10 @@ impl PanGate {
 
     pub(crate) fn set_activation(&self, activation: PanActivation) {
         self.ivars().activation.set(activation);
+    }
+
+    pub(crate) fn activation(&self) -> PanActivation {
+        self.ivars().activation.get()
     }
 
     /// Whether `other` is the pan of a scroll view around the view, or of
@@ -549,6 +556,11 @@ define_class!(
             if self.ivars().finger.borrow().is_none()
                 && let Some(touch) = touches.iter().next()
             {
+                if yields_to_content(self, self.ivars().activation.get(), &touch) {
+                    // SAFETY: setState: is the recognizer subclass API.
+                    let _: () = unsafe { msg_send![self, setState: UIGestureRecognizerState::Failed] };
+                    return;
+                }
                 let at = touch.locationInView(None);
                 *self.ivars().finger.borrow_mut() = Some((touch.retain(), at));
                 self.ivars().judged.set(Point::default());
@@ -610,6 +622,42 @@ impl ActivatedPan {
         // and outlives the recognizer (the mounter keeps both).
         unsafe { msg_send![super(this), initWithTarget: target, action: action] }
     }
+
+    pub(crate) fn activation(&self) -> PanActivation {
+        self.ivars().activation.get()
+    }
+}
+
+/// Reject at touchdown in both recognizers: the gate reports activation
+/// directly to the responder, before UIKit resolves failure dependencies.
+fn yields_to_content(
+    recognizer: &UIGestureRecognizer,
+    activation: PanActivation,
+    touch: &UITouch,
+) -> bool {
+    if activation.edge.is_some() || activation.axis() != Some(true) {
+        return false;
+    }
+    let Some(owner) = recognizer.view() else {
+        return false;
+    };
+    let mut current = touch.view();
+    while let Some(view) = current {
+        if std::ptr::eq::<UIView>(&*owner, &*view) {
+            break;
+        }
+        if view
+            .downcast_ref::<crate::selectable_view::SelectionHandle>()
+            .is_some()
+            || view
+                .downcast_ref::<UIScrollView>()
+                .is_some_and(|scroll| scroll.isScrollEnabled() && scrolls_along(scroll, true))
+        {
+            return true;
+        }
+        current = view.superview();
+    }
+    false
 }
 
 /// Whether `scroll` scrolls, or bounces, horizontally (else vertically).
@@ -620,9 +668,11 @@ fn scrolls_along(scroll: &UIScrollView, horizontal: bool) -> bool {
         scroll.adjustedContentInset(),
     );
     if horizontal {
-        scroll.alwaysBounceHorizontal() || content.width + inset.left + inset.right > bounds.width
+        (scroll.bounces() && scroll.alwaysBounceHorizontal())
+            || content.width + inset.left + inset.right > bounds.width
     } else {
-        scroll.alwaysBounceVertical() || content.height + inset.top + inset.bottom > bounds.height
+        (scroll.bounces() && scroll.alwaysBounceVertical())
+            || content.height + inset.top + inset.bottom > bounds.height
     }
 }
 

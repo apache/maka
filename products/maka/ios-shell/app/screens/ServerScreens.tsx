@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import { List, openUrl, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
-import { NavPage, TextView } from 'nsh/base';
+import { List, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
+import { NavPage } from 'nsh/base';
+import { Markdown } from '../CodeBlockModal';
 import {
   MirrorBrowser,
   type MirrorTranscriptContext,
@@ -36,11 +37,15 @@ import { tr } from '../locale';
 import {
   configureServer,
   connectSavedHost,
+  directoryStatus,
+  joinedServer,
   hostById,
   manualHostConnection,
+  openChatLink,
+  showToast,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
-import { ActionButton, Icon, ScreenHeader } from '../ui';
+import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -78,6 +83,45 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
       />
     ),
   };
+}
+
+export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
+  const insets = safeAreaInsets();
+  return (
+    <NavPage
+      style={{ flex: 1 }}
+      title={tr('Maka Server')}
+      hidesBottomBarWhenPushed
+      headerShadowVisible={false}
+      header={
+        <ScreenHeader title={tr('Maka Server')} backLabel={tr('Settings')} onBack={props.back} />
+      }
+    >
+      <Scroll
+        style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+        contentStyle={{
+          paddingTop: 16,
+          paddingBottom: Math.max(insets().bottom, 16) + 16,
+          paddingLeft: insets().left,
+          paddingRight: insets().right,
+        }}
+      >
+        <InsetGroup header={tr('Joined server')}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 4 }}>
+            <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
+              {joinedServer()!.origin}
+            </Text>
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {directoryStatus() ?? tr('Computers up to date')}
+            </Text>
+          </View>
+        </InsetGroup>
+        <InsetGroup>
+          <GroupRow title={tr('Use a new invitation')} chevron onPress={props.replace} />
+        </InsetGroup>
+      </Scroll>
+    </NavPage>
+  );
 }
 
 export function ServerEnrollmentScreen(props: {
@@ -133,7 +177,7 @@ export function ServerEnrollmentScreen(props: {
             invite: tr('Server invite token'),
             pin: tr('Certificate SHA-256 (optional)'),
             fingerprint: tr('Certificate fingerprint'),
-            join: tr('Join Maka Server'),
+            join: joinedServer() ? tr('Replace Maka Server') : tr('Join Maka Server'),
             joining: tr('Connecting…'),
             joinFailed: tr('Could not join Maka Server.'),
           })}
@@ -198,7 +242,7 @@ function compactMirrorMessages(messages: readonly MirrorMessage[]): CompactMirro
   return out;
 }
 
-function MirrorMessageView(props: { message(): MirrorMessage }) {
+function MirrorMessageView(props: { rootId: string; message(): MirrorMessage }) {
   const role = () => props.message().role;
   const time = () => props.message().createdAtMs;
   return (
@@ -213,9 +257,8 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
                 {role() === 'assistant' ? tr('Assistant') : role()}
                 {time() != null ? ` · ${formatCompactTime(time()!)}` : ''}
               </Text>
-              <TextView
+              <Markdown
                 markdown={props.message().bodyText}
-                classes={{ codeBlockHeader: 'px-3 text-foreground' }}
                 selectable
                 styles={{
                   root: { color: token('foreground') },
@@ -225,7 +268,9 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
                     lineHeight: 24,
                   },
                 }}
-                onLinkPress={({ url }) => void openUrl(url)}
+                onLinkPress={({ url }) =>
+                  openChatLink(url, props.rootId, () => showToast(tr('Computer is offline')))
+                }
               />
             </View>
           }
@@ -276,7 +321,7 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
   );
 }
 
-function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
+function MirrorTranscriptList(props: { rootId: string; ctx: MirrorTranscriptContext }) {
   const insets = safeAreaInsets();
   const rows = () => compactMirrorMessages(props.ctx.messages());
   const loadMoreIfReady = () => {
@@ -382,6 +427,7 @@ function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
               when={entry().kind === 'activity'}
               else={
                 <MirrorMessageView
+                  rootId={props.rootId}
                   message={() =>
                     (entry() as Extract<CompactMirrorRow, { kind: 'message' }>).message
                   }
@@ -416,13 +462,14 @@ export function ServerMirror(props: {
   open(ref: SessionRef): void;
   onTitle?(title: string): void;
 }) {
+  const generation = joinedServer()!.generation;
   const needsConnect = () => {
     const id = props.session()?.rootId ?? props.rootId;
     return id && manualHostConnection(id);
   };
   const mirrorTitle = () => {
     const id = props.session()?.rootId ?? props.rootId;
-    return id ? (hostById(id)?.hostName ?? tr('Offline mirror')) : tr('Search across computers');
+    return id ? (hostById(id)?.hostName ?? tr('Offline chats')) : tr('Search across computers');
   };
   return (
     <View
@@ -432,7 +479,7 @@ export function ServerMirror(props: {
       }}
     >
       <MirrorBrowser
-        read={readMirror}
+        read={(request) => readMirror(generation, request)}
         session={props.session}
         rootId={props.rootId}
         open={props.open}
@@ -440,7 +487,9 @@ export function ServerMirror(props: {
         hideHeaderTitle
         connect={needsConnect() ? (id) => void connectSavedHost(id) : undefined}
         theme={() => iosServerTheme('canvas')}
-        renderTranscript={(ctx) => <MirrorTranscriptList ctx={ctx} />}
+        renderTranscript={(ctx) => (
+          <MirrorTranscriptList rootId={props.session()!.rootId} ctx={ctx} />
+        )}
         formatError={(cause) =>
           cause instanceof Error && cause.message.trim()
             ? cause.message
@@ -449,7 +498,7 @@ export function ServerMirror(props: {
         hostName={(id) => hostById(id)?.hostName ?? id}
         labels={() => ({
           title: mirrorTitle,
-          offline: tr('Offline mirror · Read only'),
+          offline: tr('Offline · Read-only'),
           synced: (timestamp: number) =>
             tr('Synced {time}', { time: formatCompactTime(timestamp) }),
           readOnly: (computer: string) => tr('{computer} is offline', { computer }),
@@ -463,10 +512,8 @@ export function ServerMirror(props: {
           clear: tr('Clear'),
           clearSearch: tr('Clear search'),
           next: tr('Load more'),
-          empty: tr('No mirrored conversations found.'),
-          tooLarge: tr(
-            'A message exceeds the mirror page limit. Open the live conversation to read it.',
-          ),
+          empty: tr('No offline chats found.'),
+          tooLarge: tr('This content is too large to view offline. Open the live chat.'),
           loadFailed: tr('Could not load offline conversations.'),
         })}
       />

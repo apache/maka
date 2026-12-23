@@ -243,8 +243,9 @@ impl EditorDiagnosticRelatedInformation {
 pub struct EditorDecoration {
     /// What it styles.
     pub range: EditorRange,
-    /// Tailwind classes of the range's text (colors, weights, `italic`,
-    /// `underline`, `bg-*`); its font is `fontFamily` and `fontSize`.
+    /// Tailwind classes of the range's text (colors, `italic`,
+    /// `underline`, `bg-*`); its font is `fontFamily`, `fontSize` and
+    /// `fontWeight`.
     #[prop(skip_none)]
     pub class: Option<SharedString>,
     /// The inline style of the range's text, over `class`.
@@ -262,6 +263,12 @@ pub struct EditorDecoration {
     /// largest size on it. A terminal's text keeps its Cells.
     #[prop(skip_none)]
     pub font_size: Option<Points>,
+    /// The font weight of the range's text (`"normal"`, `"bold"`, or
+    /// 100–900; default the editor's normal weight, 400). The editor
+    /// measures the text in it, so set the weight here rather than with
+    /// `class` or `style`. A terminal's text keeps its Cells.
+    #[prop(skip_none)]
+    pub font_weight: Option<FontWeight>,
     /// Tailwind classes of the rows of the lines it covers (a background).
     #[prop(skip_none)]
     pub line_class: Option<SharedString>,
@@ -283,14 +290,19 @@ pub struct EditorDecoration {
     /// edge that maps the whole text to its height (Monaco's).
     #[prop(skip_none)]
     pub overview_ruler: Option<EditorOverviewRulerMark>,
-    /// Text shown in place of the range's own (a replacing decoration, as
-    /// CodeMirror's `replace`): a date's source as "Tomorrow 09:00", a
-    /// link's source as its title. The range's text comes back while the
-    /// editor has the focus and a caret or a selection touches the range
-    /// (inside it or at either end), so the caret moves and edits through
-    /// the text as it is; copying, undo, search and screen readers keep
-    /// the text. A range on one line that is not empty shows it; one
-    /// overlapping an earlier replacing decoration does not.
+    /// Text shown in place of a non-empty range's own (a replacing
+    /// decoration, as CodeMirror's `replace`: a date's source as
+    /// "Tomorrow 09:00", a link's source as its title), or inserted inline
+    /// at an empty range without hiding any text (parameter hints,
+    /// end-of-line diagnostics). A non-empty range's text comes back while
+    /// the editor has the focus and a caret or a selection touches the
+    /// range (inside it or at either end), so the caret moves and edits
+    /// through the text as it is; an empty-range label hides nothing and
+    /// stays shown under the caret. Copying, undo, search and screen
+    /// readers keep the buffer text. A non-empty range must lie on one
+    /// line, and one overlapping an earlier replacing decoration does not
+    /// show; an empty-range label inside an active replacing label is
+    /// skipped while that label hides its text.
     #[prop(skip_none)]
     pub label: Option<SharedString>,
     /// Tailwind classes of the label's box (`bg-*`, `rounded-*`, `px-*`,

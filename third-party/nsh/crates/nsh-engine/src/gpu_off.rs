@@ -15,6 +15,10 @@ use nsh_core::{
 use crate::shader_frame::SharedTexture;
 use crate::shader_frame::{Frame, PixelFormat};
 
+/// Apple: shows a view's frames from the render thread; never called here.
+#[cfg(target_vendor = "apple")]
+pub type Presenter = Box<dyn Fn(Option<&objc2_io_surface::IOSurfaceRef>) + Send>;
+
 /// The GPU views of a surface, in a build without wgpu: they draw nothing.
 pub struct GpuViews {
     warned: bool,
@@ -73,6 +77,23 @@ impl GpuViews {
         let _ = (id, on);
     }
 
+    /// Lets go of the window at once.
+    ///
+    /// # Safety
+    ///
+    /// None needed: the window is not used.
+    #[cfg(target_os = "android")]
+    pub unsafe fn show_on_window(
+        &mut self,
+        id: NodeId,
+        window: Option<(
+            std::ptr::NonNull<std::ffi::c_void>,
+            Box<dyn std::any::Any + Send>,
+        )>,
+    ) {
+        let _ = (id, window);
+    }
+
     /// Ignored.
     pub fn remove(&mut self, id: NodeId) {
         let _ = id;
@@ -80,6 +101,11 @@ impl GpuViews {
 
     /// Never: nothing renders.
     pub fn wants_frame(&self) -> bool {
+        false
+    }
+
+    /// Never: nothing renders.
+    pub fn due_out_of_sight(&self) -> bool {
         false
     }
 
@@ -104,6 +130,12 @@ impl GpuViews {
     pub fn surface(&self, id: NodeId) -> Option<SharedTexture> {
         let _ = id;
         None
+    }
+
+    /// Nothing: no render thread runs.
+    #[cfg(target_vendor = "apple")]
+    pub fn present_on_render_thread(&mut self, id: NodeId, presenter: Option<Presenter>) {
+        let _ = (id, presenter);
     }
 
     /// None.

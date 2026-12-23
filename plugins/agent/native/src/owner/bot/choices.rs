@@ -1,0 +1,1995 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! Non-blocking inline choice prompts for MakaBot: validation, plain-text channel
+//! fallback formatting, explicit IM command parsing, and atomic CAS resolution
+//! paired with user message dispatch.
+
+use super::*;
+use crate::contract::{
+    BotChoiceDismiss, BotChoiceDismissActor, BotChoiceDismissResult, BotChoiceMode,
+    BotChoiceOption, BotChoicePrompt, BotChoiceResolution, BotChoiceRespond,
+    BotChoiceRespondResult, BotMessage, BotOpenChoice, Send, SendDelivery, SendResult,
+};
+use crate::owner::send::{NativeMutation, PreparedAgentSend, PreparedSend};
+use maka_agent_facts::input::QuoteRef;
+use maka_agent_state::queue::QueueEdit;
+use maka_event_log::{
+    StoreError as RootError,
+    root_store::DataWriter,
+    writeback::{Notification, Prepared, Statement},
+};
+use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex, Weak as StdWeak};
+
+pub(super) const MAX_CHOICE_ID_CHARS: usize = 24;
+pub(super) const MAX_CHOICE_PROMPT_CHARS: usize = 400;
+pub(super) const MIN_CHOICE_OPTIONS: usize = 1;
+pub(super) const MAX_CHOICE_DISMISS_REASON_CHARS: usize = 240;
+pub(super) const MAX_CHOICE_OPTIONS: usize = 8;
+pub(super) const MAX_CHOICE_OPTION_ID_CHARS: usize = 48;
+pub(super) const MAX_CHOICE_OPTION_LABEL_CHARS: usize = 120;
+pub(super) const MAX_CHOICE_OPTION_DESCRIPTION_CHARS: usize = 240;
+pub(super) const MAX_CHOICE_NOTE_CHARS: usize = 2_000;
+/// Maximum number of recent choice resolutions retained in the outbox head ring buffer.
+pub(super) const BOT_CHOICE_RESOLUTION_HISTORY_LIMIT: usize = 16;
+
+/// Option item accepted by `SendUser` when attaching an inline choice card.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SendUserChoiceOptionInput {
+    /// Stable option identifier within this choice card (unique, 1..=48 chars).
+    #[schemars(length(min = 1, max = 48))]
+    pub id: String,
+    /// Concise option label shown to the user (1..=120 chars).
+    #[schemars(length(min = 1, max = 120))]
+    pub label: String,
+    /// Optional secondary description clarifying this option (up to 240 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 240))]
+    pub description: Option<String>,
+}
+
+/// Structured non-blocking decision prompt accepted by `SendUser`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SendUserChoiceInput {
+    /// Optional short anchor id (`^[A-Za-z0-9_-]{1,24}$`). When omitted, the Host
+    /// derives `D<sequence>` automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 24))]
+    pub id: Option<String>,
+    /// Question or decision title shown at the top of the card (1..=400 chars).
+    #[schemars(length(min = 1, max = 400))]
+    pub prompt: String,
+    /// `"single"` (default) or `"multi"`.
+    #[serde(default)]
+    pub mode: BotChoiceMode,
+    /// Between 1 and 8 distinct selectable options.
+    #[schemars(length(min = 1, max = 8))]
+    pub options: Vec<SendUserChoiceOptionInput>,
+    /// When true, the user may add a free-text note or reply with a note alone.
+    #[serde(default)]
+    pub allow_other: bool,
+}
+
+/// Validated, normalized choice prompt before outbox sequence assignment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::owner) struct NormalizedChoiceInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub prompt: String,
+    pub mode: BotChoiceMode,
+    pub options: Vec<BotChoiceOption>,
+    pub allow_other: bool,
+}
+
+impl NormalizedChoiceInput {
+    pub(super) fn into_prompt(self, sequence: u64) -> BotChoicePrompt {
+        let id = self.id.unwrap_or_else(|| format!("D{sequence}"));
+        BotChoicePrompt {
+            id,
+            prompt: self.prompt,
+            mode: self.mode,
+            options: self.options,
+            allow_other: self.allow_other,
+            resolution: None,
+        }
+    }
+}
+
+/// Flat-object input for the Bot `DismissChoice` tool (root JSON Schema is `"type": "object"`).
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct DismissChoiceInput {
+    #[schemars(length(min = 1, max = 24))]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 240))]
+    pub reason: Option<String>,
+}
+
+pub(super) fn validate_dismiss_reason(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim) {
+        Some("") | None => Ok(None),
+        Some(r) if r.chars().count() > MAX_CHOICE_DISMISS_REASON_CHARS => Err(format!(
+            "dismiss reason must be at most {MAX_CHOICE_DISMISS_REASON_CHARS} characters"
+        )),
+        Some(r) => Ok(Some(r.to_owned())),
+    }
+}
+
+pub(super) fn validate_dismiss_choice_input(
+    input: DismissChoiceInput,
+) -> Result<(String, Option<String>), String> {
+    let id = input.id.trim().to_owned();
+    if !is_valid_choice_id(&id) {
+        return Err(format!(
+            "DismissChoice.id must match ^[A-Za-z0-9_-]{{1,{MAX_CHOICE_ID_CHARS}}}$"
+        ));
+    }
+    Ok((id, validate_dismiss_reason(input.reason.as_deref())?))
+}
+
+fn is_valid_choice_id(id: &str) -> bool {
+    let len = id.chars().count();
+    (1..=MAX_CHOICE_ID_CHARS).contains(&len)
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+/// Collapse embedded newlines, tabs, and repeated whitespace so single-line prompt/option
+/// projections stay clean across IM plain-text fallback and structured user replies.
+fn normalize_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn validate_and_normalize_choice(
+    input: &SendUserChoiceInput,
+) -> Result<NormalizedChoiceInput, String> {
+    let id = match input.id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(value) => {
+            if !is_valid_choice_id(value) {
+                return Err(format!(
+                    "choices.id must match ^[A-Za-z0-9_-]{{1,{MAX_CHOICE_ID_CHARS}}}$"
+                ));
+            }
+            Some(value.to_owned())
+        }
+    };
+
+    let prompt = normalize_single_line(&input.prompt);
+    if prompt.is_empty() {
+        return Err("choices.prompt must not be empty".into());
+    }
+    if prompt.chars().count() > MAX_CHOICE_PROMPT_CHARS {
+        return Err(format!(
+            "choices.prompt must be at most {MAX_CHOICE_PROMPT_CHARS} characters"
+        ));
+    }
+
+    if !(MIN_CHOICE_OPTIONS..=MAX_CHOICE_OPTIONS).contains(&input.options.len()) {
+        return Err(format!(
+            "choices.options must contain between {MIN_CHOICE_OPTIONS} and {MAX_CHOICE_OPTIONS} options"
+        ));
+    }
+
+    let mut seen_ids = HashSet::with_capacity(input.options.len());
+    let mut options = Vec::with_capacity(input.options.len());
+    for (index, option) in input.options.iter().enumerate() {
+        let opt_id = option.id.trim().to_owned();
+        if opt_id.is_empty() {
+            return Err(format!("choices.options[{index}].id must not be empty"));
+        }
+        if opt_id.chars().count() > MAX_CHOICE_OPTION_ID_CHARS {
+            return Err(format!(
+                "choices.options[{index}].id must be at most {MAX_CHOICE_OPTION_ID_CHARS} characters"
+            ));
+        }
+        if !seen_ids.insert(opt_id.clone()) {
+            return Err(format!("choices.options contains duplicate id '{opt_id}'"));
+        }
+
+        let label = normalize_single_line(&option.label);
+        if label.is_empty() {
+            return Err(format!("choices.options[{index}].label must not be empty"));
+        }
+        if label.chars().count() > MAX_CHOICE_OPTION_LABEL_CHARS {
+            return Err(format!(
+                "choices.options[{index}].label must be at most {MAX_CHOICE_OPTION_LABEL_CHARS} characters"
+            ));
+        }
+
+        let description = match option.description.as_deref().map(normalize_single_line) {
+            None => None,
+            Some(desc) if desc.is_empty() => None,
+            Some(desc) => {
+                if desc.chars().count() > MAX_CHOICE_OPTION_DESCRIPTION_CHARS {
+                    return Err(format!(
+                        "choices.options[{index}].description must be at most {MAX_CHOICE_OPTION_DESCRIPTION_CHARS} characters"
+                    ));
+                }
+                Some(desc)
+            }
+        };
+
+        options.push(BotChoiceOption {
+            id: opt_id,
+            label,
+            description,
+        });
+    }
+
+    Ok(NormalizedChoiceInput {
+        id,
+        prompt,
+        mode: input.mode,
+        options,
+        allow_other: input.allow_other,
+    })
+}
+
+fn choice_anchor_label(sequence: u64, prompt: &BotChoicePrompt) -> String {
+    let default_anchor = format!("D{sequence}");
+    if prompt.id == default_anchor {
+        default_anchor
+    } else {
+        format!("{default_anchor} / {}", prompt.id)
+    }
+}
+
+/// Pure plain-text fallback projection used by all IM channels and plain-text exports.
+/// Uses explicit `D<sequence>` command syntax (never bare numbers) so IM replies never
+/// collide with pending approval or worker-question interactive prompts.
+/// When `prompt.resolution` is present, outputs the settled summary without a reply hint.
+pub(in crate::owner) fn format_bot_choice_prompt_plain_text(
+    sequence: u64,
+    prompt: &BotChoicePrompt,
+) -> String {
+    let mode_hint = match prompt.mode {
+        BotChoiceMode::Single => "Single choice",
+        BotChoiceMode::Multi => "Multiple choice",
+    };
+    let anchor = choice_anchor_label(sequence, prompt);
+    let mut lines = Vec::with_capacity(prompt.options.len() + 3);
+    lines.push(format!(
+        "[Decision {anchor}] {} ({mode_hint})",
+        prompt.prompt
+    ));
+    for (idx, option) in prompt.options.iter().enumerate() {
+        let num = idx + 1;
+        match option.description.as_deref().map(str::trim) {
+            Some(desc) if !desc.is_empty() => {
+                lines.push(format!("{num}. {} — {desc}", option.label));
+            }
+            _ => lines.push(format!("{num}. {}", option.label)),
+        }
+    }
+    if let Some(resolution) = &prompt.resolution {
+        if resolution.is_dismissed() {
+            match resolution.note.as_deref().map(str::trim) {
+                Some(reason) if !reason.is_empty() => lines.push(format!("Closed: {reason}")),
+                _ => lines.push("Closed.".into()),
+            }
+        } else {
+            let labels: Vec<&str> = resolution
+                .selected_labels
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .collect();
+            if !labels.is_empty() {
+                lines.push(format!("Selected: {}", labels.join(", ")));
+            }
+            if let Some(note) = resolution.note.as_deref().map(str::trim)
+                && !note.is_empty()
+            {
+                lines.push(format!("Note: {note}"));
+            }
+        }
+    } else {
+        let code = format!("D{sequence}");
+        let reply_hint = match (prompt.mode, prompt.allow_other) {
+            (BotChoiceMode::Single, false) => {
+                format!("Reply \"{code} <number>\" (e.g. \"{code} 1\").")
+            }
+            (BotChoiceMode::Single, true) => {
+                format!(
+                    "Reply \"{code} <number>\" (e.g. \"{code} 1\"), \"{code} <number> <note>\", or \"{code} other <note>\"."
+                )
+            }
+            (BotChoiceMode::Multi, false) => {
+                format!("Reply \"{code} <numbers>\" (e.g. \"{code} 1,2\").")
+            }
+            (BotChoiceMode::Multi, true) => {
+                format!(
+                    "Reply \"{code} <numbers>\" (e.g. \"{code} 1,2\"), \"{code} <numbers> <note>\", or \"{code} other <note>\"."
+                )
+            }
+        };
+        lines.push(reply_hint);
+    }
+    lines.join("\n")
+}
+
+/// Combine an outbox message's body text with its formatted inline choices (if any).
+pub(in crate::owner) fn combine_bot_message_text_and_choices(
+    sequence: u64,
+    text: &str,
+    choices: Option<&BotChoicePrompt>,
+) -> String {
+    let trimmed = text.trim();
+    let Some(prompt) = choices else {
+        return text.to_owned();
+    };
+    let formatted = format_bot_choice_prompt_plain_text(sequence, prompt);
+    if trimmed.is_empty() {
+        formatted
+    } else {
+        format!("{trimmed}\n\n{formatted}")
+    }
+}
+
+/// Structured user message delivered back into the Bot session when a choice card is submitted.
+/// Always carries both readable option labels and stable option ids (`Label (id)`) to prevent
+/// ambiguity when options share labels.
+pub(super) fn format_bot_choice_user_message(
+    sequence: u64,
+    prompt: &BotChoicePrompt,
+    selected_ids: &[String],
+    selected_labels: &[String],
+    note: Option<&str>,
+) -> String {
+    let anchor = choice_anchor_label(sequence, prompt);
+    let mut lines = vec![format!("[Decision {anchor}] {}", prompt.prompt)];
+    if !selected_ids.is_empty() {
+        let rendered: Vec<String> = selected_ids
+            .iter()
+            .zip(selected_labels.iter())
+            .map(|(id, label)| format!("{label} ({id})"))
+            .collect();
+        lines.push(format!("Selected: {}", rendered.join(", ")));
+    }
+    if let Some(note) = note {
+        lines.push(format!("Note: {note}"));
+    }
+    lines.join("\n")
+}
+
+/// Format selected option labels for human-facing display.
+/// Disambiguation is decided per duplicate-label group: a group uses `description`
+/// only when every option in that group has a non-empty, pairwise-distinct
+/// `description`; otherwise the entire group falls back to `id`.
+pub(super) fn format_bot_choice_display_labels(
+    prompt: &BotChoicePrompt,
+    selected_ids: &[String],
+    selected_labels: &[String],
+) -> Vec<String> {
+    let mut groups: HashMap<String, Vec<&BotChoiceOption>> =
+        HashMap::with_capacity(prompt.options.len());
+    let mut by_id: HashMap<&str, &BotChoiceOption> = HashMap::with_capacity(prompt.options.len());
+
+    for option in &prompt.options {
+        let norm_label = normalize_single_line(&option.label);
+        groups.entry(norm_label).or_default().push(option);
+        by_id.insert(option.id.as_str(), option);
+    }
+
+    let group_uses_description: HashMap<String, bool> = groups
+        .iter()
+        .filter(|(_, members)| members.len() > 1)
+        .map(|(label, members)| {
+            let mut seen = HashSet::with_capacity(members.len());
+            let all_unique_non_empty = members.iter().all(|opt| {
+                opt.description
+                    .as_deref()
+                    .map(normalize_single_line)
+                    .filter(|d| !d.is_empty())
+                    .is_some_and(|d| seen.insert(d))
+            });
+            (label.clone(), all_unique_non_empty)
+        })
+        .collect();
+
+    selected_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, id)| {
+            let option = by_id.get(id.as_str()).copied();
+            let raw_label = selected_labels
+                .get(idx)
+                .map(String::as_str)
+                .or_else(|| option.map(|opt| opt.label.as_str()))?;
+            let label = normalize_single_line(raw_label);
+            if label.is_empty() {
+                return None;
+            }
+            let Some(&use_description) = group_uses_description.get(&label) else {
+                return Some(label);
+            };
+            if use_description
+                && let Some(desc) = option
+                    .and_then(|opt| opt.description.as_deref())
+                    .map(normalize_single_line)
+                    .filter(|d| !d.is_empty())
+            {
+                return Some(format!("{label} ({desc})"));
+            }
+            Some(format!("{label} ({id})"))
+        })
+        .collect()
+}
+
+/// Human-facing `MessageInput.display_text` persisted alongside the structured LLM message.
+/// Multi-select options join with `" · "`; when both options and a note are present, the note
+/// starts on a new line prefixed with `"— "` so multi-line bubbles stay clean and single-line
+/// projections (Navigation Rail, queue previews) retain an explicit separator.
+pub(super) fn format_bot_choice_display_text(
+    prompt: &BotChoicePrompt,
+    selected_ids: &[String],
+    selected_labels: &[String],
+    note: Option<&str>,
+) -> Option<String> {
+    let labels = format_bot_choice_display_labels(prompt, selected_ids, selected_labels);
+    let trimmed_note = note.map(str::trim).filter(|n| !n.is_empty());
+    match (labels.is_empty(), trimmed_note) {
+        (false, Some(note)) => Some(format!("{}\n— {note}", labels.join(" · "))),
+        (false, None) => Some(labels.join(" · ")),
+        (true, Some(note)) => Some(note.to_owned()),
+        (true, None) => None,
+    }
+}
+
+/// Parsed explicit IM choice card command (`D<sequence> <body>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::owner) struct BotChoiceImCommand {
+    pub sequence: u64,
+    pub raw_prefix: String,
+    pub body: String,
+}
+
+/// Three-way parse outcome for an IM message starting with `D<sequence>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::owner) enum BotChoiceImSelection {
+    /// Valid explicit choice selection (option number(s)/id(s) + optional note, or `other <note>`).
+    Valid {
+        selected_option_ids: Vec<String>,
+        note: Option<String>,
+    },
+    /// Recognizable explicit choice command with invalid/out-of-range arguments (e.g. `D2 99`,
+    /// multi-select `D1 1,2` on a single-choice card, or `D2 other` when disallowed/empty).
+    InvalidSyntax,
+    /// Ordinary chat text (e.g. `"D3 怎么画柱状图"`) — must NOT be intercepted as a choice reply.
+    NotAChoiceReply,
+}
+
+/// Parse a candidate explicit Bot choice card prefix (`D<positive-integer> <body>`).
+/// Requires a non-empty body after whitespace/colon; bare numbers (like `"1"`), bare `"D3"`,
+/// and `#hex` interactive short IDs never match.
+pub(in crate::owner) fn parse_bot_choice_im_command(text: &str) -> Option<BotChoiceImCommand> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let first = trimmed.chars().next()?;
+    if !matches!(first, 'D' | 'd') {
+        return None;
+    }
+    let rest = &trimmed[first.len_utf8()..];
+    let digit_end = rest
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digit_end == 0 {
+        return None;
+    }
+    let digits = &rest[..digit_end];
+    if digits.starts_with('0') {
+        return None;
+    }
+    let sequence = digits.parse::<u64>().ok()?;
+    let after_digits = &rest[digit_end..];
+    let sep = after_digits.chars().next()?;
+    if !(sep.is_whitespace() || sep == ':' || sep == '：') {
+        return None;
+    }
+    let body = after_digits
+        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
+        .trim()
+        .to_owned();
+    if body.is_empty() {
+        return None;
+    }
+    let raw_prefix = trimmed[..first.len_utf8() + digit_end].to_ascii_lowercase();
+    Some(BotChoiceImCommand {
+        sequence,
+        raw_prefix,
+        body,
+    })
+}
+
+fn match_explicit_option_token<'a>(
+    prompt: &'a BotChoicePrompt,
+    token: &str,
+) -> Option<&'a BotChoiceOption> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(num) = trimmed.parse::<usize>()
+        && num >= 1
+        && num <= prompt.options.len()
+    {
+        return Some(&prompt.options[num - 1]);
+    }
+    prompt
+        .options
+        .iter()
+        .find(|opt| opt.id.eq_ignore_ascii_case(trimmed))
+}
+
+fn is_numeric_selector_token(token: &str) -> bool {
+    let normalized = token.replace('、', ",").replace('，', ",");
+    let parts: Vec<&str> = normalized.split(',').collect();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            let p = part.trim();
+            !p.is_empty() && p.chars().all(|ch| ch.is_ascii_digit())
+        })
+}
+
+fn parse_option_list_token(prompt: &BotChoicePrompt, token: &str) -> Option<Vec<String>> {
+    let normalized = token.replace('、', ",").replace('，', ",");
+    let parts: Vec<&str> = normalized.split(',').collect();
+    if parts.is_empty() || parts.iter().any(|part| part.trim().is_empty()) {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(parts.len());
+    let mut seen = HashSet::new();
+    for part in parts {
+        let opt = match_explicit_option_token(prompt, part)?;
+        if seen.insert(opt.id.clone()) {
+            ids.push(opt.id.clone());
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    Some(ids)
+}
+
+/// Strictly classify the body after `D<sequence>`:
+/// - Explicit `other <note>` subcommand (only valid when `allow_other` is true and note is non-empty);
+/// - Explicit option number(s) (`1`, `1,2`) or option `id`(s), optionally followed by a note when `allow_other` is true;
+/// - Recognizable invalid numeric/option syntax (e.g. `99` or `1,2` on single mode) -> `InvalidSyntax`;
+/// - Any other ordinary text (e.g. `"怎么画柱状图"`) -> `NotAChoiceReply` so normal IM chat is never swallowed.
+pub(in crate::owner) fn parse_bot_choice_im_selection(
+    prompt: &BotChoicePrompt,
+    body: &str,
+) -> BotChoiceImSelection {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return BotChoiceImSelection::NotAChoiceReply;
+    }
+
+    let split_at = trimmed
+        .find(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
+        .unwrap_or(trimmed.len());
+    let head = &trimmed[..split_at];
+    let tail = trimmed[split_at..]
+        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
+        .trim();
+
+    // 1. Explicit `other <note>` subcommand for note-only submissions.
+    if head.eq_ignore_ascii_case("other") {
+        if !prompt.allow_other || tail.is_empty() || tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
+            return BotChoiceImSelection::InvalidSyntax;
+        }
+        return BotChoiceImSelection::Valid {
+            selected_option_ids: Vec::new(),
+            note: Some(tail.to_owned()),
+        };
+    }
+
+    // 2. Full comma-separated list of explicit option numbers/ids (allowing spaces like "1, 2").
+    let comma_compact = trimmed.replace('、', ",").replace('，', ",");
+    if comma_compact.contains(',') {
+        if let Some(ids) = parse_option_list_token(prompt, &comma_compact) {
+            if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
+                return BotChoiceImSelection::InvalidSyntax;
+            }
+            return BotChoiceImSelection::Valid {
+                selected_option_ids: ids,
+                note: None,
+            };
+        }
+        if is_numeric_selector_token(&comma_compact) {
+            return BotChoiceImSelection::InvalidSyntax;
+        }
+    }
+
+    // 3. Leading explicit option token (number / id / comma list) + optional trailing note.
+    if let Some(ids) = parse_option_list_token(prompt, head) {
+        if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
+            return BotChoiceImSelection::InvalidSyntax;
+        }
+        if tail.is_empty() {
+            return BotChoiceImSelection::Valid {
+                selected_option_ids: ids,
+                note: None,
+            };
+        }
+        if !prompt.allow_other {
+            // Allow space-separated explicit option tokens on multi-choice cards (e.g. "1 2").
+            if matches!(prompt.mode, BotChoiceMode::Multi) {
+                let mut all_ids = ids;
+                let mut seen: HashSet<String> = all_ids.iter().cloned().collect();
+                let mut all_matched = true;
+                for extra in tail.split_whitespace() {
+                    if let Some(extra_ids) = parse_option_list_token(prompt, extra) {
+                        for id in extra_ids {
+                            if seen.insert(id.clone()) {
+                                all_ids.push(id);
+                            }
+                        }
+                    } else {
+                        all_matched = false;
+                        break;
+                    }
+                }
+                if all_matched {
+                    return BotChoiceImSelection::Valid {
+                        selected_option_ids: all_ids,
+                        note: None,
+                    };
+                }
+            }
+            return BotChoiceImSelection::InvalidSyntax;
+        }
+        if tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
+            return BotChoiceImSelection::InvalidSyntax;
+        }
+        return BotChoiceImSelection::Valid {
+            selected_option_ids: ids,
+            note: Some(tail.to_owned()),
+        };
+    }
+
+    // 4. Explicit out-of-range numeric selector (e.g. "D2 99" or "D2 0").
+    if is_numeric_selector_token(head) {
+        return BotChoiceImSelection::InvalidSyntax;
+    }
+
+    // 5. Ordinary chat text (e.g. "D3 怎么画柱状图") — never hijack!
+    BotChoiceImSelection::NotAChoiceReply
+}
+
+pub(in crate::owner) fn format_bot_choice_im_already_resolved(
+    sequence: u64,
+    resolution: &BotChoiceResolution,
+) -> String {
+    if resolution.is_dismissed() {
+        return match resolution.note.as_deref().map(str::trim) {
+            Some(reason) if !reason.is_empty() => {
+                format!("Decision D{sequence} is closed ({reason}).")
+            }
+            _ => format!("Decision D{sequence} is closed."),
+        };
+    }
+    let mut parts = Vec::new();
+    if !resolution.selected_labels.is_empty() {
+        parts.push(resolution.selected_labels.join(", "));
+    }
+    if let Some(note) = resolution.note.as_deref().map(str::trim)
+        && !note.is_empty()
+    {
+        parts.push(format!("Note: {note}"));
+    }
+    if parts.is_empty() {
+        format!("Decision D{sequence} is already resolved.")
+    } else {
+        format!(
+            "Decision D{sequence} is already resolved ({}).",
+            parts.join(" — ")
+        )
+    }
+}
+
+pub(in crate::owner) const OPEN_CHOICES_TRANSIENT_PREFIX: &str = "[Open user action cards";
+
+pub(in crate::owner) fn format_open_choices_transient_note(
+    open_choices: &[BotOpenChoice],
+) -> String {
+    let mut lines = Vec::with_capacity(open_choices.len() + 1);
+    lines.push(format!(
+        "{OPEN_CHOICES_TRANSIENT_PREFIX} (visible in pinned queue; use DismissChoice to close silently)]"
+    ));
+    for item in open_choices {
+        let prompt_summary: String = item.choices.prompt.chars().take(120).collect();
+        let ellipsis = if item.choices.prompt.chars().count() > 120 {
+            "…"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- id={} seq={}: {}{}",
+            item.choices.id, item.sequence, prompt_summary, ellipsis
+        ));
+    }
+    lines.join("\n")
+}
+
+pub(in crate::owner) fn format_bot_choice_im_invalid(
+    sequence: u64,
+    prompt: &BotChoicePrompt,
+) -> String {
+    let code = format!("D{sequence}");
+    let range = if prompt.options.len() == 1 {
+        "1".to_owned()
+    } else {
+        format!("1-{}", prompt.options.len())
+    };
+    match (prompt.mode, prompt.allow_other) {
+        (BotChoiceMode::Single, false) => {
+            format!(
+                "Invalid choice for {code}. Reply \"{code} <number>\" ({range}, e.g. \"{code} 1\")."
+            )
+        }
+        (BotChoiceMode::Single, true) => {
+            format!(
+                "Invalid choice for {code}. Reply \"{code} <number>\" ({range}, e.g. \"{code} 1\"), \"{code} <number> <note>\", or \"{code} other <note>\"."
+            )
+        }
+        (BotChoiceMode::Multi, false) => {
+            format!(
+                "Invalid choice for {code}. Reply \"{code} <numbers>\" ({range}, e.g. \"{code} 1,2\")."
+            )
+        }
+        (BotChoiceMode::Multi, true) => {
+            format!(
+                "Invalid choice for {code}. Reply \"{code} <numbers>\" ({range}, e.g. \"{code} 1,2\"), \"{code} <numbers> <note>\", or \"{code} other <note>\"."
+            )
+        }
+    }
+}
+
+/// Per-(session, sequence) weak mutex map serializing concurrent choice submissions
+/// without retaining entries once in-flight calls finish.
+#[derive(Default)]
+pub(super) struct BotChoiceLocks {
+    guards: StdMutex<HashMap<(String, u64), StdWeak<tokio::sync::Mutex<()>>>>,
+}
+
+impl BotChoiceLocks {
+    pub(super) async fn lock(
+        &self,
+        session: &str,
+        sequence: u64,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut map = self.guards.lock().expect("bot choice locks");
+            map.retain(|_, weak| weak.strong_count() > 0);
+            let key = (session.to_owned(), sequence);
+            if let Some(existing) = map.get(&key).and_then(StdWeak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key, Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
+    }
+}
+
+struct ValidatedChoiceSelection {
+    selected_option_ids: Vec<String>,
+    selected_labels: Vec<String>,
+    note: Option<String>,
+}
+
+fn validate_choice_response(
+    prompt: &BotChoicePrompt,
+    input: &BotChoiceRespond,
+) -> Result<ValidatedChoiceSelection, String> {
+    if prompt.id != input.choice_id.trim() {
+        return Err("bot_choice_id_mismatch".into());
+    }
+
+    let mut seen = HashSet::new();
+    let mut selected_option_ids = Vec::new();
+    let mut selected_labels = Vec::new();
+    for raw_id in &input.selected_option_ids {
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return Err("bot_choice_option_invalid".into());
+        }
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let option = prompt
+            .options
+            .iter()
+            .find(|opt| opt.id == id)
+            .ok_or_else(|| "bot_choice_option_invalid".to_owned())?;
+        selected_option_ids.push(option.id.clone());
+        selected_labels.push(option.label.clone());
+    }
+
+    if matches!(prompt.mode, BotChoiceMode::Single) && selected_option_ids.len() > 1 {
+        return Err("bot_choice_single_mode_violation".into());
+    }
+
+    let note = match input.note.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(value) => {
+            if !prompt.allow_other {
+                return Err("bot_choice_note_not_allowed".into());
+            }
+            if value.chars().count() > MAX_CHOICE_NOTE_CHARS {
+                return Err("bot_choice_note_too_long".into());
+            }
+            Some(value.to_owned())
+        }
+    };
+
+    if selected_option_ids.is_empty() && !(prompt.allow_other && note.is_some()) {
+        return Err("bot_choice_selection_required".into());
+    }
+
+    Ok(ValidatedChoiceSelection {
+        selected_option_ids,
+        selected_labels,
+        note,
+    })
+}
+
+struct ChoiceMutationValue<T> {
+    result: T,
+    changed: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl<T: Serialize> Serialize for ChoiceMutationValue<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.result.serialize(serializer)
+    }
+}
+
+/// Atomically enqueues the user's decision message (refreshing queue revision and active Run
+/// head inside the transaction) and CAS-updates the target outbox message's `choices.resolution`
+/// plus outbox head ring buffer in a single SQLite transaction.
+struct CommitBotChoice {
+    bot: Arc<Bot>,
+    writer: DataWriter,
+    session: String,
+    sequence: u64,
+    choice_id: String,
+    selected_option_ids: Vec<String>,
+    selected_labels: Vec<String>,
+    note: Option<String>,
+    resolved_at: i64,
+    message_id: String,
+    send: Box<PreparedAgentSend>,
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+fn read_required_in_tx<T: serde::de::DeserializeOwned>(
+    storage: &maka_host_runtime::storage::Storage,
+    db: &Connection,
+    writer: &DataWriter,
+    key: &str,
+    missing_err: &str,
+) -> Result<(u64, T), RootError> {
+    let entry = storage
+        .read_in_transaction(db, key, writer)?
+        .ok_or_else(|| RootError::InvalidTransition(missing_err.into()))?;
+    let value = entry
+        .data
+        .value()
+        .ok_or_else(|| RootError::InvalidTransition(missing_err.into()))?;
+    Ok((entry.revision, serde_json::from_value(value.clone())?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_choice_outbox_in_tx(
+    storage: &maka_host_runtime::storage::Storage,
+    db: &Connection,
+    writer: &DataWriter,
+    session: &str,
+    msg_key: String,
+    msg_revision: u64,
+    message: &BotMessage,
+    head_k: String,
+    head_revision: u64,
+    head: &Head,
+    open_rev: Option<u64>,
+    open_index: &OpenChoicesIndex,
+) -> Result<Prepared<Vec<maka_plugin_core::storage::Record>>, RootError> {
+    let writes = vec![
+        Mutation {
+            key: msg_key,
+            expected_revision: Some(msg_revision),
+            data: Data::Present(serde_json::to_value(message)?),
+        },
+        Mutation {
+            key: head_k,
+            expected_revision: Some(head_revision),
+            data: Data::Present(serde_json::to_value(head)?),
+        },
+        Mutation {
+            key: open_choices_key(session),
+            expected_revision: open_rev,
+            data: Data::Present(serde_json::to_value(open_index)?),
+        },
+    ];
+    storage.prepare_statement(writes, writer)?.execute(db)
+}
+
+impl CommitBotChoice {
+    fn send_turn_id(&self) -> Option<String> {
+        match &self.send.queue.command.edit {
+            QueueEdit::Enqueue { request, .. } => Some(request.spec.turn_id.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl Statement for CommitBotChoice {
+    type Value = ChoiceMutationValue<BotChoiceRespondResult>;
+    type Output = ();
+
+    fn allows_optimistic_batch(&self) -> bool {
+        false
+    }
+
+    fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
+        let mut retained = self.send.retain();
+        retained.push(self.guard.clone());
+        retained
+    }
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
+        let msg_key = message_key(&self.session, self.sequence);
+        let (msg_revision, mut message): (u64, BotMessage) = read_required_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &msg_key,
+            "bot_choice_not_found",
+        )?;
+        let Some(choices) = message.choices.as_mut() else {
+            return Err(RootError::InvalidTransition("bot_choice_not_found".into()));
+        };
+        if choices.id != self.choice_id {
+            return Err(RootError::InvalidTransition(
+                "bot_choice_id_mismatch".into(),
+            ));
+        }
+        let head_k = head_key(&self.session);
+        let (head_revision, mut head): (u64, Head) = read_required_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &head_k,
+            "bot_outbox_head_missing",
+        )?;
+        if let Some(existing) = choices.resolution.clone() {
+            let current_rev = head
+                .choice_resolution
+                .as_ref()
+                .map(|update| update.revision);
+            return Ok(Prepared {
+                value: ChoiceMutationValue {
+                    result: BotChoiceRespondResult::AlreadyResolved {
+                        sequence: self.sequence,
+                        choice_id: choices.id.clone(),
+                        resolution: existing,
+                        choice_resolution_revision: current_rev,
+                    },
+                    changed: None,
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+
+        let (open_rev, mut open_index) = read_open_choices_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            head.through,
+        )?;
+        // Execute the user send inside the same transaction first, refreshing queue revision
+        // and active Run head (falling back to Followup if the target Run stopped/completed).
+        // If send fails (e.g. workspace changed), the transaction rolls back and the card stays open.
+        let (queued, steered) = self.send.execute_for_bot_choice(db)?;
+
+        // Always record stable `message_id`; record `turn_id` only when delivered as a
+        // standalone Followup/new Turn (never a nonexistent turn_id when steered into a live Run).
+        let resolution = BotChoiceResolution {
+            selected_option_ids: self.selected_option_ids.clone(),
+            selected_labels: self.selected_labels.clone(),
+            note: self.note.clone(),
+            resolved_at: self.resolved_at,
+            message_id: Some(self.message_id.clone()),
+            turn_id: if steered { None } else { self.send_turn_id() },
+            dismissed_by: None,
+        };
+        choices.resolution = Some(resolution.clone());
+        let next_revision = head.push_choice_resolution(
+            self.sequence,
+            message.turn_id.clone(),
+            self.choice_id.clone(),
+            resolution.clone(),
+        );
+        open_index
+            .items
+            .retain(|entry| entry.sequence != self.sequence);
+        let outbox = write_choice_outbox_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            msg_key,
+            msg_revision,
+            &message,
+            head_k,
+            head_revision,
+            &head,
+            open_rev,
+            &open_index,
+        )?;
+
+        Ok(Prepared {
+            value: ChoiceMutationValue {
+                result: BotChoiceRespondResult::Resolved {
+                    sequence: self.sequence,
+                    choice_id: self.choice_id.clone(),
+                    resolution,
+                    message_id: self.message_id.clone(),
+                    choice_resolution_revision: next_revision,
+                },
+                changed: Some(self.bot.changed.clone()),
+            },
+            changed: queued.changed || outbox.changed,
+            notification: queued.notification.combine(outbox.notification),
+        })
+    }
+
+    fn committed(value: Self::Value) {
+        if let Some(tx) = value.changed {
+            tx.send_replace(());
+        }
+    }
+
+    fn isolated_rejection(error: &RootError) -> bool {
+        PreparedAgentSend::isolated_rejection(error)
+            || matches!(
+                error.underlying(),
+                RootError::InvalidTransition(_) | RootError::RevisionConflict { .. }
+            )
+    }
+}
+
+impl Owner {
+    /// Atomically resolve a Bot inline choice card and enqueue the corresponding
+    /// user decision message into the Bot session.
+    pub async fn respond_bot_choice(
+        self: &Arc<Self>,
+        input: BotChoiceRespond,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        parent: &maka_capabilities::call::Scope,
+    ) -> Result<NativeMutation<BotChoiceRespondResult>, String> {
+        if !self.settings.bot {
+            return Err("bot_session_unavailable".into());
+        }
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        if !self.owns(&input.session_id) || !self.bot.is(&input.session_id) {
+            return Err("bot_session_unavailable".into());
+        }
+
+        let guard = Arc::new(
+            self.bot
+                .choice_locks
+                .lock(&input.session_id, input.sequence)
+                .await,
+        );
+
+        let message = self
+            .bot
+            .outbox_message(&input.session_id, input.sequence)
+            .await?
+            .ok_or_else(|| "bot_choice_not_found".to_owned())?;
+        let prompt = message
+            .choices
+            .as_ref()
+            .ok_or_else(|| "bot_choice_not_found".to_owned())?;
+
+        if prompt.id != input.choice_id.trim() {
+            return Err("bot_choice_id_mismatch".into());
+        }
+
+        if let Some(existing) = prompt.resolution.clone() {
+            let current_rev = self
+                .bot
+                .read::<Head>(&head_key(&input.session_id))
+                .await
+                .map_err(|error| error.to_string())?
+                .1
+                .and_then(|head| head.choice_resolution)
+                .map(|update| update.revision);
+            return Ok(NativeMutation::Returned(
+                BotChoiceRespondResult::AlreadyResolved {
+                    sequence: input.sequence,
+                    choice_id: prompt.id.clone(),
+                    resolution: existing,
+                    choice_resolution_revision: current_rev,
+                },
+            ));
+        }
+
+        self.bot
+            .open_choices(&input.session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let validated = validate_choice_response(prompt, &input)?;
+        let message_text = format_bot_choice_user_message(
+            input.sequence,
+            prompt,
+            &validated.selected_option_ids,
+            &validated.selected_labels,
+            validated.note.as_deref(),
+        );
+        let display_text = format_bot_choice_display_text(
+            prompt,
+            &validated.selected_option_ids,
+            &validated.selected_labels,
+            validated.note.as_deref(),
+        );
+        let quote_text: String = prompt.prompt.chars().take(240).collect();
+        let quote = QuoteRef {
+            source_message_id: Some(format!("bot/{}", message.sequence)),
+            text: quote_text,
+            label: Some("Maka".to_owned()),
+            source_turn_id: message.turn_id.clone(),
+            source: None,
+            note: None,
+        };
+
+        let send_input = Send {
+            session_id: input.session_id.clone(),
+            message: message_text,
+            quotes: vec![quote],
+            stage_context: None,
+            backend: None,
+            attachments: Vec::new(),
+            delivery: Some(SendDelivery::Steer),
+            expected_run_id: None,
+            on_complete: None,
+            mentions: Vec::new(),
+            reply_to: None,
+        };
+
+        let send_key = self.send_key(operation, &input.session_id);
+        match self
+            .prepare_user_send_with_display_text(
+                send_input,
+                display_text,
+                &send_key,
+                operation,
+                parent,
+            )
+            .await?
+        {
+            PreparedSend::Returned(SendResult::Rejected { reason, .. }) => {
+                Ok(NativeMutation::Returned(BotChoiceRespondResult::Rejected {
+                    reason,
+                }))
+            }
+            PreparedSend::Returned(_) => Err("bot_choice_send_unexpected".into()),
+            PreparedSend::Ready { value, statement } => {
+                let resolved_at = i64::try_from(now()).map_err(|_| "agent_clock_invalid")?;
+                let bot = self.bot.clone();
+                let session = input.session_id;
+                let sequence = input.sequence;
+                let choice_id = prompt.id.clone();
+                let message_id = value.message_id;
+                let change = self
+                    .message_writer(parent)?
+                    .prepare_result(move |writer| {
+                        Ok(CommitBotChoice {
+                            bot,
+                            writer,
+                            session,
+                            sequence,
+                            choice_id,
+                            selected_option_ids: validated.selected_option_ids,
+                            selected_labels: validated.selected_labels,
+                            note: validated.note,
+                            resolved_at,
+                            message_id,
+                            send: statement,
+                            guard,
+                        })
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+        }
+    }
+
+    /// Close an open Bot choice card on behalf of the user without waking the Bot.
+    pub async fn dismiss_bot_choice(
+        self: &Arc<Self>,
+        input: BotChoiceDismiss,
+        parent: &maka_capabilities::call::Scope,
+    ) -> Result<NativeMutation<BotChoiceDismissResult>, String> {
+        if !self.settings.bot {
+            return Err("bot_session_unavailable".into());
+        }
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        if !self.owns(&input.session_id) || !self.bot.is(&input.session_id) {
+            return Err("bot_session_unavailable".into());
+        }
+        let reason = validate_dismiss_reason(input.reason.as_deref())?;
+        let guard = Arc::new(
+            self.bot
+                .choice_locks
+                .lock(&input.session_id, input.sequence)
+                .await,
+        );
+        self.bot
+            .open_choices(&input.session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let resolved_at = i64::try_from(now()).map_err(|_| "agent_clock_invalid")?;
+        let bot = self.bot.clone();
+        let session = input.session_id;
+        let sequence = input.sequence;
+        let choice_id = input.choice_id.trim().to_owned();
+        let change = self
+            .message_writer(parent)?
+            .prepare_result(move |writer| {
+                Ok(DismissBotChoice {
+                    bot,
+                    writer,
+                    session,
+                    sequence,
+                    choice_id,
+                    actor: BotChoiceDismissActor::User,
+                    reason,
+                    resolved_at,
+                    guard,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(NativeMutation::Computed { change })
+    }
+}
+
+/// Single-transaction dismiss statement shared by User RPC (`dismissBotChoice`) and Bot tool
+/// (`DismissChoice`), returning `BotChoiceDismissResult` directly.
+struct DismissBotChoice {
+    bot: Arc<Bot>,
+    writer: DataWriter,
+    session: String,
+    sequence: u64,
+    choice_id: String,
+    actor: BotChoiceDismissActor,
+    reason: Option<String>,
+    resolved_at: i64,
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Statement for DismissBotChoice {
+    type Value = ChoiceMutationValue<BotChoiceDismissResult>;
+    type Output = BotChoiceDismissResult;
+
+    fn allows_optimistic_batch(&self) -> bool {
+        false
+    }
+
+    fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
+        vec![self.guard.clone()]
+    }
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
+        let msg_key = message_key(&self.session, self.sequence);
+        let (msg_revision, mut message): (u64, BotMessage) = read_required_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &msg_key,
+            "bot_choice_not_found",
+        )?;
+        let Some(choices) = message.choices.as_mut() else {
+            return Err(RootError::InvalidTransition("bot_choice_not_found".into()));
+        };
+        if choices.id != self.choice_id {
+            return Err(RootError::InvalidTransition(
+                "bot_choice_id_mismatch".into(),
+            ));
+        }
+        let head_k = head_key(&self.session);
+        let (head_revision, mut head): (u64, Head) = read_required_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &head_k,
+            "bot_outbox_head_missing",
+        )?;
+        if let Some(existing) = choices.resolution.clone() {
+            let current_rev = head.choice_resolution.as_ref().map(|u| u.revision);
+            return Ok(Prepared {
+                value: ChoiceMutationValue {
+                    result: BotChoiceDismissResult::AlreadyResolved {
+                        sequence: self.sequence,
+                        choice_id: choices.id.clone(),
+                        resolution: existing,
+                        choice_resolution_revision: current_rev,
+                    },
+                    changed: None,
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+        let (open_rev, mut open_index) = read_open_choices_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            head.through,
+        )?;
+        let resolution = BotChoiceResolution {
+            selected_option_ids: Vec::new(),
+            selected_labels: Vec::new(),
+            note: self.reason.clone(),
+            resolved_at: self.resolved_at,
+            message_id: None,
+            turn_id: None,
+            dismissed_by: Some(self.actor),
+        };
+        choices.resolution = Some(resolution.clone());
+        let next_revision = head.push_choice_resolution(
+            self.sequence,
+            message.turn_id.clone(),
+            self.choice_id.clone(),
+            resolution.clone(),
+        );
+        open_index
+            .items
+            .retain(|entry| entry.sequence != self.sequence);
+        let outbox = write_choice_outbox_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            msg_key,
+            msg_revision,
+            &message,
+            head_k,
+            head_revision,
+            &head,
+            open_rev,
+            &open_index,
+        )?;
+        Ok(Prepared {
+            value: ChoiceMutationValue {
+                result: BotChoiceDismissResult::Dismissed {
+                    sequence: self.sequence,
+                    choice_id: self.choice_id.clone(),
+                    resolution,
+                    choice_resolution_revision: next_revision,
+                },
+                changed: Some(self.bot.changed.clone()),
+            },
+            changed: outbox.changed,
+            notification: outbox.notification,
+        })
+    }
+
+    fn committed(value: Self::Value) -> Self::Output {
+        if let Some(tx) = value.changed {
+            tx.send_replace(());
+        }
+        value.result
+    }
+
+    fn isolated_rejection(error: &RootError) -> bool {
+        matches!(
+            error.underlying(),
+            RootError::InvalidTransition(_) | RootError::RevisionConflict { .. }
+        )
+    }
+}
+
+impl Bot {
+    pub(super) async fn dismiss_open_choice_by_id(
+        self: &Arc<Self>,
+        writer: DataWriter,
+        session: &str,
+        choice_id: &str,
+        reason: Option<String>,
+        dismissed_at: u64,
+    ) -> Result<Option<BotChoiceDismissResult>, ToolError> {
+        let open = self.open_choices(session).await.map_err(storage)?;
+        let matches: Vec<u64> = open
+            .iter()
+            .filter(|item| item.choices.id == choice_id && item.choices.is_open())
+            .map(|item| item.sequence)
+            .collect();
+        if matches.len() > 1 {
+            let seqs = matches
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ToolError::Failed(format!(
+                "Multiple open choice cards share id '{choice_id}' (sequences: {seqs})."
+            )));
+        }
+        let Some(&sequence) = matches.first() else {
+            return Ok(None);
+        };
+        let guard = Arc::new(self.choice_locks.lock(session, sequence).await);
+        let resolved_at = i64::try_from(dismissed_at)
+            .map_err(|_| ToolError::Failed("agent_clock_invalid".into()))?;
+        let result = writer
+            .write(DismissBotChoice {
+                bot: self.clone(),
+                writer: writer.clone(),
+                session: session.to_owned(),
+                sequence,
+                choice_id: choice_id.to_owned(),
+                actor: BotChoiceDismissActor::Bot,
+                reason,
+                resolved_at,
+                guard,
+            })
+            .await
+            .map_err(|error| append_root_error(&error))?;
+        Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_choice_input() -> SendUserChoiceInput {
+        SendUserChoiceInput {
+            id: None,
+            prompt: "Deploy to production?".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![
+                SendUserChoiceOptionInput {
+                    id: "staging".into(),
+                    label: "Staging first".into(),
+                    description: Some("Verify migration on staging".into()),
+                },
+                SendUserChoiceOptionInput {
+                    id: "prod".into(),
+                    label: "Direct to production".into(),
+                    description: None,
+                },
+            ],
+            allow_other: true,
+        }
+    }
+
+    #[test]
+    fn choice_input_validation_enforces_bounds_and_uniqueness() {
+        let normalized = validate_and_normalize_choice(&sample_choice_input()).expect("valid");
+        let prompt = normalized.into_prompt(12);
+        assert_eq!(prompt.id, "D12");
+        assert_eq!(prompt.options.len(), 2);
+
+        let mut custom_id = sample_choice_input();
+        custom_id.id = Some("deploy_01".into());
+        assert_eq!(
+            validate_and_normalize_choice(&custom_id)
+                .expect("valid id")
+                .into_prompt(99)
+                .id,
+            "deploy_01"
+        );
+
+        let mut bad_id = sample_choice_input();
+        bad_id.id = Some("bad id!".into());
+        assert!(validate_and_normalize_choice(&bad_id).is_err());
+
+        let mut empty_prompt = sample_choice_input();
+        empty_prompt.prompt = "   ".into();
+        assert!(validate_and_normalize_choice(&empty_prompt).is_err());
+
+        let mut long_prompt = sample_choice_input();
+        long_prompt.prompt = "a".repeat(MAX_CHOICE_PROMPT_CHARS + 1);
+        assert!(validate_and_normalize_choice(&long_prompt).is_err());
+
+        let mut single_action = sample_choice_input();
+        single_action.options.truncate(1);
+        assert_eq!(
+            validate_and_normalize_choice(&single_action)
+                .expect("1 option is valid")
+                .options
+                .len(),
+            1
+        );
+
+        let mut too_few = sample_choice_input();
+        too_few.options.clear();
+        assert!(validate_and_normalize_choice(&too_few).is_err());
+
+        let mut too_many = sample_choice_input();
+        too_many.options = (0..9)
+            .map(|i| SendUserChoiceOptionInput {
+                id: format!("o{i}"),
+                label: format!("Option {i}"),
+                description: None,
+            })
+            .collect();
+        assert!(validate_and_normalize_choice(&too_many).is_err());
+
+        let mut duplicate = sample_choice_input();
+        duplicate.options[1].id = "staging".into();
+        assert!(validate_and_normalize_choice(&duplicate).is_err());
+
+        // Embedded newlines and extra whitespace are collapsed into clean single lines
+        let mut multiline = sample_choice_input();
+        multiline.prompt = "Deploy\n  to\r\nproduction?".into();
+        multiline.options[0].label = "Staging\nfirst".into();
+        multiline.options[0].description = Some("Verify\r\nmigration\tfirst".into());
+        let normalized_ml = validate_and_normalize_choice(&multiline)
+            .expect("multiline collapsed")
+            .into_prompt(3);
+        assert_eq!(normalized_ml.prompt, "Deploy to production?");
+        assert_eq!(normalized_ml.options[0].label, "Staging first");
+        assert_eq!(
+            normalized_ml.options[0].description.as_deref(),
+            Some("Verify migration first")
+        );
+        let rendered = format_bot_choice_prompt_plain_text(3, &normalized_ml);
+        assert_eq!(rendered.lines().count(), 4, "{rendered}");
+    }
+
+    #[test]
+    fn choice_response_validation_rejects_invalid_options_and_enforces_mode() {
+        let single_prompt = validate_and_normalize_choice(&sample_choice_input())
+            .unwrap()
+            .into_prompt(4);
+        let mk_req = |ids: &[&str], note: Option<&str>| BotChoiceRespond {
+            session_id: "bot".into(),
+            sequence: 4,
+            choice_id: "D4".into(),
+            selected_option_ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            note: note.map(str::to_owned),
+        };
+
+        assert_eq!(
+            validate_choice_response(&single_prompt, &mk_req(&["missing"], None))
+                .err()
+                .as_deref(),
+            Some("bot_choice_option_invalid")
+        );
+        assert_eq!(
+            validate_choice_response(&single_prompt, &mk_req(&["staging", "prod"], None))
+                .err()
+                .as_deref(),
+            Some("bot_choice_single_mode_violation")
+        );
+        let dedup =
+            validate_choice_response(&single_prompt, &mk_req(&["staging", "staging"], None))
+                .expect("dedup ok");
+        assert_eq!(dedup.selected_option_ids, vec!["staging"]);
+        let note_only =
+            validate_choice_response(&single_prompt, &mk_req(&[], Some("  Wait until Friday  ")))
+                .expect("note only ok");
+        assert!(note_only.selected_option_ids.is_empty());
+        assert_eq!(note_only.note.as_deref(), Some("Wait until Friday"));
+        assert_eq!(
+            validate_choice_response(&single_prompt, &mk_req(&[], Some("   ")))
+                .err()
+                .as_deref(),
+            Some("bot_choice_selection_required")
+        );
+
+        let mut multi_in = sample_choice_input();
+        multi_in.mode = BotChoiceMode::Multi;
+        multi_in.allow_other = false;
+        let multi_prompt = validate_and_normalize_choice(&multi_in)
+            .unwrap()
+            .into_prompt(4);
+        let multi_ok = validate_choice_response(&multi_prompt, &mk_req(&["staging", "prod"], None))
+            .expect("multi ok");
+        assert_eq!(multi_ok.selected_option_ids, vec!["staging", "prod"]);
+        assert_eq!(
+            validate_choice_response(&multi_prompt, &mk_req(&["staging"], Some("extra")))
+                .err()
+                .as_deref(),
+            Some("bot_choice_note_not_allowed")
+        );
+    }
+
+    #[test]
+    fn plain_text_fallback_uses_explicit_card_id_and_renders_resolved_summaries() {
+        let single = validate_and_normalize_choice(&sample_choice_input())
+            .unwrap()
+            .into_prompt(12);
+        let rendered = format_bot_choice_prompt_plain_text(12, &single);
+        assert!(rendered.contains("[Decision D12] Deploy to production? (Single choice)"));
+        assert!(rendered.contains("1. Staging first — Verify migration on staging"));
+        assert!(rendered.contains("2. Direct to production"));
+        assert!(
+            rendered.contains(
+                r#"Reply "D12 <number>" (e.g. "D12 1"), "D12 <number> <note>", or "D12 other <note>"."#
+            ),
+            "{rendered}"
+        );
+
+        let combined =
+            combine_bot_message_text_and_choices(12, "Release summary ready.", Some(&single));
+        assert!(combined.starts_with("Release summary ready.\n\n[Decision D12]"));
+
+        let choice_only = combine_bot_message_text_and_choices(12, "   ", Some(&single));
+        assert!(choice_only.starts_with("[Decision D12]"));
+
+        // Resolved single-choice card with note renders Selected/Note and omits reply hint.
+        let mut resolved_single = single.clone();
+        resolved_single.resolution = Some(BotChoiceResolution {
+            selected_option_ids: vec!["staging".into()],
+            selected_labels: vec!["Staging first".into()],
+            note: Some("Check p99 latency".into()),
+            resolved_at: 1_700_000_000_000,
+            message_id: Some("msg-1".into()),
+            turn_id: Some("turn-2".into()),
+            dismissed_by: None,
+        });
+        let single_done = format_bot_choice_prompt_plain_text(12, &resolved_single);
+        assert!(
+            single_done.contains("Selected: Staging first"),
+            "{single_done}"
+        );
+        assert!(
+            single_done.contains("Note: Check p99 latency"),
+            "{single_done}"
+        );
+        assert!(!single_done.contains("Reply "), "{single_done}");
+
+        // Resolved multi-choice card renders joined labels and omits reply hint.
+        let mut multi_in = sample_choice_input();
+        multi_in.id = Some("qa_targets".into());
+        multi_in.mode = BotChoiceMode::Multi;
+        multi_in.allow_other = false;
+        let mut resolved_multi = validate_and_normalize_choice(&multi_in)
+            .unwrap()
+            .into_prompt(5);
+        resolved_multi.resolution = Some(BotChoiceResolution {
+            selected_option_ids: vec!["staging".into(), "prod".into()],
+            selected_labels: vec!["Staging first".into(), "Direct to production".into()],
+            note: None,
+            resolved_at: 1_700_000_000_001,
+            message_id: Some("msg-2".into()),
+            turn_id: None,
+            dismissed_by: None,
+        });
+        let multi_done = format_bot_choice_prompt_plain_text(5, &resolved_multi);
+        assert!(
+            multi_done
+                .contains("[Decision D5 / qa_targets] Deploy to production? (Multiple choice)"),
+            "{multi_done}"
+        );
+        assert!(
+            multi_done.contains("Selected: Staging first, Direct to production"),
+            "{multi_done}"
+        );
+        assert!(!multi_done.contains("Note:"), "{multi_done}");
+        assert!(!multi_done.contains("Reply "), "{multi_done}");
+    }
+
+    #[test]
+    fn user_decision_message_disambiguates_duplicate_labels_with_stable_option_ids() {
+        let prompt = BotChoicePrompt {
+            id: "region_approve".into(),
+            prompt: "Which region should deploy?".into(),
+            mode: BotChoiceMode::Multi,
+            options: vec![
+                BotChoiceOption {
+                    id: "prod_us".into(),
+                    label: "Approve".into(),
+                    description: Some("US East".into()),
+                },
+                BotChoiceOption {
+                    id: "prod_eu".into(),
+                    label: "Approve".into(),
+                    description: Some("EU West".into()),
+                },
+            ],
+            allow_other: true,
+            resolution: None,
+        };
+        let msg = format_bot_choice_user_message(
+            8,
+            &prompt,
+            &["prod_us".into(), "prod_eu".into()],
+            &["Approve".into(), "Approve".into()],
+            Some("Start with US"),
+        );
+        assert_eq!(
+            msg,
+            "[Decision D8 / region_approve] Which region should deploy?\nSelected: Approve (prod_us), Approve (prod_eu)\nNote: Start with US"
+        );
+
+        // Human-facing display_text disambiguates duplicate labels via unique descriptions
+        // and separates notes with an explicit em-dash line so single-line previews stay clear.
+        assert_eq!(
+            format_bot_choice_display_text(
+                &prompt,
+                &["prod_us".into(), "prod_eu".into()],
+                &["Approve".into(), "Approve".into()],
+                Some("Start with US"),
+            )
+            .as_deref(),
+            Some("Approve (US East) · Approve (EU West)\n— Start with US")
+        );
+
+        // Duplicate labels with identical or missing descriptions fall back to option id.
+        let colliding = BotChoicePrompt {
+            id: "dup_desc".into(),
+            prompt: "Choose target".into(),
+            mode: BotChoiceMode::Multi,
+            options: vec![
+                BotChoiceOption {
+                    id: "a".into(),
+                    label: "Approve".into(),
+                    description: Some("Production".into()),
+                },
+                BotChoiceOption {
+                    id: "b".into(),
+                    label: "Approve".into(),
+                    description: Some("Production".into()),
+                },
+                BotChoiceOption {
+                    id: "c".into(),
+                    label: "Approve".into(),
+                    description: None,
+                },
+                BotChoiceOption {
+                    id: "d".into(),
+                    label: "Reject".into(),
+                    description: Some("Abort rollout".into()),
+                },
+            ],
+            allow_other: true,
+            resolution: None,
+        };
+        assert_eq!(
+            format_bot_choice_display_text(
+                &colliding,
+                &["a".into(), "c".into(), "d".into()],
+                &["Approve".into(), "Approve".into(), "Reject".into()],
+                None,
+            )
+            .as_deref(),
+            Some("Approve (a) · Approve (c) · Reject")
+        );
+
+        // Cross-field collision (item 1 has id="default" with no description, item 2 has
+        // description="default" with id="custom"): group-level policy falls back to id for
+        // the entire group so rendered labels stay distinct and consistent.
+        let cross_field = BotChoicePrompt {
+            id: "cross_field".into(),
+            prompt: "Deploy strategy".into(),
+            mode: BotChoiceMode::Multi,
+            options: vec![
+                BotChoiceOption {
+                    id: "default".into(),
+                    label: "Deploy".into(),
+                    description: None,
+                },
+                BotChoiceOption {
+                    id: "custom".into(),
+                    label: "Deploy".into(),
+                    description: Some("default".into()),
+                },
+            ],
+            allow_other: false,
+            resolution: None,
+        };
+        assert_eq!(
+            format_bot_choice_display_text(
+                &cross_field,
+                &["default".into(), "custom".into()],
+                &["Deploy".into(), "Deploy".into()],
+                None,
+            )
+            .as_deref(),
+            Some("Deploy (default) · Deploy (custom)")
+        );
+
+        // Note-only display_text keeps the note verbatim without framing noise.
+        assert_eq!(
+            format_bot_choice_display_text(
+                &colliding,
+                &[],
+                &[],
+                Some("Wait until Monday\nCheck metrics"),
+            )
+            .as_deref(),
+            Some("Wait until Monday\nCheck metrics")
+        );
+    }
+
+    #[test]
+    fn im_command_parser_isolates_explicit_card_ids_from_bare_numbers_and_hex_short_ids() {
+        // Bare numbers and #hex interactive ids must NEVER match choice cards.
+        assert_eq!(parse_bot_choice_im_command("1"), None);
+        assert_eq!(parse_bot_choice_im_command("1,2"), None);
+        assert_eq!(parse_bot_choice_im_command("#d123 1"), None);
+        assert_eq!(parse_bot_choice_im_command("#a1b2 allow"), None);
+        assert_eq!(parse_bot_choice_im_command("D0 1"), None);
+        assert_eq!(parse_bot_choice_im_command("Deploy now"), None);
+
+        // Valid explicit D<seq> commands parse cleanly.
+        assert_eq!(
+            parse_bot_choice_im_command("D2 1"),
+            Some(BotChoiceImCommand {
+                sequence: 2,
+                raw_prefix: "d2".into(),
+                body: "1".into(),
+            })
+        );
+        assert_eq!(
+            parse_bot_choice_im_command("d12: 1,2 watch p99"),
+            Some(BotChoiceImCommand {
+                sequence: 12,
+                raw_prefix: "d12".into(),
+                body: "1,2 watch p99".into(),
+            })
+        );
+        assert_eq!(
+            parse_bot_choice_im_command("D7：canary"),
+            Some(BotChoiceImCommand {
+                sequence: 7,
+                raw_prefix: "d7".into(),
+                body: "canary".into(),
+            })
+        );
+
+        assert_eq!(parse_bot_choice_im_command("D3"), None);
+
+        let single = validate_and_normalize_choice(&sample_choice_input())
+            .unwrap()
+            .into_prompt(2);
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "1"),
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "1 check metrics"),
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("check metrics".into()),
+            }
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "prod"),
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["prod".into()],
+                note: None,
+            }
+        );
+        // Explicit `other <note>` triggers note-only settlement when allow_other=true.
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "other 自定义方案"),
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec![],
+                note: Some("自定义方案".into()),
+            }
+        );
+        // Ordinary chat text (even on an allow_other=true card!) MUST NOT be hijacked.
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "怎么画柱状图"),
+            BotChoiceImSelection::NotAChoiceReply
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "1,2"),
+            BotChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "other"),
+            BotChoiceImSelection::InvalidSyntax
+        );
+
+        let mut multi_in = sample_choice_input();
+        multi_in.mode = BotChoiceMode::Multi;
+        multi_in.allow_other = false;
+        let multi = validate_and_normalize_choice(&multi_in)
+            .unwrap()
+            .into_prompt(3);
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "1,2"),
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "1、2"),
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "1 extra note"),
+            BotChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "99"),
+            BotChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "other nope"),
+            BotChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "怎么画柱状图"),
+            BotChoiceImSelection::NotAChoiceReply
+        );
+    }
+
+    #[test]
+    fn bot_message_backward_compat_deserialization_and_preview_fallback() {
+        let legacy = serde_json::json!({
+            "sequence": 1,
+            "messageId": "m-legacy",
+            "index": 0,
+            "text": "Hello from before choices",
+            "at": 1700000000000i64
+        });
+        let parsed: BotMessage = serde_json::from_value(legacy).expect("legacy BotMessage");
+        assert!(parsed.choices.is_none());
+        assert_eq!(preview_message(&parsed), "Hello from before choices");
+
+        let prompt = validate_and_normalize_choice(&sample_choice_input())
+            .unwrap()
+            .into_prompt(7);
+        let choice_only = BotMessage {
+            discovery: None,
+            sequence: 7,
+            message_id: "m-choice".into(),
+            index: 0,
+            text: "   ".into(),
+            attachments: Vec::new(),
+            choices: Some(prompt),
+            at: 1700000000001,
+            turn_id: Some("turn-1".into()),
+        };
+        assert_eq!(preview_message(&choice_only), "Deploy to production?");
+    }
+}

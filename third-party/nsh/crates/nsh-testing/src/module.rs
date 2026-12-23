@@ -18,8 +18,8 @@ use std::{
 use nsh_core::{
     JsonValue,
     element::{
-        Arg, Exception, JsClass, JsError, JsHost, JsIn, JsKind, JsOwned, JsValue, PropError,
-        Registry, TsTypes,
+        Arg, CallbackRet, Exception, JsClass, JsError, JsHost, JsIn, JsKind, JsOwned, JsValue,
+        PropError, Registry, TsTypes,
     },
     host_channel::ModuleFake,
     prelude::*,
@@ -95,6 +95,9 @@ pub(crate) struct Case {
     pub(crate) body: Option<Callback>,
     pub(crate) mode: Mode,
     pub(crate) timeout: Duration,
+    /// `test.fails`: passes when `body` throws or rejects, fails when it
+    /// completes without error.
+    pub(crate) expected_failure: bool,
 }
 
 /// A `beforeAll`, `afterAll`, `beforeEach` or `afterEach` function.
@@ -151,6 +154,7 @@ fn declare_test(
     body: Option<Callback>,
     mode: Mode,
     timeout: Option<f64>,
+    expected_failure: bool,
 ) -> Result<(), String> {
     let timeout = milliseconds(timeout)?;
     declare("`test`", |suite| {
@@ -159,6 +163,7 @@ fn declare_test(
             body,
             mode,
             timeout,
+            expected_failure,
         }));
     })
 }
@@ -195,10 +200,8 @@ fn declare_hook(
 fn milliseconds(ms: Option<f64>) -> Result<Duration, String> {
     match ms {
         None => Ok(TIMEOUT),
-        Some(ms) if ms.is_finite() && ms > 0.0 => Ok(Duration::from_secs_f64(ms / 1000.0)),
-        Some(ms) => Err(format!(
-            "a timeout is a positive number of milliseconds, not {ms}"
-        )),
+        Some(ms) => crate::duration::positive_milliseconds(ms)
+            .ok_or_else(|| format!("a timeout is a positive number of milliseconds, not {ms}")),
     }
 }
 
@@ -215,7 +218,7 @@ impl Testing {
     /// after `timeout` milliseconds (30 000). The apps it opened are closed
     /// when it ends.
     pub fn test(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Run, timeout)
+        declare_test(name, Some(body), Mode::Run, timeout, false)
     }
 
     /// Groups the tests and blocks `body` declares (at once) under `name`:
@@ -257,10 +260,33 @@ impl Testing {
     /// platform cannot honor rejects (`ERR_NSH_TEST_UNSUPPORTED`, naming
     /// it): `width` and `height` on iOS and Android, a `platform` the
     /// target is not (a phone's on a desktop, a desktop's on a phone, the
-    /// other phone), `host.handlers`, `modules`, `url`.
+    /// other phone), `host.handlers`, `modules`, `url`, `reservedRegions`,
+    /// `keyboardHeight`.
     pub async fn open(entry: String, options: Option<OpenOptions>) -> Result<App, JsError> {
         let session = Session::current().map_err(JsError::Error)?;
         let options = options.unwrap_or_default();
+        if let Some(height) = options.keyboard_height
+            && !(height.0.is_finite() && height.0 >= 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): keyboardHeight must be a number of points, 0 or more, got {}",
+                height.0
+            )));
+        }
+        if let Some(scale) = options.font_scale
+            && !(scale.is_finite() && scale > 0.0)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): fontScale must be a positive number, got {scale}"
+            )));
+        }
+        if let Some(scale) = options.ui_scale
+            && !(0.5..=3.0).contains(&scale)
+        {
+            return Err(JsError::Error(format!(
+                "open({entry:?}): uiScale must be a number from 0.5 to 3, got {scale}"
+            )));
+        }
         let (network, mut server) = network_setup(options.network);
         let host_handlers = options
             .host
@@ -277,11 +303,14 @@ impl Testing {
             height: options.height,
             safe_area: options.safe_area,
             reserved_regions: options.reserved_regions,
+            keyboard_height: options.keyboard_height,
             clipboard: options.clipboard,
             color_scheme: options.color_scheme,
             locale: options.locale,
             locale_settings: options.locale_settings.unwrap_or_default(),
             reduced_motion: options.reduced_motion,
+            font_scale: options.font_scale,
+            ui_scale: options.ui_scale,
             platform: options.platform,
             clock: options
                 .clock
@@ -329,6 +358,7 @@ impl Testing {
             run,
             promise,
             not: false,
+            prefix: "",
         }
     }
 }
@@ -341,18 +371,24 @@ pub(crate) struct TestVariants;
 impl TestVariants {
     /// Declares a test that does not run: it is reported as skipped.
     pub(crate) fn skip(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Skip, timeout)
+        declare_test(name, Some(body), Mode::Skip, timeout, false)
     }
 
     /// Declares a test that runs while the file's other tests, but those
     /// declared with `only`, are skipped: to focus on it for a while.
     pub(crate) fn only(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Only, timeout)
+        declare_test(name, Some(body), Mode::Only, timeout, false)
     }
 
     /// Declares a test still to write: it is reported as one.
     pub(crate) fn todo(name: String) -> Result<(), String> {
-        declare_test(name, None, Mode::Todo, None)
+        declare_test(name, None, Mode::Todo, None, false)
+    }
+
+    /// Declares a test expected to fail: it passes when `body` throws or
+    /// rejects, and fails if `body` completes without error.
+    pub(crate) fn fails(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
+        declare_test(name, Some(body), Mode::Run, timeout, true)
     }
 }
 
@@ -420,6 +456,14 @@ pub struct OpenOptions {
     /// (none). Headless only: on a device the system reports its own, so
     /// with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`.
     pub reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The height of the software keyboard over the viewport in points (0:
+    /// none), as a phone shows it while an input has the focus
+    /// (`keyboardFrame().height`, `env(keyboard-inset-height)`, the overlays
+    /// that stay clear of it). With a positive height, `type`, `clear` and
+    /// `submit` preserve `inputModality()`. Headless only: the keyboard is
+    /// the system's own, so with `--target` giving it rejects with
+    /// `ERR_NSH_TEST_UNSUPPORTED`.
+    pub keyboard_height: Option<Points>,
     /// The text on the clipboard at the start (none).
     pub clipboard: Option<String>,
     /// The system's appearance (`"light"`).
@@ -432,6 +476,14 @@ pub struct OpenOptions {
     pub locale_settings: Option<LocaleSettingsOptions>,
     /// The user asked for less motion (false).
     pub reduced_motion: Option<bool>,
+    /// The user's text size relative to the default (`fontScale()`, 1):
+    /// on a desktop the system's text size setting no longer changes the
+    /// test's layout or screenshots.
+    pub font_scale: Option<f64>,
+    /// The embedding app's interface zoom (1, from 0.5 to 3): the app is
+    /// drawn that many times as large and lays out in a window that many
+    /// times smaller, as under an embedding app's `set_ui_scale`.
+    pub ui_scale: Option<f64>,
     /// The platform the app believes it runs on headless (`"ios"`; a
     /// desktop's: `"macos"`, `"windows"`, `"linux"`, `"web"`). With
     /// `--target`, the app runs on the target's platform: a desktop's runs
@@ -894,12 +946,7 @@ impl JsValue for Time {
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
         let ms = value.as_date().or_else(|| value.as_number());
-        let since = |ms: f64| Duration::from_secs_f64(ms.abs() / 1000.0);
-        let time = match ms {
-            Some(ms) if ms.is_finite() && ms >= 0.0 => std::time::UNIX_EPOCH.checked_add(since(ms)),
-            Some(ms) if ms.is_finite() => std::time::UNIX_EPOCH.checked_sub(since(ms)),
-            _ => None,
-        };
+        let time = ms.and_then(crate::duration::system_time);
         time.map(Time)
             .ok_or_else(|| value.expected("a Date or milliseconds since the Unix epoch"))
     }
@@ -984,8 +1031,8 @@ pub struct Dialog {
     pub sheet: bool,
 }
 
-/// A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`), as a
-/// test reads it.
+/// A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`), as
+/// a test reads it.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct PickRequest {
     /// What was asked for: `"images"` or `"files"`.
@@ -1163,7 +1210,8 @@ pub struct PasteContent {
     pub text: Option<String>,
     /// The same content as HTML, as a browser or an office suite copies it.
     pub html: Option<String>,
-    /// Paths of files whose bytes are pasted (a screenshot: an image file),
+    /// Files whose bytes are pasted (a screenshot: an image file), as
+    /// filesystem paths or `file:` URLs (`new URL("./shot.png", import.meta.url).href`),
     /// each a `File` of `onPaste`, its type from its extension.
     pub files: Option<Vec<String>>,
     /// `file:` URLs of local files, as a file manager copies them.
@@ -1175,19 +1223,43 @@ impl PasteContent {
     fn read(self) -> Result<nsh_core::PasteEvent, String> {
         let mut paste = nsh_core::PasteEvent::new(self.text.unwrap_or_default());
         paste.html = self.html.unwrap_or_default();
-        for path in self.files.unwrap_or_default() {
-            let data = std::fs::read(&path).map_err(|e| format!("paste: {path}: {e}"))?;
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-            paste.files.push(nsh_core::PastedFile::new(
-                name.clone(),
-                mime_of(&name),
-                data,
-            ));
+        for entry in self.files.unwrap_or_default() {
+            let path = paste_file_path(&entry)?;
+            let data = std::fs::read(&path).map_err(|e| format!("paste: {entry}: {e}"))?;
+            let name = path.file_name().map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let mime = mime_of(&name);
+            paste
+                .files
+                .push(nsh_core::PastedFile::new(name, mime, data));
         }
         paste.uris = self.uris.unwrap_or_default();
         Ok(paste)
+    }
+}
+
+/// Resolves one entry of [`PasteContent::files`]: a `file:` URL becomes its
+/// local path; anything else stays a filesystem path as written.
+fn paste_file_path(entry: &str) -> Result<std::path::PathBuf, String> {
+    if entry
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    {
+        let url =
+            url::Url::parse(entry).map_err(|e| format!("paste: {entry}: invalid file URL: {e}"))?;
+        if let Some(host) = url.host_str()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err(format!(
+                "paste: {entry}: file URL must name a local file (got host `{host}`)"
+            ));
+        }
+        url.to_file_path()
+            .map_err(|()| format!("paste: {entry}: file URL does not name a local file"))
+    } else {
+        Ok(std::path::PathBuf::from(entry))
     }
 }
 
@@ -1215,6 +1287,35 @@ fn mime_of(name: &str) -> &'static str {
 pub struct PressOptions {
     /// The point in the view the press lands on; its middle when omitted.
     pub position: Option<Point<Points>>,
+    /// The mouse button that presses: `"primary"` when omitted.
+    pub button: Option<PressButton>,
+}
+
+/// The mouse button of a press ([`PressOptions::button`]). The secondary
+/// button is `rightClick`'s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum PressButton {
+    /// The primary button, or a finger's tap.
+    #[default]
+    Primary,
+    /// The middle button (the wheel).
+    Middle,
+    /// The mouse's back side button (the DOM's button 3).
+    Back,
+    /// The mouse's forward side button (the DOM's button 4).
+    Forward,
+}
+
+impl PressButton {
+    /// The core's button, none for the primary one (a plain press).
+    fn mouse_button(self) -> Option<nsh_core::MouseButton> {
+        match self {
+            PressButton::Primary => None,
+            PressButton::Middle => Some(nsh_core::MouseButton::Middle),
+            PressButton::Back => Some(nsh_core::MouseButton::Back),
+            PressButton::Forward => Some(nsh_core::MouseButton::Forward),
+        }
+    }
 }
 
 /// How far a drag moves the finger ([`App::drag`]), in points.
@@ -1226,6 +1327,67 @@ pub struct DragBy {
     /// Downwards (negative: upwards).
     #[prop(default)]
     pub y: Points,
+}
+
+/// How far a mouse wheel turns ([`App::wheel`]), in points, with DOM's
+/// signs: positive `y` moves the content up (`deltaY`), positive `x` left.
+#[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
+pub struct WheelBy {
+    /// Horizontal turn (`deltaX`).
+    #[prop(default)]
+    pub x: Points,
+    /// Vertical turn (`deltaY`).
+    #[prop(default)]
+    pub y: Points,
+}
+
+/// Where a drag goes ([`App::drag`]): by points, or onto the middle of
+/// what a selector names (a drop destination).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragTo {
+    /// By these points.
+    By(DragBy),
+    /// From the dragged view's middle to the middle of what this selector
+    /// names.
+    Onto(String),
+}
+
+impl JsValue for DragTo {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("{} | string", <DragBy as JsValue>::ts_type(types))
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        match value.kind() {
+            JsKind::String => <String as JsValue>::from_js(value).map(Self::Onto),
+            _ => <DragBy as JsValue>::from_js(value).map(Self::By),
+        }
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        match self {
+            Self::By(by) => JsValue::to_js(by, host),
+            Self::Onto(selector) => JsValue::to_js(selector, host),
+        }
+    }
+}
+
+impl DragTo {
+    /// How far the pointer moves from the middle of what `from` names.
+    fn resolve(self, app: &mut dyn Driver, from: &str) -> Result<Point<Points>, String> {
+        let target = match self {
+            Self::By(by) => return Ok(nsh_core::geometry::point(by.x, by.y)),
+            Self::Onto(target) => target,
+        };
+        let mut middle = |selector: &str| -> Result<(f32, f32), String> {
+            let l = app
+                .layout(selector)?
+                .ok_or_else(|| format!("no view matches `{selector}`"))?;
+            Ok((l.x + l.width / 2.0, l.y + l.height / 2.0))
+        };
+        let (a, b) = (middle(from)?, middle(&target)?);
+        Ok(nsh_core::geometry::point(px(b.0 - a.0), px(b.1 - a.1)))
+    }
 }
 
 /// Timing for a finger or mouse drag: [`crate::DragOptions`] as a test
@@ -1421,7 +1583,8 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`. The values are those the app set last: while an animation
+/// `#rrggbbaa`; corner radii, borders and shadows are listed only when the view
+/// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1434,14 +1597,129 @@ pub struct ViewStyle {
     pub opacity: f64,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f64,
+    /// The radius of each corner in points: top left, top right, bottom
+    /// right, bottom left. Absent when every corner is square.
+    #[prop(skip_none)]
+    pub corner_radii: Option<Vec<f64>>,
+    /// The width of each border in points: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_widths: Option<Vec<f64>>,
+    /// The color of each border, `#rrggbbaa`: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_colors: Option<Vec<String>>,
+    /// The resolved layers of `boxShadow`, in CSS order. Absent when empty.
+    #[prop(skip_none)]
+    pub box_shadow: Option<Vec<ResolvedBoxShadow>>,
 }
 
+/// Converts the copyable snapshot returned by [`crate::Screen::view_style`].
+/// `box_shadow` is absent here because the snapshot carries no shadow layers.
 impl From<crate::screen::ViewStyle> for ViewStyle {
     fn from(style: crate::screen::ViewStyle) -> Self {
+        Self::from(crate::style_protocol::snapshot(style))
+    }
+}
+
+impl From<nsh_dev::protocol::ViewStyle> for ViewStyle {
+    fn from(style: nsh_dev::protocol::ViewStyle) -> Self {
+        let borders = points(style.border_widths);
         ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
+            corner_radii: points(style.corner_radii),
+            border_colors: borders
+                .as_ref()
+                .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
+            border_widths: borders,
+            box_shadow: (!style.box_shadow.is_empty()).then(|| {
+                style
+                    .box_shadow
+                    .into_iter()
+                    .map(|layer| ResolvedBoxShadow {
+                        x: f64::from(layer.x),
+                        y: f64::from(layer.y),
+                        blur: f64::from(layer.blur),
+                        spread: f64::from(layer.spread),
+                        color: format!("#{:08x}", layer.color),
+                        inset: layer.inset,
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// One resolved shadow layer as `app.viewStyle` reports it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct ResolvedBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f64,
+    /// Vertical offset in points.
+    pub y: f64,
+    /// Blur radius in points.
+    pub blur: f64,
+    /// Spread in points.
+    pub spread: f64,
+    /// Resolved color as `#rrggbbaa`.
+    pub color: String,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
+}
+
+/// `values` in points, `None` when all are zero.
+fn points(values: [f32; 4]) -> Option<Vec<f64>> {
+    values
+        .iter()
+        .any(|&value| value > 0.0)
+        .then(|| values.into_iter().map(f64::from).collect())
+}
+
+/// A registered native component a view hosts (`app.nativeProps`): its
+/// name and the props the app set last.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeComponent {
+    /// The name it was registered by (`com.example.map`).
+    pub name: String,
+    /// Its props, by name, as JSON.
+    pub props: JsonValue,
+}
+
+impl From<crate::screen::NativeComponent> for NativeComponent {
+    fn from(native: crate::screen::NativeComponent) -> Self {
+        NativeComponent {
+            name: native.name.to_string(),
+            props: JsonValue::Object(
+                native
+                    .props
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// A command a registered native component was sent (`ref.command`), as
+/// `app.nativeCommands` reports it.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeCommand {
+    /// The command's name.
+    pub name: String,
+    /// Its arguments, as JSON.
+    pub args: JsonValue,
+}
+
+impl From<crate::screen::NativeCommand> for NativeCommand {
+    fn from(command: crate::screen::NativeCommand) -> Self {
+        NativeCommand {
+            name: command.name.to_string(),
+            args: command.args,
         }
     }
 }
@@ -1478,6 +1756,100 @@ impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
     }
 }
 
+/// A view's frame in the window's points (`app.layoutTree`).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct LayoutFrame {
+    /// Its left edge.
+    pub x: f64,
+    /// Its top edge.
+    pub y: f64,
+    /// Its width.
+    pub width: f64,
+    /// Its height.
+    pub height: f64,
+}
+
+/// A node of the layout tree (`app.layoutTree`).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct LayoutTreeNode {
+    /// Its view type: `view`, `text`, `image`, `scroll`, `input`, `stack`,
+    /// `screen`, `modal`, `headerItem`, `inputAccessory`, `canvas`,
+    /// `webView`, `native` or `video`.
+    #[prop(rename = "type")]
+    pub kind: String,
+    /// Its `testID`, absent without one.
+    #[prop(rename = "testID", skip_none)]
+    pub test_id: Option<String>,
+    /// Its bounds, moved by the views and scroll offsets around it.
+    pub frame: LayoutFrame,
+    /// It or a view around it is hidden (`visibility: hidden`).
+    pub hidden: bool,
+    /// A view around it that clips (`overflow: hidden` or a scroll view)
+    /// cuts part or all of it off.
+    pub clipped: bool,
+    /// The views inside it, in tree order.
+    pub children: Vec<LayoutTreeNode>,
+}
+
+/// Builds the tree of [`crate::Screen::layout_nodes`], which lists every
+/// view after the view it is in.
+fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
+    use std::collections::HashMap;
+    let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut roots = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        match index.get(&node.parent) {
+            Some(&p) if p < i => children[p].push(i),
+            _ => roots.push(i),
+        }
+    }
+    // The area every clipping view around a node leaves it: (left, top,
+    // right, bottom), `None` when none clips.
+    type Clip = Option<(f32, f32, f32, f32)>;
+    fn build(
+        i: usize,
+        clip: Clip,
+        nodes: &[crate::screen::LayoutNode],
+        children: &[Vec<usize>],
+    ) -> LayoutTreeNode {
+        let node = &nodes[i];
+        let (x, y) = (node.bounds.origin.x.0, node.bounds.origin.y.0);
+        let (w, h) = (node.bounds.size.width.0, node.bounds.size.height.0);
+        let clipped = clip.is_some_and(|(l, t, r, b)| x < l || y < t || x + w > r || y + h > b);
+        let inner = if node.clips || node.scroll.is_some() {
+            let own = (x, y, x + w, y + h);
+            Some(clip.map_or(own, |(l, t, r, b)| {
+                (l.max(own.0), t.max(own.1), r.min(own.2), b.min(own.3))
+            }))
+        } else {
+            clip
+        };
+        LayoutTreeNode {
+            kind: crate::screen::view_kind_name(node.kind).to_owned(),
+            test_id: node.test_id.as_deref().map(str::to_owned),
+            frame: LayoutFrame {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+            },
+            hidden: node.hidden,
+            clipped,
+            children: children[i]
+                .iter()
+                .map(|&c| build(c, inner, nodes, children))
+                .collect(),
+        }
+    }
+    roots
+        .into_iter()
+        .map(|i| build(i, None, nodes, &children))
+        .collect()
+}
+
 /// A node of the accessibility tree (`app.accessibility`).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
@@ -1505,6 +1877,10 @@ pub struct AccessibilityNode {
     /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
     #[prop(skip_none)]
     pub pressed: Option<String>,
+    /// The current item in its set: `"true"`, `"page"`, `"step"`,
+    /// `"location"`, `"date"` or `"time"`. Absent when unset.
+    #[prop(skip_none)]
+    pub current: Option<String>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
     /// Its `accessibilityValue.text`.
@@ -1531,6 +1907,7 @@ impl From<nsh_dev::protocol::AccessibilityNode> for AccessibilityNode {
             checked: n.checked,
             expanded: n.expanded,
             pressed: n.pressed,
+            current: n.current,
             busy: n.busy,
             value: n.value,
             level: n.level,
@@ -1551,11 +1928,19 @@ pub enum WaitState {
 }
 
 impl WaitOptions {
-    fn timeout(&self) -> Duration {
-        self.timeout.map_or(crate::headless::WAIT, |ms| {
-            Duration::from_secs_f64(ms.max(0.0) / 1000.0)
-        })
+    fn timeout(&self) -> Result<Duration, JsError> {
+        self.timeout.map_or(Ok(crate::headless::WAIT), wait_time)
     }
+}
+
+/// How long a wait lasts when a test gives `ms` milliseconds: a finite
+/// negative number is no time, and one longer than [`crate::duration::LONGEST_WAIT`] (`Infinity`)
+/// rejects, as it would panic or never end where the wait sets a deadline.
+/// `NaN` is no number of milliseconds either: `f64::max` would turn it into
+/// zero, a wait that ends at once.
+fn wait_time(ms: f64) -> Result<Duration, JsError> {
+    crate::duration::milliseconds_or_zero(ms)
+        .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
 impl From<&nsh_core::AlertDialogRequest> for Dialog {
@@ -1780,11 +2165,15 @@ pub(crate) struct Launch {
     pub(crate) safe_area: Option<SafeArea>,
     /// The regions the device reserves (a headless run's only).
     pub(crate) reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The software keyboard's height (a headless run's only).
+    pub(crate) keyboard_height: Option<Points>,
     pub(crate) clipboard: Option<String>,
     pub(crate) color_scheme: Option<ColorScheme>,
     pub(crate) locale: Option<String>,
     pub(crate) locale_settings: LocaleSettingsOptions,
     pub(crate) reduced_motion: Option<bool>,
+    pub(crate) font_scale: Option<f64>,
+    pub(crate) ui_scale: Option<f64>,
     /// The platform `open` named (headless: iOS when it named none).
     pub(crate) platform: Option<Platform>,
     /// A manual clock's start.
@@ -2075,9 +2464,11 @@ fn stub_part(i: usize, value: &JsonValue) -> Result<(Duration, Vec<u8>), PropErr
 fn stub_delay(value: Option<&JsonValue>) -> Result<Duration, PropError> {
     match value {
         None | Some(JsonValue::Null) => Ok(Duration::ZERO),
-        Some(JsonValue::Number(ms)) => Ok(Duration::from_secs_f64(
-            ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0,
-        )),
+        Some(JsonValue::Number(ms)) => {
+            let ms = ms.as_f64().unwrap_or(f64::NAN);
+            crate::duration::milliseconds_or_zero(ms)
+                .ok_or_else(|| PropError(format!("a delay is milliseconds, not {ms}")))
+        }
         Some(other) => Err(PropError::expected("a number of milliseconds", other)),
     }
 }
@@ -2170,10 +2561,26 @@ struct Steps {
 }
 
 /// A test's answer to the picks (`app.onPick`).
-type PickCallback = Callback<PickRequest, Option<Vec<PickFile>>>;
+type PickCallback = Callback<PickRequest, MaybeAsync<Option<Vec<PickFile>>>>;
 
 /// A test's answer to the dialogs (`app.onDialog`).
-type DialogCallback = Callback<Dialog, Option<String>>;
+type DialogCallback = Callback<Dialog, MaybeAsync<Option<String>>>;
+
+/// What a test's handler answers, or a promise of it (TS: `T | Promise<T>`):
+/// the step awaits what the handler returns ([`Callback::call_async`]), so a
+/// handler may answer later (a dialog once the sheet under it is gone).
+pub struct MaybeAsync<T>(pub T);
+
+impl<T: JsValue> CallbackRet for MaybeAsync<T> {
+    fn ts_type(types: &mut TsTypes) -> String {
+        let t = T::ts_type(types);
+        format!("{t} | Promise<{t}>")
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        T::from_js(value).map(MaybeAsync)
+    }
+}
 
 /// The manual clock of an app (`app.clock`, after `open(entry, { clock:
 /// {} })`), as Playwright's `page.clock`: its time moves only as these
@@ -2325,11 +2732,8 @@ impl Keyboard {
 
 /// `ms` milliseconds, which a test gives as a number.
 fn duration(ms: f64) -> Result<Duration, String> {
-    if ms.is_finite() && ms >= 0.0 {
-        Ok(Duration::from_secs_f64(ms / 1000.0))
-    } else {
-        Err(format!("a time is milliseconds, zero or more, not {ms}"))
-    }
+    crate::duration::milliseconds(ms)
+        .ok_or_else(|| format!("a time is milliseconds, zero or more, not {ms}"))
 }
 
 /// What a step on an app that was closed says.
@@ -2344,13 +2748,25 @@ impl App {
     /// (a sheet's backdrop around its panel). On iOS, a header button of
     /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
     /// `id:<key>` or its label: it presses it, or opens its menu.
+    /// `options.button` presses with the mouse's middle, back or forward
+    /// button instead: the view and those around it listening hear
+    /// `onMouseUp` with that `button`, followed by `onAuxClick` unless back
+    /// navigation consumed `"back"`, and no `onPress` (the back button goes
+    /// back too, as in browsers). Desktops and the web, headless and on
+    /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn press(
         this: Instance<Self>,
         selector: String,
         options: Option<PressOptions>,
     ) -> Result<(), JsError> {
         let at = options.and_then(|options| options.position);
-        step(&this, move |app| app.press(&selector, at)).await
+        let button = options
+            .and_then(|options| options.button)
+            .and_then(PressButton::mouse_button);
+        match button {
+            None => step(&this, move |app| app.press(&selector, at)).await,
+            Some(button) => step(&this, move |app| app.press_button(&selector, at, button)).await,
+        }
     }
 
     /// Types `text` at the end of the input `selector` names (or the first
@@ -2384,6 +2800,17 @@ impl App {
         .await
     }
 
+    /// Turns a mouse wheel over the middle of what `selector` names by `by`
+    /// points (positive `y`: content moves up, as DOM's `deltaY`). The
+    /// nearest view there listening hears `onWheel`, with the modifier keys
+    /// `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view
+    /// the platform's rule picks moves. Desktops and the web, headless and on
+    /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    pub async fn wheel(this: Instance<Self>, selector: String, by: WheelBy) -> Result<(), JsError> {
+        let delta = nsh_core::geometry::point(by.x, by.y);
+        step(&this, move |app| app.wheel(&selector, delta)).await
+    }
+
     /// Drags what `selector` names: a finger lands on its middle, rests for
     /// `options.hold` milliseconds (100 by default), moves by `by` points,
     /// 10 per display frame, and lifts. On a desktop or the web it is the
@@ -2391,13 +2818,15 @@ impl App {
     /// the views listening to touches hear them (`pointerType` `"touch"`,
     /// or `"mouse"`), a scroll view scrolls with a finger (pulled past its
     /// top, it refreshes) but not with the mouse, and the press is cancelled.
+    /// `by` may be a selector instead: the drag ends on the middle of what
+    /// it names (a drop on a destination).
     pub async fn drag(
         this: Instance<Self>,
         selector: String,
-        by: DragBy,
+        by: DragTo,
         options: Option<DragOptions>,
     ) -> Result<(), JsError> {
-        let by = nsh_core::geometry::point(by.x, by.y);
+        let by = this.with(|a| a.with(|app| by.resolve(app, &selector)))?;
         let options = DragOptions::resolve(options)?;
         step(&this, move |app| app.drag(&selector, by, options)).await
     }
@@ -2408,10 +2837,10 @@ impl App {
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,
-        by: DragBy,
+        by: DragTo,
         options: Option<DragOptions>,
     ) -> Result<(), JsError> {
-        let by = nsh_core::geometry::point(by.x, by.y);
+        let by = this.with(|a| a.with(|app| by.resolve(app, &selector)))?;
         let options = DragOptions::resolve(options)?;
         step(&this, move |app| app.drag_and_hold(&selector, by, options)).await
     }
@@ -2460,7 +2889,9 @@ impl App {
     /// The mouse's secondary button over the middle of what `selector`
     /// names: it, or the nearest view around it listening, hears
     /// `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
-    /// with `menu()`). Desktops and the web only: a phone has no mouse.
+    /// with `menu()`), followed by `onMouseUp` (`"right"`) and, when
+    /// unconsumed by `onContextMenu`, `onAuxClick`. Desktops and the web
+    /// only: a phone has no mouse.
     pub async fn right_click(this: Instance<Self>, selector: String) -> Result<(), JsError> {
         step(&this, move |app| app.right_click(&selector)).await
     }
@@ -2471,7 +2902,7 @@ impl App {
     /// place of what it composed, without changing its value
     /// (`onCompositionChange`); the input is laid out with it. An empty
     /// `text` ends the composition with nothing committed: end it so before
-    /// the next step on the input. Headless, on macOS, iOS and Android for now.
+    /// the next step on the input. Headless, on macOS, Windows, iOS and Android for now.
     pub async fn compose(
         this: Instance<Self>,
         selector: String,
@@ -2482,9 +2913,9 @@ impl App {
 
     /// Pastes `content` into the input `selector` names (or the first input
     /// in it), as the user's paste does with it on the clipboard: the input
-    /// takes the focus and hears `onPaste` (`files` are paths whose bytes
-    /// it gets as `File`s), then its text goes in as `pasteBehavior` says.
-    /// The machine's clipboard stays as it was.
+    /// takes the focus and hears `onPaste` (`files` are filesystem paths or
+    /// `file:` URLs whose bytes it gets as `File`s), then its text goes in
+    /// as `pasteBehavior` says. The machine's clipboard stays as it was.
     pub async fn paste(
         this: Instance<Self>,
         selector: String,
@@ -2522,7 +2953,7 @@ impl App {
     /// manual clock, moves it by `ms` (`clock.runFor`); on a paused one
     /// (`clock.pause()`) it waits in real time only.
     pub async fn wait(this: Instance<Self>, ms: f64) -> Result<(), JsError> {
-        let time = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+        let time = wait_time(ms)?;
         step(&this, move |app| app.wait(time)).await
     }
 
@@ -2539,7 +2970,7 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let options = options.unwrap_or_default();
-        let timeout = options.timeout();
+        let timeout = options.timeout()?;
         match options.state.unwrap_or_default() {
             WaitState::Shown => {
                 step(&this, move |app| app.wait_for_within(&selector, timeout)).await
@@ -2561,8 +2992,8 @@ impl App {
         condition: Callback<(), bool>,
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
-        let timeout = options.unwrap_or_default().timeout();
-        let deadline = std::time::Instant::now() + timeout;
+        let timeout = options.unwrap_or_default().timeout()?;
+        let started = std::time::Instant::now();
         let app = this.with(|a| a.steps.app.clone());
         let server = this.with(|a| a.steps.server.clone());
         // On a manual clock: how far the wait moved it, which the timeout
@@ -2582,9 +3013,9 @@ impl App {
             // for what comes from outside the app, until as much real time
             // passed.
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
-                let texts = on_app(&app, |a| a.texts()).await.map_err(step_error)?;
+                let texts = on_app(&app, |a| a.texts(None)).await.map_err(step_error)?;
                 let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
                 return Err(JsError::Error(format!(
                     "the condition never held in {} ms; on screen: [{screen}]",
@@ -2649,9 +3080,16 @@ impl App {
         self.with(|app| app.shows(&selector))
     }
 
-    /// The texts on screen now, in order.
-    pub fn texts(&self) -> Result<Vec<String>, JsError> {
-        self.with(|app| app.texts())
+    /// The texts on screen now, in order. With a selector, the text each
+    /// view on screen it matches shows, one string per match in `count`'s
+    /// order (`[]` when none does), as Playwright's `allInnerTexts()`: what
+    /// `texts()` lists of the view and the views inside it, joined with
+    /// nothing between, a text's inline views where they stand in it.
+    /// What does not show is not in it (`visibility: hidden`, a text's
+    /// hidden runs, what is clipped away); nothing is trimmed, no
+    /// `accessibilityLabel` read, and an input's text is `value`'s.
+    pub fn texts(&self, selector: Option<String>) -> Result<Vec<String>, JsError> {
+        self.with(|app| app.texts(selector.as_deref()))
     }
 
     /// The text of the input `selector` names, `null` when none matches.
@@ -2670,10 +3108,37 @@ impl App {
 
     /// The style of the view `selector` names: `backgroundColor` (absent
     /// when transparent), its own `opacity` and `effectiveOpacity` (times
-    /// every view's around it); `null` when none matches. The values are
+    /// every view's around it), borders, corner radii and resolved
+    /// `boxShadow` layers; `null` when none matches. The values are
     /// those the app set last, an animation's end value while it runs.
     pub fn view_style(&self, selector: String) -> Result<Option<ViewStyle>, JsError> {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))
+    }
+
+    /// The registered native component the view `selector` names hosts
+    /// (`native()`): its `name` and the `props` the app set last, which a
+    /// headless run keeps in place of the platform's view; `null` when
+    /// none matches. Rejects when the view hosts no native component.
+    /// Headless runs only.
+    pub fn native_props(&self, selector: String) -> Result<Option<NativeComponent>, JsError> {
+        self.with(|app| {
+            app.native_component(&selector)
+                .map(|n| n.map(NativeComponent::from))
+        })
+    }
+
+    /// The commands the registered native component the view `selector`
+    /// names was sent (`ref.command`) since it mounted, in order: each
+    /// its `name` and `args`. Reading does not clear the log. `null` when
+    /// no view matches, and empty when it was sent none. Throws when the
+    /// view hosts no native component or the selector is ambiguous.
+    /// Headless runs only (`ERR_NSH_TEST_UNSUPPORTED` with `--target`).
+    pub fn native_commands(&self, selector: String) -> Result<Option<Vec<NativeCommand>>, JsError> {
+        self.with(|app| {
+            app.native_commands(&selector).map(|commands| {
+                commands.map(|commands| commands.into_iter().map(NativeCommand::from).collect())
+            })
+        })
     }
 
     /// Where layout placed the view `selector` names, in the root's
@@ -2684,9 +3149,17 @@ impl App {
         self.with(|app| app.layout(&selector).map(|l| l.map(ViewLayout::from)))
     }
 
+    /// The views on screen as a tree, for layout checks: each node has its
+    /// `type`, `testID` (absent without one), `frame` in the window's
+    /// points, `hidden`, `clipped` and the nodes inside it (`children`).
+    /// Styles are not here: read them with `viewStyle` and `spanStyle`.
+    pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {
+        self.with(|app| app.layout_nodes().map(|nodes| layout_tree(&nodes)))
+    }
+
     /// The accessibility tree as assistive technologies read it: the
     /// views on screen with a role or a label, each with `role`, `label`,
-    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `level`,
+    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `current`, `level`,
     /// `description` and the nodes inside it (`children`). With a
     /// selector, from the view it names (`null` when none is on screen);
     /// without, from a root that has no role.
@@ -2730,10 +3203,10 @@ impl App {
 
     /// Answers the dialogs the app shows from now on (`AlertDialog.show`, action
     /// sheets): `handler` returns the text of the button to press, or
-    /// `null` to close it without one. Without a handler, a dialog's cancel
+    /// `null` to close it without one, or a promise of either. Without a handler, a dialog's cancel
     /// button is pressed, else it is closed when it can be, else the step
     /// that showed it rejects.
-    pub fn on_dialog(&mut self, #[args(dialog)] handler: Callback<Dialog, Option<String>>) {
+    pub fn on_dialog(&mut self, #[args(dialog)] handler: DialogCallback) {
         *self.steps.dialog.borrow_mut() = Some(handler);
     }
 
@@ -2741,9 +3214,9 @@ impl App {
     /// `Picker.pickFiles`; the request's `kind` says which):
     /// `handler` gets what the pick asks and returns the files the user
     /// picks, given as they are (no scaling or conversion), or `null` to
-    /// cancel. Without a handler, every pick is cancelled. Headless runs
-    /// only: a real platform shows its picker.
-    pub fn on_pick(&mut self, #[args(pick)] handler: Callback<PickRequest, Option<Vec<PickFile>>>) {
+    /// cancel, or a promise of either. Without a handler, every pick is cancelled. Works headless and
+    /// on every `--target`, without opening a system picker dialog.
+    pub fn on_pick(&mut self, #[args(pick)] handler: PickCallback) {
         *self.steps.pick.borrow_mut() = Some(handler);
     }
 
@@ -2777,6 +3250,21 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The registered native component the view `selector` names emits
+    /// its event `name` with `data`, as its platform view does
+    /// (`onNativeEvent`), and resolves once the app is quiet. Rejects when
+    /// the view hosts no native component or nothing listens to it.
+    /// Headless runs only.
+    pub async fn native_event(
+        this: Instance<Self>,
+        selector: String,
+        name: String,
+        data: Option<JsonValue>,
+    ) -> Result<(), JsError> {
+        let data = data.unwrap_or(JsonValue::Null);
+        step(&this, move |app| app.native_event(&selector, &name, data)).await
     }
 
     /// The work the app's core did since the app opened, every step
@@ -3037,14 +3525,31 @@ impl App {
         step(&this, move |app| app.set_reserved_regions(regions)).await
     }
 
+    /// Makes the software keyboard over the viewport `height` points tall,
+    /// or puts it away with `0`, as a phone does while an input takes the
+    /// focus: `keyboardFrame()`, `env(keyboard-inset-height)` and the
+    /// overlays that stay clear of it follow. As with `keyboardHeight`, a
+    /// positive height makes text steps use the software keyboard while
+    /// `keyboard.press` still sends hardware keys. Headless only: on a device the
+    /// keyboard is the system's own. Rejects a negative or a non-finite
+    /// height.
+    pub async fn set_keyboard_height(this: Instance<Self>, height: f64) -> Result<(), JsError> {
+        if !(height.is_finite() && height >= 0.0) {
+            return Err(JsError::Range(format!(
+                "setKeyboardHeight: height must be a number of points, 0 or more, got {height}"
+            )));
+        }
+        let height = Points(height as f32);
+        step(&this, move |app| app.set_keyboard_height(height)).await
+    }
+
     /// The text on the clipboard now, `null` when it holds none.
     pub fn clipboard(&self) -> Result<Option<String>, JsError> {
         self.with(|app| app.clipboard())
     }
 
     /// The item on the clipboard now, `{ text, html? }` (`Clipboard.write`;
-    /// text alone has no `html`), `null` when it holds none. Headless tests
-    /// only.
+    /// text alone has no `html`), `null` when it holds none.
     pub fn clipboard_item(&self) -> Result<Option<ClipboardItem>, JsError> {
         self.with(|app| app.clipboard_item())
     }
@@ -3112,6 +3617,7 @@ impl Steps {
                     Some(handler) => handler
                         .call_async(PickRequest::from(&asked))
                         .await?
+                        .0
                         .unwrap_or_default()
                         .into_iter()
                         .map(PickFile::into_picked)
@@ -3127,7 +3633,7 @@ impl Steps {
             };
             let handler = dialog.borrow().clone();
             let answer = match handler {
-                Some(handler) => match handler.call_async((&shown).into()).await? {
+                Some(handler) => match handler.call_async((&shown).into()).await?.0 {
                     Some(text) => headless::DialogAnswer::Press(text),
                     None => headless::DialogAnswer::Dismiss,
                 },
@@ -3176,14 +3682,18 @@ pub struct Expectation {
     /// `expect` was given a promise.
     promise: bool,
     not: bool,
+    /// Matcher prefix (`""` or `"resolves."`) for structured failure reporting.
+    prefix: &'static str,
 }
 
 /// What a matcher shows of the value it expected: the value as
-/// [`values::show`] writes it, and a note after it (why `toBe` failed when
-/// the values are equal but not the same).
+/// [`values::show`] writes it, a note after it (why `toBe` failed when
+/// the values are equal but not the same), and the first mismatching
+/// JSONPath-like path (`$.items[2].price`) for deep matchers.
 struct Want {
     shown: String,
     note: &'static str,
+    path: Option<String>,
 }
 
 #[class]
@@ -3196,6 +3706,7 @@ impl Expectation {
             run: self.run.clone(),
             promise: self.promise,
             not: !self.not,
+            prefix: self.prefix,
         }
     }
 
@@ -3232,7 +3743,7 @@ impl Expectation {
     /// it (a string), or matches it (a `RegExp`, run by the JS engine as
     /// `text.search(pattern)` runs it).
     pub fn to_match(&self, pattern: Pattern) -> Check {
-        self.verdict("to match", move |host, value| {
+        self.verdict("toMatch", "to match", move |host, value| {
             let holds = match value.as_string() {
                 Some(text) => pattern.matches(host, &text)?,
                 None => false,
@@ -3242,6 +3753,7 @@ impl Expectation {
                 Some(Want {
                     shown: pattern.describe(),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3251,7 +3763,7 @@ impl Expectation {
     /// counts them), an array, a typed array, or any object with a numeric
     /// `length`.
     pub fn to_have_length(&self, length: f64) -> Check {
-        self.verdict("to have length", move |_, value| {
+        self.verdict("toHaveLength", "to have length", move |_, value| {
             let len = match value.kind() {
                 JsKind::String => value.as_string().map(|s| s.encode_utf16().count() as f64),
                 JsKind::Array | JsKind::Function | JsKind::Object => {
@@ -3264,6 +3776,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::number(length),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3271,21 +3784,21 @@ impl Expectation {
 
     /// The value is `null` (`toBeUndefined` checks for `undefined`).
     pub fn to_be_null(&self) -> Check {
-        self.verdict("to be null", |_, value| {
+        self.verdict("toBeNull", "to be null", |_, value| {
             Ok((value.kind() == JsKind::Null, None))
         })
     }
 
     /// The value is `undefined`.
     pub fn to_be_undefined(&self) -> Check {
-        self.verdict("to be undefined", |_, value| {
+        self.verdict("toBeUndefined", "to be undefined", |_, value| {
             Ok((value.kind() == JsKind::Undefined, None))
         })
     }
 
     /// The value is defined: anything but `undefined`, `null` included.
     pub fn to_be_defined(&self) -> Check {
-        self.verdict("to be defined", |_, value| {
+        self.verdict("toBeDefined", "to be defined", |_, value| {
             Ok((value.kind() != JsKind::Undefined, None))
         })
     }
@@ -3293,29 +3806,66 @@ impl Expectation {
     /// The value is `NaN`.
     #[allow(non_snake_case)]
     pub fn to_be_NaN(&self) -> Check {
-        self.verdict("to be NaN", |_, value| {
+        self.verdict("toBeNaN", "to be NaN", |_, value| {
             Ok((value.as_number().is_some_and(f64::is_nan), None))
         })
     }
 
     /// The value (a number) is more than `n`.
     pub fn to_be_greater_than(&self, n: f64) -> Check {
-        self.compare(n, "to be greater than", move |a| a > n)
+        self.compare(n, "toBeGreaterThan", "to be greater than", move |a| a > n)
     }
 
     /// The value (a number) is `n` or more.
     pub fn to_be_greater_than_or_equal(&self, n: f64) -> Check {
-        self.compare(n, "to be greater than or equal to", move |a| a >= n)
+        self.compare(
+            n,
+            "toBeGreaterThanOrEqual",
+            "to be greater than or equal to",
+            move |a| a >= n,
+        )
     }
 
     /// The value (a number) is less than `n`.
     pub fn to_be_less_than(&self, n: f64) -> Check {
-        self.compare(n, "to be less than", move |a| a < n)
+        self.compare(n, "toBeLessThan", "to be less than", move |a| a < n)
     }
 
     /// The value (a number) is `n` or less.
     pub fn to_be_less_than_or_equal(&self, n: f64) -> Check {
-        self.compare(n, "to be less than or equal to", move |a| a <= n)
+        self.compare(
+            n,
+            "toBeLessThanOrEqual",
+            "to be less than or equal to",
+            move |a| a <= n,
+        )
+    }
+
+    /// The value (a number) is close to `n` within `numDigits` decimal digits
+    /// (2 by default: `|actual - n| < 10^(-numDigits) / 2`).
+    pub fn to_be_close_to(&self, n: f64, num_digits: Option<f64>) -> Check {
+        let digits = num_digits.unwrap_or(2.0);
+        self.verdict("toBeCloseTo", "to be close to", move |_, value| {
+            let holds = value.as_number().is_some_and(|actual| {
+                if actual.is_infinite() && n.is_infinite() {
+                    actual.is_sign_positive() == n.is_sign_positive()
+                } else {
+                    (actual - n).abs() < 10_f64.powf(-digits) / 2.0
+                }
+            });
+            Ok((
+                holds,
+                Some(Want {
+                    shown: format!(
+                        "{} (within {} digits)",
+                        values::number(n),
+                        values::number(digits)
+                    ),
+                    note: "",
+                    path: None,
+                }),
+            ))
+        })
     }
 
     /// The function throws; given `expected`, an error that matches it: a
@@ -3345,20 +3895,26 @@ impl Expectation {
                 error.as_ref(),
                 expected.as_ref(),
                 not,
-                "the function",
-                "to throw",
+                ThrowSource::Sync,
             )
         }))
     }
 
-    fn compare(&self, n: f64, what: &'static str, holds: impl Fn(f64) -> bool + 'static) -> Check {
-        self.verdict(what, move |_, value| {
+    fn compare(
+        &self,
+        n: f64,
+        matcher: &'static str,
+        what: &'static str,
+        holds: impl Fn(f64) -> bool + 'static,
+    ) -> Check {
+        self.verdict(matcher, what, move |_, value| {
             let holds = value.kind() == JsKind::Number && value.as_number().is_some_and(holds);
             Ok((
                 holds,
                 Some(Want {
                     shown: values::number(n),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3367,11 +3923,25 @@ impl Expectation {
     /// The value is `expected`, as `Object.is` says (Jest's `toBe`): the
     /// same primitive (`NaN` is `NaN`, `0` is not `-0`), or the same object.
     pub fn to_be(&self, expected: Kept) -> Check {
-        self.verdict("to be", move |host, value| {
+        let not = self.not;
+        self.verdict("toBe", "to be", move |host, value| {
             let expected = expected.get(host)?;
             let expected = expected.get();
-            if value.same_value(expected) {
-                return Ok((true, None));
+            let same = value.same_value(expected);
+            // Describing the operands reads their members, getters included:
+            // only a failing check does it (#6673).
+            if same != not {
+                return Ok((same, None));
+            }
+            if same {
+                return Ok((
+                    true,
+                    Some(Want {
+                        shown: values::show(expected),
+                        note: "",
+                        path: None,
+                    }),
+                ));
             }
             let note = if values::equals(value, expected).map_err(|e| e.0)? {
                 " (an equal value, not the same one: `toEqual` compares members)"
@@ -3383,6 +3953,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(expected),
                     note,
+                    path: None,
                 }),
             ))
         })
@@ -3395,14 +3966,15 @@ impl Expectation {
     /// `ArrayBuffer`s and typed arrays by their bytes, errors by name and
     /// message; `NaN` equals `NaN`; classes are not compared.
     pub fn to_equal(&self, expected: Kept) -> Check {
-        self.verdict("to equal", move |host, value| {
+        self.verdict("toEqual", "to equal", move |host, value| {
             let expected = expected.get(host)?;
-            let holds = values::equals(value, expected.get()).map_err(|e| e.0)?;
+            let mismatch = values::first_mismatch(value, expected.get()).map_err(|e| e.0)?;
             Ok((
-                holds,
+                mismatch.is_none(),
                 Some(Want {
                     shown: values::show(expected.get()),
                     note: "",
+                    path: mismatch,
                 }),
             ))
         })
@@ -3414,15 +3986,16 @@ impl Expectation {
     /// item by item, all of them):
     /// `expect(app.dialogs()[0]).toMatchObject({ title: "Delete?" })`.
     pub fn to_match_object(&self, subset: Kept) -> Check {
-        self.verdict("to match object", move |host, value| {
+        self.verdict("toMatchObject", "to match object", move |host, value| {
             let subset = subset.get(host)?;
             subset_of(subset.get())?;
-            let holds = values::matches_object(value, subset.get()).map_err(|e| e.0)?;
+            let mismatch = values::first_subset_mismatch(value, subset.get()).map_err(|e| e.0)?;
             Ok((
-                holds,
+                mismatch.is_none(),
                 Some(Want {
                     shown: values::show(subset.get()),
                     note: "",
+                    path: mismatch,
                 }),
             ))
         })
@@ -3432,7 +4005,7 @@ impl Expectation {
     /// holds `item`, as `===` says (Jest's `toContain`); or (a string)
     /// contains it.
     pub fn to_contain(&self, item: Kept) -> Check {
-        self.verdict("to contain", move |host, value| {
+        self.verdict("toContain", "to contain", move |host, value| {
             let item = item.get(host)?;
             let holds = match (value.as_string(), item.get().as_string()) {
                 (Some(text), Some(part)) => text.contains(&part),
@@ -3446,6 +4019,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(item.get()),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3455,7 +4029,7 @@ impl Expectation {
     /// holds an item equal to `item`, as `toEqual` says (Jest's
     /// `toContainEqual`).
     pub fn to_contain_equal(&self, item: Kept) -> Check {
-        self.verdict("to contain equal", move |host, value| {
+        self.verdict("toContainEqual", "to contain equal", move |host, value| {
             let item = item.get(host)?;
             let mut holds = false;
             for i in items(value)? {
@@ -3469,6 +4043,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(item.get()),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3476,22 +4051,27 @@ impl Expectation {
 
     /// The value is truthy, as JS sees it.
     pub fn to_be_truthy(&self) -> Check {
-        self.verdict("to be truthy", |_, value| Ok((values::truthy(value), None)))
+        self.verdict("toBeTruthy", "to be truthy", |_, value| {
+            Ok((values::truthy(value), None))
+        })
     }
 
     /// The value is falsy, as JS sees it.
     pub fn to_be_falsy(&self) -> Check {
-        self.verdict("to be falsy", |_, value| Ok((!values::truthy(value), None)))
+        self.verdict("toBeFalsy", "to be falsy", |_, value| {
+            Ok((!values::truthy(value), None))
+        })
     }
 
     /// The check `holds` makes of the value, made as it goes back to JS:
     /// whether it holds, and what it expected, shown (`None`: nothing).
     fn verdict(
         &self,
+        matcher: &'static str,
         what: &'static str,
         holds: impl FnOnce(&dyn JsHost, JsIn<'_>) -> Result<(bool, Option<Want>), String> + 'static,
     ) -> Check {
-        let (value, not) = (self.value.clone(), self.not);
+        let (value, not, prefix) = (self.value.clone(), self.not, self.prefix);
         let hint = match (&self.run, self.promise) {
             (_, true) => {
                 "; `expect` was given a promise: check what it settles to with `resolves` or `rejects`"
@@ -3507,22 +4087,44 @@ impl Expectation {
             if holds != not {
                 return Ok(());
             }
-            let not = if not { "not " } else { "" };
+            let not_word = if not { "not " } else { "" };
+            let matcher_name = if not {
+                format!("{prefix}not.{matcher}")
+            } else {
+                format!("{prefix}{matcher}")
+            };
             let shown = values::show(value.get());
             let limit = crate::failure::SCREEN_TEXT_LIMIT;
-            Err(match wanted {
+            let (message, actual, expected, path) = match wanted {
                 Some(Want {
                     shown: expected,
                     note,
+                    path,
                 }) => {
                     let (shown, expected) = values::show_pair(&shown, &expected, limit);
-                    format!("expected {shown} {not}{what} {expected}{note}{hint}")
+                    let message =
+                        format!("expected {shown} {not_word}{what} {expected}{note}{hint}");
+                    (
+                        message,
+                        Some(shown),
+                        Some(expected),
+                        if not { None } else { path },
+                    )
                 }
-                None => format!(
-                    "expected {} {not}{what}{hint}",
-                    values::shorten(&shown, limit)
-                ),
-            })
+                None => {
+                    let shown = values::shorten(&shown, limit);
+                    let message = format!("expected {shown} {not_word}{what}{hint}");
+                    (message, Some(shown), None, None)
+                }
+            };
+            crate::run::record_assertion(crate::run::AssertionDetail {
+                message: message.clone(),
+                matcher: matcher_name,
+                expected,
+                actual,
+                path,
+            });
+            Err(message)
         })
     }
 }
@@ -3568,8 +4170,7 @@ impl Rejection {
                 error.as_ref(),
                 expected.as_ref(),
                 not,
-                subject(promise),
-                "to reject",
+                ThrowSource::Rejects { promise },
             )
         }))
     }
@@ -3592,32 +4193,56 @@ impl Rejection {
                 Some(json) => Some(JsOwned::new(host, host.json(json).map_err(|e| e.0)?)),
                 None => None,
             };
-            let holds = match &error {
+            let mismatch = match &error {
                 Some(error) => {
-                    values::matches_object(error.get(), subset.get()).map_err(|e| e.0)?
+                    let mismatch = values::first_subset_mismatch(error.get(), subset.get())
+                        .map_err(|e| e.0)?;
+                    if mismatch.is_none() != not {
+                        return Ok(());
+                    }
+                    mismatch
                 }
-                None => false,
+                // A resolved promise always fails `.rejects`, even with `.not`.
+                None => None,
             };
-            if holds != not {
-                return Ok(());
-            }
             let not_ = if not { "not " } else { "" };
             let subject = subject(promise);
             let limit = crate::failure::SCREEN_TEXT_LIMIT;
             let subset = values::show(subset.get());
-            Err(match error {
+            let (message, expected, actual, path) = match error {
                 Some(error) => {
                     let rejected = values::show(error.get());
                     let (subset, rejected) = values::show_pair(&subset, &rejected, limit);
-                    format!(
+                    let message = format!(
                         "expected {subject} {not_}to reject with a value matching {subset}; it rejected with {rejected}"
+                    );
+                    (
+                        message,
+                        Some(subset),
+                        Some(rejected),
+                        if not { None } else { mismatch },
                     )
                 }
-                None => format!(
-                    "expected {subject} {not_}to reject with a value matching {}; it resolved",
-                    values::shorten(&subset, limit)
-                ),
-            })
+                None => {
+                    let subset = values::shorten(&subset, limit);
+                    let message = format!(
+                        "expected {subject} to reject with a value {not_}matching {subset}; it resolved"
+                    );
+                    (message, Some(subset), None, None)
+                }
+            };
+            crate::run::record_assertion(crate::run::AssertionDetail {
+                message: message.clone(),
+                matcher: if not {
+                    "rejects.not.toMatchObject".into()
+                } else {
+                    "rejects.toMatchObject".into()
+                },
+                expected,
+                actual,
+                path,
+            });
+            Err(message)
         }))
     }
 }
@@ -3671,6 +4296,7 @@ async fn resolved(this: Instance<Resolution>) -> Result<Expectation, String> {
             run: None,
             promise: false,
             not,
+            prefix: "resolves.",
         }),
         Err(error) => Err(format!(
             "expected {} to resolve; it rejected with {}",
@@ -3712,33 +4338,80 @@ fn error_json(error: &Exception) -> JsonValue {
         .unwrap_or_else(|| serde_json::json!({ "name": "Error", "message": error.message }))
 }
 
+/// Whether [`thrown`] checks a sync function (`toThrow`) or a promise
+/// rejection (`rejects.toThrow`, where a resolved promise always fails even
+/// with `.not`).
+#[derive(Clone, Copy)]
+enum ThrowSource {
+    Sync,
+    Rejects { promise: bool },
+}
+
 /// Checks what a function threw or a promise rejected with (`error`;
-/// `None`: nothing) against `expected`; `subject` names what was checked.
+/// `None`: nothing) against `expected`.
 fn thrown(
     host: &dyn JsHost,
     error: Option<&Exception>,
     expected: Option<&ErrorMatch>,
     not: bool,
-    subject: &str,
-    what: &str,
+    source: ThrowSource,
 ) -> Result<(), String> {
-    let holds = match (error, expected) {
-        (Some(error), Some(expected)) => expected.matches(host, error)?,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
-    if holds != not {
+    let require_error = matches!(source, ThrowSource::Rejects { .. });
+    if let Some(error) = error {
+        let holds = match expected {
+            Some(expected) => expected.matches(host, error)?,
+            None => true,
+        };
+        if holds != not {
+            return Ok(());
+        }
+    } else if !require_error && not {
         return Ok(());
     }
-    let not_ = if not { "not " } else { "" };
-    let wanted = expected.map_or(String::new(), |e| format!(" {}", e.describe()));
-    Err(match error {
-        Some(error) => format!(
-            "expected {subject} {not_}{what}{wanted}; it threw {}",
-            describe_error(error)
+    let (subject, what, matcher) = match source {
+        ThrowSource::Sync => (
+            "the function",
+            "to throw",
+            if not { "not.toThrow" } else { "toThrow" },
         ),
-        None => format!("expected {subject} {not_}{what}{wanted}; it did not"),
-    })
+        ThrowSource::Rejects { promise } => (
+            subject(promise),
+            "to reject",
+            if not {
+                "rejects.not.toThrow"
+            } else {
+                "rejects.toThrow"
+            },
+        ),
+    };
+    let expected_desc = expected.map(ErrorMatch::describe);
+    let wanted = expected_desc
+        .as_deref()
+        .map_or(String::new(), |e| format!(" {e}"));
+    let actual_desc = error.map(describe_error);
+    let message = match (&actual_desc, require_error) {
+        (Some(actual), _) => {
+            let not_ = if not { "not " } else { "" };
+            format!("expected {subject} {not_}{what}{wanted}; it threw {actual}")
+        }
+        (None, false) => format!("expected {subject} {what}{wanted}; it did not"),
+        (None, true) => {
+            let detail = match (not, expected_desc.as_deref()) {
+                (false, Some(e)) => format!(" {e}"),
+                (true, Some(e)) => format!(" (not {e})"),
+                (_, None) => String::new(),
+            };
+            format!("expected {subject} {what}{detail}; it resolved")
+        }
+    };
+    crate::run::record_assertion(crate::run::AssertionDetail {
+        message: message.clone(),
+        matcher: matcher.to_owned(),
+        expected: expected_desc,
+        actual: actual_desc,
+        path: None,
+    });
+    Err(message)
 }
 
 /// `error` as failure messages say it: its class, message and `code`
@@ -3980,6 +4653,11 @@ const fails = (f, message) => {{
             expect(o).toBe(o);
             const f = () => 1;
             expect(f).toBe(f);
+            let reads = 0;
+            const lazy = { get updated() { reads++; return 1; } };
+            expect(lazy).toBe(lazy);
+            expect(lazy).not.toBe({ updated: 1 });
+            expect(reads).toBe(0);
             fails(() => expect({}).toBe({}), "expected {} to be {} (an equal value, not the same one: `toEqual` compares members)");
             fails(() => expect([1]).toBe([2]), "expected [1] to be [2]");
             fails(() => expect(1).toBe("1"), 'expected 1 to be "1"');
@@ -4154,6 +4832,8 @@ const fails = (f, message) => {{
             expect(boom).not.toThrow(new Error("not a"));
             // A string thrown is no error of any class.
             expect(() => { throw "x"; }).not.toThrow(Error);
+            expect(() => {}).not.toThrow();
+            expect(() => {}).not.toThrow("x");
             fails(() => expect(() => {}).toThrow("x"), 'expected the function to throw "x"; it did not');
             fails(
                 () => expect(() => {
@@ -4260,6 +4940,24 @@ const fails = (f, message) => {{
             expect("3").not.toBeGreaterThan(2);
             fails(() => expect(3).toBeLessThan(2.5), "expected 3 to be less than 2.5");
             fails(() => expect(3).toBeLessThan(2), "expected 3 to be less than 2");
+            expect(0.1 + 0.2).toBeCloseTo(0.3);
+            expect(0.1 + 0.2).toBeCloseTo(0.3, 5);
+            expect(0.1 + 0.2).not.toBeCloseTo(0.3, 20);
+            expect(100.4).toBeCloseTo(100, 0);
+            expect(104).toBeCloseTo(100, -1);
+            expect(Infinity).toBeCloseTo(Infinity);
+            expect(-Infinity).toBeCloseTo(-Infinity);
+            expect(Infinity).not.toBeCloseTo(-Infinity);
+            expect(NaN).not.toBeCloseTo(NaN);
+            expect("0.3").not.toBeCloseTo(0.3);
+            fails(
+                () => expect(0.1 + 0.2).toBeCloseTo(0.4),
+                "expected 0.30000000000000004 to be close to 0.4 (within 2 digits)",
+            );
+            fails(
+                () => expect(0.1 + 0.2).not.toBeCloseTo(0.3, 5),
+                "expected 0.30000000000000004 not to be close to 0.3 (within 5 digits)",
+            );
         "#);
     }
 
@@ -4343,5 +5041,112 @@ const fails = (f, message) => {{
             stub_response(&json!({ "open": 1 })).unwrap_err().0,
             "expected a boolean, got 1"
         );
+    }
+
+    #[test]
+    fn paste_file_path_accepts_plain_paths_and_local_file_urls() {
+        assert_eq!(
+            paste_file_path("fixtures/shot 1.png").unwrap(),
+            std::path::PathBuf::from("fixtures/shot 1.png")
+        );
+        assert_eq!(
+            paste_file_path("100% real.png").unwrap(),
+            std::path::PathBuf::from("100% real.png")
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                paste_file_path("file:///tmp/shot%201.png").unwrap(),
+                std::path::PathBuf::from("/tmp/shot 1.png")
+            );
+            assert_eq!(
+                paste_file_path("FILE:///tmp/%E4%B8%AD%E6%96%87.txt").unwrap(),
+                std::path::PathBuf::from("/tmp/中文.txt")
+            );
+            assert_eq!(
+                paste_file_path("file://localhost/tmp/a.png").unwrap(),
+                std::path::PathBuf::from("/tmp/a.png")
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                paste_file_path("file:///C:/Users/me/shot%201.png").unwrap(),
+                std::path::PathBuf::from(r"C:\Users\me\shot 1.png")
+            );
+            assert_eq!(
+                paste_file_path("FILE:///D:/My%20Docs/%E4%B8%AD%E6%96%87.txt").unwrap(),
+                std::path::PathBuf::from(r"D:\My Docs\中文.txt")
+            );
+            assert_eq!(
+                paste_file_path("file://localhost/C:/a.png").unwrap(),
+                std::path::PathBuf::from(r"C:\a.png")
+            );
+            let missing_drive = paste_file_path("file:///tmp/a.png").unwrap_err();
+            assert!(
+                missing_drive.contains("does not name a local file"),
+                "{missing_drive}"
+            );
+        }
+        let remote = paste_file_path("file://example.com/tmp/a.png").unwrap_err();
+        assert!(remote.contains("local file"), "{remote}");
+        assert!(remote.contains("example.com"), "{remote}");
+        let malformed = paste_file_path("file://[::1").unwrap_err();
+        assert!(malformed.contains("invalid file URL"), "{malformed}");
+    }
+
+    #[test]
+    fn paste_content_read_loads_paths_and_decoded_file_urls() {
+        let dir = std::env::temp_dir().join(format!("nsh-paste-file-urls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("my shot.png");
+        let bytes = b"\x89PNG-fixture".to_vec();
+        std::fs::write(&file, &bytes).unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap().to_string();
+        assert!(file_url.contains("my%20shot.png"), "{file_url}");
+        let upper_url = file_url.replacen("file:", "FILE:", 1);
+
+        let from_path = PasteContent {
+            files: Some(vec![file.to_string_lossy().into_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap();
+        assert_eq!(from_path.files.len(), 1);
+        assert_eq!(from_path.files[0].name, "my shot.png");
+        assert_eq!(from_path.files[0].mime, "image/png");
+        assert_eq!(from_path.files[0].data, bytes);
+
+        for url in [file_url, upper_url] {
+            let from_url = PasteContent {
+                files: Some(vec![url]),
+                ..Default::default()
+            }
+            .read()
+            .unwrap();
+            assert_eq!(from_url.files.len(), 1);
+            assert_eq!(from_url.files[0].name, "my shot.png");
+            assert_eq!(from_url.files[0].mime, "image/png");
+            assert_eq!(from_url.files[0].data, bytes);
+        }
+
+        let err = PasteContent {
+            files: Some(vec!["file://example.com/my%20shot.png".to_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap_err();
+        assert!(err.contains("local file"), "{err}");
+
+        let err = PasteContent {
+            files: Some(vec!["file://[::1".to_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap_err();
+        assert!(err.contains("invalid file URL"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

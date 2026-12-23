@@ -18,11 +18,22 @@
  */
 
 use super::*;
+
+const CATALOG_TTL: Duration = Duration::from_secs(300);
+const CATALOG_FAILURE_TTL: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Read {
     Snapshot,
     Refresh,
     Resolve,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrepareMode {
+    ReadOnly,
+    Passive,
+    ForceRefresh,
 }
 
 #[derive(Default)]
@@ -33,6 +44,7 @@ pub(super) struct Catalog {
     failure: Option<Error>,
 }
 
+#[derive(Default)]
 struct Source {
     fingerprint: Option<probe_cache::ProbeFingerprint>,
     probe_epoch: u64,
@@ -43,6 +55,30 @@ struct Source {
     latest: Option<Result<Value, String>>,
 }
 
+impl Source {
+    fn same_config(&self, fingerprint: Option<&probe_cache::ProbeFingerprint>) -> bool {
+        self.fingerprint
+            .as_ref()
+            .zip(fingerprint)
+            .is_some_and(|(old, new)| old.same_config(new))
+    }
+
+    fn ttl(&self) -> Duration {
+        if self.last_failed {
+            CATALOG_FAILURE_TTL
+        } else {
+            CATALOG_TTL
+        }
+    }
+
+    fn is_hot(&self, now: Instant) -> bool {
+        self.refreshing
+            || self
+                .checked
+                .is_some_and(|checked| now.saturating_duration_since(checked) < self.ttl())
+    }
+}
+
 impl Catalog {
     pub(super) fn is_current(&self, generation: u64) -> bool {
         generation == self.generation
@@ -50,12 +86,6 @@ impl Catalog {
 
     pub(super) fn failure(&self) -> Result<(), Error> {
         self.failure.clone().map_or(Ok(()), Err)
-    }
-
-    pub(super) fn invalidate(&mut self) {
-        for source in self.sources.values_mut() {
-            source.checked = None;
-        }
     }
 
     pub(super) fn admit(
@@ -74,17 +104,14 @@ impl Catalog {
         }
     }
 
-    pub(super) fn is_hot(&self, cwd: &str, runtimes: &[ExternalRuntime]) -> bool {
+    pub(super) fn is_hot(&self, cwd: &str, runtimes: &[ExternalRuntime], now: Instant) -> bool {
         if self.cwd.as_deref() != Some(cwd) {
             return false;
         }
         runtimes.iter().all(|runtime| {
-            self.sources.get(runtime).is_some_and(|source| {
-                source.refreshing
-                    || source
-                        .checked
-                        .is_some_and(|checked| checked.elapsed() < Duration::from_secs(30))
-            })
+            self.sources
+                .get(runtime)
+                .is_some_and(|source| source.is_hot(now))
         })
     }
 
@@ -114,7 +141,7 @@ impl Catalog {
             return true;
         };
         if source.fingerprint.as_ref() != fingerprint {
-            return true;
+            return source.value.is_none() || !source.same_config(fingerprint);
         }
         source.value.is_none() && source.checked.is_none() && !source.refreshing
     }
@@ -144,12 +171,14 @@ impl Catalog {
             (None, None) => false,
         };
         if changed {
+            if !source.same_config(fingerprint) {
+                source.value = None;
+            }
             source.fingerprint = fingerprint.cloned();
             source.probe_epoch = source.probe_epoch.saturating_add(1);
             source.refreshing = false;
             source.checked = None;
             source.last_failed = false;
-            source.value = None;
             source.latest = None;
         }
     }
@@ -160,15 +189,7 @@ impl Catalog {
         fingerprint: Option<probe_cache::ProbeFingerprint>,
         value: Value,
     ) {
-        let source = self.sources.entry(runtime).or_insert_with(|| Source {
-            fingerprint: None,
-            probe_epoch: 0,
-            checked: None,
-            refreshing: false,
-            last_failed: false,
-            value: None,
-            latest: None,
-        });
+        let source = self.sources.entry(runtime).or_default();
         if source.value.is_none() && source.checked.is_none() && !source.refreshing {
             source.fingerprint = fingerprint;
             source.value = Some(value);
@@ -179,33 +200,25 @@ impl Catalog {
         &mut self,
         cwd: &str,
         runtimes: impl Iterator<Item = (ExternalRuntime, Option<probe_cache::ProbeFingerprint>)>,
-        refresh: bool,
+        mode: PrepareMode,
+        now: Instant,
     ) -> (u64, Vec<(ExternalRuntime, u64)>) {
         self.prepare_cwd(cwd);
         let mut work = Vec::new();
-        if refresh {
-            for (runtime, fingerprint) in runtimes {
-                let source = self
-                    .sources
-                    .entry(runtime.clone())
-                    .or_insert_with(|| Source {
-                        fingerprint: fingerprint.clone(),
-                        probe_epoch: 0,
-                        checked: None,
-                        refreshing: false,
-                        last_failed: false,
-                        value: None,
-                        latest: None,
-                    });
-                if !source.refreshing
-                    && source
-                        .checked
-                        .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(30))
-                {
-                    source.fingerprint = fingerprint;
-                    source.refreshing = true;
-                    work.push((runtime, source.probe_epoch));
-                }
+        if mode == PrepareMode::ReadOnly {
+            return (self.generation, work);
+        }
+        for (runtime, fingerprint) in runtimes {
+            let source = self.sources.entry(runtime.clone()).or_default();
+            let should_refresh = match mode {
+                PrepareMode::ReadOnly => false,
+                PrepareMode::Passive => !source.is_hot(now),
+                PrepareMode::ForceRefresh => !source.refreshing,
+            };
+            if should_refresh {
+                source.fingerprint = fingerprint;
+                source.refreshing = true;
+                work.push((runtime, source.probe_epoch));
             }
         }
         (self.generation, work)
@@ -218,6 +231,7 @@ impl Catalog {
         probe_epoch: u64,
         fingerprint: Option<probe_cache::ProbeFingerprint>,
         result: Result<Value, Error>,
+        now: Instant,
     ) -> bool {
         if generation != self.generation {
             return false;
@@ -229,9 +243,9 @@ impl Catalog {
             return false;
         }
         source.refreshing = false;
-        source.checked = Some(Instant::now());
         match result {
             Ok(value) => {
+                source.checked = Some(now);
                 let failed = ["installation", "models"]
                     .iter()
                     .any(|field| value[field]["kind"] == "error");
@@ -247,7 +261,9 @@ impl Catalog {
                     source.value = Some(value);
                 }
             }
+            Err(error) if is_non_cacheable_probe_error(&error) => {}
             Err(error) => {
+                source.checked = Some(now);
                 source.last_failed = true;
                 source.latest = Some(Err(error.to_string()));
                 tracing::warn!(runtime = runtime.as_str(), %error, "Native model discovery failed")
@@ -366,31 +382,22 @@ mod tests {
     }
 
     #[test]
-    fn fresh_prepare_publish_and_invalidate_schedule_refreshes_without_clock_underflow() {
+    fn fresh_prepare_and_publish_skip_redundant_refresh_without_clock_underflow() {
         let mut catalog = Catalog::default();
-        let runtime = ExternalRuntime::Native(NativeRuntime::Codex);
+        let rt = ExternalRuntime::Native(NativeRuntime::Codex);
+        let one = std::slice::from_ref(&rt);
+        let t0 = Instant::now();
 
-        let (generation, work) =
-            catalog.prepare("cwd", [(runtime.clone(), None)].into_iter(), true);
-        assert_eq!(work, vec![(runtime.clone(), 0)]);
-
-        assert!(catalog.publish(
-            generation,
-            runtime.clone(),
-            0,
-            None,
-            Ok(serde_json::json!({
-                "installation": {"kind": "available"},
-                "models": {"models": []},
-            })),
-        ));
-
-        let (_, second) = catalog.prepare("cwd", [(runtime.clone(), None)].into_iter(), true);
-        assert!(second.is_empty());
-
-        catalog.invalidate();
-        let (_, refreshed) = catalog.prepare("cwd", [(runtime.clone(), None)].into_iter(), true);
-        assert_eq!(refreshed, vec![(runtime, 0)]);
+        let (g, work) = prep(&mut catalog, one, PrepareMode::Passive, t0);
+        assert_eq!(work, vec![(rt.clone(), 0)]);
+        let empty =
+            serde_json::json!({"installation": {"kind": "available"}, "models": {"models": []}});
+        assert!(catalog.publish(g, rt.clone(), 0, None, Ok(empty), t0));
+        assert!(
+            prep(&mut catalog, one, PrepareMode::Passive, t0)
+                .1
+                .is_empty()
+        );
     }
 
     #[test]
@@ -399,6 +406,7 @@ mod tests {
         let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
         let fp1 = test_fp(100);
         let fp2 = test_fp(200);
+        let t0 = Instant::now();
 
         catalog.prepare_cwd("cwd");
         catalog.seed_stale(
@@ -409,7 +417,8 @@ mod tests {
         let (generation, work1) = catalog.prepare(
             "cwd",
             [(runtime.clone(), Some(fp1.clone()))].into_iter(),
-            true,
+            PrepareMode::Passive,
+            t0,
         );
         assert_eq!(work1, vec![(runtime.clone(), 0)]);
 
@@ -417,7 +426,8 @@ mod tests {
         let (_, work2) = catalog.prepare(
             "cwd",
             [(runtime.clone(), Some(fp2.clone()))].into_iter(),
-            true,
+            PrepareMode::Passive,
+            t0,
         );
         assert_eq!(work2, vec![(runtime.clone(), 1)]);
 
@@ -427,9 +437,10 @@ mod tests {
             0,
             Some(fp1),
             Ok(serde_json::json!({"installation": {"kind": "available"}, "models": {"kind": "ok", "models": [{"id": "stale-v1"}]}})),
+            t0,
         ));
         let (vals, refreshing, _) = catalog.snapshot(Some(&runtime));
-        assert!(vals.is_empty());
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "v1");
         assert!(refreshing);
 
         assert!(catalog.publish(
@@ -438,6 +449,7 @@ mod tests {
             1,
             Some(fp2),
             Ok(serde_json::json!({"installation": {"kind": "available"}, "models": {"kind": "ok", "models": [{"id": "v2"}]}})),
+            t0,
         ));
         let (vals, refreshing, _) = catalog.snapshot(Some(&runtime));
         assert!(!refreshing);
@@ -447,5 +459,99 @@ mod tests {
         let (vals, refreshing, _) = catalog.snapshot(Some(&runtime));
         assert!(vals.is_empty());
         assert!(!refreshing);
+    }
+
+    fn ok_catalog(id: &str) -> Value {
+        serde_json::json!({"installation": {"kind": "available"}, "authentication": {"kind": "authenticated"}, "models": {"kind": "ok", "models": [{"id": id}]}})
+    }
+
+    fn prep(
+        c: &mut Catalog,
+        rs: &[ExternalRuntime],
+        mode: PrepareMode,
+        now: Instant,
+    ) -> (u64, Vec<(ExternalRuntime, u64)>) {
+        c.prepare("cwd", rs.iter().cloned().map(|r| (r, None)), mode, now)
+    }
+
+    fn probe_one(
+        c: &mut Catalog,
+        r: &ExternalRuntime,
+        mode: PrepareMode,
+        now: Instant,
+    ) -> (u64, u64) {
+        let (g, work) = prep(c, std::slice::from_ref(r), mode, now);
+        assert_eq!(work.len(), 1);
+        assert_eq!(&work[0].0, r);
+        (g, work[0].1)
+    }
+
+    #[test]
+    fn catalog_ttl_failure_backoff_and_force_refresh_singleflight() {
+        let agy = ExternalRuntime::Native(NativeRuntime::Antigravity);
+        let codex = ExternalRuntime::Native(NativeRuntime::Codex);
+        let sec = Duration::from_secs;
+        let t0 = Instant::now();
+        let t_done = t0 + sec(5);
+        let one = std::slice::from_ref(&agy);
+
+        for (outcome, ttl) in [
+            (Ok(ok_catalog("m1")), CATALOG_TTL),
+            (
+                Ok(
+                    serde_json::json!({"installation": {"kind": "available"}, "authentication": {"kind": "unknown"}, "models": {"kind": "error", "detail": "rate limited"}}),
+                ),
+                CATALOG_FAILURE_TTL,
+            ),
+            (Err(Error::Provider("429".into())), CATALOG_FAILURE_TTL),
+        ] {
+            let mut c = Catalog::default();
+            let (g, ep) = probe_one(&mut c, &agy, PrepareMode::Passive, t0);
+            assert!(c.publish(g, agy.clone(), ep, None, outcome, t_done));
+
+            let t_before = t_done + ttl - sec(1);
+            let t_exp = t_done + ttl;
+            assert!(c.is_hot("cwd", one, t_before));
+            assert!(
+                prep(&mut c, one, PrepareMode::Passive, t_before)
+                    .1
+                    .is_empty()
+            );
+            assert!(!c.is_hot("cwd", one, t_exp));
+
+            let (g, ep2) = probe_one(&mut c, &agy, PrepareMode::ForceRefresh, t_done + sec(1));
+            assert!(
+                prep(&mut c, one, PrepareMode::ForceRefresh, t_done + sec(2))
+                    .1
+                    .is_empty()
+            );
+            assert!(c.publish(
+                g,
+                agy.clone(),
+                ep2,
+                None,
+                Err(Error::Cancelled),
+                t_done + sec(3)
+            ));
+            assert!(c.is_hot("cwd", one, t_before));
+            assert!(!c.is_hot("cwd", one, t_exp));
+            let _ = probe_one(&mut c, &agy, PrepareMode::Passive, t_exp);
+        }
+
+        let mut c = Catalog::default();
+        let (g, ep) = probe_one(&mut c, &agy, PrepareMode::Passive, t0);
+        assert!(c.publish(g, agy.clone(), ep, None, Ok(ok_catalog("m2")), t_done));
+        let both = [agy.clone(), codex.clone()];
+        let t_dual = t_done + sec(60);
+        assert!(!c.is_hot("cwd", &both, t_dual));
+        assert_eq!(
+            prep(&mut c, &both, PrepareMode::Passive, t_dual).1,
+            vec![(codex.clone(), 0)]
+        );
+        assert!(c.publish(g, codex, 0, None, Ok(ok_catalog("c1")), t_dual + sec(2)));
+        assert_eq!(
+            prep(&mut c, &both, PrepareMode::Passive, t_done + CATALOG_TTL).1,
+            vec![(agy, 0)]
+        );
     }
 }

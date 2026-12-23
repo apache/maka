@@ -21,7 +21,7 @@ harness = false
 [features]
 default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg"]
 # Hidden native RGBA surface and terminal transport contracts.
-terminal = ["dep:nsh-terminal"]
+terminal = ["dep:nsh-terminal", "dep:objc2-metal"]
 # JS apps (bundles, signed packages); without it, the library only runs a
 # Rust app and links no QuickJS.
 js = ["nsh-engine/js-core"]
@@ -56,7 +56,7 @@ crypto = ["js", "nsh-engine/crypto"]
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
 websocket = ["nsh-engine/websocket"]
 # App self-updates (`nsh/updater`). Without it a check finds no update.
-updater = ["nsh-core/updater"]
+updater = ["nsh-core/updater", "nsh-engine/updater"]
 
 # SVG images (resvg). Without it an SVG is recognized and shows nothing,
 # its load failing with a message naming the feature.
@@ -68,6 +68,7 @@ log.workspace = true
 # Empty off macOS (like the other platform crates off their targets).
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-terminal = { workspace = true, optional = true }
+objc2-metal = { workspace = true, optional = true }
 nsh-core.workspace = true
 nsh-engine.workspace = true
 nsh-platform-apple.workspace = true
@@ -104,6 +105,8 @@ harness = false
 required-features = ["terminal", "js"]
 
 [dev-dependencies]
+# Decodes a test step's screenshot (`tests/native/screenshot_images.rs`).
+base64.workspace = true
 # Exercise standalone engine replacement through a real development session.
 nsh-dev = { workspace = true, features = ["server"] }
 # A GPU view's renderer (`tests/native/gpu_view.rs`).

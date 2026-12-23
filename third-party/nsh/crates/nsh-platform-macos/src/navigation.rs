@@ -53,7 +53,7 @@ use nsh_core::{
     PayloadValue, Point, Points, ROOT_ID, ScreenAnimation, ScreenConfig, Size, ViewKind,
     navigation::{
         Back, Reported, Stack, Tick, Transitions, back_target, innermost, insets_payload,
-        modal_in_offset, modal_out_offset, pop_offsets, push_offsets,
+        modal_in_offset, modal_out_offset, pop_offsets, push_offsets, transition_payload,
     },
 };
 use nsh_engine::ColorScheme;
@@ -396,6 +396,32 @@ pub(crate) struct Nav {
     dark: Option<bool>,
     /// The `transitionShader`s of pages and dialogs.
     shaders: FxHashMap<NodeId, nsh_core::NavShader>,
+}
+
+/// Tells the page a [`Motion::Push`] or [`Motion::Pop`] moves that its
+/// transition started or ended (`kind`), when it listens.
+fn page_event(surface: &Surface, motion: &Motion, kind: EventKind) {
+    let (page, closing) = match motion.inner() {
+        Motion::Push { entering, .. } => (entering, false),
+        Motion::Pop {
+            leaving: Leaving::View(v),
+            ..
+        } => (v, true),
+        _ => return,
+    };
+    if page.state().events.contains(kind) {
+        surface.event(page.id(), kind, transition_payload(closing));
+    }
+}
+
+/// A page that came or went at once: its transition starts and ends
+/// together.
+fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
+    for kind in [EventKind::TransitionStart, EventKind::TransitionEnd] {
+        if page.state().events.contains(kind) {
+            surface.event(page.id(), kind, transition_payload(closing));
+        }
+    }
 }
 
 fn dark(surface: &Surface) -> bool {
@@ -889,6 +915,7 @@ impl Nav {
             return;
         }
         self.apply(surface, &motion, 1.0);
+        page_event(surface, &motion, EventKind::TransitionEnd);
         match motion {
             Motion::Shader { .. } => {}
             Motion::Push { stack, .. } => self.settle(surface, stack.id()),
@@ -922,6 +949,7 @@ impl Nav {
                 pointer_events,
                 ..
             } => {
+                crate::native::detach_plugins_in_subtree(surface, &view);
                 view.unparent();
                 view.state_mut().props_mut().pointer_events = pointer_events;
                 view.state_mut().modal_exiting = false;
@@ -977,6 +1005,7 @@ impl Nav {
         motion: Motion,
         shader: Option<&nsh_core::NavShader>,
     ) {
+        page_event(surface, &motion, EventKind::TransitionStart);
         self.apply(surface, &motion, 0.0);
         let motion = match shader {
             Some(shader) => motion.through(surface, shader),
@@ -1128,6 +1157,11 @@ impl Nav {
         };
         let own = Self::screen_motion(surface, animation.unwrap_or_default());
         if own.is_none() && shader.is_none() {
+            // At once: the page still hears it came or went.
+            let page = if pushing { find(new) } else { find(old) };
+            if let Some(page) = page {
+                page_events_at_once(surface, &page, !pushing);
+            }
             return;
         }
         let fade = own.is_some_and(|(_, fade)| fade);
@@ -1209,7 +1243,11 @@ impl Nav {
                 };
                 self.start(surface, own.map(|(d, _)| d), motion, shader.as_ref());
             }
-            _ => {
+            (_, leaving) => {
+                // At once: the page still hears it went.
+                if let Some(leaving) = &leaving {
+                    page_events_at_once(surface, leaving, true);
+                }
                 self.settle(surface, stack_id);
                 surface.event(top, EventKind::Dismiss, EventPayload::None);
             }
@@ -1310,6 +1348,7 @@ impl Nav {
         set_fade(&view, 1.0);
         if live_fade {
             view.state_mut().modal_exiting = true;
+            crate::native::detach_plugins_in_subtree(surface, &view);
             // It has left the input scope, even while AppKit composites
             // its glass and backdrop. Restore this prop if it is reused.
             let pointer_events = std::mem::replace(
@@ -1536,7 +1575,7 @@ pub(crate) fn focus_scope_of(
 /// Whether `view` is in the focus scope of the window it is in.
 pub(crate) fn in_focus_scope(surface: &Surface, view: &NSView) -> bool {
     view.window()
-        .is_some_and(|window| view.isDescendantOf(&focus_scope_of(surface, &window)))
+        .is_some_and(|window| crate::view::is_descendant(view, &focus_scope_of(surface, &window)))
 }
 
 /// Goes back (the newest modal, the innermost stack or the app's
@@ -1577,11 +1616,32 @@ fn focused_field(root: &NshView) -> bool {
 }
 
 /// A focused field normally keeps Escape from navigating away from a form.
-/// Windows opting into `closeOnEscape` instead dismiss on the first unused
-/// Escape, with their inner modals/stacks taking priority over the window.
+/// A field in the newest modal hands its first unused Escape to that modal,
+/// as native dialogs do, and windows opting into `closeOnEscape` dismiss on
+/// it, with their inner modals/stacks taking priority over the window.
 pub(crate) fn escape_focused(surface: &Rc<Surface>, root: &NshView) -> bool {
-    crate::window::closes_on_escape(surface, root)
+    (focus_in_modal(surface, root) || crate::window::closes_on_escape(surface, root))
         && (go_back_in(surface, root) || crate::window::escape(surface, root))
+}
+
+/// Whether the keyboard focus of `root`'s window is inside the newest modal
+/// presented over `root` (not in a popup over it).
+fn focus_in_modal(surface: &Surface, root: &NshView) -> bool {
+    let Some(focus) = root
+        .ns()
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
+        return false;
+    };
+    let Some(focus) = focus.downcast_ref::<NSView>() else {
+        return false;
+    };
+    surface.nav.try_borrow().is_ok_and(|nav| {
+        nav.newest_in(root)
+            .and_then(|id| nav.modals.get(&id)?.view.as_ref())
+            .is_some_and(|modal| focus.isDescendantOf(modal.ns()))
+    })
 }
 
 thread_local! {
@@ -1628,7 +1688,8 @@ pub(crate) fn current_bare_escape(mtm: MainThreadMarker) -> bool {
 
 /// A key nothing in the window used: Escape, Option+Left and Command+[ go
 /// back. Escape in a focused text field or web view only leaves it unless
-/// the window opts into `closeOnEscape`; the other back keys still go back.
+/// it is in a modal or the window opts into `closeOnEscape`
+/// ([`escape_focused`]); the other back keys still go back.
 pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     const LEFT: u16 = 123;
     let mods = event.modifierFlags()

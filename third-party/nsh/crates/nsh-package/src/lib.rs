@@ -32,6 +32,18 @@
 //! builds (an attacker cannot serve an older, vulnerable signed package).
 //! With a state directory ([`TrustStore::open`]) both survive restarts.
 //!
+//! # A package's requirements of its host
+//!
+//! Besides its minimum runtime, a header may name the Rust nshm the
+//! package calls into (`requires`: crate name to the lowest compatible
+//! version, optionally optional) and the optional runtime parts it does
+//! not load without (`parts`); both are left out when empty
+//! ([`Requirements`]). A host describes what it offers as a
+//! [`HostProfile`] (runtime version, linked nshm, runtime parts), plain
+//! data it may also send to the service it gets packages from;
+//! [`HostProfile::check`] is the one comparison every consumer uses, and
+//! names every requirement the host does not meet ([`Unsatisfied`]).
+//!
 //! # Package format (`.nshpkg`)
 //!
 //! All integers little-endian.
@@ -49,8 +61,12 @@
 //!
 //! The signature covers every byte before it, so nothing in a package can
 //! change without invalidating it; its identity (for revocation) is the
-//! SHA-256 of the whole file. A package always carries the bundle's source;
-//! bytecode is an extra that only loads when the runtime's
+//! SHA-256 of the whole file. Each file's bytes may be compressed with
+//! `zstd` (`files[].compression = "zstd"`, with `size` and `sha256` over the
+//! stored bytes); when any file is compressed, the header sets
+//! `compression: "zstd"` and lists `compression` in `critical` so older
+//! runtimes refuse the package cleanly. A package always carries the
+//! bundle's source; bytecode is an extra that only loads when the runtime's
 //! `BYTECODE_VERSION` matches (QuickJS bytecode is trusted input: loading
 //! crafted bytecode is memory corruption, so it is only ever loaded from a
 //! verified package or the app's own signed resources).
@@ -72,6 +88,13 @@
 //! - capabilities it does not know are not granted, and an unknown key
 //!   inside one drops that capability (`Capabilities::from_json_lenient`).
 //!
+//! `requires` and `parts` are such optional additions, not critical: a
+//! runtime that does not know them runs the package as it would have
+//! without them (its minimum runtime still guards it), which is better
+//! than refusing every new package on hosts in the field. Fields a newer
+//! signer adds inside a `requires` entry are ignored, as they could only
+//! narrow which hosts run the package.
+//!
 //! Signers write `critical` only when it is not empty, and nothing else
 //! older runtimes do not read. What was ignored is in
 //! [`VerifiedPackage::ignored`]. An incompatible change bumps the format
@@ -79,15 +102,17 @@
 //! runtimes the package's minimum runtime admits: older ones refuse it
 //! ([`Error::RuntimeTooOld`]).
 
+mod host;
 mod keys;
 mod package;
 mod trust;
 
 pub use crate::{
+    host::{HostProfile, LinkedNshm, NshmRequirement, Requirements, Unmet, Unsatisfied},
     keys::{PublicKey, SecretKey},
     package::{
-        App, Contents, FileKind, Header, PackageReceipt, VerifiedPackage, build, resign,
-        source_map, verify_signature,
+        ApiVersion, App, Contents, Extension, FileKind, Header, PackageReceipt, VerifiedPackage,
+        build, resign, source_map, verify_signature,
     },
     trust::{Certificate, Revocations, TrustStore, certify, revoke},
 };
@@ -165,17 +190,41 @@ pub(crate) fn app_matches(pattern: &str, id: &str) -> bool {
 
 /// Whether semver-like `have` (`1.2.3`) is at least `needs`. Missing parts
 /// count as 0 (`1.2` is `1.2.0`); pre-release and build suffixes are
-/// ignored (`0.2.0-beta.1` is `0.2.0`).
-pub(crate) fn version_at_least(have: &str, needs: &str) -> bool {
-    let parse = |v: &str| -> [u64; 3] {
-        let mut parts = [0; 3];
-        let core = v.split(['-', '+']).next().unwrap_or_default();
-        for (part, text) in parts.iter_mut().zip(core.split('.')) {
-            *part = text.parse().unwrap_or(0);
-        }
-        parts
-    };
-    parse(have) >= parse(needs)
+/// ignored (`0.2.0-beta.1` is `0.2.0`). A version with a part that is not
+/// a number a `u64` holds (`abc`, an overflowing one) is not met: reading
+/// `needs` as 0 would let every runtime run a package that asked for more,
+/// and an unreadable `have` cannot prove it meets anything. A version with
+/// more than three parts (`1.2.3.4`) is not met either: dropping the fourth
+/// would read it as `1.2.3`.
+pub fn version_at_least(have: &str, needs: &str) -> bool {
+    match (version_parts(have), version_parts(needs)) {
+        (Some(have), Some(needs)) => have >= needs,
+        _ => false,
+    }
+}
+
+/// The numbers of a version as [`version_at_least`] reads it: missing
+/// parts are 0, suffixes are dropped, and a part that is not a `u64` or a
+/// fourth part makes it unreadable.
+pub(crate) fn version_parts(version: &str) -> Option<[u64; 3]> {
+    let mut parts = [0; 3];
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut texts = core.split('.');
+    for (part, text) in parts.iter_mut().zip(&mut texts) {
+        *part = text.parse().ok()?;
+    }
+    // A fourth part is more than the version says, not nothing.
+    texts.next().is_none().then_some(parts)
+}
+
+/// Whether `version` is written as signers write versions:
+/// `MAJOR.MINOR.PATCH`, optionally with a pre-release (`-beta.1`) or build
+/// (`+abc`) suffix, each part a number a `u64` holds.
+pub(crate) fn is_full_version(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let parts: Vec<&str> = core.split('.').collect();
+    let numeric = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    parts.len() == 3 && parts.iter().all(numeric) && version_parts(version).is_some()
 }
 
 /// Checks a package's minimum runtime before signing: `MAJOR.MINOR.PATCH`,
@@ -183,10 +232,7 @@ pub(crate) fn version_at_least(have: &str, needs: &str) -> bool {
 /// which comparisons ignore, and no newer than this runtime (nothing newer
 /// is known to run what this runtime's tools built).
 pub fn check_min_runtime(version: &str) -> Result<(), String> {
-    let core = version.split(['-', '+']).next().unwrap_or_default();
-    let parts: Vec<&str> = core.split('.').collect();
-    let numeric = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    if parts.len() != 3 || !parts.iter().all(numeric) {
+    if !is_full_version(version) {
         return Err(format!(
             "minimum runtime `{version}` is not a version (MAJOR.MINOR.PATCH, e.g. 0.2.0)"
         ));
@@ -219,6 +265,21 @@ mod tests {
         assert!(version_at_least("1.2", "1.2.0"));
         assert!(version_at_least("0.2.0-beta.1", "0.2.0"));
         assert!(version_at_least("0.2.0", "0.2.0+abc"));
+        // A part that is not a number is not met, as it is not 0.
+        // Nor is a version with more than three parts: they would be dropped.
+        for needs in [
+            "abc",
+            "",
+            "1.x.0",
+            "0.2.99999999999999999999",
+            "0.-1.0",
+            "0.2.0.1",
+            "0.2.0.x",
+        ] {
+            assert!(!version_at_least("999.0.0", needs), "{needs}");
+        }
+        assert!(!version_at_least("abc", "0.0.0"));
+        assert!(!version_at_least("0.2.0.1", "0.0.0"));
     }
 
     #[test]

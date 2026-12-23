@@ -5,7 +5,7 @@
 
 use nsh_base::rich_editor::{
     extensions::{Extension, ExtensionManager, kit},
-    tables::commands::set_column_width,
+    tables::{CellSelection, commands::set_column_width},
     view::RichEditorTableMenu,
 };
 use nsh_testing::{DragOptions, Screen};
@@ -999,4 +999,131 @@ fn a_long_document_of_tables_mounts_the_blocks_scrolled_to() {
     app.wait_for("text:c19.3.3").unwrap();
     app.wait_for_gone("text:p0.0", Duration::from_secs(5))
         .unwrap();
+}
+
+/// Backspace in an empty cell leaves the table alone: a cell is isolating,
+/// as `details` is, and an empty one is no fold to delete.
+#[test]
+fn backspace_in_an_empty_cell_leaves_the_table_alone() {
+    use nsh_base::rich_editor::state::TextSelection;
+
+    let manager = ExtensionManager::with_core(vec![
+        kit::starter_kit(),
+        kit::table_kit(),
+        kit::details_kit(),
+    ])
+    .expect("the kits resolve");
+    let schema = manager.schema().clone();
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [table(&[&["", "b1"]])]}))
+        .expect("a table with an empty first cell");
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(manager.plugins()),
+    )
+    .expect("a state");
+    // The start of the empty cell's paragraph: table, row, cell, paragraph.
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(state.doc(), 4, None));
+    let state = state.apply(tr).expect("the caret goes in the cell");
+
+    let mut applied = None;
+    for (name, command) in manager.keymap() {
+        if name != "Backspace" {
+            continue;
+        }
+        let mut out = None;
+        if command(&state, Some(&mut |tr| out = Some(tr))) {
+            applied = Some(out);
+            break;
+        }
+    }
+    assert!(
+        applied.is_none(),
+        "Backspace in an empty cell applies nothing: {applied:?}"
+    );
+    assert!(
+        state.doc().text_content().contains("b1"),
+        "the table still holds its other cell"
+    );
+}
+
+fn cell_start(doc: &Node, text: &str) -> usize {
+    let mut found = None;
+    doc.descendants(&mut |node, pos, _, _| {
+        if found.is_some() {
+            return false;
+        }
+        if node.ty().name() == "tableCell" && node.text_content() == text {
+            found = Some(pos);
+            return false;
+        }
+        true
+    });
+    found.unwrap_or_else(|| panic!("no cell {text:?}"))
+}
+
+fn start_tables_editor(session: EditorSession) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Tables>(move || {
+            HarnessProps {
+                session: Some(session.clone()),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app
+}
+
+#[test]
+fn page_moves_from_a_cell_selection_use_the_head_cells_edges() {
+    let line = "0123456789abcdefghijklmnopqrstuvwxyz";
+    let session = session_with_content(json!([
+        {"type": "paragraph", "content": [{"type": "text", "text": line}]},
+        table(&[&["0123456789"]]),
+        {"type": "paragraph", "content": [{"type": "text", "text": line}]},
+    ]));
+    let held = session.clone();
+    let doc = held.state().doc().clone();
+    let before_end = 1 + doc.child(0).content().size();
+    let after_start = doc.child(0).node_size() + doc.child(1).node_size() + 1;
+    let cell = cell_start(&doc, "0123456789");
+
+    let mut app = start_tables_editor(session);
+    app.type_text("id:editor", "").unwrap();
+    let select_cells = || {
+        let mut tr = held.state().tr();
+        tr.set_selection(CellSelection::create(&doc, cell, None).expect("a cell selection"));
+        held.dispatch(tr).unwrap();
+    };
+
+    select_cells();
+    app.press_key("pageup").unwrap();
+    let up = held.state().selection().clone();
+    assert!(up.as_text().is_some(), "expected a text caret, got {up:?}");
+    assert_eq!((up.from(), up.to()), (up.head(), up.head()));
+    assert_eq!(
+        up.head(),
+        before_end,
+        "page up should resolve to the text before the table: {up:?}"
+    );
+
+    select_cells();
+    app.press_key("pagedown").unwrap();
+    let down = held.state().selection().clone();
+    assert!(
+        down.as_text().is_some(),
+        "expected a text caret, got {down:?}"
+    );
+    assert_eq!((down.from(), down.to()), (down.head(), down.head()));
+    assert_eq!(
+        down.head(),
+        after_start,
+        "page down should resolve to the text after the table: {down:?}"
+    );
 }

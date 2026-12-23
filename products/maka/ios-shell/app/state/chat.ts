@@ -17,18 +17,24 @@
  * under the License.
  */
 
+import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import {
+  canSubmitInteraction,
+  type InteractionQueue,
+  matchingOutcome,
+  reconnectInteractions,
+} from '../approvalDeck';
+import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
-import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
+import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
 import {
   hostMutate,
   hostQuery,
   MutationNotSubmitted,
   MutationRejected,
   onRecoveredSend,
-  watchHost,
   onWatchAvailability,
-  type HostWatch,
   type AgentBackendPreference,
   type AgentDeliveryPage,
   type AgentFork,
@@ -59,11 +65,29 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
-import { hapticNotification, hapticSelection } from './preferences';
-import { listHostModels, refreshHostSessions } from './sessions';
+import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
+import {
+  isHostBotSession,
+  listHostModels,
+  manageRoom,
+  readRoom,
+  refreshHostSessions,
+  type RoomAction,
+  type RoomState,
+} from './sessions';
+import { type BoundaryPosition, locateRoomVisit, type RoomPlacement } from './roomVisit';
+import {
+  historyRoomParticipants,
+  mergeRoomParticipants,
+  refreshRoomWindow,
+  roomAddress,
+  roomReply,
+  type RoomReply,
+} from './roomDraft';
 import {
   loadModelCatalog,
   labelModelChoices,
@@ -75,7 +99,7 @@ import { settingsRpc } from './settings/rpc';
 import { tr, type MessageKey } from '../locale';
 
 type AgentOutput<M extends keyof ServiceMethods['agent']> = ServiceMethods['agent'][M]['output'];
-type RunTarget = {
+export type RunTarget = {
   rootId: string;
   generation: number;
   sessionId: string;
@@ -107,6 +131,9 @@ import {
   takeAttachmentSnapshot,
   type ReadyAttachment,
 } from './attachments';
+
+import { isActiveBotOutboxHead } from '../screens/chats/chatWorkspaceChrome';
+import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
 export { conversationKey };
 
@@ -245,15 +272,6 @@ export function historyQuote(row: HistoryRow, text: string): QuoteRef {
 export function isCompleteHistoryRow(row: HistoryRow): boolean {
   const { last } = row;
   return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
-}
-
-export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
-  const position = chunk.position;
-  const id = position.kind === 'imported' ? chunk.importedTurn : chunk.turnId;
-  if (id == null) return null;
-  return JSON.stringify(
-    position.kind === 'live' ? ['live', id] : [position.kind, position.path, position.snapshot, id],
-  );
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;
@@ -415,6 +433,7 @@ interface Draft {
   readonly input: { readonly text: string };
   readonly quotes: readonly DraftQuote[];
   readonly links: readonly DraftLink[];
+  readonly reply?: RoomReply;
   readonly sending: boolean;
 }
 
@@ -435,7 +454,7 @@ function updateDraft(rootId: string, sessionId: string, update: (draft: Draft) =
     const next = update(current);
     if (next === current) return prev;
     const drafts = { ...prev };
-    if (next.input.text || next.quotes.length || next.links.length || next.sending)
+    if (next.input.text || next.quotes.length || next.links.length || next.reply || next.sending)
       drafts[key] = next;
     else delete drafts[key];
     return drafts;
@@ -493,22 +512,33 @@ export function appendDraftQuote(
   reference: QuoteRef,
   anchor?: SideAnchor,
 ): boolean {
-  const text = trimHostWhitespace(reference.text);
-  if (!text) return false;
-  const label = trimHostWhitespace(reference.label ?? '') || undefined;
+  return appendDraftQuotes(rootId, sessionId, [{ sourceKey, reference, anchor }]);
+}
+
+export function appendDraftQuotes(
+  rootId: string,
+  sessionId: string,
+  additions: readonly Omit<DraftQuote, 'id'>[],
+): boolean {
   const { quotes } = getDraft(rootId, sessionId);
-  if (quotes.length >= quoteLimit) {
-    showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
-    return false;
+  const next = [...quotes];
+  for (const { sourceKey, reference, anchor } of additions) {
+    const text = trimHostWhitespace(reference.text);
+    if (!text) return false;
+    if (next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text))
+      continue;
+    if (next.length >= quoteLimit) {
+      showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+      return false;
+    }
+    const label = trimHostWhitespace(reference.label ?? '') || undefined;
+    next.push(draftQuote(sourceKey, { ...reference, text, label }, anchor));
   }
-  if (quotes.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text)) {
+  if (next.length === quotes.length) {
     showToast(tr('Already quoted'));
     return false;
   }
-  updateDraft(rootId, sessionId, (draft) => ({
-    ...draft,
-    quotes: [...draft.quotes, draftQuote(sourceKey, { ...reference, text, label }, anchor)],
-  }));
+  updateDraft(rootId, sessionId, (draft) => ({ ...draft, quotes: next }));
   return true;
 }
 
@@ -740,7 +770,7 @@ export async function fetchGitWorkspaceDiff(
 
 export type SendDelivery = 'steer' | 'queue';
 
-type DraftContent = Pick<Draft, 'input' | 'quotes' | 'links'> & {
+type DraftContent = Pick<Draft, 'input' | 'quotes' | 'links' | 'reply'> & {
   readonly attachments: readonly ReadyAttachment[];
 };
 
@@ -768,6 +798,7 @@ function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent)
   consumeAttachments(conversationKey(rootId, sessionId), snapshot.attachments);
   updateDraft(rootId, sessionId, (draft) => ({
     ...draft,
+    reply: draft.reply === snapshot.reply ? undefined : draft.reply,
     input: draft.input === snapshot.input ? emptyDraft.input : draft.input,
     quotes: draft.quotes.filter((quote) => !sentQuoteIds.has(quote.id)),
     links: draft.links.filter((link) => !snapshot.links.includes(link)),
@@ -798,13 +829,13 @@ function deliverDraft(
   delivery: SendDelivery,
   operationId: string,
   onPrepared?: (messageId: string) => void,
+  address?: ReturnType<typeof roomAddress>,
 ) {
   return hostMutate<AgentSendResult>(
     'agent',
     'send',
     {
-      mentions: [],
-      replyTo: null,
+      ...(room ? address! : { mentions: [], replyTo: null }),
       onComplete: null,
       ...(!room && { quotes: draft.quotes.map((quote) => quote.reference), ...target }),
       delivery,
@@ -828,12 +859,16 @@ function deliverDraft(
   );
 }
 
-function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>) {
+function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, isBot = false) {
   switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
-      return tr('Not sent. Choose a workspace, then retry.');
+      return tr(
+        isBot
+          ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
+          : 'Not sent. Choose a workspace, then retry.',
+      );
     case 'model_unavailable':
       return tr('The selected model is unavailable. Try again or choose another model.');
     case 'original_operation_unsettled':
@@ -847,23 +882,20 @@ function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>) {
 
 const stoppedSend = () => tr('Stopped before delivery. Your message is kept.');
 
-const unconfirmedSend = () =>
-  tr(
-    'Could not confirm whether the message was sent. Check the conversation or queue before retrying.',
-  );
+const unconfirmedSend = () => tr('Delivery not confirmed.');
 
 // The fork receipt owns the first side-question send before its chat is mounted.
 export async function sendDraft(
   rootId: string,
   sessionId: string,
   backend: AgentBackendPreference | null,
-  delivery: SendDelivery = 'steer',
+  active: () => boolean,
 ): Promise<boolean> {
   const snapshot = captureDraft(rootId, sessionId);
   if (!snapshot || getDraft(rootId, sessionId).sending || !hasContent(snapshot)) return false;
   updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
-  const fail = (message: string) => {
-    hapticNotification('error');
+  const fail = (message: string, kind: 'error' | 'warning' = 'error') => {
+    if (active()) hapticNotification(kind);
     showToast(message);
     return false;
   };
@@ -882,20 +914,18 @@ export async function sendDraft(
         false,
         snapshot,
         { backend: selected, expectedRunId: null },
-        delivery,
+        'steer',
         crypto.randomUUID(),
       );
     } catch (cause) {
       console.warn('Could not confirm send result', cause);
-      return fail(
-        cause instanceof MutationNotSubmitted
-          ? tr('Could not send the message.')
-          : unconfirmedSend(),
-      );
+      return cause instanceof MutationNotSubmitted
+        ? fail(tr('Could not send the message.'))
+        : fail(unconfirmedSend(), 'warning');
     }
     if (result.kind === 'rejected') return fail(tr('Could not send the message.'));
     consumeDraft(rootId, sessionId, snapshot);
-    hapticSelection();
+    if (active()) hapticImpact();
     void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
     return true;
   } catch (cause) {
@@ -918,6 +948,7 @@ type SendAttempt = {
   operationId: string;
   startsRun: boolean;
   target: SendTarget;
+  address?: ReturnType<typeof roomAddress>;
 };
 
 type ComposerSend = ComposerSubmission &
@@ -926,7 +957,7 @@ type ComposerSend = ComposerSubmission &
     | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
     | { state: 'started'; messageId: string }
     | { state: 'failed'; detail: string; messageId?: string }
-    | { state: 'unknown'; detail: string; messageId?: string; attempt?: SendAttempt }
+    | { state: 'unknown'; detail: string; messageId?: string; attempt: SendAttempt }
   );
 
 type QueueSnapshot = { generation: number; value: AgentQueue };
@@ -936,6 +967,9 @@ type DeliveryCheck = { generation: number } & (
   | { kind: 'interrupted'; snapshot: QueueSnapshot }
   | { kind: 'delivered'; historyThrough: number }
 );
+
+export const canRetryPendingSend = (send: ComposerSend) =>
+  send.state === 'failed' || (send.state === 'unknown' && !!send.messageId);
 
 const sentMessageId = (send: ComposerSend) => ('messageId' in send ? send.messageId : undefined);
 
@@ -948,11 +982,12 @@ function settledSend(
   { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
   startsRun: boolean,
   result: AgentSendResult | undefined,
+  isBot = false,
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
   if (result.kind === 'rejected')
-    return { ...send, state: 'failed', detail: sendRejection(result) };
+    return { ...send, state: 'failed', detail: sendRejection(result, isBot) };
   const { messageId } = result;
   return result.kind === 'queued'
     ? { ...send, state: 'queued', messageId, startsRun, revision: result.revision }
@@ -965,15 +1000,16 @@ onRecoveredSend((receipt) => {
     const sends = all[key];
     if (!sends) return all;
     const index = sends.findIndex(
-      (send) => 'attempt' in send && send.attempt?.operationId === receipt.operationId,
+      (send) => 'attempt' in send && send.attempt.operationId === receipt.operationId,
     );
     if (index < 0) return all;
     const pending = sends[index]!;
-    if (!('attempt' in pending) || !pending.attempt) return all;
+    if (!('attempt' in pending)) return all;
     const settled = settledSend(
       pending,
       pending.attempt.startsRun,
       'value' in receipt ? receipt.value : undefined,
+      isHostBotSession(receipt.rootId, receipt.sessionId),
     );
     return { ...all, [key]: sends.with(index, settled) };
   });
@@ -984,12 +1020,9 @@ export function sendPreview(draft: DraftContent) {
     trimHostWhitespace(draft.input.text) ||
     draft.quotes[0]?.reference.text ||
     draft.links[0]?.title ||
-    draft.attachments[0]?.name ||
     ''
   );
 }
-
-let watchSeq = 0;
 
 export function createConversationController(
   rootId: string,
@@ -1022,7 +1055,7 @@ export function createConversationController(
   };
   const loadingEarlier = () => currentEarlierState()?.kind === 'loading';
   const earlierFailed = () => currentEarlierState()?.kind === 'failed';
-  const modelSelection = signal<{ generation: number; done: Promise<boolean> } | null>(null);
+  const modelSelection = signal<ReturnType<typeof pendingModelSelection> | null>(null);
   const selectingModel = () => {
     const pending = modelSelection();
     return pending?.generation === activeHostInfo(rootId)?.generation ? pending : null;
@@ -1035,17 +1068,12 @@ export function createConversationController(
       ? snapshot.value
       : undefined;
   };
-  const visibleQueue = computed(
+  const order = computed(() => queueOrder(queue()));
+  const queuedMessages = computed(
     () =>
       queue()?.entries.filter(
-        (entry) =>
-          entry.kind !== 'in_flight' &&
-          entry.origin?.kind !== 'session_completion' &&
-          entry.origin?.kind !== 'goal',
+        (entry) => (entry.kind === 'followup' || entry.kind === 'held') && entry.origin == null,
       ) ?? [],
-  );
-  const queuedMessages = computed(() =>
-    visibleQueue().filter((entry) => entry.kind === 'followup' || entry.kind === 'held'),
   );
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
@@ -1095,7 +1123,27 @@ export function createConversationController(
   });
   // Never hide a Room post. The bridge supplies our exact ID before confirming
   // the mutation; handoff can then use identity even before the final receipt.
-  const visibleRoomMessages = computed(() => roomMessages() ?? []);
+  type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
+  let roomTailLength = 0;
+  const roomWindow = signal<{ anchor: string; page: RoomPage; position?: BoundaryPosition } | null>(
+    null,
+  );
+  const roomParticipants = signal<NonNullable<RoomPage['participants']>>([]);
+  const visibleRoomMessages = computed(() => roomWindow()?.page.items ?? roomMessages() ?? []);
+  const visibleEarlier = computed<EarlierHistory | null>(() => {
+    const window = roomWindow();
+    if (!window) return earlierHistory();
+    const cursor = window.page.before;
+    return cursor == null ? null : { kind: 'room', cursor };
+  });
+  const roomState = signal<RoomState | null>(null);
+  const roomBusy = signal(false);
+  const roomError = signal<string | null>(null);
+  const replyTo = (message?: AgentRoomMessage) =>
+    updateDraft(rootId, sessionId, (draft) => ({
+      ...draft,
+      reply: message ? roomReply(message) : undefined,
+    }));
   const unacknowledgedSteer = computed(() =>
     composerSends().find(
       (send) =>
@@ -1131,26 +1179,10 @@ export function createConversationController(
     updateSends((sends) => sends.filter((send) => !ids.has(send.id)));
   });
 
-  const projectsInTranscript = (send: ComposerSend) => {
-    if (send.state === 'sending') return send.attempt.startsRun;
-    if (send.state !== 'started' && !(send.state === 'queued' && send.startsRun)) return false;
-    // A paginated tail can have advanced past an accepted send while this
-    // chat was closed. Keep it in the dock while checking that delivery.
-    const head = chunks()?.[0]?.position;
-    return (
-      earlierHistory()?.kind !== 'agent' ||
-      head?.kind !== 'live' ||
-      head.sequence <= send.historyThrough
-    );
-  };
-  const remainingSends = computed(() => {
+  const pendingSends = computed(() => {
     const hidden = new Set(handedOff());
     return composerSends().filter((send) => !hidden.has(send));
   });
-  const optimisticSends = computed(() => remainingSends().filter(projectsInTranscript));
-  const pendingSends = computed(() =>
-    remainingSends().filter((send) => !projectsInTranscript(send)),
-  );
   const isWithheld = (steering: SteeringObservation) =>
     steering.withheldBy !== undefined && steering.withheldBy === unacknowledgedSteer()?.id;
   const steeringMessages = computed(() => {
@@ -1186,12 +1218,24 @@ export function createConversationController(
       );
     });
   };
-  const pendingInteractions = signal<AgentInteractionRecord[]>([]);
+  const interactions = signal<InteractionQueue<AgentInteractionRecord>>({
+    rows: [],
+    sync: 'loading',
+    responding: null,
+  });
+  const pendingInteractions = computed(() => interactions().rows);
   const models = signal<AgentModelChoice[]>([]);
-  const busyInteractionIds = signal<Record<string, boolean>>({});
+  const responding = () => interactions().responding;
+  const interactionSync = () => interactions().sync;
+  const interactionError = () => {
+    const state = interactionSync();
+    return typeof state === 'object' ? state.error : null;
+  };
+  let interactionsAvailable = false;
+  let interactionRead = 0;
 
   const accumulator = new LivePreviewAccumulator();
-  const livePreview = signal<LivePreviewSnapshot>(accumulator.snapshot());
+  const livePreview = signal<LivePreviewSnapshot>(accumulator.publish());
 
   let disposed = false;
   let lastThrough: number | null = null;
@@ -1209,8 +1253,7 @@ export function createConversationController(
     pageEpoch++;
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
-  let stopSubscription: HostWatch | undefined;
-  onWatchAvailability((available) => stopSubscription?.setAvailable(available), active);
+  let stopSubscription: ReturnType<typeof watchConversation> | undefined;
   let activeGeneration = -1;
 
   const stopWatch = () => {
@@ -1218,31 +1261,53 @@ export function createConversationController(
     stopSubscription = undefined;
   };
 
-  const loadInteractions = async () => {
+  const archived = () => lastObservation()?.session.archived ?? initialSession.archived;
+  const loadInteractions = async (head?: AgentOutput<'pendingInteractions'>) => {
+    const generation = activeGeneration;
+    if (!interactionsAvailable || !isCurrent(generation)) return;
+    const read = ++interactionRead;
+    if (archived()) {
+      interactions.set({ rows: [], sync: 'ready', responding: null });
+      return;
+    }
+    const current = () => read === interactionRead && isCurrent(generation);
     try {
-      const res = await hostQuery<AgentOutput<'pendingInteractions'>>(
-        'agent',
-        'pendingInteractions',
-        { sessionId },
-        rootId,
-      );
-      if (disposed) return;
+      const { entries } =
+        head ??
+        (await hostQuery<AgentOutput<'pendingInteractions'>>(
+          'agent',
+          'pendingInteractions',
+          { sessionId },
+          rootId,
+          generation,
+        ));
+      if (!current()) return;
+      const ids = new Set(entries.map(({ requestId }) => requestId));
+      interactions.update((queue) => ({
+        ...queue,
+        rows: queue.rows.filter((row) => ids.has(row.requestId)),
+      }));
       const records: AgentInteractionRecord[] = [];
-      for (const entry of res?.entries ?? []) {
+      for (const { requestId } of entries) {
         const rec = await hostQuery<AgentInteractionRecord | null>(
           'agent',
           'interaction',
-          { sessionId, requestId: entry.requestId },
+          { sessionId, requestId },
           rootId,
-        ).catch(() => null);
-        if (disposed) return;
-        if (rec && (rec.outcome === null || rec.outcome === undefined)) {
-          records.push(rec);
-        }
+          generation,
+        );
+        if (!current()) return;
+        if (rec && (rec.requestId !== requestId || rec.execution.sessionId !== sessionId))
+          throw new Error(tr('Request is unavailable'));
+        if (rec && rec.outcome === null) records.push(rec);
       }
-      if (!disposed) pendingInteractions.set(records);
-    } catch {
-      // Preserve last known interactions on transient query errors.
+      interactions.update((queue) => ({ ...queue, rows: records, sync: 'ready' }));
+    } catch (cause) {
+      if (current())
+        interactions.update((queue) => ({
+          ...queue,
+          sync: { error: cause instanceof Error ? cause.message : String(cause) },
+        }));
     }
   };
 
@@ -1321,6 +1386,113 @@ export function createConversationController(
     }
   };
 
+  const readRoomPage = async (position: BoundaryPosition, through: number | null) => {
+    const result = await queryHistory(position, through);
+    if (
+      result.kind !== 'room' ||
+      (position.kind === 'around_message' &&
+        !result.page.items.some((item) => item.id === position.messageId))
+    )
+      throw new Error(tr('Could not load conversation history.'));
+    return result.page;
+  };
+  const around = (messageId: string) => readRoomPage({ kind: 'around_message', messageId }, null);
+
+  const jumping = signal(false);
+  let jumpId = 0;
+  const cancelRoomJump = () => {
+    jumpId++;
+    jumping.set(false);
+  };
+  const setRoomWindow = (window: ReturnType<typeof roomWindow>) => {
+    earlierState.set(null);
+    roomWindow.set(window);
+  };
+  const leaveRoomWindow = () => {
+    cancelRoomJump();
+    setRoomWindow(null);
+  };
+  const openRoomWindow = async (anchor: string) => {
+    if (jumping()) return false;
+    const generation = activeHostInfo(rootId)?.generation;
+    if (generation == null) {
+      showToast(tr('Computer is offline'));
+      return false;
+    }
+    const request = ++jumpId;
+    jumping.set(true);
+    const current = () => active() && request === jumpId && isCurrent(generation);
+    try {
+      const page = await around(anchor);
+      if (!current()) return false;
+      setRoomWindow({ anchor, page });
+      return true;
+    } catch (cause) {
+      if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+      return false;
+    } finally {
+      if (request === jumpId) jumping.set(false);
+    }
+  };
+
+  const refreshRoom = async (generation: number) => {
+    const window = roomWindow();
+    try {
+      const state = await readRoom(rootId, sessionId);
+      if (!isCurrent(generation)) return;
+      roomState.set(state);
+      roomError.set(null);
+      if (window && roomWindow() === window) {
+        const page = window.position
+          ? await readRoomPage(window.position, null)
+          : await around(window.anchor);
+        if (isCurrent(generation) && roomWindow() === window)
+          roomWindow.set({ ...window, page: refreshRoomWindow(window.page, page) });
+      }
+    } catch (cause) {
+      if (isCurrent(generation))
+        roomError.set(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const changeRoom = async (action: RoomAction) => {
+    const generation = activeHostInfo(rootId)?.generation;
+    if (generation === undefined || roomBusy() || disposed) return false;
+    roomError.set(null);
+    roomBusy.set(true);
+    try {
+      const result = await manageRoom(rootId, generation, sessionId, action);
+      if (!isCurrent(generation)) return false;
+      await loadHistory();
+      if (result.kind === 'reaction_updated' && isCurrent(generation) && !roomWindow()) {
+        const target = roomMessages()?.find((message) => message.id === result.messageId);
+        const present = target?.reactions?.some(
+          (r) => r.emoji === result.emoji && r.actors.some((a) => a.kind === 'human'),
+        );
+        if (target && !!present !== result.present) {
+          const page = await around(result.messageId);
+          if (isCurrent(generation))
+            roomMessages.update(
+              (messages) =>
+                messages?.map((message) =>
+                  message === target ? page.items.find((item) => item.id === target.id)! : message,
+                ) ?? null,
+            );
+        }
+      }
+      return true;
+    } catch (cause) {
+      if (isCurrent(generation)) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        roomError.set(message);
+        showToast(message);
+      }
+      return false;
+    } finally {
+      roomBusy.set(false);
+    }
+  };
+
   let pagedHistory = false;
   const refreshTail = async () => {
     const generation = activeHostInfo(rootId)?.generation;
@@ -1344,11 +1516,14 @@ export function createConversationController(
       if (page.kind === 'room') {
         batch(() => {
           isRoom.set(true);
-          const { items: tail, before, through } = page.page;
+          const { items: tail, before, through, participants } = page.page;
+          const pageMembers = historyRoomParticipants(tail, participants ?? []);
+          roomTailLength = tail.length;
           const existing = roomMessages() ?? [];
           // Room sequences need not be consecutive. A shared message proves overlap.
           const overlaps = tail.length > 0 && existing.some((item) => item.id === tail[0].id);
           if (preserveHistory && overlaps) {
+            roomParticipants.update((existing) => mergeRoomParticipants(existing, pageMembers));
             roomMessages.set([
               ...existing.filter((item) => item.sequence < tail[0].sequence),
               ...tail,
@@ -1356,6 +1531,7 @@ export function createConversationController(
           } else {
             if (loadingEarlier()) earlierState.set(null);
             pagedHistory = false;
+            roomParticipants.set(pageMembers);
             roomMessages.set(tail);
             earlierHistory.set(before == null ? null : { kind: 'room', cursor: before });
           }
@@ -1425,6 +1601,7 @@ export function createConversationController(
               showToast(cause instanceof Error ? cause.message : String(cause));
             }
           }
+          livePreview.set(accumulator.history(page.chunks, through));
           if (through !== null) lastThrough = Math.max(lastThrough ?? 0, through);
           const head = chunks()?.[0]?.position;
           if (before != null && head?.kind === 'live') {
@@ -1434,8 +1611,6 @@ export function createConversationController(
           }
         });
       }
-      const handoff = !historyDirty && accumulator.completeHandoffIfPending();
-      if (handoff) livePreview.set(handoff);
     } catch (cause) {
       if (current()) error.set(cause instanceof Error ? cause.message : String(cause));
     }
@@ -1450,7 +1625,11 @@ export function createConversationController(
       try {
         while (historyDirty && !disposed) {
           historyDirty = false;
-          await refreshTail();
+          const generation = activeHostInfo(rootId)?.generation;
+          await Promise.all([
+            refreshTail(),
+            isRoom() && generation != null && refreshRoom(generation),
+          ]);
         }
       } finally {
         historyFlight = undefined;
@@ -1522,8 +1701,10 @@ export function createConversationController(
             if (flight.dirty) continue;
             return null;
           }
+          const archiveChanged = archived() !== obs.session.archived;
           batch(() => {
             observed.set({ generation, value: obs });
+            livePreview.set(accumulator.observe(obs));
             const request = pendingContinuation();
             const observedRunId = obs.run?.runId ?? obs.latestRunId;
             if (
@@ -1539,6 +1720,7 @@ export function createConversationController(
               advanceTip(generation, obs.through);
             }
           });
+          if (archiveChanged) void loadInteractions();
         }
         return isCurrent(generation) ? observation() : null;
       } finally {
@@ -1547,6 +1729,24 @@ export function createConversationController(
     })();
     observeFlight = flight;
     return flight.promise;
+  };
+
+  const beginRoomVisit = async (generation: number, placement: RoomPlacement) => {
+    const snapshot = await loadObserve(false);
+    if (!snapshot || !isCurrent(generation)) return;
+    await historyFlight;
+    const fence = historyFence();
+    if (!isCurrent(generation) || fence?.generation !== generation || fence.through == null) return;
+    const { session } = snapshot;
+    // Only inspect the current page, even if the user paged back during observation.
+    const window = roomWindow();
+    const messages = roomMessages();
+    if (!messages) return;
+    const rows = window?.page.items ?? messages.slice(messages.length - roomTailLength);
+    const startLoaded = window
+      ? window.page.before == null
+      : earlierHistory() === null && messages.length === roomTailLength;
+    return locateRoomVisit(session, rows, startLoaded, fence.through, placement, readRoomPage);
   };
 
   const syncIdleTail = (snapshot: AgentObservation) => {
@@ -1571,17 +1771,23 @@ export function createConversationController(
   const startWatch = (gen: number) => {
     stopWatch();
     const fence = historyFence();
-    const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
-    const input = { sessionId, after: fence?.generation === gen ? (fence.through ?? 0) : 0 };
+    const historyThrough = fence?.generation === gen ? (fence.through ?? 0) : 0;
+    const input = {
+      sessionId,
+      after: isRoom() ? historyThrough : accumulator.replayAfter(historyThrough, observation()),
+    };
     let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
-    stopSubscription = watchHost<AgentDeliveryPage>(
+    stopSubscription = watchConversation(
       rootId,
       gen,
-      subId,
-      'watch',
       input,
+      fence?.generation === gen && fence.through != null
+        ? Math.max(fence.through, observation()?.through ?? 0)
+        : undefined,
+      observation()?.run?.runId,
       (page) => {
         if (page.kind === 'interactions') {
+          if (!isCurrent(gen)) return;
           const { revision, entries } = page.pending;
           // A terminal run can leave the pending set without advancing the interaction head.
           const matches = (rows: { requestId: string }[]) =>
@@ -1591,20 +1797,29 @@ export function createConversationController(
             deliveredPending?.revision === revision && matches(deliveredPending.entries);
           deliveredPending = page.pending;
           if (!replay) refreshHostInbox(rootId);
-          if (!replay || !matches(pendingInteractions())) void loadInteractions();
+          if (!replay || !matches(pendingInteractions()) || interactionSync() !== 'ready')
+            void loadInteractions(page.pending);
           return;
         }
-        applyWatchItem(page, gen);
-        // through can be ahead of the last delivered page during catch-up.
-        if (page.kind === 'events') input.after = page.nextAfter;
-        if (page.kind === 'room') input.after = page.through;
+        applyWatchItem(page, gen, historyThrough);
       },
-      (cause) => console.warn('Could not watch conversation', cause),
+      observation()?.session,
+      observation()?.through,
     );
   };
 
   const isCurrent = (generation: number) =>
     !disposed && activeHostInfo(rootId)?.generation === generation;
+
+  onWatchAvailability((available) => {
+    stopSubscription?.setAvailable(available);
+    if (interactionsAvailable === available) return;
+    interactionsAvailable = available;
+    if (!available) {
+      interactionRead++;
+      interactions.update((queue) => ({ ...queue, sync: 'loading' }));
+    } else if (activeGeneration !== -1) void loadInteractions();
+  }, active);
 
   const applyQueue = (value: AgentQueue, generation: number) => {
     if (isRoom() || !isCurrent(generation) || !(value.revision >= (queue()?.revision ?? -1)))
@@ -1644,7 +1859,7 @@ export function createConversationController(
         const next = new Map(previous);
         if (delivered) for (const id of next.keys()) if (delivered.has(id)) next.delete(id);
         for (const entry of value.entries) {
-          if (entry.kind === 'steering' && entry.origin?.kind !== 'session_completion') {
+          if (entry.kind === 'steering' && entry.origin == null) {
             if (!transcriptMessageIds().has(entry.messageId)) {
               // Keep the existing remote pills; only new contenders wait for
               // a local receipt to tell us which one belongs to our send.
@@ -1684,12 +1899,13 @@ export function createConversationController(
       rootId,
     );
 
-  const recoverDelivery = (messageId: string, cancelled: boolean) => {
+  const cancelDelivery = (messageId: string) => {
     const send = composerSends().find((item) => sentMessageId(item) === messageId);
     if (!send) {
-      if (cancelled) forgetSteering(new Set([messageId]));
+      forgetSteering(new Set([messageId]));
       return;
     }
+    if (send.state === 'sending' || send.state === 'failed') return;
     const { id, generation, historyThrough, draft, delivery } = send;
     const problem: ComposerSend = {
       id,
@@ -1698,9 +1914,8 @@ export function createConversationController(
       draft,
       delivery,
       messageId,
-      state: cancelled ? 'failed' : 'unknown',
-      detail: cancelled ? stoppedSend() : unconfirmedSend(),
-      ...(!cancelled && send.state === 'unknown' && { attempt: send.attempt }),
+      state: 'failed',
+      detail: stoppedSend(),
     };
     batch(() => {
       forgetSteering(new Set([messageId]));
@@ -1713,7 +1928,7 @@ export function createConversationController(
     const snapshot = queueSnapshot();
     if (!snapshot || !isCurrent(snapshot.generation) || isRoom()) return;
     const { generation, value } = snapshot;
-    const local = remainingSends();
+    const local = pendingSends();
     const steering = observedSteering();
     checkFinished();
     if (!local.length && !steering.size && !deliveryChecks.size) return;
@@ -1768,7 +1983,6 @@ export function createConversationController(
           return;
         }
         deliveryChecks.set(id, { generation, kind: 'interrupted', snapshot });
-        recoverDelivery(id, false);
       };
       void (async () => {
         try {
@@ -1811,8 +2025,8 @@ export function createConversationController(
               );
             }
             void loadHistory();
-          } else if (result.reason === 'cancelled' || queue()?.revision === check.revision) {
-            recoverDelivery(id, result.reason === 'cancelled');
+          } else if (result.reason === 'cancelled') {
+            cancelDelivery(id);
           }
         } catch (cause) {
           if (!isCurrent(generation)) return;
@@ -1830,10 +2044,15 @@ export function createConversationController(
   // A Bot is also an agent. The host-wide outbox may still be cold and only
   // names the current Bot; a session-scoped head also identifies former Bots.
   const nonBotGeneration = signal<number>();
+  const botGeneration = signal<number>();
   const nonBotSession = () => {
     const snapshot = observed();
     if (snapshot && snapshot.generation === nonBotGeneration() && isCurrent(snapshot.generation))
       return snapshot.value.session;
+  };
+  const isBot = () => {
+    const generation = botGeneration();
+    return generation !== undefined && isCurrent(generation);
   };
   const checkBotIdentity = async () => {
     const generation = activeHostInfo(rootId)?.generation;
@@ -1852,7 +2071,10 @@ export function createConversationController(
         rootId,
         generation,
       );
-      if (isCurrent(generation) && head.isBot === false) nonBotGeneration.set(generation);
+      if (!isCurrent(generation)) return;
+      if (isActiveBotOutboxHead(head, sessionId)) botGeneration.set(generation);
+      else if (botGeneration() === generation) botGeneration.set(undefined);
+      if (head.isBot === false) nonBotGeneration.set(generation);
     } catch (cause) {
       if (isCurrent(generation)) console.warn('Could not check Bot identity', cause);
     }
@@ -1878,11 +2100,20 @@ export function createConversationController(
     }
   };
 
-  const loadEarlier = async (retry = false) => {
-    const edge = earlierHistory();
+  const loadEarlier = async (
+    retry = false,
+    options?: {
+      seek?: { reached: (row: AgentHistoryChunk) => boolean; current: () => boolean };
+      signal?: AbortSignal;
+    },
+  ) => {
+    const { seek, signal } = options ?? {};
+    const window = roomWindow();
+    const edge = visibleEarlier();
     const generation = activeHostInfo(rootId)?.generation;
     if (
       !active() ||
+      signal?.aborted ||
       !edge ||
       generation == null ||
       loading() ||
@@ -1892,31 +2123,51 @@ export function createConversationController(
       return;
     const flight = { kind: 'loading', generation } as const;
     earlierState.set(flight);
+    const release = () => {
+      if (!disposed && earlierState() === flight) earlierState.set(null);
+    };
+    signal?.addEventListener('abort', release);
     const epoch = pageEpoch;
     const current = () =>
       !disposed &&
       active() &&
       pageEpoch === epoch &&
       earlierState() === flight &&
-      earlierHistory() === edge &&
+      (!seek || seek.current()) &&
+      visibleEarlier() === edge &&
       generation === activeHostInfo(rootId)?.generation;
     try {
       if (edge.kind === 'room') {
         const page = await queryHistory(
           { kind: 'before_message', messageId: edge.cursor },
-          lastThrough,
+          window ? window.page.through : lastThrough,
         );
         if (!current()) return;
         if (page.kind !== 'room') throw new Error('Expected Room history', { cause: page.kind });
         const { items, before } = page.page;
         assertHistoryAdvance(edge.cursor, before, items.length);
+        const participants = historyRoomParticipants(items, page.page.participants ?? []);
+        const prepend = (existing: AgentRoomMessage[] | null) => {
+          if (!existing?.length) return items;
+          const first = existing[0];
+          return [...items.filter((item) => item.sequence < first.sequence), ...existing];
+        };
+        if (window) {
+          roomWindow.set({
+            ...window,
+            page: {
+              ...window.page,
+              before,
+              items: prepend(window.page.items),
+              participants: mergeRoomParticipants(participants, window.page.participants ?? []),
+            },
+          });
+          return true;
+        }
         pagedHistory = true;
         batch(() => {
-          roomMessages.update((existing) => {
-            if (!existing?.length) return items;
-            const first = existing[0];
-            return [...items.filter((item) => item.sequence < first.sequence), ...existing];
-          });
+          roomParticipants.update((existing) => mergeRoomParticipants(existing, participants));
+          roomMessages.update(prepend);
           earlierHistory.set(before == null ? null : { kind: 'room', cursor: before });
         });
       } else {
@@ -1926,7 +2177,7 @@ export function createConversationController(
           edge.cursor,
           edge.through,
           current,
-          earlierTurnBoundary(head),
+          seek ? (page) => page.some(seek.reached) : earlierTurnBoundary(head),
         );
         if (!result || !current()) return;
         pagedHistory = true;
@@ -1935,13 +2186,15 @@ export function createConversationController(
           earlierHistory.set(result.before == null ? null : { ...edge, cursor: result.before });
         });
       }
+      return true;
     } catch (cause) {
       if (current()) {
         earlierState.set({ kind: 'failed', generation });
         showToast(cause instanceof Error ? cause.message : String(cause));
       }
     } finally {
-      if (!disposed && earlierState() === flight) earlierState.set(null);
+      signal?.removeEventListener('abort', release);
+      release();
     }
   };
 
@@ -1949,7 +2202,10 @@ export function createConversationController(
   const sending = () => draft().sending;
   const hasDraftReferences = () => !isRoom() && !!(draft().quotes.length || draft().links.length);
   const hasDraftEdits = () =>
-    draft().input.text.length > 0 || draftAttachments(key).length > 0 || hasDraftReferences();
+    draft().input.text.length > 0 ||
+    draftAttachments(key).length > 0 ||
+    !!draft().reply ||
+    hasDraftReferences();
   const hasDraftContent = () =>
     !!trimHostWhitespace(draft().input.text) ||
     draftAttachments(key).length > 0 ||
@@ -1967,21 +2223,28 @@ export function createConversationController(
     const content = room ? { ...snapshot, quotes: [], links: [] } : snapshot;
     if (sending() || !hasContent(content)) return false;
     error.set(null);
+    const connection = activeHostInfo(rootId);
+    const foreground = () =>
+      !disposed && active() && activeHostInfo(rootId)?.generation === connection?.generation;
+    const notifyFailure = (message: string, tone: 'error' | 'warning' = 'error') => {
+      if (!foreground()) return;
+      hapticNotification(tone);
+      if (lifecycle() === 'active') announce(message);
+    };
     const failPreflight = (message: string) => {
-      hapticNotification('error');
+      notifyFailure(message);
       if (!disposed && retryId === undefined) error.set(message);
       showToast(message);
       return false;
     };
 
-    const connection = activeHostInfo(rootId);
     if (!connection) return failPreflight(tr('Computer is offline'));
     const { generation } = connection;
     updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
     try {
       const original = retryId === undefined ? undefined : failedSend(retryId);
       const pending = original?.state === 'unknown' ? original : undefined;
-      const pendingTarget = pending?.attempt?.target;
+      const pendingTarget = pending?.attempt.target;
       if (!room && !pendingTarget && (retryId !== undefined || !observation())) {
         await loadObserve(retryId !== undefined);
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
@@ -1989,7 +2252,7 @@ export function createConversationController(
       }
       const run = observation()?.run;
       const expectedRunId = pendingTarget ? pendingTarget.expectedRunId : (run?.runId ?? null);
-      const startsRun = pending?.attempt?.startsRun ?? run == null;
+      const startsRun = pending?.attempt.startsRun ?? run == null;
       const send = {
         id: retryId ?? ++nextSendId,
         generation,
@@ -2014,7 +2277,7 @@ export function createConversationController(
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
           : stoppedSend();
-        if (keep({ ...send, state: 'failed', detail })) hapticNotification('error');
+        if (keep({ ...send, state: 'failed', detail })) notifyFailure(detail);
         return false;
       };
 
@@ -2034,18 +2297,31 @@ export function createConversationController(
       }
       if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
       if (runChanged()) return rejectChangedRun();
+      let address = pending?.attempt.address;
+      if (room && !address) {
+        const members = content.reply?.sender ? (await readRoom(rootId, sessionId)).members : [];
+        if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
+        address = roomAddress(sessionId, content.input.text, content.reply, members);
+      }
       const attempt: SendAttempt = {
-        operationId: pending?.attempt?.operationId ?? crypto.randomUUID(),
+        operationId: pending?.attempt.operationId ?? crypto.randomUUID(),
         startsRun,
         target: { backend, expectedRunId },
+        ...(room && { address }),
       };
       let preparedMessageId = pending?.messageId;
       if (!keep({ ...send, state: 'sending', attempt, messageId: preparedMessageId })) return false;
       const settle = (next: ComposerSend) => {
-        const original = composerSends().find((item) => item.id === send.id);
-        if (original?.state !== 'sending' || original.generation !== generation) return false;
-        updateSends((sends) => sends.map((item) => (item === original ? next : item)));
-        return true;
+        let updated = false;
+        updateSends((sends) => {
+          const index = sends.findIndex(
+            (item) => item.id === send.id && item.state === 'sending' && item.attempt === attempt,
+          );
+          if (index < 0) return sends;
+          updated = true;
+          return sends.with(index, next);
+        });
+        return updated;
       };
       let result: AgentSendResult;
       try {
@@ -2062,6 +2338,7 @@ export function createConversationController(
             preparedMessageId = messageId;
             settle({ ...send, state: 'sending', attempt, messageId });
           },
+          attempt.address,
         );
       } catch (cause) {
         console.warn('Could not confirm send result', cause);
@@ -2069,8 +2346,8 @@ export function createConversationController(
           cause instanceof MutationRejected ||
           (!pending && cause instanceof MutationNotSubmitted)
         ) {
-          if (settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }))
-            hapticNotification('error');
+          const detail = tr('Could not send the message.');
+          if (settle({ ...send, state: 'failed', detail })) notifyFailure(detail);
         } else {
           if (
             settle({
@@ -2080,18 +2357,29 @@ export function createConversationController(
               messageId: preparedMessageId,
               attempt,
             })
-          )
-            hapticNotification('warning');
+          ) {
+            notifyFailure(unconfirmedSend(), 'warning');
+            if (isCurrent(generation)) {
+              void loadHistory();
+              void refreshQueue(generation);
+            }
+          }
         }
         return false;
       }
-      const terminal = settledSend(send, startsRun, result);
+      const terminal = settledSend(
+        send,
+        startsRun,
+        result,
+        isBot() || isHostBotSession(rootId, sessionId),
+      );
       if (terminal.state === 'failed') {
-        if (settle(terminal)) hapticNotification('error');
+        if (settle(terminal)) notifyFailure(terminal.detail);
         return false;
       }
+      // The watch may have settled the optimistic row before the send receipt.
       settle(terminal);
-      hapticSelection();
+      if (foreground()) hapticImpact();
       if (isCurrent(generation)) {
         void loadObserve();
         void loadHistory();
@@ -2137,6 +2425,10 @@ export function createConversationController(
     const send = failedSend(id);
     if (!send || sending()) return false;
     const current = draft();
+    if (current.reply && send.draft.reply && current.reply.id !== send.draft.reply.id) {
+      showToast(tr('Could not copy the edit.'));
+      return false;
+    }
     const quotes = [...current.quotes];
     for (const quote of send.draft.quotes) {
       if (
@@ -2161,15 +2453,36 @@ export function createConversationController(
         : [current.input.text, send.draft.input.text].filter(Boolean).join('\n\n');
     return batch(() => {
       if (!mergeAttachments(key, send.draft.attachments)) return false;
-      updateDraft(rootId, sessionId, (draft) => ({ ...draft, input: { text }, quotes, links }));
+      updateDraft(rootId, sessionId, (draft) => ({
+        ...draft,
+        input: { text },
+        quotes,
+        links,
+        reply: draft.reply ?? send.draft.reply,
+      }));
       dismissPendingSend(id);
       return true;
     });
   };
+  const checkingSend = signal<number | null>(null);
+  const checkPendingSend = async (id: number) => {
+    const send = failedSend(id);
+    const generation = activeHostInfo(rootId)?.generation;
+    if (send?.state !== 'unknown' || generation === undefined || checkingSend() !== null) return;
+    checkingSend.set(id);
+    const messageId = sentMessageId(send);
+    if (messageId !== undefined && deliveryChecks.get(messageId)?.kind !== 'pending')
+      deliveryChecks.delete(messageId);
+    try {
+      await Promise.all([refreshQueue(generation), loadHistory()]);
+    } finally {
+      if (!disposed && checkingSend() === id) checkingSend.set(null);
+    }
+  };
+
   const retryPendingSend = (id: number) => {
     const send = failedSend(id);
-    if (send?.state === 'failed' || (send?.state === 'unknown' && send.attempt && send.messageId))
-      return submit(send.draft, send.delivery, id);
+    if (send && canRetryPendingSend(send)) return submit(send.draft, send.delivery, id);
   };
 
   const runTarget = computed<RunTarget | null>(() => {
@@ -2403,8 +2716,8 @@ export function createConversationController(
       if (receipt.kind === 'rejected') {
         if (verifiedContinuation()?.runId === source.runId) verifiedContinuation.set(null);
         showToast(tr(continuationRejected[receipt.reason]));
-        hapticNotification('error');
-      } else hapticSelection();
+        if (active()) hapticNotification('error');
+      } else if (active()) hapticSelection();
       void loadHistory();
       void refreshQueue(source.generation);
       await loadObserve();
@@ -2419,18 +2732,18 @@ export function createConversationController(
             : tr('Could not continue the reply. Try again.'),
         );
         if (unknown) {
-          hapticNotification('warning');
+          if (active()) hapticNotification('warning');
           void loadHistory();
           void refreshQueue(source.generation);
           await loadObserve();
-        } else hapticNotification('error');
+        } else if (active()) hapticNotification('error');
       }
     } finally {
       if (continuationRequest()?.source === source) continuationRequest.set(null);
     }
   };
 
-  const selectModel = (backend: AgentBackendPreference) => {
+  const selectModel = async (backend: AgentBackendPreference): Promise<ModelSelectionResult> => {
     const generation = activeHostInfo(rootId)?.generation;
     if (
       disposed ||
@@ -2440,25 +2753,25 @@ export function createConversationController(
       sending() ||
       continueRequestBusy()
     )
-      return;
+      return 'failed';
     const alreadySelected = () => {
       const chosen = selectedBackend();
       return chosen !== null && backendKey(chosen) === backendKey(backend);
     };
-    if (alreadySelected()) return;
-    const done = (async () => {
+    if (alreadySelected()) return 'unchanged';
+    const done = (async (): Promise<ModelSelectionResult> => {
       try {
         if (!observation()) await loadObserve(false);
-        if (disposed || activeHostInfo(rootId)?.generation !== generation) return false;
+        if (!isCurrent(generation)) return 'failed';
         if (!observation()) throw new Error(error() ?? tr('Select model'));
-        if (alreadySelected()) return true;
+        if (alreadySelected()) return 'unchanged';
         const result = await hostMutate<AgentMetadataResult>(
           'agent',
           'selectBackend',
           { sessionId, backend },
           { rootId, generation },
         );
-        if (disposed || activeHostInfo(rootId)?.generation !== generation) return false;
+        if (!isCurrent(generation)) return 'failed';
         if (result.kind !== 'committed')
           throw new Error(tr('Could not change the model.'), { cause: result.kind });
         const current = observation()!;
@@ -2469,18 +2782,20 @@ export function createConversationController(
           });
           void loadObserve();
         }
-        return true;
+        return 'changed';
       } catch (cause) {
-        if (!disposed && activeHostInfo(rootId)?.generation === generation) {
+        if (isCurrent(generation))
           showToast(cause instanceof Error ? cause.message : String(cause));
-        }
-        return false;
-      } finally {
-        if (modelSelection()?.generation === generation) modelSelection.set(null);
+        return 'failed';
       }
     })();
-    modelSelection.set({ generation, done });
-    return done;
+    const pending = pendingModelSelection(generation, done);
+    modelSelection.set(pending);
+    try {
+      return await done;
+    } finally {
+      if (modelSelection() === pending) modelSelection.set(null);
+    }
   };
 
   const queueOperation = signal<{ generation: number; through?: number } | null>(null);
@@ -2504,10 +2819,7 @@ export function createConversationController(
   const reportQueueError = (generation: number, detail: string) => {
     if (isCurrent(generation)) queueNotice.set({ generation, detail });
   };
-  const changeQueue = async (
-    edit: Exclude<AgentQueueAction, { kind: 'reorder' }>,
-    expectedRevision = queue()?.revision,
-  ) => {
+  const changeQueue = async (edit: AgentQueueAction, expectedRevision = queue()?.revision) => {
     const generation = activeHostInfo(rootId)?.generation;
     if (disposed || generation === undefined || expectedRevision === undefined || queueBusy())
       return false;
@@ -2529,7 +2841,7 @@ export function createConversationController(
       if (!isCurrent(generation)) return false;
       if (result.kind === 'committed') {
         committed = result.revision;
-        hapticSelection();
+        if (active() && committed !== expectedRevision) hapticSelection();
         return true;
       }
       reportQueueError(
@@ -2590,44 +2902,63 @@ export function createConversationController(
     return null;
   };
 
-  const respondInteraction = async (requestId: string, answer: Record<string, unknown>) => {
-    if (busyInteractionIds()[requestId]) return null;
-    busyInteractionIds.update((prev) => ({ ...prev, [requestId]: true }));
-    const generation = activeHostInfo(rootId)?.generation;
+  const respondInteraction = async (
+    record: AgentInteractionRecord,
+    answer: Record<string, unknown>,
+  ) => {
+    const generation = activeGeneration;
+    if (!active() || !isCurrent(generation) || !canSubmitInteraction(interactions(), record))
+      return null;
+    const { requestId } = record;
+    interactions.update((queue) => ({ ...queue, responding: record }));
+    const remove = () => {
+      interactions.update((queue) => ({
+        ...queue,
+        rows: queue.rows.filter((row) => row.requestId !== requestId),
+      }));
+      dismissInboxRequest(rootId, sessionId, requestId);
+    };
     try {
       const result = await hostMutate<AgentInteractionResult>(
         'agent',
         'respond',
         { sessionId, requestId, answer },
-        { rootId },
+        { rootId, generation },
       );
+      if (!isCurrent(generation)) return null;
       if (result.kind === 'rejected') {
-        void loadInteractions();
+        if (result.reason === 'closed') remove();
         throw approvalRejectionError(result.reason);
       }
-      if (activeHostInfo(rootId)?.generation === generation)
-        dismissInboxRequest(rootId, sessionId, requestId);
-      hapticNotification(approvalOutcome(result.record.outcome) === false ? 'warning' : 'success');
-      const hostName = hostById(rootId)?.hostName ?? rootId;
+      const outcome = matchingOutcome(record, result.record);
+      if (!outcome) throw new Error(tr('Request is unavailable'));
+      remove();
       refreshHostInbox(rootId);
-      await Promise.all([loadInteractions(), loadObserve(), refreshHostSessions(rootId, hostName)]);
-      return result.record;
+      void loadInteractions();
+      void loadObserve();
+      void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
+      if (!active()) return null;
+      const accepted = approvalOutcome(outcome);
+      hapticNotification(accepted === false ? 'warning' : 'success');
+      return accepted;
     } catch (cause) {
-      hapticNotification('error');
-      showToast(cause instanceof Error ? cause.message : String(cause));
+      if (isCurrent(generation)) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        interactions.update((queue) => ({ ...queue, sync: 'loading' }));
+        if (active()) {
+          hapticNotification('error');
+          showToast(message);
+        }
+        void loadInteractions();
+      }
       return null;
     } finally {
-      if (!disposed) {
-        busyInteractionIds.update((prev) => {
-          const next = { ...prev };
-          delete next[requestId];
-          return next;
-        });
-      }
+      if (!disposed && responding() === record)
+        interactions.update((queue) => ({ ...queue, responding: null }));
     }
   };
 
-  const applyWatchItem = (page: AgentDeliveryPage, generation: number) => {
+  const applyWatchItem = (page: AgentDeliveryPage, generation: number, historyThrough: number) => {
     if (page.kind === 'preview') {
       livePreview.set(accumulator.applyPreviewPage(page.page));
       if (page.page.kind === 'empty') void loadHistory();
@@ -2650,37 +2981,44 @@ export function createConversationController(
       let needsHistory = false;
       let needsObserve = false;
       let needsCatalog = false;
-      for (const ev of page.events ?? []) {
-        const fact = ev.fact;
-        if (fact.kind === 'step_ended') needsObserve = true;
-        if (fact.kind === 'delta') {
-          livePreview.set(accumulator.applyDelta(ev.runId, fact.text));
-        } else if (
-          fact.kind === 'part_committed' ||
-          fact.kind === 'transcript_changed' ||
-          fact.kind === 'tool_settled' ||
-          fact.kind === 'executor_tool_result' ||
+      const obs = observation();
+      const observedThrough = obs?.through ?? 0;
+      for (const ev of page.events) {
+        accumulator.event(ev, obs);
+        const { fact, sequence } = ev;
+        if (
+          sequence > historyThrough &&
           [
+            'part_committed',
+            'transcript_changed',
+            'tool_settled',
+            'executor_tool_result',
             'step_ended',
             'executor_text_changed',
             'executor_tool_start',
             'tool_dispatched',
+            'ended',
           ].includes(fact.kind)
         ) {
           needsHistory = true;
-        } else if (['opened', 'executor_started'].includes(fact.kind)) {
+          if (!obs?.run && sequence > observedThrough) needsObserve = true;
+        }
+        if (sequence <= observedThrough) continue;
+        if (
+          fact.kind === 'step_ended' ||
+          fact.kind === 'transport_fallback' ||
+          fact.kind === 'stop_requested'
+        )
+          needsObserve = true;
+        if (fact.kind === 'opened' || fact.kind === 'executor_started' || fact.kind === 'ended') {
+          if (fact.kind === 'ended') completedEventTurn.set(fact.failed ? null : ev.turnId);
           needsObserve = true;
           needsCatalog = true;
-        } else if (fact.kind === 'ended') {
-          completedEventTurn.set(fact.failed ? null : ev.turnId);
-          needsHistory = true;
-          needsObserve = true;
-          needsCatalog = true;
-          livePreview.set(accumulator.beginHandoff());
         }
       }
+      livePreview.set(accumulator.publish());
       if (needsHistory) void loadHistory();
-      if (needsObserve || (!observation()?.run && needsHistory)) {
+      if (needsObserve) {
         watchObserveTip.set({ generation, through: page.through });
         void loadObserve();
       }
@@ -2694,15 +3032,14 @@ export function createConversationController(
   effect(() => {
     if (!enabled) return;
     const conn = activeHostInfo(rootId);
-    if (!conn) {
-      stopWatch();
-      activeGeneration = -1;
-      return;
-    }
-    const gen = conn.generation;
+    const gen = conn?.generation ?? -1;
     if (gen === activeGeneration) return;
     stopWatch();
     activeGeneration = gen;
+    interactionRead++;
+    interactions.update(reconnectInteractions);
+    if (!conn) return;
+    accumulator.reconnect();
     void refreshAll().then(() => {
       if (!disposed && activeHostInfo(rootId)?.generation === gen) {
         startWatch(gen);
@@ -2756,7 +3093,8 @@ export function createConversationController(
 
   cleanup(() => {
     disposed = true;
-    stopWatch();
+    stopSubscription?.leave();
+    stopSubscription = undefined;
   });
 
   const forking = signal(false);
@@ -2871,10 +3209,24 @@ export function createConversationController(
     selectingModel,
     chunks: visibleChunks,
     roomMessages: visibleRoomMessages,
+    roomParticipants: () => roomWindow()?.page.participants ?? roomParticipants(),
+    roomState,
+    roomBusy,
+    roomError,
+    changeRoom,
+    replyTo,
+    roomWindow: () => roomWindow(),
+    setRoomWindow,
+    cancelRoomJump,
+    jumping,
+    beginRoomVisit,
+    openRoomWindow,
+    leaveRoomWindow,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
+    isBot,
     nonBotSession,
     isRoom,
-    hasMoreBefore: () => earlierHistory() !== null,
+    hasMoreBefore: () => visibleEarlier() !== null,
     loading,
     loadingEarlier,
     earlierFailed,
@@ -2886,17 +3238,21 @@ export function createConversationController(
     queue,
     queuedMessages,
     steeringMessages,
-    optimisticSends,
     pendingSends,
     editPendingSend,
     retryPendingSend,
+    checkPendingSend,
+    checkingSend,
     dismissPendingSend,
     queueBusy,
     queueError,
     clearQueueError,
     pendingInteractions,
     models,
-    busyInteractionIds,
+    responding,
+    interactionError,
+    interactionsReady: () => interactionSync() === 'ready',
+    loadInteractions,
     livePreview,
     refreshAll: () => {
       stopSubscription?.retry();
@@ -2917,6 +3273,16 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
+    moveQueuedMessage: (request: QueueMove) => {
+      if (disposed || queueBusy()) return;
+      const edit = order().move(request);
+      if (edit) void changeQueue(edit, request.revision);
+      else {
+        const generation = activeHostInfo(rootId)?.generation;
+        if (generation !== undefined) reportQueueError(generation, queueChanged());
+      }
+    },
     promoteQueuedMessage: (messageId: string) => changeQueue({ kind: 'promote', messageId }),
     updateQueuedMessage: (messageId: string, revision: number, message: string) =>
       changeQueue({ kind: 'update', messageId, message }, revision),

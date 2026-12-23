@@ -16,8 +16,8 @@ use nsh_platform_macos as platform;
 use platform::{
     objc2::{MainThreadMarker, MainThreadOnly, sel},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSMenu, NSView, NSWindow,
-        NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEventModifierFlags, NSMenu, NSView,
+        NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -95,6 +95,27 @@ fn title_of(menu: &NSMenu, action: platform::objc2::runtime::Sel) -> Option<Stri
     })
 }
 
+/// The key equivalent and its modifiers of the item of `menu`'s submenus
+/// whose action is `action`.
+fn key_of(
+    menu: &NSMenu,
+    action: platform::objc2::runtime::Sel,
+) -> Option<(String, NSEventModifierFlags)> {
+    menu.itemArray().iter().find_map(|item| {
+        if item.action() == Some(action) {
+            return Some((
+                item.keyEquivalent().to_string(),
+                item.keyEquivalentModifierMask(),
+            ));
+        }
+        item.submenu().and_then(|sub| key_of(&sub, action))
+    })
+}
+
+fn command() -> NSEventModifierFlags {
+    NSEventModifierFlags::Command
+}
+
 fn titles(mtm: MainThreadMarker) -> (Option<String>, Option<String>) {
     let Some(menu) = NSApplication::sharedApplication(mtm).mainMenu() else {
         return (None, None);
@@ -142,6 +163,23 @@ pub(super) fn run() {
     until("the app's menu", || {
         titles(mtm) == (Some("Copy".into()), Some("Paste".into()))
     });
+    // The items NSH adds (the app menu's Quit, the Window menu) list and
+    // answer their standard keys, as the app's own role items do (#6446).
+    let menu = app.mainMenu().expect("the app's menu bar");
+    assert_eq!(key_of(&menu, sel!(copy:)), Some(("c".into(), command())));
+    assert_eq!(key_of(&menu, sel!(paste:)), Some(("v".into(), command())));
+    assert_eq!(
+        key_of(&menu, sel!(terminate:)),
+        Some(("q".into(), command()))
+    );
+    assert_eq!(
+        key_of(&menu, sel!(performClose:)),
+        Some(("w".into(), command()))
+    );
+    assert_eq!(
+        key_of(&menu, sel!(performMiniaturize:)),
+        Some(("m".into(), command()))
+    );
     // The app menu holds the Services menu AppKit fills, as every AppKit
     // app's does.
     let services = app.servicesMenu().expect("the app's Services menu");

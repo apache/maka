@@ -1457,6 +1457,44 @@ fn log_of(batch: &MountBatch) -> Option<String> {
     texts(batch).into_iter().find(|t| t.starts_with("log "))
 }
 
+const DIALOG_ZOOM_OWNERSHIP: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Dialog } from "nsh/base";
+const nativeZoom = signal<boolean | undefined>();
+const failed = signal(false);
+mount(() => (
+  <Dialog onOpen={(event) => nativeZoom.set(event?.iosZoomTransition === true)}>
+    <Text>{nativeZoom() === undefined ? "pending" : nativeZoom() ? "native" : "fallback"}</Text>
+    <Text onPress={() => failed.set(true)}>{failed() ? "failed" : "ready"}</Text>
+  </Dialog>
+));
+"#;
+
+#[test]
+fn dialog_show_reports_the_installed_zoom_for_the_presentation() {
+    let (engine, rx) = start_app(DIALOG_ZOOM_OWNERSHIP);
+    let control = engine.control();
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let modal = modal_of(&first).expect("a dialog");
+    let ready = text_id(&first, "ready").unwrap();
+    let shown = |zoom| {
+        EventPayload::Map(vec![(
+            "iosZoomTransition",
+            nsh_core::PayloadValue::Bool(zoom),
+        )])
+    };
+    control.dispatch_event(modal, EventKind::Show, EventPayload::None);
+    next(&rx, |b| texts(b).iter().any(|t| t == "fallback"));
+    control.dispatch_event(modal, EventKind::Show, shown(true));
+    next(&rx, |b| texts(b).iter().any(|t| t == "native"));
+    control.dispatch_event(ready, EventKind::Press, EventPayload::None);
+    let failed = next(&rx, |b| texts(b).iter().any(|t| t == "failed"));
+    assert!(!texts(&failed).iter().any(|t| t == "fallback"));
+    control.dispatch_event(modal, EventKind::Show, shown(false));
+    next(&rx, |b| texts(b).iter().any(|t| t == "fallback"));
+}
+
 /// A dialog reports the user's attempts (`onCancel`) and, when its
 /// `closeOn*` flag let it close natively, `onOpenChange(false, reason)`.
 #[test]
@@ -1801,6 +1839,62 @@ fn pages_keep_or_pop_by_their_flags() {
     );
 }
 
+/// Native stacks choose a pop's animation from the page going away.
+/// A change in the same press must reach them before that page leaves.
+#[test]
+fn a_pop_uses_the_animation_set_in_the_same_turn() {
+    let (engine, rx) = start_app(
+        r#"import { effect, mount, signal, Text } from "nsh";
+import { NavPage, NavStack, createNavStack } from "nsh/base";
+
+const nav = createNavStack(["home", "detail"]);
+const animation = signal<"slide" | "fade">("slide");
+const status = signal("home");
+let observed = "";
+effect(() => { observed = status(); });
+
+function back() {
+  status.set("pending");
+  animation.set("fade");
+  nav.pop();
+  status.set(observed === "pending" ? "early" : "batched");
+}
+
+mount(() => (
+  <NavStack state={nav} style={{ flex: 1 }}>
+    {(route) => (
+      <NavPage title={route} animation={nav.routes().includes(route) ? animation() : "none"}>
+        <Text onPress={back}>{route === "home" ? status() : route}</Text>
+      </NavPage>
+    )}
+  </NavStack>
+));
+"#,
+    );
+    let first = next(&rx, |b| text_id(b, "detail").is_some());
+    let (detail, _) = titles(&first)
+        .into_iter()
+        .find(|(_, title)| title == "detail")
+        .unwrap();
+    engine.control().dispatch_event(
+        text_id(&first, "detail").unwrap(),
+        EventKind::Press,
+        EventPayload::None,
+    );
+    let leaves = |item: &MountItem| matches!(item, MountItem::Remove { id } | MountItem::Delete { id } if *id == detail);
+    let batch = next(&rx, |b| b.items.iter().any(leaves));
+    assert!(text_id(&batch, "batched").is_some(), "{:?}", texts(&batch));
+    let leaving = batch.items.iter().position(leaves).unwrap();
+    assert!(
+        batch.items[..leaving].iter().any(|item| {
+            matches!(item, MountItem::ScreenConfig { id, config }
+                if *id == detail && config.animation == nsh_core::ScreenAnimation::Fade)
+        }),
+        "page {detail}: {:?}",
+        batch.items
+    );
+}
+
 const PAGE_HEADER_ITEMS: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 
@@ -1826,7 +1920,9 @@ mount(() => (
               },
               {
                 key: "more",
+                transitionId: "overflow",
                 symbol: "ellipsis.circle",
+                badge: "",
                 menu: [
                   {
                     label: suspended() ? "Reinstate" : "Suspend",
@@ -1845,7 +1941,12 @@ mount(() => (
                   },
                 ],
               },
-              { key: "add", systemItem: "add", onPress: () => log.update((l) => [...l, "press add"]) },
+              {
+                key: "add",
+                systemItem: "add",
+                badge: "99+",
+                onPress: () => log.update((l) => [...l, "press add"]),
+              },
             ],
           }}
         >
@@ -1861,7 +1962,7 @@ mount(() => (
 /// Trailing `ios.headerRightItems` reach the platform in the screen's
 /// config; presses and menu selections report the root's `Menu` event
 /// with the items' ids. Re-binding (same keys) assigns new ids; stale
-/// ones no longer run.
+/// press ids no longer run.
 #[test]
 fn pages_report_trailing_header_item_presses_and_menu_selections() {
     let (engine, rx) = start_app(PAGE_HEADER_ITEMS);
@@ -1888,6 +1989,15 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         config.right_items[1].content,
         nsh_core::HeaderItemContent::Symbol("ellipsis.circle".into())
     );
+    assert_eq!(
+        config.right_items[1].transition_id.as_deref(),
+        Some("overflow")
+    );
+    assert_eq!(config.right_items[1].key.as_deref(), Some("more"));
+    // No badge; `""`, a dot; a text, shown as given.
+    assert_eq!(config.right_items[0].badge, None);
+    assert_eq!(config.right_items[1].badge.as_deref(), Some(""));
+    assert_eq!(config.right_items[2].badge.as_deref(), Some("99+"));
     let menu = config.right_items[1].menu.as_ref().expect("more menu");
     assert_eq!(menu.len(), 2);
     let suspend_id = match &menu[0] {
@@ -1944,7 +2054,7 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
     };
     assert_ne!(new_edit_id, edit_id);
     assert_ne!(reinstate_id, suspend_id);
-    // Stale ids from the previous binding do nothing.
+    // The previous press target is stale even while its menu is retained.
     control.dispatch_event(
         nsh_core::ROOT_ID,
         EventKind::Menu,
@@ -1980,6 +2090,59 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         "{:?}",
         texts(&batch)
     );
+}
+
+#[test]
+fn presented_header_menu_survives_rebindings_only_through_delivery() {
+    let (engine, rx) = start_app(
+        r##"import { mount, signal, Text, View } from "nsh";
+import { NavPage, NavStack, createNavStack } from "nsh/base";
+const nav = createNavStack(["home"]);
+const log = signal("log ");
+const revision = signal(0);
+const items = (n: number) => [
+  { symbol: "plus", onPress: () => revision.set(n + 1) },
+  { symbol: "folder", menu: [{ label: String(n), onSelect: () => log.update(s => s + n) }] },
+];
+mount(() => <View style={{ flex: 1 }}>
+  <Text>{log()}</Text>
+  <NavStack state={nav} style={{ flex: 1 }}>
+    {() => <NavPage title="page" ios={{ headerLeftItems: items(revision()) }}><Text>page</Text></NavPage>}
+  </NavStack>
+</View>);
+"##,
+    );
+    let control = engine.control();
+    let header = || {
+        let batch = next(&rx, |b| {
+            b.items.iter().any(|i| matches!(i, MountItem::ScreenConfig { config, .. } if !config.left_items.is_empty()))
+        });
+        let items = batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } if !config.left_items.is_empty() => {
+                    Some(&config.left_items)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let nsh_core::desktop::MenuItem::Action(action) = &items[1].menu.as_ref().unwrap()[0]
+        else {
+            panic!("expected action")
+        };
+        (items[0].press_id, action.id, items[1].menu_lifetime.clone())
+    };
+    let (press, original, presented) = header();
+    control.dispatch_header_action(press, None);
+    control.dispatch_header_action(header().0, None);
+    let (_, current, live) = header();
+    control.dispatch_header_action(original, presented);
+    next(&rx, |b| log_of(b).as_deref() == Some("log 0"));
+    control.dispatch_header_action(original, None);
+    control.dispatch_header_action(current, live);
+    next(&rx, |b| log_of(b).as_deref() == Some("log 02"));
 }
 
 const SELECTION_MENU: &str = r##"import { mount, signal, Text, View } from "nsh";
@@ -2331,6 +2494,49 @@ fn set_routes_keeps_the_pages_of_routes_of_every_kind() {
         last.map(String::as_str),
         Some("made a a 1 page NaN b 1 NaN"),
         "{all:?}"
+    );
+}
+
+const HEADER_ITEM_BADGES: &str = r#"
+import { mount, Text } from "nsh";
+import { NavPage } from "nsh/base";
+
+function attempt(badge: unknown) {
+  try {
+    <NavPage title="page" ios={{ headerRightItems: [{ symbol: "bell", badge: badge as never }] }} />;
+    return "rendered";
+  } catch (e) {
+    const error = e as Error;
+    return `${error.name}(${error.message})`;
+  }
+}
+const results = [
+  `text:${attempt("3")}`,
+  `dot:${attempt("")}`,
+  `none:${attempt(undefined)}`,
+  `number:${attempt(3)}`,
+  `object:${attempt({ count: 3 })}`,
+];
+mount(() => <Text>{results.join(" ")}</Text>);
+"#;
+
+/// A header item's `badge` is a string; any other value (a number, an
+/// object) throws a `TypeError` naming the prop.
+#[test]
+fn header_item_badges_other_than_strings_throw() {
+    let (_engine, rx) = start_app(HEADER_ITEM_BADGES);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let wrong = "TypeError(nsh: ios.headerRightItems: a header item's badge is a string \
+                 (`\"\"`: a dot))";
+    assert_eq!(
+        texts(&first),
+        [format!(
+            "text:rendered dot:rendered none:rendered number:{wrong} object:{wrong}"
+        )],
+        "{:?}",
+        texts(&first)
     );
 }
 

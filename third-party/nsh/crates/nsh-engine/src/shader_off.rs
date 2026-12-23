@@ -123,6 +123,11 @@ impl ShaderView {
     /// Does nothing: a transition ends at once.
     pub fn start_transition(&mut self, _duration: Duration, _now: Instant) {}
 
+    /// `false`: no transition runs to turn around.
+    pub fn reverse_transition(&mut self, _now: Instant) -> bool {
+        false
+    }
+
     /// Does nothing: a transition ends at once.
     pub fn start_transition_backwards(&mut self, _duration: Duration, _now: Instant) {}
 
@@ -174,9 +179,7 @@ impl ShaderView {
     pub fn set_slot(&mut self, _slot: u16, _value: AnimationValue) {}
 
     /// Does nothing.
-    pub fn set_size(&mut self, _size: Size<Points>, _scale: f32) -> SizeChange {
-        SizeChange::Unchanged
-    }
+    pub fn set_size(&mut self, _size: Size<Points>, _scale: f32) {}
 
     /// Does nothing.
     #[doc(hidden)]

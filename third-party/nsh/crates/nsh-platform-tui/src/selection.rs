@@ -36,6 +36,7 @@ pub(crate) struct Scene<'a> {
 pub(crate) struct Selection {
     root: Option<NodeId>,
     model: SelectionModel,
+    occluders: Vec<Rect>,
     dragging: bool,
     taking: bool,
     start: Point<Points>,
@@ -198,7 +199,7 @@ impl Selection {
         self.root.is_some()
     }
 
-    /// Whether the active selection area currently holds a non-empty range.
+    /// Whether the active page selection covers a non-empty text range.
     pub(crate) fn has_selection(&self) -> bool {
         self.root.is_some() && !self.model.is_empty()
     }
@@ -245,6 +246,7 @@ impl Selection {
         *self = Self {
             reported: self.reported.take(),
             kept: std::mem::take(&mut self.kept),
+            occluders: std::mem::take(&mut self.occluders),
             ..Self::default()
         };
     }
@@ -607,26 +609,51 @@ impl Selection {
             self.model.drag(&texts, self.point);
         }
         for (i, range) in self.model.ranges(&texts) {
-            let origin = texts.frame(i).origin;
             let geometry = texts.geometry[i];
-            for (bounds, glyph) in &texts.layout(i).glyphs {
-                if glyph.start >= range.end || glyph.end <= range.start {
+            let visible = geometry.visible.intersection(buffer.area);
+            if visible.is_empty() {
+                continue;
+            }
+            self.occluders.clear();
+            let mut hit_area = None;
+            for hit in hits.iter().rev() {
+                if !hit.area.intersects(visible) {
                     continue;
+                }
+                if hit.node == geometry.id {
+                    hit_area = Some(hit.area);
+                    break;
+                }
+                if hit.area.intersection(visible) == visible {
+                    break;
+                }
+                self.occluders.push(hit.area);
+            }
+            let Some(hit_area) = hit_area else {
+                continue;
+            };
+            let visible = visible.intersection(hit_area);
+            if visible.is_empty() {
+                continue;
+            }
+
+            let origin = texts.frame(i).origin;
+            let glyphs = &texts.layout(i).glyphs;
+            let start = glyphs.partition_point(|(_, glyph)| glyph.end <= range.start);
+            for (bounds, glyph) in &glyphs[start..] {
+                if glyph.start >= range.end {
+                    break;
                 }
                 let rect = CellBounds::new(
                     Bounds::new(origin + bounds.origin, bounds.size),
                     cells,
                     area,
                 )
-                .clipped(geometry.visible.intersection(buffer.area));
+                .clipped(visible);
                 for y in rect.y..rect.bottom() {
                     for x in rect.x..rect.right() {
-                        if hits
-                            .iter()
-                            .rev()
-                            .find(|hit| hit.area.contains(Position::new(x, y)))
-                            .is_some_and(|hit| hit.node == geometry.id)
-                        {
+                        let pos = Position::new(x, y);
+                        if !self.occluders.iter().any(|area| area.contains(pos)) {
                             buffer[(x, y)].set_style(
                                 ratatui_core::style::Style::default()
                                     .add_modifier(Modifier::REVERSED),

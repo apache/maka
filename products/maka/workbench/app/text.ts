@@ -70,17 +70,53 @@ export function createTransientText() {
   return text;
 }
 
+const UI_ERROR_BRAND = Symbol.for('maka.ui.UiError');
+const ACTION_PENDING_BRAND = Symbol.for('maka.ui.ActionPending');
+
+function hasBrand(value: unknown, brand: symbol): value is Record<PropertyKey, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<symbol, unknown>)[brand] === true
+  );
+}
+
 export class UiError extends Error {
+  readonly [UI_ERROR_BRAND] = true as const;
   readonly text: UiText;
   constructor(key: MessageKey, values?: UiTextValues) {
     const text = message(key, values);
     super(renderText(text));
     this.text = text;
   }
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== UiError) {
+      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
+    }
+    return (
+      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
+      (hasBrand(value, UI_ERROR_BRAND) &&
+        (typeof value.text === 'string' ||
+          (typeof value.text === 'object' &&
+            value.text !== null &&
+            typeof (value.text as { key?: unknown }).key === 'string')))
+    );
+  }
 }
 
 /** The original action is still being checked by its owner. */
-export class ActionPending extends Error {}
+export class ActionPending extends Error {
+  readonly [ACTION_PENDING_BRAND] = true as const;
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== ActionPending) {
+      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
+    }
+    return (
+      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
+      hasBrand(value, ACTION_PENDING_BRAND)
+    );
+  }
+}
 
 export function errorText(reason: unknown, fallback: MessageKey, values?: UiTextValues): UiText {
   if (reason instanceof ActionPending) return '';
@@ -94,6 +130,10 @@ export function errorText(reason: unknown, fallback: MessageKey, values?: UiText
       return '';
     case 'agent_reveal_missing':
       return message('This file no longer exists.');
+    case 'open_path_directory':
+      return message('Folders cannot be opened in the default app. Reveal this item instead.');
+    case 'open_path_unsupported':
+      return message('Only regular files can be opened in the default app.');
     case 'agent_files_private':
       return message('This conversation cannot read that path.');
     case 'files_hard_link':

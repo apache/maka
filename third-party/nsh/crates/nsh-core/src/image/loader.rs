@@ -10,7 +10,10 @@
 //! - **Dedup**: one read per source key in flight; later requests wait on it.
 //! - **Pools**: reads and downloads ([`DOWNLOADS`] at once, [`PER_HOST`] to
 //!   one host) apart from decodes ([`decoders`]), so a slow network never
-//!   holds a decode. Both take the highest [`Priority`] first; the read queue
+//!   holds a decode. The read threads start on the first read that is not
+//!   in memory, decode threads one at a time as decodes wait, so an app whose
+//!   images are all in memory runs no read thread. Both take the highest
+//!   [`Priority`] first; the read queue
 //!   is bounded ([`MAX_QUEUED`]), and a full one turns away its lowest
 //!   priority.
 //! - **Cancellation**: dropping a [`Ticket`] stops waiting; a load nobody
@@ -251,7 +254,7 @@ impl Context {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What the core's own loads on this thread (its engine's) go through.
     static CONTEXT: std::cell::RefCell<Context> = std::cell::RefCell::default();
 }
@@ -311,7 +314,7 @@ impl Location {
             Location::Data(uri) => uri.clone(),
             Location::Memory(uri, _) => uri.to_string(),
             // An engine's reader resolves for that engine's app alone.
-            Location::Asset(uri, read) => format!("{uri}#{:p}", Arc::as_ptr(read)),
+            Location::Asset(uri, read) => format!("{uri}#{}", reader_id(read)),
         }
     }
 
@@ -340,6 +343,31 @@ impl Location {
     }
 }
 
+/// A number that names `read` for as long as the process runs. Its address
+/// would name it only while it lives: the caches keyed by a source key (L3,
+/// the decoded images, the remembered failures) outlive an engine and its
+/// reader, and the next engine's reader may be allocated at the same address,
+/// whose `asset:/` URIs would then find the earlier app's bytes.
+fn reader_id(read: &ReadAsset) -> u64 {
+    type Weak = std::sync::Weak<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
+    /// The last id given, and the readers alive with theirs. A reader that
+    /// ended is forgotten, which frees what its weak reference kept: until
+    /// then no other reader can take its address.
+    static READERS: Mutex<(u64, Vec<(Weak, u64)>)> = Mutex::new((0, Vec::new()));
+    let mut readers = lock(&READERS);
+    let (last, alive) = &mut *readers;
+    alive.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, id)) = alive
+        .iter()
+        .find(|(weak, _)| std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(read)))
+    {
+        return *id;
+    }
+    *last += 1;
+    alive.push((Arc::downgrade(read), *last));
+    *last
+}
+
 /// Resolves `uri`: `asset:/…` against `base`, `http(s)://`, `file://`, an
 /// absolute path, `data:`.
 pub fn resolve(uri: &str, base: Option<&AssetBase>) -> Option<Location> {
@@ -350,7 +378,10 @@ pub fn resolve(uri: &str, base: Option<&AssetBase>) -> Option<Location> {
                 let sep = if base.ends_with('/') { "" } else { "/" };
                 Some(Location::Url(format!("{base}{sep}{path}")))
             }
-            dirs => dirs.file(path).map(Location::File),
+            // A file has no query or fragment: those a URL may carry (`?v=…`
+            // telling versions apart) name the same file, as they do over
+            // HTTP.
+            dirs => dirs.file(file_path(path)).map(Location::File),
         };
     }
     if uri.starts_with("http://") || uri.starts_with("https://") {
@@ -364,6 +395,12 @@ pub fn resolve(uri: &str, base: Option<&AssetBase>) -> Option<Location> {
     }
     let path = std::path::Path::new(uri);
     path.is_absolute().then(|| Location::File(path.into()))
+}
+
+/// The path of an `asset:/` URI's file: the URI's path up to its query or
+/// fragment.
+fn file_path(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or(path)
 }
 
 pub use super::density;
@@ -448,11 +485,11 @@ impl Drop for Ticket {
 pub struct Loader {
     reads: Mutex<Reads>,
     ready: Condvar,
-    decodes: Mutex<BTreeMap<(Priority, Reverse<u64>), Decode>>,
+    decodes: Mutex<Decodes>,
     decode_ready: Condvar,
     encoded: Mutex<Encoded>,
     failures: Mutex<HashMap<String, (Instant, String)>>,
-    started: OnceLock<()>,
+    reads_started: OnceLock<()>,
     seq: AtomicU64,
 }
 
@@ -471,7 +508,7 @@ impl Default for Loader {
             decode_ready: Condvar::new(),
             encoded: Mutex::new(Encoded::new(ENCODED_BYTES)),
             failures: Mutex::default(),
-            started: OnceLock::new(),
+            reads_started: OnceLock::new(),
             seq: AtomicU64::new(0),
         }
     }
@@ -525,14 +562,24 @@ impl ReadJob {
 /// A decode waiting for a thread.
 type Decode = Box<dyn FnOnce() + Send>;
 
+/// The decodes waiting and the threads that run them: a thread starts only
+/// when the waiting outnumber the idle threads, up to [`decoders`].
+#[derive(Default)]
+struct Decodes {
+    queue: BTreeMap<(Priority, Reverse<u64>), Decode>,
+    /// Decode threads started (they stay).
+    threads: usize,
+    /// Of them, those not running a decode.
+    idle: usize,
+}
+
 impl Loader {
-    fn start(&'static self) {
-        self.started.get_or_init(|| {
+    /// Starts the read threads, on the first read that is not in memory:
+    /// an app whose images are all in memory never has them.
+    fn start_reads(&'static self) {
+        self.reads_started.get_or_init(|| {
             for i in 0..DOWNLOADS {
-                spawn_thread(format!("nsh-image-io-{i}"), move || self.read_loop());
-            }
-            for i in 0..decoders() {
-                spawn_thread(format!("nsh-image-decode-{i}"), move || self.decode_loop());
+                let _ = spawn_thread(format!("nsh-image-io-{i}"), move || self.read_loop());
             }
         });
     }
@@ -561,7 +608,7 @@ impl Loader {
             done(Err(error));
             return Ticket::done();
         }
-        self.start();
+        self.start_reads();
         let mut reads = lock(&self.reads);
         // A read of the key may have ended since: it kept its bytes (or its
         // failure) before it left the jobs.
@@ -767,13 +814,33 @@ impl Loader {
         priority: Priority,
         job: impl FnOnce() + Send + 'static,
     ) -> Ticket {
-        self.start();
         let key = (priority, Reverse(self.seq.fetch_add(1, Ordering::Relaxed)));
-        lock(&self.decodes).insert(key, Box::new(job));
-        self.decode_ready.notify_one();
+        let spawn = {
+            let mut decodes = lock(&self.decodes);
+            decodes.queue.insert(key, Box::new(job));
+            let spawn = decodes.queue.len() > decodes.idle && decodes.threads < decoders();
+            if spawn {
+                decodes.threads += 1;
+                decodes.idle += 1;
+            }
+            spawn.then_some(decodes.threads - 1)
+        };
+        match spawn {
+            Some(i) => {
+                if !spawn_thread(format!("nsh-image-decode-{i}"), move || self.decode_loop()) {
+                    // Not counted: a later decode tries again.
+                    let mut decodes = lock(&self.decodes);
+                    decodes.threads -= 1;
+                    decodes.idle -= 1;
+                    drop(decodes);
+                    self.decode_ready.notify_one();
+                }
+            }
+            None => self.decode_ready.notify_one(),
+        }
         Ticket::new(
             move || {
-                let job = lock(&self.decodes).remove(&key);
+                let job = lock(&self.decodes).queue.remove(&key);
                 // Captured values may drop other tickets; never drop them under
                 // the queue lock. A job already taken by a worker runs to its end.
                 drop(job);
@@ -785,20 +852,24 @@ impl Loader {
     fn decode_loop(&'static self) {
         loop {
             let job = {
-                let mut queue = lock(&self.decodes);
+                let mut decodes = lock(&self.decodes);
                 loop {
-                    match queue.pop_last() {
-                        Some((_, job)) => break job,
+                    match decodes.queue.pop_last() {
+                        Some((_, job)) => {
+                            decodes.idle -= 1;
+                            break job;
+                        }
                         None => {
-                            queue = self
+                            decodes = self
                                 .decode_ready
-                                .wait(queue)
+                                .wait(decodes)
                                 .unwrap_or_else(|e| e.into_inner());
                         }
                     }
                 }
             };
             job();
+            lock(&self.decodes).idle += 1;
         }
     }
 
@@ -861,9 +932,14 @@ fn next_read(reads: &Reads) -> Option<String> {
         .map(|(k, _)| k.clone())
 }
 
-fn spawn_thread(name: String, f: impl FnOnce() + Send + 'static) {
-    if let Err(e) = std::thread::Builder::new().name(name).spawn(f) {
-        log::error!("cannot start an image loader thread: {e}");
+/// Whether the thread started.
+fn spawn_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool {
+    match std::thread::Builder::new().name(name).spawn(f) {
+        Ok(_) => true,
+        Err(e) => {
+            log::error!("cannot start an image loader thread: {e}");
+            false
+        }
     }
 }
 
@@ -909,10 +985,10 @@ pub fn read_now(location: &Location, context: &Context) -> Result<ImageData, Str
     read(location, context, &AtomicBool::new(false), &mut |_, _| {})
 }
 
-/// Reads the file at `path`: for an app with `fs.read` roots, through the
+/// Reads up to [`MAX_BYTES`] from the file at `path`: for an app with `fs.read` roots, through the
 /// root that holds it, so a link made after the check is not followed out
 /// of it ([`crate::access::MediaFiles::open`]).
-fn read_file(
+pub fn read_file(
     path: &std::path::Path,
     files: &crate::access::MediaFiles,
 ) -> Result<ImageData, String> {
@@ -922,6 +998,11 @@ fn read_file(
         None => std::fs::File::open(path),
     }
     .map_err(|e| e.to_string())?;
+    // Avoid allocating up to the limit for a known oversized file. The
+    // bounded read still covers growing files and streams of unknown size.
+    if file.metadata().is_ok_and(|info| info.len() > MAX_BYTES) {
+        return Err(format!("larger than {MAX_BYTES} bytes"));
+    }
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)

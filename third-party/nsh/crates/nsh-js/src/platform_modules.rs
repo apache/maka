@@ -2,7 +2,7 @@
 //! (`isAvailable`, `BackHandler.on("press" | "progress", …)` over the
 //! registry's module),
 //! `nsh/ios` (`isAvailable`, `InputAccessoryView`), `nsh/mobile`
-//! (`isAvailable`, with the registry's `TabBar`), `nsh`'s `WebView` and
+//! (`isAvailable`, `hasLiquidGlass`, `TabBar` and `TabView`), `nsh`'s `WebView` and
 //! `Video` (their host elements as components, which the compiler makes
 //! in place for their tags), `nsh/native` (`nativeComponent`: the
 //! JS face of components the embedding app registers natively;
@@ -39,8 +39,6 @@ pub(crate) struct PlatformModules {
     /// `BackHandler.on("progress", …)` listeners, in order (id, owned
     /// function).
     back_progress: RefCell<Vec<(u32, JsValue)>>,
-    /// `host.on` listeners, in order (id, event, owned function).
-    host_listeners: RefCell<Vec<(u32, String, JsValue)>>,
     next: std::cell::Cell<u32>,
 }
 
@@ -55,10 +53,6 @@ impl PlatformModules {
             .collect::<Vec<_>>();
         for (_, f) in back.into_iter().chain(progress) {
             // SAFETY: owned values; no JS runs from here on.
-            unsafe { qjs::JS_FreeValue(raw, f) };
-        }
-        for (_, _, f) in self.host_listeners.borrow_mut().drain(..) {
-            // SAFETY: as above.
             unsafe { qjs::JS_FreeValue(raw, f) };
         }
     }
@@ -387,15 +381,9 @@ fn host_module(ctx: *mut JsContext) -> JsValue {
     let host = crate::components::runtime_module(ctx, "nsh", "host")
         // SAFETY: a new object when the runtime has none.
         .unwrap_or_else(|| unsafe { qjs::JS_NewObject(ctx) });
-    let natives: [(&CStr, reactive::Native, c_int); 2] = [
-        (c"available", host_available, 0),
-        (c"on", add_host_listener, 2),
-    ];
-    for (name, f, length) in natives {
-        let func = reactive::new_function(ctx, name, f, length);
-        // SAFETY: the object takes the function.
-        unsafe { qjs::JS_SetPropertyStr(ctx, host, name.as_ptr(), func) };
-    }
+    let available = reactive::new_function(ctx, c"available", host_available, 0);
+    // SAFETY: the object takes the function.
+    unsafe { qjs::JS_SetPropertyStr(ctx, host, c"available".as_ptr(), available) };
     crate::host_channel::extend(ctx, host)
 }
 
@@ -410,151 +398,6 @@ unsafe extern "C" fn host_available(
     boolean(crate::env::current(ctx).host || crate::host_channel::available(ctx))
 }
 
-/// `host.on(event, listener)`: a function that stops listening (the
-/// SDK's `on` over it ties both to the owner, `host_channel::extend`).
-unsafe extern "C" fn add_host_listener(
-    ctx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    let Some(event) = dom::string_arg(ctx, arg(argc, argv, 0)) else {
-        // SAFETY: throws on a live context.
-        return unsafe { qjs::JS_ThrowTypeError(ctx, c"host.on: an event name".as_ptr()) };
-    };
-    let f = arg(argc, argv, 1);
-    // SAFETY: an inline check.
-    if !unsafe { qjs::JS_IsFunction(ctx, f) } {
-        return unsafe { qjs::JS_ThrowTypeError(ctx, c"host.on: a function".as_ptr()) };
-    }
-    let m = modules(ctx);
-    let id = m.next.get() + 1;
-    m.next.set(id);
-    // SAFETY: a dup the listeners own.
-    let first = {
-        let mut host = m.host_listeners.borrow_mut();
-        host.push((id, event, unsafe { qjs::JS_DupValue(ctx, f) }));
-        host.len() == 1
-    };
-    if first {
-        let on = reactive::new_function(ctx, c"onHost", on_host_event, 1);
-        let r = dom::set_handler(ctx, 1, EventKind::Host, on);
-        // SAFETY: ours.
-        unsafe { qjs::JS_FreeValue(ctx, on) };
-        if let Err(e) = r {
-            return e;
-        }
-    }
-    native(
-        ctx,
-        remove_host_listener,
-        0,
-        &mut [qjs::JS_NewFloat64(id as f64)],
-    )
-}
-
-unsafe extern "C" fn remove_host_listener(
-    ctx: *mut JsContext,
-    _this: JsValue,
-    _argc: c_int,
-    _argv: *mut JsValue,
-    _magic: c_int,
-    data: *mut JsValue,
-) -> JsValue {
-    let mut id = 0f64;
-    // SAFETY: one data value, the listener's id.
-    unsafe { qjs::JS_ToFloat64(ctx, &mut id, *data) };
-    let (gone, empty) = {
-        let mut host = modules(ctx).host_listeners.borrow_mut();
-        let i = host.iter().position(|(i, ..)| *i == id as u32);
-        (i.map(|i| host.remove(i).2), host.is_empty())
-    };
-    if let Some(f) = gone {
-        // SAFETY: owned.
-        unsafe { qjs::JS_FreeValue(ctx, f) };
-        if empty {
-            let _ = dom::set_handler(ctx, 1, EventKind::Host, UNDEFINED);
-        }
-    }
-    UNDEFINED
-}
-
-/// The root's `Host` events of `type: "event"` (`{ event, payload }`; the
-/// core takes the replies): the listeners of `event`, in the order they
-/// were added, each with `payload`. A listener that throws leaves the next
-/// ones called; the first error is thrown once they all ran.
-unsafe extern "C" fn on_host_event(
-    ctx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    let e = arg(argc, argv, 0);
-    let string = |key: &std::ffi::CStr| {
-        // SAFETY: a read of the handler's argument; the result is freed.
-        unsafe {
-            let v = qjs::JS_GetPropertyStr(ctx, e, key.as_ptr());
-            let s = qjs::JS_IsString(v)
-                .then(|| dom::string_arg(ctx, v))
-                .flatten();
-            qjs::JS_FreeValue(ctx, v);
-            s
-        }
-    };
-    if string(c"type").as_deref() != Some("event") {
-        return UNDEFINED;
-    }
-    let event = string(c"event");
-    // SAFETY: an owned result, freed below.
-    let payload = unsafe { qjs::JS_GetPropertyStr(ctx, e, c"payload".as_ptr()) };
-    let listeners: Vec<JsValue> = match &event {
-        Some(event) => modules(ctx)
-            .host_listeners
-            .borrow()
-            .iter()
-            .filter(|(_, e, _)| e == event)
-            // SAFETY: dups for the calls.
-            .map(|&(_, _, f)| unsafe { qjs::JS_DupValue(ctx, f) })
-            .collect(),
-        None => Vec::new(),
-    };
-    let mut first = None;
-    let mut fatal = false;
-    for f in listeners {
-        if !fatal {
-            let mut args = [payload];
-            // SAFETY: a call of an owned function with a borrowed argument,
-            // then its result.
-            unsafe {
-                let r = qjs::JS_Call(ctx, f, UNDEFINED, 1, args.as_mut_ptr());
-                if qjs::JS_IsException(r) {
-                    let error = crate::web::js::take_exception(ctx);
-                    // An interrupt stops them all.
-                    if qjs::JS_IsUncatchableError(error.raw()) {
-                        first = Some(error);
-                        fatal = true;
-                    } else {
-                        first.get_or_insert(error);
-                    }
-                } else {
-                    qjs::JS_FreeValue(ctx, r);
-                }
-            }
-        }
-        // SAFETY: ours.
-        unsafe { qjs::JS_FreeValue(ctx, f) };
-    }
-    // SAFETY: ours.
-    unsafe { qjs::JS_FreeValue(ctx, payload) };
-    match first {
-        Some(error) => {
-            let _ = crate::web::js::throw(ctx, error);
-            qjs::JS_EXCEPTION
-        }
-        None => UNDEFINED,
-    }
-}
-
 /// The hand-written exports of `nsh/host` (with the registry's).
 pub(crate) const HOST_EXPORTS: &[Item] = &[(
     "host",
@@ -566,8 +409,13 @@ pub(crate) const HOST_EXPORTS: &[Item] = &[(
 )];
 
 /// The hand-written exports of `nsh/mobile` (with the registry's
-/// `TabBar`).
+/// `TabBar` and `TabView`).
 pub(crate) const MOBILE_EXPORTS: &[Item] = &[
+    (
+        "hasLiquidGlass",
+        Export::Value(|cx| boolean(crate::env::current(cx).liquid_glass)),
+        Ts::value("Whether UIKit provides native Liquid Glass.", "boolean"),
+    ),
     (
         "isAvailable",
         Export::Value(|cx| {
@@ -703,6 +551,153 @@ pub(crate) const VIDEO_TYPES: &str = r#"export interface VideoProps extends Omit
 }
 "#;
 
+pub(crate) const RTC_EXPORTS: &[Item] = &[(
+    "MediaSurface",
+    Export::Value(media_surface),
+    Ts::value(
+        "Displays a native video track under its children. Without a track the view is transparent.",
+        "(props: MediaSurfaceProps) => JSX.Element",
+    ),
+)];
+
+fn media_surface(cx: *mut JsContext) -> JsValue {
+    use crate::web::js::{V, string};
+
+    let Ok(name) = string(cx, nsh_core::gpu::MEDIA_SURFACE) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let spec = serde_json::json!({ "props": ["trackId", "fit", "mirror"] });
+    let Ok(spec) = V::checked(cx, crate::host::json_to_js(cx, &spec)) else {
+        return qjs::JS_EXCEPTION;
+    };
+    make_gpu_view(cx, name.raw(), spec.raw())
+}
+
+pub(crate) const RTC_TYPES: &str = r#"export interface MediaSurfaceProps extends ViewProps {
+  trackId: string;
+  /** Center crop to fill the view, or show the whole frame (default). */
+  fit?: "cover" | "contain";
+  /** Flip the video horizontally. */
+  mirror?: boolean;
+}
+"#;
+
+/// `nsh`'s `PluginSurface`: an isolated sub-surface running its own sandboxed QuickJS VM.
+pub(crate) const PLUGIN_SURFACE_EXPORTS: &[Item] = &[(
+    "PluginSurface",
+    Export::Value(|cx| dom::host_component(cx, "pluginsurface", false)),
+    Ts::value(
+        "An isolated sub-surface running untrusted JS source in its own sandboxed QuickJS VM; its `ref` has `postMessage(data)` and `postBinary(bytes)`.",
+        "(props: PluginSurfaceProps) => JSX.Element",
+    ),
+)];
+
+/// `PluginSurface`'s types.
+pub(crate) const PLUGIN_SURFACE_TYPES: &str = r#"export type { PluginSurfaceLimits, SpaceBridge };
+
+export interface PluginSurfaceProps extends Omit<ViewProps, "children" | "ref">, PluginSurfaceHostProps {
+  ref?: PluginSurfaceRef | ((node: PluginSurfaceRef) => void);
+  source: string;
+}
+"#;
+
+/// Built-in `<GpuCanvas>` component backed by `nsh/gpu-canvas` on `Tag::GpuView`.
+unsafe extern "C" fn render_gpu_canvas(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let props = arg(argc, argv, 0);
+    let node = match dom::create_element(cx, Tag::GpuView) {
+        Ok(node) => node,
+        Err(e) => return e,
+    };
+    // SAFETY: live QuickJS context and NUL-terminated static string.
+    let name = unsafe {
+        qjs::JS_NewStringLen(cx, c"nsh/gpu-canvas".as_ptr(), "nsh/gpu-canvas".len() as _)
+    };
+    let result = (|| -> Result<(), JsValue> {
+        dom::set_prop_value(cx, node, "component", name)?;
+        dom::spread_except(
+            cx,
+            node,
+            props,
+            &["commands", "animating", "onError", "onFrame", "children"],
+        )?;
+        let reader = dom::prop_reader(cx, props, "children");
+        let r = dom::insert_value_at(cx, node, reader, None);
+        // SAFETY: owned JSValue.
+        unsafe { qjs::JS_FreeValue(cx, reader) };
+        r?;
+        for (prop_name, wire) in [("commands", "$commands"), ("animating", "$animating")] {
+            let get = dom::prop_reader(cx, props, prop_name);
+            let r = dom::bind_prop_with(cx, node, wire, get);
+            // SAFETY: owned JSValue.
+            unsafe { qjs::JS_FreeValue(cx, get) };
+            r?;
+        }
+        let on = native(cx, native_event, 1, &mut [props]);
+        let r = dom::set_handler(
+            cx,
+            dom::node_id(cx, node).unwrap_or(0),
+            EventKind::NativeEvent,
+            on,
+        );
+        // SAFETY: owned JSValue.
+        unsafe { qjs::JS_FreeValue(cx, on) };
+        r?;
+        Ok(())
+    })();
+    // SAFETY: owned JSValue.
+    unsafe { qjs::JS_FreeValue(cx, name) };
+    match result {
+        Ok(()) => reactive::finish_value(cx, node),
+        Err(e) => {
+            // SAFETY: owned JSValue.
+            unsafe { qjs::JS_FreeValue(cx, node) };
+            e
+        }
+    }
+}
+
+/// `nsh`'s `GpuCanvas`: unrestricted custom WGSL / 2D / 3D wgpu surface.
+pub(crate) const GPU_CANVAS_EXPORTS: &[Item] = &[(
+    "GpuCanvas",
+    Export::Function(render_gpu_canvas, 1),
+    Ts::value(
+        "An unrestricted wgpu GPU surface running custom WGSL vertex, fragment, and compute pipelines with optional Depth32Float depth testing on NSH's dedicated render thread.",
+        "(props: GpuCanvasProps) => JSX.Element",
+    ),
+)];
+
+/// `GpuCanvas`'s types.
+pub(crate) const GPU_CANVAS_TYPES: &str = r#"/** Error emitted by a `<GpuCanvas>` validation or shader error scope. */
+export interface GpuCanvasErrorEvent {
+  command: string;
+  id?: string | null;
+  message: string;
+}
+
+/** Command batch submitted to a `<GpuCanvas>`. */
+export interface GpuCanvasCommandBatch {
+  seq?: number;
+  ops: readonly Record<string, unknown>[];
+}
+
+export interface GpuCanvasProps extends Omit<ViewProps, "ref"> {
+  ref?: ViewRef | ((node: ViewRef) => void);
+  /** Command batch or array of raw wgpu commands (createShaderModule, createBuffer, createRenderPipeline, createComputePipeline, createBindGroup, submitFrame, ...). */
+  commands?: GpuCanvasCommandBatch | readonly Record<string, unknown>[] | null;
+  /** Re-render on every display frame while true. */
+  animating?: boolean;
+  /** Invoked when a shader compilation, pipeline, or pass validation error is caught inside wgpu error scopes. */
+  onError?: (error: GpuCanvasErrorEvent) => void;
+  /** Invoked when the renderer emits a frame event. */
+  onFrame?: (info: Record<string, unknown>) => void;
+}
+"#;
+
 // --- nsh/native ---------------------------------------------------------------------------
 
 /// `nativeComponent(name, { props, events })`: the component of native
@@ -727,8 +722,11 @@ unsafe extern "C" fn gpu_view(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), qjs::JS_TRUE];
-    native(cx, render_native, 1, &mut data)
+    make_gpu_view(cx, arg(argc, argv, 0), arg(argc, argv, 1))
+}
+
+fn make_gpu_view(cx: *mut JsContext, name: JsValue, spec: JsValue) -> JsValue {
+    native(cx, render_native, 1, &mut [name, spec, qjs::JS_TRUE])
 }
 
 /// The strings of array `spec[key]`; `None` (an exception pending) when

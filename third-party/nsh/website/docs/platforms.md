@@ -17,7 +17,7 @@ On every platform, an app is used the same two ways: packaged as an installable 
 |---|---|---|---|---|
 | [iOS](./ios.md) | UIKit; CoreText | iOS 15.0+, devices and the simulator | `nsh run --target ios` | `.app` (simulator), signed `.ipa` |
 | [Android](./android.md) | Android views; `StaticLayout` | Android 8 (API 26)+, `arm64-v8a`, `armeabi-v7a` and `x86_64` | `nsh run --target android` | signed `.apk` |
-| [macOS](./macos.md) | AppKit and Core Animation; CoreText | macOS 14+ | `nsh run --target macos` | ad hoc signed `.app` |
+| [macOS](./macos.md) | AppKit and Core Animation; CoreText | macOS 14+ | `nsh run --target macos` | `.app` (signed with `--sign`) |
 | [Windows](./windows.md) | Win32 windows drawn with Direct2D; DirectWrite | Windows 10 1809+, Windows 11 | `nsh run` (the default on Windows) | a directory, a `.zip` and an installer |
 | [Linux](./linux.md) | GTK 4 widgets; Pango | GTK 4.14+ | `nsh run` (the default on Linux) | a directory and a `.tar.gz` |
 | [GPUI](./gpui.md) | GPUI; GPUI's text system | macOS, Windows, Linux (Vulkan) | in your GPUI app; TSX also with `nsh run --target gpui` | inside the GPUI app that embeds it |
@@ -164,7 +164,8 @@ A few calls have no desktop or browser counterpart yet. On those platforms the c
 | Pick a color from the screen | yes | no | no | no | yes |
 | Auth session (system sign-in sheet) | no | no | no | no | no |
 | Open the app's system settings | no | no | no | no | no |
-| Haptics, orientation lock, the edit menu | no | no | no | no | no |
+| Haptics | yes | no | no | no | no |
+| Orientation lock, the edit menu | no | no | no | no | no |
 
 The table covers desktops and the web; the mobile-only calls in its last three rows are for [iOS](./ios.md) and [Android](./android.md). Check `platform.os` (TSX) or `os()` (Rust) before offering a feature the platform lacks, for example hide a Share button on Linux.
 

@@ -1,8 +1,8 @@
 ---
 title: 列表
 description: 用 TSX 和 Rust 渲染长列表和无限列表：复用、行标识、多列、吸顶标题、倒置的聊天列表、横向列表、页面中的列表、加载更多、可见性，以及滚动到指定条目。
-order: 40
-group: ui
+order: 30
+group: interaction
 demo: guide-lists
 ---
 
@@ -182,7 +182,7 @@ list(move || lines.with(Vec::len), move |at| {
 
 ## 属性
 
-列表接受滚动视图中对列表有意义的所有滚动属性（`pagingEnabled`、`snapToInterval`、`snapToOffsets`、`snapToAlignment`、`decelerationRate`、`disableIntervalMomentum`、`bounces`、`scrollable`、`contentInset`、`scrollbarInset`、`contentOffset`、`keyboardShouldPersistTaps`、`keyboardDismissMode`、`scrollEventThrottle`、`onScroll`、`onScrollDragStart`、`onScrollDragEnd`、`onMomentumStart`、`onMomentumEnd`、`onScrollEnd`、`scrollValue`、`pullValue`；在 Rust 中是与滚动视图相同的方法），说明见[滚动](./scrolling.md)。列表保持 1 倍缩放。它自己的属性：
+列表接受滚动视图中对列表有意义的所有滚动属性（`pagingEnabled`、`snapToInterval`、`snapToOffsets`、`snapToAlignment`、`decelerationRate`、`disableIntervalMomentum`、`bounces`、`scrollable`、`contentInset`、`scrollbarInset`、`fadingEdgeLength`、`contentOffset`、`keyboardShouldPersistTaps`、`keyboardDismissMode`、`scrollEventThrottle`、`onScroll`、`onScrollDragStart`、`onScrollDragEnd`、`onMomentumStart`、`onMomentumEnd`、`onScrollEnd`、`scrollValue`、`pullValue`；在 Rust 中是与滚动视图相同的方法），说明见[滚动](./scrolling.md)。列表保持 1 倍缩放。它自己的属性：
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -206,6 +206,7 @@ list(move || lines.with(Vec::len), move |at| {
 | `initialScrollIndex` | `.initial_scroll_index(i)` | `number` | | 第一帧之前滚动到该条目。 |
 | `initialScrollAtEnd` | `.initial_scroll_at_end()` | `boolean` | `false` | 首帧前滚动到末尾并在行高测量时保持末尾位置。短内容从顶部排列；TSX 中优先于 `initialScrollIndex`；Rust 中最后调用的初始滚动方法生效。 |
 | `onLoadMore` | `.on_load_more(..)` | `() => void` | | 接近末尾（见下文）。 |
+| `onContentSizeChange` | `.on_content_size_change(..)` | `(e: { size: Size }) => void` | | 排版后的内容尺寸变化（点坐标，在可见行完成测量后触发，每次提交最多一次，无需发生滚动）。 |
 | `loadMoreThreshold` | `.load_more_threshold(..)` | `number` | `1` | 距离末尾多少个视口时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | 滚动后接近开头（见下文）。 |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(..)` | `number` | `1` | 距离开头多少个视口时触发 `onLoadMoreAtStart`。 |
@@ -527,7 +528,9 @@ list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 按阅读顺序排列（最早的在前）的列表也可以跟随末尾：在 Rust 中用 `.follow_end(px(40.0))`，在 TSX 中用 `maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}`，当用户停在末尾（或距离末尾不超过 40 点）时，列表会随内容增长停留在末尾：流式写入最后一项的回复、追加的新消息、键盘让列表变矮。用户往上滚得更远时，可见内容保持不动，新内容在其下方增长。在可见条目之上插入的条目从不会移动它们，无论是否设置该选项。
 
-设置 `animated: true`（Rust 中为 `.follow_end_animated(true)`）后，当末尾一次后移很多（达到列表高度的四分之一或更多，例如回复中出现一张图表或卡片），列表会以动画滚动到末尾而不是直接跳过去，内容继续增长时动画也会跟上。较小的增长（例如逐字写入的文字）仍立即跟随。用户把列表拖离末尾后，跟随停止，与不设置时相同。
+设置 `animated: true`（Rust 中为 `.follow_end_animated(true)`）后，当末尾一次后移很多（达到列表高度的四分之一或更多，例如回复中出现一张图表或卡片），列表会以动画滚动到末尾而不是直接跳过去，内容继续增长时动画也会跟上。较小的增长（例如逐字写入的文字），以及列表自身宽度或高度变化引起的后移（条目重新排版，例如旁边的侧边栏展开），仍立即跟随。用户把列表拖离末尾后，跟随停止，与不设置时相同。
+
+当用户的手势持有滚动时——手指或滚动条滑块按住列表，或轻扫后的惯性滑行——跟随会暂停，而不会把列表从手势下拽回去。按住期间内容的增长仍会计入阈值（`alignment="bottom"` 未显式设置阈值时使用其 2 点容差），因此如果内容在按住期间远远越过阈值，列表会停在用户留下的位置；在阈值内松手后，下一次增长会重新跟随。`scrollToEnd()` 总是能夺回滚动权，即使在拖拽中。
 
 ```tsx tabs
 <List each={messages()} keyExtractor={(m) => m.id} maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }} style={{ flex: 1 }}>
@@ -754,6 +757,7 @@ list(move || messages.with(Vec::len), move |at| message_row(messages, at))
 
 | `viewabilityConfig` | Rust | 说明 |
 |---|---|---|
+| `viewportInset` | `Viewability { viewport_inset, .. }` | 沿滚动轴被浮层遮挡的点数（默认 0）。可见性和覆盖比例只按未遮挡的视口计算，不影响布局或滚动。 |
 | `itemVisibleThreshold` | `Viewability { item_visible_threshold, .. }` | 条目必须可见的比例，0 到 1。 |
 | `viewAreaCoverageThreshold` | `Viewability { view_area_coverage_threshold, .. }` | 条目必须覆盖视口的比例，0 到 1。 |
 | `minimumViewTime` | `.minimum_view_time(Duration)` | 条目保持可见多少毫秒后才被报告。 |

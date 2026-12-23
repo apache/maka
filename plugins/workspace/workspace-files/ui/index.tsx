@@ -37,7 +37,9 @@ import { SearchCapture } from './SearchCapture';
 import {
   bindStageShortcuts,
   ResourcePane,
+  StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
+import { canShowWorkspaceChangesCommand } from '../../../../products/maka/workbench/app/stage/launchpadCore';
 import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
@@ -48,24 +50,29 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     sessions: () => input()?.sessions() ?? [],
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
+    hideWorkspaceTools: (id) => input()?.hideWorkspaceTools?.(id) ?? false,
     canPrompt: () => input()?.prompt !== undefined,
+    selectionAskMode: (id) => input()?.selectionAskMode?.(id) ?? 'draft',
     prompt: (sessionId, action) => input()?.prompt?.(sessionId, action) ?? false,
     report: (reason) => input()?.report(reason),
   });
-  bindStageShortcuts(context.runtime, resources);
+  bindStageShortcuts(context.runtime, resources, {
+    active: () => !(input()?.blocked() ?? true),
+    sessionId: () => resources.sessionId() ?? input()?.sessions()[0] ?? null,
+  });
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
     fullscreen: resources.fullscreen,
+    stageSessionId: resources.sessionId,
+    selectionConversation: resources.selectionConversation,
+    confirmLeaveSession: resources.confirmLeaveSession,
+    editingSelection() {
+      const tab = resources.activeTab();
+      return tab?.kind === 'file' && !!tab.model.selectionQuestion?.editing();
+    },
     setFullscreen: resources.setFullscreen,
     hide: resources.hide,
-    close() {
-      const current = resources.scope();
-      if (current)
-        resources.close({
-          sessionId: current.kind === 'session' ? current.sessionId : null,
-          instance: resources.instance(),
-        });
-    },
+    close: resources.closePreview,
     focused: resources.focused,
     modalSuppressed: () => resources.imageViewer() !== null || resources.overlays().length > 0,
     activeContext: resources.activeStageContext,
@@ -83,6 +90,15 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     openLink: resources.openLink,
     attachOpener: resources.attachOpener,
   };
+  const renderStage = () => (
+    <HostProvider value={host}>
+      <ResourcePane
+        resources={resources}
+        docked={input()?.docked ?? true}
+        fileDropTarget={(sessionId) => input()?.fileDropTarget?.(sessionId) ?? null}
+      />
+    </HostProvider>
+  );
   return {
     exports: {
       workspace: {
@@ -99,7 +115,13 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   of={resources.shown() && resources.scope() !== null ? [resources.instance()] : []}
                   key={(instance) => instance}
                 >
-                  {() => <ResourcePane resources={resources} docked={next.docked} />}
+                  {() => (
+                    <ResourcePane
+                      resources={resources}
+                      docked={next.docked}
+                      fileDropTarget={next.fileDropTarget}
+                    />
+                  )}
                 </Each>
               </HostProvider>
             );
@@ -123,57 +145,35 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   );
                 }}
               </Each>
-              <Each of={resources.overlays()} key={(entry) => entry.id}>
-                {(entry) => {
-                  const current = entry();
-                  return current.render(() => {
-                    resources.overlays.set(
-                      resources.overlays().filter((item) => item.id !== current.id),
-                    );
-                  });
-                }}
-              </Each>
+              <StageOverlays resources={resources} />
             </HostProvider>
           );
         },
       },
-      terminals: {
-        kind: 'stage',
-        render: () => (
-          <HostProvider value={host}>
-            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
-          </HostProvider>
-        ),
-      },
-      'agent-terminals': {
-        kind: 'stage',
-        render: () => (
-          <HostProvider value={host}>
-            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
-          </HostProvider>
-        ),
-      },
-      changes: {
-        kind: 'stage',
-        render: () => (
-          <HostProvider value={host}>
-            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
-          </HostProvider>
-        ),
-      },
-      files: {
-        kind: 'stage',
-        render: () => (
-          <HostProvider value={host}>
-            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
-          </HostProvider>
-        ),
-      },
+      terminals: { kind: 'stage', render: renderStage },
+      'agent-terminals': { kind: 'stage', render: renderStage },
+      changes: { kind: 'stage', render: renderStage },
+      files: { kind: 'stage', render: renderStage },
       'show-changes': {
         kind: 'command',
+        enabled(cmdCtx: UiCommandContext) {
+          const sid = cmdCtx.sessionId ?? resources.sessionId();
+          return canShowWorkspaceChangesCommand(
+            sid,
+            input()?.sessions() ?? [],
+            resources.hideWorkspaceTools,
+          );
+        },
         run(cmdCtx: UiCommandContext) {
           const sid = cmdCtx.sessionId ?? resources.sessionId();
-          if (sid && (input()?.sessions() ?? []).includes(sid)) {
+          if (
+            sid &&
+            canShowWorkspaceChangesCommand(
+              sid,
+              input()?.sessions() ?? [],
+              resources.hideWorkspaceTools,
+            )
+          ) {
             resources.openChanges({ sessionId: sid });
           }
         },

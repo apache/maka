@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use crate::executor::CatalogRead;
 use crate::owner::resolve_session;
 use crate::{contract::*, owner::Owner};
 use futures_util::future::BoxFuture;
@@ -30,7 +31,8 @@ use std::sync::Arc;
 mod catalog;
 mod worker_progress;
 use catalog::{
-    CATALOG_REFRESH_MIN_INTERVAL, catalog_page, catalog_revision, wait_for_catalog_refresh,
+    CATALOG_REFRESH_MIN_INTERVAL, catalog_page, catalog_structure_revision, session_metadata,
+    wait_for_catalog_refresh, watch_session_metadata,
 };
 pub(crate) use catalog::{summary, summary_for};
 
@@ -40,16 +42,6 @@ pub(crate) mod history;
 mod preview;
 
 pub(crate) struct Agent(pub Arc<Owner>);
-fn complete_control(
-    context: &Context,
-    value: Value,
-    change: Option<maka_event_log::root_store::DataChange>,
-) -> Result<HandlerValue, String> {
-    match change {
-        Some(change) => context.complete_change(value, change),
-        None => Ok(HandlerValue::Json(value)),
-    }
-}
 struct CallArgs {
     method: String,
     owner: Arc<Owner>,
@@ -101,12 +93,13 @@ impl Handler for Agent {
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
-                owner
-                    .send(input, operation, context.scope())
-                    .await
-                    .map_err(HandlerError::from)?
-                    .complete(&context)
-                    .map_err(HandlerError::from)
+                match context.native_context::<crate::owner::joined_rooms::Ingress>() {
+                    Some(ingress) => owner.room_ingress(input, &context, &ingress).await,
+                    None => owner.send(input, operation, context.scope()).await,
+                }
+                .map_err(HandlerError::from)?
+                .complete(&context)
+                .map_err(HandlerError::from)
             }),
             "create" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
@@ -318,9 +311,25 @@ impl Handler for Agent {
                     .complete(&context)
             }),
             "sessionManage" => handler_rpc(&mut args, |owner, input, context| async move {
+                let input: SessionManageInput = decode(input)?;
+                if context
+                    .caller()
+                    .and_then(maka_host_runtime::application::Caller::authenticated_root)
+                    .is_some()
+                    && matches!(
+                        input.action,
+                        SessionManageAction::JoinRoom { .. }
+                            | SessionManageAction::CreateRoomInvite { .. }
+                            | SessionManageAction::RevokeRoomInvite { .. }
+                            | SessionManageAction::RoomDetachGuestAgent { .. }
+                            | SessionManageAction::LeaveRoom
+                    )
+                {
+                    return Err("Room invite and membership changes require a local caller".into());
+                }
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .session_manage_tool(decode(input)?, operation, context.scope())
+                    .session_manage_tool(input, operation, context.scope())
                     .await?
                     .complete(&context)
             }),
@@ -331,13 +340,6 @@ impl Handler for Agent {
                     .prepare_stop_run(&input.session_id, input.run_id, operation, context.scope())
                     .await?
                     .complete(&context)
-            }),
-            "stopComputerApp" => handler_rpc(&mut args, |owner, input, context| async move {
-                let operation = context.operation().ok_or("agent_mutation_required")?;
-                let (value, change) = owner
-                    .prepare_stop_computer_app(decode(input)?, context.scope(), operation)
-                    .await?;
-                complete_control(&context, encode(value)?, change)
             }),
             // state mutations
             "executorSetup" => handler_rpc(&mut args, |owner, input, context| async move {
@@ -494,6 +496,58 @@ impl Handler for Agent {
             "history" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::read(&owner, context.scope(), decode(input)?).await?)
             }),
+            "roomInvites" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_invites(decode(input)?, context.scope()).await?)
+            }),
+            "createRoomInvite" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .create_room_invite(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
+            "revokeRoomInvite" => json_rpc(&mut args, |owner, input, context| async move {
+                owner
+                    .revoke_room_invite(decode(input)?, context.scope())
+                    .await?;
+                encode(true)
+            }),
+            "previewRoomInvite" => json_rpc(&mut args, |owner, input, _| async move {
+                let PreviewRoomInvite { uri } = decode(input)?;
+                encode(owner.network()?.preview(&uri).await?)
+            }),
+            "joinedRooms" => json_rpc(&mut args, |owner, input, context| async move {
+                let JoinedRoomsRead {} = decode(input)?;
+                encode(owner.joined_rooms(context.scope()).await?)
+            }),
+            "joinRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .join_room(
+                            decode(input)?,
+                            crate::RoomJoinSource::JoinRoom,
+                            context.scope(),
+                        )
+                        .await?,
+                )
+            }),
+            "leaveRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                let RoomStateRead { session_id } = decode(input)?;
+                owner.leave_room(&session_id, context.scope()).await?;
+                encode(true)
+            }),
+            "roomPost" => handler_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                let post: PostToRoom = decode(input)?;
+                let member = owner.joined_room(&post.session_id, context.scope()).await?;
+                owner
+                    .send_joined(member, post, &[], operation, context.scope())
+                    .await?
+                    .complete(&context)
+            }),
+            "watchRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.watch_room(decode(input)?, &context).await
+            }),
             "roomState" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_state(decode(input)?, context.scope()).await?)
             }),
@@ -556,12 +610,14 @@ impl Handler for Agent {
                     .store
                     .subscribe_control_changes()
                     .map_err(|_| "roles_observation_closed")?;
+                let mut remote_changes = owner.remote_inference.catalog_changes();
                 let mut last_fp: Option<String> = None;
                 let mut poll = tokio::time::interval(std::time::Duration::from_millis(3000));
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     changes.borrow_and_update();
                     control_changes.borrow_and_update();
+                    remote_changes.borrow_and_update();
                     let fp = owner.roles_fingerprint(&input, context.scope()).await?;
                     if last_fp.as_deref() != Some(fp.as_str()) {
                         let view = owner.roles(input.clone(), context.scope()).await?;
@@ -577,6 +633,9 @@ impl Handler for Agent {
                             result.map_err(|_| "roles_observation_closed")?;
                         }
                         result = control_changes.changed() => {
+                            result.map_err(|_| "roles_observation_closed")?;
+                        }
+                        result = remote_changes.changed() => {
                             result.map_err(|_| "roles_observation_closed")?;
                         }
                         _ = poll.tick() => {}
@@ -606,73 +665,76 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "roomSpaceObserve" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_space_observe(decode(input)?, &context).await?)
+            }),
+            "roomSpaceAct" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_space_act(decode(input)?, &context).await?)
+            }),
+            "roomSpaceConnect" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.room_space_connect(decode(input)?, context).await?;
+                Ok(Value::Null)
+            }),
+            "roomSpaceSend" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(owner.room_space_send(decode(input)?)?)
+            }),
             "list" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(catalog_page(&owner, &decode(input)?, &context.scope().cancellation).await?)
             }),
-            "catalog" => json_rpc(&mut args, |owner, input, context| async move {
-                let mut input: List = decode(input)?;
-                let mut changes = owner
-                    .durable
-                    .subscribe()
-                    .map_err(|error| error.to_string())?;
-                let mut physical = owner.physical_changes();
-                let mut revision = None;
-                let mut physical_changed = false;
-                loop {
-                    // Observe notifications before reading so a racing commit
-                    // remains available to wake the next attempt.
-                    changes.borrow_and_update();
-                    physical_changed |= physical.borrow_and_update().has_changed();
-                    let unchanged = if let Some(revision) = &revision {
-                        catalog_revision(&owner, &input).await? == *revision
-                    } else {
-                        false
-                    };
-                    let mut retry_immediately = false;
-                    if !unchanged || physical_changed {
-                        match catalog_page(&owner, &input, &context.scope().cancellation).await {
-                            Ok(page) => {
-                                revision = Some(page.revision.clone());
-                                if !matches!(input.position, SessionPosition::Start) {
-                                    input.position = page.sessions.first().map_or(
-                                        SessionPosition::Start,
-                                        |session| SessionPosition::At {
-                                            cursor: session.id.clone(),
-                                        },
-                                    );
-                                }
-                                context.emit(encode(page)?).await?;
-                                physical_changed = false;
-                            }
-                            // Start/At can race an internal snapshot read.
-                            // After/Before require the caller's exact revision
-                            // and cannot be retried after it becomes stale.
-                            Err(error)
-                                if error == "agent_catalog_changed"
-                                    && matches!(
-                                        input.position,
-                                        SessionPosition::Start | SessionPosition::At { .. }
-                                    ) =>
-                            {
-                                retry_immediately = true;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    let throttle_until = (!retry_immediately)
-                        .then(|| tokio::time::Instant::now() + CATALOG_REFRESH_MIN_INTERVAL);
-                    wait_for_catalog_refresh(
-                        &mut changes,
-                        &mut physical,
-                        &mut physical_changed,
-                        &context.scope().cancellation,
-                        throttle_until,
-                    )
-                    .await?;
-                }
+            "sessionMetadata" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(session_metadata(&owner, &decode(input)?).await?)
             }),
+            "watchSessionMetadata" => json_rpc(&mut args, |owner, input, context| async move {
+                watch_session_metadata(&owner, &decode(input)?, &context).await?;
+                Ok(Value::Null)
+            }),
+            "catalog" => {
+                json_rpc(&mut args, |owner, input, context| async move {
+                    let mut input: List = decode(input)?;
+                    let mut changes = owner
+                        .durable
+                        .subscribe()
+                        .map_err(|error| error.to_string())?;
+                    let mut physical = owner.physical_changes();
+                    let mut structure_revision = None;
+                    let mut physical_changed = false;
+                    loop {
+                        // Observe notifications before reading so a racing commit
+                        // remains available to wake the next attempt.
+                        changes.borrow_and_update();
+                        physical_changed |= physical.borrow_and_update().has_changed();
+                        let next_structure = catalog_structure_revision(&owner, &input).await?;
+                        let unchanged = structure_revision.as_ref() == Some(&next_structure);
+                        if !unchanged || physical_changed {
+                            let page =
+                                catalog_page(&owner, &input, &context.scope().cancellation).await?;
+                            structure_revision = Some(next_structure);
+                            if !matches!(input.position, SessionPosition::Start) {
+                                input.position = page.sessions.first().map_or(
+                                    SessionPosition::Start,
+                                    |session| SessionPosition::At {
+                                        cursor: session.id.clone(),
+                                    },
+                                );
+                            }
+                            context.emit(encode(page)?).await?;
+                            physical_changed = false;
+                        }
+                        let throttle_until =
+                            Some(tokio::time::Instant::now() + CATALOG_REFRESH_MIN_INTERVAL);
+                        wait_for_catalog_refresh(
+                            &mut changes,
+                            &mut physical,
+                            &mut physical_changed,
+                            &context.scope().cancellation,
+                            throttle_until,
+                        )
+                        .await?;
+                    }
+                })
+            }
             "recall" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(owner.recall.query(decode(input)?, context.scope()).await?)
+                encode(owner.recall.query(decode(input)?, &context).await?)
             }),
             "imports" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.imports(decode(input)?, context.scope()).await?)
@@ -733,10 +795,6 @@ impl Handler for Agent {
             }),
             "systemPrompt" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.system_prompt(decode(input)?).await?)
-            }),
-            "computerApps" => json_rpc(&mut args, |owner, input, _context| async move {
-                let input: SessionRead = decode(input)?;
-                encode(owner.computer_apps(&input.session_id).await?)
             }),
             "queue" => json_rpc(&mut args, |owner, input, _context| async move {
                 let input: SessionRead = decode(input)?;
@@ -839,6 +897,9 @@ impl Handler for Agent {
             "watchModels" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: maka_agent_api::contract::ModelsWatch = decode(input)?;
                 let mut changes = owner.executors.external_catalog_changes();
+                let mut remote = owner.remote_inference.catalog_changes();
+                let mut online = owner.remote_inference.subscribe_online();
+                let mut read = CatalogRead::Refresh;
                 let root = owner
                     .store
                     .owned_root()
@@ -846,31 +907,58 @@ impl Handler for Agent {
                 let mut configuration = root.capability_changes();
                 loop {
                     configuration.borrow_and_update();
+                    remote.borrow_and_update();
                     if let Some(changes) = changes.as_mut() {
                         changes.borrow_and_update();
                     }
                     context
                         .emit(encode(
                             owner
-                                .models(
-                                    maka_agent_api::contract::ModelsRead::Start {
-                                        query: input.query.clone(),
-                                    },
+                                .models_page(
+                                    input.query.clone(),
+                                    None,
+                                    read,
                                     &context.scope().cancellation,
                                 )
                                 .await?,
                         )?)
                         .await?;
-                    tokio::select! { biased;
+                    read = tokio::select! { biased;
                         () = context.scope().cancellation.cancelled() => return Err("agent_model_observation_cancelled".into()),
-                        result = configuration.changed() => result.map_err(|_| "agent_model_observation_closed")?,
+                        result = configuration.changed() => {
+                            result.map_err(|_| "agent_model_observation_closed")?;
+                            CatalogRead::Refresh
+                        }
+                        result = remote.changed() => {
+                            result.map_err(|_| "agent_model_observation_closed")?;
+                            CatalogRead::Snapshot
+                        }
+                        result = async {
+                            match online.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match result {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    CatalogRead::Refresh
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    online = None;
+                                    CatalogRead::Snapshot
+                                }
+                            }
+                        }
                         result = async {
                             match changes.as_mut() {
                                 Some(changes) => changes.changed().await.map_err(|_| "agent_model_observation_closed"),
                                 None => std::future::pending().await,
                             }
-                        } => result?,
-                    }
+                        } => {
+                            result?;
+                            CatalogRead::Snapshot
+                        }
+                    };
                 }
             }),
             "models" => json_rpc(&mut args, |owner, input, context| async move {
@@ -883,7 +971,10 @@ impl Handler for Agent {
             "model" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
                     owner
-                        .model(decode(input)?, &context.scope().cancellation)
+                        .model(
+                            &decode::<maka_agent_api::contract::ModelRead>(input)?.backend,
+                            &context.scope().cancellation,
+                        )
                         .await?,
                 )
             }),
@@ -919,18 +1010,18 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "memorySection" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .memory_section(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "memories" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memories(decode(input)?, context.scope()).await?)
             }),
             "memory" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memory(decode(input)?, context.scope()).await?)
-            }),
-            "pendingMemories" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .pending_memories(decode(input)?, context.scope())
-                        .await?,
-                )
             }),
             "globalInstructions" => json_rpc(&mut args, |owner, input, context| async move {
                 let _: GlobalInstructionsRead = decode(input)?;
@@ -1068,6 +1159,32 @@ impl Handler for Agent {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.mark_bot_read(decode(input)?).await?)
             }),
+            "respondBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BotChoiceRespond = decode(input).map_err(HandlerError::from)?;
+                let operation = context
+                    .operation()
+                    .ok_or("agent_mutation_required")
+                    .map_err(HandlerError::from)?;
+                owner
+                    .respond_bot_choice(input, operation, context.scope())
+                    .await
+                    .map_err(HandlerError::from)?
+                    .complete(&context)
+                    .map_err(HandlerError::from)
+            }),
+            "dismissBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BotChoiceDismiss = decode(input).map_err(HandlerError::from)?;
+                context
+                    .operation()
+                    .ok_or("agent_mutation_required")
+                    .map_err(HandlerError::from)?;
+                owner
+                    .dismiss_bot_choice(input, context.scope())
+                    .await
+                    .map_err(HandlerError::from)?
+                    .complete(&context)
+                    .map_err(HandlerError::from)
+            }),
             "botOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.bot_outbox(&decode(input)?).await?)
             }),
@@ -1078,7 +1195,17 @@ impl Handler for Agent {
                 loop {
                     changes.borrow_and_update();
                     let page = owner.bot_outbox(&input).await?;
-                    let observed = (page.session_id.clone(), page.through, page.read_through);
+                    let observed = (
+                        page.session_id.clone(),
+                        page.active_session_id.clone(),
+                        page.through,
+                        page.read_through,
+                        page.discovery_link.as_ref().map(|link| link.revision),
+                        page.choice_resolution
+                            .as_ref()
+                            .map(|update| update.revision),
+                        page.open_choices.len(),
+                    );
                     if through.as_ref() != Some(&observed) {
                         through = Some(observed);
                         context.emit(encode(page)?).await?;
@@ -1589,7 +1716,6 @@ async fn execution_admission(args: &CallArgs) -> Result<(), String> {
             | "compact"
             | "continueRun"
             | "stop"
-            | "stopComputerApp"
             | "respond"
             | "publishCheckpoint"
             | "prepareCheckpoint"

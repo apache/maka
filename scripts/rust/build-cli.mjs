@@ -130,7 +130,11 @@ export async function compileCli({
     'maka-python-runtime',
   ];
   if (headless) args.push('--no-default-features', '--bin', 'maka', '--bin', 'maka-python-worker');
-  else if (!isRelease && triple === host)
+  else if (desktop && isRelease) {
+    args.push('--bin', 'maka', '--bin', 'maka-desktop-shell', '--bin', 'maka-python-worker');
+    if (triple.includes('-apple-darwin')) args.push('--bin', 'maka-host-shell');
+    if (triple.includes('-windows-')) args.push('--bin', 'maka-service');
+  } else if (!isRelease && triple === host)
     args.push(...developmentFeatures(env, platform, releaseName));
   if (profile) args.push('--profile', profile);
   else if (release) args.push('--release');
@@ -192,9 +196,20 @@ const desktopApp = {
   name: 'Maka',
   extra: [
     [
-      'NSMicrophoneUsageDescription',
-      'Maka uses the microphone to transcribe speech into your message draft.',
+      'CFBundleURLTypes',
+      [
+        {
+          CFBundleURLName: 'org.apache.maka.room-invite',
+          CFBundleTypeRole: 'Editor',
+          CFBundleURLSchemes: ['maka'],
+        },
+      ],
     ],
+    [
+      'NSMicrophoneUsageDescription',
+      'Maka uses the microphone for dictation and to share your voice when you turn on your microphone in a room.',
+    ],
+    ['NSCameraUsageDescription', 'Maka shares your video when you turn on your camera in a room.'],
     // macOS ATS treats `*.localhost` (e.g. local plugin sandboxes) outside
     // `NSAllowsLocalNetworking`; allow web content and loopback subdomains
     // without loosening native `URLSession` TLS on public hosts.
@@ -273,59 +288,17 @@ export async function stageDesktopBundle(
     }
     await copyFile(shell, executable, constants.COPYFILE_FICLONE);
     await chmod(executable, 0o755);
-    const signingFiles = await mkdtemp(join(dirname(stage), '.maka-entitlements-'));
-    try {
-      const jit = join(signingFiles, 'jit.plist');
-      const desktop = join(signingFiles, 'desktop.plist');
-      await writeFile(jit, jitEntitlementsPlist());
-      await writeFile(desktop, jitEntitlementsPlist({ microphone: true }));
-      const identity = resolveCodesignIdentity();
-      if (
-        identity === '-' &&
-        process.platform === 'darwin' &&
-        !process.env.CI &&
-        !process.env.MAKA_CODESIGN_IDENTITY?.trim() &&
-        process.stderr.isTTY
-      ) {
-        console.error(
-          "tip: run 'just setup-dev-signing' once to keep macOS TCC grants across rebuilds",
-        );
-      }
-      for (const extra of executables) {
-        const target = join(contents, 'MacOS', basename(extra));
-        await copyFile(extra, target, constants.COPYFILE_FICLONE);
-        await chmod(target, 0o755);
-        signMachO(target, `${app.id}.${basename(extra)}`, {
-          identity,
-          entitlements: basename(extra) === 'maka' ? jit : undefined,
-        });
-      }
-      await stageHostBundle(
-        join(dirname(shell), 'maka-host-shell'),
-        contents,
-        localizations,
-        icon,
-        { identity },
-      );
-      await chmod(stage, 0o755);
-      signBundle(stage, app.id, { identity, entitlements: desktop });
-      if (developerId(identity)) {
-        const signed = execFileSync(
-          '/usr/bin/codesign',
-          ['-d', '--entitlements', '-', '--xml', executable],
-          { stdio: ['ignore', 'pipe', 'pipe'] },
-        );
-        const json = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
-          input: signed,
-          encoding: 'utf8',
-        });
-        if (JSON.parse(json)['com.apple.security.device.audio-input'] !== true) {
-          throw new Error('Signed desktop shell requires audio input');
-        }
-      }
-    } finally {
-      await rm(signingFiles, { recursive: true, force: true });
+    for (const extra of executables) {
+      const target = join(contents, 'MacOS', basename(extra));
+      await copyFile(extra, target, constants.COPYFILE_FICLONE);
+      await chmod(target, 0o755);
     }
+    await stageHostBundle(join(dirname(shell), 'maka-host-shell'), contents, localizations, icon);
+    await chmod(stage, 0o755);
+    await signDesktopBundle(stage, {
+      development,
+      executables: executables.map((extra) => basename(extra)),
+    });
     await rm(destination, { recursive: true, force: true });
     await rename(stage, destination);
   } catch (error) {
@@ -339,7 +312,66 @@ export async function stageDesktopBundle(
  * a complete bundle signature: the linker signature does not bind its plist
  * or seal its resources, and carries a build-derived identifier.
  */
-async function stageHostBundle(hostShell, contents, localizations, icon, { identity } = {}) {
+export async function signDesktopBundle(
+  bundle,
+  { identity, development = false, executables = ['maka', 'maka-python-worker'] } = {},
+) {
+  const app = development
+    ? { ...desktopApp, id: 'org.apache.maka.desktop.dev', name: 'Maka Preview' }
+    : desktopApp;
+  const effectiveIdentity = identity ?? resolveCodesignIdentity();
+  if (
+    effectiveIdentity === '-' &&
+    process.platform === 'darwin' &&
+    !process.env.CI &&
+    !process.env.MAKA_CODESIGN_IDENTITY?.trim() &&
+    process.stderr.isTTY
+  ) {
+    console.error(
+      "tip: run 'just setup-dev-signing' once to keep macOS TCC grants across rebuilds",
+    );
+  }
+  const contents = join(bundle, 'Contents');
+  const executable = join(contents, 'MacOS', 'maka-desktop-shell');
+  const hostBundle = join(contents, 'Helpers', `${hostApp.name}.app`);
+  const signingFiles = await mkdtemp(join(dirname(bundle), '.maka-entitlements-'));
+  try {
+    const jit = join(signingFiles, 'jit.plist');
+    const desktop = join(signingFiles, 'desktop.plist');
+    await writeFile(jit, jitEntitlementsPlist());
+    await writeFile(desktop, jitEntitlementsPlist({ media: true }));
+    for (const name of executables) {
+      const target = join(contents, 'MacOS', name);
+      signMachO(target, `${app.id}.${name}`, {
+        identity: effectiveIdentity,
+        entitlements: name === 'maka' ? jit : undefined,
+      });
+    }
+    signBundle(hostBundle, hostApp.id, { identity: effectiveIdentity });
+    signBundle(bundle, app.id, { identity: effectiveIdentity, entitlements: desktop });
+    if (developerId(effectiveIdentity)) {
+      const signed = execFileSync(
+        '/usr/bin/codesign',
+        ['-d', '--entitlements', '-', '--xml', executable],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      const json = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
+        input: signed,
+        encoding: 'utf8',
+      });
+      const rights = JSON.parse(json);
+      for (const device of ['audio-input', 'camera']) {
+        if (rights[`com.apple.security.device.${device}`] !== true) {
+          throw new Error(`Signed desktop shell requires ${device}`);
+        }
+      }
+    }
+  } finally {
+    await rm(signingFiles, { recursive: true, force: true });
+  }
+}
+
+async function stageHostBundle(hostShell, contents, localizations, icon) {
   const metadata = await lstat(hostShell);
   if (!metadata.isFile() || metadata.size === 0) {
     throw new Error(`Host shell is not a regular file: ${hostShell}`);
@@ -367,7 +399,6 @@ async function stageHostBundle(hostShell, contents, localizations, icon, { ident
   const executable = join(host, 'MacOS', 'maka-host-shell');
   await copyFile(hostShell, executable, constants.COPYFILE_FICLONE);
   await chmod(executable, 0o755);
-  signBundle(dirname(host), hostApp.id, { identity });
 }
 
 export const LOCAL_DEV_CODESIGN_IDENTITY = 'Maka Local Dev';
@@ -410,7 +441,7 @@ export function resolveCodesignIdentity({
   }
 }
 
-function jitEntitlementsPlist({ microphone = false } = {}) {
+function jitEntitlementsPlist({ media = false } = {}) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -418,7 +449,14 @@ function jitEntitlementsPlist({ microphone = false } = {}) {
     '<dict>',
     '  <key>com.apple.security.cs.allow-jit</key>',
     '  <true/>',
-    ...(microphone ? ['  <key>com.apple.security.device.audio-input</key>', '  <true/>'] : []),
+    ...(media
+      ? [
+          '  <key>com.apple.security.device.audio-input</key>',
+          '  <true/>',
+          '  <key>com.apple.security.device.camera</key>',
+          '  <true/>',
+        ]
+      : []),
     '</dict>',
     '</plist>',
     '',
@@ -488,7 +526,14 @@ function infoPlist({
   const plistValue = (value, indent) => {
     if (typeof value === 'boolean') return `${indent}<${value}/>`;
     if (typeof value === 'string') return `${indent}<string>${escape(value)}</string>`;
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if (Array.isArray(value)) {
+      return [
+        `${indent}<array>`,
+        ...value.map((item) => plistValue(item, `${indent}  `)),
+        `${indent}</array>`,
+      ].join('\n');
+    }
+    if (value && typeof value === 'object') {
       return [
         `${indent}<dict>`,
         ...Object.entries(value).map(([k, v]) => plistEntry(k, v, `${indent}  `)),
@@ -517,10 +562,7 @@ function infoPlist({
       ['CFBundleVersion', build],
       ['LSMinimumSystemVersion', '11.0'],
     ].map(([key, value]) => `  <key>${key}</key>\n  <string>${escape(value)}</string>`),
-    '  <key>CFBundleLocalizations</key>',
-    '  <array>',
-    ...localizations.map((locale) => `    <string>${escape(locale)}</string>`),
-    '  </array>',
+    plistEntry('CFBundleLocalizations', localizations, '  '),
     '  <key>NSHighResolutionCapable</key>',
     '  <true/>',
     ...extra.map(([key, value]) => plistEntry(key, value, '  ')),

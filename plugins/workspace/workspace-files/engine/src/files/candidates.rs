@@ -89,13 +89,19 @@ impl Directory {
         let target = self.anchors.last().expect("target anchor");
         let mut rules = [const { Vec::new() }; 4];
         for anchor in &self.anchors[..self.anchors.len() - 1] {
-            let relative = anchor
-                .path
-                .strip_prefix(&self.anchors[0].path)
-                .map_err(|_| error("files_changed"))?;
+            let relative = crate::scoped::relative_to_captured(
+                &anchor.path,
+                &self.anchors[0].path,
+                &self.anchors[0].directory,
+            )
+            .ok_or_else(|| error("files_changed"))?;
             load_directory_rules(&mut rules, &anchor.directory, relative, cancel)?;
         }
         let hidden = query.starts_with('.');
+        #[cfg(windows)]
+        let query = query.replace('\\', "/");
+        #[cfg(windows)]
+        let query = query.as_str();
         let mut fuzzy = super::fuzzy::Query::new(query);
         let mut visits = 0;
         // The lowest-ranked kept match sits on top: score, then shorter, then path order.
@@ -166,7 +172,14 @@ impl Directory {
                     } else {
                         name.as_os_str()
                     };
-                    fuzzy.score(&shown.to_string_lossy())
+                    let shown = shown.to_string_lossy();
+                    #[cfg(windows)]
+                    let shown = if descend && shown.contains('\\') {
+                        std::borrow::Cow::Owned(shown.replace('\\', "/"))
+                    } else {
+                        shown
+                    };
+                    fuzzy.score(&shown)
                 };
                 if descend && kind == FileKind::Directory {
                     subdirs.push(name);
@@ -291,10 +304,12 @@ impl Directory {
         )];
         let mut rules = [const { Vec::new() }; 4];
         for anchor in &self.anchors[..self.anchors.len() - 1] {
-            let relative = anchor
-                .path
-                .strip_prefix(&self.anchors[0].path)
-                .map_err(|_| error("files_changed"))?;
+            let relative = crate::scoped::relative_to_captured(
+                &anchor.path,
+                &self.anchors[0].path,
+                &self.anchors[0].directory,
+            )
+            .ok_or_else(|| error("files_changed"))?;
             load_directory_rules(&mut rules, &anchor.directory, relative, cancel)?;
         }
         while let Some(work) = pending.pop() {
@@ -520,4 +535,57 @@ fn excluded(rules: &[Vec<Gitignore>; 4], path: &Path, is_dir: bool) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_matches_nested_paths_with_forward_and_windows_separators() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let private_root = temp.path().join("private");
+        let control = temp.path().join("control");
+        std::fs::create_dir_all(workspace.join("src").join("nested")).unwrap();
+        std::fs::create_dir_all(&private_root).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(
+            workspace.join("src").join("nested").join("main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+
+        let (canonical, observation) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &canonical,
+            &observation,
+            &private_root,
+            &control,
+            None,
+            None,
+            &cancel,
+        )
+        .unwrap();
+
+        let mut forward_hits = Vec::new();
+        dir.candidates("src/nested/main", &cancel, |entry| {
+            forward_hits.push(String::from_utf8(entry.path.bytes()?).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(forward_hits, vec!["src/nested/main.rs"]);
+
+        #[cfg(windows)]
+        {
+            let mut backslash_hits = Vec::new();
+            dir.candidates(r"src\nested\main", &cancel, |entry| {
+                backslash_hits.push(String::from_utf8(entry.path.bytes()?).unwrap());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(backslash_hits, vec!["src/nested/main.rs"]);
+        }
+    }
 }

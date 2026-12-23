@@ -50,7 +50,8 @@ struct Listener {
     capture: bool,
     once: bool,
     passive: bool,
-    /// Removed (a dispatch in progress skips it).
+    /// Removed (a dispatch in progress skips it, and a signal abort only
+    /// removes this registration while it is still active).
     removed: Rc<Cell<bool>>,
 }
 
@@ -362,7 +363,7 @@ native!(
         {
             return Ok(V::undefined());
         }
-        {
+        let removed = {
             let mut t = target(cx, this)?;
             let exists = t.listeners.iter().any(|l| {
                 l.kind == kind && l.capture == capture && js::same(l.callback.raw(), callback)
@@ -370,20 +371,28 @@ native!(
             if exists {
                 return Ok(V::undefined());
             }
+            let removed = Rc::<Cell<bool>>::default();
             t.listeners.push(Listener {
                 kind: kind.clone(),
                 callback: V::dup(cx, callback),
                 capture,
                 once,
                 passive,
-                removed: Rc::default(),
+                removed: removed.clone(),
             });
-        }
+            removed
+        };
         if let Some(s) = signal {
-            // Aborting the signal removes the listener.
+            // Aborting the signal removes only this registration; if it was
+            // already removed (explicitly or via `once`), a later re-addition
+            // of the same callback must stay registered. Because `addEventListener`
+            // deduplicates by `(kind, capture, callback)`, `!removed.get()`
+            // guarantees the matching entry is still this registration.
             let captures = vec![V::dup(cx, this), V::dup(cx, callback)];
             let remove = js::closure(cx, captures, move |cx, c, _| {
-                target(cx, c[0].raw())?.remove(&kind, c[1].raw(), capture);
+                if !removed.get() {
+                    target(cx, c[0].raw())?.remove(&kind, c[1].raw(), capture);
+                }
                 Ok(V::undefined())
             })?;
             add_algorithm(cx, s.raw(), remove)?;
@@ -403,21 +412,26 @@ native!(
 
 native!(
     fn dispatch_event(cx, this, args) {
+        drop(target(cx, this)?);
         let e = args.get(0);
         if !super::is::<Event>(cx, e) {
             return Err(js::type_error(cx, "dispatchEvent needs an Event"));
         }
-        event(cx, e)?.trusted = false;
-        dispatch(cx, this, e).map(V::bool)
+        dispatch_with(cx, this, e, true).map(V::bool)
     }
 );
 
-/// A listener as a dispatch saw it: callback, capture, once, passive, and
-/// its removed flag.
-type Snapshot = (V, bool, bool, bool, Rc<Cell<bool>>);
+/// A listener as a dispatch phase saw it: callback, once, passive, and its
+/// removed flag.
+type Snapshot = (V, bool, bool, Rc<Cell<bool>>);
 
 /// Dispatches event `e` at `target`: whether it was not canceled.
 pub(crate) fn dispatch(cx: Ctx, target_obj: Raw, e: Raw) -> R<bool> {
+    dispatch_with(cx, target_obj, e, false)
+}
+
+fn dispatch_with(cx: Ctx, target_obj: Raw, e: Raw, untrusted: bool) -> R<bool> {
+    drop(target(cx, target_obj)?);
     let kind = {
         let mut ev = event(cx, e)?;
         if ev.dispatching {
@@ -427,34 +441,40 @@ pub(crate) fn dispatch(cx: Ctx, target_obj: Raw, e: Raw) -> R<bool> {
                 "InvalidStateError",
             ));
         }
+        // WHATWG DOM `EventTarget.prototype.dispatchEvent`: clear `isTrusted`
+        // only after validating the dispatch flag.
+        if untrusted {
+            ev.trusted = false;
+        }
         ev.dispatching = true;
         ev.target = V::dup(cx, target_obj);
         ev.current_target = V::dup(cx, target_obj);
         ev.phase = AT_TARGET as u8;
         ev.kind.clone()
     };
-    // The listeners as they are now; removals during dispatch still apply.
-    let snapshot: Vec<Snapshot> = target(cx, target_obj)?
-        .listeners
-        .iter()
-        .filter(|l| l.kind == kind)
-        .map(|l| {
-            (
-                l.callback.clone_ref(),
-                l.capture,
-                l.once,
-                l.passive,
-                l.removed.clone(),
-            )
-        })
-        .collect();
     'phases: for capture_phase in [true, false] {
-        for (callback, capture, once, passive, removed) in &snapshot {
-            if *capture != capture_phase || removed.get() {
+        // WHATWG DOM `invoke` step 6: honor pre-dispatch propagation stop and
+        // `stopPropagation()` called during the capture phase.
+        {
+            let ev = event(cx, e)?;
+            if ev.stop_propagation || ev.stop_immediate {
+                break 'phases;
+            }
+        }
+        // The listeners for this phase as they are now; removals during
+        // dispatch still apply.
+        let snapshot: Vec<Snapshot> = target(cx, target_obj)?
+            .listeners
+            .iter()
+            .filter(|l| l.kind == kind && l.capture == capture_phase)
+            .map(|l| (l.callback.clone_ref(), l.once, l.passive, l.removed.clone()))
+            .collect();
+        for (callback, once, passive, removed) in &snapshot {
+            if removed.get() {
                 continue;
             }
             if *once {
-                target(cx, target_obj)?.remove(&kind, callback.raw(), *capture);
+                target(cx, target_obj)?.remove(&kind, callback.raw(), capture_phase);
             }
             let callback = if callback.is_undefined() {
                 // An event handler attribute: its current value.

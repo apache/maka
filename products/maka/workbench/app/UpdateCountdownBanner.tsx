@@ -21,7 +21,7 @@ import { cleanup, effect, platform, signal, Text, View, windowSize } from 'nsh';
 import { appUpdater, remainingCountdownSeconds } from './appUpdater';
 import { PANEL_INSET } from './chrome';
 import { Icon } from './Icon';
-import { tr } from './locale';
+import { currentLocale, tr } from './locale';
 import {
   actionFocusStyle,
   Button,
@@ -30,12 +30,15 @@ import {
   floatingStyle,
   fontSizes,
   fontWeights,
+  lineWidth,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
 } from './ui';
+import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
+import { openReleaseNotesUrl } from './whatsNewState';
 
 export function UpdateCountdownBanner() {
   appUpdater.init();
@@ -61,6 +64,22 @@ export function UpdateCountdownBanner() {
   const remaining = () => remainingCountdownSeconds(activeCountdown(), nowMs());
 
   const version = () => activeCountdown()?.version ?? '';
+  const matchedAvailable = () => {
+    const available = appUpdater.snapshot()?.available;
+    const targetVersion = version();
+    if (!available || !targetVersion || available.version !== targetVersion) return null;
+    return available;
+  };
+  const highlights = () =>
+    extractPreUpdateHighlights(matchedAvailable(), 2, currentLocale()).map((text, index) => ({
+      id: `${index}:${text}`,
+      text,
+    }));
+  const releaseUrl = () => extractPreUpdateReleaseUrl(matchedAvailable());
+  const openReleaseNotes = () => {
+    const url = releaseUrl();
+    if (url) void openReleaseNotesUrl(url);
+  };
 
   const skipThisTime = () => {
     if (busy()) return;
@@ -87,81 +106,133 @@ export function UpdateCountdownBanner() {
             maxWidth: Math.min(420, Math.max(260, windowSize().width - 32)),
             paddingHorizontal: 12,
             paddingVertical: 10,
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 10,
           },
           { pointerEvents: 'auto' },
         ]}
       >
-        <View
-          style={{
-            width: 26,
-            height: 26,
-            borderRadius: radius(13),
-            flexShrink: 0,
-            alignItems: 'center',
-            justifyContent: 'center',
-            backgroundColor: C.action,
-          }}
-        >
-          <Icon name="download" size={14} color={C.onAction} />
-        </View>
-        <Text
-          style={{
-            fontSize: fontSizes.secondary,
-            lineHeight: 18,
-            color: C.text,
-            flex: 1,
-            minWidth: 0,
-          }}
-        >
-          {tr('Restarting in {seconds}s to update to {version}', {
-            seconds: String(remaining()),
-            version: version(),
-          })}
-        </Text>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-          <Button
-            accessibilityLabel={tr('Skip this time')}
-            disabled={busy()}
-            onPress={skipThisTime}
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+          <View
             style={{
+              width: 26,
               height: 26,
-              paddingHorizontal: 10,
-              borderRadius: radius(PILL),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
-          >
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Skip this time')}</Text>
-          </Button>
-          <Button
-            accessibilityLabel={tr('Restart now')}
-            disabled={busy()}
-            onPress={restartNow}
-            style={{
-              height: 26,
-              paddingHorizontal: 10,
-              borderRadius: radius(PILL),
+              borderRadius: radius(13),
+              flexShrink: 0,
               alignItems: 'center',
               justifyContent: 'center',
               backgroundColor: C.action,
             }}
-            hoverStyle={{ backgroundColor: C.actionHover }}
-            focusStyle={actionFocusStyle()}
-            activeStyle={{ opacity: 0.85 }}
           >
-            <Text
-              style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+            <Icon name="download" size={14} color={C.onAction} />
+          </View>
+          <Text
+            style={{
+              fontSize: fontSizes.secondary,
+              lineHeight: 18,
+              color: C.text,
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
+            {tr('Restarting in {seconds}s to update to {version}', {
+              seconds: String(remaining()),
+              version: version(),
+            })}
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <Button
+              accessibilityLabel={tr('Skip this time')}
+              disabled={busy()}
+              onPress={skipThisTime}
+              style={{
+                height: 26,
+                paddingHorizontal: 10,
+                borderRadius: radius(PILL),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
             >
-              {tr('Restart now')}
-            </Text>
-          </Button>
+              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                {tr('Skip this time')}
+              </Text>
+            </Button>
+            <Button
+              accessibilityLabel={tr('Restart now')}
+              disabled={busy()}
+              onPress={restartNow}
+              style={{
+                height: 26,
+                paddingHorizontal: 10,
+                borderRadius: radius(PILL),
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: C.action,
+              }}
+              hoverStyle={{ backgroundColor: C.actionHover }}
+              focusStyle={actionFocusStyle()}
+              activeStyle={{ opacity: 0.85 }}
+            >
+              <Text
+                style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+              >
+                {tr('Restart now')}
+              </Text>
+            </Button>
+          </View>
         </View>
+        <If when={highlights().length > 0 || releaseUrl() !== null}>
+          <View
+            style={{
+              marginTop: 8,
+              paddingTop: 8,
+              borderTopWidth: lineWidth(),
+              borderTopColor: C.lineSoft,
+              gap: 4,
+            }}
+          >
+            <Each of={highlights()} key={(item) => item.id}>
+              {(item) => (
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+                  <Text
+                    style={[
+                      { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {item().text}
+                  </Text>
+                </View>
+              )}
+            </Each>
+            <If when={releaseUrl() !== null}>
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <Button
+                  accessibilityLabel={tr('Full release notes')}
+                  onPress={openReleaseNotes}
+                  style={{
+                    height: 22,
+                    paddingHorizontal: 6,
+                    borderRadius: radius(PILL),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 3,
+                  }}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                    {tr('Full release notes')}
+                  </Text>
+                  <Icon name="arrow" size={11} color={C.accentText} />
+                </Button>
+              </View>
+            </If>
+          </View>
+        </If>
       </View>
     </If>
   );

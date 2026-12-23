@@ -65,6 +65,7 @@ async fn open_store(base: &std::path::Path) -> (Arc<RootStore>, Store) {
 
 fn binding() -> ModelBinding {
     ModelBinding {
+        host_root_id: None,
         connection_id: "conn-1".into(),
         connection_slug: "fixture".into(),
         model: "fixture".into(),
@@ -101,6 +102,7 @@ fn run_spec(
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         },
+        host_capabilities: Default::default(),
         network_approval_ceiling: None,
         filesystem_approval_ceiling: None,
         backend,
@@ -287,6 +289,7 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
     let surface_ref = surface_blob.reference().clone();
     let hist_input = ContentBlob::json(&maka_agent_facts::input::RunInput::HistorySource {
         source: dummy_ref.clone(),
+        resume_discovery: false,
     })
     .unwrap();
 

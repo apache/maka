@@ -102,6 +102,55 @@ fn fixture_app(fixture: &str) -> nsh_testing::Headless {
     )
 }
 
+#[test]
+fn model_picker_uses_watch_page_until_search() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.wait_for("text:Searches:[]").unwrap();
+    app.type_text("label:Search models and sources", "k")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k"]"#).unwrap();
+    app.wait_for("role:button[Use Plain model · DeepSeek]")
+        .unwrap();
+    assert!(!app.shows("Reasoning model"));
+    app.send_host_event("fixture.publish", serde_json::json!({}))
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k","k"]"#).unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k","k"]"#).unwrap();
+}
+
+#[test]
+fn model_picker_retry_queries_after_watch_failure() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "watchFailed": true,
+            "choices": [{
+                "label": "New model", "sourceName": "Cloud", "thinkingLevels": [],
+                "selection": {"kind": "model", "connectionId": "cloud", "modelId": "new"}
+            }]
+        }),
+    )
+    .unwrap();
+    app.wait_for("role:button[Retry model catalog]").unwrap();
+    app.press("role:button[Retry model catalog]").unwrap();
+    app.wait_for(r#"text:Searches:[""]"#).unwrap();
+    app.wait_for("role:button[Use New model · Cloud]").unwrap();
+}
+
 fn sidebar_hover_app(os: Os) -> nsh_testing::Headless {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-hover-peek.tsx",
@@ -479,11 +528,12 @@ fn sidebar_hover_peek_macos_handoff_pin_scroll_and_clean_unmount() {
     app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_FLOATING).unwrap();
 
-    // Leaving closes after the delay and leaves no hidden focusable controls behind.
+    // Leaving closes after the hover delay + 150ms Presence exit and leaves no focusable controls behind.
     app.hover(SIDEBAR_AWAY).unwrap();
     app.run_for(SIDEBAR_HOVER_CLOSE_DELAY / 2).unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(true));
-    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY).unwrap();
+    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY + std::time::Duration::from_millis(200))
+        .unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
     assert_eq!(
         app.screen().matches("role:button[Navigation actions]"),
@@ -1032,6 +1082,12 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 }
 
+fn close_whats_new(app: &mut nsh_testing::Headless) {
+    app.press("role:button[Done]").unwrap();
+    app.wait_for_gone("role:button[Done]", Duration::from_secs(3))
+        .unwrap();
+}
+
 #[test]
 fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() {
     let mut app = fixture_app("tests/fixtures/whats-new.tsx");
@@ -1039,13 +1095,31 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
     app.wait_for("text:Added PDF preview").unwrap();
     app.wait_for("text:dismissed:0").unwrap();
 
+    // Switching UI locale updates the What's New reminder card immediately via negotiateLocale.
+    app.press("role:button[Locale zh-CN]").unwrap();
+    app.wait_for("text:新增 PDF 预览").unwrap();
+    app.press("role:button[Locale ja]").unwrap();
+    app.wait_for("text:Added PDF preview").unwrap();
+
     // Open full details panel from the non-blocking corner card.
     app.press("role:button[What's New]").unwrap();
     app.wait_for("text:What's New in 0.4.0").unwrap();
     app.wait_for("text:Updated from 0.3.0").unwrap();
 
-    // Closing the details dialog persists dismissal and hides the corner card.
-    app.press("role:button[Done]").unwrap();
+    // Switching UI locale to zh-CN selects localized highlights in the modal; unmatched ja falls back to English.
+    app.wait_for("text:Added PDF preview").unwrap();
+    close_whats_new(&mut app);
+    app.wait_for("text:dismissed:1").unwrap();
+    app.press("role:button[Locale zh-CN]").unwrap();
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:新增 PDF 预览").unwrap();
+    close_whats_new(&mut app);
+    app.press("role:button[Locale ja]").unwrap();
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:Added PDF preview").unwrap();
+
+    // Closing the details dialog hides the modal cleanly.
+    close_whats_new(&mut app);
     app.wait_for("text:dismissed:1").unwrap();
     assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
     assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
@@ -1053,8 +1127,38 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
     // Manual reopen from Settings always works even after dismissal.
     app.press("role:button[Manual What's New]").unwrap();
     app.wait_for("text:What's New in 0.4.0").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
+}
+
+#[test]
+fn whats_new_banner_requires_resolved_notes_for_active_locale_while_manual_open_falls_back() {
+    let mut app = fixture_app("tests/fixtures/whats-new.tsx");
+    app.wait_for("text:bannerVisible:true").unwrap();
+
+    // Switch snapshot to zh-CN-only highlights (no English notes): English UI suppresses auto banner.
+    app.press("role:button[Use Zh-Only Notes]").unwrap();
+    app.wait_for("text:bannerVisible:false").unwrap();
+    assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    // Switching UI locale to zh-CN resolves the localized highlights and presents the banner.
+    app.press("role:button[Locale zh-CN]").unwrap();
+    app.wait_for("text:bannerVisible:true").unwrap();
+    app.wait_for("text:仅中文更新亮点").unwrap();
+
+    // Switching back to English hides the auto banner again, while manual What's New still opens with GitHub fallback copy.
+    app.press("role:button[Locale en]").unwrap();
+    app.wait_for("text:bannerVisible:false").unwrap();
+    assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:What's New in 0.4.0").unwrap();
+    app.wait_for(
+        "text:Updated to 0.4.0. Open the full release notes on GitHub to view every change.",
+    )
+    .unwrap();
+    app.wait_for("role:button[Full release notes]").unwrap();
+    close_whats_new(&mut app);
 }
 
 #[test]
@@ -1081,6 +1185,276 @@ fn whats_new_dismiss_and_terminal_stay_quiet() {
     terminal.run_for(Duration::from_millis(50)).unwrap();
     assert_eq!(
         terminal.screen().matches("text:Updated to 0.4.0"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn whats_new_sidebar_dock_stays_single_mounted_across_modes_and_preserves_dismiss() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    let card = "role:status[Updated to 0.4.0]";
+    app.wait_for(card).unwrap();
+    app.wait_for("text:stateCalls:1").unwrap();
+    assert_eq!(app.screen().count(card), Ok(1));
+
+    let floating_bounds = app.screen().layout(card).unwrap().unwrap().bounds;
+    assert!(
+        floating_bounds.origin.x > px(700.0),
+        "expected top-right floating card when sidebar collapsed, got {:?}",
+        floating_bounds
+    );
+
+    // Expanding the sidebar docks the card inside Conversations above the fixed Settings footer.
+    app.press("role:button[Toggle Sidebar]").unwrap();
+    app.wait_until(
+        "card docks in conversations sidebar",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout(card)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.bounds.origin.x < px(220.0))
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().count(card), Ok(1));
+    assert_eq!(app.screen().matches("role:button[Got it]"), Ok(false));
+    let conv_card = app.screen().layout(card).unwrap().unwrap().bounds;
+    let conv_settings = app
+        .screen()
+        .layout("role:button[Sidebar Settings]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        conv_card.origin.y + conv_card.size.height <= conv_settings.origin.y,
+        "expected docked card above fixed Settings footer: card={:?} footer={:?}",
+        conv_card,
+        conv_settings
+    );
+
+    // Switching to Rooms keeps the card docked above the Rooms Settings footer without jumping.
+    app.press("role:button[Toggle Mode]").unwrap();
+    app.wait_for("text:mode:rooms").unwrap();
+    app.wait_for("role:button[Rooms Settings]").unwrap();
+    app.wait_until(
+        "card docks in rooms sidebar",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout(card)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.bounds.origin.x < px(220.0))
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().count(card), Ok(1));
+    let rooms_card = app.screen().layout(card).unwrap().unwrap().bounds;
+    let rooms_settings = app
+        .screen()
+        .layout("role:button[Rooms Settings]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        rooms_card.origin.y + rooms_card.size.height <= rooms_settings.origin.y,
+        "expected Rooms docked card above Settings footer: card={:?} footer={:?}",
+        rooms_card,
+        rooms_settings
+    );
+
+    // Collapsing moves the single card back to top-right without re-triggering updater.state IPC.
+    app.press("role:button[Toggle Sidebar]").unwrap();
+    app.wait_until(
+        "card moves back to top-right",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout(card)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.bounds.origin.x > px(700.0))
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().count(card), Ok(1));
+    assert_eq!(app.screen().matches("text:stateCalls:1"), Ok(true));
+
+    // Dismissing from the docked sidebar persists across subsequent sidebar toggles.
+    app.press("role:button[Toggle Sidebar]").unwrap();
+    app.wait_until(
+        "card re-docks in sidebar before dismiss",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout(card)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.bounds.origin.x < px(220.0))
+        },
+    )
+    .unwrap();
+    app.press("role:button[Dismiss]").unwrap();
+    app.wait_for("text:dismissed:1").unwrap();
+    assert_eq!(app.screen().count(card), Ok(0));
+    app.press("role:button[Toggle Sidebar]").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.screen().count(card), Ok(0));
+}
+
+#[test]
+fn whats_new_top_right_yields_to_active_toast_and_compact_rooms_drawer() {
+    let card = "role:status[Updated to 0.4.0]";
+
+    // Active Toaster toast suppresses the top-right card and restores it once cleared.
+    let mut desktop = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+    desktop.wait_for(card).unwrap();
+    desktop.press("role:button[Show Toast]").unwrap();
+    desktop.wait_for("text:Connection interrupted").unwrap();
+    assert_eq!(desktop.screen().count(card), Ok(0));
+    desktop.press("role:button[Clear Toast]").unwrap();
+    desktop.wait_for(card).unwrap();
+    assert_eq!(desktop.screen().count(card), Ok(1));
+
+    // Compact viewport (< 768px) Rooms drawer suppresses the top-right fallback card.
+    let mut compact = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(640.0), px(600.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+    compact.wait_for(card).unwrap();
+    compact.press("role:button[Toggle Mode]").unwrap();
+    compact.wait_for("text:mode:rooms").unwrap();
+    assert_eq!(compact.screen().count(card), Ok(1));
+
+    compact.press("role:button[Toggle Sidebar]").unwrap();
+    compact.wait_for("text:Compact Navigation Drawer").unwrap();
+    assert_eq!(compact.screen().count(card), Ok(0));
+
+    compact.press("role:button[Close Drawer]").unwrap();
+    compact.wait_for(card).unwrap();
+    assert_eq!(compact.screen().count(card), Ok(1));
+}
+
+#[test]
+fn whats_new_short_viewports_keep_sidebar_footer_and_modal_chrome_unclipped() {
+    let card = "role:status[Updated to 0.4.0]";
+
+    // At 800x540 with heavy non-scrolling sidebar chrome, docking yields to top-right
+    // so the fixed Settings footer stays completely visible inside the viewport.
+    let mut short_sidebar = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(800.0), px(540.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    short_sidebar.wait_for(card).unwrap();
+    short_sidebar
+        .press("role:button[Toggle Heavy Chrome]")
+        .unwrap();
+    short_sidebar.press("role:button[Toggle Sidebar]").unwrap();
+    short_sidebar.wait_for("text:Heavy sidebar chrome").unwrap();
+    short_sidebar.run_for(Duration::from_millis(50)).unwrap();
+
+    let card_bounds = short_sidebar.screen().layout(card).unwrap().unwrap().bounds;
+    assert!(
+        card_bounds.origin.x > px(380.0),
+        "expected fallback to top-right when 800x540 sidebar lacks vertical budget, got {:?}",
+        card_bounds
+    );
+    let footer_bounds = short_sidebar
+        .screen()
+        .layout("role:button[Sidebar Settings]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        footer_bounds.size.height >= px(30.0)
+            && footer_bounds.origin.y + footer_bounds.size.height <= px(540.0),
+        "expected unclipped Sidebar Settings footer in 800x540 viewport, got {:?}",
+        footer_bounds
+    );
+
+    // At 640x380 with a long changelog, ModalDialog + flexShrink Scroll naturally keeps
+    // both DialogHeader and DialogFooter inside the viewport without crowding or clipping.
+    let mut short_modal = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(640.0), px(380.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+    short_modal
+        .wait_for("role:button[Manual What's New]")
+        .unwrap();
+    short_modal.press("role:button[Manual What's New]").unwrap();
+    short_modal.wait_for("text:What's New in 0.4.0").unwrap();
+    short_modal.wait_for("role:button[Done]").unwrap();
+
+    let header_bounds = short_modal
+        .screen()
+        .layout("text:What's New in 0.4.0")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let done_bounds = short_modal
+        .screen()
+        .layout("role:button[Done]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        header_bounds.origin.y >= px(0.0) && header_bounds.size.height > px(10.0),
+        "expected visible modal header at 380px height, got {:?}",
+        header_bounds
+    );
+    assert!(
+        done_bounds.size.height >= px(28.0)
+            && done_bounds.origin.y + done_bounds.size.height <= px(380.0),
+        "expected unclipped Done footer button at 380px height, got {:?}",
+        done_bounds
+    );
+    assert!(
+        header_bounds.origin.y + header_bounds.size.height < done_bounds.origin.y,
+        "expected non-overlapping header and footer: header={:?} done={:?}",
+        header_bounds,
+        done_bounds
+    );
+    close_whats_new(&mut short_modal);
+    assert_eq!(
+        short_modal.screen().matches("text:What's New in 0.4.0"),
         Ok(false)
     );
 }
@@ -1381,4 +1755,103 @@ fn role_select_hover_does_not_shift_rows_or_leave_footer_gap() {
         short_footer.bounds.origin.y.0 >= 0.0,
         "short viewport pushed footer above viewport: {short_footer:?}"
     );
+}
+
+#[test]
+fn plugin_error_escape_hatches_render_and_trigger_by_root_scope() {
+    let mut app = fixture_app("tests/fixtures/plugin-error-escape-hatch.tsx");
+    app.wait_for("text:Could not load this panel. Remote plugin bundle failed to load")
+        .unwrap();
+
+    // Remote state shows Retry, Switch to this computer, and Open settings; each invokes its callback.
+    app.wait_for("role:button[Retry]").unwrap();
+    app.wait_for("role:button[Switch to this computer]")
+        .unwrap();
+    app.wait_for("role:button[Open settings]").unwrap();
+
+    app.press("role:button[Switch to this computer]").unwrap();
+    app.wait_for("text:counts:retry=0,local=1,settings=0")
+        .unwrap();
+
+    app.press("role:button[Open settings]").unwrap();
+    app.wait_for("text:counts:retry=0,local=1,settings=1")
+        .unwrap();
+
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for("text:counts:retry=1,local=1,settings=1")
+        .unwrap();
+
+    // Narrow sidebar width wraps buttons cleanly within container bounds without clipping.
+    app.press("role:button[Narrow Width]").unwrap();
+    app.wait_until(
+        "narrow container resized to 220px",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout("Error Panel Container")
+                .ok()
+                .flatten()
+                .is_some_and(|info| info.bounds.size.width.0 <= 221.0)
+        },
+    )
+    .unwrap();
+    let container = app
+        .screen()
+        .layout("Error Panel Container")
+        .unwrap()
+        .expect("container layout");
+    let container_left = container.bounds.origin.x.0;
+    let container_right = container_left + container.bounds.size.width.0;
+    for label in [
+        "role:button[Retry]",
+        "role:button[Switch to this computer]",
+        "role:button[Open settings]",
+    ] {
+        let btn = app.screen().layout(label).unwrap().expect(label);
+        let btn_left = btn.bounds.origin.x.0;
+        let btn_right = btn_left + btn.bounds.size.width.0;
+        assert!(
+            !btn.clipped && btn_left >= container_left - 0.5 && btn_right <= container_right + 0.5,
+            "narrow sidebar overflowed or clipped {label}: btn={btn:?}, container={container:?}"
+        );
+    }
+
+    // Local state hides Switch to this computer while keeping Retry and Open settings.
+    app.press("role:button[Set Local]").unwrap();
+    app.wait_until(
+        "local state hides Switch to this computer",
+        Duration::from_secs(2),
+        |screen| screen.matches("role:button[Switch to this computer]") == Ok(false),
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
+    assert_eq!(app.screen().matches("role:button[Open settings]"), Ok(true));
+
+    // When settings are already open, Open settings is suppressed.
+    app.press("role:button[Set Remote]").unwrap();
+    app.press("role:button[Hide Settings]").unwrap();
+    app.wait_until(
+        "open settings hidden while settings overlay is open",
+        Duration::from_secs(2),
+        |screen| screen.matches("role:button[Open settings]") == Ok(false),
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
+    assert_eq!(
+        app.screen().matches("role:button[Switch to this computer]"),
+        Ok(true)
+    );
+
+    // Without shell recovery registered, only Retry remains.
+    app.press("role:button[Clear Recovery]").unwrap();
+    app.wait_until(
+        "cleared recovery leaves only Retry",
+        Duration::from_secs(2),
+        |screen| {
+            screen.matches("role:button[Switch to this computer]") == Ok(false)
+                && screen.matches("role:button[Open settings]") == Ok(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
 }

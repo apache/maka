@@ -46,11 +46,15 @@ const MAX_TASK_ROUNDS: u32 = 64;
 struct ByName {
     id: std::any::TypeId,
     props: Box<dyn crate::element::builder::AnyProps>,
-    /// Where it was made: its context comes from there.
+    /// The run that made its host: it goes with that run, and reads its
+    /// context until a view places it.
     owner: crate::element::Owner,
+    /// Where its element was built: it reads what this one sees and its
+    /// placement does not.
+    caller: crate::element::Owner,
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What asks the platform for the part that registers a component
     /// made by name ([`set_part_requester`]).
     static PART_REQUESTER: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
@@ -98,15 +102,8 @@ type CellRows = Rc<RefCell<CellRowMap>>;
 
 /// The index, owner, and (for [`virtual_list::ListKeys::At`]) last hashed key
 /// of one live cell part of a view's list.
-/// A recycled cell can keep its contents after the row it showed went.
-#[derive(Clone, Copy)]
-struct CellPosition {
-    index: crate::element::Signal<usize>,
-    bound: crate::element::Signal<bool>,
-}
-
 struct CellRow {
-    index: CellPosition,
+    index: crate::element::Signal<usize>,
     owner: crate::element::Owner,
     key: std::cell::Cell<Option<u64>>,
 }
@@ -208,11 +205,6 @@ impl Handlers {
         self.by_node.remove(&node);
     }
 
-    /// Keeps the handlers of the nodes `keep` keeps.
-    pub(super) fn retain_nodes(&mut self, mut keep: impl FnMut(&NodeId) -> bool) {
-        self.by_node.retain(|node, _| keep(node));
-    }
-
     /// Moves node `old`'s handlers to node `new` (a slot's target moving to
     /// another node), after the ones `new` has.
     pub(super) fn rename(&mut self, old: NodeId, new: NodeId) {
@@ -233,6 +225,98 @@ impl Handlers {
     pub(super) fn len(&self) -> usize {
         self.by_node.values().map(Vec::len).sum()
     }
+}
+
+/// A view's listeners of nested components' emitted events, by nested host,
+/// each host's in the order its element was given them. Indexed by node so
+/// mounting, reconciling, emitting and forgetting released nodes stay O(1)
+/// per affected node instead of scanning every listener in the view.
+#[derive(Default)]
+pub(super) struct EventHandlers {
+    by_node: FxHashMap<NodeId, Vec<Listener<dyn Any>>>,
+}
+
+impl EventHandlers {
+    /// Nested component `node`'s event listeners, in order.
+    pub(super) fn of(&self, node: NodeId) -> &[Listener<dyn Any>] {
+        self.by_node.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Replaces `node`'s listeners with `listeners` (must be non-empty);
+    /// returns whether `node` already had listeners.
+    pub(super) fn replace(&mut self, node: NodeId, listeners: Vec<Listener<dyn Any>>) -> bool {
+        debug_assert!(!listeners.is_empty());
+        self.by_node.insert(node, listeners).is_some()
+    }
+
+    /// Drops `node`'s listeners; returns whether `node` had any.
+    pub(super) fn remove(&mut self, node: NodeId) -> bool {
+        self.by_node.remove(&node).is_some()
+    }
+
+    /// Drains every nested host id that currently has listeners.
+    pub(super) fn drain_nodes(&mut self) -> impl Iterator<Item = NodeId> + '_ {
+        self.by_node.drain().map(|(node, _)| node)
+    }
+
+    /// How many listeners there are, on all nested hosts.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_node.values().map(Vec::len).sum()
+    }
+}
+
+/// A view's touch responders, by node.
+#[derive(Default)]
+pub(super) struct Responders {
+    by_node: FxHashMap<NodeId, Rc<ResponderEl>>,
+}
+
+impl Responders {
+    /// Node `node`'s responder, if any.
+    pub(super) fn get(&self, node: NodeId) -> Option<&Rc<ResponderEl>> {
+        self.by_node.get(&node)
+    }
+
+    /// Sets `node`'s responder.
+    pub(super) fn insert(&mut self, node: NodeId, responder: Rc<ResponderEl>) {
+        self.by_node.insert(node, responder);
+    }
+
+    /// Drops `node`'s responder.
+    pub(super) fn remove(&mut self, node: NodeId) {
+        self.by_node.remove(&node);
+    }
+
+    /// Moves node `old`'s responder to node `new` (a slot's target moving to
+    /// another node).
+    pub(super) fn rename(&mut self, old: NodeId, new: NodeId) {
+        if old == new {
+            return;
+        }
+        if let Some(responder) = self.by_node.remove(&old) {
+            self.by_node.insert(new, responder);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.by_node.clear();
+    }
+
+    /// How many responders there are, on all nodes.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_node.len()
+    }
+}
+
+/// Nodes and regions released from a host's view whose per-host records
+/// (`handlers`, `event_handlers`, `responders`, `bound`, `regions`) wait to be
+/// cleaned at the next batch boundary.
+#[derive(Default)]
+pub(super) struct ReleasedHost {
+    pub(super) nodes: Vec<NodeId>,
+    pub(super) regions: Vec<u32>,
 }
 
 /// Beyond this many JS children on a host, maintain an `FxHashSet` index so
@@ -478,11 +562,10 @@ pub(super) struct Instance {
     slots: Vec<(&'static str, NodeId)>,
     /// The view's handlers of native events, by node.
     pub(super) handlers: Handlers,
-    /// The events of nested components, by their host (a handful: a list
-    /// beats a map).
-    pub(super) event_handlers: Vec<(NodeId, Listener<dyn Any>)>,
+    /// The events of nested components, by their host.
+    pub(super) event_handlers: EventHandlers,
     /// The view's parts in the touch responder, by node.
-    pub(super) responders: Vec<(NodeId, Rc<ResponderEl>)>,
+    pub(super) responders: Responders,
     /// The app's `style` on the host, applied after the root's own inline
     /// style and animated values.
     pub(super) app_style: Option<crate::StylePatch>,
@@ -495,8 +578,9 @@ pub(super) struct Instance {
     /// entries.
     pub(super) bound: FxHashMap<NodeId, Box<super::views::BoundNode>>,
     /// The regions owned by this host's view, so unmounting releases them
-    /// without scanning the surface-wide region table.
-    pub(super) regions: Vec<u32>,
+    /// without scanning the surface-wide region table and removing a region
+    /// forgets it in O(1).
+    pub(super) regions: FxHashSet<u32>,
     /// In a view placing its JS children one by one: them, each with
     /// whether it is text, as a signal.
     pub(super) js_kids: Option<crate::element::Signal<Vec<(NodeId, JsText)>>>,
@@ -506,7 +590,7 @@ pub(super) struct Instance {
     cell_owner: Option<crate::element::Owner>,
     /// ... and the index its content reads (its [`Position`]): a cell
     /// that shows another row sets it instead of being built again.
-    cell_position: Option<CellPosition>,
+    row_index: Option<crate::element::Signal<usize>>,
     /// Lazy children a view passes: whether it places them, which what
     /// passes them reads.
     lazy_wanted: Option<crate::element::Signal<bool>>,
@@ -527,6 +611,8 @@ pub(super) struct Instance {
     pub(super) above: Option<NodeId>,
     /// What the view this one is in fills its slots with ([`Fill`]).
     pub(super) fills: Vec<Fill>,
+    /// Version of the latest slot-fill placement in this view.
+    fill_placements: u32,
     /// What the view this one is in gives its element besides styles (its
     /// inline style, animated values, insets): they apply to its root,
     /// after the root's own, as the styles do.
@@ -695,6 +781,9 @@ pub(super) struct Fill {
     from: NodeId,
     /// Where the nested view places them.
     pub(super) at: Placement,
+    /// Increased for each placeholder application; the placeholder keeps
+    /// the version it established.
+    placement_version: u32,
     /// The slot of a component in the nested view whose fill places this
     /// one (`.fill(name, props.slot.place(|s| s))`): its nodes go there.
     forwarded: Option<(NodeId, &'static str)>,
@@ -732,23 +821,24 @@ impl Instance {
             children_wanted: false,
             slots: Vec::new(),
             handlers: Handlers::default(),
-            event_handlers: Vec::new(),
-            responders: Vec::new(),
+            event_handlers: EventHandlers::default(),
+            responders: Responders::default(),
             app_style,
             dirty: false,
             remake: false,
             bound: FxHashMap::default(),
-            regions: Vec::new(),
+            regions: FxHashSet::default(),
             js_kids: None,
             js_kids_dirty: false,
             cell_owner: None,
-            cell_position: None,
+            row_index: None,
             lazy_wanted: None,
             children_owner: None,
             joined: false,
             rooted: None,
             above: None,
             fills: Vec::new(),
+            fill_placements: 0,
             given: None,
             given_changed: false,
             root_insets_applied: (None, None),
@@ -838,6 +928,10 @@ pub(super) struct Expanded {
     /// A list's layout, when this element is a `List`.
     list: Option<Box<ListConfig>>,
     pub(super) part: Part,
+    /// The placement version a `Filled` part established when this element
+    /// was applied. `fill.at` is the current placement: an older part
+    /// leaving after a newer one moved the fill must not take it away again.
+    filled_placement: u32,
     pub(super) children: Vec<Expanded>,
 }
 
@@ -855,6 +949,7 @@ impl Expanded {
             events: EventMask::default(),
             list: None,
             part,
+            filled_placement: 0,
             children: Vec::new(),
         }
     }
@@ -870,8 +965,7 @@ impl Expanded {
                 .attrs
                 .rare
                 .as_ref()
-                .and_then(|r| r.element_ref.as_ref())
-                .is_none()
+                .is_none_or(|r| r.element_ref.is_none() && r.component_ref.is_none())
     }
 }
 
@@ -1008,6 +1102,25 @@ impl OldKeys {
     }
 }
 
+/// Whether element `el` is a shared element or container now: its key
+/// read from its props, static or bound (a bound one read once, untracked;
+/// its binding reads it again when the node takes it).
+fn carries_shared_key(el: &ElNode) -> bool {
+    let carries = |attrs: &Attrs| {
+        attrs.props.iter().any(|p| {
+            matches!(
+                p,
+                Prop::SharedElement(Some(_)) | Prop::SharedBounds(Some(_))
+            )
+        })
+    };
+    if el.bound_attrs.is_empty() {
+        carries(&el.attrs)
+    } else {
+        crate::element::untracked(|| carries(&el.resolved_attrs()))
+    }
+}
+
 /// Whether a slot's place only places it: no styles, props, listeners or
 /// children of its own (what fills it then needs no node around it).
 fn is_plain(el: &ElNode) -> bool {
@@ -1115,6 +1228,32 @@ struct Notifications {
     presses: std::collections::VecDeque<String>,
     /// The listener waiting for a press.
     next_press: Option<AnswerSlot<String>>,
+}
+
+/// One registered [`crate::media_session::MediaSessionAction`] handler and its generation id.
+type MediaActionSlot = (u64, Rc<dyn Fn()>);
+
+/// The app's system media session ([`crate::media_session`]).
+#[derive(Default)]
+struct MediaSessionState {
+    /// Shared snapshot read synchronously by JS and Rust.
+    cell: crate::media_session::MediaSessionCell,
+    /// Registered handlers for `Play`, `Pause` and `Stop`.
+    handlers: [Option<MediaActionSlot>; 3],
+    /// What was last sent to the platform backend.
+    sent_metadata: Option<crate::media_session::MediaMetadata>,
+    sent_state: crate::media_session::MediaSessionPlaybackState,
+    sent_actions: crate::media_session::MediaSessionActions,
+}
+
+impl MediaSessionState {
+    fn actions(&self) -> crate::media_session::MediaSessionActions {
+        crate::media_session::MediaSessionActions::new(
+            self.handlers[0].is_some(),
+            self.handlers[1].is_some(),
+            self.handlers[2].is_some(),
+        )
+    }
 }
 
 /// The links that open the app ([`crate::url_scheme`]).
@@ -1271,6 +1410,16 @@ struct OpenFiles {
     next: Option<AnswerSlot<Vec<std::path::PathBuf>>>,
 }
 
+/// Text other apps shared to the app ([`crate::share_text`]).
+#[derive(Default)]
+struct SharedTexts {
+    /// Shares no listener took yet, at most
+    /// [`crate::share_text::MAX_PENDING`].
+    pending: std::collections::VecDeque<crate::share_text::SharedText>,
+    /// The listener waiting for a share.
+    next: Option<AnswerSlot<crate::share_text::SharedText>>,
+}
+
 /// Later launches of the app ([`crate::single_instance`]).
 #[derive(Default)]
 struct SecondInstances {
@@ -1305,13 +1454,22 @@ pub(super) struct Components {
     by_name: FxHashMap<NodeId, ByName>,
     /// Expanded node -> the host of the component whose view made it.
     pub(super) owners: FxHashMap<NodeId, NodeId>,
-    /// Changes when reconciliation releases an expanded element or raw
-    /// node. A region that only populates or retains nodes needs no sweep
-    /// of its host's listeners and bindings.
-    pub(super) release_generation: u64,
-    /// Region hosts to clean before the next binding/event round. Several
-    /// regions of one view can release nodes in the same patch batch.
-    pub(super) released_hosts: FxHashSet<NodeId>,
+    /// Region hosts to clean before the next binding/event round, with the
+    /// exact nodes and regions released from each host. Several regions of one
+    /// view can release nodes in the same patch batch.
+    pub(super) released_hosts: FxHashMap<NodeId, ReleasedHost>,
+    /// Hosts currently being torn down in [`Core::release_component`]; their
+    /// own releasing nodes and regions need no deferred cleanup entries.
+    releasing_hosts: FxHashSet<NodeId>,
+    /// JS child -> the host JS inserted it in: JS moves a node by
+    /// inserting it elsewhere (no `Remove` first), which the host must
+    /// hear as the child leaving it ([`Core::apply`]).
+    pub(super) js_child_hosts: FxHashMap<NodeId, NodeId>,
+    /// JS children that left a host placing them one by one
+    /// (`children_each`), detached then, whose element in the host's view
+    /// goes at its next render -> that host. Releasing that element leaves
+    /// the node where JS has put it since. Cleared after each commit.
+    pub(super) left_each: FxHashMap<NodeId, NodeId>,
     #[cfg(test)]
     pub(super) cleanup_work: super::views::CleanupWork,
     /// The handlers dispatches looked at to find a node's (for a probe that
@@ -1375,6 +1533,11 @@ pub(super) struct Components {
     /// Slot nodes whose element gives them more than styles -> where that
     /// goes ([`super::slots`]).
     pub(super) slot_targets: FxHashMap<NodeId, super::slots::SlotTarget>,
+    /// Version of the latest placement of each slot node, and its source:
+    /// a `Part::Slot` leaving after a newer one placed the node elsewhere
+    /// must not take it away (as `Fill::placement_version` for fills).
+    pub(super) slot_placements: FxHashMap<NodeId, u32>,
+    pub(super) slot_placement_generation: u32,
     /// The app's elements a slot's props go to -> their slot node.
     pub(super) adopted: FxHashMap<NodeId, NodeId>,
     /// The nodes views wrap a slot's fill in (the place gives it more than
@@ -1388,6 +1551,11 @@ pub(super) struct Components {
     /// While a view's slot content is matched: the nested component's host
     /// and the slot (its regions are the slot's).
     pub(super) filling: Option<(NodeId, &'static str)>,
+    /// While the elements of the branch a `when` or a `catch_error`
+    /// flipped to are matched with the other's, down through the nodes
+    /// they take over: a view with a shared element key, old or new, takes
+    /// part in no matching ([`Core::match_child`]).
+    pub(super) flipping: bool,
     /// The parents nodes moved out of and into since the order watches
     /// last looked (`core/watch.rs`), as an app's keyed reorder moves its
     /// rows: only a watch whose elements share one of them (or an ancestor
@@ -1438,10 +1606,14 @@ pub(super) struct Components {
     audio: FxHashMap<u32, crate::audio::AudioSink>,
     /// What notifications wait for ([`crate::notifications`]).
     notifications: Notifications,
+    /// System media controls ([`crate::media_session`]).
+    media_session: MediaSessionState,
     /// The links that open the app ([`crate::url_scheme`]).
     url_schemes: UrlScheme,
     second_instances: SecondInstances,
     open_files: OpenFiles,
+    /// Text other apps shared to the app ([`crate::share_text`]).
+    shared_texts: SharedTexts,
     /// Calls of the embedding app's functions (`nsh/host`), by request id:
     /// their answers.
     host_calls:
@@ -1464,6 +1636,9 @@ pub(super) struct Components {
     /// The language the app asked to show in (`Some(None)`: the user's
     /// again), for the engine ([`Core::take_locale_request`]).
     pub(super) locale_request: Option<Option<crate::platform::Locale>>,
+    /// The text size the app asked for (`Some(None)`: the user's again),
+    /// for the engine ([`Core::apply_environment_requests`]).
+    pub(super) font_scale_request: Option<Option<f32>>,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1596,8 +1771,10 @@ impl Default for Components {
             instances: FxHashMap::default(),
             by_name: FxHashMap::default(),
             owners: FxHashMap::default(),
-            release_generation: 0,
-            released_hosts: FxHashSet::default(),
+            released_hosts: FxHashMap::default(),
+            releasing_hosts: FxHashSet::default(),
+            js_child_hosts: FxHashMap::default(),
+            left_each: FxHashMap::default(),
             #[cfg(test)]
             cleanup_work: Default::default(),
             #[cfg(test)]
@@ -1633,11 +1810,14 @@ impl Default for Components {
             slot_names: FxHashMap::default(),
             slot_hosts: FxHashMap::default(),
             slot_targets: FxHashMap::default(),
+            slot_placements: FxHashMap::default(),
+            slot_placement_generation: 0,
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
             styles: FxHashMap::default(),
             merges: FxHashMap::default(),
             filling: None,
+            flipping: false,
             moved: Vec::new(),
             lists: FxHashMap::default(),
             environment: Environment::default(),
@@ -1654,6 +1834,7 @@ impl Default for Components {
             clipboard_writes: Default::default(),
             url_requests: Vec::new(),
             locale_request: None,
+            font_scale_request: None,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -1670,9 +1851,11 @@ impl Default for Components {
             next_pick: 1,
             audio: FxHashMap::default(),
             notifications: Notifications::default(),
+            media_session: MediaSessionState::default(),
             url_schemes: UrlScheme::default(),
             second_instances: SecondInstances::default(),
             open_files: OpenFiles::default(),
+            shared_texts: SharedTexts::default(),
             host_calls: FxHashMap::default(),
             next_host_call: 1,
             host_requests: Vec::new(),
@@ -1737,6 +1920,9 @@ impl Components {
         components
             .runtime
             .set_app_url(components.url_schemes.address.clone());
+        components
+            .runtime
+            .set_media_session(components.media_session.cell.clone());
         components.runtime.set_environment(components.environment);
         components.runtime.set_tokens(components.tokens.clone());
         components
@@ -1746,6 +1932,22 @@ impl Components {
         let id = self.next_id;
         self.next_id += 2;
         id
+    }
+
+    pub(super) fn record_released_node(&mut self, host: NodeId, id: NodeId) {
+        if !self.releasing_hosts.contains(&host) {
+            self.released_hosts.entry(host).or_default().nodes.push(id);
+        }
+    }
+
+    pub(super) fn record_released_region(&mut self, host: NodeId, region: u32) {
+        if !self.releasing_hosts.contains(&host) {
+            self.released_hosts
+                .entry(host)
+                .or_default()
+                .regions
+                .push(region);
+        }
     }
 
     pub(super) fn mark(&mut self, host: NodeId) {
@@ -1822,7 +2024,10 @@ fn same(a: &Option<std::rc::Rc<ClassList>>, b: &Option<std::rc::Rc<ClassList>>) 
 impl Components {
     /// The GPU renderer the sets registered as `name`.
     pub(super) fn gpu_renderer(&self, name: &str) -> Option<crate::gpu::GpuSource> {
-        self.registry.registered_gpu_renderer(name).cloned()
+        self.registry
+            .registered_gpu_renderer(name)
+            .cloned()
+            .or_else(|| crate::gpu::builtin_renderer(name))
     }
 }
 
@@ -1880,7 +2085,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let waiting = self.components.by_name.remove(&host).expect("waiting");
-            inner.place(host, waiting.owner);
+            inner.place(host, waiting.owner, waiting.caller);
             inner.set_props(waiting.props.as_any());
             // Its view is made in place of the empty one it showed.
             if let Some(inst) = self.components.instances.get_mut(&host) {
@@ -1895,23 +2100,27 @@ impl<M: TextEngine> Core<M> {
     /// Makes `host` the host of component element `c`: by its type, or
     /// by its registered name ([`crate::element::ComponentElement::by_name`]).
     fn create_instance_for(&mut self, host: NodeId, c: &crate::element::builder::ComponentEl) {
-        let Some(id) = c.by_name else {
-            self.create_instance_of(host, c.name, c.make, c.spec);
+        let Some(type_id) = c.by_name else {
+            self.create_instance_of(host, c.name, c.make, c.spec, c.caller);
             return;
         };
+        let id = type_id();
         if self.is_host(host) {
             return;
         }
         match self.components.registry.make_type(id) {
-            Some((spec, inner)) => self.insert_instance(host, Some(spec), Inner::Component(inner)),
+            Some((spec, inner)) => {
+                self.insert_instance(host, Some(spec), Inner::Component(inner), c.caller)
+            }
             None => {
-                self.insert_instance(host, None, Inner::Missing);
+                self.insert_instance(host, None, Inner::Missing, c.caller);
                 self.components.by_name.insert(
                     host,
                     ByName {
                         id,
                         props: c.props.clone_box(),
                         owner: crate::element::Owner::current(),
+                        caller: c.caller,
                     },
                 );
                 let name = crate::element::component::export_name(c.name);
@@ -2075,6 +2284,25 @@ impl<M: TextEngine> Core<M> {
         self.components.locale_request.take()
     }
 
+    /// Drains both app overrides together. Even a reset to the previous
+    /// value needs a report: JS may have shown another value this turn.
+    #[doc(hidden)]
+    pub fn apply_environment_requests(
+        &mut self,
+        app: &mut crate::platform::HostEnvironment,
+    ) -> bool {
+        let mut requested = false;
+        if let Some(locale) = self.take_locale_request() {
+            app.locale = locale;
+            requested = true;
+        }
+        if let Some(scale) = self.components.font_scale_request.take() {
+            app.font_scale = scale.filter(|s| s.is_finite() && *s > 0.0);
+            requested = true;
+        }
+        requested
+    }
+
     /// The functions components, tasks and module functions asked to run
     /// on the platform's main thread since the last call
     /// ([`crate::element::run_on_main_thread`]), in order: the engine hands
@@ -2082,6 +2310,17 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn take_main_thread_tasks(&mut self) -> Vec<crate::main_thread::MainThreadTask> {
         std::mem::take(&mut self.components.main_thread)
+    }
+
+    /// Queues `f`, the engine's own work, for the platform's main thread
+    /// behind the app's functions: [`Core::take_main_thread_tasks`] hands
+    /// it over with them, after the commit. (The app's own
+    /// `element::run_on_main_thread` needs a component's context.)
+    #[doc(hidden)]
+    pub fn queue_main_thread_task(&mut self, f: impl FnOnce() + Send + 'static) {
+        self.components
+            .main_thread
+            .push(crate::main_thread::MainThreadTask::new(f));
     }
 
     /// The embedding app's design tokens (`None`: the app's again): an app
@@ -2262,7 +2501,17 @@ impl<M: TextEngine> Core<M> {
         }
         let ratio = self.components.environment.pixel_ratio;
         let window = self.components.environment.window;
+        let cues_changed = self.components.environment.keyboard_cues != environment.keyboard_cues;
+        let media_session_was = self.components.environment.media_session;
         self.components.environment = environment;
+        if cues_changed {
+            self.keyboard_cues_changed();
+        }
+        if !media_session_was && environment.media_session {
+            self.sync_media_session();
+        } else if media_session_was && !environment.media_session {
+            self.clear_sent_media_session();
+        }
         // Width and orientation variants follow the window `windowSize()`
         // reports (`Core::class_window`).
         if window != environment.window {
@@ -2283,9 +2532,6 @@ impl<M: TextEngine> Core<M> {
             self.dirty_overlay_listeners();
             self.localize_platform();
             self.update_shaping_locale();
-        }
-        if locale_changed {
-            self.locale_changed();
         }
         // A main window that keeps its placement saves it as it changes.
         if let Some(state) = environment.window_state {
@@ -2538,26 +2784,22 @@ impl<M: TextEngine> Core<M> {
                 // what is given it.
                 let base = self.base_of(id);
                 let cx = self.root_context_of(base).expect("a host");
+                let inst = &self.components.instances[&base];
                 let app = if cx.combined {
-                    cx.app
+                    cx.app.as_ref()
                 } else {
-                    self.components.instances[&base].app_style.clone()
+                    inst.app_style.as_ref()
                 };
-                let base_inst = &self.components.instances[&base];
-                let attrs = base_inst
+                let attrs = inst
                     .bound
                     .get(&base)
                     .map(|node| &node.attrs)
-                    .or_else(|| base_inst.root.as_ref().map(|root| &root.attrs));
-                let (inline, animated) = match attrs {
-                    Some(attrs) => (attrs.inline.clone(), attrs.animated().to_vec()),
-                    None => (None, Vec::new()),
-                };
+                    .or_else(|| inst.root.as_ref().map(|root| &root.attrs));
                 Ok(Some(inline_style(
                     id,
-                    inline.as_deref(),
-                    &animated,
-                    app.as_ref(),
+                    attrs.and_then(|a| a.inline.as_deref()),
+                    attrs.map_or(&[], |a| a.animated()),
+                    app,
                 )))
             }
             // A render's holder joins its host: placed in its placeholder.
@@ -2674,8 +2916,7 @@ impl<M: TextEngine> Core<M> {
                         .collect();
                     for cell in cells {
                         let binds = self.components.instances.get(&cell).is_some_and(|inst| {
-                            inst.cell_position.is_some()
-                                && inst.cell_owner.is_some_and(|o| o.is_live())
+                            inst.row_index.is_some() && inst.cell_owner.is_some_and(|o| o.is_live())
                         });
                         if !binds {
                             self.components.mark(cell);
@@ -2695,11 +2936,10 @@ impl<M: TextEngine> Core<M> {
                     && *current != index as usize
                 {
                     *current = index as usize;
-                    match inst.cell_position {
+                    match inst.row_index {
                         // A view's wrapper keeps its content.
                         Some(row) if inst.cell_owner.is_some_and(|o| o.is_live()) => {
-                            row.index.set(index as usize);
-                            row.bound.set(true);
+                            row.set(index as usize);
                         }
                         _ => self.components.mark(id),
                     }
@@ -2720,6 +2960,12 @@ impl<M: TextEngine> Core<M> {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let (moved, at) = inst.js_children.insert_before(child, before);
+                // Back in the host it left: its element there stays its own.
+                if !self.components.left_each.is_empty()
+                    && self.components.left_each.get(&child) == Some(&parent)
+                {
+                    self.components.left_each.remove(&child);
+                }
                 if is_text {
                     inst.js_texts.insert(child, kind == Kind::RawText);
                 } else if moved {
@@ -2761,6 +3007,9 @@ impl<M: TextEngine> Core<M> {
                 let place = inst.children_at;
                 let empty = inst.js_children.is_empty();
                 if removed {
+                    if place == Placement::Each {
+                        self.components.left_each.insert(child, parent);
+                    }
                     self.mark_js_children_changed(parent);
                     if empty || place == Placement::Each {
                         self.components.mark(parent);
@@ -3203,11 +3452,13 @@ impl<M: TextEngine> Core<M> {
 
     /// Slot node `id` leaves its host.
     fn unslot(&mut self, id: NodeId) {
+        self.components.slot_placements.remove(&id);
         self.drop_slot_target(id);
         if let Some(host) = self.components.slot_hosts.remove(&id) {
             if let Some(inst) = self.components.instances.get_mut(&host) {
                 inst.slots.retain(|(_, n)| *n != id);
             }
+            self.components.record_released_node(host, id);
             self.components.mark(host);
         }
     }
@@ -3231,7 +3482,7 @@ impl<M: TextEngine> Core<M> {
                 (None, Inner::Missing)
             }
         };
-        self.insert_instance(host, spec, inner);
+        self.insert_instance(host, spec, inner, crate::element::Owner::detached());
     }
 
     /// View `host` becomes the host of the component `make` creates (a
@@ -3242,6 +3493,7 @@ impl<M: TextEngine> Core<M> {
         name: &'static str,
         make: fn() -> Box<dyn AnyInstance>,
         spec: fn() -> ComponentSpec,
+        caller: crate::element::Owner,
     ) {
         if self.is_host(host) {
             return;
@@ -3252,14 +3504,17 @@ impl<M: TextEngine> Core<M> {
             .entry(name)
             .or_insert_with(|| Arc::new(spec()))
             .clone();
-        self.insert_instance(host, Some(spec), Inner::Component(make()));
+        self.insert_instance(host, Some(spec), Inner::Component(make()), caller);
     }
 
+    /// `caller`: where a Rust element of the component was built (none for
+    /// JS's), whose context it reads after its own.
     fn insert_instance(
         &mut self,
         host: NodeId,
         spec: Option<Arc<ComponentSpec>>,
         mut inner: Inner,
+        caller: crate::element::Owner,
     ) {
         // A style JS set before the component prop.
         let app_style = self
@@ -3268,9 +3523,10 @@ impl<M: TextEngine> Core<M> {
             .map(|k| self.nodes[k as usize].rare().inline_style.clone())
             .filter(|p| !p.is_empty());
         // A component is made where it is: its lifetime is that run's, and
-        // so is its context until a view places it (`adopt`).
+        // so is its context until a view places it (`adopt`). What neither
+        // provides it reads from where its Rust element was built.
         if let Inner::Component(c) = &mut inner {
-            c.place(host, crate::element::Owner::current());
+            c.place(host, crate::element::Owner::current(), caller);
         }
         let instance = Instance::new(inner, spec, Vec::new(), app_style);
         self.components.instances.insert(host, Box::new(instance));
@@ -3467,11 +3723,7 @@ impl<M: TextEngine> Core<M> {
             };
             inst.dirty = false;
             let rooted = inst.rooted;
-            let before = self.components.release_generation;
             let failed = self.render(host, &mut inst);
-            if self.components.release_generation != before {
-                self.components.released_hosts.insert(host);
-            }
             let rerooted = inst.rooted != rooted;
             self.components.instances.insert(host, inst);
             if rerooted {
@@ -3875,9 +4127,9 @@ impl<M: TextEngine> Core<M> {
                 // The wrapper is the placing component's.
                 let parent = self.list_component_owner(list);
                 let el = self.build_cell(parent, inst, build);
-                inst.cell_position = made.take();
+                inst.row_index = made.take();
                 if let (Some(list), Some(index_sig), Some(owner)) =
-                    (list, inst.cell_position, inst.cell_owner)
+                    (list, inst.row_index, inst.cell_owner)
                     && let Some(state) = self.components.virtual_lists.get(&list)
                 {
                     let key = state
@@ -3933,7 +4185,7 @@ impl<M: TextEngine> Core<M> {
                         if let Some(owner) = inst.cell_owner.take() {
                             owner.dispose();
                         }
-                        inst.cell_position = None;
+                        inst.row_index = None;
                         ElNode::empty_view()
                     }
                     Some((count, row, separator, rows, scope, moves, key_at)) => {
@@ -3962,10 +4214,8 @@ impl<M: TextEngine> Core<M> {
                         // the cell's parent.
                         let parent = scope.unwrap_or_else(|| self.list_component_owner(Some(list)));
                         let el = self.build_cell(parent, inst, build);
-                        inst.cell_position = made.take();
-                        if let (Some(index_sig), Some(owner)) =
-                            (inst.cell_position, inst.cell_owner)
-                        {
+                        inst.row_index = made.take();
+                        if let (Some(index_sig), Some(owner)) = (inst.row_index, inst.cell_owner) {
                             let key = key_at
                                 .as_ref()
                                 .filter(|_| index < count)
@@ -4124,7 +4374,7 @@ impl<M: TextEngine> Core<M> {
             self.bind_parts(host, host, bound, &mut el);
         });
         inst.handlers.clear();
-        inst.event_handlers.clear();
+        self.clear_event_handlers(inst);
         inst.responders.clear();
         let old = inst.root.take();
         let first = old.is_none();
@@ -4240,6 +4490,7 @@ impl<M: TextEngine> Core<M> {
             events,
             list,
             part,
+            filled_placement: 0,
             children,
         });
         self.children_placed(host, inst, old_place);
@@ -4256,7 +4507,7 @@ impl<M: TextEngine> Core<M> {
         };
         let part = Part::Component(c.name);
         inst.handlers.clear();
-        inst.event_handlers.clear();
+        self.clear_event_handlers(inst);
         inst.responders.clear();
         let old_place = std::mem::replace(&mut inst.children_at, Placement::None);
         let prev = match inst.root.take() {
@@ -4391,6 +4642,7 @@ impl<M: TextEngine> Core<M> {
     /// its root takes them.
     pub(super) fn set_given(&mut self, host: NodeId, mut attrs: Attrs) {
         attrs.set_element_ref(None);
+        attrs.set_component_ref(None);
         let given = (attrs != Attrs::default()).then(|| Box::new(attrs));
         let Some(inst) = self.components.instances.get_mut(&host) else {
             return;
@@ -4530,16 +4782,25 @@ impl<M: TextEngine> Core<M> {
             let empty = crate::element::builder::RareAttrs::default();
             let nr = new.rare.as_deref().unwrap_or(&empty);
             let or = old.rare.as_deref().unwrap_or(&empty);
-            if or.element_ref != nr.element_ref
-                && let Some(r) = &or.element_ref
-            {
-                r.detach(node);
-            }
-            if let Some(r) = &nr.element_ref {
-                r.attach(node);
+            for (old, new) in [
+                (&or.element_ref, &nr.element_ref),
+                (&or.component_ref, &nr.component_ref),
+            ] {
+                if old != new
+                    && let Some(r) = old
+                {
+                    r.detach(node);
+                }
+                if let Some(r) = new {
+                    r.attach(node);
+                }
             }
             if nr.render != or.render {
                 self.update_render(node, or.render.as_ref(), nr.render.as_ref());
+            }
+            if nr.fallback_image_button != or.fallback_image_button {
+                let key = self.key(id).expect("mounted image wrapper");
+                self.set_fallback_image_button(key, nr.fallback_image_button.clone());
             }
         }
         let mut props = std::mem::take(&mut self.components.props);
@@ -4556,12 +4817,14 @@ impl<M: TextEngine> Core<M> {
             let empty = crate::element::builder::RareAttrs::default();
             let nr = new.rare.as_deref().unwrap_or(&empty);
             let or = old.rare.as_deref().unwrap_or(&empty);
-            if nr.drawing != or.drawing
-                && let Some(drawing) = &nr.drawing
+            // The painter's drawing goes to the canvas as it is (no copy); a
+            // new recording of the same drawing is compared once, there.
+            if let Some(drawing) = &nr.drawing
+                && or.drawing.as_ref().is_none_or(|o| !Arc::ptr_eq(o, drawing))
             {
                 let _ = self.apply_op(Op::Draw {
                     id,
-                    drawing: Box::new((**drawing).clone()),
+                    drawing: drawing.clone(),
                 });
             }
             if nr.window != or.window
@@ -4613,6 +4876,10 @@ impl<M: TextEngine> Core<M> {
             old.0.clone()
         } else if style.is_empty() {
             None
+        } else if self.restyling_bound && !style.is_bound() {
+            // A binding's value: lowered afresh, not cached (see
+            // `Core::restyling_bound`).
+            Some(std::rc::Rc::new(style.lower()))
         } else {
             Some(self.components.lowered(style))
         };
@@ -4691,7 +4958,6 @@ impl<M: TextEngine> Core<M> {
         // gives it, not also what the runs before gave it.
         if old.bits() != 0 {
             inst.handlers.remove(id);
-            inst.responders.retain(|(n, _)| *n != id);
         }
         for (kind, handler) in &el.handlers {
             mask.set(*kind, true);
@@ -4700,7 +4966,9 @@ impl<M: TextEngine> Core<M> {
         // The responder hears the touches the platform reports.
         if let Some(responder) = &el.responder {
             mask.set(EventKind::Touch, true);
-            inst.responders.push((id, responder.clone()));
+            inst.responders.insert(id, responder.clone());
+        } else if old.bits() != 0 {
+            inst.responders.remove(id);
         }
         // Only the events that changed (with a slot's own when the node
         // takes a slot's props: they stay).
@@ -4766,7 +5034,7 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
-        let (out, placeholder) = self.match_children(parent, old, new, host, inst);
+        let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
         self.set_region_anchors(&out, inst, Anchor::End);
         let nested = parent != host && self.is_host(parent);
@@ -4775,7 +5043,7 @@ impl<M: TextEngine> Core<M> {
                 let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
                 inst.children_at = Placement::Nested(parent, anchor);
             }
-            self.place_filled(&out, inst, Anchor::End, |anchor| {
+            self.place_filled(&mut out, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
             });
             self.fill_nested(parent, &out, host, inst);
@@ -4786,7 +5054,7 @@ impl<M: TextEngine> Core<M> {
             let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
             inst.children_at = Placement::At(parent, anchor);
         }
-        self.place_filled(&out, inst, Anchor::End, |anchor| {
+        self.place_filled(&mut out, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
         });
         // The native children in the view's order: the JS children in the
@@ -5352,7 +5620,9 @@ impl<M: TextEngine> Core<M> {
                         .is_some_and(|o| o.part == Part::Slot && o.id == node)
                 });
                 let prev = at.and_then(|j| old[j].take());
-                out.push(self.reconcile_slot(prev, node, el, host, inst));
+                let mut e = self.reconcile_slot(prev, node, el, host, inst);
+                self.stamp_slot_placement(node, &mut e);
+                out.push(e);
             }
             ElKind::Children => {
                 if placeholder.is_some() || inst.children_at != Placement::None {
@@ -5424,6 +5694,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.components.props = props;
                 let mut e = self.reconcile_slot(prev, node, el, host, inst);
+                self.stamp_slot_placement(node, &mut e);
                 e.list = Some(Box::new(config));
                 let rows = self.rows_of_list(node);
                 self.components.lists.insert(node, (list.row.clone(), rows));
@@ -5459,13 +5730,27 @@ impl<M: TextEngine> Core<M> {
                     ElKind::Raw => Part::Raw,
                     _ => Part::Node,
                 };
+                // Across a `when`'s (or a `catch_error`'s) flip, views with
+                // a shared element key are the ends of a shared element's
+                // move, as TSX's branches made anew are: they take part in
+                // no matching. A new one is made anew, and an old one is no
+                // candidate (it takes no place of what has no key, which
+                // keeps its node in order), so it leaves with what is not
+                // matched.
+                let flipping = self.components.flipping;
                 // A component made again is a new one, as in TSX: it runs
                 // once, so an old instance cannot take a new element (its
                 // view would keep what it made from the old props).
-                let at = if matches!(part, Part::Component(_)) {
+                let at = if matches!(part, Part::Component(_))
+                    || (flipping && carries_shared_key(&el))
+                {
                     None
                 } else {
-                    let matches = |o: &Expanded| o.tag == el.tag && o.part == part;
+                    let matches = |o: &Expanded| {
+                        o.tag == el.tag
+                            && o.part == part
+                            && !(flipping && self.key(o.id).is_ok_and(|k| self.has_shared_key(k)))
+                    };
                     match &el.key {
                         Some(k) => keys.find(old, k, matches),
                         None if keys.is_missed_unkeyed(el.tag, part) => None,
@@ -5850,7 +6135,7 @@ impl<M: TextEngine> Core<M> {
     /// places what fills its slots: `place` of what follows each.
     pub(super) fn place_filled(
         &self,
-        out: &[Expanded],
+        out: &mut [Expanded],
         inst: &mut Instance,
         end: Anchor,
         place: impl Fn(Anchor) -> Placement,
@@ -5858,12 +6143,19 @@ impl<M: TextEngine> Core<M> {
         if inst.fills.is_empty() {
             return;
         }
-        for (i, e) in out.iter().enumerate() {
+        for i in 0..out.len() {
+            let at = match out[i].part {
+                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], inst, end)),
+                _ => Placement::None,
+            };
+            let e = &mut out[i];
             let Part::Filled(name) = e.part else {
                 continue;
             };
-            let at = place(self.anchor_after(&out[i + 1..], inst, end));
             if let Some(fill) = inst.fills.iter_mut().find(|f| f.name == name) {
+                inst.fill_placements = inst.fill_placements.wrapping_add(1).max(1);
+                fill.placement_version = inst.fill_placements;
+                e.filled_placement = inst.fill_placements;
                 fill.at = at;
             }
         }
@@ -5877,9 +6169,19 @@ impl<M: TextEngine> Core<M> {
         }
         match e.part {
             Part::Filled(name) => {
+                if e.filled_placement == 0 {
+                    return;
+                }
                 let Some(fill) = inst.fills.iter_mut().find(|f| f.name == name) else {
                     return;
                 };
+                // Another part already placed this fill again. Its nodes
+                // are there, not here: taking them away now would undo the
+                // move (the order two sibling regions of one commit run in
+                // is not the order of the rows they render).
+                if fill.placement_version != e.filled_placement {
+                    return;
+                }
                 let at = std::mem::replace(&mut fill.at, Placement::None);
                 if at == Placement::None {
                     return;
@@ -5958,9 +6260,10 @@ impl<M: TextEngine> Core<M> {
         let old = std::mem::take(&mut target.fills);
         let mut joining = Vec::new();
         for (name, parts) in fills {
-            let (at, forwarded, same) = match old.iter().find(|f| f.name == name) {
-                Some(f) => (f.at, f.forwarded, f.parts == parts),
-                None => (Placement::None, None, false),
+            let (at, placement_version, forwarded, same) = match old.iter().find(|f| f.name == name)
+            {
+                Some(f) => (f.at, f.placement_version, f.forwarded, f.parts == parts),
+                None => (Placement::None, 0, None, false),
             };
             changed |= !same;
             if !same {
@@ -5971,6 +6274,7 @@ impl<M: TextEngine> Core<M> {
                 parts,
                 from: host,
                 at,
+                placement_version,
                 forwarded,
             });
         }
@@ -6311,8 +6615,23 @@ impl<M: TextEngine> Core<M> {
             events,
             list: None,
             part: Part::Slot,
+            filled_placement: 0,
             children: Vec::new(),
         }
+    }
+
+    /// Stamps the placement version of a `Part::Slot` node: a placeholder
+    /// leaving after a newer one placed the node must not take it away.
+    /// Wrappers `reconcile_wrapper` makes are not slots and stay out.
+    fn stamp_slot_placement(&mut self, node: NodeId, e: &mut Expanded) {
+        self.components.slot_placement_generation = self
+            .components
+            .slot_placement_generation
+            .wrapping_add(1)
+            .max(1);
+        let generation = self.components.slot_placement_generation;
+        self.components.slot_placements.insert(node, generation);
+        e.filled_placement = generation;
     }
 
     /// The node of `host`'s view element `el` wraps a slot's fill in (its
@@ -6464,25 +6783,28 @@ impl<M: TextEngine> Core<M> {
                 let user = (!el.style.is_empty()).then(|| self.components.lowered(&el.style));
                 self.set_user(id, user);
             }
-            // Made again, it hears this run's listeners only.
-            if kept {
-                inst.event_handlers.retain(|(n, _)| *n != id);
-            }
             // The view's listeners of its node's events, after its root's.
             if self.is_host(id) {
                 self.set_given_handlers(id, std::mem::take(&mut el.handlers));
             }
-            inst.event_handlers
-                .extend(c.on_event.into_iter().map(|listener| (id, listener)));
-            // Its `ComponentRef`.
+            // Made again, it hears this run's listeners only.
+            self.set_event_handlers(inst, id, c.on_event, kept);
+            // Its refs: an `ElementRef` and its `ComponentRef`, both naming
+            // its node.
             let element_ref = el.attrs.take_element_ref();
-            if old_attrs.element_ref() != element_ref.as_ref()
-                && let Some(r) = old_attrs.element_ref()
-            {
-                r.detach(id);
-            }
-            if let Some(r) = &element_ref {
-                r.attach(id);
+            let component_ref = el.attrs.take_component_ref();
+            for (old, new) in [
+                (old_attrs.element_ref(), element_ref.as_ref()),
+                (old_attrs.component_ref(), component_ref.as_ref()),
+            ] {
+                if old != new
+                    && let Some(r) = old
+                {
+                    r.detach(id);
+                }
+                if let Some(r) = new {
+                    r.attach(id);
+                }
             }
             // The tooltip it gives the root: an element of this view, which
             // the root's node shows as it shows JS's.
@@ -6552,6 +6874,7 @@ impl<M: TextEngine> Core<M> {
             children.extend(tooltip);
             let mut kept_attrs = Attrs::default();
             kept_attrs.set_element_ref(element_ref);
+            kept_attrs.set_component_ref(component_ref);
             return Expanded {
                 id,
                 tag: el.tag,
@@ -6563,6 +6886,7 @@ impl<M: TextEngine> Core<M> {
                 events: EventMask::default(),
                 list: None,
                 part,
+                filled_placement: 0,
                 children,
             };
         }
@@ -6615,6 +6939,7 @@ impl<M: TextEngine> Core<M> {
             events,
             list,
             part,
+            filled_placement: 0,
             children,
         }
     }
@@ -6693,6 +7018,7 @@ impl<M: TextEngine> Core<M> {
             events: EventMask::default(),
             list: None,
             part: Part::Raw,
+            filled_placement: 0,
             children: Vec::new(),
         }
     }
@@ -6993,8 +7319,8 @@ impl<M: TextEngine> Core<M> {
                     if remake {
                         // The content owner can die while the slot still has a row.
                         *index = slots[slot].requested.map_or(usize::MAX, |i| i as usize);
-                    } else if let Some(position) = inst.cell_position {
-                        *index = position.index.get_untracked();
+                    } else if let Some(row) = inst.row_index {
+                        *index = row.get_untracked();
                     }
                 }
                 if remake && !inst.dirty {
@@ -7066,11 +7392,10 @@ impl<M: TextEngine> Core<M> {
                         }
                         // A view's cell keeps its content: what reads its
                         // position follows.
-                        if let Some(row) = inst.cell_position
+                        if let Some(row) = inst.row_index
                             && inst.cell_owner.is_some_and(|o| o.is_live())
                         {
-                            row.index.set(index);
-                            row.bound.set(true);
+                            row.set(index);
                             if let Some(key_at) = &key_at
                                 && index < count
                                 && let Some(cell_row) = rows.borrow().get(&part)
@@ -7190,12 +7515,18 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn release_id(&mut self, id: NodeId) {
-        self.components.release_generation = self.components.release_generation.wrapping_add(1);
+        self.release_id_in(id, None);
+    }
+
+    /// [`Self::release_id`] for a node taken out of fill holder `left`
+    /// before what was in it was released ([`Self::take_out_released`]):
+    /// its parent no longer tells.
+    fn release_id_in(&mut self, id: NodeId, left: Option<NodeId>) {
         if let Some(host) = self.components.owners.remove(&id) {
             // Cells can replace/empty their static root outside a region's
-            // matching pass. Their released bindings need the same sweep
+            // matching pass. Their released bindings need the same cleanup
             // even if the next region only populates new nodes.
-            self.components.released_hosts.insert(host);
+            self.components.record_released_node(host, id);
         }
         self.forget_node_extras(id);
         // A root component's host is its view's: only the name goes.
@@ -7204,8 +7535,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         // A fill's node in a holder: the slot's props follow what is left.
-        let holder = if self.components.fill_holders.is_empty() {
-            None
+        let holder = if left.is_some() || self.components.fill_holders.is_empty() {
+            left
         } else {
             self.key(id)
                 .ok()
@@ -7223,13 +7554,30 @@ impl<M: TextEngine> Core<M> {
     /// Frees an expanded element and what it rendered (a slot's node is
     /// JS's: it only leaves the tree).
     pub(super) fn release_expanded(&mut self, e: Expanded) {
-        // Slot/JS nodes can lose this view's part without being deleted or
-        // leaving `owners`, so count expanded releases as well as raw IDs.
-        self.components.release_generation = self.components.release_generation.wrapping_add(1);
+        // While a view carries a shared element key, a view leaves the tree
+        // before what is in it is released, as JS takes a view out before
+        // releasing it: a shared element it takes away is noted with all it
+        // holds (`shared.rs`), and the views in it leave a view that no
+        // longer shows. Otherwise each leaves its parent as it is released.
+        let left = if self.shared.views.is_empty() {
+            None
+        } else {
+            self.take_out_released(&e)
+        };
         match e.part {
             Part::Slot => {
-                self.drop_slot_target(e.id);
-                self.detach_id(e.id);
+                // A newer placeholder placed this node since this one did:
+                // it is where that put it, not this one's to take away
+                // (the order two sibling regions of one commit run in is
+                // not the order of the rows they render).
+                let stale = e.filled_placement != 0
+                    && self.components.slot_placements.get(&e.id).copied()
+                        != Some(e.filled_placement);
+                if !stale {
+                    self.components.slot_placements.remove(&e.id);
+                    self.drop_slot_target(e.id);
+                    self.detach_id(e.id);
+                }
                 return;
             }
             // The JS children are placed (or detached) by the view, and
@@ -7242,9 +7590,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return;
             }
-            // A JS child leaves the wrapper being released.
+            // A JS child leaves the wrapper being released, unless it left
+            // the host before (detached then): JS may have put it in a
+            // view of its own since (#5306).
             Part::JsChild => {
-                self.detach_id(e.id);
+                if self.components.left_each.is_empty()
+                    || self.components.left_each.remove(&e.id).is_none()
+                {
+                    self.detach_id(e.id);
+                }
                 return;
             }
             Part::Raw => {
@@ -7272,8 +7626,13 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
-        if let Some(r) = e.attrs.rare.as_ref().and_then(|r| r.element_ref.as_ref()) {
-            r.detach(e.id);
+        if let Some(rare) = e.attrs.rare.as_ref() {
+            for r in [&rare.element_ref, &rare.component_ref]
+                .into_iter()
+                .flatten()
+            {
+                r.detach(e.id);
+            }
         }
         for c in e.children {
             self.release_expanded(c);
@@ -7281,7 +7640,32 @@ impl<M: TextEngine> Core<M> {
         if let Some((_, raw)) = e.text {
             self.release_id(raw);
         }
-        self.release_id(e.id);
+        self.release_id_in(e.id, left);
+    }
+
+    /// Takes the node of `e`, about to be released with what is in it, out
+    /// of its parent ([`Self::release_expanded`]); not an alias (its node
+    /// is the host's, which stays). Returns the fill holder it left: the
+    /// slot's props follow what is left once it is released
+    /// ([`Self::release_id_in`]), not before, which would apply them to a
+    /// node about to be deleted and take them back.
+    fn take_out_released(&mut self, e: &Expanded) -> Option<NodeId> {
+        if !matches!(e.part, Part::Node | Part::Component(_) | Part::VirtualList)
+            || self.is_alias(e.id)
+        {
+            return None;
+        }
+        let key = self.key(e.id).ok()?;
+        let parent = self.nodes[key as usize].parent;
+        if parent == NO_KEY {
+            return None;
+        }
+        let parent_id = self.nodes[parent as usize].id;
+        let holder = (!self.components.fill_holders.is_empty()
+            && self.components.fill_holders.contains(&parent_id))
+        .then_some(parent_id);
+        self.unlink(key, false);
+        holder
     }
 
     /// Frees what a component made (not its host nor its JS children,
@@ -7298,6 +7682,8 @@ impl<M: TextEngine> Core<M> {
         let Some(mut inst) = self.components.instances.remove(&host) else {
             return;
         };
+        self.components.released_hosts.remove(&host);
+        self.components.releasing_hosts.insert(host);
         // The app's element in a slot: the holder takes the slot's props.
         self.target_released(host);
         if self
@@ -7344,6 +7730,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         for (_, node) in inst.slots {
+            self.components.slot_placements.remove(&node);
             self.drop_slot_target(node);
             self.components.slot_hosts.remove(&node);
             if !in_content(node) {
@@ -7354,27 +7741,28 @@ impl<M: TextEngine> Core<M> {
             // The component its root is, with its alias.
             if matches!(root.part, Part::Component(_)) {
                 self.release_expanded(root);
-                return;
-            }
-            let node = self.native_id(host);
-            if let Some(r) = root
-                .attrs
-                .rare
-                .as_ref()
-                .and_then(|r| r.element_ref.as_ref())
-            {
-                r.detach(node);
-            }
-            if root.part == Part::VirtualList {
-                self.release_virtual_list(node);
-            }
-            if let Some((_, raw)) = root.text {
-                self.release_id(raw);
-            }
-            for c in root.children {
-                self.release_expanded(c);
+            } else {
+                let node = self.native_id(host);
+                if let Some(rare) = root.attrs.rare.as_ref() {
+                    for r in [&rare.element_ref, &rare.component_ref]
+                        .into_iter()
+                        .flatten()
+                    {
+                        r.detach(node);
+                    }
+                }
+                if root.part == Part::VirtualList {
+                    self.release_virtual_list(node);
+                }
+                if let Some((_, raw)) = root.text {
+                    self.release_id(raw);
+                }
+                for c in root.children {
+                    self.release_expanded(c);
+                }
             }
         }
+        self.components.releasing_hosts.remove(&host);
     }
 
     /// Releases the component's own list `id`: its cells, and what knew of
@@ -7405,7 +7793,12 @@ impl<M: TextEngine> Core<M> {
             .then(|| self.geometries.remove(&id))
             .flatten()
             .map(crate::text::GeometryScope::enter);
-        let handled = self.dispatch_event(id, kind, payload);
+        // One batch per event: effects run once after the handler, with
+        // every write it made (reads inside still see each write; a
+        // component API the handler uses runs them first, `reactive::flush`).
+        let handled = crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+            self.dispatch_event(id, kind, payload)
+        });
         self.flush_component_emits();
         handled
     }
@@ -7473,6 +7866,29 @@ impl<M: TextEngine> Core<M> {
     pub fn listens(&self, id: NodeId, event: EventKind) -> bool {
         self.key(id)
             .is_ok_and(|key| self.nodes[key as usize].mounted_events().contains(event))
+    }
+
+    /// Whether `id` is a `<PluginSurface>` node that is currently detached from
+    /// the live tree (for example removed while JS still holds a `ref`). Used
+    /// by the engine to drop stale in-flight bridge/lifecycle events queued
+    /// before `MountItem::Remove` stops the child VM.
+    pub fn is_detached_plugin_surface(&self, id: NodeId) -> bool {
+        let Ok(mut key) = self.key(id) else {
+            return false;
+        };
+        if self.nodes[key as usize].kind != Kind::PluginSurface {
+            return false;
+        }
+        loop {
+            let node = &self.nodes[key as usize];
+            if node.id == crate::ROOT_ID {
+                return false;
+            }
+            if node.parent == NO_KEY {
+                return true;
+            }
+            key = node.parent;
+        }
     }
 
     /// Whether `id` or an enabled logical ancestor up to its window root
@@ -7556,7 +7972,18 @@ impl<M: TextEngine> Core<M> {
         };
         // A native text input owns the keys that edit it: an ancestor's
         // capture never intercepts its typing, caret or editing commands.
-        if self.nodes[key as usize].kind == Kind::Input {
+        // Only the keys it does not use go on (a function key, Tab on a
+        // single-line field).
+        if self.nodes[key as usize].kind == Kind::Input
+            && !crate::keyboard::input_passes_key(
+                keystroke,
+                self.nodes[key as usize]
+                    .input
+                    .as_ref()
+                    .is_some_and(|i| i.config.multiline),
+                false,
+            )
+        {
             return false;
         }
         let window = self.key_window(key);
@@ -7675,11 +8102,17 @@ impl<M: TextEngine> Core<M> {
         if self.drop_cancelled_press(id, kind, payload) {
             return true;
         }
+        // An aux click whose press target was removed during `onMouseUp` (or
+        // whose listener was unmounted/disabled meanwhile) reaches no one.
+        if self.drop_cancelled_aux_click(id, kind, payload) {
+            return true;
+        }
         // Touches come on the root with the listening nodes around each
         // finger: the components hear theirs, JS its own.
         if kind == EventKind::Touch && id == ROOT_ID {
             if let EventPayload::Touch(touch) = payload {
                 self.overlay_touches(touch);
+                self.drag_touches(touch);
                 self.touches(payload, touch);
             }
             return false;
@@ -7705,6 +8138,11 @@ impl<M: TextEngine> Core<M> {
         // handlers were registered on: only this dispatch can make one.
         let _target = matches!(kind, EventKind::DownloadPending | EventKind::Download)
             .then(|| crate::element::download_target(id, Rc::downgrade(&self.components.executor)));
+        // A list that follows its end tracks the scroll lifecycle for
+        // itself (`SCROLL_OWNERSHIP_EVENTS` are mounted for it): JS still
+        // hears the event when it subscribed to it, but it is never the
+        // event's only audience.
+        let scroll_owned = self.list_scroll_lifecycle(id, kind);
         if self.platform_event(id, kind, payload) {
             return true;
         }
@@ -7723,7 +8161,7 @@ impl<M: TextEngine> Core<M> {
             }
             let given = self.handle_given(base, kind, payload);
             // JS listening on the host hears it too.
-            return (own || given) && !self.js_listens(base, kind);
+            return (own || given || scroll_owned) && !self.js_listens(base, kind);
         }
         // A component's own list reports its viewable rows as they settle.
         if kind == EventKind::ViewableItemsChange && self.components.virtual_lists.contains_key(&id)
@@ -7751,8 +8189,36 @@ impl<M: TextEngine> Core<M> {
             self.handle(host, id, kind, payload);
         }
         // The core's nodes (odd ids) are the components': JS does not know
-        // them.
-        (slot_of.is_some() || owner.is_some()) && id % 2 == 1
+        // them. A lifecycle event a list watched internally goes on to JS
+        // only when JS subscribed to it.
+        let swallowed = scroll_owned
+            && self
+                .key(id)
+                .ok()
+                .is_some_and(|key| !self.nodes[key as usize].events.contains(kind));
+        (slot_of.is_some() || owner.is_some()) && id % 2 == 1 || swallowed
+    }
+
+    /// A scroll lifecycle event on a list that follows its end updates
+    /// who owns its scroll (`ListState::scroll_lifecycle`); returns
+    /// whether a watching list took it, so the caller keeps it from JS
+    /// when JS did not subscribe — the mask mounts these events for the
+    /// core, not for the app.
+    fn list_scroll_lifecycle(&mut self, id: NodeId, kind: EventKind) -> bool {
+        if !super::list::SCROLL_OWNERSHIP_EVENTS.contains(&kind) {
+            return false;
+        }
+        let Ok(key) = self.key(id) else {
+            return false;
+        };
+        let Some(list) = self.nodes[key as usize].list.as_mut() else {
+            return false;
+        };
+        if !list.watches_scroll_ownership() {
+            return false;
+        }
+        list.scroll_lifecycle(kind);
+        true
     }
 
     /// The JS name of the component whose view has node `id` (`Button`),
@@ -7833,9 +8299,8 @@ impl<M: TextEngine> Core<M> {
             .instances
             .get(&host)?
             .responders
-            .iter()
-            .find(|(n, _)| *n == id)
-            .map(|(_, r)| r.clone())
+            .get(id)
+            .cloned()
     }
 
     /// Runs `listener` of a node of `host`'s view (or of a list row of it);
@@ -8030,6 +8495,114 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn app_url_cell(&self) -> crate::url_scheme::AppUrlCell {
         self.components.url_schemes.address.clone()
+    }
+
+    /// The engine's media session snapshot, shared with every VM's `System`.
+    #[doc(hidden)]
+    pub fn media_session_cell(&self) -> crate::media_session::MediaSessionCell {
+        self.components.media_session.cell.clone()
+    }
+
+    /// Applies a `MediaSession` update: kept in [`MediaSessionState`], and
+    /// forwarded to the platform where [`Environment::media_session`] holds.
+    fn media_session_action(&mut self, request: crate::element::MediaSessionRequest) {
+        use crate::element::MediaSessionRequest;
+        if !self.access.allows_media_session() {
+            return;
+        }
+        let state = &mut self.components.media_session;
+        match request {
+            MediaSessionRequest::SetMetadata(metadata) => {
+                state.cell.set_metadata(metadata);
+            }
+            MediaSessionRequest::SetPlaybackState(playback) => {
+                state.cell.set_playback_state(playback);
+            }
+            MediaSessionRequest::SetAction {
+                action,
+                id,
+                handler,
+            } => {
+                state.handlers[action.index()] = handler.map(|h| (id, h));
+            }
+            MediaSessionRequest::ClearActionIf { action, id } => {
+                if state.handlers[action.index()]
+                    .as_ref()
+                    .is_some_and(|(cur, _)| *cur == id)
+                {
+                    state.handlers[action.index()] = None;
+                }
+            }
+        }
+        self.sync_media_session();
+    }
+
+    /// Sends any unsent media session state to the platform when
+    /// [`Environment::media_session`] holds and the capability is granted.
+    fn sync_media_session(&mut self) {
+        use crate::media_session::MediaSessionCommand;
+        if !self.access.allows_media_session() || !self.components.environment.media_session {
+            return;
+        }
+        let mut commands = Vec::new();
+        {
+            let state = &mut self.components.media_session;
+            let metadata = state.cell.metadata();
+            if metadata != state.sent_metadata {
+                state.sent_metadata = metadata.clone();
+                commands.push(MediaSessionCommand::SetMetadata(metadata));
+            }
+            let playback = state.cell.playback_state();
+            if playback != state.sent_state {
+                state.sent_state = playback;
+                commands.push(MediaSessionCommand::SetPlaybackState(playback));
+            }
+            let actions = state.actions();
+            if actions != state.sent_actions {
+                state.sent_actions = actions;
+                commands.push(MediaSessionCommand::SetActions(actions));
+            }
+        }
+        for command in commands {
+            let _ = self.apply_op(Op::Command {
+                id: crate::ROOT_ID,
+                command: Command::MediaSession(command),
+            });
+        }
+    }
+
+    /// Releases anything sent to the platform's media session when
+    /// [`Environment::media_session`] turns off, keeping the app's held state
+    /// so turning it back on later flushes it again.
+    fn clear_sent_media_session(&mut self) {
+        use crate::media_session::{
+            MediaSessionActions, MediaSessionCommand, MediaSessionPlaybackState,
+        };
+        let mut commands = Vec::new();
+        {
+            let state = &mut self.components.media_session;
+            if state.sent_actions != MediaSessionActions::default() {
+                state.sent_actions = MediaSessionActions::default();
+                commands.push(MediaSessionCommand::SetActions(
+                    MediaSessionActions::default(),
+                ));
+            }
+            if state.sent_state != MediaSessionPlaybackState::None {
+                state.sent_state = MediaSessionPlaybackState::None;
+                commands.push(MediaSessionCommand::SetPlaybackState(
+                    MediaSessionPlaybackState::None,
+                ));
+            }
+            if state.sent_metadata.take().is_some() {
+                commands.push(MediaSessionCommand::SetMetadata(None));
+            }
+        }
+        for command in commands {
+            let _ = self.apply_op(Op::Command {
+                id: crate::ROOT_ID,
+                command: Command::MediaSession(command),
+            });
+        }
     }
 
     /// Hands `url`, a link the system gave the app, to the listener, or
@@ -8348,6 +8921,13 @@ impl<M: TextEngine> Core<M> {
             }
             Action::ReportViewable(list) => self.report_viewable(list),
             Action::Hint(overlay) => self.hint_due(overlay),
+            Action::DragTick(session) => self.drag_tick(session),
+            Action::DropAnswer {
+                session,
+                target,
+                ask,
+                takes,
+            } => self.drop_answered(session, target, ask, takes),
             Action::SharedSettled(id) => self.settle_shared(id),
             Action::Frame(answer) => self.wait_frame(answer),
             Action::Appearance(appearance) => self.set_appearance(appearance),
@@ -8356,6 +8936,7 @@ impl<M: TextEngine> Core<M> {
             Action::AddTranslations(map) => self.add_translations(map),
             Action::TranslationsChanged(before) => self.translations_changed(&before),
             Action::Locale(locale) => self.components.locale_request = Some(locale),
+            Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
@@ -8574,6 +9155,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::Audio(action) => self.audio_action(action),
             Action::Notification(action) => self.notification_action(action),
+            Action::MediaSession(request) => self.media_session_action(request),
             Action::LoginItem(enabled, answer) => self.login_item_action(enabled, answer),
             Action::SnapToWindowMargin(margin) => self.set_snap_to_window_margin(margin),
             Action::ChooseMenuItem(item) => {
@@ -8624,6 +9206,13 @@ impl<M: TextEngine> Core<M> {
                 match launches.pending.pop_front() {
                     Some(launch) => answer.borrow_mut().deliver(launch),
                     None => launches.next = Some(answer),
+                }
+            }
+            Action::NextOpenText(answer) => {
+                let shares = &mut self.components.shared_texts;
+                match shares.pending.pop_front() {
+                    Some(share) => answer.borrow_mut().deliver(share),
+                    None => shares.next = Some(answer),
                 }
             }
             Action::NextAppUrlChange(answer) => {
@@ -9384,8 +9973,11 @@ impl<M: TextEngine> Core<M> {
                 }
                 // Escape in a window showing an overlay listening to
                 // `onCancel`: that window's top one hears it.
+                // A drag and drop going on there is cancelled first.
                 if let Some(window) = self.escape_window(binding) {
-                    self.overlay_cancel(window, false);
+                    if !self.cancel_drag_in(window) {
+                        self.overlay_cancel(window, false);
+                    }
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -9562,6 +10154,44 @@ impl<M: TextEngine> Core<M> {
             }
             EventKind::Notification if id == crate::ROOT_ID => {
                 self.notification_event(payload);
+                true
+            }
+            EventKind::MediaSession if id == crate::ROOT_ID => {
+                let Some(action) = crate::media_session::MediaSessionAction::from_payload(payload)
+                else {
+                    return false;
+                };
+                if !self.access.allows_media_session() {
+                    return true;
+                }
+                let handler = self.components.media_session.handlers[action.index()]
+                    .as_ref()
+                    .map(|(_, h)| h.clone());
+                if let Some(handler) = handler {
+                    let result = caught(|| handler());
+                    self.apply_actions();
+                    if let Err(message) = result {
+                        log::error!(
+                            target: "js",
+                            "a media session action handler failed: {message}"
+                        );
+                    }
+                }
+                true
+            }
+            EventKind::ShareText if id == crate::ROOT_ID => {
+                let Some(share) = crate::share_text::SharedText::from_payload(payload) else {
+                    return false;
+                };
+                let shares = &mut self.components.shared_texts;
+                if let Some(answer) = shares.next.take() {
+                    answer.borrow_mut().deliver(share);
+                } else {
+                    if shares.pending.len() == crate::share_text::MAX_PENDING {
+                        shares.pending.pop_front();
+                    }
+                    shares.pending.push_back(share);
+                }
                 true
             }
             EventKind::SecondInstance if id == crate::ROOT_ID => {
@@ -9881,7 +10511,10 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: has_keys || self.components.js_keys || !self.overlay_state.cancel.is_empty(),
+            enabled: has_keys
+                || self.components.js_keys
+                || !self.overlay_state.cancel.is_empty()
+                || self.drag.escape_window().is_some(),
         });
     }
 
@@ -10085,6 +10718,44 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Replaces `inst`'s listeners of nested component `id`'s emitted events
+    /// and updates [`Scope::has_listeners`](crate::element::Scope::has_listeners)
+    /// when `id`'s listened state changes.
+    pub(super) fn set_event_handlers(
+        &self,
+        inst: &mut Instance,
+        id: NodeId,
+        listeners: Vec<Listener<dyn Any>>,
+        kept: bool,
+    ) {
+        let (was_listened, listened) = if listeners.is_empty() {
+            (kept && inst.event_handlers.remove(id), false)
+        } else {
+            (inst.event_handlers.replace(id, listeners), true)
+        };
+        if listened != was_listened {
+            self.components.runtime.set_listened(id, listened);
+        }
+    }
+
+    /// Drops `inst`'s listeners of nested component `id` and clears
+    /// [`Scope::has_listeners`](crate::element::Scope::has_listeners) when
+    /// `id` had any.
+    pub(super) fn remove_event_handlers(&self, inst: &mut Instance, id: NodeId) {
+        if inst.event_handlers.remove(id) {
+            self.components.runtime.set_listened(id, false);
+        }
+    }
+
+    /// Drops all nested-component event listeners held by `inst` and clears
+    /// [`Scope::has_listeners`](crate::element::Scope::has_listeners) for
+    /// every previously listened nested host.
+    pub(super) fn clear_event_handlers(&self, inst: &mut Instance) {
+        for id in inst.event_handlers.drain_nodes() {
+            self.components.runtime.set_listened(id, false);
+        }
+    }
+
     /// An event the component on `host` emitted: to the component whose
     /// view has it, if it handles it (a list row's handlers run with the
     /// component whose list it is), else to JS.
@@ -10100,18 +10771,20 @@ impl<M: TextEngine> Core<M> {
                 };
                 // In order, found one at a time (no list per event).
                 let mut from = 0;
-                while let Some((at, listener)) =
-                    self.components.instances.get(&parent).and_then(|inst| {
-                        inst.event_handlers
-                            .iter()
-                            .enumerate()
-                            .skip(from)
-                            .find(|(_, (n, _))| *n == host)
-                            .map(|(at, (_, l))| (at, l.clone()))
-                    })
+                while let Some(listener) = self
+                    .components
+                    .instances
+                    .get(&parent)
+                    .and_then(|inst| inst.event_handlers.of(host).get(from).cloned())
                 {
-                    from = at + 1;
-                    if let Err(message) = caught(|| listener.call(event.as_any())) {
+                    from += 1;
+                    // One batch per handler, as a view's listener (#6525):
+                    // the emit is delivered after the event's own batch.
+                    let called =
+                        crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+                            caught(|| listener.call(event.as_any()))
+                        });
+                    if let Err(message) = called {
                         self.component_failed(owner, message);
                     }
                     self.apply_actions();
@@ -10170,7 +10843,7 @@ fn diff_indexed_live(
         .values()
         .filter(|row| row.owner.is_live())
         .filter_map(|row| {
-            let idx = row.index.index.get_untracked() as u32;
+            let idx = row.index.get_untracked() as u32;
             (idx < old_count).then(|| Some((idx, row.key.get()?)))?
         })
         .collect();
@@ -10312,7 +10985,7 @@ fn move_rows(
     // The new index of each cell's row, `None` for a row that went.
     let olds: Vec<u32> = parts
         .iter()
-        .map(|&(_, index, _)| index.index.get_untracked() as u32)
+        .map(|&(_, index, _)| index.get_untracked() as u32)
         .collect();
     // One pass over the diff's runs for all the cells, not one per cell.
     let news = diff.map(|d| d.new_indices_of(&olds));
@@ -10320,7 +10993,7 @@ fn move_rows(
         .iter()
         .enumerate()
         .map(|(n, &(id, index, owner))| {
-            let i = index.index.get_untracked();
+            let i = index.get_untracked();
             let to = match &news {
                 Some(news) => news[n].map(|to| to as usize),
                 None => Some(i),
@@ -10340,9 +11013,6 @@ fn move_rows(
             gone.push(id);
             continue;
         }
-        if to.is_none() {
-            index.bound.set(false);
-        }
         let to = match to {
             Some(to) => Some(to),
             // The row went: the cell reads the row now at its index, if
@@ -10351,7 +11021,7 @@ fn move_rows(
         };
         match to {
             Some(to) if to < count as usize => {
-                index.index.set(to);
+                index.set(to);
                 if key_at.is_some() {
                     kept_indices.push((id, to));
                 }
@@ -10384,14 +11054,13 @@ fn row_position(
     count: usize,
     count_signal: Option<crate::element::Signal<usize>>,
     moves: Option<crate::element::reactive::Node>,
-    made: &std::cell::Cell<Option<CellPosition>>,
+    made: &std::cell::Cell<Option<crate::element::Signal<usize>>>,
 ) -> Position {
     match count_signal {
         Some(count) => {
             let index = crate::element::signal(index);
-            let bound = crate::element::signal(true);
-            made.set(Some(CellPosition { index, bound }));
-            Position::bound(index.node(), count.node(), bound.node(), moves)
+            made.set(Some(index));
+            Position::of_rows(index.node(), count.node(), moves)
         }
         None => Position::fixed(index, count),
     }

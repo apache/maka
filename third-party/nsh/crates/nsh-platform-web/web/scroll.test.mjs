@@ -146,6 +146,34 @@ class Node {
     const siblings = this.parentNode?.children ?? [];
     return siblings[siblings.indexOf(this) + 1] ?? null;
   }
+  get firstElementChild() {
+    return this.children[0] ?? null;
+  }
+  contains(node) {
+    for (let n = node; n; n = n.parentNode) if (n === this) return true;
+    return false;
+  }
+  matches(selectors) {
+    const names = this.className.split(/\s+/);
+    return selectors.split(',').some((s) => {
+      const name = s.trim().replace(/^\./, '');
+      return this.classList.contains(name) || names.includes(name);
+    });
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (child.matches(selector)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
   insertBefore(child, before) {
     child.remove();
     const at = before ? this.children.indexOf(before) : -1;
@@ -166,12 +194,13 @@ class Node {
   }
 }
 globalThis.document = { createElement: () => new Node() };
+globalThis.getSelection = () => ({ rangeCount: 0 });
 
 /** A list 300 wide with cells 1, 3 and 5 at 0, 40 and 500, 40 tall. */
 function list(horizontal = false) {
   const p = Object.create(Player.prototype);
   p.views = new Map();
-  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node() });
+  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll' });
   el.append(el._spacer);
   p.views.set(0, el);
   for (const [id, at] of [[1, 0], [3, 40], [5, 500]]) {
@@ -240,6 +269,89 @@ test('sticky cells of horizontal lists travel along x', () => {
   assert.deepEqual(cell(1).style, { left: '0px', top: 'auto', width: '40px', height: '300px' });
 });
 
+test('a pinned bar anchors outside the scrolling layer in both axes', () => {
+  const { p, el, cell } = list();
+  const bar = cell(1);
+  bar.classList.add('nsh-box-none');
+  bar.style.pointerEvents = '';
+  el._pull = 24;
+  p.op_scs(['scs', 0, 300, 1000]);
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  const track = bar.parentNode.parentNode;
+  const anchor = bar.parentNode;
+  assert.equal(track.parentNode, el);
+  assert.equal(track._pinned, true);
+  assert.equal(anchor.style.position, 'sticky');
+  assert.equal(anchor.style.width, '0px');
+  assert.equal(anchor.style.height, '0px');
+  assert.equal(anchor.style.marginRight, 'auto');
+  // The bar keeps its `pointer-events: box-none` semantics: its width and
+  // height are zero across the scroll axis and do not cover the content.
+  assert.equal(track.style.pointerEvents, undefined);
+  assert.equal(bar.style.pointerEvents, '');
+  assert.ok(bar.classList.contains('nsh-box-none'));
+  assert.deepEqual(track.style, {
+    zIndex: '6', left: '0px', top: '-4096px', width: '0px', height: '5096px',
+  });
+  assert.deepEqual(bar.style, {
+    pointerEvents: '', left: '0px', top: '0px', right: 'auto', bottom: 'auto', width: '300px', height: '40px',
+  });
+  // Pulling the content into a layer leaves the bar under the scroll view.
+  const layer = p.ensureLayer(el);
+  assert.equal(track.parentNode, el);
+  assert.equal(anchor.parentNode, track);
+  assert.equal(bar.parentNode, anchor);
+  assert.equal(cell(3).parentNode, layer);
+  // Unpinning restores the cell inside the layer, with its own events.
+  p.op_sticky(['sticky', 0, []]);
+  assert.equal(bar.parentNode, layer);
+  assert.equal(bar.style.pointerEvents, '');
+});
+
+test('a removed pinned bar does not come back from its track', () => {
+  const { p, el, cell } = list();
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  const bar = cell(1);
+  const track = bar.parentNode.parentNode;
+  // `MountItem::Remove` may already have taken the view out of the DOM.
+  bar.remove();
+  p.views.delete(1);
+  p.op_sticky(['sticky', 0, []]);
+  assert.equal(bar.parentNode, null);
+  assert.equal(el.children.includes(track), false);
+});
+
+test('a pinned horizontal bar stays inside the viewport right to left', () => {
+  const { p, el, cell } = list(true);
+  p.root = { dir: 'ltr' };
+  el._frame = [0, 0, 300, 200];
+  el.clientWidth = 300;
+  p.op_scs(['scs', 0, 1000, 200]);
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  let track = cell(1).parentNode.parentNode;
+  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+  p.op_dir(['dir', true]);
+  track = cell(1).parentNode.parentNode;
+  assert.equal(track.parentNode, el);
+  assert.equal(track._anchor.style.marginRight, 'auto');
+  assert.deepEqual([track.style.left, track.style.width], ['-700px', '5096px']);
+  p.op_dir(['dir', false]);
+  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+});
+
+test('ordering a selectable scroll view skips its pinned bar', () => {
+  const { p, el, cell } = list();
+  p.op_scs(['scs', 0, 300, 1000]);
+  p.op_sticky(['sticky', 0, [[5, 500, 1e9], [1, 0, 460], [3, 0, 0, 1]]]);
+  const normal = [cell(1).parentNode, cell(5).parentNode];
+  const pinned = cell(3).parentNode.parentNode;
+  el.insertBefore(normal[0], null);
+  assert.deepEqual(el.children.filter((n) => n._list), [normal[1], pinned, normal[0]]);
+  p.orderSelecting(el, true);
+  const order = el.children.filter((n) => n._list).map((n) => (n._pinned ? n._anchor.firstElementChild : n.firstElementChild)._id);
+  assert.deepEqual(order, [1, 5, 3]);
+});
+
 test('tracks stay with the cells in a content layer', () => {
   // A layer made after the tracks takes them along.
   const before = list();
@@ -252,6 +364,134 @@ test('tracks stay with the cells in a content layer', () => {
   after.p.ensureLayer(after.el);
   after.p.op_sticky(['sticky', 0, [[1, 0, 460]]]);
   assert.equal(after.cell(1).parentNode.parentNode, after.el._layer);
+});
+
+// Fading edges (`fadingEdgeLength`): the shared math, then the mask.
+const { fadingEdges } = await import('data:text/javascript;base64,' + Buffer.from(source + '\nexport { fadingEdges };').toString('base64'));
+
+test('fading edges grow in with the content beyond them, as the core fades them', () => {
+  const fade = [12, 20];
+  // At the top: nothing above, the whole length below.
+  assert.deepEqual(fadingEdges(fade, 100, 300, 0), [[12, 0], [20, 1]]);
+  // Six points down: the top fade is half grown in.
+  assert.deepEqual(fadingEdges(fade, 100, 300, 6)[0], [12, 0.5]);
+  // At the end, and overscrolled past it: nothing below.
+  assert.equal(fadingEdges(fade, 100, 300, 200)[1][1], 0);
+  assert.equal(fadingEdges(fade, 100, 300, 230)[1][1], 0);
+  // Content that fits does not fade.
+  assert.deepEqual(fadingEdges([12, 12], 100, 80, 0).map(([, s]) => s), [0, 0]);
+  // A length is held to half the viewport.
+  assert.deepEqual(fadingEdges([80, 80], 100, 400, 150).map(([l]) => l), [50, 50]);
+});
+
+/** A list as `list()` makes it, 300 × 200 over content 1000 tall (or wide),
+ * whose browser can draw fading edges. */
+function faded(horizontal = false) {
+  const made = list(horizontal);
+  made.p.fadeMask = 'mask';
+  made.p.op_f(['f', 0, 0, 0, 300, 200]);
+  made.p.op_scs(['scs', 0, ...(horizontal ? [1000, 200] : [300, 1000])]);
+  return made;
+}
+const behavior = (fade) => ({ enabled: true, snapOffsets: [], minZoom: 1, maxZoom: 1, fade });
+
+test('fading edges mask the content layer, never the scroll bars', () => {
+  const { p, el, cell } = faded();
+  // nsh's own bar (desktop) and a built-in bar of the app's stay out of the layer.
+  const bar = new Node({ className: 'nsh-bar' });
+  el.insertBefore(bar, el.children[0]);
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  p.op_sbh(['sbh', 0, behavior([12, 20])]);
+  const layer = el._layer;
+  assert.equal(layer.parentNode, el);
+  assert.equal(cell(3).parentNode, layer);
+  assert.equal(bar.parentNode, el);
+  assert.equal(cell(1).parentNode.parentNode.parentNode, el);
+  // A fade-only layer leaves the wheel the browser's.
+  assert.equal(el._layerMoves, undefined);
+  assert.equal(el.style.maskImage, undefined);
+  // At the top only the bottom fades; the image reaches a content's length
+  // (1000 + 200) past the viewport both ways, and across all of it.
+  const pad = 1200;
+  assert.equal(layer.style.maskImage,
+    `linear-gradient(to bottom, rgba(0,0,0,1) ${pad}px, #000 ${pad + 12}px, #000 ${pad + 180}px, rgba(0,0,0,0) ${pad + 200}px)`);
+  assert.equal(layer.style.maskSize, `1200px ${200 + 2 * pad}px`);
+  assert.equal(layer.style.maskPosition, `-600px ${-pad}px`);
+  assert.equal(layer.style.maskRepeat, 'no-repeat');
+  // The layer's box takes in the content, its views where they were: back
+  // a viewport past its origin (a transparent border), to the content's end.
+  assert.deepEqual(['left', 'top', 'borderLeft', 'borderTop', 'width', 'height', 'transformOrigin'].map((k) => layer.style[k]),
+    ['-300px', '-200px', '300px solid transparent', '200px solid transparent', '600px', '1200px', '300px 200px']);
+  assert.deepEqual([layer.style.maskOrigin, layer.style.maskClip], ['padding-box', 'border-box']);
+  // Six down, the top is half grown in, and the mask moves with the viewport.
+  p.wasm = { nsh_scroll: () => undefined };
+  el.scrollLeft = 0;
+  el.scrollTop = 6;
+  p.scrolled(el);
+  assert.match(layer.style.maskImage, /^linear-gradient\(to bottom, rgba\(0,0,0,0\.5\) 1200px, #000 1212px,/);
+  assert.equal(layer.style.maskPosition, `-600px ${6 - pad}px`);
+  // Mid-way only the position changes.
+  el.scrollTop = 400;
+  p.scrolled(el);
+  const image = layer.style.maskImage;
+  el.scrollTop = 500;
+  p.scrolled(el);
+  assert.equal(layer.style.maskImage, image);
+  assert.equal(layer.style.maskPosition, `-600px ${500 - pad}px`);
+  // At the end only the top fades.
+  el.scrollTop = 800;
+  p.scrolled(el);
+  assert.match(layer.style.maskImage, /rgba\(0,0,0,0\) 1200px, .* rgba\(0,0,0,1\) 1400px\)$/);
+  // Content that fits: no mask.
+  p.op_scs(['scs', 0, 300, 150]);
+  assert.equal(layer.style.maskImage, '');
+  p.op_scs(['scs', 0, 300, 1000]);
+  assert.notEqual(layer.style.maskImage, '');
+  // Zero lengths: no mask at all.
+  p.op_sbh(['sbh', 0, behavior([0, 0])]);
+  for (const k of ['Image', 'Size', 'Position', 'Repeat', 'Origin', 'Clip']) assert.equal(layer.style[`mask${k}`], '');
+  for (const k of ['left', 'top', 'width', 'height', 'borderLeft', 'borderTop']) assert.equal(layer.style[k], '');
+});
+
+test('fading edges follow a resize, a pull and the browser', () => {
+  const { p, el } = faded();
+  p.op_sbh(['sbh', 0, behavior([12, 20])]);
+  const layer = el._layer;
+  // Taller: the viewport and the image grow with it.
+  p.op_f(['f', 0, 0, 0, 300, 400]);
+  assert.match(layer.style.maskImage, /#000 1780px, rgba\(0,0,0,0\) 1800px\)$/);
+  // Pulled to refresh: the layer moves down, the mask in it up.
+  el._pull = 30;
+  p.placeLayer(el);
+  assert.equal(layer.style.maskPosition, `-600px ${-30 - 1400}px`);
+  // A browser that cannot draw them shows the content unfaded.
+  const plain = faded();
+  plain.p.fadeMask = '';
+  plain.p.op_sbh(['sbh', 0, behavior([12, 20])]);
+  assert.equal(plain.el._layer, undefined);
+});
+
+test('a horizontal view fades its left and right, right to left too', () => {
+  const { p, el } = faded(true);
+  p.root = { dir: 'ltr' };
+  p.op_sbh(['sbh', 0, behavior([10, 10])]);
+  const layer = el._layer;
+  // Left to right: at 0, the right fades.
+  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
+  assert.equal(layer.style.maskPosition, `-1300px -400px`);
+  // Right to left the content runs left from 0: at 0 it is at its right
+  // end, and the left fades.
+  p.root.dir = 'rtl';
+  p.op_sbh(['sbh', 0, behavior([10, 10])]);
+  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,0\) 1300px, .* rgba\(0,0,0,1\) 1600px\)$/);
+  p.wasm = { nsh_scroll: () => undefined };
+  el.scrollLeft = -700;
+  el.scrollTop = 0;
+  p.scrolled(el);
+  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
+  assert.equal(layer.style.maskPosition, `${-700 - 1300}px -400px`);
+  // Its box reaches back only to the content's start, which scrolls.
+  assert.deepEqual([layer.style.left, layer.style.width], ['-700px', '1300px']);
 });
 
 // Wheel and key glides (`scrollSmoothly`): their animation frames run one
@@ -287,14 +527,14 @@ function scroller() {
     nsh_scroll: () => -1,
     nsh_key_scroll: (id, kind, amount) => (p.keyScrolls.push([id, kind, amount]), -1),
   };
-  const el = {
+  const el = new Node({
     _id: 1, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: p.root,
     clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 5000, scrollLeft: 0, scrollTop: 0,
     scrollTo({ left, top }) {
       this.scrollLeft = Math.min(Math.max(left, 0), this.scrollWidth - this.clientWidth);
       this.scrollTop = Math.min(Math.max(top, 0), this.scrollHeight - this.clientHeight);
     },
-  };
+  });
   const full = {
     _id: 3, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: el, isConnected: true,
     clientWidth: 300, clientHeight: 100, scrollWidth: 300, scrollHeight: 100, scrollLeft: 0, scrollTop: 0,
@@ -732,11 +972,19 @@ test('nsh scrolls the wheels the browser would not scroll the same way', (t) => 
   assert.equal(stepped, 1);
   // A content layer (zoom, pull to refresh): its offsets are nsh's.
   const layered = scroller();
-  layered.el._layer = {};
+  layered.el.append(layered.el._spacer = new Node());
+  layered.p.ensureLayer(layered.el);
   const l = tracked(layered.el, 40);
   layered.p.wheel(l);
   assert.ok(l.prevented);
   assert.equal(layered.el.scrollTop, 40);
+  // A layer that only fades the edges leaves the offsets the browser's.
+  const faded = scroller();
+  faded.el.append(faded.el._spacer = new Node());
+  faded.p.ensureLayer(faded.el, false);
+  const f = tracked(faded.el, 40);
+  faded.p.wheel(f);
+  assert.equal(f.prevented, false);
   // A vertical wheel on a horizontal view no vertical one takes.
   const sideways = scroller();
   Object.assign(sideways.el, { _horizontal: true, scrollWidth: 5000, scrollHeight: 200 });
@@ -1068,4 +1316,28 @@ test('a field\'s smooth scroll moves until its scrollend, a second one taking th
   p.op_cmd(['cmd', 5, 'scrollTo', 0, 120, true]);
   clock += 600;
   assert.equal(animating(), false, 'no scrollend: its time');
+});
+
+test('scrollTakes checks whether an inner scroll view can move along a touch drag', () => {
+  const { p } = scroller();
+  const h = scroll(true);
+  h.scrollLeft = 0;
+  assert.equal(p.scrollTakes([h], -20, 0), true, 'horizontal scroll can scroll right from start');
+  assert.equal(p.scrollTakes([h], 20, 0), false, 'horizontal scroll at left edge yields right drag');
+  assert.equal(p.scrollTakes([h], 0, 20), false, 'horizontal scroll ignores vertical drag');
+  h.scrollLeft = 100;
+  assert.equal(p.scrollTakes([h], 20, 0), true, 'scrolled horizontal view takes right drag back left');
+  h.scrollLeft = 900;
+  assert.equal(p.scrollTakes([h], -20, 0), false, 'horizontal scroll at right edge yields left drag');
+  h._behavior = { enabled: false };
+  h.scrollLeft = 100;
+  assert.equal(p.scrollTakes([h], 20, 0), false, 'disabled scroll view yields');
+
+  const v = scroll(false);
+  v.scrollTop = 0;
+  assert.equal(p.scrollTakes([v], 0, -20), true, 'vertical scroll can scroll down from top');
+  assert.equal(p.scrollTakes([v], 0, 20), false, 'vertical scroll at top yields downward drag');
+  v.scrollTop = 80;
+  assert.equal(p.scrollTakes([v], 0, 20), true, 'scrolled vertical view takes downward drag');
+  assert.equal(p.scrollTakes([v], 20, 0), false, 'vertical scroll ignores horizontal drag');
 });

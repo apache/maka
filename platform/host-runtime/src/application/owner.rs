@@ -424,10 +424,12 @@ impl Owner {
         mut control: mpsc::Receiver<Retirement>,
         mut adoptions: mpsc::Receiver<Adoption>,
         stop: CancellationToken,
+        retiring: CancellationToken,
     ) {
         let mut commands_open = true;
         let mut control_open = true;
         let mut adoptions_open = true;
+        let mut retiring_notified = false;
         let mut changes = match self
             .persisted
             .as_ref()
@@ -469,6 +471,10 @@ impl Owner {
             }
             self.publish();
             tokio::select! {
+                _ = retiring.cancelled(), if !retiring_notified => {
+                    retiring_notified = true;
+                    self.notify_native_retiring();
+                },
                 _ = stop.cancelled(), if !self.closing => {
                     self.stop();
                     commands.close();
@@ -668,6 +674,16 @@ impl Owner {
         self.starting = true;
         self.sync_observers();
         Ok(())
+    }
+    fn notify_native_retiring(&mut self) {
+        for owned in self.owned.values() {
+            if let Some(native) = owned.lifecycle.native_owner()
+                && std::panic::catch_unwind(AssertUnwindSafe(|| native.retiring())).is_err()
+            {
+                self.other_cleanup_error
+                    .get_or_insert("native retirement notification panicked".into());
+            }
+        }
     }
     fn stop(&mut self) {
         self.preparation_resources.close();
@@ -1193,7 +1209,12 @@ impl Owner {
                     .map_err(|e| e.to_string())?;
                 Ok((
                     name.clone(),
-                    self.capture_binding(capability, Arc::new(declaration.contract.clone()), None)?,
+                    self.capture_binding(
+                        capability,
+                        Arc::new(declaration.contract.clone()),
+                        None,
+                        None,
+                    )?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -1209,6 +1230,7 @@ impl Owner {
                     activation: activation.clone(),
                     package: instance.package.clone(),
                     root_router: self.native.root_router.clone(),
+                    root_streams: self.native.root_streams.clone(),
                     active_packages: self.active_packages.subscribe(),
                     services: NativeServices {
                         selected_method: None,
@@ -1230,6 +1252,7 @@ impl Owner {
                         .persisted
                         .as_ref()
                         .map(|(source, store)| NativePersistence {
+                            plan: self.runtime.desired_snapshot(),
                             source: source.reference().clone(),
                             store: store.clone(),
                         }),
@@ -1496,15 +1519,18 @@ impl Owner {
         capabilities
             .into_iter()
             .map(|capability| {
-                let contract = self
+                let service = self
                     .runtime
                     .inspect(&capability)
-                    .map_err(|e| e.to_string())?
-                    .contract
-                    .clone();
+                    .map_err(|e| e.to_string())?;
                 let allowed_methods =
-                    Self::import_allowed_methods(consumer_instance, import, &contract)?;
-                self.capture_binding(capability, contract, allowed_methods)
+                    Self::import_allowed_methods(consumer_instance, import, &service.contract)?;
+                self.capture_binding(
+                    capability,
+                    service.contract.clone(),
+                    allowed_methods,
+                    Some(&service.registration_basis),
+                )
             })
             .collect()
     }
@@ -1513,6 +1539,7 @@ impl Owner {
         capability: Capability<Service>,
         contract: Arc<Contract>,
         allowed_methods: Option<Arc<BTreeSet<String>>>,
+        registration: Option<&OnceLock<Arc<str>>>,
     ) -> Result<Binding> {
         let instance = self
             .runtime
@@ -1522,56 +1549,64 @@ impl Owner {
             .owned
             .get(capability.provider().instance())
             .ok_or("provider has no captured imports")?;
-        // Use the actual activation's retained plan and captured imports,
-        // never the desired plan or a newly resolved dependency. Child
-        // digests carry the dependency closure without retaining values.
-        let imports: BTreeMap<_, Vec<_>> = owned
-            .imports
-            .iter()
-            .map(|(name, bindings)| {
-                (
-                    name,
-                    bindings.iter().map(Binding::execution_basis).collect(),
-                )
-            })
-            .collect();
-        // Own exports follow the caller's logical owner across activations;
-        // capability epochs still fence admission to the original activation.
-        let native = if capability.consumer() == capability.provider() {
-            None
+        // A registration fixes the provider, export, contract and static imports.
+        // Own exports omit native identity. Recheck native facts on every capture:
+        // an owner may no longer be able to attest to its captured resources.
+        let (native, registration) = if capability.consumer() == capability.provider() {
+            (None, None)
+        } else if let Some(owner) = owned.lifecycle.native_owner() {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| owner.execution_basis()))
+                .map_err(|_| "native execution basis panicked")?
+            {
+                Some(facts) => (Some(serde_json::json!({"facts": facts})), None),
+                None => (
+                    Some(serde_json::json!({"activation": capability.provider().epoch()})),
+                    registration,
+                ),
+            }
         } else {
-            owned
-                .lifecycle
-                .native_owner()
-                .map(|owner| {
-                    std::panic::catch_unwind(AssertUnwindSafe(|| owner.execution_basis()))
-                        .map(|basis| match basis {
-                            Some(facts) => serde_json::json!({"facts": facts}),
-                            None => {
-                                serde_json::json!({"activation": capability.provider().epoch()})
-                            }
-                        })
-                        .map_err(|_| "native execution basis panicked")
-                })
-                .transpose()?
+            (None, registration)
         };
-        let static_bindings: BTreeMap<_, _> = instance.static_bindings().collect();
-        let mut basis = serde_json::json!({
-            "identity": instance.identity, "parent": instance.parent,
-            "package": instance.package, "disabled": instance.disabled,
-            "configuration": instance.configuration, "entry": instance.entry,
-            "bindings": static_bindings, "exports": instance.exports,
-            "imports": imports, "export": capability.export(), "contract": contract.as_ref(),
-            "native": native,
-        });
-        basis.sort_all_objects();
-        let digest = maka_agent_facts::artifact::content_digest(
-            &serde_json::to_vec(&basis).map_err(|e| e.to_string())?,
-        );
+        let digest = if let Some(digest) = registration.and_then(OnceLock::get) {
+            digest.clone()
+        } else {
+            // Use the actual activation's retained plan and captured imports,
+            // never the desired plan or a newly resolved dependency. Child
+            // digests carry the dependency closure without retaining values.
+            let imports: BTreeMap<_, Vec<_>> = owned
+                .imports
+                .iter()
+                .map(|(name, bindings)| {
+                    (
+                        name,
+                        bindings.iter().map(Binding::execution_basis).collect(),
+                    )
+                })
+                .collect();
+            let static_bindings: BTreeMap<_, _> = instance.static_bindings().collect();
+            let mut basis = serde_json::json!({
+                "identity": instance.identity, "parent": instance.parent,
+                "package": instance.package, "disabled": instance.disabled,
+                "configuration": instance.configuration, "entry": instance.entry,
+                "bindings": static_bindings, "exports": instance.exports,
+                "imports": imports, "export": capability.export(), "contract": contract.as_ref(),
+                "native": native,
+            });
+            basis.sort_all_objects();
+            let digest = maka_agent_facts::artifact::content_digest(
+                &serde_json::to_vec(&basis).map_err(|e| e.to_string())?,
+            );
+            let digest: Arc<str> = digest.into();
+            if let Some(slot) = registration {
+                slot.get_or_init(|| digest).clone()
+            } else {
+                digest
+            }
+        };
         Ok(Binding(
             capability,
             contract,
-            digest.into(),
+            digest,
             Arc::new(instance.package.clone()),
             Arc::new(AtomicBool::new(false)),
             allowed_methods,
@@ -2275,14 +2310,14 @@ impl Owner {
                                         };
                                     }
                                 if let Some(Err(error)) = &state_commit {
-                                    let diagnostic = operation_failure("operation_state_commit", error, claim.reference(), execution.id());
                                     handler = if super::completion::state_rejected(error) {
                                         let diagnostic = match error.underlying() {
                                             maka_event_log::StoreError::StatementRejected { diagnostic, .. } => diagnostic.clone(),
-                                            _ => diagnostic,
+                                            _ => error.to_string(),
                                         };
                                         HandlerOutcome::Returned(Err(diagnostic))
                                     } else {
+                                        let diagnostic = operation_failure("operation_state_commit", error, claim.reference(), execution.id());
                                         HandlerOutcome::Unknown(diagnostic)
                                     };
                                 }
@@ -3097,8 +3132,11 @@ impl Owner {
             self.active_packages.send_replace(Arc::new(active));
         }
     }
-    fn settling_dynamic_imports(&self, consumer: &InstanceId) -> BTreeSet<String> {
-        let mut settling = BTreeSet::new();
+    fn settling_dynamic_imports(
+        &self,
+        consumer: &InstanceId,
+    ) -> BTreeMap<String, Vec<SettlingTarget>> {
+        let mut settling = BTreeMap::new();
         if !self.starting || self.closing {
             return settling;
         }
@@ -3112,33 +3150,43 @@ impl Owner {
             if !import.cardinality.is_dynamic() {
                 continue;
             }
-            let has_settling = instance
+            let targets: Vec<SettlingTarget> = instance
                 .bindings
                 .get(name)
                 .into_iter()
                 .flatten()
-                .any(|binding| {
+                .filter_map(|binding| {
                     let maka_plugin_core::plan::Provider::Local {
-                        instance: target, ..
+                        instance: target,
+                        export,
                     } = &binding.provider
                     else {
-                        return false;
+                        return None;
                     };
-                    let Some(target_instance) = self.runtime.desired().instances().get(target)
-                    else {
-                        return false;
-                    };
+                    let target_instance = self.runtime.desired().instances().get(target)?;
                     if target_instance.disabled || self.initialization_failures.contains(target) {
-                        return false;
+                        return None;
                     }
-                    !self.activations.get(target).is_some_and(|activation| {
+                    let active = self.activations.get(target).is_some_and(|activation| {
                         self.runtime
                             .status(activation)
                             .is_ok_and(|s| s.phase == Phase::Active)
+                    });
+                    if active {
+                        return None;
+                    }
+                    Some(SettlingTarget {
+                        instance: target.clone(),
+                        path: target_instance.path.clone(),
+                        package_id: target_instance.package.id.clone(),
+                        export: export.clone(),
                     })
-                });
-            if has_settling {
-                settling.insert(name.clone());
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !targets.is_empty() {
+                settling.insert(name.clone(), targets);
             }
         }
         settling
@@ -3174,7 +3222,7 @@ impl Owner {
             let next_settling = self.settling_dynamic_imports(id);
             let unchanged = {
                 let current = sender.borrow();
-                current.settling_set() == &next_settling
+                current.settling_map() == &next_settling
                     && same_dynamic_bindings(current.bindings_map(), &next_bindings)
             };
             if !unchanged {

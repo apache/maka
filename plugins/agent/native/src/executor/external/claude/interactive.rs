@@ -49,6 +49,7 @@ fn launch_args(
     resume: bool,
     mcp_config: &Path,
     user_args: &[String],
+    remote: bool,
 ) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec![
         "--dangerously-skip-permissions".into(),
@@ -57,11 +58,17 @@ fn launch_args(
         session.into(),
         "--mcp-config".into(),
         mcp_config.into(),
+    ];
+    if remote {
+        args.extend(["--strict-mcp-config".into(), "--tools".into(), "".into()]);
+    } else {
         // These tools wait for an answer in Claude's own terminal UI, which the
         // Host never shows. Questions go through the Host's AskUserQuestion tool.
-        "--disallowedTools".into(),
-        "AskUserQuestion,EnterPlanMode,ExitPlanMode".into(),
-    ];
+        args.extend([
+            "--disallowedTools".into(),
+            "AskUserQuestion,EnterPlanMode,ExitPlanMode".into(),
+        ]);
+    }
     if !appends_system_prompt(user_args) {
         args.extend(["--append-system-prompt".into(), TURN_END_NOTE.into()]);
     }
@@ -110,7 +117,17 @@ pub(in crate::executor::external) async fn execute(
         .await
         .map_err(|error| Error::Provider(format!("Claude MCP configuration failed: {error}")))?;
         let mut command = status_command(config, &cwd, &status).await?;
-        command.args(launch_args(&session, resume, &mcp_path, &config.args));
+        let remote = request
+            .get("remote")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        command.args(launch_args(
+            &session,
+            resume,
+            &mcp_path,
+            &config.args,
+            remote,
+        ));
         if let Some(model) = request["model"]
             .as_str()
             .filter(|model| *model != "default")
@@ -377,7 +394,7 @@ async fn status_command(
             .map_err(|e| Error::Invalid(format!("Claude settings: {e}")))?;
     }
     #[cfg(windows)]
-    let capture = "powershell.exe -NoProfile -NonInteractive -Command '$p=$env:MAKA_CLAUDE_STATUS; $t=[IO.Path]::ChangeExtension($p,$PID); [IO.File]::WriteAllText($t,[Console]::In.ReadToEnd()); Move-Item -LiteralPath $t -Destination $p -Force'";
+    let capture = windows_status_line_command();
     #[cfg(not(windows))]
     let capture =
         r#"tmp="$MAKA_CLAUDE_STATUS.$$"; cat > "$tmp" && mv -f "$tmp" "$MAKA_CLAUDE_STATUS""#;
@@ -391,6 +408,29 @@ async fn status_command(
         .arg("--settings")
         .arg(Value::Object(settings).to_string());
     Ok(command)
+}
+
+/// Encodes the Windows `statusLine` PowerShell script as UTF-16LE Base64 for
+/// `-EncodedCommand` so it executes identically under `cmd.exe` and Git Bash
+/// without shell-quoting hazards. Copies raw stdin bytes directly instead of
+/// setting `[Console]::InputEncoding` (`SetConsoleCP`), which would fail without
+/// an attached console or mutate shared ConPTY state.
+#[cfg(windows)]
+fn windows_status_line_command() -> String {
+    use base64::Engine;
+    const SCRIPT: &str = concat!(
+        "$ProgressPreference='SilentlyContinue';",
+        "$p=$env:MAKA_CLAUDE_STATUS;",
+        "if([string]::IsNullOrEmpty($p)){exit 0};",
+        "$t=\"$p.$PID.tmp\";",
+        "$i=[Console]::OpenStandardInput();",
+        "$o=[System.IO.File]::Create($t);",
+        "try{$i.CopyTo($o)}finally{$o.Dispose();$i.Dispose()};",
+        "Move-Item -LiteralPath $t -Destination $p -Force"
+    );
+    let utf16le: Vec<u8> = SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16le);
+    format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}")
 }
 
 async fn context_usage(path: &Path, session: &str, row: &Value) -> Option<Output> {
@@ -433,14 +473,22 @@ async fn context_usage(path: &Path, session: &str, row: &Value) -> Option<Output
     ))
 }
 
+fn command_env(config: &NativeCommand, key: &str) -> Option<String> {
+    #[cfg(windows)]
+    let from_config = config
+        .env
+        .iter()
+        .rfind(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.clone());
+    #[cfg(not(windows))]
+    let from_config = config.env.get(key).cloned();
+    from_config
+        .or_else(|| std::env::var(key).ok())
+        .filter(|value| !value.is_empty())
+}
+
 fn transcript(config: &NativeCommand, cwd: &str, session: &str) -> Result<PathBuf, Error> {
-    let root = configuration_directory(|key| {
-        config
-            .env
-            .get(key)
-            .cloned()
-            .or_else(|| std::env::var(key).ok())
-    })?;
+    let root = configuration_directory(|key| command_env(config, key))?;
     // Native Claude encodes each non-ASCII-alphanumeric UTF-16 code unit as '-'.
     let project: String = cwd
         .encode_utf16()
@@ -459,13 +507,40 @@ fn transcript(config: &NativeCommand, cwd: &str, session: &str) -> Result<PathBu
 }
 
 fn configuration_directory(env: impl Fn(&str) -> Option<String>) -> Result<PathBuf, Error> {
-    env("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env("HOME")
-                .or_else(|| env("USERPROFILE"))
-                .map(|home| PathBuf::from(home).join(".claude"))
-        })
+    configuration_directory_with_fallback(env, cfg!(windows), || {
+        #[cfg(windows)]
+        {
+            maka_sandbox::account_home().ok()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })
+}
+
+fn configuration_directory_with_fallback(
+    env: impl Fn(&str) -> Option<String>,
+    windows: bool,
+    account_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, Error> {
+    let non_empty = |key: &str| env(key).filter(|value| !value.is_empty());
+    if let Some(dir) = non_empty("CLAUDE_CONFIG_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    let home = if windows {
+        // Claude Code uses Node.js `os.homedir()` on Windows, which resolves
+        // `USERPROFILE` (then the OS user profile directory) rather than `HOME`.
+        non_empty("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(account_home)
+            .or_else(|| non_empty("HOME").map(PathBuf::from))
+    } else {
+        non_empty("HOME")
+            .or_else(|| non_empty("USERPROFILE"))
+            .map(PathBuf::from)
+    };
+    home.map(|home| home.join(".claude"))
         .ok_or_else(|| Error::Invalid("Claude configuration directory is unavailable".into()))
 }
 
@@ -966,14 +1041,8 @@ impl LiveTurn<'_> {
             }
             self.assistant = true;
             let id = runtime::string(&row, "/message/id")?;
-            if let Some(usage) = row.pointer("/message/usage") {
-                let tokens = maka_agent_facts::model::ModelUsage {
-                    input_tokens: usage["input_tokens"].as_u64(),
-                    output_tokens: usage["output_tokens"].as_u64(),
-                    cache_read_tokens: usage["cache_read_input_tokens"].as_u64(),
-                    cache_write_tokens: usage["cache_creation_input_tokens"].as_u64(),
-                    ..Default::default()
-                };
+            if let Some(usage) = row.pointer("/message/usage").and_then(Value::as_object) {
+                let tokens = super::model_usage(usage);
                 if tokens != Default::default() {
                     self.usage.insert(id.into(), tokens);
                 }
@@ -1142,7 +1211,7 @@ impl LiveTurn<'_> {
                                 output_tokens: sum(|usage| usage.output_tokens),
                                 cache_read_tokens: sum(|usage| usage.cache_read_tokens),
                                 cache_write_tokens: sum(|usage| usage.cache_write_tokens),
-                                ..Default::default()
+                                reasoning_tokens: sum(|usage| usage.reasoning_tokens),
                             },
                             total_tokens: None,
                             duration_ms: (self.duration_ms != 0).then_some(self.duration_ms),
@@ -1163,5 +1232,201 @@ impl LiveTurn<'_> {
             }));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod config_dir_tests {
+    use super::*;
+
+    fn env_from<'a>(entries: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            entries
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn windows_prefers_userprofile_and_account_home_over_home_and_skips_empty_values() {
+        let dir = configuration_directory_with_fallback(
+            env_from(&[
+                ("CLAUDE_CONFIG_DIR", ""),
+                ("HOME", r"C:\msys64\home\alice"),
+                ("USERPROFILE", r"C:\Users\Alice"),
+            ]),
+            true,
+            || Some(PathBuf::from(r"C:\Users\AccountHome")),
+        )
+        .unwrap();
+        assert_eq!(dir, PathBuf::from(r"C:\Users\Alice").join(".claude"));
+
+        let fallback = configuration_directory_with_fallback(
+            env_from(&[("HOME", r"C:\msys64\home\alice"), ("USERPROFILE", "")]),
+            true,
+            || Some(PathBuf::from(r"C:\Users\AccountHome")),
+        )
+        .unwrap();
+        assert_eq!(
+            fallback,
+            PathBuf::from(r"C:\Users\AccountHome").join(".claude")
+        );
+
+        let explicit = configuration_directory_with_fallback(
+            env_from(&[
+                ("CLAUDE_CONFIG_DIR", r"D:\custom-claude"),
+                ("USERPROFILE", r"C:\Users\Alice"),
+            ]),
+            true,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(explicit, PathBuf::from(r"D:\custom-claude"));
+    }
+
+    #[test]
+    fn unix_uses_non_empty_home_and_config_dir() {
+        let dir = configuration_directory_with_fallback(
+            env_from(&[("CLAUDE_CONFIG_DIR", ""), ("HOME", "/home/alice")]),
+            false,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(dir, PathBuf::from("/home/alice").join(".claude"));
+
+        let fallback = configuration_directory_with_fallback(
+            env_from(&[("HOME", ""), ("USERPROFILE", "/fallback/profile")]),
+            false,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(fallback, PathBuf::from("/fallback/profile").join(".claude"));
+
+        let empty =
+            configuration_directory_with_fallback(env_from(&[("HOME", "")]), false, || None);
+        assert!(empty.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_env_matches_windows_keys_case_insensitively_and_ignores_empty_override() {
+        use std::collections::BTreeMap;
+
+        let mut env = BTreeMap::new();
+        env.insert("USERPROFILE".to_owned(), r"C:\Users\Earlier".to_owned());
+        env.insert("userprofile".to_owned(), r"C:\Users\LastWins".to_owned());
+        env.insert("CLAUDE_CONFIG_DIR".to_owned(), r"D:\Earlier".to_owned());
+        env.insert("claude_config_dir".to_owned(), String::new());
+        let command = NativeCommand {
+            executable: "claude.exe".to_owned(),
+            args: Vec::new(),
+            env,
+        };
+        assert_eq!(
+            command_env(&command, "USERPROFILE").as_deref(),
+            Some(r"C:\Users\LastWins")
+        );
+        assert_eq!(command_env(&command, "CLAUDE_CONFIG_DIR"), None);
+
+        let mut env2 = BTreeMap::new();
+        env2.insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
+        env2.insert("claude_config_dir".to_owned(), r"D:\LastWins".to_owned());
+        let command2 = NativeCommand {
+            executable: "claude.exe".to_owned(),
+            args: Vec::new(),
+            env: env2,
+        };
+        assert_eq!(
+            command_env(&command2, "CLAUDE_CONFIG_DIR").as_deref(),
+            Some(r"D:\LastWins")
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command as StdCommand, Stdio};
+
+    #[tokio::test]
+    async fn status_line_command_executes_under_cmd_and_writes_utf8_context_usage() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let cmdline = windows_status_line_command();
+        assert!(!cmdline.contains(['\'', '"', '$', '%', ';']));
+
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("status [1].json");
+        let payload = serde_json::json!({
+            "session_id": "sess-中文-1",
+            "cwd": "C:\\Users\\测试\\项目",
+            "model": {"id": "claude-sonnet-4-6"},
+            "context_window": {
+                "context_window_size": 200_000,
+                "current_usage": {
+                    "input_tokens": 1200,
+                    "cache_read_input_tokens": 300,
+                    "cache_creation_input_tokens": 50
+                }
+            }
+        });
+
+        let mut child = StdCommand::new("cmd.exe")
+            .args(["/d", "/c", &cmdline])
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("MAKA_CLAUDE_STATUS", &status_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "statusLine should produce no stdout"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "statusLine should produce no stderr: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let raw = std::fs::read(&status_path).unwrap();
+        assert_eq!(raw, payload.to_string().as_bytes());
+
+        let row = serde_json::json!({"type": "system"});
+        let usage = context_usage(&status_path, "sess-中文-1", &row)
+            .await
+            .expect("context_usage must parse written status file");
+        assert_eq!(
+            usage,
+            Output::ContextUsage(maka_agent_facts::executor::ContextUsage {
+                used: 1550,
+                window: std::num::NonZeroU64::new(200_000).unwrap(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+            })
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("status [1].json")]);
     }
 }

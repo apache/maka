@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use nsh_base::rich_editor::state::TextSelection;
+use nsh_base::rich_editor::state::{TextSelection, TransactionOrigin};
 
 use super::*;
 
@@ -199,6 +199,24 @@ fn moving_the_caret_drops_stored_marks() {
     // ProseMirror: a selection change clears the stored marks.
     see(&mut app, &tree(r#"doc(paragraph("axb"))"#));
     see(&mut app, "Bold 0");
+}
+
+/// A press on the caret leaves it where it is, with the marks set for the
+/// text typed there: ProseMirror dispatches no pointer selection equal to
+/// the one it has.
+#[test]
+fn a_press_on_the_caret_keeps_stored_marks() {
+    let mut app = start(paragraphs(&["ab"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    // Past the line's end, on the caret: End left it at the line's end
+    // (upstream), the press places it before what follows (downstream),
+    // one position in the document.
+    let at = char_point(&app, "ab", 2);
+    app.press_at("text:ab", at).unwrap();
+    see(&mut app, "Sel 3-3");
+    app.type_text("id:editor", "c").unwrap();
+    see(&mut app, &tree(r#"doc(paragraph("ab", bold("c")))"#));
 }
 
 #[test]
@@ -536,6 +554,35 @@ fn on_ios_the_sink_holds_the_text_before_the_caret() {
     assert_eq!(sink(&app).as_deref(), Some("one"));
 }
 
+/// A held Delete at the end of a line longer than the sink holds (the last
+/// `SINK_CONTEXT` bytes before the caret): each deletion leaves the sink
+/// shorter than the context, which still reaches further back, and the sink
+/// is not set again until the platform deleted all it held, as setting its
+/// text ends the repeat (Gboard's on Android, UIKit's on iOS).
+#[test]
+fn a_held_delete_keeps_the_sink_of_a_long_line() {
+    let line: String = (0..200u8).map(|i| char::from(b'a' + i % 26)).collect();
+    for (os, apple_keyboard) in [(Os::Android, false), (Os::Ios, true)] {
+        let mut app = start_on(paragraphs(&[&line]), os, apple_keyboard);
+        focus(&mut app);
+        keys(&mut app, &["end"]);
+        see(&mut app, "Sel 201-201");
+        let held = line[72..].to_owned();
+        assert_eq!(sink(&app).as_deref(), Some(held.as_str()), "{os:?}");
+        // A character at a time, then a word: the platform keeps its text.
+        for cut in [199, 198, 190] {
+            sink_text(&mut app, &line[72..cut]);
+            see(&mut app, &doc(&line[..cut]));
+            assert_eq!(sink(&app).as_deref(), Some(held.as_str()), "{os:?}");
+        }
+        // Once it holds nothing, the sink is set to the text before the
+        // caret again.
+        sink_text(&mut app, "");
+        see(&mut app, &doc(&line[..72]));
+        assert_eq!(sink(&app).as_deref(), Some(&line[..72]), "{os:?}");
+    }
+}
+
 /// On iOS a transaction the app dispatches through the session (a toolbar
 /// button inserting text at the caret) refills the sink with the text
 /// before the caret: UIKit's next Delete acts on what the sink holds, so a
@@ -657,6 +704,91 @@ fn on_ios_an_app_answering_a_followed_caret_refills_the_sink() {
     see(&mut app, "Sel 3-3");
     app.wait(Duration::from_millis(50)).unwrap();
     assert_eq!(sink(&app).as_deref(), Some("a/"));
+}
+
+/// A session whose listener puts a space before an "@" typed right after a
+/// word, its caret at the end of "ab".
+fn spacing_session(os: Os) -> Headless {
+    let made = session(paragraphs(&["ab"]));
+    let answer = made.clone();
+    made.subscribe(Arc::new(move |state| {
+        if doc_text(state.doc()).starts_with("ab@") {
+            let mut tr = state.tr();
+            tr.insert_text(" ", Some(3), None);
+            answer.dispatch(tr).unwrap();
+        }
+    }));
+    let mut app = start_session(move || made.clone(), os, true, Idiom::Desktop);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 3-3");
+    app
+}
+
+/// The orders the platforms report an edit of the sink in, whether the
+/// edit's caret comes before its text: UIKit and AppKit report it first,
+/// Android and GPUI after.
+const EDIT_ORDERS: [(Os, bool); 4] = [
+    (Os::Ios, true),
+    (Os::MacOs, true),
+    (Os::Android, false),
+    (Os::MacOs, false),
+];
+
+/// An edit of the sink to `text` with its caret at the end, as a platform
+/// that reports the caret first (`caret_first`) or after the text does.
+fn sink_edit(app: &mut Headless, text: &str, caret_first: bool) {
+    let at = u32::try_from(text.encode_utf16().count()).unwrap();
+    if caret_first {
+        sink_caret_then_text(app, at, text);
+    } else {
+        sink_text(app, text);
+        sink_caret(app, at);
+    }
+    app.wait(Duration::from_millis(100)).unwrap();
+}
+
+/// An app that answers typing with a transaction (a listener that puts a
+/// space before an "@") sets the sink to a longer text while the platform
+/// still edits the one it held. The caret the platform reports after such
+/// an edit is that edit's: read in the text the sink was set to since, it
+/// would be a move back, and the editor's caret would step back before the
+/// letter just typed.
+#[test]
+fn typing_an_app_answers_leaves_the_caret_after_it() {
+    for (os, caret_first) in EDIT_ORDERS {
+        let mut app = spacing_session(os);
+        sink_edit(&mut app, "ab@", caret_first);
+        see(&mut app, &doc("ab @"));
+        see(&mut app, "Sel 5-5");
+        // Typed before "ab @" reached the platform.
+        sink_edit(&mut app, "ab@c", caret_first);
+        see(&mut app, &doc("ab @c"));
+        see(&mut app, "Sel 6-6");
+        assert_eq!(sink(&app).as_deref(), Some("ab @c"));
+    }
+}
+
+/// The caret the user then moves to where that edit left it, in the text the
+/// app set, is followed, whether the edit's caret came before its text or
+/// after it, and whether the platform reports the caret of the text set
+/// (UIKit, AppKit, Android) or not (GPUI).
+#[test]
+fn a_caret_moved_to_where_an_answered_edit_left_it_is_followed() {
+    for (os, caret_first) in EDIT_ORDERS {
+        for reports_set_text in [true, false] {
+            let mut app = spacing_session(os);
+            sink_edit(&mut app, "ab@", caret_first);
+            see(&mut app, &doc("ab @"));
+            if reports_set_text {
+                sink_caret(&mut app, 4);
+            }
+            see(&mut app, "Sel 5-5");
+            sink_caret(&mut app, 3);
+            app.wait(Duration::from_millis(100)).unwrap();
+            see(&mut app, "Sel 4-4");
+        }
+    }
 }
 
 /// A deletion the platform makes in the sink is replayed as one Backspace
@@ -815,6 +947,38 @@ fn on_macos_typing_after_a_caret_the_app_placed_follows_the_caret() {
     see(&mut app, "Sel 8-8");
     app.type_text("id:editor", "Z").unwrap();
     see(&mut app, &doc("Cloud协作Z"));
+    see(&mut app, "Sel 9-9");
+}
+
+/// On macOS a collaborator's edit before the caret sets the sink to the new
+/// text before it ("one "), and AppKit may type the next keys into the text
+/// it held before ("") without taking that value. Each key's caret comes a
+/// turn before its text and reads as a move back in the value set ("t|" is
+/// offset 1, inside "one "): it waits for the text, which types the key at
+/// the editor's caret. Followed at once, the caret would step back into
+/// "one" and the rest of the keys would land there ("onwo e tThe", #6450).
+#[test]
+fn on_macos_typing_after_a_remote_edit_before_the_caret_stays_at_the_caret() {
+    let made = session(paragraphs(&["The"]));
+    let app_session = made.clone();
+    let mut app = start_session(move || made.clone(), Os::MacOs, true, Idiom::Desktop);
+    focus(&mut app);
+    see(&mut app, "Sel 1-1");
+    assert_eq!(sink(&app).as_deref(), Some(""));
+    // A collaborator inserts "one " at the caret.
+    let state = app_session.state();
+    let mut tr = state.tr();
+    tr.insert_text("one ", None, None);
+    tr.set_origin(TransactionOrigin::Remote("peer".into()));
+    app_session.dispatch(tr).unwrap();
+    see(&mut app, &doc("one The"));
+    see(&mut app, "Sel 5-5");
+    // AppKit keeps typing into the text it held, reporting each key's caret
+    // a turn before its text.
+    for (i, typed) in ["t", "tw", "two", "two "].iter().enumerate() {
+        sink_caret_then_later_text(&mut app, i as u32 + 1, typed);
+    }
+    see(&mut app, &doc("one two The"));
     see(&mut app, "Sel 9-9");
 }
 
@@ -2085,4 +2249,110 @@ fn set_doc_json_empties_the_sink() {
     app.type_text("id:editor", "second message").unwrap();
     see(&mut app, &doc("second message"));
     assert_eq!(sink(&app).as_deref(), Some("second message"));
+}
+
+/// Plugin that submits on plain hardware Enter, as chat composers do.
+struct SubmitOnEnter(Signal<u64>);
+
+impl nsh_base::rich_editor::state::PluginSpec for SubmitOnEnter {
+    fn key(&self) -> nsh_base::rich_editor::state::PluginKey {
+        nsh_base::rich_editor::state::PluginKey::new("test-submit-on-enter")
+    }
+
+    fn handle_key_down(
+        &self,
+        _state: &EditorState,
+        event: &nsh_base::rich_editor::state::KeyEvent,
+        _dispatch: &mut dyn FnMut(nsh_base::rich_editor::state::Transaction),
+    ) -> bool {
+        let plain = !(event.mod_key || event.ctrl || event.alt || event.meta || event.shift);
+        if event.key == "Enter" && plain {
+            self.0.update(|n| *n += 1);
+            return true;
+        }
+        false
+    }
+}
+
+/// A composer-like editor whose `draft` signal is updated in `on_change`
+/// and submitted (then cleared via `set_doc_json`) when `SubmitOnEnter`
+/// fires.
+#[component]
+fn CoalescedSubmitHarness() -> impl IntoElement {
+    let r = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    let draft = signal(String::new());
+    let sent = signal(String::new());
+    let returned = signal(0_u64);
+
+    let schema = schema();
+    let mut plugins: Vec<nsh_base::rich_editor::state::Plugin> =
+        vec![Arc::new(SubmitOnEnter(returned))];
+    plugins.extend(starter::plugins(&schema));
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).expect("editor state");
+    let session = EditorSession::new(state, NodeViews::new());
+
+    effect(move || {
+        if returned.get() > 0 {
+            let text = draft.get_untracked();
+            sent.set(text);
+            draft.set(String::new());
+            if let Some(api) = r.api::<nsh_base::rich_editor::view::RichEditorApi>() {
+                let _ = api.set_doc_json(paragraphs(&[""]));
+            }
+        }
+    });
+
+    let read = session.clone();
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .size_full()
+                    .auto_focus(true)
+                    .component_ref(&r)
+                    .on_change(move |_: &_| {
+                        draft.set(doc_text(read.state().doc()));
+                    }),
+            ),
+        )
+        .child(text(move || format!("Draft {:?}", draft.get())))
+        .child(text(move || format!("Sent {:?}", sent.get())))
+        .child(text("Ready"))
+}
+
+/// Typing characters and pressing Enter in a single coalesced burst must
+/// emit `on_change` before the Enter plugin runs so trailing characters are
+/// not lost (#5900).
+#[test]
+fn coalesced_typing_before_enter_updates_on_change_before_submit() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<CoalescedSubmitHarness>());
+    config.environment.os = Os::MacOs;
+    config.viewport = Size::new(px(800.0), px(600.0));
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+
+    // Let the prefix settle, then type the trailing characters and Enter in one burst.
+    app.type_text("id:editor", "Remove this stri").unwrap();
+    see(&mut app, "Draft \"Remove this stri\"");
+    app.press_keys(&["n", "g", "enter"]).unwrap();
+    see(&mut app, "Sent \"Remove this string\"");
+    see(&mut app, "Draft \"\"");
+
+    // Full message + Enter in one coalesced burst.
+    app.press_keys(&["h", "e", "l", "l", "o", "enter"]).unwrap();
+    see(&mut app, "Sent \"hello\"");
+    see(&mut app, "Draft \"\"");
+
+    // Backspace coalesced with typing and Enter.
+    app.press_keys(&["t", "e", "s", "x", "backspace", "t", "enter"])
+        .unwrap();
+    see(&mut app, "Sent \"test\"");
+    see(&mut app, "Draft \"\"");
+
+    // Immediate follow-up burst right after submit cleared the doc.
+    app.press_keys(&["n", "e", "x", "t", "enter"]).unwrap();
+    see(&mut app, "Sent \"next\"");
+    see(&mut app, "Draft \"\"");
 }

@@ -21,7 +21,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  lstatSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
@@ -133,7 +141,6 @@ test('an embedded product Markdown change selects its actual runtime consumers',
     'skills/maka-generative-ui/SKILL.md',
     'skills/maka-plugin-authoring/SKILL.md',
     'skills/maka-theme/SKILL.md',
-    'platform/computer-use/skills/computer.md',
   ]) {
     assert.equal(documentation(path), false);
     const plan = createPlan({
@@ -225,6 +232,24 @@ test('a shared input plans the maintained platform jobs rather than silently nar
       plan.workers.some((worker) => worker.id === id),
       id,
     );
+  }
+});
+
+test('distribution changes select native builds and the packaging contract suite', () => {
+  for (const path of [
+    '.github/workflows/build-release-artifacts.yml',
+    '.github/actions/build-distribution-target/action.yml',
+    'scripts/rust/build-cli.mjs',
+    'scripts/rust/package-nightly.mjs',
+  ]) {
+    const { suites } = createPlan({
+      root,
+      changes: [path],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    assert.ok(suites.tooling && suites['native-build'] && suites['macos-host'], path);
   }
 });
 
@@ -324,6 +349,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
   };
   for (const path of [
     'platform/host-runtime/src/sandbox/windows/guards.rs',
+    'platform/host-runtime/src/ipc/windows.rs',
     'platform/process/tests/integration/conpty.rs',
     'products/maka/cli/tests/integration/sandbox/windows/isolated.rs',
     'plugins/agent/native/src/executor/external/claude/interactive.rs',
@@ -346,6 +372,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
       /native_task_namespace_can_be_denied_by_policy/,
     );
     assert.match(plan.suites['windows-shell'].filter, /sandbox::windows::policy::tests::/);
+    assert.match(plan.suites['windows-shell'].filter, /ipc::windows::tests::/);
     assert.ok(
       plan.suites['windows-shell'].filter.includes(
         '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
@@ -673,16 +700,23 @@ test('NSH native failures do not mask browser compilation or independent checks'
   });
   calls.length = 0;
   await assert.rejects(exec.verify('nsh'), /CI suites failed/);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
   assert(calls.some(({ args }) => args.includes('--doc') && args.includes('--no-fail-fast')));
   assert(calls.some(({ args }) => args.includes('text') && args.includes('--no-fail-fast')));
   assert(calls.some(({ args }) => args.includes('browser_bootstrap')));
-  assert(
-    calls.at(-1).args.includes('third-party/nsh/crates/nsh-platform-web/web/browser/dom.test.mjs'),
-  );
+  const web = 'third-party/nsh/crates/nsh-platform-web/web';
+  assert.deepEqual(calls.at(-2).args, [
+    '--test',
+    `${web}/nsh.test.mjs`,
+    `${web}/browser/dom.test.mjs`,
+    `${web}/mouse.test.mjs`,
+    `${web}/local-time.test.mjs`,
+    `${web}/touch-browser.test.mjs`,
+  ]);
+  assert.deepEqual(calls.at(-1).args, ['--test', `${web}/mouse-browser.test.mjs`]);
 });
 
-test('CI setup installs release tools and stages V8 archives via GitHub API with digest checks and 504 retries', async () => {
+test('CI setup installs release tools and stages V8 archives via GitHub API with digest checks and 504 retries', async (t) => {
   const execAsync = promisify(execFile);
   const sha256 = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
   const cpu = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
@@ -699,15 +733,15 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
       : process.platform === 'linux'
         ? `${cpu}-unknown-linux-musl`
         : `${cpu}-pc-windows-msvc`;
-  const v8Target = `${cpu}-${
+  const hostTarget = `${cpu}-${
     { darwin: 'apple-darwin', linux: 'unknown-linux-gnu', win32: 'pc-windows-msvc' }[
       process.platform
     ]
   }`;
   const v8AssetName =
     process.platform === 'win32'
-      ? `rusty_v8_simdutf_release_${v8Target}.lib.gz`
-      : `librusty_v8_simdutf_release_${v8Target}.a.gz`;
+      ? `rusty_v8_simdutf_release_${hostTarget}.lib.gz`
+      : `librusty_v8_simdutf_release_${hostTarget}.a.gz`;
 
   const workspaceDir = mkdtempSync(join(tmpdir(), 'maka-ci-api-setup-'));
   const makeTarGz = (entries) => {
@@ -731,6 +765,11 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
   const v8Archive = Buffer.from('prebuilt-v8-static-library-payload');
   const v8Bytes = gzipSync(v8Archive);
 
+  const forgeTar = makeTarGz({
+    [`bin/forge${exeSuffix}`]: 'forge-binary-payload',
+    'manifest.json': JSON.stringify({ version: 'v0.2.3', rustc_toolchain: '1.100.1' }),
+  });
+  let corruptForge = true;
   let corruptNextest = false;
   let transient504Remaining = 1;
   let apiHits = 0;
@@ -746,6 +785,25 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     ) {
       transient504Remaining--;
       res.writeHead(504).end('Gateway Time-out');
+      return;
+    }
+    if (req.url === '/repos/0xtlt/forge/releases/latest') {
+      res.end(
+        JSON.stringify({
+          assets: [
+            {
+              name: `forge-v0.2.3-${hostTarget}.tar.gz`,
+              url: `${baseUrl}/repos/0xtlt/forge/releases/assets/4`,
+              digest: sha256(forgeTar),
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/repos/0xtlt/forge/releases/assets/4') {
+      assert.equal(req.headers.accept, 'application/octet-stream');
+      res.end(corruptForge ? Buffer.from('corrupted') : forgeTar);
       return;
     }
     if (req.url === '/repos/EmbarkStudios/cargo-deny/releases/latest') {
@@ -832,8 +890,8 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     'version = 4\n\n[[package]]\nname = "v8"\nversion = "150.4.0"\n',
   );
   const setupScript = fileURLToPath(new URL('./ci/setup.mjs', import.meta.url));
-  const runSetup = (action, extraEnv = {}) =>
-    execAsync(process.execPath, [setupScript, action], {
+  const runSetup = (action, extraEnv = {}, nodeArgs = []) =>
+    execAsync(process.execPath, [...nodeArgs, setupScript, action], {
       cwd: workspaceDir,
       env: {
         ...process.env,
@@ -847,6 +905,67 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     });
 
   try {
+    await t.test(
+      'Forge rejects a corrupt download and exposes the verified binary as Cargo',
+      async () => {
+        const env = {
+          TMPDIR: workspaceDir,
+          TEMP: workspaceDir,
+          TMP: workspaceDir,
+          GITHUB_PATH: join(workspaceDir, 'github-path'),
+          GITHUB_ENV: join(workspaceDir, 'github-env'),
+          RUST_TARGETS: '',
+        };
+        const preload = `
+          import childProcess from 'node:child_process';
+          import { syncBuiltinESMExports } from 'node:module';
+          import assert from 'node:assert/strict';
+          const { spawn } = childProcess;
+          childProcess.spawn = (cmd, args, options) => {
+            if (cmd !== 'rustup') return spawn(cmd, args, options);
+            if (args[0] === 'toolchain') {
+              assert.deepEqual(args.slice(1, 3), ['install', '1.100.1']);
+              assert.ok(!args.includes('--target'));
+              return spawn(process.execPath, ['-e', ''], options);
+            }
+            assert.deepEqual(args, ['which', '--toolchain', '1.100.1', 'cargo']);
+            return spawn(process.execPath, ['-e', 'console.log("real-cargo")'], options);
+          };
+          syncBuiltinESMExports();
+        `;
+        const install = () =>
+          runSetup('forge', env, [
+            '--import',
+            'data:text/javascript,' + encodeURIComponent(preload),
+          ]);
+        await assert.rejects(install(), /Digest mismatch/);
+        assert.ok(!existsSync(env.GITHUB_PATH) && !existsSync(env.GITHUB_ENV));
+
+        corruptForge = false;
+        await install();
+        const bin = readFileSync(env.GITHUB_PATH, 'utf8').trim();
+        const cargo = join(bin, `cargo${exeSuffix}`);
+        const forge = join(bin, `forge${exeSuffix}`);
+        assert.equal(readFileSync(cargo, 'utf8'), 'forge-binary-payload');
+        assert.equal(
+          lstatSync(cargo, { bigint: true }).ino,
+          lstatSync(forge, { bigint: true }).ino,
+        );
+        assert.deepEqual(
+          new Set(readFileSync(env.GITHUB_ENV, 'utf8').trim().split('\n')),
+          new Set([
+            'RUSTUP_TOOLCHAIN=1.100.1',
+            `FORGE_HOME=${dirname(bin)}`,
+            'FORGE_CARGO=real-cargo',
+            'MAKA_CI_FORGE_VERSION=v0.2.3',
+            'FORGE_NO_LLVM_FALLBACK=1',
+            'FORGE_THREADS=1',
+            ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
+          ]),
+        );
+      },
+    );
+
     await runSetup('tools', { MAKA_CI_ROLE: 'tooling', MAKA_CI_WORKSPACE: 'root' });
     assert.equal(
       readFileSync(join(cargoHome, 'bin', `cargo-deny${exeSuffix}`), 'utf8'),
@@ -1238,7 +1357,34 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
-test('scheduled CI events plan full validation across all maintained workers', async () => {
+test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins without cargo', async () => {
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.check('typecheck-ts');
+  assert.deepEqual(calls, [
+    { exe: process.execPath, args: ['scripts/ui-button-imports.mjs'] },
+    {
+      exe: process.execPath,
+      args: [
+        'node_modules/typescript/bin/tsc',
+        '-p',
+        'packages/plugin-sdk/tsconfig.acceptance.json',
+      ],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json'],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/workbench/tsconfig.json'],
+    },
+  ]);
+});
+
+test('scheduled CI events plan full validation across all maintained workers', {
+  skip: !existsSync(join(root, '.git')) && 'planning reads the Git revision of a checkout',
+}, async () => {
   const planned = await planCi({ event: 'schedule' });
   assert.equal(planned.full, true);
   assert.equal(planned.baseline, null);
@@ -1248,6 +1394,94 @@ test('scheduled CI events plan full validation across all maintained workers', a
     planned.workers.map((worker) => worker.id),
     workers.map((worker) => worker.id),
   );
+});
+
+test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
+  const selectsIos = (file) => {
+    const plan = createPlan({
+      root,
+      changes: ['products/maka/workbench/app/' + file],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
+  };
+  assert.ok(selectsIos('history.ts'));
+  assert.ok(selectsIos('queueOrder.ts'));
+  assert.ok(selectsIos('roomMessage.ts'));
+  assert.ok(selectsIos('skillTokenText.ts'));
+  assert.equal(selectsIos('Conversation.tsx'), false);
+});
+
+test('optional Live Activity packaging changes retain the full unmapped plan', () => {
+  const plan = createPlan({
+    root,
+    changes: ['scripts/rust/package-ios-live-activity.mjs'],
+    metadata: {},
+    revision: 'test',
+    baseline: 'base',
+  });
+  assert.equal(plan.full, true);
+  assert.deepEqual(
+    plan.workers.map((worker) => worker.id),
+    workers.map((worker) => worker.id),
+  );
+  assert.ok(plan.reasons.includes('unmapped input: scripts/rust/package-ios-live-activity.mjs'));
+});
+
+test('iOS PR workflow validates optional packaging without releasing an IPA', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
+  const push = workflow.split('  push:\n')[1].split('\n  pull_request:\n')[0];
+  const pr = workflow.split('  pull_request:\n')[1].split('\npermissions:')[0];
+  assert.match(push, /^    branches: \[main\]\n    paths: &ios_paths\n/);
+  assert.equal(pr.trim(), 'paths: *ios_paths');
+  const prInputs = [...push.matchAll(/^      - "([^"]+)"$/gm)].map((match) => match[1]);
+  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g))
+    assert.ok(prInputs.includes(`${action}/action.yml`), action);
+  for (const input of [
+    'scripts/rust/package-ios-live-activity.mjs',
+    'products/maka/workbench/app/roomMessage.ts',
+    'plugins/shared/userMessagePreview.ts',
+    'products/maka/workbench/app/messageExportSelectionCore.ts',
+    'products/maka/workbench/app/agentLoader.ts',
+    'products/maka/workbench/app/streamPacing.ts',
+    'package-lock.json',
+  ])
+    assert.ok(prInputs.includes(input), input);
+  assert.match(
+    workflow,
+    /- name: Validate iOS shell and packaging\n\s+run: node scripts\/ci\.mjs check ios/,
+  );
+  assert.match(
+    workflow,
+    /- name: Build and verify IPA\n\s+if: github\.event_name != 'pull_request'/,
+  );
+  assert.match(workflow, /id: upload\n\s+if: github\.event_name != 'pull_request'/);
+});
+
+test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const app = 'products/maka/ios-shell/tests/chat.test.ts';
+  for (const file of [app, iosValidation.scriptTest]) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), '');
+  }
+  for (const check of ['ios', 'tooling-tests']) {
+    const files = [];
+    await executor(
+      dir,
+      {},
+      {
+        run: async (exe, args) => {
+          if (exe === process.execPath && args[0] === '--test')
+            files.push(...args.slice(1).map((file) => file.replaceAll('\\', '/')));
+        },
+      },
+    ).check(check);
+    assert.deepEqual(files.sort(), [app, iosValidation.scriptTest], check);
+  }
 });
 
 test('an iOS app-only change runs the TypeScript contracts suite', () => {

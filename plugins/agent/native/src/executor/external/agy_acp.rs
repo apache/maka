@@ -301,11 +301,8 @@ impl Protocol<'_> {
             ));
         }
         let model = select_model(io, &session, opened, self.request, &mut setup_title).await?;
-        let message = string(self.request, "/message")?;
         let blocks = prompt_blocks(
-            message,
-            &self.request["images"],
-            &self.request["files"],
+            self.request,
             supports_image,
             supports_audio,
             supports_embedded,
@@ -480,20 +477,22 @@ fn active_model(config: &Value) -> Option<String> {
 }
 
 async fn prompt_blocks(
-    message: &str,
-    images: &Value,
-    files: &Value,
+    request: &Value,
     supports_image: bool,
     supports_audio: bool,
     supports_embedded: bool,
 ) -> Result<Vec<Value>, Error> {
-    let mut text = message.to_owned();
+    // A user can send just attachments. Validate the assembled prompt, not its caption.
+    let mut text = request["message"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("Missing agy prompt message".into()))?
+        .to_owned();
     let mut remaining_frame_bytes =
         attachments::MAX_ACP_INLINE_FRAME_BYTES.saturating_sub(text.len() as u64);
-    let mut media_blocks = Vec::new();
+    let mut blocks = Vec::new();
     let mut fallback_files = Vec::new();
 
-    for image in images.as_array().into_iter().flatten() {
+    for image in request["images"].as_array().into_iter().flatten() {
         let path = string(image, "/path")?;
         let mime = string(image, "/mediaType")?;
         let meta = tokio::fs::metadata(path)
@@ -510,7 +509,7 @@ async fn prompt_blocks(
                 .map_err(|error| {
                     Error::Provider(format!("Cannot encode agy ACP image: {error}"))
                 })?;
-            media_blocks.push(json!({"type":"image","data":data,"mimeType":mime}));
+            blocks.push(json!({"type":"image","data":data,"mimeType":mime}));
         } else {
             let name = std::path::Path::new(path)
                 .file_name()
@@ -526,7 +525,7 @@ async fn prompt_blocks(
         }
     }
 
-    for file in files.as_array().into_iter().flatten() {
+    for file in request["files"].as_array().into_iter().flatten() {
         let name = string(file, "/name")?;
         let mime = string(file, "/mimeType")?;
         let path = string(file, "/path")?;
@@ -547,12 +546,12 @@ async fn prompt_blocks(
                     Error::Provider(format!("Cannot encode agy ACP audio: {error}"))
                 })?;
             if supports_audio {
-                media_blocks.push(json!({"type":"audio","data":data,"mimeType":mime}));
+                blocks.push(json!({"type":"audio","data":data,"mimeType":mime}));
             } else {
                 let uri = reqwest::Url::from_file_path(path)
                     .map(|u| u.to_string())
                     .unwrap_or_else(|()| format!("file://{path}"));
-                media_blocks.push(json!({
+                blocks.push(json!({
                     "type":"resource",
                     "resource":{"uri":uri,"mimeType":mime,"blob":data}
                 }));
@@ -573,7 +572,7 @@ async fn prompt_blocks(
             let uri = reqwest::Url::from_file_path(path)
                 .map(|u| u.to_string())
                 .unwrap_or_else(|()| format!("file://{path}"));
-            media_blocks.push(json!({
+            blocks.push(json!({
                 "type":"resource",
                 "resource":{"uri":uri,"mimeType":mime,"blob":data}
             }));
@@ -588,9 +587,12 @@ async fn prompt_blocks(
     }
 
     attachments::append_file_summary(&mut text, &fallback_files);
-    let mut blocks = Vec::with_capacity(1 + media_blocks.len());
-    blocks.push(json!({"type":"text","text":text}));
-    blocks.extend(media_blocks);
+    if !text.is_empty() {
+        blocks.insert(0, json!({"type":"text","text":text}));
+    }
+    if blocks.is_empty() {
+        return Err(Error::Invalid("Empty agy prompt".into()));
+    }
     Ok(blocks)
 }
 
@@ -866,12 +868,18 @@ fn is_response(row: &Value, id: u64) -> bool {
 fn usage(result: &Value) -> Option<TurnUsage> {
     let usage = result["usage"].as_object()?;
     let counter = |key| usage.get(key).and_then(Value::as_u64);
+    let cache_read_tokens = counter("cachedReadTokens");
+    let cache_write_tokens = counter("cachedWriteTokens");
     Some(TurnUsage {
         tokens: ModelUsage {
-            input_tokens: counter("inputTokens"),
+            input_tokens: counter("inputTokens").map(|uncached| {
+                uncached
+                    .saturating_add(cache_read_tokens.unwrap_or(0))
+                    .saturating_add(cache_write_tokens.unwrap_or(0))
+            }),
             output_tokens: counter("outputTokens"),
-            cache_read_tokens: counter("cachedReadTokens"),
-            cache_write_tokens: counter("cachedWriteTokens"),
+            cache_read_tokens,
+            cache_write_tokens,
             reasoning_tokens: counter("thoughtTokens"),
         },
         total_tokens: counter("totalTokens"),
@@ -983,5 +991,70 @@ pub(super) async fn replay(
         if let Some(outcome) = turn.event(event, output).await? {
             return Ok(outcome);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_usage_includes_cache_in_input_once() {
+        let report = usage(&json!({"usage": {
+            "inputTokens": 10, "cachedReadTokens": 50, "cachedWriteTokens": 20,
+            "outputTokens": 30, "thoughtTokens": 12
+        }}))
+        .unwrap();
+        assert_eq!(report.tokens.input_tokens, Some(80));
+        assert_eq!(report.tokens.total_tokens(), 110);
+    }
+
+    #[tokio::test]
+    async fn captionless_video_and_image_reach_agy_prompt_as_bytes_or_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "ScreenRecording_01-02-2026 12-34-56_1.mp4";
+        let path = dir.path().join(name);
+        let image = dir.path().join("0.png");
+        let movie = b"\0\0\0\x14ftypmp42\0\0\0\0isom";
+        tokio::fs::write(&path, movie).await.unwrap();
+        tokio::fs::write(&image, b"png").await.unwrap();
+        let request = json!({
+            "message": "",
+            "images": [{"mediaType": "image/png", "path": image}],
+            "files": [{"name": name, "mimeType": "video/mp4", "bytes": movie.len(), "path": path}]
+        });
+
+        let embedded = prompt_blocks(&request, true, false, true).await.unwrap();
+        assert_eq!(embedded.len(), 2);
+        assert_eq!(embedded[0]["type"], "image");
+        assert_eq!(embedded[1]["resource"]["mimeType"], "video/mp4");
+        assert_eq!(embedded[1]["resource"]["blob"], STANDARD.encode(movie));
+
+        let local = prompt_blocks(&request, true, false, false).await.unwrap();
+        let summary = local[0]["text"].as_str().unwrap();
+        assert!(summary.contains(&serde_json::to_string(&path).unwrap()));
+        assert!(summary.contains("video/mp4"));
+        assert_eq!(local[1]["type"], "image");
+    }
+
+    #[tokio::test]
+    async fn video_only_over_frame_budget_keeps_the_local_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mov");
+        let bytes = 6 * 1024 * 1024;
+        let file = tokio::fs::File::create(&path).await.unwrap();
+        file.set_len(bytes).await.unwrap();
+        drop(file);
+        let request = json!({
+            "message": "",
+            "images": [],
+            "files": [{
+                "name": "clip.mov", "mimeType": "video/quicktime", "bytes": bytes, "path": path
+            }]
+        });
+        let blocks = prompt_blocks(&request, true, false, true).await.unwrap();
+        assert_eq!(blocks.len(), 1);
+        let summary = blocks[0]["text"].as_str().unwrap();
+        assert!(summary.contains(&serde_json::to_string(&path).unwrap()));
     }
 }

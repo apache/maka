@@ -71,7 +71,6 @@ function NotificationPermissionRow({
                 style={{
                   ...captionTextStyle,
                   fontWeight: fontWeights.medium,
-                  lineHeight: 20,
                   color:
                     row.status() === 'granted' ? C.success : row.blocked() ? C.warning : C.muted,
                 }}
@@ -148,7 +147,8 @@ export function SystemPermissionSettings({
     const pending = () => pendingHost() || pendingDesktop();
     const blocked = () => value() === 'denied' || value() === 'restricted';
     const showRestart = () => pendingDesktop() && !!desktop()?.canRestart;
-    const requestable = () => value() === false || value() === 'notDetermined';
+    const settingsOnly = () => value() === false && owner.attempted(subject, grant);
+    const requestable = () => (value() === false && !settingsOnly()) || value() === 'notDetermined';
     return (
       <SettingsRow
         strongLabel
@@ -194,7 +194,6 @@ export function SystemPermissionSettings({
                   style={{
                     ...captionTextStyle,
                     fontWeight: fontWeights.medium,
-                    lineHeight: 20,
                     color:
                       value() === true || value() === 'granted'
                         ? C.success
@@ -234,7 +233,7 @@ export function SystemPermissionSettings({
               <If when={local() && !pending()}>
                 <SettingsButton
                   label={(file ? tr('permissionSettings.go') : tr('Settings')) + ' ↗'}
-                  tone={blocked() ? 'primary' : file ? undefined : 'quiet'}
+                  tone={blocked() || settingsOnly() ? 'primary' : file ? undefined : 'quiet'}
                   accessibilityLabel={tr('permissionSetup.openSettings', {
                     permission: tr(names[grant]),
                   })}

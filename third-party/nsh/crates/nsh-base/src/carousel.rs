@@ -47,7 +47,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use crate::keys::bind_while_directed;
+use crate::keys::bind_while;
 
 /// How far apart two offsets may be and still be one snap point: layout's
 /// rounding, and a scroll view resting within a point of its target.
@@ -121,9 +121,9 @@ struct Slide {
 /// Where the slides rest, from their layout.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Track {
-    /// Each slide's snap offset, in the slides' order along the axis: where
-    /// it starts less where the first one does (held to the scroll range
-    /// unless the loop is seamless). Empty until every slide is laid out.
+    /// Each slide's physical snap offset, indexed in tree order. Offsets
+    /// are measured from the first physical slide and held to the scroll
+    /// range unless the loop is seamless. Empty until all slides are laid out.
     snaps: Vec<f32>,
     /// The period of a seamless loop: from the first slide's start to the
     /// last one's end, and the gap after it. `None` while the carousel does
@@ -139,6 +139,11 @@ struct Track {
 }
 
 impl Track {
+    /// The slides in tree order run toward the start of the physical axis.
+    fn reversed(&self) -> bool {
+        self.snaps.first() > self.snaps.last()
+    }
+
     /// The slides are where their rests are: while the loop is seamless,
     /// once its runway is in the layout before the first slide (a scroll
     /// sent earlier would be held to the shorter content).
@@ -285,33 +290,35 @@ impl Ctl {
                 settled.get();
                 let (max, viewport) = (geometry.max.get(), geometry.viewport.get());
                 let slides = slides.borrow();
-                let mut frames: Vec<(f32, f32)> = slides.iter().filter_map(|s| s.frame).collect();
+                let mut frames: Vec<_> = slides
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, slide)| slide.frame.map(|frame| (index, frame)))
+                    .collect();
                 if frames.is_empty() || frames.len() != slides.len() {
                     return Track::default();
                 }
-                frames.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let first = frames[0].0;
-                let (last_start, last_len) = frames[frames.len() - 1];
-                let gap = frames
-                    .get(1)
-                    .map_or(0.0, |second| (second.0 - first - frames[0].1).max(0.0));
+                frames.sort_by(|&(_, (left, _)), &(_, (right, _))| left.total_cmp(&right));
+                let (_, (first, first_len)) = frames[0];
+                let (_, (last_start, last_len)) = frames[frames.len() - 1];
+                let gap = frames.get(1).map_or(0.0, |&(_, (second, _))| {
+                    (second - first - first_len).max(0.0)
+                });
                 let period = last_start + last_len - first + gap;
-                let widest = frames.iter().map(|f| f.1).fold(0.0, f32::max);
+                let widest = frames.iter().map(|&(_, (_, len))| len).fold(0.0, f32::max);
                 // A seamless loop shows each slide once: the slides span
                 // the viewport and one more slide at least.
                 let seamless = looping
                     && frames.len() > 1
                     && viewport.is_some_and(|v| period + EPSILON >= v + widest);
-                let snaps = frames
-                    .iter()
-                    .map(|(start, _)| {
-                        let offset = (start - first).max(0.0);
-                        match max {
-                            Some(max) if !seamless => offset.min(max),
-                            _ => offset,
-                        }
-                    })
-                    .collect();
+                let mut snaps = vec![0.0; frames.len()];
+                for (index, (start, _)) in frames {
+                    let offset = (start - first).max(0.0);
+                    snaps[index] = match max {
+                        Some(max) if !seamless => offset.min(max),
+                        _ => offset,
+                    };
+                }
                 Track {
                     snaps,
                     period: seamless.then_some(period),
@@ -576,17 +583,20 @@ impl Ctl {
                     from.checked_sub(1).or(wrap.then_some(count - 1))
                 };
             }
-            let at = snaps[from.min(count - 1)];
-            let wrap = looping && snaps.iter().any(|s| (s - snaps[0]).abs() > EPSILON);
+            let from = from.min(count - 1);
+            let at = snaps[from];
+            let distinct = |offset: &f32| (offset - at).abs() > EPSILON;
+            let wrap = looping && snaps.iter().any(distinct);
             if forward {
-                snaps
+                snaps[from + 1..]
                     .iter()
-                    .position(|s| *s > at + EPSILON)
+                    .position(distinct)
+                    .map(|index| index + from + 1)
                     .or(wrap.then_some(0))
             } else {
-                snaps
+                snaps[..from]
                     .iter()
-                    .rposition(|s| *s < at - EPSILON)
+                    .rposition(distinct)
                     .or(wrap.then_some(count - 1))
                     .map(|j| first_at(snaps, j))
             }
@@ -813,7 +823,7 @@ impl Ctl {
         let last = first_at(&track.snaps, count - 1);
         let forward = from == last && index == 0 && (count > 2 || wrap == Some(true));
         let back = from == 0 && index == last && (count > 2 || wrap == Some(false));
-        let turn = i32::from(forward) - i32::from(back);
+        let turn = (i32::from(forward) - i32::from(back)) * if track.reversed() { -1 } else { 1 };
         // From the period the content is in (one beside the middle while a
         // swipe across the seam has not re-centered yet), so the scroll
         // starts where the content is; from the middle one when the slide
@@ -831,9 +841,11 @@ impl Ctl {
 
     /// A key while the carousel has the focus.
     fn key(&self, step: Step) {
+        let mirrored =
+            self.0.axis == Axis::Horizontal && self.0.track.with_untracked(Track::reversed);
         match step {
-            Step::Previous => self.go_step(false),
-            Step::Next => self.go_step(true),
+            Step::Previous => self.go_step(mirrored),
+            Step::Next => self.go_step(!mirrored),
             Step::First => {
                 if untracked(|| self.count()) > 0 {
                     self.go(0);
@@ -848,20 +860,46 @@ impl Ctl {
     }
 
     /// Tracks whether a part (a control, a pagination item) has the
-    /// keyboard focus, and gives the focus to the carousel when the part
-    /// turns `disabled` while it has it (next on the last slide): the
-    /// platform would move it out of the carousel (macOS to the window),
-    /// which would end the keys and report `onBlur`. The returned flag is
-    /// the part's to set from its focus and blur.
-    fn keep_focus(&self, disabled: Memo<bool>) -> Signal<bool> {
-        let focused = signal(false);
+    /// keyboard focus, gives the focus to the carousel when the part
+    /// turns `disabled` while it has it (next on the last slide: the
+    /// platform would move it out of the carousel, macOS to the window,
+    /// which would end the keys and report `onBlur`), and releases its
+    /// focus count if it unmounts while focused (releasing a focused
+    /// view emits no `on_blur`).
+    fn keep_focus(&self, view: View, disabled: Memo<bool>) -> View {
+        // Track per-part focus in a `Cell` rather than a `Signal`: owner
+        // disposal tears down owned signals before running cleanups, so a
+        // local signal would already be gone when the cleanup runs.
+        let focused = Rc::new(Cell::new(false));
         let root = self.0.root;
-        effect(move || {
-            if disabled.get() && untracked(|| focused.get()) {
-                root.focus();
+        {
+            let focused = focused.clone();
+            effect(move || {
+                if disabled.get() && focused.get() {
+                    root.focus();
+                }
+            });
+        }
+        {
+            let (ctl, focused) = (self.clone(), focused.clone());
+            cleanup(move || {
+                if focused.replace(false) {
+                    ctl.focus_out();
+                }
+            });
+        }
+        let (focus_ctl, blur_ctl) = (self.clone(), self.clone());
+        let (focus_flag, blur_flag) = (focused.clone(), focused);
+        view.on_focus(move || {
+            if !focus_flag.replace(true) {
+                focus_ctl.focus_in();
             }
-        });
-        focused
+        })
+        .on_blur(move || {
+            if blur_flag.replace(false) {
+                blur_ctl.focus_out();
+            }
+        })
     }
 
     /// One of its views (its own, a control, a pagination item) took the
@@ -921,17 +959,11 @@ impl Ctl {
                     let cycles = if track.period.is_some() { 3 } else { 1 };
                     let period = track.period.unwrap_or(0.0);
                     for k in 0..cycles {
-                        for s in &track.snaps {
-                            let at = s + period * k as f32;
-                            if offsets
-                                .last()
-                                .is_none_or(|o: &Points| (o.0 - at).abs() > EPSILON)
-                            {
-                                offsets.push(px(at));
-                            }
-                        }
+                        offsets.extend(track.snaps.iter().map(|s| px(s + period * k as f32)));
                     }
                 });
+                offsets.sort_by(|a, b| a.0.total_cmp(&b.0));
+                offsets.dedup_by(|a, b| (a.0 - b.0).abs() <= EPSILON);
                 offsets
             })
             // One slide per fling, as `gpui-component`'s release settles on
@@ -981,8 +1013,8 @@ struct CarouselContext(Ctl);
 /// The props of [`Carousel`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct CarouselProps {
-    /// The slide shown, from 0 (`gpui-component`'s selected index; held to
-    /// the slides there are). The app owns it: a swipe, a control or a key
+    /// The zero-based position of the slide in view-tree order, clamped to
+    /// the available slides in either track direction. The app owns it: a swipe, a control or a key
     /// reports the next one with `onChange`, and the carousel scrolls to
     /// the `index` the app passes back, animated. A swipe shows the slide
     /// it rests on until the app has answered its `onChange`: an app that
@@ -1079,7 +1111,7 @@ pub fn Carousel(props: CarouselProps, cx: Scope<CarouselEvent>) -> impl IntoElem
     };
     {
         let (focused, ctl) = (ctl.0.focused, ctl.clone());
-        bind_while_directed(move || focused.get() > 0, keys, move |step| ctl.key(step));
+        bind_while(move || focused.get() > 0, keys, move |step| ctl.key(step));
     }
     let root = ctl.0.root;
     {
@@ -1144,7 +1176,7 @@ pub struct CarouselItemProps {
 /// One slide, a child of the [`CarouselContent`]: a group for screen
 /// readers. Its `class` and `style` size it along the axis (`w-full`,
 /// `basis-1/3`) and style it; where it is laid out is a snap point of the
-/// content, and its place among the slides along the axis is its index. In
+/// content. Its position in view-tree order is its index in either track direction. In
 /// a carousel that loops it is drawn in the period nearest the viewport's
 /// center (a translation of its own, which the app's `transform` must not
 /// set).
@@ -1213,17 +1245,8 @@ fn control(props: CarouselControlProps, forward: bool) -> View {
         .disabled(move || none.get());
     match ctl {
         Some(ctl) => {
-            let focused = ctl.keep_focus(none);
-            let (press, focus, blur) = (ctl.clone(), ctl.clone(), ctl);
-            base.on_press(move || press.go_step(forward))
-                .on_focus(move || {
-                    focused.set(true);
-                    focus.focus_in();
-                })
-                .on_blur(move || {
-                    focused.set(false);
-                    blur.focus_out();
-                })
+            let press = ctl.clone();
+            ctl.keep_focus(base.on_press(move || press.go_step(forward)), none)
         }
         None => base,
     }
@@ -1385,17 +1408,11 @@ pub fn CarouselPaginationItem(
     match ctl {
         Some(ctl) => {
             // Its slide may go while it has the focus.
-            let focused = ctl.keep_focus(disabled);
-            let (press, focus, blur) = (ctl.clone(), ctl.clone(), ctl);
-            base.on_press(move || press.go(index.get_untracked() as usize))
-                .on_focus(move || {
-                    focused.set(true);
-                    focus.focus_in();
-                })
-                .on_blur(move || {
-                    focused.set(false);
-                    blur.focus_out();
-                })
+            let press = ctl.clone();
+            ctl.keep_focus(
+                base.on_press(move || press.go(index.get_untracked() as usize)),
+                disabled,
+            )
         }
         None => base,
     }

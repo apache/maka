@@ -12,7 +12,7 @@
 //! seals it: on iOS devices with its own provisioning profile and entitlements
 //! ([`crate::provisioning`]), in the iOS simulator ad hoc, and on macOS with
 //! the package's signing identity (Hardened Runtime when signed with a
-//! certificate, or ad hoc).
+//! certificate, or ad hoc; an unsigned package leaves them unsigned).
 
 use std::{
     fs,
@@ -138,17 +138,11 @@ pub(crate) struct Embedded {
 /// Copies the app's extensions (`extensions`) into `app`'s `PlugIns/`, the
 /// builds for the simulator when `simulator`, each given the version and
 /// build of the app's `Info.plist` (`info`).
-///
-/// `host` is the identifier of the bundle that carries them when it is not
-/// the app's (the development host of `nsh run`, which runs any app): iOS
-/// installs an extension only under its containing bundle's identifier, so
-/// each one's identifier, `<app id>.<name>`, becomes `<host>.<name>`.
 pub(crate) fn embed(
     extensions: &[AppExtension],
     app: &Path,
     info: &plist::Dictionary,
     simulator: bool,
-    host: Option<&str>,
 ) -> anyhow::Result<Vec<Embedded>> {
     let text = |key: &str| info.get(key).and_then(plist::Value::as_string);
     let app_id = text("CFBundleIdentifier").context("the app's Info.plist has no identifier")?;
@@ -203,17 +197,13 @@ pub(crate) fn embed(
             .with_context(|| format!("{at}: {} has no CFBundleIdentifier", source.display()))?
             .to_owned();
         // iOS installs an extension only under its app's identifier.
-        let Some(suffix) = id
+        if id
             .strip_prefix(app_id)
             .and_then(|rest| rest.strip_prefix('.'))
-            .filter(|rest| !rest.is_empty())
-        else {
+            .is_none_or(str::is_empty)
+        {
             bail!("{at}: its identifier {id} does not start with the app's, `{app_id}.`");
-        };
-        let id = match host {
-            Some(host) => format!("{host}.{suffix}"),
-            None => id,
-        };
+        }
         let executable = extension_info
             .get("CFBundleExecutable")
             .and_then(plist::Value::as_string)
@@ -440,16 +430,23 @@ pub(crate) fn sign_macos_bundle(
 }
 
 /// Signs the extensions of a macOS package with `identity`, each with its
-/// own entitlements; `out` holds the entitlements files.
-pub(crate) fn sign_macos(embedded: &[Embedded], identity: &str, out: &Path) -> anyhow::Result<()> {
+/// own entitlements; `out` holds the entitlements files. With no identity
+/// (an unsigned package) only the entitlements files are written, for the
+/// signing that follows elsewhere.
+pub(crate) fn sign_macos(
+    embedded: &[Embedded],
+    identity: Option<&str>,
+    out: &Path,
+) -> anyhow::Result<()> {
     for extension in embedded {
         let (entitlements, section) = &extension.entitlements;
         let mut path = None;
         if !entitlements.is_empty() {
-            if !extension
-                .bundle
-                .join("Contents/embedded.provisionprofile")
-                .is_file()
+            if let Some(identity) = identity
+                && !extension
+                    .bundle
+                    .join("Contents/embedded.provisionprofile")
+                    .is_file()
             {
                 for key in entitlements.keys() {
                     if crate::apple::needs_profile(key) {
@@ -473,7 +470,9 @@ pub(crate) fn sign_macos(embedded: &[Embedded], identity: &str, out: &Path) -> a
             plist::Value::Dictionary(entitlements.clone()).to_file_xml(&file)?;
             path = Some(file);
         }
-        sign_macos_bundle(&extension.bundle, identity, path.as_deref())?;
+        if let Some(identity) = identity {
+            sign_macos_bundle(&extension.bundle, identity, path.as_deref())?;
+        }
     }
     Ok(())
 }
@@ -898,7 +897,7 @@ mod tests {
         for (simulator, platform) in [(false, "iPhoneOS"), (true, "iPhoneSimulator")] {
             let app = dir.join(format!("{platform}/Demo.app"));
             fs::create_dir_all(&app).unwrap();
-            let embedded = embed(&extensions, &app, &app_info(), simulator, None).unwrap();
+            let embedded = embed(&extensions, &app, &app_info(), simulator).unwrap();
             assert_eq!(embedded.len(), 1);
             assert_eq!(embedded[0].id, "com.example.app.Widget");
             assert_eq!(embedded[0].bundle, app.join("PlugIns/Widget.appex"));
@@ -911,33 +910,6 @@ mod tests {
                 plist::Value::Array(vec![platform.into()])
             );
         }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Carried by another bundle (`nsh run`'s development host), an
-    /// extension takes that bundle's identifier in place of the app's.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_host_bundle_gives_extensions_its_identifier() {
-        let dir = temp("host");
-        let source = appex(&dir, "Widget", "com.example.app.Widget", "iPhoneSimulator");
-        let extensions = [AppExtension {
-            path: source,
-            ..AppExtension::default()
-        }];
-        let app = dir.join("Host.app");
-        fs::create_dir_all(&app).unwrap();
-        let embedded = embed(
-            &extensions,
-            &app,
-            &app_info(),
-            true,
-            Some("com.example.host"),
-        )
-        .unwrap();
-        assert_eq!(embedded[0].id, "com.example.host.Widget");
-        let info = read_info(&embedded[0].bundle).unwrap();
-        assert_eq!(info["CFBundleIdentifier"], "com.example.host.Widget".into());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -955,7 +927,7 @@ mod tests {
             ..AppExtension::default()
         }];
         assert!(
-            embed(&only_device, &app, &app_info(), true, None)
+            embed(&only_device, &app, &app_info(), true)
                 .unwrap()
                 .is_empty()
         );
@@ -966,7 +938,7 @@ mod tests {
             simulator_path: Some(device),
             ..AppExtension::default()
         }];
-        let error = embed(&swapped, &app, &app_info(), true, None)
+        let error = embed(&swapped, &app, &app_info(), true)
             .unwrap_err()
             .to_string();
         assert!(
@@ -993,7 +965,7 @@ mod tests {
                 path: bundle.clone(),
                 ..AppExtension::default()
             }];
-            let error = embed(&extensions, &app, &app_info(), false, None)
+            let error = embed(&extensions, &app, &app_info(), false)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -1015,7 +987,7 @@ mod tests {
             path: dir.join("Missing.appex"),
             ..AppExtension::default()
         }];
-        let error = embed(&extensions, &app, &app_info(), false, None)
+        let error = embed(&extensions, &app, &app_info(), false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1047,7 +1019,7 @@ mod tests {
         ];
         let app = dir.join("Demo.app");
         fs::create_dir_all(&app).unwrap();
-        let error = embed(&extensions, &app, &app_info(), false, None)
+        let error = embed(&extensions, &app, &app_info(), false)
             .unwrap_err()
             .to_string();
         assert!(

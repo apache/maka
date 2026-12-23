@@ -2,9 +2,6 @@
 //! their text (`"mod+k"`, `"ctrl+shift+p"`, `"escape"`, `"f5"`) and the
 //! table of a surface's bindings.
 //!
-//! The syntax is the one `nsh_core::desktop::Shortcut` (menus, `nsh/desktop`)
-//! is moving to; the two will share this parser ([`Keystroke::parse`]).
-//!
 //! The main thread never waits for JS: JS sends the whole table to the
 //! platform ([`crate::Prop::Keymap`] on the root, mounted as
 //! [`crate::MountItem::Keymap`]), the platform matches each key against it
@@ -38,6 +35,21 @@ pub struct Modifiers {
     /// held to type text rather than for a shortcut. Only key events set
     /// it; shortcuts never name or match it.
     pub alt_graph: bool,
+}
+
+impl Modifiers {
+    /// Whether a key pressed with these modifiers is a shortcut rather
+    /// than the keyboard navigating or typing: Command (Super), Control or
+    /// Alt (Option) is held, and the key does not type from the layout's
+    /// AltGr level. Such a key does not report
+    /// [`crate::platform::InputModality::Keyboard`], so a shortcut (Copy, a
+    /// command palette's binding) leaves `focus-visible:` as the last
+    /// pointer or key decided, as CSS's `:focus-visible` does in
+    /// browsers. Shift alone is navigation (Shift+Tab, a selection's
+    /// Shift+arrows).
+    pub fn holds_shortcut(&self) -> bool {
+        (self.cmd || self.ctrl || self.alt) && !self.alt_graph
+    }
 }
 
 /// A key, by what it is on the US layout.
@@ -431,22 +443,8 @@ impl Keystroke {
     /// (`mod` is Command) or not: a browser decides by the platform it runs
     /// on ([`apple_keys`]).
     pub fn parse_with(text: &str, apple: bool) -> Result<Keystroke, KeystrokeError> {
-        // Case does not matter (lowercase is the style); messages quote
-        // the text as written and suggest lowercase.
-        let lower = text.to_ascii_lowercase();
-        let (mods, key) = split(text, &lower)?;
-        let mut modifiers = Modifiers::default();
-        for name in mods {
-            let flag = modifier(&mut modifiers, name, apple).map_err(|why| error(text, why))?;
-            if *flag {
-                return Err(error(text, format_args!("{name:?} twice")));
-            }
-            *flag = true;
-        }
-        Ok(Keystroke {
-            modifiers,
-            key: parse_key(text, key)?,
-        })
+        let (modifiers, key) = parse_keystroke(text, apple, parse_key)?;
+        Ok(Keystroke { modifiers, key })
     }
 
     /// Why the platform keeps this keystroke for itself on `os` (quitting,
@@ -500,7 +498,14 @@ impl Keystroke {
 }
 
 /// The modifiers and the key of `text` (`"mod+shift+k"`).
-fn split<'a>(text: &str, lower: &'a str) -> Result<(Vec<&'a str>, &'a str), KeystrokeError> {
+pub(crate) fn parse_keystroke<K>(
+    text: &str,
+    apple: bool,
+    parse_key: impl FnOnce(&str, &str) -> Result<K, KeystrokeError>,
+) -> Result<(Modifiers, K), KeystrokeError> {
+    // Case does not matter (lowercase is the style); messages quote
+    // the text as written and suggest lowercase.
+    let lower = text.to_ascii_lowercase();
     if text.is_empty() {
         return Err(error(text, "empty"));
     }
@@ -522,14 +527,19 @@ fn split<'a>(text: &str, lower: &'a str) -> Result<(Vec<&'a str>, &'a str), Keys
             format_args!("write the plus key as \"plus\": {plus:?}"),
         ));
     }
-    let (mods, key) = match lower.rsplit_once('+') {
-        Some((mods, key)) => (mods.split('+').collect(), key),
-        None => (Vec::new(), lower),
-    };
-    if key.is_empty() {
+    let mut parts = lower.split('+');
+    let Some(key) = parts.next_back().filter(|key| !key.is_empty()) else {
         return Err(error(text, "no key after the modifiers"));
+    };
+    let mut modifiers = Modifiers::default();
+    for name in parts {
+        let flag = modifier(&mut modifiers, name, apple).map_err(|why| error(text, why))?;
+        if *flag {
+            return Err(error(text, format_args!("{name:?} twice")));
+        }
+        *flag = true;
     }
-    Ok((mods, key))
+    Ok((modifiers, parse_key(text, key)?))
 }
 
 /// The flag of modifier `name` in `modifiers`, or why it is none.
@@ -554,7 +564,7 @@ fn modifier<'a>(
     })
 }
 
-fn parse_key(text: &str, key: &str) -> Result<Key, KeystrokeError> {
+pub(crate) fn parse_key(text: &str, key: &str) -> Result<Key, KeystrokeError> {
     if let Some(&(_, named)) = NAMED.iter().find(|(name, _)| *name == key) {
         return Ok(named);
     }
@@ -1040,7 +1050,7 @@ impl Keymap {
 
     /// No bindings: the platform need not look at keys.
     pub fn is_empty(&self) -> bool {
-        self.bindings.is_empty()
+        self.bindings.is_empty() && self.typed.is_empty()
     }
 
     /// The bindings, oldest first.
@@ -1220,6 +1230,31 @@ mod tests {
             Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
             KeyMatch::None
         );
+    }
+
+    #[test]
+    fn is_empty_includes_typed_bindings() {
+        let key = Keystroke::parse_with("a", false).unwrap();
+        let binding = KeyBinding::new(1, key, When::NotEditing, false);
+        let typed = KeyBinding::new(2, key, When::NotEditing, false);
+
+        let empty = Keymap::new(vec![]);
+        assert!(empty.is_empty());
+        assert!(!empty.takes_typed());
+        assert!(Keymap::default().is_empty());
+        assert!(Keymap::new(vec![]).with_typed(vec![]).is_empty());
+
+        let typed_only = Keymap::new(vec![]).with_typed(vec![typed]);
+        assert!(!typed_only.is_empty());
+        assert!(typed_only.takes_typed());
+
+        let keystroke_only = Keymap::new(vec![binding]);
+        assert!(!keystroke_only.is_empty());
+        assert!(!keystroke_only.takes_typed());
+
+        let both = Keymap::new(vec![binding]).with_typed(vec![typed]);
+        assert!(!both.is_empty());
+        assert!(both.takes_typed());
     }
 
     #[test]

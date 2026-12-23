@@ -109,6 +109,21 @@ final class Native {
     static final int FRAME_CAPTURE = 97;
     static final int FLOATING_CURSOR = 98;
     static final int READY = 99;
+    static final int PREFETCH = 100;
+    static final int TRANSITION_START = 101;
+    static final int TRANSITION_END = 102;
+    static final int GESTURE_CANCEL = 103;
+    // A drag inside the app: the core raises them, never mounted (`core/drag.rs`).
+    static final int DRAG_ENTER = 104;
+    static final int DRAG_OVER = 105;
+    static final int DRAG_LEAVE = 106;
+    static final int DROP = 107;
+    static final int SHARE_TEXT = 108;
+    static final int AUX_CLICK = 109;
+    static final int MEDIA_SESSION = 110;
+    static final int BINARY = 111;
+    static final int POINTER_LOCK_CHANGE = 112;
+    static final int POINTER_DELTA = 113;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -126,7 +141,11 @@ final class Native {
     static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
 
     static native Images.Image cachedImage(String key);
-    static native long holdImage(String key, Images.Image image, int bytes);
+    /**
+     * Keeps {@code image} as the shared cache's entry for {@code key} (or leases the one there): the lease to release.
+     * {@code pixels}: the URI of the pixel buffer it shows, whose entries go with it; null for other images.
+     */
+    static native long holdImage(String key, String pixels, Images.Image image, int bytes);
     static native void releaseImage(long lease);
 
     /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
@@ -161,6 +180,9 @@ final class Native {
 
     /** Whether scroll views make their content's native views only near their viewport (default: true). */
     static native void setContentCulling(long handle, boolean enabled);
+
+    /** Whether loaded apps may claim a system media session and its playback notification (default: false). */
+    static native void setMediaSession(long handle, boolean enabled);
 
     /** The directory the storage of the apps loaded next is kept in (null: each app's own in the data directory). */
     static native void setStorage(long handle, String dir);
@@ -221,6 +243,19 @@ final class Native {
      */
     static native byte[] imageBytes(long handle, String uri);
 
+    /**
+     * The width and height of the pixel buffer ({@code ImageSrc::rgba}) {@code uri} a view shows, into {@code size};
+     * false when no source holds it any more. On the image threads.
+     */
+    static native boolean pixelSize(long handle, String uri, int[] size);
+
+    /**
+     * Writes the pixel buffer {@code uri} into {@code bitmap} ({@code ARGB_8888}, the buffer's size over
+     * {@code sample}), premultiplied, each {@code sample} × {@code sample} block one pixel; false when no source holds
+     * it any more. On the image threads.
+     */
+    static native boolean pixels(long handle, String uri, android.graphics.Bitmap bitmap, int sample);
+
     /** {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}); null for none. */
     static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater);
 
@@ -237,6 +272,9 @@ final class Native {
     static native boolean trustUpdateRevocations(long trust, String json);
 
     static native void trustDestroy(long trust);
+
+    /** The host profile packages are checked against, as JSON (any thread). */
+    static native String hostProfile();
 
     /**
      * Verifies and unpacks a signed package (any thread): a package handle and
@@ -285,6 +323,12 @@ final class Native {
     /** Destroys a Rust component instance when its element or app stops. */
     static native void componentDestroy(long handle, int id);
 
+    /** NSH's keyboard focus landed on a Rust component ({@link NshComponent#focus}): whether it took it. */
+    static native boolean componentFocus(long handle, int id, int direction);
+
+    /** NSH's keyboard focus left a Rust component ({@link NshComponent#blur}). */
+    static native void componentBlur(long handle, int id);
+
     /** The launch parameters (a JSON object; null: none) of the apps loaded next; false if it is not one. */
     static native boolean setHostParams(long handle, String json);
 
@@ -317,11 +361,25 @@ final class Native {
      * languages: the preferred languages' tags, most preferred first, comma-separated.
      * regional: the system's format locale's tag, with Android 14's regional
      * preferences as its Unicode extension (`en-US-u-fw-mon-mu-celsius`).
+     * shortDate: the user's short date format as a pattern (`M/d/yy`), or empty.
+     * accent: the system's accent color in light and in dark (ARGB), or null
+     * without one (before Android 12).
      */
     static native void environment(long handle, float[] values, boolean dark, String locale, String timeZone,
-            String languages, String regional);
+            String languages, String regional, String shortDate, int[] accent);
 
     static native void event(long handle, int id, int kind, String text, int count, float x, float y);
+
+    static native void pluginStart(long parentHandle, int id, long childHandle, String source, String contentHash,
+            int heapMb, int stackKb, int cpuBudgetMs, float widthDp, float heightDp);
+
+    static native void pluginStop(long parentHandle, int id, long childHandle);
+
+    static native void pluginResize(long parentHandle, long childHandle, float widthDp, float heightDp);
+
+    static native void pluginSendMessage(long childHandle, String json);
+
+    static native void pluginSendBinary(long childHandle, byte[] data);
 
     /**
      * A hardware key went down: whether the app's shortcuts ({@code nsh/keymap}) or a mounted
@@ -418,6 +476,18 @@ final class Native {
 
     static native float[] tick(long handle, long frameNanos);
 
+    /** Whether {@code NSH_FPS} asks for the performance monitor at launch. */
+    static native boolean perfMonitorAtLaunch();
+
+    /** Starts or stops the performance monitor ({@link NshView#setMeasuring}). */
+    static native void perfMonitor(long handle, boolean on);
+
+    /** The UI thread spent {@code nanos} on work of {@code kind} ({@code NshView.PERF_*}) while measuring. */
+    static native void perfWork(long handle, int kind, long nanos, boolean changed);
+
+    /** The display refreshed while measuring; {@code periodNanos}: its refresh period. */
+    static native void perfVsync(long handle, long periodNanos);
+
     /** Runs the functions the app asked to run on the UI thread. */
     static native void runMainThreadTasks(long handle);
 
@@ -437,6 +507,16 @@ final class Native {
     static native boolean shaderWindow(long handle, int id, android.view.Surface surface);
 
     /**
+     * GPU view {@code id}'s frames go to {@code surface} (its `TextureView`'s,
+     * {@code width} × {@code height} px), rendered into it at once; null:
+     * the texture's surface is gone. Whether frames should come.
+     */
+    static native boolean gpuWindow(long handle, int id, android.view.Surface surface, int width, int height);
+
+    /** GPU view {@code id}'s texture is {@code width} × {@code height} px; whether frames should come. */
+    static native boolean gpuSize(long handle, int id, int width, int height);
+
+    /**
      * Shader view {@code id}'s picture of {@code input} (0 content, 1 backdrop,
      * 2 from, 3 to): {@code height} rows of {@code width} premultiplied RGBA
      * pixels {@code stride} bytes apart in a direct buffer (null: none);
@@ -449,7 +529,7 @@ final class Native {
      * Shader view {@code id}'s transition starts, {@code ms} long; whether it
      * runs (not without a GPU: the children show as they are).
      */
-    static native boolean shaderTransition(long handle, int id, float ms);
+    static native boolean shaderTransition(long handle, int id, float ms, boolean reverse);
 
     /**
      * Page or dialog {@code page} comes or goes ({@code reverse}) through
@@ -499,6 +579,13 @@ final class Native {
 
     /** A zoomable scroll view's zoom scale, reported before its offset. */
     static native void zoom(long handle, int id, float scale);
+
+    /**
+     * The stack popped page {@code id} itself and flew its heroes back along its own transition, however many showed
+     * at both ends: taking the page out moves none of them again, and one that did not fly leaves with the page.
+     * Before the page's {@code DISMISS}, on the same queue.
+     */
+    static native void heroesReturned(long handle, int id);
 
     /**
      * Touches for the JS responder system. phase: 0 start, 1 move, 2 end,

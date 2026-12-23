@@ -18,9 +18,22 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { effect, openUrl, untracked, View, Text, platform, reduceMotion } from 'nsh';
+import {
+  cleanup,
+  effect,
+  keymap,
+  openUrl,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+} from 'nsh';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   SettingsBody,
   SettingsButton,
@@ -30,7 +43,20 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import { Button, C, captionTextStyle, quietFocusStyle, radius, fontWeights } from './ui';
+import { nextSettingsTabKey, rovingTabKey } from './settingsTabsCore';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  fontWeights,
+  motion,
+  PILL,
+  quietActiveStyle,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+} from './ui';
+import { communityRoomAction } from './roomSpacesCore';
 import { currentLocale, tr } from './locale';
 
 import {
@@ -60,7 +86,7 @@ function SearchPlaceholder() {
               alignItems: 'center',
               gap: 24,
               animationName: reduceMotion() ? 'none' : 'pulse',
-              animationDuration: 1500,
+              animationDuration: motion.pulse,
               animationTimingFunction: 'ease-in-out',
               animationIterationCount: 'infinite',
               animationFrameRate: 30,
@@ -93,17 +119,63 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
     busy = props.owner.communityBusy,
     more = props.owner.communityMore,
     error = props.owner.communityError;
-  const filtered = () => rows().filter((r) => category() === 'all' || category() === r.category);
+  const filtered = () =>
+    rows().filter(
+      (r) => category() === 'all' || category() === 'room' || category() === r.category,
+    );
   effect(() => {
     const term = query();
     const locale = currentLocale();
-    untracked(() => props.owner.syncCommunity(term, locale));
+    const cat = category();
+    untracked(() => props.owner.syncCommunity(term, locale, cat));
+  });
+  const terminal = platform.idiom === 'terminal';
+  const categories: readonly { key: CommunityPluginCategory; label: () => string }[] = [
+    { key: 'all', label: () => tr('All plugins') },
+    { key: 'room', label: () => tr('Room') },
+    { key: 'quick', label: () => tr('Quick tools') },
+    { key: 'other', label: () => tr('Other plugins') },
+  ];
+  const categoryBarFocused = signal(false);
+  const categoryNodes = new Map<CommunityPluginCategory, ViewRef>();
+  const focusableCategory = () => rovingTabKey(categories, category());
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const selectCategory = (next: CommunityPluginCategory) => {
+    category.set(next);
+    categoryNodes.get(next)?.focus();
+    queueMicrotask(() => {
+      if (alive && untracked(category) === next) categoryNodes.get(next)?.focus();
+    });
+  };
+  effect(() => {
+    if (!categoryBarFocused() || hasOpenModalSurface()) return;
+    const opts = { when: 'notEditing' } as const;
+    for (const [stroke, key] of [
+      ['left', 'ArrowLeft'],
+      ['right', 'ArrowRight'],
+      ['home', 'Home'],
+      ['end', 'End'],
+    ] as const) {
+      cleanup(
+        keymap.bind(
+          stroke,
+          () => {
+            const next = nextSettingsTabKey(categories, category(), key);
+            if (next !== null) selectCategory(next as CommunityPluginCategory);
+          },
+          opts,
+        ),
+      );
+    }
   });
   const reload = () => props.owner.reloadCommunity(currentLocale());
   const loadMore = () => props.owner.loadMoreCommunity(currentLocale());
   return (
     <SettingsBody>
-      <View style={{ gap: platform.idiom === 'terminal' ? 0 : 12 }}>
+      <View style={{ gap: terminal ? 0 : 12 }}>
         <View
           style={{
             flexDirection: 'row',
@@ -127,35 +199,61 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           />
         </View>
         <View
+          role="tablist"
+          accessibilityLabel={tr('Categories')}
+          ref={() => {
+            // NSH does not dispatch onFocusOut when a focused subtree unmounts.
+            cleanup(() => categoryBarFocused.set(false));
+          }}
+          onFocusIn={() => categoryBarFocused.set(true)}
+          onFocusOut={() => categoryBarFocused.set(false)}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
             paddingHorizontal: settingsInset,
-            columnGap: 20,
+            gap: terminal ? 4 : 6,
             flexWrap: 'wrap',
           }}
         >
-          <Each<CommunityPluginCategory> of={['all', 'quick', 'other']} key={(value) => value}>
-            {(value) => {
-              const selected = () => category() === value();
-              const label = () =>
-                value() === 'all'
-                  ? tr('All plugins')
-                  : value() === 'quick'
-                    ? tr('Quick tools')
-                    : tr('Other plugins');
+          <Each of={categories} key={(item) => item.key}>
+            {(item) => {
+              const selected = () => category() === item().key;
               return (
                 <Button
-                  accessibilityLabel={label()}
-                  selected={selected()}
-                  onPress={() => category.set(value())}
-                  style={{
-                    paddingHorizontal: 0,
-                    paddingVertical: platform.idiom === 'terminal' ? 0 : 6,
-                    borderBottomWidth: platform.idiom === 'terminal' ? 0 : 2,
-                    borderBottomColor: selected() ? C.text : 'transparent',
+                  role="tab"
+                  ref={(node) => {
+                    const key = item().key;
+                    categoryNodes.set(key, node);
+                    cleanup(() => {
+                      if (categoryNodes.get(key) === node) categoryNodes.delete(key);
+                    });
                   }}
-                  focusStyle={quietFocusStyle()}
+                  focusable={focusableCategory() === item().key}
+                  accessibilityLabel={item().label()}
+                  selected={selected()}
+                  onPress={() => selectCategory(item().key)}
+                  style={{
+                    minHeight: terminal ? 16 : 28,
+                    paddingHorizontal: terminal ? 4 : 10,
+                    paddingVertical: terminal ? 0 : 4,
+                    borderRadius: terminal ? 0 : radius(PILL),
+                    backgroundColor: selected()
+                      ? terminal
+                        ? C.cardRaised
+                        : stateLayer('selected')
+                      : 'transparent',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                  }}
+                  hoverStyle={
+                    terminal
+                      ? { backgroundColor: selected() ? C.cardRaised : C.raised }
+                      : { backgroundColor: stateLayer(selected() ? 'selected' : 'hover') }
+                  }
+                  activeStyle={terminal ? { backgroundColor: C.pressed } : quietActiveStyle()}
+                  focusVisibleStyle={
+                    terminal && selected() ? { backgroundColor: C.pressed } : quietFocusStyle()
+                  }
                 >
                   <Text
                     style={{
@@ -164,7 +262,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                       fontWeight: fontWeights.medium,
                     }}
                   >
-                    {label()}
+                    {item().label()}
                   </Text>
                 </Button>
               );
@@ -183,23 +281,32 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                 r().installable
                   ? props.owner.marketplaceInstalledGroup(r().name, r().id)
                   : undefined;
+              const installedRoom = () =>
+                r().installable ? props.owner.installedRoomPackage(r().name, r().id) : null;
               const updateAvailable = () => {
                 const group = updatableGroup();
-                return !!group && hasAvailableUpdate(group, r());
+                return group
+                  ? hasAvailableUpdate(group, r())
+                  : !installedGroup() && communityRoomAction(r(), installedRoom()) === 'update';
               };
               const versionTransition = () => {
                 const group = updatableGroup();
-                return group
-                  ? formatVersionTransition(groupInstalledVersion(group), r().version)
-                  : null;
+                return formatVersionTransition(
+                  group ? groupInstalledVersion(group) : installedRoom()?.version,
+                  r().version,
+                );
               };
               const installedVersionLabel = () => {
                 const group = installedGroup();
-                return group ? formatVersionLabel(groupInstalledVersion(group)) : null;
+                if (group) return formatVersionLabel(groupInstalledVersion(group));
+                const roomPkg = installedRoom();
+                return roomPkg ? formatVersionLabel(roomPkg.version) : null;
               };
               return (
                 <If
-                  when={r().installable && !installing() && !!installedGroup()}
+                  when={
+                    r().installable && !installing() && Boolean(installedGroup() || installedRoom())
+                  }
                   else={
                     <SettingsRow
                       label={r().title || r().name}
@@ -243,11 +350,13 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                       <SettingsRow
                         label={r().title || r().name}
                         description={r().description}
-                        accessibilityLabel={tr('Open plugin {name}', {
-                          name: r().title || r().name,
-                        })}
+                        accessibilityLabel={
+                          installedGroup()
+                            ? tr('Open plugin {name}', { name: r().title || r().name })
+                            : r().title || r().name
+                        }
                         disabled={props.owner.disabled()}
-                        opens
+                        opens={Boolean(installedGroup())}
                         trailing={
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                             <If when={installedVersionLabel()}>
@@ -288,21 +397,24 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                                 onPress={() => {
                                   const group = updatableGroup();
                                   if (group) void props.owner.updateCommunity(r().name, group);
+                                  else void props.owner.updateCommunityRoom(r().name);
                                 }}
                               />
-                              <SettingsButton
-                                label={tr('Details')}
-                                tone="quiet"
-                                disabled={props.owner.disabled()}
-                                onPress={() => {
-                                  const group = updatableGroup() ?? installedGroup();
-                                  if (group)
-                                    props.owner.open({
-                                      request: props.owner.action(),
-                                      instance: group.primary.instance,
-                                    });
-                                }}
-                              />
+                              <If when={updatableGroup()}>
+                                {(group) => (
+                                  <SettingsButton
+                                    label={tr('Details')}
+                                    tone="quiet"
+                                    disabled={props.owner.disabled()}
+                                    onPress={() =>
+                                      props.owner.open({
+                                        request: props.owner.action(),
+                                        instance: group().primary.instance,
+                                      })
+                                    }
+                                  />
+                                )}
+                              </If>
                             </View>
                           }
                         >

@@ -23,12 +23,15 @@ pub(crate) mod channels;
 mod connections;
 pub mod contract;
 mod credential;
+pub mod dictation;
+pub mod model_shares;
 pub mod network;
 pub mod preferences;
 mod service;
 mod setup;
 pub mod storage;
 pub mod usage;
+mod usage_cache;
 use futures_util::future::BoxFuture;
 use maka_agent_facts::language::LanguagePreference;
 use maka_host_runtime::application::{NativeActivation, NativeOwner, NativeRegistry};
@@ -64,6 +67,15 @@ pub fn provide_with_configuration_root(
     catalog: Arc<maka_providers::catalog::Catalog>,
     configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
 ) -> Result<(), String> {
+    provide_with_resources(registry, catalog, configuration_root, None)
+}
+
+pub fn provide_with_resources(
+    registry: &mut NativeRegistry,
+    catalog: Arc<maka_providers::catalog::Catalog>,
+    configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
+    model_shares: Option<Arc<dyn model_shares::ModelShareNetwork>>,
+) -> Result<(), String> {
     for (implementation, export, contract) in [
         (IMPLEMENTATION, EXPORT, contract::contract()),
         ("maka.settings.setup", "Setup", contract::setup_contract()),
@@ -75,12 +87,14 @@ pub fn provide_with_configuration_root(
     ] {
         let catalog = catalog.clone();
         let injected = configuration_root.clone();
+        let model_shares = model_shares.clone();
         registry.insert(
             implementation.into(),
             Arc::new(move |context, input| {
                 let contract = contract.clone();
                 let catalog = catalog.clone();
                 let injected = injected.clone();
+                let model_shares = model_shares.clone();
                 Box::pin(async move {
                     let opened = async {
                         let configuration: Configuration = serde_json::from_value(input)
@@ -93,20 +107,24 @@ pub fn provide_with_configuration_root(
                             .store()
                             .owned_root()
                             .map_err(|_| "settings_root_unavailable")?;
+                        let storage_tracker_root_id =
+                            (implementation == IMPLEMENTATION).then(|| root.root_id().to_owned());
                         let store = Arc::new(
                             maka_config::ConfigurationStore::for_root(injected.unwrap_or(root))
                                 .await
                                 .map_err(|_| "settings_store_unavailable")?,
                         );
-                        if implementation == IMPLEMENTATION {
-                            storage::spawn_background_warmup(persistence.store().clone());
-                        }
                         Ok::<_, String>(Arc::new(service::Settings {
                             source: persistence.source().clone(),
                             catalog,
                             configuration: store,
                             log: persistence.store().clone(),
-                            channel_deployment: Arc::new(channels::DeploymentCache::default()),
+                            storage_tracker_root_id,
+                            model_shares,
+                            channel_deployment: Arc::new(channels::DeploymentIndex::new(
+                                persistence.plan(),
+                            )),
+                            usage_limits_cache: Arc::new(usage_cache::UsageLimitsCache::new()),
                             configured_locale: LanguagePreference::from_locale(
                                 &configuration.locale,
                             ),

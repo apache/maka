@@ -19,6 +19,7 @@
 
 import {
   keyboardFrame,
+  reduceMotion,
   safeArea,
   Scroll,
   token,
@@ -27,9 +28,10 @@ import {
   type JSX,
   type ScrollRef,
 } from 'nsh';
-import { Sheet } from 'nsh/base';
+import { Dialog, Sheet } from 'nsh/base';
 import { tr } from '../../locale';
 import { spacing } from '../../theme/tokens';
+import { SheetHeader } from '../../ui/SheetHeader';
 import { ActionButton } from '../../ui';
 
 export function ChatSheet(props: {
@@ -100,5 +102,44 @@ export function ChatSheet(props: {
         {props.children}
       </Scroll>
     </Sheet>
+  );
+}
+
+export function ConversationSheet(props: {
+  title: string;
+  onClose: () => void;
+  children: JSX.Element;
+  busy?: boolean;
+}) {
+  return (
+    <Dialog
+      presentation="pageSheet"
+      animation={reduceMotion() ? 'none' : 'slide'}
+      accessibilityLabel={props.title}
+      detents={['medium', 'large']}
+      grabber
+      closeOnSwipe={!props.busy}
+      closeOnEscape={!props.busy}
+      closeOnBackdropPress={!props.busy}
+      onOpenChange={({ open }) => {
+        if (!open) props.onClose();
+      }}
+      style={{
+        flex: 1,
+        minHeight: 0,
+        paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
+        backgroundColor: token('grouped-bg'),
+        paddingLeft: 'env(safe-area-inset-left)',
+        paddingRight: 'env(safe-area-inset-right)',
+      }}
+    >
+      <SheetHeader
+        title={props.title}
+        action={tr('Done')}
+        onPress={props.onClose}
+        disabled={props.busy}
+      />
+      {props.children}
+    </Dialog>
   );
 }

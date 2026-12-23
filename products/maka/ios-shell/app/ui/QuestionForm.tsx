@@ -17,12 +17,12 @@
  * under the License.
  */
 
-import { signal, Text, token, View } from 'nsh';
+import { cleanup, signal, Text, token, View, type ViewRef } from 'nsh';
 import { Input } from 'nsh/base';
 import type { InteractionAnswer } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { AgentQuestionItem } from '../bridge';
 import { formatCount, tr } from '../locale';
-import { hapticImpact } from '../state/preferences';
+import { hapticSelection } from '../state/preferences';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from './ActionButton';
 import { Icon } from './Icon';
@@ -38,6 +38,7 @@ export function questionDraft() {
   return {
     answers,
     canSubmit: () => composing().size === 0,
+    endComposition: () => composing.set(new Set()),
     setComposing(index: number, active: boolean) {
       composing.update((previous) => {
         const next = new Set(previous);
@@ -60,6 +61,7 @@ export function questionDraft() {
 }
 
 export function QuestionFields(props: {
+  headingRef?: (node: ViewRef) => void;
   questions: AgentQuestionItem[];
   busy: boolean;
   draft: ReturnType<typeof questionDraft>;
@@ -85,7 +87,13 @@ export function QuestionFields(props: {
                   {formatCount(index() + 1) + ' / ' + formatCount(props.questions.length)}
                 </Text>
               </If>
-              <Text role="header" style={{ ...type.headline, color: token('foreground') }}>
+              <Text
+                ref={(node) => {
+                  if (index() === 0) props.headingRef?.(node);
+                }}
+                role="header"
+                style={{ ...type.headline, color: token('foreground') }}
+              >
                 {question().question}
               </Text>
             </View>
@@ -100,8 +108,9 @@ export function QuestionFields(props: {
                       selected={props.draft.answers()[index()] === option().label}
                       disabled={props.busy}
                       onPress={() => {
-                        hapticImpact('light');
+                        if (props.busy || props.draft.answers()[index()] === option().label) return;
                         props.draft.set(index(), option().label);
+                        hapticSelection();
                       }}
                       class="active:bg-row-pressed disabled:opacity-45"
                       style={{
@@ -139,11 +148,13 @@ export function QuestionFields(props: {
                 {tr('Write your own answer')}
               </Text>
               <Input
-                accessibilityLabel={tr('Write your own answer')}
+                accessibilityLabel={question().question + ' · ' + tr('Write your own answer')}
                 value={props.draft.answers()[index()] ?? ''}
                 multiline
                 disabled={props.busy}
-                onChange={({ value }) => props.draft.set(index(), value)}
+                onChange={({ value }) => {
+                  if (!props.busy) props.draft.set(index(), value);
+                }}
                 onCompositionChange={({ composing }) =>
                   props.draft.setComposing(index(), composing)
                 }
@@ -166,22 +177,40 @@ export function QuestionFields(props: {
 }
 
 export function QuestionForm(props: {
+  headingRef: (node: ViewRef) => void;
+  insetSubmit: boolean;
+  draft: ReturnType<typeof questionDraft>;
   questions: AgentQuestionItem[];
   busy: boolean;
   submit: (answer: QuestionAnswer) => void;
 }) {
-  const draft = questionDraft();
+  const draft = props.draft;
+  cleanup(draft.endComposition);
   return (
     <View style={{ gap: 12 }}>
-      <QuestionFields questions={props.questions} busy={props.busy} draft={draft} />
-      <ActionButton
-        title={tr('Submit Answer')}
-        variant="glassPrimary"
-        disabled={props.busy || !draft.canSubmit()}
-        onPress={() => {
-          if (!props.busy && draft.canSubmit()) props.submit(draft.answer(props.questions.length));
-        }}
+      <QuestionFields
+        headingRef={props.headingRef}
+        questions={props.questions}
+        busy={props.busy}
+        draft={draft}
       />
+      <View
+        style={
+          props.insetSubmit
+            ? { paddingHorizontal: spacing.pageX, paddingBottom: spacing.pageX }
+            : undefined
+        }
+      >
+        <ActionButton
+          title={tr('Submit Answer')}
+          variant="glassPrimary"
+          disabled={props.busy || !draft.canSubmit()}
+          onPress={() => {
+            if (!props.busy && draft.canSubmit())
+              props.submit(draft.answer(props.questions.length));
+          }}
+        />
+      </View>
     </View>
   );
 }

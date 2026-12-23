@@ -357,15 +357,15 @@ async fn pure_and_scoped_workers_expose_codecs_and_scoped_ergonomics() {
 }
 
 #[tokio::test]
-async fn pure_and_scoped_plugins_enforce_off_heap_budget_and_allow_scoped_wasm() {
+async fn pure_and_scoped_plugins_enforce_off_heap_budget_and_allow_wasm() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let limits = Limits {
             heap_bytes: 16 * 1024 * 1024,
             ..Limits::default()
         };
-        let factories: [(bool, fn(Limits) -> Result<Vm, Error>); 2] =
-            [(false, Vm::pure), (true, Vm::scoped)];
-        for (scoped, make_vm) in factories {
+        type VmFactory = fn(Limits) -> Result<Vm, Error>;
+        let factories: [VmFactory; 2] = [Vm::pure, Vm::scoped];
+        for make_vm in factories {
             let vm = make_vm(limits.clone()).unwrap();
             let module = vm
                 .load(
@@ -400,7 +400,7 @@ async fn pure_and_scoped_plugins_enforce_off_heap_budget_and_allow_scoped_wasm()
             assert_eq!(
                 ok,
                 json!({
-                    "wasm": if scoped { "object" } else { "undefined" },
+                    "wasm": "object",
                     "sab": "undefined",
                     "atomics": "undefined",
                     "resizableError": "RangeError",
@@ -455,6 +455,27 @@ async fn pure_and_scoped_plugins_enforce_off_heap_budget_and_allow_scoped_wasm()
             let _ = cumulative.close().await;
             vm2.shutdown().await;
         }
+        let pure = Vm::pure(limits).unwrap();
+        let module = pure
+            .load(
+                "linear-memory.mjs".into(),
+                r#"
+            const memory = new WebAssembly.Memory({initial: 1});
+            export function grow() {
+                memory.grow(256);
+                return new Uint8Array([1]);
+            }
+        "#
+                .into(),
+            )
+            .unwrap();
+        module.ready().await.unwrap();
+        let err = module.call_binary("grow", &[]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("external heap budget exceeded"),
+            "{err}"
+        );
+        assert!(pure.is_terminated());
     })
     .await
     .unwrap();

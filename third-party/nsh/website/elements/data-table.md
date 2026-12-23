@@ -163,9 +163,10 @@ row. While `selectOnModifierPress` is true (the default), a press with Shift or 
 selects the row, cell or title, as a press without the key does. An app that keeps its own selection of several rows,
 cells or columns sets it false: the table keeps the selection it had, and the press is reported. `onRowPress` reports
 every press of the body, with its row, the column under the pointer, the clicks in a row and the modifier keys held.
-`onColumnPress` reports a press of a title the same way (`{ column, clicks, shift, control, alt, platform }`),
-including a column whose `selectable` is false. The sort button reports `onSortChange`, and a drag that moved the
-column reports `onColumnMove`.
+Presses count up only on the same cell or row number: a press of another row right after one is a single press, not a
+double press. `onColumnPress` reports a press of a title the same way
+(`{ column, clicks, shift, control, alt, platform }`), including a column whose `selectable` is false. The sort
+button reports `onSortChange`, and a drag that moved the column reports `onColumnMove`.
 
 `cellClasses` lists classes for individual cells, each by its data row and its index among `columns` (the same
 numbers `onRowPress` reports), drawn after the part's classes and the column's `cellClass`. The cell's text stays
@@ -197,11 +198,11 @@ own data.
 
 Rows count from 0 in the data, and a column is its index among `columns`, whatever order the user moved them to.
 `onSelectionChange` reports what the user selected (`null` for nothing). The `selection` prop sets the selection from
-the app; leave it unset and the table keeps it. `onDoublePress` reports a row, a cell or a title pressed twice, and
-`onContextMenu` a secondary or long press with the point to open the app's [`Menu`](./menu.md) at. Both name the
-cell under the pointer (its `row` and `column`), a row's number (`row` only) or a title (`column` only). Until the next
-press, the cell a menu was asked for has the `cellActive` part, or its row the `rowActive` part where cells do not
-select.
+the app; leave it unset and the table keeps it. `onDoublePress` reports a row, a cell or a title pressed twice in a
+row, and `onContextMenu` a secondary or long press with the point to open the app's [`Menu`](./menu.md) at. Both name
+the cell under the pointer (its `row` and `column`), a row's number (`row` only) or a title (`column` only). Until the
+next press, the cell a menu was asked for has the `cellActive` part, or its row the `rowActive` part where cells do
+not select.
 
 Screen readers get a grid (named by `accessibilityLabel`) whose header and body rows hold their group labels,
 column headers and cells, the selected ones said to be selected.

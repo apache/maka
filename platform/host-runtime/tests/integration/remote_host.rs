@@ -28,6 +28,7 @@ use maka_host_runtime::{
             AuthenticatedPeerStream, Channel, Client, Configuration, Host, LifecycleMode,
             LocalCall, OpenChannel, Options, PeerId, PeerPairingOptions, VERSION,
             protocol::{Opening, Request, Response, SessionControl},
+            update,
             websocket::{self, WebSocketListener},
         },
         logs,
@@ -124,6 +125,25 @@ async fn logs_host_with_store() -> (tempfile::TempDir, Arc<Host>, Configuration,
         configuration.clone(),
         Options {
             lifecycle_mode: LifecycleMode::Ephemeral,
+            update: Some(|_, _| {
+                Box::pin(async {
+                    Ok(update::Status {
+                        target: update::Target {
+                            deployment_id: Uuid::new_v4(),
+                            config_revision: 1,
+                            policy_revision: 0,
+                        },
+                        policy: update::Policy::Manual,
+                        current_version: "fixture".into(),
+                        available_version: None,
+                        phase: update::Phase::Idle,
+                        last_error: None,
+                        active_calls: 0,
+                        nightly_supported: true,
+                        can_cancel: false,
+                    })
+                })
+            }),
             ..Default::default()
         },
     )
@@ -822,10 +842,12 @@ async fn websocket_and_native_principals_are_isolated_and_ingress_eof_keeps_othe
     let Response::Connected(web) = ws_anchor.read().await.unwrap() else {
         panic!("active Bearer did not establish a WebSocket session");
     };
-    let mut peer_anchor = opening(&native, Request::Connect, None).await;
+    let mut peer_anchor = opening(&native, Request::Connect, claimed.clone()).await;
     let Response::Connected(binary) = peer_anchor.read().await.unwrap() else {
         panic!("granted identity did not establish a native session");
     };
+    assert!(binary.update_supported);
+    assert!(!web.update_supported);
     assert_rejected(
         opening(
             &ws,
@@ -875,14 +897,18 @@ async fn websocket_and_native_principals_are_isolated_and_ingress_eof_keeps_othe
 #[tokio::test]
 async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_revoked() {
     use maka_host_runtime::application::host::PeerAccessSync;
+    use maka_host_runtime::application::host::remote_access::PathSource;
     use maka_remote_pairing::{DeviceIdentity, RelayEndpoint, SignedPairingTicket};
 
     let (dir, host, configuration, store) = logs_host_with_store().await;
-    host.set_native_relays(vec![RelayEndpoint {
-        url: "http://127.0.0.1:3340".into(),
-        quic_port: None,
-        cert_sha256: None,
-    }])
+    host.set_native_relays(
+        PathSource::ManualPublic,
+        vec![RelayEndpoint {
+            url: "http://127.0.0.1:3340".into(),
+            quic_port: None,
+            cert_sha256: None,
+        }],
+    )
     .unwrap();
     let host_peer_id = host.device_identity().public_key().to_string();
     let peer = PeerId::new(DeviceIdentity::generate().unwrap().public_key().to_string()).unwrap();
@@ -949,6 +975,18 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
     assert_eq!(payload.host_peer_id, host_peer_id);
     assert_eq!(payload.expires_at_ms, invite.expires_at_ms);
     let invite_secret = &payload.invite_secret;
+    let mut denied = opening(
+        &ws,
+        Request::HostUpdate {
+            request: update::Request::Status,
+        },
+        None,
+    )
+    .await;
+    assert!(matches!(
+        denied.read::<Response>().await.unwrap(),
+        Response::HostUpdate(Err(_))
+    ));
     for channel in [local_open, ws] {
         let mut result = opening(
             &channel,
@@ -1063,12 +1101,18 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         assert_peer_closed(opening(&open, request, None).await.inner).await;
     }
 
+    let status = async |id: &PeerId| {
+        let stream = peer_channel(&sender, id.clone()).await.unwrap();
+        Client::update_channel(stream, epoch, update::Request::Status).await
+    };
+    assert_eq!(status(&peer).await.unwrap().current_version, "fixture");
     assert!(
         Client::revoke_peer_access(&socket, epoch, &peer)
             .await
             .unwrap()
     );
     assert_eq!(revoked.try_recv().unwrap(), peer);
+    assert!(status(&peer).await.is_err());
     assert!(
         tokio::time::timeout(Duration::from_secs(5), connected.refresh())
             .await
@@ -1183,19 +1227,32 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
 
     let undated = PeerId::new("undated-grant".into()).unwrap();
     host.grant_peer_access(undated.clone()).await.unwrap();
-    host.sync_peer_access(
-        PeerAccessSync::Snapshot,
-        vec![other.clone()],
-        BTreeMap::new(),
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    let roster_id = Uuid::new_v4();
+    let web = PeerId::new("web-admin".into()).unwrap();
+    assert!(status(&web).await.is_err());
+    assert!(
+        host.apply_server_directory(
+            roster_id,
+            host.server_directory_generation(),
+            [
+                (other.clone(), "Desktop".into()),
+                (undated.clone(), "Blocked".into())
+            ]
+            .into(),
+            Some(web.clone()),
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+    );
     let mut directory_client =
         Client::connect_authenticated_peer(peer_opener(&sender, &other), None)
             .await
             .unwrap();
     finish_log_read(read_call(&directory_client).await.unwrap()).await;
+    assert_eq!(status(&other).await.unwrap().current_version, "fixture");
+    assert_eq!(status(&web).await.unwrap().current_version, "fixture");
     let grants = Client::list_peer_access(&socket, epoch).await.unwrap();
     for id in [&other, &undated] {
         let grant = grants
@@ -1221,14 +1278,30 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
     assert!(!pairing.created_at.is_empty());
     assert_eq!(pairing.created_at, devices[0].created_at);
 
+    assert!(status(&peer).await.is_ok());
+    assert!(status(&undated).await.is_ok());
+    assert!(matches!(
+        owner
+            .local_owner_control(Request::SetServerDeviceAccess {
+                roster_id,
+                peer_id: undated.as_str().into(),
+                allowed: false,
+            })
+            .await
+            .unwrap(),
+        Response::ServerDeviceAccessSet(Ok(()))
+    ));
+    assert!(status(&undated).await.is_err());
     host.sync_peer_access(
         PeerAccessSync::Delta,
         Vec::new(),
         BTreeMap::new(),
-        vec![other],
+        vec![other.clone(), web.clone()],
     )
     .await
     .unwrap();
+    assert!(status(&other).await.is_err());
+    assert!(status(&web).await.is_err());
     assert!(
         tokio::time::timeout(Duration::from_secs(5), directory_client.refresh())
             .await
@@ -1285,7 +1358,9 @@ async fn status_queries_wait_for_remote_access_bootstrap_without_blocking_host_s
         "remote_access_status returned before remote-access bootstrap finished"
     );
 
-    host.remote_access_reset(true, true);
+    host.start_remote_path(
+        maka_host_runtime::application::host::remote_access::PathSource::ServerDefault,
+    );
     host.set_external_server_status(Some(ExternalServerStatus {
         server_url: "https://maka.example".into(),
         cert_sha256: None,

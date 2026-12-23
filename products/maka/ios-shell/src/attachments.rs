@@ -21,14 +21,17 @@ mod document_scan;
 
 use crate::{
     bridge::AttachmentHost,
-    media::{self, MediaPick, Playback},
+    media::{self, MediaPick},
 };
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
     ImageData,
-    element::{Arg, Instance, JsError, JsIn, Later, PropError, Registry, System, TsTypes},
+    element::{
+        Arg, Instance, JsError, JsIn, Later, PropError, Registry, System, TsTypes, blocking,
+    },
 };
+use nsh_extra::share::{self, ShareRequest};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -40,7 +43,8 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SIZE: nsh_core::ByteSize = nsh_core::ByteSize::mib(16);
+pub(crate) const MAX_BYTES: usize = MAX_SIZE.bytes() as usize;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PickedBlob(ImageData);
@@ -110,6 +114,29 @@ impl Drop for UploadAttempt {
 }
 
 #[nsh_core::element::class]
+struct DocumentPreview {
+    item: media::PreviewItem,
+    cancel: CancellationToken,
+}
+
+impl Drop for DocumentPreview {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[nsh_core::element::class]
+impl DocumentPreview {
+    pub fn present(&self, blob: PickedBlob) -> Later<media::PreviewResult> {
+        Later::new(media::preview_document(
+            blob.0,
+            self.item.clone(),
+            self.cancel.clone(),
+        ))
+    }
+}
+
+#[nsh_core::element::class]
 struct IosAttachments {
     host: Option<AttachmentHost>,
     scan: Option<CancellationToken>,
@@ -154,12 +181,66 @@ impl IosAttachments {
         Later::new(media::pick(camera, limit))
     }
 
-    pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
-        Later::new(media::playback(blob.0, mime_type))
+    pub fn document_preview(
+        &self,
+        mime_type: String,
+        name: String,
+    ) -> Option<Instance<DocumentPreview>> {
+        Some(Instance::new(DocumentPreview {
+            item: match mime_type.as_str() {
+                "image/jpeg" => media::PreviewItem::Markup("Image.jpg"),
+                "image/png" => media::PreviewItem::Markup("Image.png"),
+                _ => media::PreviewItem::Document(media::document_name(&mime_type, &name)?),
+            },
+            cancel: CancellationToken::new(),
+        }))
     }
 
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
         Later::new(media::share(blob.0, name))
+    }
+
+    pub fn scan_text_available(&self, sys: System) -> Later<bool> {
+        if !sys.access.allows_picker() {
+            return Later::new(ready(Ok::<_, JsError>(false)));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Later::new(ready(Ok::<_, JsError>(false)))
+        }
+
+        #[cfg(target_os = "ios")]
+        Later::new(async {
+            nsh_core::element::run_on_main_thread(|| {
+                let view = objc2_ui_kit::UITextView::new(objc2::MainThreadMarker::new().unwrap());
+                // SAFETY: iOS 15 standard edit action, with no sender.
+                unsafe {
+                    view.canPerformAction_withSender(objc2::sel!(captureTextFromCamera:), None)
+                }
+            })
+            .await
+            .map_err(|err| JsError::Error(err.to_string()))
+        })
+    }
+
+    pub fn live_text(&self, image: nsh_core::element::NodeRef) {
+        #[cfg(target_os = "ios")]
+        drop(nsh_core::element::run_on_main_thread(move || {
+            use objc2::MainThreadMarker;
+            use objc2_ui_kit::UIView;
+
+            unsafe extern "C" {
+                fn maka_live_text(view: &UIView);
+            }
+
+            let mtm = MainThreadMarker::new().expect("NSH iOS main thread");
+            if let Some(view) = nsh_platform_ios::native_view(mtm, image.0) {
+                // SAFETY: Swift borrows this retained view on the main thread.
+                unsafe { maka_live_text(&view) };
+            }
+        }));
+        #[cfg(not(target_os = "ios"))]
+        let _ = image;
     }
 
     pub fn scan_available(&self, sys: System) -> Later<bool> {
@@ -263,6 +344,53 @@ impl IosAttachments {
             state.cancel.cancel();
         }
     }
+
+    pub fn export_text(
+        &self,
+        sys: System,
+        format: String,
+        text: String,
+    ) -> Result<Later<bool>, JsError> {
+        if !sys.access.allows_share() {
+            return Err(JsError::access_denied(
+                "Sharing is not granted",
+                "share",
+                "",
+            ));
+        }
+        let name = match format.as_str() {
+            "md" => "message.md",
+            "txt" => "message.txt",
+            _ => return Err(JsError::Type("Expected md or txt".into())),
+        };
+        if text.len() > share::MAX_TEXT_BYTES || text.trim().is_empty() {
+            return Err(JsError::Range("Invalid export length".into()));
+        }
+        Ok(Later::new(share_document(name, text)))
+    }
+}
+
+async fn share_document(name: &'static str, text: String) -> std::io::Result<bool> {
+    // Only this newly written file can reach the sheet. JS never supplies or receives a path.
+    let (dir, path) = blocking(move || {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("maka-export-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        let path = dir.path().join(name);
+        std::fs::write(&path, text)?;
+        Ok::<_, std::io::Error>((dir, path))
+    })
+    .await??;
+    let result = share::show(ShareRequest::new().file(path)).await;
+    blocking(move || dir.close()).await??;
+    result
+        .map(|outcome| outcome.action == share::ShareAction::Shared)
+        .map_err(std::io::Error::other)
 }
 
 fn status(kind: &str) -> Value {

@@ -49,11 +49,22 @@ pub enum Status {
     Busy,
 }
 
-/// Preferred Windows isolation needs no installation on MXC-capable systems.
-/// Individual commands still check whether MXC can enforce their whole policy;
-/// unsupported policies require the explicitly configured account sandbox.
+/// Preferred Windows isolation needs no installation on MXC-capable systems
+/// whose OS build also supports native deny-path enforcement.
 pub fn status(state_root: &Path) -> io::Result<Status> {
-    if maka_sandbox::windows::mxc::is_available() {
+    status_for_capabilities(
+        state_root,
+        maka_sandbox::windows::mxc::is_available(),
+        maka_sandbox::windows::mxc::supports_deny_paths(),
+    )
+}
+
+fn status_for_capabilities(
+    state_root: &Path,
+    mxc_available: bool,
+    deny_paths_supported: bool,
+) -> io::Result<Status> {
+    if mxc_available && deny_paths_supported {
         Ok(Status::NotRequired)
     } else {
         Installation::new(state_root).status()
@@ -289,7 +300,16 @@ impl Installation {
         reads: &[Rule],
         writes: &[WriteRule],
     ) -> io::Result<ExecutionAccount> {
-        let _preparation = reads::Foreground::acquire()?;
+        self.execution_in_foreground(reads::Foreground::acquire()?, network, reads, writes)
+    }
+
+    fn execution_in_foreground(
+        &self,
+        _preparation: reads::Foreground,
+        network: Network,
+        reads: &[Rule],
+        writes: &[WriteRule],
+    ) -> io::Result<ExecutionAccount> {
         let lease = store::shared_lease(&self.root.join("lifecycle.lock"))?;
         if self.root.join("removing").try_exists()? {
             return Err(io::Error::other("Windows sandbox is being removed"));
@@ -606,5 +626,27 @@ impl RemovalRequest {
         ReadGroup::new(self.namespace, &self.owner)?.remove()?;
         NetworkRules::new(self.namespace).remove()?;
         Ok(Removed(self.namespace))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_falls_back_to_installation_when_native_isolation_is_unready() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            status_for_capabilities(root.path(), true, true).unwrap(),
+            Status::NotRequired
+        );
+        assert_eq!(
+            status_for_capabilities(root.path(), true, false).unwrap(),
+            Status::NotConfigured
+        );
+        assert_eq!(
+            status_for_capabilities(root.path(), false, false).unwrap(),
+            Status::NotConfigured
+        );
     }
 }

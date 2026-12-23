@@ -98,6 +98,7 @@ import {
   codeTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontSizes,
   fontWeights,
@@ -112,10 +113,11 @@ import {
   radius,
   raisedControlStyle,
   raisedShadow,
+  SearchClearButton,
   selectedRowStyle,
   stateLayer,
   textTooltip,
-  toolbarControlStyle,
+  headerControlStyle,
   type BrowserHeader,
 } from './ui';
 
@@ -534,6 +536,7 @@ function SessionPicker(props: {
     <FieldLabel label={tr('Target conversation')} error={props.error}>
       <Popover
         open={open()}
+        {...dropdownMotionProps()}
         onOpenChange={({ open: next }) => {
           open.set(next);
           if (!next) query.set('');
@@ -733,6 +736,7 @@ function TimeZonePicker(props: {
           align="start"
           offset={4}
           margin={8}
+          {...dropdownMotionProps('bottom', 'start')}
           popupStyle={{ ...floatingStyle(), width: 300, maxHeight: 300, padding: 8, gap: 6 }}
           trigger={
             <Button
@@ -2071,7 +2075,7 @@ function AutomationDetailPane(props: {
                 label={tr('Delete')}
                 icon="trash"
                 tone="danger"
-                disabled={props.pending() || Boolean(summary().pendingFire)}
+                disabled={props.pending()}
                 onPress={() => confirmDelete.set(true)}
               />
             </View>
@@ -2547,7 +2551,7 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
         tooltip={textTooltip(() => tr('Automations ({count})', { count: activeCount() }), 'bottom')}
         onPress={props.open}
         style={{
-          ...toolbarControlStyle(),
+          ...headerControlStyle(),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 4,
@@ -2599,7 +2603,7 @@ export function Automations(props: AutomationsProps) {
   const scriptTest = signal<ScriptTestState>({ kind: 'idle' });
 
   const sessions = signal<AgentSession[]>([]);
-  const nextSession = signal<{ cursor: string; revision: string } | null>(null);
+  const nextSession = signal<string | null>(null);
   const loadingSessions = signal(false);
   const sessionAutoLoadPaused = signal(false);
   const sessionLoadError = createText();
@@ -2612,7 +2616,6 @@ export function Automations(props: AutomationsProps) {
   let scriptTestReq = 0;
   let activeScriptTestKey = '';
   let sessionsCatalogLoaded = false;
-  let staleSessionRetried = false;
   let listLoadGen = 0;
   let hasCompleteSnapshot = false;
   let pendingContinuation: {
@@ -2806,50 +2809,34 @@ export function Automations(props: AutomationsProps) {
     });
   });
 
-  const loadSessions = async (after: { cursor: string; revision: string } | null) => {
+  const loadSessions = async (afterCursor: string | null) => {
     if (loadingSessions()) return;
     loadingSessions.set(true);
     sessionLoadError.set('');
-    let restartFromStart = false;
     try {
       const result = await host.query('agent', 'list', {
         filter: 'all',
-        position: after ? { kind: 'after', ...after } : { kind: 'start' },
+        position: afterCursor ? { kind: 'after', cursor: afterCursor } : { kind: 'start' },
       });
       if (!alive) return;
-      if (after === null) sessionsCatalogLoaded = true;
-      // Only reset the auto-restart budget once the entire pagination chain finishes
-      // (or the user explicitly retries); resetting on intermediate pages lets a 3+-page
-      // search loop forever when a later page keeps returning agent_catalog_changed.
-      if (!result.after) staleSessionRetried = false;
+      if (afterCursor === null) sessionsCatalogLoaded = true;
       sessionAutoLoadPaused.set(false);
-      sessions.set([
+      const before = sessions().length;
+      const merged = [
         ...new Map([...sessions(), ...result.sessions].map((row) => [row.id, row])).values(),
-      ]);
-      nextSession.set(result.after ? { cursor: result.after, revision: result.revision } : null);
+      ];
+      sessions.set(merged);
+      nextSession.set(
+        result.after && result.after !== afterCursor && merged.length > before
+          ? result.after
+          : null,
+      );
     } catch (reason) {
       if (!alive) return;
-      const raw = reason instanceof Error ? reason.message : String(reason);
-      if (after !== null && raw.includes('agent_catalog_changed')) {
-        // Invalidate the expired cursor chain so search effects never replay it.
-        nextSession.set(null);
-        sessionsCatalogLoaded = false;
-        if (!staleSessionRetried) {
-          staleSessionRetried = true;
-          restartFromStart = true;
-        } else {
-          sessionAutoLoadPaused.set(true);
-          sessionLoadError.set(errorText(reason, 'Could not load this panel.'));
-        }
-      } else {
-        sessionAutoLoadPaused.set(true);
-        sessionLoadError.set(errorText(reason, 'Could not load this panel.'));
-      }
+      sessionAutoLoadPaused.set(true);
+      sessionLoadError.set(errorText(reason, 'Could not load this panel.'));
     } finally {
       if (alive) loadingSessions.set(false);
-    }
-    if (alive && restartFromStart) {
-      void loadSessions(null);
     }
   };
 
@@ -3287,15 +3274,10 @@ export function Automations(props: AutomationsProps) {
                     style={{ ...fieldInputStyle(), flex: 1, height: 30 }}
                     focusStyle={{ borderColor: C.accent }}
                   />
-                  <If when={search().trim()}>
-                    <ActionButton
-                      label={tr('Clear')}
-                      icon="close"
-                      iconOnly
-                      tone="quiet"
-                      onPress={() => search.set('')}
-                    />
-                  </If>
+                  <SearchClearButton
+                    visible={Boolean(search().trim())}
+                    onPress={() => search.set('')}
+                  />
                 </View>
               </If>
 
@@ -3623,7 +3605,6 @@ export function Automations(props: AutomationsProps) {
                     if (cursor) void loadSessions(cursor);
                   }}
                   retrySessions={() => {
-                    staleSessionRetried = false;
                     sessionAutoLoadPaused.set(false);
                     sessionLoadError.set('');
                     void loadSessions(nextSession());

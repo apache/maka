@@ -83,6 +83,7 @@ test('buildV8 keeps short temp outputs alive until cache admission completes, th
       target: 'x86_64-pc-windows-msvc',
       env: {},
       metadata,
+      host: { platform: 'win32', arch: 'x64' },
       prepareSourceDir: (dir) =>
         prepareV8SourceDir(dir, {
           platform: 'win32',
@@ -122,6 +123,7 @@ test('buildV8 keeps short temp outputs alive until cache admission completes, th
         target: 'x86_64-pc-windows-msvc',
         env: {},
         metadata,
+        host: { platform: 'win32', arch: 'x64' },
         prepareSourceDir: (dir) =>
           prepareV8SourceDir(dir, {
             platform: 'win32',

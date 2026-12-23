@@ -22,7 +22,7 @@
 /// Public wire types and generated contracts. 公开协议类型与生成契约。
 use maka_agent_api::contract;
 pub mod checkpoints;
-pub use service::history::snapshot_page as checkpoint_history_page;
+pub use service::history::stream_snapshot_text_chunks as stream_checkpoint_history;
 mod diagnostics;
 pub mod executor;
 pub use executor::external::agy_front::{FRONT_HELPER, serve_front};
@@ -30,6 +30,13 @@ mod mcp;
 mod model;
 mod model_time;
 mod owner;
+mod remote_inference;
+pub mod room_space;
+pub mod seat;
+pub use owner::joined_rooms::{
+    Publication, RemoteSpaceConnection, RoomJoinSource, RoomNetwork, RoomReceiver,
+    SpaceBridgeCommand, SpaceBridgeTx, WakeOutcome,
+};
 pub use owner::role_model_availability;
 mod service;
 mod source_path;
@@ -38,6 +45,9 @@ use maka_agent_api::{Configuration, EXPORT, IMPLEMENTATION, configuration_schema
 use maka_host_runtime::application::{NativeActivation, NativeContext, NativeRegistry};
 use maka_workspace_support as workspace;
 use std::sync::Arc;
+
+static AGENT_CONTRACT: std::sync::LazyLock<maka_plugin_core::contract::Contract> =
+    std::sync::LazyLock::new(contract);
 
 pub fn provide(
     registry: &mut NativeRegistry,
@@ -72,6 +82,8 @@ pub fn provide_with_pricing(
 /// imported Session state or model arguments.
 #[derive(Clone, Default)]
 pub struct Resources {
+    pub rooms: Option<Arc<dyn RoomNetwork>>,
+    pub model_share_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     pub configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
     /// Host-owned directories that managed tools must never read or write.
     pub private_paths: Vec<std::path::PathBuf>,
@@ -114,7 +126,7 @@ fn provide_inner(
                             exports: Ok(std::collections::BTreeMap::from([(
                                 EXPORT.into(),
                                 maka_plugin_core::runtime::Published {
-                                    contract: contract(),
+                                    contract: AGENT_CONTRACT.clone(),
                                     value: service.clone()
                                         as Arc<dyn maka_host_runtime::application::Handler>,
                                 },

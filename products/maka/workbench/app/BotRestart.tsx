@@ -17,12 +17,12 @@
  * under the License.
  */
 
-import { cleanup, inputAction, signal, Text } from 'nsh';
+import { cleanup, inputAction, platform, signal, Text } from 'nsh';
 import { tr } from './locale';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { Button, C, quietFocusStyle, stateLayer, textTooltip, toolbarControlStyle } from './ui';
+import { Button, C, headerControlStyle, quietFocusStyle, stateLayer, textTooltip } from './ui';
 import { errorText, renderText } from './text';
 
 /**
@@ -59,45 +59,47 @@ export function BotRestart(props: { restart(): Promise<void> }) {
   return (
     <>
       <Button
-        accessibilityLabel={tr('Start the Bot over')}
-        tooltip={textTooltip(() => tr('Start the Bot over'))}
+        accessibilityLabel={tr('Start Baka over')}
+        tooltip={textTooltip(() => tr('Start Baka over'))}
         onPress={inputAction(() => asking.set(true), null)}
-        style={{ ...toolbarControlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
+        style={{
+          ...headerControlStyle(),
+          ...(platform.idiom === 'terminal' ? {} : { width: 28, paddingHorizontal: 0 }),
+          alignItems: 'center',
+        }}
         focusStyle={quietFocusStyle()}
       >
         <Icon name="refresh" color={C.secondary} />
       </Button>
-      <If when={asking()}>
-        <ModalDialog size="alert" onCancel={cancel}>
-          <DialogHeader
-            title={tr('Start the Bot over?')}
-            detail={tr(
-              'This opens a new Bot. The current Bot and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
-            )}
+      <ModalDialog open={asking()} size="alert" onCancel={cancel}>
+        <DialogHeader
+          title={tr('Start Baka over?')}
+          detail={tr(
+            'This opens a new Baka. The current Baka and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
+          )}
+        />
+        <If when={error() !== null}>
+          <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
+            {renderText(errorText(error(), 'Could not restart Baka.'))}
+          </Text>
+        </If>
+        <DialogFooter>
+          <SettingsButton
+            label={tr('Cancel')}
+            tone="quiet"
+            autoFocus
+            disabled={pending()}
+            onPress={cancel}
           />
-          <If when={error() !== null}>
-            <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
-              {renderText(errorText(error(), 'Could not restart Maka Bot.'))}
-            </Text>
-          </If>
-          <DialogFooter>
-            <SettingsButton
-              label={tr('Cancel')}
-              tone="quiet"
-              autoFocus
-              disabled={pending()}
-              onPress={cancel}
-            />
-            <SettingsButton
-              label={pending() ? tr('Starting over…') : tr('Start over')}
-              accessibilityLabel={tr('Start over')}
-              tone="danger"
-              disabled={pending()}
-              onPress={() => void confirm()}
-            />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+          <SettingsButton
+            label={pending() ? tr('Starting over…') : tr('Start over')}
+            accessibilityLabel={tr('Start over')}
+            tone="danger"
+            disabled={pending()}
+            onPress={() => void confirm()}
+          />
+        </DialogFooter>
+      </ModalDialog>
     </>
   );
 }

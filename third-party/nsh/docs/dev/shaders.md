@@ -65,8 +65,8 @@ wgpu and browsers' WebGPU share:
 The module is parsed twice: without the entry points first, so an error is reported in the app's source rather than
 in what calls `shade`, then with them. Errors (`ShaderError`) carry the 1-based line and column in the app's source
 (0 when the error has no place in it); the validator's innermost span inside the source is the one reported.
-`Shader::animated` is whether any function reads `nsh.time` (an `AccessIndex` of member 1 on the `nsh` global): only
-those draw every frame.
+`Shader::animated` is whether any function reads `nsh.time` (an `AccessIndex` of member 1 on the `nsh` global).
+Those shaders draw every display frame by default.
 
 Each frame is at most `nsh_engine::shader::MAX_SIDE` (4096) pixels a side; larger views render at a lower scale.
 A `Shader`'s `renderScale` (`ShaderRenderScale`, the layer's `render_scale`, 0 to 1) multiplies the scale the same
@@ -79,8 +79,9 @@ program that never ends is stopped by the operating system's GPU watchdog (the b
 
 `Tag::Shader` is a `Kind::Shader` node whose native view is a plain view (`ViewKind::View`), so it takes every view
 prop and has children. Its own props (`ops.rs`): `ShaderSource` (`source`), `Shader` (a compiled program, Rust's),
-`Uniforms` (`uniforms`, `ShaderUniforms`: names and `UniformValue`s) and `ShaderPaused` (`paused`, shared with
-videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`.
+`Uniforms` (`uniforms`, `ShaderUniforms`: names and `UniformValue`s), `ShaderPaused` (`paused`, shared with
+videos' `paused`), and for fills, `ShaderRenderScale` (`renderScale`) and `ShaderFrameRate` (`frameRate`).
+`Core::set_shader_prop` keeps them in the node's `ShaderNode`.
 
 - **Compile cache.** `Core::shaders` maps `source_hash` to the compiled program or its error, so an app setting the
   same source again (another view, a list row, a hot reload) compiles once. It is bounded: at 64 entries it is
@@ -89,7 +90,8 @@ videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`
 - **The layer.** Each prop change makes a new `ShaderLayer` (`ShaderLayer::new`): the program, the uniform words as
   the app set them, the animated slots and their animation nodes, `paused`. A uniform name the struct lacks, or a
   value that does not fit its type, is left out with a warning. When the layer equals the previous one nothing is
-  sent; otherwise the node is marked `dirty::SHADER`, and `dirty::ANIMATION` too when the slots' nodes changed.
+  sent. A change marks the node `dirty::SHADER`. A new, removed or moved animated slot, a different binding
+  or a replacement program using slots also marks it `dirty::ANIMATION` to replay even settled values.
 - **Mount item.** `MountItem::Shader { id, layer }` (`None`: nothing to draw) carries an `Arc<ShaderLayer>`; the
   platforms keep the `Arc`, nothing is copied per frame.
 - **Pipeline refusal.** Each fill's source assignment gets a process-unique `ShaderLayer::source_revision`.
@@ -133,7 +135,9 @@ downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: 
 once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
 WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
-a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+
+On Android, `VulkanGuard` records the GPU + driver + `Build.FINGERPRINT` in `files/nsh/vulkan-guard.json` before opening a Vulkan device and removes that trial marker once the first 3 Vulkan frames complete cleanly (removing the file as well when no drivers are blocked). Normal launches therefore perform no `ActivityManager` IPC and never wait before opening a renderer. Only when a previous launch died before completing those 3 frames does the next launch inspect `ActivityManager.getHistoricalProcessExitReasons` off the UI thread on Android 11+: on Android 12+ (API 31+), the driver is added to the local blocklist when the previous process exited with `REASON_CRASH_NATIVE` and its protobuf tombstone's crashing thread includes `libvulkan.so`, `vulkan.*.so` or `libvulkan_*.so` (or the trace was omitted/truncated; confirmed non-Vulkan native crashes, LMK kills, user swipes, Java crashes and ANRs do not block Vulkan); on Android 11 (API 30, no native tombstone), any `REASON_CRASH_NATIVE` blocks it; on Android 10 and below (no `ApplicationExitInfo`), dying before the first 3 completed frames blocks it. When `Build.FINGERPRINT` changes after an OS update, older blocklist entries are pruned so Vulkan is tried again.
 
 Neither opening the device nor compiling a pipeline happens on the main thread, where each took tens of
 milliseconds (opening the device about 60 ms on a Mac, a pipeline 7–16 ms):
@@ -177,8 +181,10 @@ pass between them.
   size (`shader_surfaces.rs`), tagged sRGB, instead of reading pixels back: `surface()` is the frame to show, which the
   backend sets as its layer's `contents`, and the window server matches its colours to the display on the GPU. A
   surface the window server still uses is not rendered into again (`IOSurfaceIsInUse`); with none free the frame is
-  skipped. `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts
-  over a running one). Where the device is not Metal's, frames are read back.
+  skipped. A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
+  Windows shared-texture path and read-back frames), so live resizes do not clear the layer while the new size renders.
+  `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts over a
+  running one). Where the device is not Metal's, frames are read back.
 - **Frames on shared textures (Windows).** Where the renderer is on Direct3D 12, the backend calls `show_on_surfaces(true)`: a view renders into one of
   three Direct3D 12 textures of its frame's size (`shader_surfaces_windows.rs`, in a shared heap, simultaneous access,
   wrapped for wgpu with `wgpu-hal`'s `texture_from_raw`) instead of reading pixels back. `surface()` gives the
@@ -191,7 +197,11 @@ pass between them.
   (`show_on_surfaces(false)`), and a running transition shows what it started from until its first frame read back.
 - **Frame pacing.** `wants_frame` is true while something it reads changed, while it is animated and not paused, or
   while a frame is on its way back. Backends call `render` on their frame clock only while it is true, at most once
-  per display frame.
+  per display frame. A fill's `frameRate` limits GPU submissions driven solely by `nsh.time`, using the same
+  positive, finite Hz values as animations (`style::frame_rate`). The display clock keeps ticking to collect frames
+  and react to changes. A successful submission advances the deadline by one interval, keeping fractional display
+  ticks when the rates do not divide evenly. A changed input or a missed interval starts a fresh interval. The
+  shader still sees elapsed time. The web applies the same rule in `shaderFrame` using the callback timestamp.
 - **Pixels.** Frames are 8-bit premultiplied, in the `PixelFormat` the backend asked for (`Rgba`: GDK, Core Graphics,
   Android; `Bgra`: Direct2D, GPUI), rows `stride` bytes apart (`Frame::rows`, `Frame::tight`).
 
@@ -278,7 +288,7 @@ translates the validated module with naga's GLSL back end to GLSL ES 3.00 once p
 and fragment shaders and the names of the built-ins' and uniforms' uniform blocks (bound to 0 and 1). Bounds checks
 are `Restrict`, so out-of-range indices read in range as they do under wgpu. `nsh-platform-web/src/shader.rs`
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
-words, the slots as `[word, kind]`, `animated` and `paused`.
+words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
 `nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
 one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
@@ -291,6 +301,9 @@ drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` 
 views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
 (`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
 
+When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
+`sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
+
 ## Effects, transitions and pictures
 
 Effects, transitions and page shaders sit on the same program, layer and renderer (`ShaderRole` on the layer):
@@ -302,6 +315,23 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   follows calls, so a helper of any name counts and one `shade` never calls does not); a program that reads none
   takes upstream's two bind group layouts, one that reads any the two with the pictures
   (`nsh_engine::shader::layout_index`). The web reads the pictures' sampler uniforms from `GlslProgram::pictures`.
+- **Shared backdrops.** A backdrop is a picture per reader, so N glass controls pictured N times. Where the
+  platform pictures by rendering the window's tree, readers whose backdrops are due in the same frame share one
+  picture of their union and each takes its part, with the pixels its own picture would have:
+  - macOS (`share_backdrops`): readers of one root at one scale, grouped near each other (`layer_reach::cluster`:
+    each area starts on a whole pixel of the union, which covers at most `SHARE_SLACK` (2) times their pixels), each
+    kept only when the layers only the others leave out (`over_reader`) draw nothing in its area
+    (`layer_reach::keep_shareable`, `reaches`; unsure: it takes its own). One `renderInContext:` of the root
+    without all their left-out layers, culled to the union; each part hashed and given as `take_pictures` gives it.
+  - iOS (`Shaders::share_backdrops`): the same groups, the backdrop being the window with the reader at opacity 0:
+    kept when no other reader's tree reaches its area; their layers go to opacity 0 together for one render of the
+    window, which iOS renders whole for every backdrop.
+  - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
+    (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
+    at a reader, its picture is copied out of the union, and painting stops once the set is empty. A reader whose box meets another
+    shader's that draws this frame, such as one inside it, paints its own in its turn, so it has what that one drew.
+  - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
+    they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
   (wgpu refuses a uniform struct whose size is no multiple of 16 where the device lacks
   `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`, as GLES on an arm64 Android emulator does). The vertex stage maps the target
@@ -452,7 +482,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   content stale, as `["shi"]` does; stale pictures are painted again in `shaderFrame`, at most once per animation
   frame. `shownChange` ignores the shaders' own canvases and painting's class toggles.
 - **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), watched by one
-  observer on the root for every backdrop shader.
+  observer on the root for every backdrop shader; readers due in the same frame near each other share one painting
+  (`shareBackdrops`, "Shared backdrops" above).
 - **Transitions.** `["sht"]` comes first in its batch: the children as they show (or, when one is running, what it
   draws) become `sample_from` and the shader draws over them at once; the children painted after the batch are
   `sample_to`, and `nsh.progress` runs from 0 to 1 over the duration on animation frames. At the end the canvas is

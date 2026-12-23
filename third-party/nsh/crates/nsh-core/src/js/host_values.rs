@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::host::{HostCx, HostInput, HostList, HostValue, field};
 use crate::{
     AccessibilityCurrent, AccessibilityProp, AccessibilityRole, AccessibilityState, AutoFill,
-    CellSlot, EdgeInsets, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageScales,
+    CellSlot, EdgeInsets, FadingEdge, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageScales,
     ImageSource, KeyboardTaps, ListContentStyle, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ModalProp, Prop, RevealOptions, ScreenProp,
     ScrollAlignment, ScrollProp, StatusBarSetting, StatusBarStyle, Viewability, WindowsBackdrop,
@@ -82,7 +82,9 @@ impl HostValue for ImageSource {
             .as_ref()
             .map(|e| (number(e, "width"), number(e, "height")))
         {
-            Some((Some(w), Some(h))) => Some(size(Points(w), Points(h))),
+            Some((Some(w), Some(h))) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+                Some(size(Points(w), Points(h)))
+            }
             _ => None,
         };
         Some(ImageSource {
@@ -389,8 +391,9 @@ impl HostValue for StatusBarSetting {
 }
 
 impl HostValue for Viewability {
-    fn decode<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Self> {
+    fn decode<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Self> {
         Some(Viewability {
+            viewport_inset: field(input, "viewportInset", cx).unwrap_or_default(),
             view_area_coverage_threshold: number(input, "viewAreaCoverageThreshold")
                 .map(Percentage),
             item_visible_threshold: number(input, "itemVisibleThreshold").map(Percentage),
@@ -518,6 +521,7 @@ impl HostValue for AccessibilityValue {
             max: number(input, "max"),
             now: number(input, "now"),
             text: field(input, "text", cx),
+            ..AccessibilityValue::default()
         })
     }
 
@@ -706,17 +710,32 @@ impl HostValue for HeaderItem {
                     .collect::<Vec<_>>(),
             )
         });
+        // A text (`""`: a dot); left out, none. Anything else is a wrong
+        // use, and the item is dropped as for a wrong content.
+        let badge = match input.field("badge") {
+            Some(badge) if !badge.is_nullish() => match badge.as_string() {
+                Some(text) => Some(std::sync::Arc::from(text)),
+                None => {
+                    cx.warn("a header item's badge is a string (`\"\"`: a dot)");
+                    return None;
+                }
+            },
+            _ => None,
+        };
         Some(HeaderItem {
             key: field(input, "key", cx),
+            transition_id: field(input, "transitionId", cx),
             content,
             label,
             disabled: flag("disabled"),
             press_id: 0,
             menu,
+            menu_lifetime: None,
             shares_background: input
                 .field("sharesBackground")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            badge,
         })
     }
 
@@ -730,9 +749,13 @@ impl HostValue for HeaderItem {
                  * `menu` takes `nsh/desktop`'s `MenuItem` items (`onSelect` per\n\
                  * item; `destructive`, `inline`, `symbol` as documented there).\n\
                  * `onPress` runs when the button has no menu. `sharesBackground:\n\
-                 * false` gives the button its own glass capsule on iOS 26+. */\n\
+                 * false` gives the button its own glass capsule on iOS 26+.\n\
+                 * `transitionId` matches buttons across iOS 26+ transitions, independently of `key`.\n\
+                 * `badge` is its badge: a text (`\"3\"`, `\"New\"`), or `\"\"` for a badge\n\
+                 * with no text, a dot (iOS 26+; earlier versions show a symbol's\n\
+                 * badge variant, such as `bell.badge`, where SF Symbols has one). */\n\
                  export type HeaderItem = {{\n  key?: string;\n  disabled?: boolean;\n  \
-                 sharesBackground?: boolean;\n  \
+                 transitionId?: string;\n  sharesBackground?: boolean;\n  badge?: string;\n  \
                  onPress?: () => void;\n  menu?: import(\"nsh/desktop\").MenuItem[];\n}} & (\n  \
                  {{ systemItem: {system}; symbol?: never; title?: never; label?: string }} \
                  | {{ symbol: string; title?: string; systemItem?: never; label?: string }} \
@@ -791,6 +814,7 @@ fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::d
         icon,
         symbol,
         destructive: flag("destructive").unwrap_or(false),
+        subtitle: None,
     }))
 }
 
@@ -1010,12 +1034,57 @@ pub(crate) fn accessibility_described_by<I: HostInput>(
     ))
 }
 
-/// `tooltip`: a string, an element (a node JS made), or nothing.
-pub(crate) fn tooltip<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
-    let content = input
-        .node()
-        .map_or(TooltipContent::None, TooltipContent::Node);
+/// `tooltip`: an element (a node JS made), or nothing. Any other value
+/// shows nothing; a truthy one (text, a number) also warns, as the type
+/// (`JSX.Element`) lets text through. Falsy values stay quiet: they are
+/// what `cond && <Tooltip>…</Tooltip>` gives while `cond` is falsy.
+pub(crate) fn tooltip<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    let content = match input.node() {
+        Some(node) => TooltipContent::Node(node),
+        None => {
+            if input.truthy() {
+                cx.warn("`tooltip` takes an element: text goes in a `Tooltip` of `nsh/base`");
+            }
+            TooltipContent::None
+        }
+    };
     Some(Prop::Tooltip(content))
+}
+
+/// `dragValue`: any value but `null` and `undefined`, kept as its JSON
+/// value.
+pub(crate) fn drag_value<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if input.is_nullish() {
+        return Some(Prop::DragValue(None));
+    }
+    match input.json() {
+        Some(json) => Some(Prop::DragValue(Some(crate::drag::DragValue::new(json)))),
+        None => {
+            cx.warn("`dragValue` takes a value JSON can hold".to_owned());
+            Some(Prop::DragValue(None))
+        }
+    }
+}
+
+/// `dragPreview`: an element (a node JS made), or nothing.
+pub(crate) fn drag_preview<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
+    Some(Prop::DragPreview(input.node()))
+}
+
+/// `canDrop`: a function of the value, or nothing (it takes every value).
+pub(crate) fn can_drop<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if input.is_nullish() {
+        return Some(Prop::CanDrop(None));
+    }
+    match input.callback() {
+        Some(handle) => Some(Prop::CanDrop(Some(crate::drag::CanDrop::js(
+            crate::element::Callback::from_handle(handle),
+        )))),
+        None => {
+            cx.warn("`canDrop` takes a function".to_owned());
+            Some(Prop::CanDrop(None))
+        }
+    }
 }
 
 /// `rotation`: `{ angle }`.
@@ -1151,6 +1220,19 @@ pub(crate) fn refresh_indicator<I: HostInput>(input: &I, _: &mut HostCx) -> Opti
     Some(ScrollProp::RefreshIndicator(
         points(input, "height").map(|h| h.max(Points::ZERO)),
     ))
+}
+
+/// `fadingEdgeLength`: a number for both ends, or `{ start, end }`;
+/// negative lengths count as none.
+pub(crate) fn fading_edge<I: HostInput>(input: &I, _: &mut HostCx) -> Option<ScrollProp> {
+    let clamp = |p: Option<Points>| p.unwrap_or_default().max(Points::ZERO);
+    Some(ScrollProp::FadingEdge(match input.as_number() {
+        Some(n) => FadingEdge::both(clamp(Some(Points(n as f32)))),
+        None => FadingEdge {
+            start: clamp(points(input, "start")),
+            end: clamp(points(input, "end")),
+        },
+    }))
 }
 
 /// `contentOffset`: `{ x, y }`.

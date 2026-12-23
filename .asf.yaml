@@ -40,6 +40,10 @@ project:
     # per-file upstream.json provenance on every PR and release build.
     source_excludes_lightweight:
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/third-party/**"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/platform/sandbox/src/windows/mxc.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/platform/sandbox/src/windows/mxc/availability.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/platform/sandbox/src/windows/mxc/policy.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/agent/model/src/adapters/error/overflow.rs"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/lib.rs"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/parser.rs"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/seek_sequence.rs"
@@ -48,12 +52,17 @@ project:
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/app/Icon.tsx"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/app/lucide.ts"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/app/materialSymbols.ts"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/app/pierreIcons.js"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/scripts/lucide.py"
     source_excludes_rat:
       - "apache-maka-*-incubating/third-party/**"
       - "apache-maka-*-incubating/patches/*.patch"
       - "apache-maka-*-incubating/platform/sandbox/src/seatbelt/base.sbpl"
       - "apache-maka-*-incubating/platform/sandbox/src/seatbelt/network.sbpl"
+      - "apache-maka-*-incubating/platform/sandbox/src/windows/mxc.rs"
+      - "apache-maka-*-incubating/platform/sandbox/src/windows/mxc/availability.rs"
+      - "apache-maka-*-incubating/platform/sandbox/src/windows/mxc/policy.rs"
+      - "apache-maka-*-incubating/plugins/agent/model/src/adapters/error/overflow.rs"
       - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/lib.rs"
       - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/parser.rs"
       - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/seek_sequence.rs"
@@ -62,11 +71,11 @@ project:
       - "apache-maka-*-incubating/products/maka/workbench/app/Icon.tsx"
       - "apache-maka-*-incubating/products/maka/workbench/app/lucide.ts"
       - "apache-maka-*-incubating/products/maka/workbench/app/materialSymbols.ts"
+      - "apache-maka-*-incubating/products/maka/workbench/app/pierreIcons.js"
       - "apache-maka-*-incubating/products/maka/workbench/scripts/lucide.py"
       - "apache-maka-*-incubating/platform/computer-use/THIRD_PARTY_NOTICES"
       - "apache-maka-*-incubating/products/maka/cli/DEPENDENCIES.rust.tsv"
       - "apache-maka-*-incubating/products/maka/cli/THIRD_PARTY_NOTICES.txt"
-      - "apache-maka-*-incubating/products/maka/workbench/tests/fonts/OFL.txt"
       - "apache-maka-*-incubating/scripts/rust/licenses/**"
       - "apache-maka-*-incubating/Cargo.lock"
       - "**/*.json"
@@ -92,7 +101,7 @@ project:
     min_hours: 72
     vote_recipients:
       to: dev@maka.apache.org
-    start_vote_subject: "[VOTE] Release Apache Maka (Incubating) {{VERSION}}"
+    start_vote_subject: "[VOTE] Release Apache Maka (Incubating) {{VERSION}} revision {{REVISION}}"
     start_vote_template: |
       Hello everyone,
 
@@ -167,6 +176,7 @@ project:
 github:
   description: >-
     Apache Maka (Incubating) is a high-performance agent workspace that keeps a complete record of everything it did.
+  homepage: https://maka.apache.org
   labels:
     - ai
     - ai-agent
@@ -235,6 +245,14 @@ github:
           type: User
         - id: Astro-Han
           type: User
+        - id: me2seeks
+          type: User
+        - id: jackwener
+          type: User
+        - id: MicroGery
+          type: User
+        - id: YayoiNanoka
+          type: User
       wait_timer: 0
       prevent_self_review: true
       deployment_branch_policy:
@@ -248,6 +266,14 @@ github:
           type: User
         - id: Astro-Han
           type: User
+        - id: me2seeks
+          type: User
+        - id: jackwener
+          type: User
+        - id: MicroGery
+          type: User
+        - id: YayoiNanoka
+          type: User
       wait_timer: 0
       prevent_self_review: true
       deployment_branch_policy:
@@ -255,6 +281,27 @@ github:
         policies:
           - name: "v*-incubating"
             type: tag
+    ios-release:
+      required_reviewers:
+        - id: M4n5ter
+          type: User
+        - id: Astro-Han
+          type: User
+        - id: me2seeks
+          type: User
+        - id: jackwener
+          type: User
+        - id: MicroGery
+          type: User
+        - id: YayoiNanoka
+          type: User
+      wait_timer: 0
+      prevent_self_review: true
+      deployment_branch_policy:
+        protected_branches: false
+        policies:
+          - name: main
+            type: branch
     nightly:
       required_reviewers: []
       wait_timer: 0

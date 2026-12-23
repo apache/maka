@@ -11,7 +11,7 @@ use nsh_core::{
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestStep};
+use nsh_dev::protocol::{ClockChange, TestClipboardItem, TestMouseButton, TestStep, ViewStyle};
 use serde_json::Value;
 
 use crate::{
@@ -27,6 +27,17 @@ pub(crate) trait Driver: Send {
     /// Presses `selector` at `at` in the view it names (its top left
     /// corner), else where a tap lands.
     fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String>;
+    /// Presses `selector` as `press` places it, with the mouse's `button`
+    /// (middle, back or forward) instead of the primary one.
+    fn press_button(
+        &mut self,
+        selector: &str,
+        at: Option<Point<Points>>,
+        button: nsh_core::MouseButton,
+    ) -> Result<(), String> {
+        let _ = (selector, at, button);
+        Err(headless_only("press with a `button`"))
+    }
     fn long_press(&mut self, selector: &str) -> Result<(), String>;
     fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String>;
     fn submit(&mut self, selector: &str) -> Result<(), String>;
@@ -76,6 +87,13 @@ pub(crate) trait Driver: Send {
         }))
     }
     fn hover(&mut self, selector: &str) -> Result<(), String>;
+    /// A mouse wheel turns over the middle of `selector` by `delta` points
+    /// (positive: content moves up / left, as DOM's `deltaY`/`deltaX`),
+    /// carrying the modifier keys `hold_keys` holds.
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        let _ = (selector, delta);
+        Err(headless_only("wheel"))
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String>;
     /// Pastes `content` into the input `selector` names, as the user's
     /// paste does with it on the clipboard.
@@ -118,6 +136,12 @@ pub(crate) trait Driver: Send {
     fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
         let _ = regions;
         Err(headless_only("setReservedRegions"))
+    }
+    /// The software keyboard over the viewport becomes `height` points tall
+    /// (`keyboardFrame()`), as the platform reports it.
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let _ = height;
+        Err(headless_only("setKeyboardHeight"))
     }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
     fn reopen(&mut self) -> Result<(), String> {
@@ -164,20 +188,12 @@ pub(crate) trait Driver: Send {
     /// The oldest dialog not answered yet.
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
-    /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet; a real
-    /// platform shows its picker and has none to answer.
-    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick> {
-        None
-    }
+    /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet.
+    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick>;
     /// Answers the oldest pick with `files`.
-    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
-        drop(files);
-        Err(headless_only("answering a pick"))
-    }
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String>;
     /// The picks the app asked for, in order.
-    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
-        Err(headless_only("`picks()`"))
-    }
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String>;
     /// Calls `method` of the fake a native module gives headless runs
     /// (`nsh_core::fake`), named `name`, with `args`; its answer.
     fn call_fake(
@@ -201,7 +217,9 @@ pub(crate) trait Driver: Send {
     fn end_audio(&mut self) -> Result<(), String> {
         Err(headless_only("ending a player"))
     }
-    fn texts(&mut self) -> Result<Vec<String>, String>;
+    /// The texts on screen, in order; with a selector, the text each view
+    /// it matches shows ([`crate::screen::Screen::match_texts`]).
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String>;
     /// Why the app's engine stopped (its thread panicked), when no step
     /// failed with it yet: the test fails with it even when no step came
     /// after. Given once.
@@ -213,8 +231,41 @@ pub(crate) trait Driver: Send {
     fn shows(&mut self, selector: &str) -> Result<bool, String>;
     fn value(&mut self, selector: &str) -> Result<Option<String>, String>;
     fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String>;
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String>;
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String>;
+    /// The registered native component the view `selector` names hosts
+    /// (`app.nativeProps`). A real platform runs the component itself.
+    fn native_component(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<crate::screen::NativeComponent>, String> {
+        let _ = selector;
+        Err(headless_only("`nativeProps()`"))
+    }
+    /// The native component `selector` names emits its event `name` with
+    /// `data` (`app.nativeEvent`), which then settles.
+    fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        let _ = (name, data);
+        Err(headless_only(&format!("`nativeEvent({selector:?})`")))
+    }
+    /// The commands the native component `selector` names was sent since
+    /// it mounted (`app.nativeCommands`). A real platform runs the
+    /// component itself.
+    fn native_commands(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+        let _ = selector;
+        Err(headless_only("`nativeCommands()`"))
+    }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
+    /// The views on screen with their frames, in tree order
+    /// (`app.layoutTree`).
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String>;
     fn accessibility(
         &mut self,
         selector: Option<&str>,
@@ -224,10 +275,7 @@ pub(crate) trait Driver: Send {
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String>;
     fn clipboard(&mut self) -> Result<Option<String>, String>;
     /// The item on the clipboard, every format (`app.clipboardItem`).
-    /// Only the headless app keeps it.
-    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String> {
-        Err("the clipboard's item is only read in a headless test".into())
-    }
+    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String>;
     /// The embedding app sends event `name` with `data` to the app
     /// (`app.host.send`), which then settles.
     fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String>;
@@ -317,6 +365,17 @@ impl Driver for Headless {
     fn hover(&mut self, selector: &str) -> Result<(), String> {
         Headless::hover(self, selector)
     }
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        Headless::wheel(self, selector, delta)
+    }
+    fn press_button(
+        &mut self,
+        selector: &str,
+        at: Option<Point<Points>>,
+        button: nsh_core::MouseButton,
+    ) -> Result<(), String> {
+        Headless::press_button(self, selector, at, button)
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String> {
         Headless::right_click(self, selector)
     }
@@ -376,6 +435,10 @@ impl Driver for Headless {
         self.set_environment(&what, |e| {
             e.reserved_regions = ReservedRegions::new(regions)
         })
+    }
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let what = format!("setKeyboardHeight({})", height.0);
+        self.set_environment(&what, |e| e.keyboard_height = height)
     }
     fn reopen(&mut self) -> Result<(), String> {
         Headless::reopen(self)
@@ -450,14 +513,17 @@ impl Driver for Headless {
     fn unreported_stop(&mut self) -> Option<String> {
         Headless::unreported_stop(self)
     }
-    fn texts(&mut self) -> Result<Vec<String>, String> {
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String> {
         self.catch_up();
-        Ok(self
-            .screen()
-            .texts()
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+        match selector {
+            Some(selector) => self.screen().match_texts(selector),
+            None => Ok(self
+                .screen()
+                .texts()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+        }
     }
     fn count(&mut self, selector: &str) -> Result<usize, String> {
         self.catch_up();
@@ -479,9 +545,34 @@ impl Driver for Headless {
         self.catch_up();
         self.screen().span_style(selector)
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String> {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
         self.catch_up();
-        self.screen().view_style(selector)
+        Ok(self
+            .screen()
+            .view_style_with_shadows(selector)?
+            .map(crate::style_protocol::view_style))
+    }
+    fn native_component(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<crate::screen::NativeComponent>, String> {
+        self.catch_up();
+        self.screen().native_component(selector)
+    }
+    fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        Headless::native_event(self, selector, name, data)
+    }
+    fn native_commands(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+        self.catch_up();
+        self.screen().native_commands(selector)
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.catch_up();
@@ -489,6 +580,10 @@ impl Driver for Headless {
             .screen()
             .layout(selector)?
             .map(crate::screen::protocol_layout))
+    }
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
+        self.catch_up();
+        Ok(self.screen().layout_nodes())
     }
     fn accessibility(
         &mut self,
@@ -643,6 +738,20 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::PressAt { selector, x, y } => {
             format!("press({selector}, {}, {})", Points(*x), Points(*y))
         }
+        TestStep::PressButton {
+            selector,
+            button,
+            x: Some(x),
+            y: Some(y),
+        } => format!(
+            "press({selector}, {}, {}, {})",
+            Points(*x),
+            Points(*y),
+            button.name()
+        ),
+        TestStep::PressButton {
+            selector, button, ..
+        } => format!("press({selector}, {})", button.name()),
         TestStep::LongPress { selector } => format!("longPress({selector})"),
         TestStep::Type { selector, text } => format!("type({selector}, {text:?})"),
         TestStep::Submit { selector } => format!("submit({selector})"),
@@ -679,6 +788,9 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::Drop => String::from("drop()"),
         TestStep::PressKey { keys } => format!("keyboard.press({keys})"),
         TestStep::Hover { selector } => format!("hover({selector})"),
+        TestStep::Wheel { selector, x, y } => {
+            format!("wheel({selector}, {}, {})", Points(*x), Points(*y))
+        }
         TestStep::RightClick { selector } => format!("rightClick({selector})"),
         TestStep::Paste { selector, .. } => format!("paste({selector})"),
         TestStep::Compose { selector, text } => format!("compose({selector}, {text:?})"),
@@ -713,6 +825,7 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::SetColorScheme { dark } => {
             format!("setColorScheme({})", if *dark { "dark" } else { "light" })
         }
+        TestStep::AnswerPick { .. } => "answerPick".to_owned(),
         _ => return None,
     })
 }
@@ -743,6 +856,27 @@ impl Driver for Remote {
             None => TestStep::Press {
                 selector: selector.into(),
             },
+        })
+    }
+    fn press_button(
+        &mut self,
+        selector: &str,
+        at: Option<Point<Points>>,
+        button: nsh_core::MouseButton,
+    ) -> Result<(), String> {
+        let button = match button {
+            nsh_core::MouseButton::Middle => TestMouseButton::Middle,
+            nsh_core::MouseButton::Back => TestMouseButton::Back,
+            nsh_core::MouseButton::Forward => TestMouseButton::Forward,
+            nsh_core::MouseButton::Left | nsh_core::MouseButton::Right => {
+                return self.press(selector, at);
+            }
+        };
+        self.action(TestStep::PressButton {
+            selector: selector.into(),
+            button,
+            x: at.map(|p| p.x.0),
+            y: at.map(|p| p.y.0),
         })
     }
     fn long_press(&mut self, selector: &str) -> Result<(), String> {
@@ -825,6 +959,13 @@ impl Driver for Remote {
     fn hover(&mut self, selector: &str) -> Result<(), String> {
         self.action(TestStep::Hover {
             selector: selector.into(),
+        })
+    }
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        self.action(TestStep::Wheel {
+            selector: selector.into(),
+            x: delta.x.0,
+            y: delta.y.0,
         })
     }
     fn right_click(&mut self, selector: &str) -> Result<(), String> {
@@ -956,8 +1097,29 @@ impl Driver for Remote {
         };
         self.action(TestStep::AnswerDialog { button })
     }
-    fn texts(&mut self) -> Result<Vec<String>, String> {
-        self.query(TestStep::Texts)
+    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick> {
+        let pick: Option<nsh_dev::protocol::TestPick> =
+            self.query(TestStep::PendingPick).ok().flatten();
+        pick.map(crate::pick_protocol::from_wire_pick)
+    }
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        let files = files
+            .iter()
+            .map(crate::pick_protocol::to_wire_picked_file)
+            .collect();
+        self.action(TestStep::AnswerPick { files })
+    }
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+        let picks: Vec<nsh_dev::protocol::TestPick> = self.query(TestStep::Picks)?;
+        Ok(picks
+            .into_iter()
+            .map(crate::pick_protocol::from_wire_pick)
+            .collect())
+    }
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        self.query(TestStep::Texts {
+            selector: selector.map(Into::into),
+        })
     }
     fn count(&mut self, selector: &str) -> Result<usize, String> {
         self.query(TestStep::Count {
@@ -979,20 +1141,22 @@ impl Driver for Remote {
             selector: selector.into(),
         })
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String> {
-        let style: Option<nsh_dev::protocol::ViewStyle> = self.query(TestStep::ViewStyle {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
+        self.query(TestStep::ViewStyle {
             selector: selector.into(),
-        })?;
-        Ok(style.map(|s| crate::screen::ViewStyle {
-            background_color: s.background_color,
-            opacity: s.opacity,
-            effective_opacity: s.effective_opacity,
-        }))
+        })
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.query(TestStep::Layout {
             selector: selector.into(),
         })
+    }
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
+        let nodes: Vec<nsh_dev::protocol::LayoutNode> = self.query(TestStep::LayoutTree)?;
+        nodes
+            .into_iter()
+            .map(crate::screen::from_protocol_layout_node)
+            .collect()
     }
     fn accessibility(
         &mut self,
@@ -1036,6 +1200,15 @@ impl Driver for Remote {
     }
     fn clipboard(&mut self) -> Result<Option<String>, String> {
         self.query(TestStep::Clipboard)
+    }
+    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String> {
+        let item: Option<TestClipboardItem> = self.query(TestStep::ClipboardItem)?;
+        Ok(item.map(|wire| {
+            let mut item = ClipboardItem::default();
+            item.text = wire.text;
+            item.html = wire.html;
+            item
+        }))
     }
     fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String> {
         self.action(TestStep::HostSend {
@@ -1082,5 +1255,140 @@ impl Drop for Remote {
     fn drop(&mut self) {
         // The host exits; dropping the host handle reaps it.
         let _ = self.host.step(TestStep::Quit, Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{ViewKind, geometry::Bounds};
+
+    use super::*;
+
+    struct StubHost(Arc<Mutex<Value>>);
+
+    impl Host for StubHost {
+        fn step(&self, step: TestStep, _: Duration) -> Result<Value, String> {
+            match step {
+                TestStep::ClipboardItem => Ok(self.0.lock().unwrap().clone()),
+                TestStep::LayoutTree => Ok(self.0.lock().unwrap().clone()),
+                TestStep::Quit => Ok(Value::Null),
+                other => Err(format!("unexpected step: {other:?}")),
+            }
+        }
+    }
+
+    #[test]
+    fn remote_clipboard_item_decodes_none_plain_text_and_html() {
+        let reply = Arc::new(Mutex::new(Value::Null));
+        let mut remote = Remote::new(Box::new(StubHost(reply.clone())), Arc::default(), false);
+
+        // Queries do not overwrite the active `--trace` action name.
+        assert_eq!(step_name(&TestStep::ClipboardItem), None);
+
+        assert_eq!(remote.clipboard_item(), Ok(None));
+
+        *reply.lock().unwrap() = serde_json::json!({ "text": "plain" });
+        let mut plain = ClipboardItem::default();
+        plain.text = "plain".into();
+        assert_eq!(remote.clipboard_item(), Ok(Some(plain)));
+
+        *reply.lock().unwrap() = serde_json::json!({
+            "text": "a b",
+            "html": "<p>a <b>b</b></p>",
+        });
+        let mut rich = ClipboardItem::default();
+        rich.text = "a b".into();
+        rich.html = Some("<p>a <b>b</b></p>".into());
+        assert_eq!(remote.clipboard_item(), Ok(Some(rich)));
+    }
+
+    #[test]
+    fn remote_layout_nodes_converts_protocol_nodes() {
+        let mut remote = Remote::new(
+            Box::new(StubHost(Arc::new(Mutex::new(serde_json::json!([
+                {
+                    "id": 2,
+                    "kind": "scroll",
+                    "test_id": "list",
+                    "parent": 1,
+                    "x": 0.0,
+                    "y": 10.5,
+                    "width": 320.0,
+                    "height": 400.0,
+                    "scroll": true
+                },
+                {
+                    "id": 4,
+                    "kind": "text",
+                    "parent": 2,
+                    "x": 16.0,
+                    "y": 24.5,
+                    "width": 100.0,
+                    "height": 20.0,
+                    "hidden": true,
+                    "clips": true
+                }
+            ]))))),
+            Arc::new(Mutex::new(String::new())),
+            false,
+        );
+        let nodes = remote.layout_nodes().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].id, 2);
+        assert_eq!(nodes[0].kind, ViewKind::Scroll);
+        assert_eq!(nodes[0].test_id.as_deref(), Some("list"));
+        assert_eq!(nodes[0].parent, 1);
+        assert_eq!(
+            nodes[0].bounds,
+            Bounds::new(
+                Point::new(Points(0.0), Points(10.5)),
+                Size::new(Points(320.0), Points(400.0)),
+            )
+        );
+        assert!(!nodes[0].hidden);
+        assert!(!nodes[0].clips);
+        assert!(nodes[0].scroll.is_some());
+
+        assert_eq!(nodes[1].id, 4);
+        assert_eq!(nodes[1].kind, ViewKind::Text);
+        assert!(nodes[1].test_id.is_none());
+        assert_eq!(nodes[1].parent, 2);
+        assert!(nodes[1].hidden);
+        assert!(nodes[1].clips);
+        assert!(nodes[1].scroll.is_none());
+
+        let mut bad = Remote::new(
+            Box::new(StubHost(Arc::new(Mutex::new(serde_json::json!([
+                {
+                    "id": 2,
+                    "kind": "unknownKind",
+                    "parent": 1,
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 10.0,
+                    "height": 10.0
+                }
+            ]))))),
+            Arc::new(Mutex::new(String::new())),
+            false,
+        );
+        assert!(bad.layout_nodes().is_err());
+    }
+
+    #[test]
+    fn remote_driver_refuses_headless_only_native_command_queries() {
+        let mut remote = Remote::new(
+            Box::new(StubHost(Arc::new(Mutex::new(Value::Null)))),
+            Arc::default(),
+            false,
+        );
+        let read_err = remote.native_commands("id:wifi").unwrap_err();
+        assert_eq!(
+            crate::failure::code_of(&read_err),
+            Some(crate::failure::UNSUPPORTED),
+            "{read_err}"
+        );
     }
 }

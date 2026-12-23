@@ -246,6 +246,7 @@ Container widths (points): `3xs` 256, `2xs` 288, `xs` 320, `sm` 384, `md` 448, `
 | `text-left`, `text-center`, `text-right`, `text-justify` | `textAlign` |
 | `text-start`, `text-end` | `textAlign: "start"` / `"end"`: the start or end of the line in the layout direction |
 | `align-baseline`, `align-text-top`, `align-text-bottom`, `align-middle` | `verticalAlign` (views and images inside a text) |
+| `align-sub`, `align-super`, `align-[<length>]` | `verticalAlign` (a nested text's characters, or a view inside a text, off the baseline) |
 | `uppercase`, `lowercase`, `capitalize`, `normal-case` | `textTransform` |
 | `truncate` | one line, tail ellipsis, no wrapping, `overflow: hidden` (on a view: its texts do not wrap) |
 | `line-clamp-<n>`, `line-clamp-none` | `numberOfLines` (`none` shows every line) |
@@ -371,7 +372,7 @@ Shadows, rings and inset shadows combine into one `boxShadow` list, as in CSS. A
 | `backdrop-blur`, `backdrop-blur-<size>`, `backdrop-blur-[<length>]` | blurs what is behind the view |
 | `backdrop-brightness-<n>`, `backdrop-contrast-<n>`, `backdrop-grayscale`, `backdrop-hue-rotate-<deg>`, `backdrop-invert`, `backdrop-opacity-<n>`, `backdrop-saturate-<n>`, `backdrop-sepia` | backdrop filters |
 | `backdrop-filter-none` | removes them |
-| `glass`, `glass-clear`, `glass-none` | `glassEffect`: `"regular"`, `"clear"`, `"none"` (Liquid Glass on iOS 26 and macOS 26; pair with `backdrop-blur-*` for other systems) |
+| `glass`, `glass-clear`, `glass-none` | `glassEffect`: `"regular"`, `"clear"`, `"none"` (Liquid Glass on iOS 26 and macOS 26, a matching material on Android 13; pair with `backdrop-blur-*` for other systems) |
 
 > [!WARNING]
 > iOS applies only `opacity`, `brightness` up to 1 and `drop-shadow` to views; `<Image>` takes every color filter and `blur`. Android needs API 31 for `blur`, `drop-shadow` and backdrop blur. See the [Style reference](./style-reference.md#filters-and-blending).
@@ -413,6 +414,7 @@ Transitions run on the UI thread when a value changes, including when a variant 
 | Class | Sets |
 |---|---|
 | `pointer-events-none`, `pointer-events-auto` | `pointerEvents: "none"` / `"auto"`: whether the view is a target for touches and the pointer, inherited as in CSS: inside a `pointer-events-none` view, a `pointer-events-auto` one is a target again |
+| `pointer-events-box-none` | `pointerEvents: "box-none"` (NSH extension, not inherited): skips the view itself while keeping its children as targets |
 | `cursor-<name>`, `cursor-[<name>]` | `cursor`: `cursor-pointer`, `cursor-grab`, `cursor-not-allowed`, ... (every CSS cursor keyword) |
 | `select-none`, `select-text`, `select-auto` | text selection (see Typography) |
 
@@ -615,7 +617,7 @@ each(items, |item: &Item| item.id, move |item, index| {
 
 ### Placeholder and selection
 
-`placeholder:` applies to an `<Input>`'s placeholder and only takes a text color: `placeholder:text-zinc-400` (the style key `placeholderColor`). `selection:` applies to the selection of an `<Input>` or a selectable `<Text>`, and on any element to those inside it (Tailwind's `& *::selection`; the nearest element's wins), and takes its background, the highlight: `selection:bg-violet-200` (the style key `selectionColor`, which also tints an input's caret where the platform draws them in one color).
+`placeholder:` applies to an `<Input>`'s placeholder and only takes a text color: `placeholder:text-zinc-400` (the style key `placeholderColor`). `selection:` applies to the selection of an `<Input>` or a selectable `<Text>`, and on any element to those inside it (Tailwind's `& *::selection`; the nearest element's wins), and takes its background, the highlight: `selection:bg-violet-200` (the style key `selectionColor`, which also tints an input's caret where the platform draws them in one color). An opaque color is a tint, which the highlight draws at the opacity of the system's own, and a color with an alpha of its own is the highlight as written: `selection:bg-primary/20` is the theme's primary at 20% on every platform.
 
 ### Important
 
@@ -676,7 +678,7 @@ With this theme, `bg-brand-500`, `bg-brand` (the `DEFAULT` shade), `text-accent`
 | `ease` | `{ name: [x1, y1, x2, y2] }` | `ease-*` |
 
 > [!NOTE]
-> The Tailwind theme shapes only your app's classes. The app's design tokens (shadcn/ui's colors, `radius`, the fonts and the app's own) are its theme, the `"theme"` key of `nsh.json`, which Rust components draw with; see [Rust](../docs/rust.md#theme). Classes name those tokens as Tailwind names `@theme` variables (`bg-primary`, `bg-up/30`, `rounded-(--radius)`): see [Theme tokens](../docs/tailwind.md#theme-tokens).
+> The Tailwind theme shapes only your app's classes. The app's design tokens (shadcn/ui's colors, `radius`, the fonts and the app's own) are its theme, the `"theme"` key of `nsh.json`, which Rust components draw with; see [Rust](../docs/rust.md#theme). Classes name those tokens as Tailwind names `@theme` variables (`bg-primary`, `bg-up/30`, `rounded-(--radius)`), and the steps of `rounded-*` and `text-*` take its `radius-<step>`, `text-<step>` and `text-<step>--line-height`: see [Theme tokens](../docs/tailwind.md#theme-tokens).
 
 ## Related
 

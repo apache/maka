@@ -112,6 +112,8 @@ pub struct Start {
     /// Omit for an interactive shell; an explicit command runs with bounded pipes.
     pub command: Option<String>,
     pub size: Option<TerminalSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -127,6 +129,9 @@ pub struct Control {
     pub controller: Controller,
     #[schemars(range(min = 1, max = 9007199254740991u64))]
     pub sequence: u64,
+    /// Raw UTF-8 terminal input, mutually exclusive with `actions`.
+    #[serde(default)]
+    pub input: Option<String>,
     #[serde(default)]
     pub actions: Vec<InputAction>,
     pub size: Option<TerminalSize>,

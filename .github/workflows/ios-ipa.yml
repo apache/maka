@@ -31,11 +31,22 @@ on:
         default: false
   push:
     branches: [main]
-    paths:
+    paths: &ios_paths
       - "products/maka/ios-shell/**"
       - "plugins/agent/conversations/navigationTriggers.ts"
       - "plugins/agent/composer/ui/composerCompletionSyntax.ts"
+      - "products/maka/workbench/app/agentLoader.ts"
       - "products/maka/workbench/app/composerCommands.ts"
+      - "products/maka/workbench/app/history.ts"
+      - "products/maka/workbench/app/messageExportSelectionCore.ts"
+      - "products/maka/workbench/app/promptHistory.ts"
+      - "products/maka/workbench/app/promptTemplatesCore.ts"
+      - "products/maka/workbench/app/roomMessage.ts"
+      - "products/maka/workbench/app/scopedRoots.ts"
+      - "products/maka/workbench/app/skillMessageCore.ts"
+      - "products/maka/workbench/app/skillTokenText.ts"
+      - "products/maka/workbench/app/streamPacing.ts"
+      - "products/maka/workbench/app/timelineMarksCore.ts"
       - "plugins/shared/userMessagePreview.ts"
       - "platform/remote-*/**"
       - "third-party/nsh/**"
@@ -54,12 +65,17 @@ on:
       - ".cargo/config.toml"
       - "rust-toolchain.toml"
       - "package.json"
+      - "package-lock.json"
       - "scripts/ci.mjs"
       - "scripts/ci/**"
       - "scripts/rust/cargo.mjs"
       - "scripts/rust/package-ios.mjs"
+      - "scripts/rust/package-ios-live-activity.mjs"
       - "scripts/rust/package-ios.test.mjs"
+      - ".github/actions/setup-forge/action.yml"
       - ".github/workflows/ios-ipa.yml"
+  pull_request:
+    paths: *ios_paths
 
 permissions:
   contents: read
@@ -83,10 +99,12 @@ jobs:
           node-version: "26"
           package-manager-cache: false
 
-      - name: Install Rust and iOS targets
-        run: |
-          rustup update stable --no-self-update
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Install JavaScript build dependencies
+        run: npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+
+      - uses: ./.github/actions/setup-forge
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - uses: actions/cache@v6
         with:
@@ -101,6 +119,7 @@ jobs:
         run: node scripts/ci.mjs check ios
 
       - name: Build and verify IPA
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           PROFILE: ${{ inputs.profile || 'release' }}
@@ -114,6 +133,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         id: upload
+        if: github.event_name != 'pull_request'
         with:
           name: Maka-ios-arm64-${{ github.run_attempt }}
           if-no-files-found: error

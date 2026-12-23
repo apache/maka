@@ -28,6 +28,10 @@
 //!   them), read once, as the locale, with GNOME's time format over the
 //!   hour cycle (`org.gnome.desktop.interface`'s `clock-format`, where the
 //!   schema is installed), live; the time zone, below;
+//! - the accent color (`accentColor()`): the portal's
+//!   `org.freedesktop.appearance accent-color` (GNOME 47+, KDE Plasma),
+//!   the same in light and dark, live; none without a portal or before it
+//!   answers;
 //! - the font scale: `gtk-xft-dpi` over 96 dpi;
 //! - reduce motion: `gtk-enable-animations` off;
 //! - the pixel ratio: the root's surface scale (fractional scales too);
@@ -81,8 +85,9 @@ use std::{
 
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
-    AlertDialogRequest, Bounds, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
     PayloadValue, Points, ROOT_ID,
+    element::AdaptiveColor,
     geometry::{Point, Size, px},
     platform::clipboard,
 };
@@ -223,6 +228,9 @@ struct System {
     surfaces: Vec<Weak<Surface>>,
     /// The portal's answer: `None` until it gives one (or without it).
     portal_dark: Option<bool>,
+    /// The portal's `accent-color`: `None` until it gives one (or without
+    /// it), `Some(None)` when the user has none.
+    portal_accent: Option<Option<Color>>,
     /// GTK's scheme before this module set it.
     initial_dark: bool,
     screen_reader: bool,
@@ -558,8 +566,8 @@ fn toplevel_state(native: &gtk::Native) -> Option<gdk::ToplevelState> {
     Some(surface.downcast_ref::<gdk::Toplevel>()?.state())
 }
 
-/// The embedding app set its locale or text size
-/// ([`crate::AppView::set_locale`]): the system's settings are read again,
+/// The embedding app set its appearance, locale or text size
+/// ([`crate::AppView::set_appearance`], [`crate::AppView::set_locale`]): the system's settings are read again,
 /// with the host's over them.
 pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface, appearance());
@@ -569,12 +577,16 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
 /// current system state (before host overrides).
 fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {
     let mut env: Environment = surface.environment.get();
-    let system = if appearance.dark {
+    // An embedding app's appearance stands in for the system's.
+    let system = if surface.host_dark.get().unwrap_or(appearance.dark) {
         ColorScheme::Dark
     } else {
         ColorScheme::Light
     };
     env.color_scheme = surface.appearance.get().resolve(system);
+    env.accent_color = SYSTEM
+        .with(|s| s.borrow().portal_accent.flatten())
+        .map(|accent| AdaptiveColor::new(accent, accent));
     env.locale = LOCALE.with(|l| *l);
     env.locale_settings = locale_settings();
     env.font_scale = appearance.font_scale;
@@ -661,8 +673,15 @@ pub(crate) fn environment_applied(surface: &Surface) {
     }
     // GTK 4.20+ themes follow this one rather than the above. Setting it
     // makes GTK stop following the portal, which this module does itself.
+    // With no settings portal GTK starts at `unsupported`, never leaves it,
+    // and draws the light theme unless it prefers dark: writing `light` there
+    // only reloads the same theme CSS (~7 ms on the main thread before an
+    // app's first frame). `default` is still written over: GTK would follow
+    // a portal's later answer, which an app that fixes its scheme does not.
     let want = if dark { "dark" } else { "light" };
-    if interface_scheme(&settings).is_some_and(|scheme| scheme != want)
+    let light_already = !dark && !settings.is_gtk_application_prefer_dark_theme();
+    if interface_scheme(&settings)
+        .is_some_and(|scheme| scheme != want && !(light_already && scheme == "unsupported"))
         && let Some(pspec) = settings.find_property(INTERFACE_SCHEME)
         && let Some(class) = glib::EnumClass::with_type(pspec.value_type())
         && let Some(value) = class.to_value_by_nick(want)
@@ -846,7 +865,7 @@ fn parse_version(release: &str) -> (u16, u16) {
 }
 
 /// Follows the portal's `color-scheme` (0: no preference, 1: dark, 2:
-/// light).
+/// light) and `accent-color`.
 fn watch_portal() {
     gio::DBusProxy::for_bus(
         gio::BusType::Session,
@@ -866,9 +885,12 @@ fn watch_portal() {
                     && let Some((namespace, key, value)) =
                         params.get::<(String, String, glib::Variant)>()
                     && namespace == "org.freedesktop.appearance"
-                    && key == "color-scheme"
                 {
-                    portal_scheme(&value, false);
+                    match key.as_str() {
+                        "color-scheme" => portal_scheme(&value, false),
+                        "accent-color" => portal_accent(&value, false),
+                        _ => {}
+                    }
                 }
             });
             proxy.call(
@@ -884,6 +906,21 @@ fn watch_portal() {
                         }
                     }
                     Err(err) => log::debug!("settings portal: no color-scheme: {err}"),
+                },
+            );
+            proxy.call(
+                "ReadOne",
+                Some(&("org.freedesktop.appearance", "accent-color").to_variant()),
+                gio::DBusCallFlags::NONE,
+                1000,
+                gio::Cancellable::NONE,
+                |result| match result {
+                    Ok(reply) => {
+                        if let Some((value,)) = reply.get::<(glib::Variant,)>() {
+                            portal_accent(&value, true);
+                        }
+                    }
+                    Err(err) => log::debug!("settings portal: no accent-color: {err}"),
                 },
             );
             SYSTEM.with(|s| s.borrow_mut().proxies.push(proxy));
@@ -1022,6 +1059,36 @@ fn portal_scheme(value: &glib::Variant, initial: bool) {
     }
 }
 
+/// The color of a portal `accent-color` value: red, green and blue in
+/// `0.0..=1.0` (`(ddd)`, possibly boxed in a `v`); a channel out of that
+/// range means the user chose none, as the portal's documentation has it.
+fn accent_color(value: &glib::Variant) -> Option<Color> {
+    let value = if value.is_type(glib::VariantTy::VARIANT) {
+        value.as_variant().unwrap_or_else(|| value.clone())
+    } else {
+        value.clone()
+    };
+    let (r, g, b) = value.get::<(f64, f64, f64)>()?;
+    let channel = |c: f64| (0.0..=1.0).contains(&c).then(|| (c * 255.0).round() as u8);
+    Some(Color::rgba(channel(r)?, channel(g)?, channel(b)?, 255))
+}
+
+/// Takes a portal `accent-color` value. `initial` is true for the one-shot
+/// `ReadOne` reply, which never replaces what `SettingChanged` delivered.
+fn portal_accent(value: &glib::Variant, initial: bool) {
+    let accent = accent_color(value);
+    let changed = SYSTEM.with(|s| {
+        let mut s = s.borrow_mut();
+        if initial && s.portal_accent.is_some() {
+            return false;
+        }
+        s.portal_accent.replace(accent) != Some(accent)
+    });
+    if changed {
+        system_changed();
+    }
+}
+
 /// Follows AT-SPI's `ScreenReaderEnabled` (Orca and the like set it).
 fn watch_screen_reader() {
     gio::DBusProxy::for_bus(
@@ -1115,8 +1182,17 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             let base = surface.asset_base.borrow().clone();
             crate::notifications::command(c, surface, command, base.as_ref());
         }),
+        Command::MediaSession(command) => {
+            surface.control(|c| crate::media_session::command(c, surface, command));
+        }
         Command::Back => crate::navigation::default_back(surface),
-        Command::Tokens(tokens) => set_menu_tokens(tokens),
+        Command::Tokens(tokens) => {
+            set_menu_tokens(tokens);
+            surface
+                .nav
+                .borrow_mut()
+                .set_background(surface, tokens.color("background").unwrap_or_default());
+        }
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
             // not while the surface is applying this batch.
@@ -1396,6 +1472,20 @@ fn dialog_label(text: &str, class: &str, sheet: bool) -> gtk::Label {
         label.set_margin_end(12);
     }
     label
+}
+
+/// The alerts and action sheets shown over `root`, oldest first: they stay
+/// over the app's modals ([`crate::navigation`] raises them with those).
+pub(crate) fn overlays_on(root: &NshView) -> Vec<gtk::Widget> {
+    SYSTEM.with(|system| {
+        system
+            .borrow()
+            .overlays
+            .iter()
+            .filter(|o| &o.root == root)
+            .map(|o| o.widget.clone())
+            .collect()
+    })
 }
 
 /// Native dialog controls own input over this NSH subtree until dismissal.
@@ -1876,8 +1966,8 @@ fn prefer_file_url(path: &std::path::Path) -> bool {
     }
 }
 
-/// The clipboard's `text/html`: UTF-8, or UTF-16 with a byte order mark as
-/// Firefox writes it.
+/// The clipboard's `text/html`: UTF-8 (with or without a byte order mark), or
+/// UTF-16 with a byte order mark as Firefox writes it.
 async fn read_html(board: &gdk::Clipboard) -> Option<String> {
     let (stream, _) = board
         .read_future(&["text/html"], glib::Priority::DEFAULT)
@@ -1900,6 +1990,7 @@ fn decode_html(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
         _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
@@ -2141,6 +2232,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Clipboard HTML is the markup, whichever encoding the app that copied
+    /// it wrote: a byte order mark names the encoding and is not content.
+    #[test]
+    fn clipboard_html_is_decoded_without_its_byte_order_mark() {
+        let utf16le =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let utf16be =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let html = "<p>é中😀</p>";
+
+        assert_eq!(decode_html(html.as_bytes()), html);
+        assert_eq!(decode_html(b""), "");
+        assert_eq!(
+            decode_html(&[&[0xEF, 0xBB, 0xBF], html.as_bytes()].concat()),
+            html
+        );
+        assert_eq!(
+            decode_html(&[&[0xFF, 0xFE], &utf16le(html)[..]].concat()),
+            html
+        );
+        assert_eq!(
+            decode_html(&[&[0xFE, 0xFF], &utf16be(html)[..]].concat()),
+            html
+        );
+    }
+
     #[test]
     fn kernel_versions() {
         assert_eq!(parse_version("7.2.5-3-omarchy\n"), (7, 2));
@@ -2280,6 +2397,7 @@ mod tests {
             locale: Locale::parse("ja-JP"),
             font_scale: Some(1.25),
             font_weight_offset: None,
+            ui_scale: None,
         };
         let mut current = base;
         host_override.apply(&mut current);
@@ -2325,5 +2443,23 @@ mod tests {
         assert!(!apply_portal_dark(false, &mut portal_dark, true, false));
         assert!(apply_portal_dark(false, &mut portal_dark, false, false));
         assert_eq!(portal_dark, Some(false));
+    }
+
+    #[test]
+    fn a_portal_accent_is_its_color_and_out_of_range_is_none() {
+        let accent = (0.2078_f64, 0.5176_f64, 0.8941_f64).to_variant();
+        assert_eq!(accent_color(&accent), Some(Color::rgba(53, 132, 228, 255)));
+        // `ReadOne` boxes it in a variant.
+        assert_eq!(
+            accent_color(&glib::Variant::from_variant(&accent)),
+            Some(Color::rgba(53, 132, 228, 255))
+        );
+        // No accent chosen.
+        assert_eq!(
+            accent_color(&(-1.0_f64, -1.0_f64, -1.0_f64).to_variant()),
+            None
+        );
+        // Not a color.
+        assert_eq!(accent_color(&1_u32.to_variant()), None);
     }
 }

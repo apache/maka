@@ -97,6 +97,9 @@ fn check_marks(source: &str) {
         protocol: None,
         synchronized: false,
         sixel_geometry: Default::default(),
+        kitty_transport: Default::default(),
+        is_otty: false,
+        sixel_incremental: false,
     };
     let frames = Rc::new(RefCell::new(Vec::<CandidateFrame>::new()));
     let received = frames.clone();
@@ -174,7 +177,7 @@ fn check_marks(source: &str) {
                     continue;
                 }
                 let mut marks = Vec::new();
-                let mut previous = None;
+                let mut start = None;
                 for y in 0..height {
                     // Fractional zoom antialiases the stroke into its background.
                     let has_tick = (width - 24..width)
@@ -190,10 +193,10 @@ fn check_marks(source: &str) {
                         .count()
                         >= 3;
                     if has_tick {
-                        if previous != Some(y - 1) {
-                            marks.push(y as f32 + 0.5);
-                        }
-                        previous = Some(y);
+                        start.get_or_insert(y);
+                    } else if let Some(top) = start.take() {
+                        // Hover feedback can tint the whole hit target during a zoom.
+                        marks.push((top + y) as f32 / 2.0);
                     }
                 }
                 if marks.len() == 6 {

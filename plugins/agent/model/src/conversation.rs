@@ -26,10 +26,21 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Semantic retry phase plus disposable per-conversation protocol state.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Conversation {
+    remote_id: uuid::Uuid,
     state: Arc<Mutex<State>>,
     opening: Arc<AsyncMutex<()>>,
+}
+
+impl Default for Conversation {
+    fn default() -> Self {
+        Self {
+            remote_id: uuid::Uuid::new_v4(),
+            state: Arc::default(),
+            opening: Arc::default(),
+        }
+    }
 }
 #[derive(Default)]
 struct State {
@@ -57,9 +68,14 @@ impl Conversation {
     /// Restore semantic retry consumption without retaining an old session.
     pub fn with_retry_transport_phase(phase: RetryTransportPhase) -> Self {
         Self {
+            remote_id: uuid::Uuid::new_v4(),
             state: Arc::new(Mutex::new(State { bound: None, phase })),
             opening: Arc::default(),
         }
+    }
+
+    pub fn remote_id(&self) -> uuid::Uuid {
+        self.remote_id
     }
 
     pub fn retry_transport_phase(&self) -> RetryTransportPhase {

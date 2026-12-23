@@ -41,6 +41,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private boolean framed;
     private boolean prepared;
     private boolean paused, muted, repeat;
+    /** Deleted, still drawn while its page leaves ({@link #silence}): it tells the app nothing more. */
+    private boolean silenced;
     /** The `paused` prop last configured (the controller plays and pauses without it). */
     private boolean pausedProp;
     private float volume = 1, rate = 1;
@@ -125,7 +127,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         MediaPlayer p = new MediaPlayer();
         player = p;
         p.setOnPreparedListener(mp -> {
-            if (mp != player) return;
+            if (mp != player || silenced) return;
             prepared = true;
             // A paused player draws nothing until it seeks: show the first frame.
             if (paused) mp.seekTo(0);
@@ -139,7 +141,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             fit();
         });
         p.setOnCompletionListener(mp -> {
-            if (mp != player) return;
+            if (mp != player || silenced) return;
             mounter.event(id, Native.END);
             if (repeat) {
                 mp.seekTo(0);
@@ -159,7 +161,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             return false;
         });
         p.setOnErrorListener((mp, what, extra) -> {
-            if (mp == player) {
+            if (mp == player && !silenced) {
                 mounter.eventMap(id, Native.ERROR, new String[] {"message"},
                         new Object[] {"media error " + what + " (" + extra + ")"});
             }
@@ -222,9 +224,6 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     void captureFrame(String request, float seconds) {
         String req = request == null ? "" : request;
-        if (seconds >= 0f && player != null && prepared) {
-            player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
-        }
         Bitmap frame = texture.getBitmap();
         if (frame == null) {
             mounter.eventMap(id, Native.FRAME_CAPTURE, new String[] {"request", "error"},
@@ -280,7 +279,10 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         int maxPx = Math.max(getWidth(), getHeight());
         if (maxPx <= 0) return;
         String uri = posterSource;
-        Images.Image cached = mounter.images.request(uri, maxPx, 0, (image, error) -> {
+        // A cropped poster fills the view, so it decodes for the view's shape (`CoverDecode.side`).
+        boolean cover = resizeMode == 0;
+        int coverWidth = cover ? getWidth() : 0, coverHeight = cover ? getHeight() : 0;
+        Images.Image cached = mounter.images.request(uri, maxPx, coverWidth, coverHeight, 0, false, (image, error) -> {
             if (!posterVisible || !Objects.equals(uri, posterSource) || image == null) return;
             setPoster(image);
         });
@@ -398,6 +400,28 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         hasFocus = false;
         AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
         if (manager != null) manager.abandonAudioFocusRequest(focusRequest);
+    }
+
+    /**
+     * Deleted while its page still shows leaving ({@link Mounter#dropKept}): it stays drawn until it is taken down,
+     * stopped on the frame it shows and silent, as the app is done with it. One still loading stays as it is.
+     */
+    void silence() {
+        silenced = true;
+        removeCallbacks(progress);
+        paused = true;
+        muted = true;
+        repeat = false;
+        if (controller != null) {
+            controller.hide();
+            controller = null;
+        }
+        MediaPlayer p = player;
+        if (p != null && prepared) {
+            p.setVolume(0, 0);
+            if (p.isPlaying()) p.pause();
+        }
+        updateFocus();
     }
 
     void destroy() {

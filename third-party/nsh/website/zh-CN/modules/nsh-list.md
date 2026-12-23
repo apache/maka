@@ -100,6 +100,7 @@ interface ReadonlyListSource<T> {
 | `loadMoreThreshold` | `number` | `1` | 距离末端多近（以视口长度计）时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `() => void` | | 用户或滚动命令移动列表后，距离开头不超过 `loadMoreAtStartThreshold` 个视口时调用：加载第一项之前的内容。 |
 | `loadMoreAtStartThreshold` | `number` | `1` | 距离开头多近（以视口长度计）时触发 `onLoadMoreAtStart`。 |
+| `onPrefetch` | `(e: { first: number; last: number }) => void` | | 沿列表滚动方向、渲染范围之外的几行内出现新行时调用：接下来是第 `first` 到 `last` 项。 |
 | `refreshing` | `boolean` | | 显示下拉刷新的加载指示器。 |
 | `onRefresh` | `() => void` | | 启用下拉刷新；加载期间设置 `refreshing`。 |
 | `refreshIndicator` | `{ height: number }` | | 应用自己绘制下拉刷新指示器，高 `height`，取代转圈。 |
@@ -116,6 +117,8 @@ interface ViewToken<T> {
 }
 
 interface ViewabilityConfig {
+  /** 沿滚动轴，视口各边被遮挡的点数，默认 0。 */
+  viewportInset?: Partial<Edges>;
   /** 条目需覆盖视口的比例（0 到 1）才算可见。 */
   viewAreaCoverageThreshold?: number;
   /** 条目自身需可见的比例（0 到 1）。两个阈值都不设时，只要有一个像素可见就算。 */
@@ -142,10 +145,11 @@ interface ViewabilityConfig {
 | `decelerationRate` | `"normal" \| "fast" \| number` | 平台默认 | 快速滑动的减速快慢（`0.998` / `0.99`，或每毫秒保留的速度比例）。 |
 | `contentInset` | `Partial<Edges>` | | 内容四周的留白。 |
 | `scrollbarInset` | `Partial<Edges>` | | 滚动指示条与视图各边保持的距离。 |
+| `fadingEdgeLength` | `number \| { start?: number; end?: number }` | | 在还有更多内容的边缘让内容渐隐；滚动指示条不受影响。 |
 | `contentOffset` | `{ x?, y? }` | | 初始滚动位置。 |
 | `keyboardShouldPersistTaps` | `"never" \| "always" \| "handled" \| boolean` | `"never"` | 点击是否收起键盘（`"never"`：这次点击只用来收起键盘）。 |
 | `keyboardDismissMode` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动时是否收起键盘。 |
-| `scrollEventThrottle` | `number` | | `onScroll` 事件之间的最小间隔毫秒数（无论如何每帧最多一次）。 |
+| `scrollEventThrottle` | `number` | | 同一滚动阶段内两次 `onScroll` 之间的最小毫秒数。派发已监听的拖动、惯性或滚动结束事件前，先派发该视图积累的位移。 |
 | `scrollValue` | `AnimatedValue` | | 在 UI 线程上接收滚动偏移（主轴方向）的[动画值](./nsh.md#animation)，用于与滚动联动的效果。 |
 
 ### 滚动事件
@@ -153,6 +157,7 @@ interface ViewabilityConfig {
 | 事件 | 数据 | 时机 |
 |---|---|---|
 | `onScroll` | `ScrollEvent`：`{ offset, contentSize, size, zoomScale }` | 滚动过程中。 |
+| `onContentSizeChange` | `{ size }`：`{ width, height }` | 可见行完成测量后，排版内容尺寸发生变化。 |
 | `onScrollDragStart` | `{ offset }` | 开始拖动。 |
 | `onScrollDragEnd` | `{ offset }` | 手指抬起。 |
 | `onMomentumStart` | `{ offset }` | 拖动后开始惯性滑动。 |

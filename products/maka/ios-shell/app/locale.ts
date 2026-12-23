@@ -71,6 +71,25 @@ export function formatCount(count: number): string {
   return formatNumber(count, currentLocale());
 }
 
+export function formatRelativeTime(timestampMs: number): string {
+  if (!timestampMs) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 60) return tr('Now');
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return tr('{count}m', { count: diffMin });
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return tr('{count}h', { count: diffHr });
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return tr('{count}d', { count: diffDay });
+  try {
+    return new Intl.DateTimeFormat(currentLocale(), { month: 'short', day: 'numeric' }).format(
+      new Date(timestampMs),
+    );
+  } catch {
+    return '';
+  }
+}
+
 const THINKING_LEVEL_KEYS = {
   off: 'Off',
   minimal: 'Minimal',

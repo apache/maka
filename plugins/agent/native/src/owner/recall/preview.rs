@@ -26,32 +26,27 @@ use unicode_normalization::UnicodeNormalization;
 const DISPLAY_CHARACTERS: usize = 3 * 120;
 const TOOL_CHARACTERS: usize = 720;
 
-pub(super) fn tool_passages(
-    mut results: maka_assistant::recall::search::ResultSet,
+pub(super) fn tool_messages(
+    messages: &mut [maka_agent_state::recall::Message],
+    anchor: Option<(&str, usize)>,
     stop: &CancellationToken,
-) -> Result<maka_assistant::recall::search::ResultSet, String> {
-    for passage in &mut results.passages {
-        for message in &mut passage.messages {
-            check(stop)?;
-            let Some((end, _)) = message.text.char_indices().nth(TOOL_CHARACTERS) else {
-                continue;
-            };
-            if message.is_anchor && !passage.matched_terms.is_empty() {
-                message.text = excerpt_with_limit(
-                    &message.text,
-                    &passage.matched_terms,
-                    TOOL_CHARACTERS,
-                    false,
-                    stop,
-                )?
-                .0;
-            } else {
-                message.text.truncate(end);
-                message.text.push('…');
-            }
+) -> Result<(), String> {
+    for message in messages {
+        check(stop)?;
+        let Some((end, _)) = message.body.char_indices().nth(TOOL_CHARACTERS) else {
+            continue;
+        };
+        if let Some((id, at)) = anchor
+            && message.message_id == id
+        {
+            let (shown, prefix, suffix) = window(&message.body, at, TOOL_CHARACTERS, stop)?;
+            message.body = decorate(&shown, prefix, suffix, false);
+        } else {
+            message.body.truncate(end);
+            message.body.push('…');
         }
     }
-    Ok(results)
+    Ok(())
 }
 
 fn check(stop: &CancellationToken) -> Result<(), String> {
@@ -77,64 +72,39 @@ fn characters<'a>(text: &'a str, stop: &'a CancellationToken) -> impl Iterator<I
         .map(|(_, ch)| ch)
 }
 
-pub(super) fn excerpt(
+fn window(
     text: &str,
-    terms: &[String],
+    first_match_folded_byte: usize,
+    limit: usize,
     stop: &CancellationToken,
-) -> Result<(String, Vec<RecallHighlight>), String> {
-    excerpt_with_limit(text, terms, DISPLAY_CHARACTERS, true, stop)
+) -> Result<(String, bool, bool), String> {
+    check(stop)?;
+    let mut normalized = characters(text, stop).nfc().peekable();
+    let mut offset = 0;
+    let mut previous = None;
+    let mut prefix = false;
+    while let Some(&ch) = normalized.peek() {
+        let next = offset + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if next > first_match_folded_byte {
+            break;
+        }
+        prefix = previous.is_some();
+        previous = normalized.next();
+        offset = next;
+    }
+    let shown = previous
+        .into_iter()
+        .chain(&mut normalized)
+        .take(limit)
+        .collect();
+    let suffix = normalized.next().is_some();
+    check(stop)?;
+    Ok((shown, prefix, suffix))
 }
 
-fn excerpt_with_limit(
-    text: &str,
-    terms: &[String],
-    limit: usize,
-    single_line: bool,
-    stop: &CancellationToken,
-) -> Result<(String, Vec<RecallHighlight>), String> {
-    check(stop)?;
-    let text: String = characters(text, stop).nfc().collect();
-    check(stop)?;
-    let folded = text.to_lowercase();
-    check(stop)?;
-    let mut folded_terms = Vec::with_capacity(terms.len());
-    for term in terms {
-        check(stop)?;
-        let term = characters(term, stop)
-            .nfc()
-            .collect::<String>()
-            .to_lowercase();
-        if !term.is_empty() {
-            folded_terms.push(term);
-        }
-    }
-    let terms = folded_terms;
-    let mut match_start = None;
-    for term in &terms {
-        check(stop)?;
-        if let Some(at) = folded.find(term) {
-            match_start = Some(match_start.map_or(at, |first: usize| first.min(at)));
-        }
-    }
-    let mut start = 0;
-    if let Some(match_start) = match_start {
-        let mut folded_offset = 0;
-        for (index, ch) in characters(&text, stop).enumerate() {
-            let next = folded_offset + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-            if next > match_start {
-                start = index.saturating_sub(1);
-                break;
-            }
-            folded_offset = next;
-        }
-    }
-    check(stop)?;
-    let mut characters = characters(&text, stop).skip(start);
-    let shown: String = characters.by_ref().take(limit).collect();
-    let suffix = characters.next().is_some();
-    let prefix = usize::from(start > 0);
+fn decorate(shown: &str, prefix: bool, suffix: bool, single_line: bool) -> String {
     let mut excerpt = String::new();
-    if prefix != 0 {
+    if prefix {
         excerpt.push('…');
     }
     excerpt.extend(shown.chars().map(|ch| {
@@ -147,10 +117,18 @@ fn excerpt_with_limit(
     if suffix {
         excerpt.push('…');
     }
-    if !single_line {
-        check(stop)?;
-        return Ok((excerpt, Vec::new()));
-    }
+    excerpt
+}
+
+pub(super) fn excerpt(
+    text: &str,
+    first_match_folded_byte: usize,
+    terms: &[String],
+    stop: &CancellationToken,
+) -> Result<(String, Vec<RecallHighlight>), String> {
+    let (shown, prefix, suffix) = window(text, first_match_folded_byte, DISPLAY_CHARACTERS, stop)?;
+    let excerpt = decorate(&shown, prefix, suffix, true);
+    let prefix = usize::from(prefix);
 
     // Lowercasing can expand a scalar; map matches back to the displayed
     // UTF-16 boundaries instead of applying folded byte offsets to JS text.
@@ -173,7 +151,7 @@ fn excerpt_with_limit(
     let mut ranges = Vec::new();
     for term in terms {
         check(stop)?;
-        for (at, _) in folded.match_indices(&term) {
+        for (at, _) in folded.match_indices(term.as_str()) {
             let first = units.partition_point(|unit| unit.1 <= at);
             let after = units.partition_point(|unit| unit.0 < at + term.len());
             if first < after {
@@ -194,4 +172,41 @@ fn excerpt_with_limit(
     }
     check(stop)?;
     Ok((excerpt, highlights))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recall_excerpt_maps_a_folded_match_back_to_normalized_utf16() {
+        let text = "İx😀e\u{301}\t中文";
+        let (value, ranges) = excerpt(
+            text,
+            "i\u{307}x😀".len(),
+            &["é".into(), "中文".into()],
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(value, "…😀é 中文");
+        assert_eq!(
+            ranges.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+            [(3, 4), (5, 7)]
+        );
+    }
+
+    #[test]
+    fn recall_excerpt_preserves_composition_at_the_display_boundary() {
+        let text = format!("{}e\u{301}tail", "a".repeat(DISPLAY_CHARACTERS - 1));
+        let (value, ranges) = excerpt(
+            &text,
+            0,
+            &["a".into(), "é".into()],
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(value.ends_with("é…"));
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].end), (0, DISPLAY_CHARACTERS));
+    }
 }

@@ -14,7 +14,11 @@ import android.graphics.Rect;
 import android.graphics.Shader;
 import android.graphics.drawable.Animatable;
 import android.graphics.drawable.Drawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
+import java.lang.ref.WeakReference;
 
 /** An image drawn inside the view's rounded shape (always clipped). */
 @SuppressLint("ViewConstructor")
@@ -28,8 +32,18 @@ final class ImageBox extends View implements Node {
         decor.drawClipped(canvas, this, () -> super.draw(canvas));
     }
 
+    /** `pointerEvents` (`Box`'s codes): none and box-none let touches through to the views below (#6144). */
+    int pointerEvents;
+
+    /** Hovers follow pointerEvents as touches do: none and box-none pass them to the views below. */
+    @Override
+    protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
+        return pointerEvents != 1 && pointerEvents != 2 && super.dispatchHoverEvent(e);
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (pointerEvents == 1 || pointerEvents == 2) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -60,9 +74,22 @@ final class ImageBox extends View implements Node {
      */
     float positionX = 0.5f, positionY = 0.5f;
     int positionFlags = 2 | (2 << 2);
+    /** {@code imageRendering: "pixelated"}: enlarged pixels stay sharp squares (no bitmap filtering). */
+    private boolean pixelated;
+
+    /** Sets how the image's pixels are scaled. */
+    void setRendering(boolean pixelated) {
+        if (this.pixelated == pixelated) return;
+        this.pixelated = pixelated;
+        paint.setFilterBitmap(!pixelated);
+        if (previousPaint != null) previousPaint.setFilterBitmap(!pixelated);
+        invalidate();
+    }
     String uri;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;
+    /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
+    int coverWidth, coverHeight;
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
@@ -93,6 +120,8 @@ final class ImageBox extends View implements Node {
     @Override
     public void onVisibilityAggregated(boolean isVisible) {
         super.onVisibilityAggregated(isVisible);
+        hidden = !isVisible;
+        if (hidden) expireHiddenFade();
         if (mounter != null) mounter.keyframeVisibility(id, isVisible);
     }
 
@@ -124,14 +153,16 @@ final class ImageBox extends View implements Node {
     int fadeMs = -1;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
+    /** The cover box the pending placeholder load decodes for, as {@link #coverWidth}. */
+    int placeholderCoverWidth, placeholderCoverHeight;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean imageSettled;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean placeholderSettled;
-    /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
-    boolean transientSource, transientPlaceholder;
+    /** The source or the placeholder is a pixel buffer (`ImageSrc::rgba`): copied into a bitmap, not decoded. */
+    boolean pixelSource, pixelPlaceholder;
     final Images.Callback placeholderCallback;
 
     private int tint;
@@ -155,6 +186,48 @@ final class ImageBox extends View implements Node {
     }
     private long fadeStart;
     private int fading;
+    // A child attached under an invisible parent can miss the initial visibility callback.
+    // Rely on a last draw only after Android has reported this view visible.
+    private boolean hidden = true;
+    private Handler fadeExpiry;
+
+    /**
+     * A covered screen or a background window may never draw the last frame of a fade. Keep the placeholder
+     * until the normal deadline in case the screen returns sooner. Only a hidden fade holding a bitmap needs a
+     * callback, including when a download finishes after the screen was covered.
+     */
+    private void expireHiddenFade() {
+        if (previous == null || fadeExpiry != null) return;
+        long end = fadeStart + fading;
+        if (end <= SystemClock.uptimeMillis()) {
+            finishFade();
+            return;
+        }
+        // An app can choose a long fade. Its deadline must not keep a detached window alive.
+        WeakReference<ImageBox> target = new WeakReference<>(this);
+        fadeExpiry = new Handler(Looper.getMainLooper());
+        fadeExpiry.postAtTime(() -> {
+            ImageBox view = target.get();
+            if (view != null) {
+                view.fadeExpiry = null;
+                view.finishFade();
+            }
+        }, end);
+    }
+
+    private void finishFade() {
+        if (fadeExpiry != null) {
+            fadeExpiry.removeCallbacksAndMessages(null);
+            fadeExpiry = null;
+        }
+        fading = 0;
+        if (previous != null) {
+            previous.release();
+            previous = null;
+            // The shader itself holds the bitmap too.
+            previousPaint.setShader(null);
+        }
+    }
 
     /** `tintColor`: draws the image's opaque pixels in one color (0: none). */
     void setTint(int color) {
@@ -176,14 +249,13 @@ final class ImageBox extends View implements Node {
             old.setCallback(null);
         }
         Images.Image next = decoded == null ? null : decoded.retain();
-        if (previous != null) previous.release();
+        finishFade();
         previous = fadeMs > 0 && content instanceof Bitmap ? current : null;
         if (previous == null && current != null) current.release();
         current = next;
         previousWidth = contentWidth;
         previousHeight = contentHeight;
         if (previous != null) previousPaint().setShader(shader((Bitmap) previous.content));
-        else if (previousPaint != null) previousPaint.setShader(null);
         boolean vector = decoded != null && decoded.vector;
         float density = getResources().getDisplayMetrics().density;
         contentWidth = vector ? decoded.intrinsicWidth * density : 0;
@@ -196,12 +268,46 @@ final class ImageBox extends View implements Node {
             if (d instanceof Animatable) ((Animatable) d).start();
         }
         fading = image == null ? 0 : fadeMs;
-        fadeStart = android.os.SystemClock.uptimeMillis();
+        fadeStart = SystemClock.uptimeMillis();
+        if (hidden) expireHiddenFade();
         invalidate();
+    }
+
+    /**
+     * Whether it plays an animated image: an `AnimatedImageDrawable` on a hardware canvas is advanced by the
+     * RenderThread, invalidating nothing on the UI thread ({@link BackdropWatch}).
+     */
+    boolean playsAnimation() {
+        Object content = current == null ? null : current.content;
+        return content instanceof Animatable && ((Animatable) content).isRunning();
     }
 
     private static BitmapShader shader(Bitmap bitmap) {
         return new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+    }
+
+    /**
+     * The animated image asks for its next frame: out of sight ({@link Mounter#inSight}) it pauses instead, held
+     * until it comes into sight ({@link #showHeld}). HWUI draws a window frame for any view invalidated, seen or not,
+     * and a GIF scrolled away below a page kept redrawing all of it.
+     */
+    @Override
+    public void invalidateDrawable(Drawable who) {
+        if (mounter != null && current != null && who == current.content && who instanceof Animatable
+                && !mounter.inSight(this)) {
+            ((Animatable) who).stop();
+            mounter.holdImage(this);
+            return;
+        }
+        super.invalidateDrawable(who);
+    }
+
+    /** Plays the animation paused out of sight ({@link #invalidateDrawable}) again, from the frame it stopped at. */
+    void showHeld() {
+        if (current != null && current.content instanceof Animatable && isAttachedToWindow()) {
+            ((Animatable) current.content).start();
+        }
+        invalidate();
     }
 
     @Override
@@ -226,14 +332,9 @@ final class ImageBox extends View implements Node {
         if (getWidth() == 0 || getHeight() == 0) return;
         float alpha = 1;
         if (fading > 0) {
-            alpha = Math.min(1, (android.os.SystemClock.uptimeMillis() - fadeStart) / (float) fading);
+            alpha = Math.min(1, (SystemClock.uptimeMillis() - fadeStart) / (float) fading);
             if (alpha < 1) postInvalidateOnAnimation();
-            else {
-                // The fade is over: its shader would keep the old bitmap.
-                if (previous != null) previous.release();
-                previous = null;
-                if (previousPaint != null) previousPaint.setShader(null);
-            }
+            else finishFade();
         }
         if (previous != null) draw(canvas, previous.content, previousWidth, previousHeight, previousPaint(), 255);
         if (current != null) draw(canvas, current.content, contentWidth, contentHeight, paint, Math.round(alpha * 255));

@@ -19,7 +19,7 @@
 
 use crate::{PairingError, RelayEndpoint, parse_peer_id};
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 /// The canonical State Root identity used by Maka Server enrollment and directory records.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -118,6 +118,9 @@ pub struct ServerHostEntry {
     pub relay_urls: Vec<RelayEndpoint>,
     pub capabilities: Vec<String>,
     pub last_heartbeat_at_ms: Option<u64>,
+    /// Opaque identity of the current Host authorization, absent on older servers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_id: Option<String>,
     pub joined_at_ms: u64,
     pub revoked_at_ms: Option<u64>,
     pub revision: u64,
@@ -165,4 +168,6 @@ pub struct ServerDirectorySnapshot {
     pub revoked_peers: Vec<RevokedPeer>,
     pub revoked_hosts: Vec<RevokedHost>,
     pub relay_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relay_grants: BTreeMap<String, String>,
 }

@@ -147,8 +147,7 @@ impl Query for Authorize {
         self.scope.validate(c)?;
         let (session, _) = self
             .scope
-            .binding
-            .as_ref()
+            .session_binding()
             .ok_or_else(|| invalid("missing session memory binding"))?;
         let eligible: bool = c.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM session_control WHERE id=? AND coalesce(configuration->>'incognito',0)=0

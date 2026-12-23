@@ -16,6 +16,17 @@ pub(crate) struct BuildError {
     pub(crate) plain: String,
 }
 
+impl BuildError {
+    /// A build that failed before bundling (a manifest it cannot read).
+    pub(crate) fn other(err: anyhow::Error) -> Self {
+        let message = format!("{err:#}");
+        Self {
+            colored: message.clone(),
+            plain: message,
+        }
+    }
+}
+
 impl From<BundleError> for BuildError {
     fn from(err: BundleError) -> Self {
         Self {
@@ -246,6 +257,12 @@ pub(crate) fn compile(entry: &Path, release: bool) -> Result<Built, BuildError> 
     compile_with_id(entry, release, None)
 }
 
+fn asset_root_override() -> Option<PathBuf> {
+    std::env::var_os("NSH_ASSET_ROOT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// [`compile`] with a platform's ID for `appInfo()`.
 pub(crate) fn compile_with_id(
     entry: &Path,
@@ -256,7 +273,15 @@ pub(crate) fn compile_with_id(
     if let Some(id) = id {
         info.id = Some(id.to_owned());
     }
-    compile_with(entry, release, false, false, release.into(), info)
+    compile_with(
+        entry,
+        release,
+        false,
+        false,
+        release.into(),
+        info,
+        asset_root_override(),
+    )
 }
 
 /// [`compile`] in release mode for a package of `config`'s app (`split`:
@@ -276,6 +301,7 @@ pub(crate) fn compile_package(
         split,
         true.into(),
         app_info(entry, config),
+        asset_root_override(),
     )
 }
 
@@ -289,6 +315,7 @@ pub(crate) fn compile_split(entry: &Path, release: bool) -> Result<Built, BuildE
         false,
         release.into(),
         AppInfo::default(),
+        asset_root_override(),
     )
 }
 
@@ -300,7 +327,34 @@ pub(crate) fn compile_release(
     strip: nsh_js::Strip,
     config: &crate::package::AppConfig,
 ) -> Result<Built, BuildError> {
-    compile_with(entry, true, false, false, strip, app_info(entry, config))
+    compile_with(
+        entry,
+        true,
+        false,
+        false,
+        strip,
+        app_info(entry, config),
+        asset_root_override(),
+    )
+}
+
+/// What the app of `entry` uses of the native modules
+/// (`nsh_bundler::Bundle::native_use`), from a release bundle that is not
+/// compiled to bytecode: `nsh check` reads it.
+pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildError> {
+    let bundle = nsh_bundler::bundle(&BundleOptions {
+        entry: entry.to_path_buf(),
+        minify: false,
+        development: false,
+        split: false,
+        ui_sets: crate::ui_sets().to_vec(),
+        app: AppInfo::default(),
+        asset_root_from: asset_root_override(),
+        validate_output: false,
+        extension: None,
+        locales: None,
+    })?;
+    Ok(bundle.native_use)
 }
 
 /// The identity a package of `config`'s app carries (after `--id`,
@@ -324,6 +378,7 @@ fn compile_with(
     skip_bytecode: bool,
     strip: nsh_js::Strip,
     app: AppInfo,
+    asset_root_from: Option<PathBuf>,
 ) -> Result<Built, BuildError> {
     let start = Instant::now();
     let mut bundle = nsh_bundler::bundle(&BundleOptions {
@@ -333,9 +388,10 @@ fn compile_with(
         split,
         ui_sets: crate::ui_sets().to_vec(),
         app,
-        asset_root_from: None,
+        asset_root_from,
         locales: None,
         validate_output: skip_bytecode,
+        extension: None,
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.
@@ -403,11 +459,25 @@ fn compile_with(
 /// app as one script plus the modules, to compute later updates. Its
 /// `bytecode` is empty: the dev server sends the update first and compiles
 /// the script with [`hot_bytecode`] after (`nsh_dev::DevServer::publish_hot`).
+#[cfg(test)]
 pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let start = Instant::now();
     let hot = nsh_bundler::bundle_hot(entry, &crate::ui_sets())?;
     let (code, source_map) = hot.script();
-    let built = Built {
+    let built = hot_built(&hot, code, source_map, start.elapsed());
+    Ok((built, hot))
+}
+
+/// Assembles [`Built`] metadata around a [`nsh_bundler::HotBundle`] and its
+/// already-joined script (allowing callers to skip `HotBundle::script()` when
+/// an incremental rebuild produced [`nsh_bundler::HotPatch::Unchanged`]).
+pub(crate) fn hot_built(
+    hot: &nsh_bundler::HotBundle,
+    code: String,
+    source_map: Option<String>,
+    elapsed: Duration,
+) -> Built {
+    Built {
         code,
         bytecode: Vec::new(),
         source_map,
@@ -421,10 +491,9 @@ pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle
         ui_sets: imported_sets(hot.natives()),
         native_use: None,
         entry_native_use: None,
-        elapsed: start.elapsed(),
+        elapsed,
         rust_root: false,
-    };
-    Ok((built, hot))
+    }
 }
 
 /// The QuickJS bytecode of a development script ([`compile_hot`]'s `code`):
@@ -807,5 +876,55 @@ mount(() => <Text>{String(typeof load)}</Text>);
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compile_with_asset_root_ships_shared_source_assets_directly() {
+        let root = std::env::temp_dir().join(format!("nsh-asset-root-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared_assets = root.join("shared/assets");
+        let app_dir = root.join("web");
+        std::fs::create_dir_all(&shared_assets).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let shared_icon = shared_assets.join("icon.svg");
+        std::fs::write(&shared_icon, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        std::fs::write(app_dir.join("nsh.json"), r#"{ "name": "Web" }"#).unwrap();
+        let entry = app_dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { Image, mount } from "nsh";
+import icon from "../shared/assets/icon.svg";
+mount(() => <Image src={icon} />);
+"#,
+        )
+        .unwrap();
+
+        let built = super::compile_with(
+            &entry,
+            true,
+            true,
+            true,
+            true.into(),
+            nsh_bundler::AppInfo::default(),
+            Some(root.clone()),
+        )
+        .unwrap();
+        let canonical_icon = dunce::canonicalize(&shared_icon).unwrap();
+        assert!(
+            built
+                .assets
+                .iter()
+                .any(|asset| asset.path == "shared/assets/icon.svg"
+                    && asset.source == canonical_icon),
+            "expected shared asset from asset_root_from, got {:?}",
+            built.assets
+        );
+        assert!(
+            built.watch_files.contains(&canonical_icon),
+            "expected canonical source asset in watch_files, got {:?}",
+            built.watch_files
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

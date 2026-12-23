@@ -42,7 +42,10 @@ use windows::{
             ClientToScreen, GetDC, GetDeviceCaps, GetSysColor, HBITMAP, HDC, HPALETTE, HRGN,
             LOGPIXELSY, ReleaseDC, SYS_COLOR_INDEX, ScreenToClient,
         },
-        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+        System::{
+            Com::CoIncrementMTAUsage,
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+        },
         UI::{
             Controls::RichEdit::{
                 CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
@@ -85,13 +88,15 @@ unsafe impl Sync for Lib {}
 unsafe impl Send for Lib {}
 
 /// Loads `msftedit.dll` once (`None`: it is missing, which no supported
-/// Windows is).
+/// Windows is), and keeps COM up for the rest of the process: msftedit holds
+/// COM objects, such as the spell checker, for the process, so the last
+/// apartment ending must not unload their DLLs under it.
 fn lib() -> Option<&'static Lib> {
     static LIB: OnceLock<Option<Lib>> = OnceLock::new();
     LIB.get_or_init(|| {
         // SAFETY: loading a system library by name and reading its exports:
         // a function with CreateTextServices' signature and GUID data.
-        unsafe {
+        let lib = unsafe {
             let module = LoadLibraryW(w!("msftedit.dll")).ok()?;
             let create = GetProcAddress(module, windows::core::s!("CreateTextServices"))?;
             let guid = |name: windows::core::PCSTR| {
@@ -113,7 +118,16 @@ fn lib() -> Option<&'static Lib> {
                 host2: guid(windows::core::s!("IID_ITextHost2"))
                     .unwrap_or(GUID::from_u128(0x13e670f5_1a5a_11cf_abeb_00aa00b65ea1)),
             })
+        };
+        // SAFETY: a plain call; the usage is held for the process, like the
+        // library.
+        if let Err(error) = unsafe { CoIncrementMTAUsage() } {
+            log::warn!(
+                "COM may unload RichEdit's components: {:#010x}",
+                error.code().0
+            );
         }
+        lib
     })
     .as_ref()
 }
@@ -407,6 +421,9 @@ struct Host {
     visual_dirty: Cell<bool>,
     /// Cached `text_units().is_empty()`, cleared when text may have changed.
     text_empty: Cell<Option<bool>>,
+    /// Monotonic revision bumped whenever the control's text may have changed,
+    /// used by UI Automation to reuse cached UTF-16 text across range queries.
+    text_revision: Cell<u64>,
     /// Asks the field to draw again.
     invalidate: Box<dyn Fn()>,
     /// Called after a timer's message, which may have changed the
@@ -421,6 +438,14 @@ struct Host {
     /// Test-only probe set to `true` when `Host` is dropped.
     #[cfg(test)]
     drop_probe: RefCell<Option<std::rc::Rc<Cell<bool>>>>,
+}
+
+impl Host {
+    fn bump_text(&self) {
+        self.text_empty.set(None);
+        self.text_revision
+            .set(self.text_revision.get().wrapping_add(1));
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +522,7 @@ impl Editor {
             drawing: Cell::new(false),
             visual_dirty: Cell::new(true),
             text_empty: Cell::new(Some(true)),
+            text_revision: Cell::new(1),
             invalidate,
             after_timer,
             #[cfg(test)]
@@ -642,20 +668,52 @@ impl Editor {
             if (mask & !TXTBIT_CLIENTRECTCHANGE) != 0 {
                 self.host().visual_dirty.set(true);
             }
-            let prev_changed = self.host().notes.get().changed;
-            // SAFETY: a plain call; the services read the props again.
-            let _ = unsafe { self.services.OnTxPropertyBitsChange(mask, new | changes) };
             // Formatting / client-rect property updates do not edit text;
             // do not let a synchronous `EN_CHANGE` from RichEdit look like an
             // undelivered user edit blocking pending backend migration.
-            if !prev_changed {
-                let mut notes = self.host().notes.get();
-                if notes.changed {
-                    notes.changed = false;
-                    self.host().notes.set(notes);
-                }
+            self.not_an_edit(|| {
+                // SAFETY: a plain call; the services read the props again.
+                let _ = unsafe { self.services.OnTxPropertyBitsChange(mask, new | changes) };
+            });
+        }
+    }
+
+    /// Runs `f`, which changes properties or formatting but not the text.
+    /// RichEdit raises `EN_CHANGE` for a format change too, synchronously:
+    /// that note goes again unless an edit was noted before, or the field
+    /// would take it for an edit still to report (`has_notes`) after
+    /// `process` took the real ones and then set a run's face or locale.
+    fn not_an_edit(&self, f: impl FnOnce()) {
+        let prev_changed = self.host().notes.get().changed;
+        f();
+        if !prev_changed {
+            let mut notes = self.host().notes.get();
+            if notes.changed {
+                notes.changed = false;
+                self.host().notes.set(notes);
             }
         }
+    }
+
+    /// Runs `f`, which adjusts RichEdit's internal selection without being a
+    /// new user selection change: drops the synchronous `EN_SELCHANGE` it
+    /// raises unless a selection change was already noted.
+    fn not_a_selection_note(&self, f: impl FnOnce()) {
+        let prev_selection = self.host().notes.get().selection;
+        f();
+        if !prev_selection {
+            let mut notes = self.host().notes.get();
+            if notes.selection {
+                notes.selection = false;
+                self.host().notes.set(notes);
+            }
+        }
+    }
+
+    /// The selection's background and text it draws with (`TxGetSysColor`'s
+    /// `COLOR_HIGHLIGHT` and `COLOR_HIGHLIGHTTEXT`), `None` for the system's.
+    pub(crate) fn highlight(&self) -> Option<(COLORREF, COLORREF)> {
+        self.host().props.borrow().highlight
     }
 
     /// True when the control's rendered content needs re-recording.
@@ -675,7 +733,12 @@ impl Editor {
 
     /// Marks the cached emptiness unknown (e.g. after editing notifications).
     pub(crate) fn invalidate_empty(&self) {
-        self.host().text_empty.set(None);
+        self.host().bump_text();
+    }
+
+    /// Monotonic revision bumped whenever the control's text may have changed.
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.host().text_revision.get()
     }
 
     /// Whether the control currently holds no text (cached across frames).
@@ -723,19 +786,81 @@ impl Editor {
         let Ok(doc) = self.services.cast::<ITextDocument>() else {
             return;
         };
-        self.without_undo(|| {
-            // SAFETY: valid live COM interface queried from `self.services`.
-            if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
-                && let Ok(font) = unsafe { range.GetFont() }
-            {
-                let _ = unsafe { font.SetLanguageID(lcid as i32) };
-            }
+        self.not_an_edit(|| {
+            self.without_undo(|| {
+                // SAFETY: valid live COM interface queried from `self.services`.
+                if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
+                    && let Ok(font) = unsafe { range.GetFont() }
+                {
+                    let _ = unsafe { font.SetLanguageID(lcid as i32) };
+                }
+            });
+        });
+    }
+
+    /// Sets the face of the UTF-16 range `start..end` via TOM without
+    /// touching selection or the user's undo stack.
+    pub(crate) fn set_range_face(&self, start: u32, end: u32, face: &str, reset: bool) {
+        use windows::{
+            Win32::UI::Controls::RichEdit::{
+                ITextDocument, ITextRange2, tomBIG5, tomDefaultCharRep, tomGB2312, tomHangul,
+                tomShiftJIS,
+            },
+            core::{BSTR, Interface},
+        };
+        if start >= end {
+            return;
+        }
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return;
+        };
+        let name = BSTR::from(face);
+        self.not_an_edit(|| {
+            self.without_undo(|| {
+                // SAFETY: valid live COM interface queried from `self.services`.
+                let Ok(range) = (unsafe { doc.Range(start as i32, end as i32) }) else {
+                    return;
+                };
+                let Ok(font) = (unsafe { range.cast::<ITextRange2>().and_then(|r| r.GetFont2()) })
+                else {
+                    return;
+                };
+                let took = || unsafe { font.GetName() }.is_ok_and(|n| n == face);
+                if reset {
+                    // SAFETY: as above. Undo an earlier repertoire move: let
+                    // RichEdit bind the run from its text again.
+                    let _ = unsafe { font.SetCharRep(tomDefaultCharRep.0) };
+                }
+                let _ = unsafe { font.SetName(&name) };
+                if took() || reset {
+                    return;
+                }
+                // RichEdit's font binding keeps a CJK run in a face that covers
+                // the run's character repertoire (e.g. Shift JIS for a Japanese
+                // face) and ignores the new name. Move the run to a repertoire
+                // the fallback face covers, then set the name again.
+                // SAFETY: as above.
+                let original = unsafe { font.GetCharRep() }.unwrap_or(tomDefaultCharRep.0);
+                for rep in [tomGB2312, tomBIG5, tomShiftJIS, tomHangul] {
+                    // SAFETY: as above.
+                    unsafe {
+                        let _ = font.SetCharRep(rep.0);
+                        let _ = font.SetName(&name);
+                    }
+                    if took() {
+                        return;
+                    }
+                }
+                // No repertoire took the face: leave the run as it was.
+                // SAFETY: as above.
+                let _ = unsafe { font.SetCharRep(original) };
+            });
         });
     }
 
     /// Current RichEdit selection as raw UTF-16 offsets via `EM_EXGETSEL`,
     /// without reading the document text.
-    fn raw_selection(&self) -> (u32, u32) {
+    pub(crate) fn raw_selection(&self) -> (u32, u32) {
         let mut range = CHARRANGE::default();
         let mut result = LRESULT(0);
         // SAFETY: valid `CHARRANGE` out-pointer for `EM_EXGETSEL`.
@@ -798,14 +923,20 @@ impl Editor {
         (result, hr == S_OK)
     }
 
+    /// Whether RichEdit has notifications waiting to be delivered (`NOTES_LATER`).
+    pub(crate) fn has_notes(&self) -> bool {
+        !self.host().notes.get().is_empty()
+    }
+
     /// Takes the notifications since the last time.
     pub(crate) fn take_notes(&self) -> Notes {
         self.host().notes.take()
     }
 
     /// Delivers `EN_STARTCOMPOSITION` through `tx_notify`, for tests that
-    /// exercise composition transitions without an IME.
-    #[cfg(test)]
+    /// exercise composition transitions without an IME (and the test
+    /// agent's `compose`).
+    #[cfg(any(test, feature = "dev"))]
     pub(crate) fn start_composition(&self) {
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {
@@ -818,7 +949,7 @@ impl Editor {
     }
 
     /// Delivers `EN_ENDCOMPOSITION` through `tx_notify`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev"))]
     pub(crate) fn end_composition(&self) {
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {
@@ -916,7 +1047,7 @@ impl Editor {
             return false;
         }
         self.host().visual_dirty.set(true);
-        self.host().text_empty.set(None);
+        self.host().bump_text();
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated string that outlives the call.
         let ok = unsafe { self.services.TxSetText(PCWSTR(wide.as_ptr())) }.is_ok();
@@ -978,6 +1109,85 @@ impl Editor {
             0
         };
         self.try_selection(len).unwrap_or((0, 0))
+    }
+
+    /// Selects the whole document text without rich text's implicit trailing
+    /// paragraph mark.
+    pub(crate) fn select_all(&self) {
+        let len = if self.host().props.borrow().bits & TXTBIT_RICHTEXT != 0 {
+            self.text_units().len().min(i32::MAX as usize) as u32
+        } else {
+            // Plain text has no trailing paragraph mark; `EM_EXSETSEL(0, -1)`
+            // selects the entire buffer.
+            let mut range = CHARRANGE {
+                cpMin: 0,
+                cpMax: -1,
+            };
+            let _ = self.send(EM_EXSETSEL, 0, &mut range as *mut _ as isize);
+            return;
+        };
+        let _ = self.try_set_selection(0, len);
+    }
+
+    /// Keeps RichEdit's internal selection within the document's UTF-16 text
+    /// (`0..=len`), leaving out rich text's implicit trailing paragraph mark
+    /// (`\r` at offset `len`). Returns `true` when the selection was clamped.
+    ///
+    /// Without clamping, selecting all, double-clicking, dragging, or extending
+    /// with Shift past the end leaves RichEdit selecting `(0, 1)` on an empty
+    /// field (or `(start, len + 1)` on a non-empty field), which paints a
+    /// phantom selection highlight (over an empty field's placeholder) and
+    /// hides the caret.
+    pub(crate) fn clamp_selection(&self) -> bool {
+        if self.host().props.borrow().bits & TXTBIT_RICHTEXT == 0 {
+            return false;
+        }
+        let (raw_start, raw_end) = self.raw_selection();
+        if raw_end == 0 {
+            return false;
+        }
+        let Some(units) = self.try_text_units() else {
+            return false;
+        };
+        let len = units.len().min(i32::MAX as usize) as u32;
+        let start = raw_start.min(len);
+        let end = raw_end.min(len);
+        if start == raw_start && end == raw_end {
+            return false;
+        }
+        self.not_a_selection_note(|| {
+            if !self.set_selection_preserving_active_end(start, end) {
+                let _ = self.try_set_selection(start, end);
+            }
+        });
+        true
+    }
+
+    /// Sets the selection to `start..end` via TOM while keeping a backward
+    /// selection's active start (`tomSelStartActive`) intact.
+    fn set_selection_preserving_active_end(&self, start: u32, end: u32) -> bool {
+        use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomSelStartActive};
+        if start == end {
+            return self.try_set_selection(start, end);
+        }
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return false;
+        };
+        // SAFETY: valid live COM interface queried from `self.services`.
+        let Ok(sel) = (unsafe { doc.GetSelection() }) else {
+            return false;
+        };
+        // SAFETY: valid live `ITextSelection` returned by `GetSelection`.
+        let start_active =
+            unsafe { sel.GetFlags() }.is_ok_and(|flags| (flags & tomSelStartActive.0) != 0);
+        let (anchor, active) = if start_active {
+            (end as i32, start as i32)
+        } else {
+            (start as i32, end as i32)
+        };
+        // SAFETY: valid live `ITextSelection`; `SetRange(cpanchor, cpactive)`
+        // keeps the active end on the same side as before.
+        unsafe { sel.SetRange(anchor, active) }.is_ok()
     }
 
     /// The vertical scroll: minimum, maximum, position and page (pixels).
@@ -1846,7 +2056,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         EN_CHANGE => {
             notes.changed = true;
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
         }
         EN_SELCHANGE => {
             notes.selection = true;
@@ -1854,7 +2064,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         }
         EN_STARTCOMPOSITION => {
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
             let services = host.services.get();
             if !services.is_null() {
                 host.en_composing.set(true);
@@ -1881,7 +2091,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         EN_ENDCOMPOSITION => {
             host.en_composing.set(false);
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
             if let Some(start) = host.active_comp_start.take() {
                 let services = host.services.get();
                 if !services.is_null() {
@@ -2094,6 +2304,46 @@ mod tests {
     fn type_in(e: &Editor, text: &str) {
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         e.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+    }
+
+    /// COM stays up once an editor's thread has ended: a thread that never
+    /// initialized it is in the process's multithreaded apartment. It runs in
+    /// a process of its own, where no other test's thread holds COM up.
+    #[test]
+    fn com_outlives_the_threads_that_made_editors() {
+        const ALONE: &str = "NSH_COM_LIFETIME_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let alone = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "richedit::tests::com_outlives_the_threads_that_made_editors",
+                ])
+                .env(ALONE, "1")
+                .output()
+                .expect("the test's own process");
+            let report = String::from_utf8_lossy(&alone.stdout);
+            assert!(
+                alone.status.success() && report.contains(" 1 passed;"),
+                "alone: {}\n{report}",
+                alone.status
+            );
+            return;
+        }
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, APTTYPEQUALIFIER_IMPLICIT_MTA,
+            CoGetApartmentType,
+        };
+        std::thread::spawn(|| drop(editor()))
+            .join()
+            .expect("editor thread");
+        let apartment = std::thread::spawn(|| {
+            let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+            // SAFETY: both outputs are writable.
+            unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.map(|()| (kind, qualifier))
+        })
+        .join()
+        .expect("probe thread");
+        assert_eq!(apartment, Ok((APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA)));
     }
 
     /// Where the ink of "MMMM" lands (pixels: left, top, right, bottom),
@@ -2526,5 +2776,93 @@ mod tests {
             host_dropped.get(),
             "Host must be released immediately once timer_proc drops HostRef"
         );
+    }
+
+    #[test]
+    fn clamp_selection_excludes_trailing_paragraph_mark_and_preserves_direction() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_SETTEXTMODE, ITextDocument, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
+            TXTBIT_D2DDWRITE, TXTBIT_MULTILINE, tomSelStartActive,
+        };
+        const EM_SETSEL: u32 = 0x00B1;
+
+        for bits in [
+            TXTBIT_RICHTEXT | TXTBIT_D2DDWRITE,
+            TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_D2DDWRITE,
+        ] {
+            let e = Editor::new(
+                HWND::default(),
+                Props {
+                    client: RECT {
+                        right: 400,
+                        bottom: 120,
+                        ..Default::default()
+                    },
+                    bits,
+                    ..Default::default()
+                },
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .expect("RichEdit");
+            let mode = (TM_RICHTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0) as usize;
+            e.send(EM_SETTEXTMODE, mode, 0);
+            e.take_notes();
+
+            // Empty document: `EM_SETSEL(0, -1)` selects the implicit trailing `\r` `(0, 1)`.
+            e.send(EM_SETSEL, 0, -1);
+            assert_eq!(e.raw_selection(), (0, 1));
+            e.take_notes();
+            assert!(e.clamp_selection());
+            assert_eq!(e.raw_selection(), (0, 0));
+            assert!(
+                !e.has_notes(),
+                "clamping must not leave a pending selection note"
+            );
+            assert!(!e.clamp_selection(), "second clamp must be a no-op");
+
+            // `select_all` on empty keeps raw selection at `(0, 0)`.
+            e.select_all();
+            assert_eq!(e.raw_selection(), (0, 0));
+
+            // Non-empty document: clamping removes only the trailing `\r`.
+            e.set_text("hello");
+            e.send(EM_SETSEL, 0, -1);
+            assert_eq!(e.raw_selection(), (0, 6));
+            e.take_notes();
+            assert!(e.clamp_selection());
+            assert_eq!(e.raw_selection(), (0, 5));
+            assert!(!e.has_notes());
+
+            // Backward selection extending into the trailing `\r` keeps `tomSelStartActive`.
+            let doc = e.services.cast::<ITextDocument>().expect("ITextDocument");
+            // SAFETY: valid live COM interface queried from `e.services`.
+            let sel = unsafe { doc.GetSelection() }.expect("ITextSelection");
+            // SAFETY: `SetRange(cpanchor = 6, cpactive = 2)` makes the start active.
+            unsafe { sel.SetRange(6, 2) }.expect("SetRange");
+            assert_eq!(e.raw_selection(), (2, 6));
+            // SAFETY: valid live `ITextSelection`.
+            assert_ne!(
+                unsafe { sel.GetFlags() }.expect("flags") & tomSelStartActive.0,
+                0
+            );
+            e.take_notes();
+            assert!(e.clamp_selection());
+            assert_eq!(e.raw_selection(), (2, 5));
+            assert!(!e.has_notes());
+            // SAFETY: valid live `ITextSelection`.
+            assert_ne!(
+                unsafe { sel.GetFlags() }.expect("flags after clamp") & tomSelStartActive.0,
+                0,
+                "clamping must preserve a backward selection's active start"
+            );
+
+            // Real trailing newline in multiline text stays selectable; only the implicit EOP is excluded.
+            if bits & TXTBIT_MULTILINE != 0 {
+                e.set_text("a\r");
+                e.select_all();
+                assert_eq!(e.raw_selection(), (0, 2));
+            }
+        }
     }
 }

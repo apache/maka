@@ -514,13 +514,6 @@ pub(crate) fn clear() {
     }
 }
 
-pub(crate) fn has_selection(surface: &Surface) -> bool {
-    CURRENT.with_borrow(|c| {
-        c.as_ref()
-            .is_some_and(|c| c.surface == surface.key() && c.area.attached() && !c.model.is_empty())
-    })
-}
-
 pub(crate) fn clear_surface(surface: &Surface) {
     if let Some(current) = take(surface.key(), None) {
         end(current);
@@ -568,6 +561,10 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
         end(current);
         return;
     }
+    if current.model.is_empty() && !current.dragging && current.down.is_none() {
+        put(current);
+        return;
+    }
     let texts = Texts::of(&current.area);
     current.model.texts_changed(&texts);
     current.apply(&texts);
@@ -576,19 +573,20 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
 
 /// A press anywhere in the window at `(x, y)` (root coordinates), before
 /// the views get it: ends the area's selection when the press is outside
-/// it.
+/// it, in another window, or on a modal above it.
 pub(crate) fn window_pressed(surface: &Surface, x: f32, y: f32) {
     let Some(current) = take(surface.key(), None) else {
         return;
     };
-    let inside = current
-        .area
-        .to_root()
-        .and_then(|m| m.unproject(x, y))
-        .is_some_and(|(lx, ly)| {
-            let s = current.area.state();
-            lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
-        });
+    let inside = crate::navigation::in_input_scope(surface, &current.area)
+        && current
+            .area
+            .to_root()
+            .and_then(|m| m.unproject(x, y))
+            .is_some_and(|(lx, ly)| {
+                let s = current.area.state();
+                lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
+            });
     if inside {
         put(current);
     } else {
@@ -661,7 +659,9 @@ pub(crate) fn pointer(
             // select at once.
             current.dragging = clicks > 1 || extend;
             let texts = Texts::of(area);
-            if current.model.press(&texts, at, clicks, extend) {
+            // Content may have changed while the selection was empty and idle.
+            let changed = current.model.texts_changed(&texts);
+            if current.model.press(&texts, at, clicks, extend) || changed {
                 current.apply(&texts);
             }
             let handled = !current.over_press;
@@ -676,6 +676,7 @@ pub(crate) fn pointer(
                 put(current);
                 return false;
             };
+            let mut started_drag = false;
             if !current.dragging {
                 let slop = if current.over_press {
                     SELECT_SLOP_PRESS
@@ -687,16 +688,22 @@ pub(crate) fn pointer(
                     return false;
                 }
                 current.dragging = true;
+                started_drag = true;
             }
             let texts = Texts::of(area);
-            if current.model.drag(&texts, at) {
+            let changed = started_drag && current.model.texts_changed(&texts);
+            if current.model.drag(&texts, at) || changed {
                 current.apply(&texts);
             }
             current.last = area.to_root().and_then(|m| m.map(event.x, event.y));
+            let focus = current
+                .model
+                .focus()
+                .and_then(|f| texts.views.get(f.text).cloned());
             let past = current
                 .last
-                .zip(scroll_view_of(area))
-                .is_some_and(|((x, y), view)| past_edges(&view, x, y) != (0.0, 0.0));
+                .and_then(|(x, y)| past_edge(area, focus, x, y))
+                .is_some();
             if past && !current.autoscrolling {
                 current.autoscrolling = true;
                 schedule(Rc::downgrade(surface));
@@ -719,12 +726,26 @@ pub(crate) fn pointer(
 
 // --- Autoscroll ---------------------------------------------------------------------
 
-/// The nearest scroll view around `area`.
-fn scroll_view_of(area: &NshView) -> Option<NshView> {
-    let mut at = area.parent_view();
+/// The innermost scroll view around the selection's focus that can still
+/// move toward where the pointer at `(x, y)` (root coordinates) is near or
+/// past its edge, and its step per tick ([`autoscroll_step`]): one inside
+/// `area` (a wide table's horizontal scroll), then those around it. Without
+/// a focus, from `area` out.
+fn past_edge(
+    area: &NshView,
+    focus: Option<NshView>,
+    x: f32,
+    y: f32,
+) -> Option<(NshView, f32, f32)> {
+    let mut at = Some(focus.unwrap_or_else(|| area.clone()));
     while let Some(v) = at {
-        if v.state().scroll.is_some() {
-            return Some(v);
+        let horizontal = v.state().scroll.as_ref().map(|s| s.horizontal);
+        if let Some(horizontal) = horizontal {
+            let (px, py) = past_edges(&v, x, y);
+            let (dx, dy) = if horizontal { (px, 0.0) } else { (0.0, py) };
+            if (dx, dy) != (0.0, 0.0) && crate::scroll::can_scroll(&v, dx, dy) {
+                return Some((v, dx, dy));
+            }
         }
         at = v.parent_view();
     }
@@ -748,30 +769,14 @@ fn past_edges(view: &NshView, x: f32, y: f32) -> (f32, f32) {
     )
 }
 
-/// Scrolls `view` toward the mouse at `(x, y)` (root coordinates) when it
-/// is past an edge along the view's axis, by how far; false when it is
-/// not or the view cannot move that way.
-fn autoscroll_by(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) -> bool {
-    let Some(horizontal) = view.state().scroll.as_ref().map(|s| s.horizontal) else {
-        return false;
-    };
-    let (px, py) = past_edges(view, x, y);
-    let (dx, dy) = if horizontal { (px, 0.0) } else { (0.0, py) };
-    if (dx, dy) == (0.0, 0.0) || !crate::scroll::can_scroll(view, dx, dy) {
-        return false;
-    }
-    // A mouse wheel's scroll: clamped, settles when it stops.
-    crate::scroll::wheel(surface, view, dx, dy);
-    true
-}
-
 fn schedule(surface: Weak<Surface>) {
     crate::input::after_ms(AUTOSCROLL_TICK, move || autoscroll(surface));
 }
 
-/// One autoscroll tick: while the mouse is held past an edge of the scroll
-/// view around the area, it scrolls and the selection follows the mouse
-/// over the content that moved in; it stops on the release or back inside.
+/// One autoscroll tick: while the mouse is held past an edge of a scroll
+/// view around the selection's focus or area, it scrolls and the selection
+/// follows the mouse over the content that moved in; it stops on release or
+/// back inside.
 fn autoscroll(surface: Weak<Surface>) {
     let Some(strong) = surface.upgrade() else {
         return;
@@ -786,7 +791,15 @@ fn autoscroll(surface: Weak<Surface>) {
         return;
     };
     let area = current.area.clone();
-    let scrolled = scroll_view_of(&area).is_some_and(|view| autoscroll_by(&strong, &view, x, y));
+    let focus = current
+        .model
+        .focus()
+        .and_then(|f| Texts::of(&area).views.get(f.text).cloned());
+    let scrolled = past_edge(&area, focus, x, y).is_some_and(|(view, dx, dy)| {
+        // A mouse wheel's scroll: clamped, settles when it stops.
+        crate::scroll::wheel(&strong, &view, dx, dy);
+        true
+    });
     if !scrolled {
         current.autoscrolling = false;
         put(current);
@@ -815,7 +828,11 @@ fn copy(surface: u64, area: Option<&NshView>) {
     put(current);
     // A selection of hidden characters only copies nothing.
     if let Some((text, html)) = copied.filter(|(t, _)| !t.is_empty()) {
-        crate::system::set_clipboard_item(&text, html.as_deref());
+        crate::system::set_clipboard_item(
+            Surface::by_key(surface).map_or_else(Default::default, |s| s.hwnd()),
+            &text,
+            html.as_deref(),
+        );
     }
 }
 
@@ -915,6 +932,19 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     crate::chrome::popup_actions(surface, items);
 }
 
+/// True when the current area of `surface`'s active window and modal scope
+/// has a selection, which [`key`] copies. Only looks: nothing is taken out
+/// or reported.
+pub(crate) fn has_selection(surface: &Surface) -> bool {
+    CURRENT.with_borrow(|c| {
+        c.as_ref().is_some_and(|c| {
+            c.surface == surface.key()
+                && !c.model.is_empty()
+                && crate::navigation::in_input_scope(surface, &c.area)
+        })
+    })
+}
+
 /// Keys for the current area's selection (Ctrl+C / Ctrl+Insert, Ctrl+A,
 /// Escape); true when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
@@ -926,22 +956,35 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         return false;
     }
     let key = surface.key();
-    let Some(current) = take(key, None) else {
+    let Some((area, empty)) = CURRENT.with_borrow(|c| {
+        c.as_ref()
+            .filter(|c| c.surface == key)
+            .map(|c| (c.area.clone(), c.model.is_empty()))
+    }) else {
         return false;
     };
-    let area = current.area.clone();
-    let (attached, empty) = (area.attached(), current.model.is_empty());
-    put(current);
-    if !attached {
+    if !crate::navigation::in_input_scope(surface, &area) {
         return false;
     }
-    let ctrl = event.modifiers.ctrl && !event.modifiers.alt;
+    let ctrl = event.modifiers.ctrl
+        && !event.modifiers.alt
+        && !event.modifiers.shift
+        && !event.modifiers.meta;
+    // Unmatched Ctrl+Shift+C is routed here by keymap::key for terminal-style copy.
+    let copy_c = event.modifiers.ctrl && !event.modifiers.alt && !event.modifiers.meta;
+    let plain = !event.modifiers.ctrl
+        && !event.modifiers.alt
+        && !event.modifiers.shift
+        && !event.modifiers.meta;
     match event.vk {
-        VK_C | VK_INSERT if ctrl && !empty => {
+        VK_C if copy_c && !empty => {
+            copy(key, Some(&area));
+        }
+        VK_INSERT if ctrl && !empty => {
             copy(key, Some(&area));
         }
         VK_A if ctrl => select_all(key, &area),
-        VK_ESCAPE if !empty => {
+        VK_ESCAPE if plain && !empty => {
             if let Some(mut current) = take(key, Some(&area)) {
                 if current.model.clear() {
                     current.apply(&Texts::of(&area));
@@ -1013,5 +1056,501 @@ mod tests {
         })
         .join()
         .expect("isolated selectable_view teardown thread panicked");
+    }
+
+    #[test]
+    fn area_selection_keys_and_presses_stay_scoped_to_window_and_modal() {
+        std::thread::spawn(|| {
+            use nsh_core::{ModalAnimation, ModalConfig, TextLayout, ViewKind};
+
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+            let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+            let win7 = crate::app_window::root_view(surface, 7).unwrap();
+
+            let area = NshView::new(70, ViewKind::View);
+            area.state_mut().props.selectable_view = true;
+            area.state_mut().frame = rect(10.0, 10.0, 120.0, 40.0);
+            area.insert_before(&win7, None);
+
+            let text = NshView::new(71, ViewKind::Text);
+            text.state_mut().frame = rect(0.0, 0.0, 100.0, 20.0);
+            text.insert_before(&area, None);
+            let content = Arc::new(AttributedText {
+                text: "Selected area text".into(),
+                ..Default::default()
+            });
+            crate::text::set(
+                &text,
+                &content,
+                &TextLayout(Arc::new(())),
+                rect(0.0, 0.0, 100.0, 20.0),
+            );
+
+            let key_down = |vk: u16, ctrl: bool| KeyEvent {
+                vk,
+                down: true,
+                repeat: false,
+                modifiers: crate::input::Modifiers {
+                    ctrl,
+                    ..Default::default()
+                },
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+                time: None,
+            };
+            let range = || text.state().text.as_ref().unwrap().area_range.get();
+            let full_len = content.text.encode_utf16().count() as u32;
+
+            // 1. Even with an empty current area (e.g. after clicking in window 7),
+            //    Ctrl+A in window 8 must not select window 7's area.
+            CURRENT.set(Some(Current::new(surface.key(), area.clone())));
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                assert!(!has_selection(surface));
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert_eq!(range(), None);
+            }
+
+            // 2. With an active selection in window 7, keys in window 8 must not act on it.
+            select_all(surface.key(), &area);
+            assert_eq!(range(), Some((0, full_len)));
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                assert!(!has_selection(surface));
+                assert!(!key(surface, &key_down(0x1B, false))); // Escape
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert!(!key(surface, &key_down(0x43, true))); // Ctrl+C
+                assert_eq!(range(), Some((0, full_len)));
+            }
+
+            // 3. Keys inside a modal over window 7 must not act on the area behind it,
+            //    and clicking the modal at overlapping coordinates clears the obscured area.
+            let modal = NshView::new(72, ViewKind::Modal);
+            modal.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+            crate::navigation::modal_config(
+                surface,
+                &modal,
+                &ModalConfig {
+                    window: 7,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            crate::navigation::present(surface, &modal);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(!has_selection(surface));
+                assert!(!key(surface, &key_down(0x1B, false))); // Escape
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert!(!key(surface, &key_down(0x43, true))); // Ctrl+C
+                assert_eq!(range(), Some((0, full_len)));
+
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), None);
+                assert!(CURRENT.with_borrow(|c| c.is_none()));
+
+                // A selectable area inside the modal itself still works normally.
+                let modal_area = NshView::new(73, ViewKind::View);
+                modal_area.state_mut().props.selectable_view = true;
+                modal_area.state_mut().frame = rect(10.0, 10.0, 120.0, 40.0);
+                modal_area.insert_before(&modal, None);
+                let modal_text = NshView::new(74, ViewKind::Text);
+                modal_text.state_mut().frame = rect(0.0, 0.0, 100.0, 20.0);
+                modal_text.insert_before(&modal_area, None);
+                crate::text::set(
+                    &modal_text,
+                    &content,
+                    &TextLayout(Arc::new(())),
+                    rect(0.0, 0.0, 100.0, 20.0),
+                );
+                select_all(surface.key(), &modal_area);
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(
+                    modal_text.state().text.as_ref().unwrap().area_range.get(),
+                    Some((0, full_len))
+                );
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(
+                    modal_text.state().text.as_ref().unwrap().area_range.get(),
+                    None
+                );
+            }
+            crate::navigation::dismiss(surface, &modal);
+
+            // 4. Back in window 7 with no modal: inside press keeps it, overlapping press in window 8 ends it.
+            select_all(surface.key(), &area);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), Some((0, full_len)));
+            }
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), None);
+                assert!(CURRENT.with_borrow(|c| c.is_none()));
+            }
+
+            // 5. In window 7, modified shortcuts pass through while plain Escape / Ctrl+A work.
+            select_all(surface.key(), &area);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                let with_mods = |vk: u16, modifiers: crate::input::Modifiers| KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers,
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                };
+                let ctrl_shift = crate::input::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                };
+                let ctrl_alt = crate::input::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                };
+                let ctrl_meta = crate::input::Modifiers {
+                    ctrl: true,
+                    meta: true,
+                    ..Default::default()
+                };
+                let shift_only = crate::input::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+                assert!(!key(surface, &with_mods(0x41, ctrl_shift))); // Ctrl+Shift+A
+                assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
+                assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
+                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C (AltGr)
+                assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
+                assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
+                assert_eq!(range(), Some((0, full_len)));
+                // Unmatched Ctrl+Shift+C still copies the active selection (keymap.rs contract).
+                assert!(key(surface, &with_mods(0x43, ctrl_shift)));
+
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+                assert!(!key(surface, &with_mods(0x41, ctrl_shift))); // Ctrl+Shift+A when empty
+                assert_eq!(range(), None);
+                assert!(key(surface, &key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+            }
+
+            drop(app);
+        })
+        .join()
+        .expect("isolated selectable_view scoping thread panicked");
+    }
+
+    #[test]
+    fn past_edge_prefers_nested_horizontal_scroll_then_falls_back_to_outer_vertical() {
+        use nsh_core::ViewKind;
+
+        let surface = Surface::new(Default::default());
+        let outer = NshView::new(301, ViewKind::Scroll);
+        outer.state_mut().frame = rect(0.0, 0.0, 400.0, 200.0);
+        outer.insert_before(&surface.root, None);
+        crate::scroll::config(&surface, &outer, false, false, false, false);
+        crate::scroll::content(
+            &surface,
+            &outer,
+            nsh_core::geometry::size(Points(400.0), Points(800.0)),
+        );
+
+        let area = NshView::new(302, ViewKind::View);
+        area.state_mut().props.selectable_view = true;
+        area.state_mut().frame = rect(0.0, 0.0, 400.0, 600.0);
+        area.insert_before(&outer, None);
+
+        let table_scroll = NshView::new(303, ViewKind::Scroll);
+        table_scroll.state_mut().frame = rect(0.0, 20.0, 200.0, 100.0);
+        table_scroll.insert_before(&area, None);
+        crate::scroll::config(&surface, &table_scroll, true, false, false, false);
+        crate::scroll::content(
+            &surface,
+            &table_scroll,
+            nsh_core::geometry::size(Points(600.0), Points(100.0)),
+        );
+
+        let cell_text = NshView::new(304, ViewKind::Text);
+        cell_text.state_mut().frame = rect(0.0, 0.0, 500.0, 20.0);
+        cell_text.insert_before(&table_scroll, None);
+
+        // Pointer past right edge of inner horizontal scroll picks the inner table scroll.
+        let (target, dx, dy) = past_edge(&area, Some(cell_text.clone()), 220.0, 50.0)
+            .expect("inner horizontal scroll should autoscroll");
+        assert_eq!(target.id(), table_scroll.id());
+        assert!(dx > 0.0 && dy == 0.0);
+
+        // Pointer past bottom edge of outer vertical scroll (inner is horizontal-only) falls
+        // through to the outer vertical scroll.
+        let (target, dx, dy) = past_edge(&area, Some(cell_text.clone()), 100.0, 210.0)
+            .expect("outer vertical scroll should autoscroll");
+        assert_eq!(target.id(), outer.id());
+        assert!(dx == 0.0 && dy > 0.0);
+
+        // Once the inner horizontal scroll reaches its right limit, it stops claiming autoscroll.
+        crate::scroll::scroll_by(&surface, &table_scroll, 400.0, 0.0);
+        assert!(past_edge(&area, Some(cell_text), 220.0, 50.0).is_none());
+
+        // Without a focus view, past_edge still walks from `area` outward to `outer`.
+        let (target, dx, dy) =
+            past_edge(&area, None, 100.0, 210.0).expect("area fallback should find outer scroll");
+        assert_eq!(target.id(), outer.id());
+        assert!(dx == 0.0 && dy > 0.0);
+    }
+
+    #[test]
+    fn end_batch_skips_recollection_when_selection_empty_and_not_dragging() {
+        std::thread::spawn(|| {
+            use nsh_core::{TextLayout, ViewKind};
+
+            let surface = Surface::new(Default::default());
+            let area = NshView::new(401, ViewKind::View);
+            area.state_mut().props.selectable_view = true;
+            area.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+            area.insert_before(&surface.root, None);
+
+            let text = NshView::new(402, ViewKind::Text);
+            text.state_mut().frame = rect(0.0, 0.0, 100.0, 20.0);
+            text.insert_before(&area, None);
+            let content = Arc::new(AttributedText {
+                text: "Streaming reply".into(),
+                ..Default::default()
+            });
+            crate::text::set(
+                &text,
+                &content,
+                &TextLayout(Arc::new(())),
+                rect(0.0, 0.0, 100.0, 20.0),
+            );
+
+            // A single click places a collapsed anchor (is_empty == true, focus == Some, dragging == false).
+            let mut current = Current::new(surface.key(), area.clone());
+            let texts = Texts::of(&area);
+            current
+                .model
+                .press(&texts, point(Points(10.0), Points(10.0)), 1, false);
+            assert!(current.model.is_empty());
+            assert!(current.model.focus().is_some());
+            assert!(!current.dragging);
+            CURRENT.set(Some(current));
+
+            // Remove the anchored text: when empty and not dragging, end_batch skips
+            // Texts::of + texts_changed so focus stays intact (non-vacuous proof of early return).
+            area.unparent_children(&[text]);
+            tree_changed();
+            end_batch(&surface);
+            assert!(!DIRTY.get());
+            assert!(CURRENT.with_borrow(|c| {
+                c.as_ref()
+                    .is_some_and(|cur| cur.area == area && cur.model.focus().is_some())
+            }));
+
+            // While dragging, end_batch MUST still recollect and clear the missing anchored text.
+            CURRENT.with_borrow_mut(|c| c.as_mut().unwrap().dragging = true);
+            tree_changed();
+            end_batch(&surface);
+            assert!(CURRENT.with_borrow(|c| {
+                c.as_ref()
+                    .is_some_and(|cur| cur.area == area && cur.model.focus().is_none())
+            }));
+
+            // Detaching the area still clears it even when empty and not dragging.
+            CURRENT.with_borrow_mut(|c| c.as_mut().unwrap().dragging = false);
+            surface.root.unparent_children(&[area]);
+            tree_changed();
+            end_batch(&surface);
+            assert!(CURRENT.with_borrow(|c| c.is_none()));
+
+            // Reconcile stale collapsed anchor on Shift+Click (insert & delete) and pre-slop drag.
+            use nsh_core::{ResolvedTextStyle, TextEngine, TextSpan};
+            let engine = crate::text::DWriteTextEngine::new(Arc::from("Segoe UI"));
+            let make_text = |id: u32, y: f32, s: &str| {
+                let view = NshView::new(id, ViewKind::Text);
+                let content = Arc::new(AttributedText {
+                    text: s.into(),
+                    spans: vec![TextSpan {
+                        start: 0,
+                        end: s.encode_utf16().count() as u32,
+                        style: ResolvedTextStyle {
+                            font_size: Points(15.0),
+                            ..Default::default()
+                        },
+                    }],
+                    ..Default::default()
+                });
+                let prepared = engine.prepare(&content);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                view.state_mut().frame =
+                    rect(0.0, y, size.width.0.max(120.0), size.height.0.max(20.0));
+                crate::text::set(
+                    &view,
+                    &content,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                view
+            };
+            let ptr = |kind: PointerKind, x: f32, y: f32, shift: bool| ItemPointer {
+                kind,
+                x,
+                y,
+                clicks: 1,
+                modifiers: crate::input::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                button: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+            };
+
+            let area2 = NshView::new(410, ViewKind::View);
+            area2.state_mut().props.selectable_view = true;
+            area2.state_mut().frame = rect(0.0, 0.0, 300.0, 200.0);
+            area2.insert_before(&surface.root, None);
+
+            let text_b = make_text(412, 40.0, "Bravo second line");
+            let text_c = make_text(413, 80.0, "Charlie third line");
+            text_b.insert_before(&area2, None);
+            text_c.insert_before(&area2, None);
+
+            // 1. Click on B (anchor at index 0) -> release -> insert A before B + end_batch
+            //    (skipped while idle) -> Shift+Click near end of B must reconcile anchor to B
+            //    and select only within B, never pulling in A.
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Down, 4.0, 48.0, false),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Up, 4.0, 48.0, false),
+            );
+            let text_a = make_text(411, 0.0, "Alpha inserted before");
+            text_a.insert_before(&area2, Some(&text_b));
+            tree_changed();
+            end_batch(&surface);
+            // Still skipped recollection while empty and idle: focus index stays at pre-insert 0.
+            assert_eq!(
+                CURRENT
+                    .with_borrow(|c| c.as_ref().and_then(|cur| cur.model.focus()).map(|f| f.text)),
+                Some(0)
+            );
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Down, 200.0, 48.0, true),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Up, 200.0, 48.0, true),
+            );
+            let sel = selected_text(surface.key(), Some(&area2)).unwrap_or_default();
+            assert!(
+                sel.contains("Bravo") && !sel.contains("Alpha"),
+                "Shift+Click after inserting A before B must stay in B, got: {sel:?}"
+            );
+            assert_eq!(text_a.state().text.as_ref().unwrap().area_range.get(), None);
+
+            // 2. Click on C (last text, index 2) -> release -> remove C + end_batch (skipped while
+            //    idle, leaving out-of-bounds anchor.text == 2 >= texts.len()) -> Shift+Click on A
+            //    must clear the deleted anchor rather than selecting across A..B.
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_c,
+                &ptr(PointerKind::Down, 200.0, 88.0, false),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_c,
+                &ptr(PointerKind::Up, 200.0, 88.0, false),
+            );
+            area2.unparent_children(&[text_c]);
+            tree_changed();
+            end_batch(&surface);
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_a,
+                &ptr(PointerKind::Down, 4.0, 8.0, true),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_a,
+                &ptr(PointerKind::Up, 4.0, 8.0, true),
+            );
+            assert_eq!(
+                selected_text(surface.key(), Some(&area2)),
+                None,
+                "Shift+Click after deleting anchored text must not select unrelated text"
+            );
+
+            // 3. Pre-slop press down on B (down.is_some(), dragging == false) -> insert D above B
+            //    + end_batch -> Move past SELECT_SLOP across B must select only within B.
+            area2.unparent_children(&[text_a]);
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Down, 4.0, 48.0, false),
+            ));
+            let text_d = make_text(414, 0.0, "Delta inserted pre-slop");
+            text_d.insert_before(&area2, Some(&text_b));
+            tree_changed();
+            end_batch(&surface);
+            assert_eq!(
+                CURRENT
+                    .with_borrow(|c| c.as_ref().and_then(|cur| cur.model.focus()).map(|f| f.text)),
+                Some(1),
+                "end_batch must still reconcile anchor while mouse is held pre-slop"
+            );
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Move, 200.0, 48.0, false),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Up, 200.0, 48.0, false),
+            );
+            let sel = selected_text(surface.key(), Some(&area2)).unwrap_or_default();
+            assert!(
+                sel.contains("Bravo") && !sel.contains("Delta"),
+                "pre-slop drag after inserting D before B must stay in B, got: {sel:?}"
+            );
+            assert_eq!(text_d.state().text.as_ref().unwrap().area_range.get(), None);
+        })
+        .join()
+        .expect("isolated end_batch thread panicked");
     }
 }

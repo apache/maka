@@ -186,6 +186,25 @@ impl Handler for Files {
                     })
                     .map_err(|e| HandlerError::from(e.to_string()));
                 }
+                Ok(Output::Audio { bytes, mime_type }) => {
+                    for (index, chunk) in
+                        bytes.chunks(maka_agent_api::IMAGE_CHUNK_BYTES).enumerate()
+                    {
+                        let frame = maka_workspace_api::files::AudioFrame::AudioChunk {
+                            mime_type: mime_type.clone(),
+                            total_bytes: bytes.len(),
+                            offset: index * maka_agent_api::IMAGE_CHUNK_BYTES,
+                            data: STANDARD.encode(chunk),
+                        };
+                        context
+                            .emit(serde_json::to_value(frame).map_err(|e| e.to_string())?)
+                            .await?;
+                    }
+                    return serde_json::to_value(
+                        maka_workspace_api::files::AudioFrame::AudioComplete {},
+                    )
+                    .map_err(|e| HandlerError::from(e.to_string()));
+                }
                 Ok(Output::Json(value)) => FileResult::Completed { value },
                 Err(
                     error @ (ToolError::OutcomeUnknown(_)
@@ -269,6 +288,10 @@ pub enum Output {
         bytes: Vec<u8>,
         mime_type: String,
     },
+    Audio {
+        bytes: Vec<u8>,
+        mime_type: String,
+    },
     MediaRef {
         mime_type: String,
         reference: maka_agent_facts::attachment::StorageRef,
@@ -316,6 +339,11 @@ async fn execute(
         access.bind_original(context).await?;
     }
     let (tool, _) = method(name).ok_or_else(|| failed("Workspace file method unavailable"))?;
+    if access.resources_only() && tool != maka_fs_tools::READ_NAME {
+        return Err(failed(
+            "This session can only read Maka resources (maka://, attachment:, archive:, session:), not access workspace files",
+        ));
+    }
     let cancellation = &context.scope().cancellation;
     cancelled(cancellation)?;
     let configuration = access.current().await?;
@@ -385,6 +413,24 @@ async fn execute(
             cancelled(cancellation)?;
             let address = match address {
                 ResourceAddress::RootSession(address) if address.root_id() != root_id => {
+                    if let Some(file) = access.read_joined_room(&address, context).await? {
+                        let stop = cancellation.clone();
+                        return tokio::task::spawn_blocking(move || {
+                            let kind = maka_agent_facts::artifact::ArtifactKind::from_mime(
+                                &file.mime_type,
+                            );
+                            attachments::decode(
+                                kind,
+                                Some(&file.mime_type),
+                                file.bytes.len() as u64,
+                                &mut file.bytes.as_slice(),
+                                &request,
+                                &stop,
+                            )
+                        })
+                        .await
+                        .map_err(failed)?;
+                    }
                     return resource::routed_read(router, address.root_id(), read, cancellation)
                         .await;
                 }
@@ -593,6 +639,11 @@ async fn execute(
         }
     }
 
+    if access.resources_only() {
+        return Err(failed(
+            "This session can only read Maka resources (maka://, attachment:, archive:, session:), not local workspace files",
+        ));
+    }
     let workspace = configuration.workspace.clone();
     let workspace_access = configuration.permissions.access;
     let floor = context.scope().sandbox_floor().clone();

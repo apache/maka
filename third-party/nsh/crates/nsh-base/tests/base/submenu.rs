@@ -16,8 +16,25 @@ use nsh_testing::Headless;
 const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn start(os: Os, idiom: Idiom) -> Headless {
+    start_on(os, idiom, nsh_engine::Clock::system())
+}
+
+/// A Mac's File menu open on a manual clock, paused: the submenus' opening
+/// and closing delays run only as the test moves the clock (`run_for`), not
+/// while a busy machine takes its time between two steps.
+fn start_paused() -> Headless {
+    let clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let mut app = start_on(Os::MacOs, Idiom::Desktop, clock);
+    app.press("id:file").unwrap();
+    app.wait_for("Share").unwrap();
+    app.pause_clock().unwrap();
+    app
+}
+
+fn start_on(os: Os, idiom: Idiom, clock: nsh_engine::Clock) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
+        clock,
         ..EngineConfig::new(nsh_testing::windowed_root::<Menus>())
     };
     config.environment.os = os;
@@ -454,37 +471,40 @@ fn a_controlled_submenu_stays_open_with_the_focus_as_the_app_makes_its_row_again
 /// to it (#3987). Resting on the other item closes it after a moment.
 #[test]
 fn a_desktop_submenu_stays_while_the_pointer_heads_for_it() {
-    let mut app = start(Os::MacOs, Idiom::Desktop);
-    app.press("id:file").unwrap();
-    app.wait_for("Share").unwrap();
+    let mut app = start_paused();
     app.hover("id:share").unwrap();
-    app.wait_for("Mail").unwrap();
+    app.run_for(ms(200)).unwrap();
+    assert!(app.shows("Mail"), "open past the opening delay");
     // On the way, over `Export`, then into the submenu.
     app.hover("id:export").unwrap();
     app.hover("id:mail").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(600));
-    app.wait_for("Mail").unwrap();
+    app.run_for(ms(600)).unwrap();
+    assert!(app.shows("Mail"), "still open past the closing delay");
     shows_log(&mut app, "share open Hover");
     // Resting on a plain item closes it.
     app.hover("id:new").unwrap();
-    app.wait_for_gone("Mail", WAIT).unwrap();
+    app.run_for(ms(600)).unwrap();
+    assert!(!app.shows("Mail"), "closed past the closing delay");
     shows_log(&mut app, "share open Hover, share close Hover");
 }
 
 /// Sweeping over a submenu's trigger without resting on it opens nothing.
 #[test]
 fn sweeping_over_a_submenu_trigger_does_not_open_it() {
-    let mut app = start(Os::MacOs, Idiom::Desktop);
-    app.press("id:file").unwrap();
-    app.wait_for("Share").unwrap();
+    let mut app = start_paused();
+    // No time passes between the two: the pointer only crosses `Share`.
     app.hover("id:share").unwrap();
     app.hover("id:new").unwrap();
     // Past the opening delay, within the closing one: an opened submenu
     // would still show.
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    app.wait_for("New").unwrap();
+    app.run_for(ms(200)).unwrap();
+    assert!(app.shows("New"));
     assert!(!app.shows("Mail"));
     assert!(!app.shows("Log: share open Hover"), "never opened");
+}
+
+fn ms(ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(ms)
 }
 
 /// Tab and Shift+Tab in an open menu close it, every level, and move the
@@ -603,5 +623,130 @@ fn tab_moves_on_from_a_pointer_opened_menu_the_focus_never_entered() {
             app.wait_for(&format!("Focus: {lands}"))
                 .unwrap_or_else(|e| panic!("{os:?} {key}: {e}"));
         }
+    }
+}
+
+/// A submenu whose trigger is a `MenuItem` (a row the app styles as its
+/// other items) and whose items are checkable, as a status menu's.
+#[component]
+fn ItemTrigger() -> impl IntoElement {
+    let log = signal(Vec::<String>::new());
+    let status = signal("none");
+    let choice = move |name: &'static str| {
+        menu_item()
+            .checked(move || Some(status.get() == name))
+            .on_select(move || {
+                status.set(name);
+                log.update(|l| l.push(format!("chose {name}")));
+            })
+            .child(text(name))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(view().test_id("file").h(px(30.0)).child(text("File")))
+                .child(
+                    menu_item()
+                        .on_select(move || log.update(|l| l.push("chose new".into())))
+                        .child(text("New")),
+                )
+                .child(
+                    submenu()
+                        .trigger(
+                            menu_item()
+                                .on_select(move || log.update(|l| l.push("chose status".into())))
+                                .child(view().test_id("status").child(text("Status"))),
+                        )
+                        .child(choice("Away"))
+                        .child(choice("Meeting"))
+                        .child(menu_item().disabled(true).child(text("Off")))
+                        .child(choice("Lunch")),
+                ),
+        )
+        .child(text(move || format!("Log: {}", log.with(|l| l.join(", ")))))
+}
+
+fn open_item_trigger(os: Os, idiom: Idiom) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ItemTrigger>())
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.press("id:file").unwrap();
+    app.wait_for("Status").unwrap();
+    app
+}
+
+fn start_item_trigger() -> Headless {
+    let mut app = open_item_trigger(Os::MacOs, Idiom::Desktop);
+    // Down to `New`, Down to `Status`.
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    app
+}
+
+/// Right, Return or Space on a `MenuItem` trigger open the submenu with
+/// the focus on its first item, as on any other trigger: Down then goes to
+/// the second.
+#[test]
+fn a_menu_item_trigger_opens_its_submenu_at_the_first_item() {
+    for key in ["right", "enter", "space"] {
+        let mut app = start_item_trigger();
+        app.press_key(key).unwrap();
+        app.wait_for("Away").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Log: chose Away")
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+        app.wait_for_gone("Away", WAIT).unwrap();
+
+        let mut app = start_item_trigger();
+        app.press_key(key).unwrap();
+        app.wait_for("Away").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Log: chose Meeting")
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+    }
+}
+
+/// Escape and Left close it with the focus back on the trigger, which
+/// opens it at its first item again; Up from the first item wraps past
+/// the disabled one to the last.
+#[test]
+fn a_menu_item_trigger_takes_the_focus_back_and_opens_again() {
+    for close in ["escape", "left"] {
+        let mut app = start_item_trigger();
+        app.press_key("right").unwrap();
+        app.wait_for("Away").unwrap();
+        app.press_key(close).unwrap();
+        app.wait_for_gone("Away", WAIT).unwrap();
+        assert!(app.shows("New"), "{close}: the menu stays open");
+        app.press_key("right").unwrap();
+        app.wait_for("Away").unwrap();
+        app.press_key("up").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Log: chose Lunch")
+            .unwrap_or_else(|e| panic!("{close}: {e}"));
+    }
+}
+
+/// Pressing a `MenuItem` trigger opens its submenu and keeps the menu
+/// open, on a desktop and in a phone's sheet (where the trigger shows with
+/// the items of its level).
+#[test]
+fn pressing_a_menu_item_trigger_opens_its_submenu() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = open_item_trigger(os, idiom);
+        app.press("id:status").unwrap();
+        app.wait_for("Away")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        app.press("Meeting").unwrap();
+        app.wait_for("Log: chose Meeting")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
     }
 }

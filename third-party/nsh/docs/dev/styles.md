@@ -30,12 +30,12 @@
 - **Extensions**, the keys and classes NSH has that CSS / Tailwind do not: `placeholderColor` (`<Input>`'s
   `InputStyle`), `selectionColor` (inputs and selectable texts), `tintColor` (`<Image>`; class `tint-*`),
   `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
-  Liquid Glass on iOS 26 / macOS 26, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
-  glass on iOS 26 and macOS 26), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on macOS 27 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
+  Liquid Glass on iOS 26 / macOS 26, NSH's own glass material on Android 13, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
+  glass on iOS 26, macOS 26 and Android 13), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, NSH's press response on Android 13 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
   text shorter than its `<Text>` box sits); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
-  `pointerEvents`' `box-none` / `box-only` (React Native's, for the view alone), `textOverflow`'s `ellipsis-start` /
+  `pointerEvents`' `box-none` (class `pointer-events-box-none`) / `box-only` (React Native's, for the view alone), `textOverflow`'s `ellipsis-start` /
   `ellipsis-middle` (where a clamped text is cut), `textAlign`'s `auto` (React Native's: the text's natural side, by its
   direction), `transitionTimingFunction`'s `spring(stiffness, damping[, mass])` (class `ease-spring-[k,c]` /
   `ease-spring-[k,c,m]`, `Styled::ease_spring`: a transition on a spring's physics that times itself,
@@ -129,7 +129,22 @@
   (`bg-(--primary)`, `rounded-(--radius)`, `text-(length:--x)`, `font-(family-name:--font-mono)`); the fonts
   `font-sans` / `font-mono`, when the theme sets them, are what the `font-sans` / `font-mono` utilities set
   (`ClassTokens::replaces`), and `font-sans` is the default font of every text (Tailwind's `--font-sans`, a page's
-  preflight). Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
+  preflight). The numbers `radius-<step>` and `text-<step>` are the values of the steps of the same names of the
+  Tailwind theme's `radius` and `text` scales (`ClassTokens::step`, read by `utilities.rs` `radius` / `text`), as
+  Tailwind 4's `--radius-*` and `--text-*`: a token wins over `nsh.json` `"tailwind"`'s step, which wins over
+  Tailwind's; `rounded` and the bare sides read `radius-sm`; a `text-<step>` token sets the font size and
+  `text-<step>--line-height` (`ClassTokens::step_line_height`) the line height, as Tailwind 4's
+  `--text-*--line-height`, in the step's `Decl::Default` (so `text-sm/6` and any `leading-*` still win): a length when
+  the theme wrote it with a unit (`20px`, `1.25rem`), a multiple of the size when it wrote none (`1.4286`,
+  `calc(1.25 / 0.875)`); without it the line height is the step's, as before. Whether a number was written without a
+  unit is kept beside it in `element::Tokens` (`unitless`, set by the theme reader through the hidden
+  `Tokens::mark_unitless` and read by `Tokens::is_unitless`; `set_number` makes a length, so a Rust host's numbers are
+  lengths), `number()` and `token()` still give the bare value. nsh-base's theme reader works the kind out with the
+  value: `px` / `rem` literals are lengths, bare ones unitless, `+ - min() max() clamp()` keep a common kind, `*` and
+  `/` follow CSS's typed arithmetic (length × number and length / number are lengths, length / length a number), a
+  `var()` has its token's kind, and a mix CSS would reject is kept a length, as every number was before. Such a rule
+  is one rule (numbers have one value) marked `theme` (`utilities::reads_token`), so it depends on `deps::THEME` only
+  when such a token exists; without one the step resolves as before. Typed methods keep Tailwind's default scales. Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
   when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. A number becomes
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
@@ -174,7 +189,7 @@
   the child's animated steps move by those five, `perspective_steps`). iOS, macOS, the web and the desktops draw it
   exactly; Android decomposes the matrix into its view properties, a camera distance about the child's own pivot. The
   `perspective()` function of a `transform` (and a `{ perspective }` step of its list) stays a step of the view's own
-  transform, as in CSS.
+  transform, as in CSS; transitions interpolate a perspective step in `1/d`, so it eases in from none.
 - **Boxes** (kept, documented in the guide): `overflow-x-hidden` / `overflow-y-hidden` clip both axes and never scroll
   (views are no scroll containers; CSS's other axis would be scrollable); `invisible` hides the subtree (`setHidden`,
   `View.INVISIBLE`; CSS's `visible` child would show); `mix-blend-*` blends with everything drawn behind (no stacking
@@ -186,7 +201,8 @@
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
-  Tab, a group's arrows and a shortcut show it, a press or a tap does not, a move the app makes (`focus()`, a calendar
+  Tab and a group's arrows show it, a press or a tap does not, a shortcut (a key held with Command, Control or Alt,
+  `Modifiers::holds_shortcut`) is not reported and leaves the last input as it was, a move the app makes (`focus()`, a calendar
   or a dialog opening) shows it after a key and not after a press, and a key typed while the focus does not show
   shows it. Apps read the same last input (`inputModality()`, Rust `input_modality()`). `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
   control keeping the platform's focus) also shows `focus-visible:` while the focus shows, so on such a part
@@ -307,8 +323,9 @@
   `ios={{ backdropMaterial }}` prop: `ultraThin` by default, then `thin`, `regular`, `thick`, `chrome`;
   the radius approximates strength as a fraction of the material, rather than a Gaussian radius; macOS takes
   an explicit `macos={{ backdrop }}` instead (below), and blurs with `NSVisualEffectView` otherwise), `glassEffect`
-  (Apple's Liquid Glass, drawn in the `backdropFilter`'s place on iOS 26 and macOS 26 and later (`UIGlassEffect`, `NSGlassEffectView`, both looked up at run time) and nowhere else, so give a glass
-  view a blur to fall back to), `glassTintColor` (the tint of the native glass on iOS 26 and macOS 26;
+  (Apple's Liquid Glass, drawn in the `backdropFilter`'s place on iOS 26 and macOS 26 and later (`UIGlassEffect`, `NSGlassEffectView`, both looked up at run time), and on Android 13 and later
+  by NSH's own material (`Glass.java`, [below](#android-glass)); elsewhere the blur, so give a glass
+  view a blur to fall back to), `glassTintColor` (the tint of the glass on iOS 26, macOS 26 and Android 13;
   `null` restores its native default, an explicit transparent color remains a tint, and the earlier-system blur fallback is unchanged), `maskImage` (a gradient whose alpha decides how much of the view is drawn, its backdrop
   filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()` shape only, a rounded rectangle and no arbitrary
   path: `ClipInset` in `effects.rs` resolves it against the view's size and is what every backend clips drawing and hit
@@ -343,7 +360,8 @@
   drawn by `TextView`. Android: `Decor` draws shadows, gradients and outlines; filters are `RenderEffect`s (API 31+; below, only
   color filters through a layer paint), blend modes a layer paint (API 29+), transitions / keyframes `ValueAnimator`s,
   backdrop blur (API 31+) a `RenderNode` recorded (through a `Picture`, again only after something behind changed) with what lies behind the view (`Backdrop.java`: each
-  ancestor's background and the siblings drawn before the next ancestor, never the view itself; at the size where the
+  ancestor's background and the siblings drawn before the next ancestor, never the view itself; in a modal's dialog
+  window, first the app and the dialogs under it, drawn into a picture; at the size where the
   blur's deviation is 4 px, nothing off screen) and blurred by a `RenderEffect`, drawn stretched and clipped under the
   view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).
   WebViews sampled by a backdrop share a hardware layer so their functor renders at the page's size, not the smaller
@@ -369,18 +387,19 @@
   the `transform`): a style's `scale` replaces a class's scale and leaves its rotation. The list keeps how many steps
   each property holds (`Pending::transform_counts`), so setting one moves the animated bindings of those after it.
   Applied right to left like CSS; Android has no skew, `zIndex` (stable order of the native views), `boxShadow`
-  (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
+  (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `imageRendering` (images: `auto` or `pixelated`, CSS's `image-rendering`; no Tailwind utility, as Tailwind has none; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
   Android sets the pivot), `backfaceVisibility` (iOS `doubleSided`; Android hides the view while its rotations turn it away). `style` may be an array of styles merged left to right
   (falsy entries skipped), decoded in Rust. In one style object (an array is flattened into one, as React Native does) a
   longhand wins over its shorthand whatever the key order (`StylePatch::set`, `StyleKey::longhands`: border widths and
   colors per side, margin / padding sides and axes, `rowGap` / `columnGap`, `flexGrow` / `flexShrink` / `flexBasis`,
   grid start / end): a shorthand set after its longhands is recorded before them and they apply again, and a `null`
   longhand of a shorthand in the same object is dropped (unset, as in Yoga). Corner radii keep their own fields
-  (`corner_radius` over `border_radius`), start / end properties are placed after the physical ones
-  (`apply_direction`). Between layers (classes, then the inline style; a Rust component's own style, then the app's)
-  order still decides, and classes keep "later wins". `outlineStyle: "none"` hides the outline whatever the width, and
-  the `animation*` timing keys apply with or before `animationName` (`Style::pending` keeps them); `transition*` keys
-  already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
+  (`corner_radius` over `border_radius`); within one style object, logical `start` / `end` properties win over
+  shorthands (`StyleKey::longhands`) and physical horizontal sides (`StylePatch::set`). Between layers (classes,
+  then the inline style; a Rust component's own style, then the app's) and within classes, declaration order
+  decides on colliding physical sides (`Pending::logical_overrides`, consumed by `apply_direction`), and classes keep
+  "later wins". `outlineStyle: "none"` hides the outline whatever the width, and the `animation*` timing keys apply with
+  or before `animationName` (`Style::pending` keeps them); `transition*` keys already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
   `text-shadow-*` do),
   `fontVariant` (OpenType `smcp` / `onum` / `lnum` / `tnum` / `pnum`: CoreText feature settings, `Paint.setFontFeatureSettings`)
   and `writingDirection`.
@@ -452,9 +471,9 @@ as tall as its lines at 40 columns).
   Horizontal padding and margins are one Cell from 8pt and two from 24pt (at most one on a
   control or a box of text), and one from 4pt on a side where the box lies against its parent's border with no
   padding of the parent's there (a tree's list inside its bordered box: its rows never start or end on the line); the margins of a box of layers (all its content absolute: a chart, whose axes' labels
-  overflow it into them) are gutters of their size, whole Cells and rows, inside a bordered box too; vertical padding is a row from 24pt, none on a control or a box of text. So a bordered
+  overflow it into them) are gutters of their size, whole Cells and rows, inside a bordered box too; vertical padding is a row from 12pt, none on a control or a box of text. So a bordered
   40pt button is one row, its label and a column each side, a badge is its text, and a card keeps its border without
-  padding rows.
+  padding rows. Bottom padding from `env(safe-area-inset-bottom)` keeps the status line's row even on short Cells.
 - **Surfaces.** A filled container is a surface, at every color depth: where the terminal shows a fill as a band of
   its own color (256 colors or more and a known background) the band is its face, and elsewhere it is laid out the
   same, so the color depth never moves anything. Its fill is above 3% alpha and unlike the
@@ -623,3 +642,33 @@ gpui-kit's `Colorize` methods are inherent methods of `Hsla` (no trait to import
 - **Android differences**: shadows need a background (no content shadows, e.g. text with a transparent background); odd corner
   radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
   `decelerationRate` only shapes snapping glides.
+
+### Android glass
+
+Android has no system glass material, so `glassEffect` is drawn by NSH (`Glass.java`) on API 33 and later, where
+`RuntimeShader` exists. It builds on the backdrop blur: the view gets a `Backdrop` blurred by the material's own
+deviation (regular 10 pt, clear 3 pt) in place of `backdropFilter`'s, still recorded small and stretched by its node.
+`Glass` draws that node at the view's full size into a second `RenderNode` whose render effect is an AGSL
+`RuntimeShaderEffect` (`Glass.SOURCE`), with the stretched blur as its `backdrop` input, so the shader runs at full
+resolution: the edge band refracts and gathers what is behind towards the center, the body takes the style's tint
+(regular whitens and resaturates, clear brightens) and `glassTintColor`, and a rim and an inner highlight follow the
+shape's signed distance. `Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the
+view's shape. The glass node only refers to the backdrop node, so it is recorded again only when its size changes;
+an effect copies the shader's uniforms when it is made, so it is made again when they change (size, corner radii,
+style, tint, density). The outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws
+`backdropFilter`'s blur as before.
+
+`interactive` never changes which view takes a touch. A touch the box or a view inside it took goes to `Glass.touch`
+(`Box.dispatchTouchEvent`), which holds the glass until its UP or CANCEL. One that none of them takes is left to the
+views around the glass, as with any box, so a drag that starts on a decorative header in a list scrolls the list (a
+list that is a sibling under the glass never gets it: `Box.covered`); no more of it reaches the box, so
+`Mounter.holdGlass` holds the glass and the root's `TouchTracker` ends the hold on UP or CANCEL, past the touch slop,
+or once a scroll view takes the touch. UIKit's interactive glass takes such touches instead. The box clips its
+children to its shape whatever `overflow` says. Held, springs stepped on the UI thread (`postOnAnimation`, stopped
+once settled; at once with animations off) swell the view so its longest side grows by 16 pt, its shape kept, and move
+the shader's `press` (0 to 1) and `glow` (the finger, pt). The swell is the view's animation matrix, around its center
+as its transform places it, so the style's transform properties stay its own; the backdrop is not recorded again for
+it, so what shows through grows with the view. `press` mixes regular's body towards the held curve (nearly white over
+light content), drops the resaturation and the thickness shade, moves the rim in and adds a warm band inside the top
+edge; clear only swells and moves its rim. The springs and the curve come from recordings of iOS's interactive glass.
+Content on the glass is not softened while held, as it is on iOS.

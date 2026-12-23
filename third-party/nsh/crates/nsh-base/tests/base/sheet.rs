@@ -85,6 +85,57 @@ fn a_bottom_sheet_can_be_swiped_closed() {
     app.wait_for("text:requests:1").unwrap();
 }
 
+/// A sheet that can be swiped closed, with a list index inside: a view that
+/// claims the touches that go down on it (blocking native gestures, as
+/// `onResponderGrant` returning true does). This holds the headless runner
+/// to the contract; the platforms' pans are checked by
+/// `nsh-platform-ios/tests/sheet/Swipe.test.tsx`,
+/// `nsh-platform-android/tests/sheet-index.test.tsx` and
+/// `nsh-platform-web/tests/sheet-index`.
+#[component]
+fn IndexScreen() -> impl IntoElement {
+    let open = signal(true);
+    let requests = signal(0);
+    view()
+        .child(text(move || format!("requests:{}", requests.get())))
+        .child(
+            sheet()
+                .open(move || Some(open.get()))
+                .close_on_swipe(true)
+                .on_open_change(move |_: &nsh_base::SheetEvent| {
+                    requests.update(|n| *n += 1);
+                    open.set(false);
+                })
+                .child(
+                    view()
+                        .h(px(260.0))
+                        .child(view().h(px(44.0)).child(text("Sheet body")))
+                        .child(
+                            view()
+                                .test_id("index")
+                                .h(px(200.0))
+                                .claim_touches(TouchClaim::on_start())
+                                .keep_touches(true),
+                        ),
+                ),
+        )
+}
+
+#[test]
+fn a_drag_on_a_blocking_responder_inside_does_not_move_the_sheet() {
+    let mut app = start::<IndexScreen>();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    app.drag(
+        "id:index",
+        point(px(0.0), px(150.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    app.wait_for("text:requests:0").unwrap();
+    app.wait_for("Sheet body").unwrap();
+}
+
 #[test]
 fn a_short_drag_returns_without_a_close_request() {
     let mut app = start::<SwipeScreen>();
@@ -623,8 +674,11 @@ fn a_long_swipe_exit_keeps_fading_the_backdrop() {
         animation::{AnimationProp, Graph},
     };
 
+    // On a manual clock: each wait ends once the engine sent what is due,
+    // however long a busy machine takes to send the exit's animation.
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
         ..EngineConfig::new(nsh_testing::windowed_root::<SwipeScreen>())
     })
     .unwrap();
@@ -2064,4 +2118,196 @@ fn a_settled_sheet_reopened_on_its_way_out_does_not_close() {
 #[test]
 fn a_sheet_reopened_during_its_rise_after_closing_opens_once() {
     assert_reopened_once(50, 80);
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct CancelProps {
+    controlled: bool,
+    decline: bool,
+    close_on_backdrop_press: bool,
+    close_on_escape: bool,
+}
+
+#[component]
+fn CancelScreen(props: CancelProps) -> impl IntoElement {
+    let open = signal(true);
+    let cancels = signal(0);
+    let changes = signal(0);
+    let closed = signal(0);
+    let (controlled, decline) = (props.controlled, props.decline);
+    let panel = sheet()
+        .close_on_backdrop_press(props.close_on_backdrop_press)
+        .close_on_escape(props.close_on_escape)
+        .on_cancel(move || cancels.update(|n| *n += 1))
+        .on_open_change(move |e: &nsh_base::SheetEvent| {
+            if let nsh_base::SheetEvent::OpenChange(next, _) = e {
+                changes.update(|n| *n += 1);
+                if controlled && !decline {
+                    open.set(*next);
+                }
+            }
+        })
+        .on_close(move || closed.update(|n| *n += 1))
+        .child(view().h(px(200.0)).child(text("Sheet body")));
+    let panel = if controlled {
+        panel.open(move || Some(open.get()))
+    } else {
+        panel.default_open(true)
+    };
+    view()
+        .child(text(move || format!("cancels:{}", cancels.get())))
+        .child(text(move || format!("changes:{}", changes.get())))
+        .child(text(move || format!("closed:{}", closed.get())))
+        .child(panel)
+}
+
+fn cancel_app(props: CancelProps) -> (Headless, nsh_core::NodeId) {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{EventKind, MountItem};
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<CancelScreen>(move || {
+            props.clone()
+        }))
+    })
+    .unwrap();
+    let backdrop = Arc::new(Mutex::new(None));
+    let seen = backdrop.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Events { id, events } = item
+                && events.contains(EventKind::Press)
+            {
+                *seen.lock().unwrap() = Some(*id);
+            }
+        }
+    });
+    app.first_render().unwrap();
+    assert!(app.shows("Sheet body"), "the sheet is open");
+    let backdrop = backdrop
+        .lock()
+        .unwrap()
+        .expect("the sheet mounts a pressable backdrop");
+    (app, backdrop)
+}
+
+#[test]
+fn backdrop_press_and_escape_while_closing_emit_cancel_once() {
+    use std::time::Duration;
+
+    for controlled in [false, true] {
+        for via_escape in [false, true] {
+            let (mut app, backdrop) = cancel_app(CancelProps {
+                controlled,
+                decline: false,
+                close_on_backdrop_press: true,
+                close_on_escape: true,
+            });
+            let backdrop = format!("view:{backdrop}");
+            // Pause the manual clock so the first dismiss starts the exit motion
+            // without running it to completion before follow-up inputs arrive.
+            app.pause_clock().unwrap();
+            if via_escape {
+                app.press_key("Escape").unwrap();
+            } else {
+                app.press(&backdrop).unwrap();
+            }
+            assert!(
+                app.shows("Sheet body"),
+                "controlled={controlled}, via_escape={via_escape}: still closing"
+            );
+            assert!(
+                app.shows("cancels:1"),
+                "controlled={controlled}, via_escape={via_escape}: expected cancels:1, got {:?}",
+                app.screen().texts()
+            );
+            assert!(app.shows("changes:1"));
+            assert!(app.shows("closed:0"));
+
+            // Advance partway through the 200 ms exit motion, then press the backdrop
+            // and Escape again while the sheet is still mounted and closing.
+            app.run_for(Duration::from_millis(50)).unwrap();
+            assert!(
+                app.shows("Sheet body"),
+                "controlled={controlled}, via_escape={via_escape}: still mid-exit"
+            );
+            assert!(app.shows("closed:0"));
+
+            app.press(&backdrop).unwrap();
+            app.press_key("Escape").unwrap();
+            assert!(
+                app.shows("Sheet body"),
+                "controlled={controlled}, via_escape={via_escape}: exit still in progress"
+            );
+            assert!(
+                app.shows("cancels:1"),
+                "controlled={controlled}, via_escape={via_escape}: expected cancels:1 after closing inputs, got {:?}",
+                app.screen().texts()
+            );
+            assert!(
+                app.shows("changes:1"),
+                "controlled={controlled}, via_escape={via_escape}: expected changes:1 after closing inputs, got {:?}",
+                app.screen().texts()
+            );
+            assert!(app.shows("closed:0"));
+
+            app.resume_clock().unwrap();
+            app.wait_for_gone("Sheet body", Duration::from_secs(2))
+                .unwrap();
+            app.wait_for("text:closed:1").unwrap();
+            app.wait_for("text:cancels:1").unwrap();
+            app.wait_for("text:changes:1").unwrap();
+        }
+    }
+}
+
+#[test]
+fn backdrop_press_and_escape_keep_emitting_cancel_while_sheet_stays_open() {
+    // Closing disabled via props: sheet stays open and keeps emitting Cancel.
+    let (mut app, backdrop) = cancel_app(CancelProps {
+        controlled: false,
+        decline: false,
+        close_on_backdrop_press: false,
+        close_on_escape: false,
+    });
+    let backdrop = format!("view:{backdrop}");
+    app.press(&backdrop).unwrap();
+    app.press(&backdrop).unwrap();
+    app.press_key("Escape").unwrap();
+    app.press_key("Escape").unwrap();
+    assert!(app.shows("Sheet body"), "sheet remains open");
+    assert!(
+        app.shows("cancels:4"),
+        "expected cancels:4, got {:?}",
+        app.screen().texts()
+    );
+    assert!(app.shows("changes:0"));
+    assert!(app.shows("closed:0"));
+
+    // Controlled open declines closing: sheet stays open and keeps emitting Cancel.
+    let (mut app, backdrop) = cancel_app(CancelProps {
+        controlled: true,
+        decline: true,
+        close_on_backdrop_press: true,
+        close_on_escape: true,
+    });
+    let backdrop = format!("view:{backdrop}");
+    app.press(&backdrop).unwrap();
+    app.press_key("Escape").unwrap();
+    app.press(&backdrop).unwrap();
+    assert!(app.shows("Sheet body"), "controlled sheet remains open");
+    assert!(
+        app.shows("cancels:3"),
+        "expected cancels:3, got {:?}",
+        app.screen().texts()
+    );
+    assert!(
+        app.shows("changes:3"),
+        "expected changes:3, got {:?}",
+        app.screen().texts()
+    );
+    assert!(app.shows("closed:0"));
 }

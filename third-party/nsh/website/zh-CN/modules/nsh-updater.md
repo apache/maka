@@ -21,7 +21,8 @@ import { checkForPackage, downloadPackage, restartToPackage, runningPackage, she
 | 平台 | `checkForUpdate` | `downloadUpdate`、`installAndRestart`、`installOnQuit` | 包 |
 | --- | --- | --- | --- |
 | macOS、Windows、Linux（打包后） | 检查来源 | 下载并替换应用 | 检查、下载，`restartToPackage` 重启进入新包 |
-| iOS、Android | 检查来源；`url` 是应用商店链接（`nsh update-manifest --link`） | 拒绝：引导用户打开 `url` | 检查并下载；包在下次启动时运行 |
+| Android（直发 `.apk`） | 检查来源（`android-<arch>`，无精确匹配时回退到 `android`） | `downloadUpdate` 和 `installAndRestart` 下载、校验并拉起系统 APK 安装器（`installOnQuit` 拒绝） | 检查并下载；包在下次启动时运行 |
+| iOS、Android（`.aab` / `--link`） | 检查来源；`url` 是应用商店链接（`nsh update-manifest --link`） | 拒绝：引导用户打开 `url` | 检查并下载；包在下次启动时运行 |
 | Web、开发运行、没有 `"updater"` 的应用 | 返回 `null` | 拒绝 | `checkForPackage` 返回 `null`，`runningPackage()` 为 `null`，`shellInfo()` 没有 `version` |
 
 它不需要任何能力声明，`capabilities.network` 对它不生效，因为应用代码无法决定这些请求发往哪里。请求走平台自己的网络栈，和 `fetch` 一样。
@@ -74,9 +75,9 @@ interface AppUpdate {
 | 字段 | 含义 |
 | --- | --- |
 | `version` | 新版本号，semver |
-| `notes` | 更新说明，即清单的 `--notes` 文件内容；传了 `locale` 且清单有该语言（或其基础语言，如 `zh-TW` 的 `zh`）时为该语言的说明，只下载这一个文件 |
-| `url` | 用户手动获取的地址：压缩包，或 iOS、Android 上的商店页面。`canInstall` 为 false 时交给 [`openUrl`](./nsh.md#openurl) |
-| `canInstall` | 本次运行中 `downloadUpdate`、`installAndRestart` 和 `installOnQuit` 是否可用：装在用户可写位置的桌面打包应用为 true。iOS、Android 上为 false，装在只有系统可写的目录（系统包）时也为 false |
+| `notes` | 更新说明，即清单的 `--notes` 文件内容；传了 `locale` 且清单有该语言（或更短的标签，如 `zh-Hant-TW` 依次找 `zh-Hant`、`zh`）时为该语言的说明，只下载这一个文件 |
+| `url` | 用户手动获取的地址：压缩包或 APK，或 iOS、Android 商店构建的商店页面。`canInstall` 为 false 时交给 [`openUrl`](./nsh.md#openurl) |
+| `canInstall` | 本次运行中 `downloadUpdate` 和 `installAndRestart` 是否可用（`installOnQuit` 仅桌面端）：装在用户可写位置的桌面打包应用，或声明了 `REQUEST_INSTALL_PACKAGES` 且清单提供了带 `sha256` 的 APK 的直发 Android `.apk` 为 true；iOS、Android `.aab` 商店构建、商店链接和装在只有系统可写目录的系统包上为 false |
 | `shell` | 是否只有已安装的应用落后：本次运行的[包](#checkforpackage)已是该版本或更高，更新带来的是更新的运行时和原生外壳，而不是新代码。用包更新的应用可以把它作为更安静的可选步骤提供 |
 
 来源无法访问或清单不可接受时会 reject：设置了 `publicKey` 但签名错误或缺失、URL 不是 HTTPS。版本相同或更旧的清单不算更新，因此过期的清单无法让应用降级。
@@ -86,7 +87,7 @@ interface AppUpdate {
 打包时设置了 `"updater": { "source": "runtime" }` 的应用可用 `url` 检查[运行时更新源](../docs/app-updates.md#运行时指定的更新源)。
 传入 `url` 时省略 `channel`。没有打包时配置的默认来源或频道时，每次检查都要传入运行时 URL。
 
-`locale` 是应用显示的语言，BCP 47 标签，例如 `zh-TW`，可以和系统语言不同。清单里有该语言（`nsh update-manifest --notes zh-TW=<文件>`）或其基础语言（`zh`）的说明时，`notes` 就是它：只下载这一个文件，并按签名清单里的 SHA-256 校验。否则，或者这个文件取不到时，`notes` 是清单的默认说明。`checkForPackage` 也接受 `locale`。
+`locale` 是应用显示的语言，BCP 47 标签，例如 `zh-TW`，可以和系统语言不同。清单里有该语言（`nsh update-manifest --notes zh-TW=<文件>`）的说明，或者有它更短的标签的说明时（和应用的翻译一样逐级去掉最后一段，如 `zh-Hant-TW` 依次找 `zh-Hant`、`zh`；`_` 视同 `-`），`notes` 就是它：只下载这一个文件，并按签名清单里的 SHA-256 校验。否则，或者这个文件取不到时，`notes` 是清单的默认说明。标签只会退到更短的标签，不会换成别的地区或书写体系：`zh-TW` 找不到 `zh-Hant`，`zh-Hant-TW` 也找不到 `zh-TW`。要让繁体中文用户看到繁体说明，就按应用实际报出的标签提供文件，例如同时提供 `zh-Hant` 和 `zh-TW`，否则会退到 `zh`。`checkForPackage` 也接受 `locale`。
 
 ### 频道
 
@@ -138,7 +139,18 @@ controller.abort();
 function installAndRestart(): Promise<void>;
 ```
 
-把下载好的压缩包解压到应用旁边，校验新应用（是一个可运行的应用，macOS 上还有代码签名；id 和名称可以改变），替换进去，然后像 `Application.restart()` 一样重启应用：当前进程像用户退出时那样退出，进程结束后新版本启动。Promise 只在失败时才会结束，失败时已安装的应用保持原样：没有下载过更新或应用无法替换时 reject。
+桌面上，NSH 在应用旁解压更新包，检查包内是否只有一个可运行的应用。macOS 还会校验代码签名。新版本可以更改应用 ID 和名称。
+NSH 替换应用后，按 `Application.restart()` 的方式重启。当前进程退出后，新版本才会启动。Promise 仅在失败时结束，原应用保持不变。
+
+Android 上，NSH 会在应用私有缓存目录中重新校验摘要并写出只读 APK 副本，确认安装包名与当前应用一致后，通过专用的只读 `UpdateApkProvider` 提供 `content:` URI，若尚未授予「安装未知应用」（`REQUEST_INSTALL_PACKAGES`）权限则打开系统设置引导用户开启，随后拉起 Android 系统包安装器。系统安装器打开后 Promise 即 resolve。
+
+如果无法开始安装，可以根据 `installAndRestart` 和 [`installOnQuit`](#installonquit) 返回的 `error.code` 决定下一步操作。
+
+| 错误码 | 处理方式 |
+| --- | --- |
+| `ERR_NSH_UPDATE_NOT_DOWNLOADED` | 先调用 `downloadUpdate()`，再安装。即使版本号没变，再次检查更新时也可能选中另一个压缩包。 |
+| `ERR_NSH_UPDATE_PERMISSION_REQUIRED` | 仅 Android：用户从系统设置返回但未开启「安装未知应用」。已下载的 APK 会保留，可再次调用 `installAndRestart()` 重试。 |
+| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | 确认 `checkForUpdate()` 找到了更新，且 `canInstall` 为 `true`（`installOnQuit` 仅支持桌面端）。 |
 
 Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字；Windows 上逐个文件替换，有一个失败就全部恢复。
 
@@ -148,7 +160,8 @@ Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起�
 function installOnQuit(): Promise<void>;
 ```
 
-在应用退出时用下载好的更新替换应用，不重新启动：用户下次打开的就是新版本。用于和「安装并重启」并列的「退出时安装」按钮。压缩包现在就解压到应用旁边，并像 `installAndRestart` 那样校验，更新就绪后 Promise resolve；退出时只是把它移到位。没有下载过更新时 reject，`canInstall` 为 false 时以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject，更新被拒绝时也 reject，应用保持原样。
+用于「退出时安装」按钮。NSH 立即解压并校验更新包，准备就绪后 Promise 就会完成。用户退出时，NSH 替换应用，下次打开时运行新版本。
+如果校验失败，原应用保持不变。缺少更新包时，[错误码与 `installAndRestart` 相同](#installandrestart)。
 
 再次调用会替换等待中的更新（下载了更新的版本后再调一次），调用 `installAndRestart` 则改为立即安装。只有应用正常退出时才会安装，包括为重启而退出（`Application.restart()`，随后启动的就是新版本）；崩溃或被强制结束时不会安装，下一次 `checkForUpdate` 会再次提供这个更新。如果退出时移到位失败（比如用户期间移动了应用），应用保持原样并照常退出，失败写入日志。
 
@@ -177,7 +190,7 @@ interface PackageUpdate {
 }
 ```
 
-像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且当前运行时能运行它时，返回这个包。没有新包、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
+像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且应用能运行它时，返回这个包：应用的运行时、链接的 Rust nshm 和运行时部件满足清单条目写明的包的需要。没有新包（应用无法运行的条目会在日志里写明原因）、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
 
 传入 `url` 时改为检查这个清单，前提是应用构建时将 `updater.source` 或 `updater.packages.source` 设为 `"runtime"`（见[运行时指定的更新源](../docs/ota-updates.md#运行时指定的更新源)）。签名仍按 `nsh.json` 里的密钥校验，和其他来源一样；`downloadPackage` 下载的是这次检查找到的包。应用没有 `"source": "runtime"`、URL 不是 HTTPS（配了 `"allowHttp": true` 时可以是明文 HTTP），或 URL 带用户名或密码时拒绝。配了 `"source": "runtime"` 又没有 `github` 或 `url` 的应用必须传 `url`。
 
@@ -195,7 +208,9 @@ function downloadPackage(onProgress?: ((progress: UpdateProgress) => void) | nul
 function restartToPackage(): Promise<void>;
 ```
 
-在 macOS、Windows 和 Linux 上，像 `Application.restart()` 一样重启应用并进入下载好的包；只有失败时 promise 才会结束。没有下载任何包时拒绝；在 iOS 和 Android 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，包在应用下次启动时运行。
+在 macOS、Windows 和 Linux 上，应用会像调用 `Application.restart()` 一样重启，随后运行下载好的包。Promise 仅在失败时结束。
+启用更新功能后，若还没有下载好的包，调用会以 `ERR_NSH_UPDATE_NOT_DOWNLOADED` 拒绝。请先调用 `downloadPackage()`。
+在 iOS 和 Android 上，下载好的包会在下次启动时运行，此时调用会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
 
 ### runningPackage
 
@@ -243,6 +258,64 @@ if (found) {
   await restartToPackage().catch(() => {});
 }
 ```
+
+## 扩展
+
+`nsh.json` 声明了 `"extensions"`（应用提供给扩展的 API 和为扩展签名的根密钥）的应用，会在自己的代码之上运行扩展包，
+由 `nsh/extensions` 列出和激活。以下函数让扩展保持最新，规则与 OTA 包相同：每个扩展有自己的已下载、试运行和已安装版本，
+新版本从应用下次启动时开始运行（扩展不能卸载）。
+
+### checkForExtension
+
+```ts
+function checkForExtension(id: string, options?: {
+  locale?: string | null;
+  url?: string | null;
+}): Promise<ExtensionUpdate | null>;
+
+interface ExtensionUpdate {
+  id: string;
+  version: string;
+  build: number;
+  notes?: string | null;
+  size?: number | null;
+}
+```
+
+获取扩展的清单（`url`，用于 `nsh.json` 设置了 `"extensions": { "source": "runtime" }` 的应用），当其中的包比已安装的版本新
+（未安装时任何版本都算）且应用能运行它时（与 `checkForPackage` 相同），返回这个包。清单用应用的 `publicKey` 签名，且必须写明扩展的 `id`。
+没有新版本、应用不运行扩展，或在应用不更新的地方（Web、`nsh run`）时返回 `null`；`id` 不是单个路径段、没有传 `url`，
+以及 `checkForPackage` 会拒绝的情况下拒绝。
+
+### downloadExtension
+
+```ts
+function downloadExtension(
+  available: ExtensionUpdate,
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+): Promise<void>;
+```
+
+下载 `checkForExtension` 找到的版本，断点续传和重试与 `downloadPackage` 相同，并像应用下次启动时那样校验它：由
+`extensions.roots` 之一认证的发布密钥签名、是本应用的扩展且针对应用提供的 API、比已安装版本新、本运行时能运行。
+没有检查找到这个版本时以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝；下载失败或包被拒绝时以 `extension refused: …` 拒绝。
+
+### installedExtensions
+
+```ts
+function installedExtensions(): InstalledExtension[];
+
+interface InstalledExtension {
+  id: string;
+  version: string;
+  build: number;
+  api: string;
+  state: "running" | "trial" | "incompatible" | "failed";
+}
+```
+
+本次运行看到的、为应用安装的扩展，按 id 排序：已加载（`"running"`；首次运行时为 `"trial"`；激活抛出异常后为 `"failed"`）
+或未加载（`"incompatible"`：为应用的其他 API 构建）。在应用不更新的地方为空。
 
 ## 进行中的调用
 

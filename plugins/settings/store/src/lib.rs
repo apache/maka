@@ -23,30 +23,32 @@ pub mod access;
 pub mod bootstrap_export;
 mod catalog;
 mod changes;
+pub mod channel_media;
 pub mod channels;
 pub mod connection_summaries;
 pub mod connection_test;
 mod database;
 mod effect_snapshot;
 mod mcp_trust;
-pub use effect_snapshot::{ConnectionObservation, UsageObservation};
+pub use effect_snapshot::{ConnectionObservation, UsageFingerprint, UsageObservation};
 pub use mcp_trust::ProjectMcpDecision;
 pub mod model_catalog;
 pub mod model_fetch;
+pub mod model_shares;
 pub mod network;
 pub mod oauth;
 pub mod onboarding;
 pub mod plugin_authorization;
 mod plugin_credentials;
 mod policy;
-pub use policy::MemoryAuthority;
+pub use policy::{DictationCatalogSnapshot, MemoryAuthority};
 pub mod pricing;
 pub mod projection;
 pub mod public_catalog;
 pub mod remote_access;
 mod vault;
 
-use maka_event_log::{StoreError, connection::OwnedConnection, root::RootOwner};
+use maka_event_log::{StoreError, connection::SharedConnectionLease, root::RootOwner};
 use rusqlite::Connection;
 use std::sync::{
     Arc, Weak,
@@ -88,10 +90,11 @@ impl From<StoreError> for ConfigError {
 pub(crate) enum TransactionMode {
     Deferred,
     Immediate,
+    ShareSnapshot,
 }
 
 pub struct ConfigurationStore {
-    connection: OwnedConnection,
+    connection: SharedConnectionLease,
     owner: Weak<RootOwner>,
     change_revision: Arc<AtomicU64>,
     runtime_policy_revision: Arc<tokio::sync::watch::Sender<u64>>,
@@ -101,12 +104,14 @@ impl ConfigurationStore {
     pub async fn for_root(owner: Arc<RootOwner>) -> Result<Self> {
         owner.validate_current()?;
         let signal_owner = Arc::downgrade(&owner);
+        let change_revision = owner.configuration_change_revision();
         let runtime_policy_revision = owner.runtime_policy_revision();
-        let connection = database::open(owner).await?;
+        let slot = owner.configuration_connection_slot();
+        let connection = slot.acquire(|| database::open(owner)).await?;
         Ok(Self {
             connection,
             owner: signal_owner,
-            change_revision: Arc::new(AtomicU64::new(0)),
+            change_revision,
             runtime_policy_revision,
         })
     }
@@ -143,7 +148,9 @@ impl ConfigurationStore {
                         connection,
                         match mode {
                             TransactionMode::Deferred => rusqlite::TransactionBehavior::Deferred,
-                            TransactionMode::Immediate => rusqlite::TransactionBehavior::Immediate,
+                            TransactionMode::Immediate | TransactionMode::ShareSnapshot => {
+                                rusqlite::TransactionBehavior::Immediate
+                            }
                         },
                     )?;
                     match operation(&tx) {
@@ -152,7 +159,9 @@ impl ConfigurationStore {
                                 .commit()
                                 .map(|()| value)
                                 .map_err(|_| ConfigError::CommitUnknown);
-                            if connection.total_changes() != before {
+                            if !matches!(mode, TransactionMode::ShareSnapshot)
+                                && connection.total_changes() != before
+                            {
                                 change_revision.fetch_add(1, Ordering::Release);
                                 if let Some(owner) = owner.upgrade() {
                                     owner.control_source_changed();

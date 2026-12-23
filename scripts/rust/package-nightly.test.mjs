@@ -19,10 +19,11 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, matchesGlob } from 'node:path';
 import test from 'node:test';
+import { parse } from 'yaml';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
 import {
   artifactNames,
@@ -34,9 +35,107 @@ import {
   releaseBuildEnv,
   renderInnoSetupScript,
   renderInstallScript,
+  signMacReleaseArtifacts,
   tarballIntegrity,
   windowsTarExecutable,
 } from './package-nightly.mjs';
+
+test('Linux release jobs publish disjoint archives and unblock compatibility on x64 desktop alone', async (t) => {
+  const github = async (path) =>
+    parse(await readFile(new URL('../../.github/' + path, import.meta.url), 'utf8'));
+  const { jobs } = await github('workflows/build-release-artifacts.yml');
+  const gate = jobs['compat-gate'];
+  const [desktop] = gate.needs;
+  assert.equal(gate.needs.length, 1);
+  const action = './.github/actions/build-distribution-target';
+  const inputs = (job) => job.steps.find((step) => step.uses === action).with;
+  assert.equal(inputs(jobs[desktop]).target, 'linux-x64-gnu');
+  assert.equal(inputs(jobs[desktop]).variant, 'desktop');
+  assert.equal(jobs[desktop].needs, undefined);
+  assert.equal(jobs.build.needs, undefined);
+  const arm = jobs['build-linux-arm64'];
+  assert.deepEqual(arm.needs, ['v8-linux-arm64']);
+  assert.equal(inputs(arm).save_v8_cache, 'false');
+  assert.equal(inputs(jobs.build).target, '${{ matrix.target }}');
+  for (const job of [jobs.build, arm]) assert.equal(inputs(job).variant, '${{ matrix.variant }}');
+  const builds = [
+    inputs(jobs[desktop]),
+    ...jobs.build.strategy.matrix.include,
+    ...arm.strategy.matrix.variant.map((variant) => ({ target: inputs(arm).target, variant })),
+  ];
+  const { runs } = await github('actions/build-distribution-target/action.yml');
+  const build = runs.steps.find((step) => step.id === 'build');
+  assert.equal(build.env.VARIANT, '${{ inputs.variant }}');
+  assert.equal(
+    runs.steps.find((step) => step.with?.path === 'dist-out/*').with.name,
+    '${{ steps.build.outputs.artifact }}',
+  );
+  const dir = await mkdtemp(join(tmpdir(), 'maka-distribution-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const channel of ['nightly', 'release']) {
+    const caller = await github('workflows/' + channel + '.yml');
+    const collector = Object.values(caller.jobs)
+      .flatMap((job) => job.steps ?? [])
+      .find((step) => step.with?.path === 'dist' && step.with.pattern);
+    assert.equal(collector.with['merge-multiple'], true);
+    const artifacts = [];
+    const packNpm = channel === 'nightly';
+    for (const { target, variant } of builds) {
+      const output = join(dir, channel + '-' + target + '-' + variant);
+      const stdout = execFileSync(
+        'bash',
+        ['-ec', 'node() { printf "%s\\n" "$@"; }\n' + build.run],
+        {
+          encoding: 'utf8',
+          env: {
+            PATH: process.env.PATH,
+            GITHUB_OUTPUT: output,
+            RELEASE_CHANNEL: channel,
+            RELEASE_TARGET: target,
+            RELEASE_VERSION: '1.2.3',
+            VARIANT: variant,
+            PACK_NPM: String(packNpm),
+          },
+        },
+      );
+      const args = stdout.trim().split('\n');
+      const name = (await readFile(output, 'utf8')).match(/^artifact=(.+)$/mu)[1];
+      assert.ok(matchesGlob(name, collector.with.pattern), name);
+      assert.equal(args[args.indexOf('--target') + 1], target);
+      assert.equal(args[args.indexOf('--variant') + 1], variant);
+      assert.equal(args.includes('--npm-output'), packNpm && variant === 'desktop');
+      assert.equal(args.includes('--v8-output'), variant === 'desktop');
+      artifacts.push(name);
+    }
+    const download = gate.steps.find((step) => step.with?.path === 'compat-pkg');
+    assert.equal(artifacts[0], download.with.name.replace('${{ inputs.channel }}', channel));
+    assert.deepEqual(
+      artifacts.sort(),
+      [
+        'darwin-arm64',
+        'linux-arm64-gnu',
+        'linux-arm64-gnu-headless',
+        'linux-x64-gnu',
+        'linux-x64-gnu-headless',
+        'win32-x64',
+      ].map((suffix) => channel + '-pkg-' + suffix),
+    );
+  }
+});
+
+test('headless only accepts a Linux archive destination', async () => {
+  const options = { target: 'linux-x64-gnu', variant: 'headless', version: '1.2.3' };
+  for (const extra of [{ target: 'win32-x64' }, { npmOutput: 'npm-out' }, { v8Output: 'v8-out' }]) {
+    await assert.rejects(
+      buildAndPackageNightly({ ...options, ...extra }),
+      /only produce a Linux runtime archive/,
+    );
+  }
+  await assert.rejects(
+    buildAndPackageNightly({ ...options, variant: 'typo' }),
+    /Unsupported distribution variant/,
+  );
+});
 
 test('packageNightly packages linux-arm64-gnu with install.sh and all legal files', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'maka-pkg-linux-'));
@@ -445,6 +544,10 @@ test('renderInstallScript emits valid shell for nightly and release channels and
   assert.ok(nightly.includes('TAG="${MAKA_TAG:-nightly}"'));
   assert.ok(nightly.includes('Maka-nightly-macos-arm64.tar.gz'));
   assert.ok(nightly.includes('install-cli-path'));
+  for (const script of [nightly, release]) {
+    assert.match(script, /maka-desktop-shell" %u\nMimeType=x-scheme-handler\/maka;/);
+    assert.ok(script.includes('update-desktop-database'));
+  }
 
   const nightlyPath = join(dir, 'nightly.sh');
   const releasePath = join(dir, 'release.sh');
@@ -489,4 +592,121 @@ test('renderInstallScript emits valid shell for nightly and release channels and
   });
   const invoked = execFileSync('cat', [join(fakeHome, 'maka-invoked.txt')], { encoding: 'utf8' });
   assert.equal(invoked.trim(), 'install-cli-path');
+});
+
+test('signMacReleaseArtifacts rejects non-Developer-ID identities and partial notarization credentials', async () => {
+  await assert.rejects(
+    () =>
+      signMacReleaseArtifacts({
+        directory: tmpdir(),
+        version: '0.4.0',
+        channel: 'release',
+        platform: 'darwin',
+        env: { MAKA_CODESIGN_IDENTITY: '-' },
+      }),
+    /Developer ID/,
+  );
+  await assert.rejects(
+    () =>
+      signMacReleaseArtifacts({
+        directory: tmpdir(),
+        version: '0.4.0',
+        channel: 'release',
+        platform: 'darwin',
+        requireNotarization: true,
+        env: {
+          MAKA_CODESIGN_IDENTITY: 'Developer ID Application: Apache Software Foundation (TEST)',
+          APPLE_API_KEY: '/tmp/key.p8',
+        },
+      }),
+    /Notarization requires all three/,
+  );
+});
+
+test('signMacReleaseArtifacts extracts, signs, rebuilds DMG, notarizes, and atomically replaces the macOS archive', {
+  skip: process.platform !== 'darwin' && 'macOS tar/signing flow',
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-sign-macos-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const srcStage = join(dir, 'src');
+  const outDir = join(dir, 'dist');
+  await mkdir(join(srcStage, 'Maka.app/Contents/MacOS'), { recursive: true });
+  await mkdir(outDir, { recursive: true });
+  const makaBin = join(srcStage, 'Maka.app/Contents/MacOS/maka');
+  await writeFile(makaBin, 'unsigned');
+  await chmod(makaBin, 0o755);
+  const tarPath = join(outDir, 'Maka-0.4.0-macos-arm64.tar.gz');
+  const dmgPath = join(outDir, 'Maka-0.4.0-macos-arm64.dmg');
+  await writeFile(dmgPath, 'unsigned-dmg');
+  execFileSync('/usr/bin/tar', ['-czf', tarPath, '-C', srcStage, 'Maka.app']);
+
+  const calls = [];
+  const result = await signMacReleaseArtifacts({
+    directory: outDir,
+    version: '0.4.0',
+    channel: 'release',
+    requireNotarization: true,
+    env: {
+      MAKA_CODESIGN_IDENTITY: 'Developer ID Application: Apache Software Foundation (TEST)',
+      APPLE_API_KEY: '/tmp/AuthKey.p8',
+      APPLE_API_KEY_ID: 'KEY123',
+      APPLE_API_ISSUER: 'ISSUER123',
+    },
+    signBundle: async (appPath, opts) => {
+      calls.push(['sign', opts.identity, opts.executables]);
+      await writeFile(join(appPath, 'Contents/MacOS/maka'), 'signed-only');
+      await chmod(join(appPath, 'Contents/MacOS/maka'), 0o755);
+    },
+    createDmg: async (_appPath, stagedDmgPath, volumeName) => {
+      calls.push(['dmg', volumeName]);
+      await writeFile(stagedDmgPath, 'unsigned-rebuilt-dmg');
+    },
+    signDmg: async (stagedDmgPath, identity) => {
+      calls.push(['signDmg', identity, stagedDmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg')]);
+      await writeFile(stagedDmgPath, 'signed-dmg-bytes');
+    },
+    notarize: (stagedDmgPath, appPath) => {
+      calls.push([
+        'notarize',
+        stagedDmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg'),
+        appPath.endsWith('Maka.app'),
+      ]);
+      // Simulate stapler writing offline tickets to both DMG and Maka.app.
+      execFileSync('/bin/sh', [
+        '-c',
+        'printf "stapled-dmg" > "$1" && printf "stapled-ticket" > "$2/Contents/CodeResources.ticket"',
+        '--',
+        stagedDmgPath,
+        appPath,
+      ]);
+      return true;
+    },
+  });
+
+  assert.equal(result.notarized, true);
+  assert.deepEqual(calls, [
+    [
+      'sign',
+      'Developer ID Application: Apache Software Foundation (TEST)',
+      ['maka', 'maka-python-worker'],
+    ],
+    ['dmg', 'Maka 0.4.0'],
+    ['signDmg', 'Developer ID Application: Apache Software Foundation (TEST)', true],
+    ['notarize', true, true],
+  ]);
+
+  assert.equal(await readFile(result.installerPath, 'utf8'), 'stapled-dmg');
+  const verifyDir = join(dir, 'verify');
+  await mkdir(verifyDir, { recursive: true });
+  execFileSync('/usr/bin/tar', ['-xzf', result.archivePath, '-C', verifyDir]);
+  assert.equal(
+    await readFile(join(verifyDir, 'Maka.app/Contents/MacOS/maka'), 'utf8'),
+    'signed-only',
+  );
+  assert.equal(
+    await readFile(join(verifyDir, 'Maka.app/Contents/CodeResources.ticket'), 'utf8'),
+    'stapled-ticket',
+  );
+  assert.equal((await stat(join(verifyDir, 'Maka.app'))).mode & 0o777, 0o755);
+  assert.equal((await stat(join(verifyDir, 'Maka.app/Contents/MacOS/maka'))).mode & 0o777, 0o755);
 });

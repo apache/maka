@@ -12,7 +12,13 @@
 //! it comes into sight again ([`reveal`]). The renderers' events reach the
 //! app as the views' `NativeEvent`s.
 
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_core::{
@@ -40,15 +46,35 @@ pub(crate) struct SurfaceGpu {
     views: Option<GpuViews>,
     /// The GPU views, to size them and tell those out of sight.
     shown: Vec<glib::WeakRef<NshView>>,
-    ticking: bool,
+    /// The root view whose frame clock runs the tick callback: that of a
+    /// window that shows ([`crate::window::tick_root`]).
+    ticking: Option<NshView>,
+    /// Shared with [`GpuViews::on_ready`]: while a tick callback runs, the
+    /// next clock tick collects events and frames without scheduling an idle.
+    ticking_active: Arc<AtomicBool>,
     /// The surface, for its tick callback (set with the first view).
     surface: std::rc::Weak<Surface>,
 }
 
 impl SurfaceGpu {
-    fn views(&mut self) -> &mut GpuViews {
-        self.views
-            .get_or_insert_with(|| GpuViews::new(nsh_engine::shader::PixelFormat::Rgba))
+    fn views(&mut self, surface_key: u64) -> &mut GpuViews {
+        let ticking = &self.ticking_active;
+        self.views.get_or_insert_with(|| {
+            let views = GpuViews::new(nsh_engine::shader::PixelFormat::Rgba);
+            let ticking = Arc::clone(ticking);
+            views.on_ready(move || {
+                if !ticking.load(Ordering::SeqCst) {
+                    // Always asynchronous (unlike `MainContext::invoke`, which
+                    // runs synchronously when called on the main thread).
+                    glib::idle_add_once(move || {
+                        if let Some(surface) = Surface::by_key(surface_key) {
+                            ready(&surface);
+                        }
+                    });
+                }
+            });
+            views
+        })
     }
 }
 
@@ -68,7 +94,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, source: Option<GpuSourc
         if !gpu.shown.iter().any(|w| w.upgrade().as_ref() == Some(view)) {
             gpu.shown.push(view.downgrade());
         }
-        gpu.views().set(view.id(), source);
+        gpu.views(surface.key()).set(view.id(), source);
     }
     view.redraw();
     start(surface);
@@ -93,7 +119,11 @@ pub(crate) fn props(
     if view.state().gpu.is_none() {
         return false;
     }
-    surface.gpu.borrow_mut().views().set_props(view.id(), props);
+    surface
+        .gpu
+        .borrow_mut()
+        .views(surface.key())
+        .set_props(view.id(), props);
     start(surface);
     true
 }
@@ -171,24 +201,97 @@ fn sync(surface: &Surface) -> bool {
     views.wants_frame()
 }
 
-/// Starts the root's tick callback while a view wants a frame.
+/// The render thread or an external [`nsh_gpu::GpuWaker`] signalled readiness
+/// while the tick callback was idle: deliver any pending events and restart
+/// ticking if a view wants a frame.
+fn ready(surface: &Rc<Surface>) {
+    let events = match surface.gpu.try_borrow_mut() {
+        Ok(mut gpu) => gpu
+            .views
+            .as_mut()
+            .map(GpuViews::take_events)
+            .unwrap_or_default(),
+        // Re-schedule instead of dropping a coalesced wake if `surface.gpu` is
+        // transiently borrowed.
+        Err(_) => {
+            let key = surface.key();
+            glib::idle_add_once(move || {
+                if let Some(surface) = Surface::by_key(key) {
+                    ready(&surface);
+                }
+            });
+            return;
+        }
+    };
+    send_events(surface, events);
+    start(surface);
+}
+
+fn send_events(surface: &Surface, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
+    for (id, name, data) in events {
+        surface.event(
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native { name, data },
+        );
+    }
+}
+
+/// Starts the tick callback while a view wants a frame, on the clock of a
+/// window that shows: under `run_app` the main window stays hidden while
+/// the app's own `window()` shows the content, and a hidden window's clock
+/// never ticks (#5688).
 fn start(surface: &Surface) {
-    if surface.gpu.borrow().ticking || !sync(surface) {
+    if !sync(surface) {
         return;
     }
+    let root = crate::window::tick_root(surface);
     let weak = {
         let mut gpu = surface.gpu.borrow_mut();
-        gpu.ticking = true;
+        if gpu.ticking.as_ref() == Some(&root) {
+            return;
+        }
+        gpu.ticking = Some(root.clone());
+        gpu.ticking_active.store(true, Ordering::SeqCst);
         gpu.surface.clone()
     };
-    surface.root.add_tick_callback(move |_, _| {
-        let go_on = weak.upgrade().is_some_and(|s| frame(&s));
-        if go_on {
+    root.add_tick_callback(move |view, _| {
+        let Some(surface) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        // Another window's clock took over.
+        if surface.gpu.borrow().ticking.as_ref() != Some(view) {
+            return glib::ControlFlow::Break;
+        }
+        if frame(&surface) {
+            return glib::ControlFlow::Continue;
+        }
+        // Clear `ticking_active` first, then re-check once to close the Dekker
+        // window with `on_ready` checking `ticking_active`. A newer clock may
+        // have taken over while the frame ran.
+        let (events, more) = {
+            let mut gpu = surface.gpu.borrow_mut();
+            if gpu.ticking.as_ref() != Some(view) {
+                return glib::ControlFlow::Break;
+            }
+            gpu.ticking = None;
+            gpu.ticking_active.store(false, Ordering::SeqCst);
+            let events = gpu
+                .views
+                .as_mut()
+                .map(GpuViews::take_events)
+                .unwrap_or_default();
+            let more = gpu.views.as_ref().is_some_and(GpuViews::wants_frame);
+            if more {
+                gpu.ticking = Some(view.clone());
+                gpu.ticking_active.store(true, Ordering::SeqCst);
+            }
+            (events, more)
+        };
+        send_events(&surface, events);
+        if more {
             glib::ControlFlow::Continue
         } else {
-            if let Some(surface) = weak.upgrade() {
-                surface.gpu.borrow_mut().ticking = false;
-            }
             glib::ControlFlow::Break
         }
     });
@@ -228,13 +331,7 @@ fn frame(surface: &Rc<Surface>) -> bool {
         }
         views.take_events()
     };
-    for (id, name, data) in events {
-        surface.event(
-            id,
-            EventKind::NativeEvent,
-            EventPayload::Native { name, data },
-        );
-    }
+    send_events(surface, events);
     surface
         .gpu
         .borrow()
@@ -248,6 +345,22 @@ pub(crate) fn reveal(surface: &Rc<Surface>) {
     if surface.gpu.borrow().views.is_some() {
         start(surface);
     }
+}
+
+/// Runs [`reveal`] on the frame clock of `toplevel`: the root's window and
+/// each window the app opens, which has a clock of its own.
+pub(crate) fn reveal_on_frames(toplevel: &gtk::Widget, surface: &Rc<Surface>) {
+    let weak = Rc::downgrade(surface);
+    toplevel.connect_realize(move |toplevel| {
+        if let Some(clock) = toplevel.frame_clock() {
+            let weak = weak.clone();
+            clock.connect_layout(move |_| {
+                if let Some(surface) = weak.upgrade() {
+                    reveal(&surface);
+                }
+            });
+        }
+    });
 }
 
 /// Draws a GPU view's last frame over its box, inside its rounded corners.

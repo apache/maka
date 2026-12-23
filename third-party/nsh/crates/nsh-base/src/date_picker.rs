@@ -4,7 +4,8 @@
 //! `DatePickerState`).
 //!
 //! - **The popup** is `Select`'s (`popup::dropdown`): at the trigger on
-//!   the desktops, a sheet at the bottom on touch screens; a press outside,
+//!   the desktops, a sheet at the bottom on touch screens, or the one
+//!   `presentation` picks on any device; a press outside,
 //!   the backdrop, Escape and back close it, the trigger and Return open
 //!   and close it. It holds the app's `header`, the presets (`presets`, a
 //!   column of buttons, each its label and an optional description under
@@ -17,9 +18,9 @@
 //!   `Calendar`'s (a start the app does not set as `value` goes when the
 //!   popup closes); with `timePrecision` the popup stays open for the time
 //!   on the desktops, every change is reported, and a press on the
-//!   selected day again closes it, while on touch screens (the sheet) a
-//!   tap on a day picks it at its time and closes the sheet, as without a
-//!   time. A preset is the value and closes it. Each close is asked
+//!   selected day again closes it, while in a sheet (touch screens by
+//!   default) a tap on a day picks it at its time and closes the sheet, as
+//!   without a time. A preset is the value and closes it. Each close is asked
 //!   through `onOpenChange` with its reason (`select` for a pick), so an
 //!   app that controls `open` keeps the popup open on a pick and closes it
 //!   from its `footer`'s Apply. With `cleanable`, the clear button and
@@ -37,15 +38,19 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use nsh_core::{
     AccessibilityValue,
     element::{JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Style, TextPartStyle, TsTypes},
+    geometry::Axis,
     keymap::When,
     prelude::*,
 };
 
 use crate::{
+    MenuPresentation,
     calendar::{
-        self, CalendarEntry, CalendarMonth, Config, Date, Grid, Matcher, YearRange, iso, parse_date,
+        self, CalendarEntry, CalendarMonth, Config, Date, Grid, Matcher, YearRange, iso,
+        parse_date, written,
     },
-    popup::{self, DropdownFrame, OpenChangeReason, OpenState, Presence},
+    popup::{self, DropdownFrame, OpenChangeReason, OpenState, PopupPlatform, Presence},
+    roving::{Pattern, Roving, member},
     time_field::{self, FieldConfig, HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision},
 };
 
@@ -119,12 +124,14 @@ impl DateTime {
     }
 
     /// A complete value in `format` (`chrono`'s), a range's ends joined by
-    /// ` - `.
+    /// ` - `. None for an incomplete value, and for a format `chrono` cannot
+    /// write (an unknown specifier, a lone `%`).
     pub fn format(&self, format: &str) -> Option<SharedString> {
         match self {
-            Self::Single(Some(v)) => Some(v.format(format).to_string().into()),
+            Self::Single(Some(v)) => written(v.format(format)).map(Into::into),
             Self::Range(Some(a), Some(b)) => {
-                Some(format!("{} - {}", a.format(format), b.format(format)).into())
+                let (a, b) = (written(a.format(format))?, written(b.format(format))?);
+                Some(format!("{a} - {b}").into())
             }
             _ => None,
         }
@@ -373,9 +380,9 @@ pub struct DatePickerProps {
     pub date_format: Prop<Option<SharedString>>,
     /// Edit the time of day too, down to this (`gpui-component`'s
     /// `time_precision`): a time field under the calendar of a single
-    /// date. Picking a day then keeps the popup open on the desktops (the
-    /// selected day again closes it); on touch screens a tap on a day
-    /// still closes the sheet, which opens again for the time.
+    /// date. Picking a day then keeps the popup open (the selected day
+    /// again closes it); in a sheet (touch screens by default) a tap on a
+    /// day still closes the sheet, which opens again for the time.
     pub time_precision: Prop<Option<TimePrecision>>,
     /// How the time field counts the hours (default `"h23"`).
     #[prop(default)]
@@ -404,43 +411,66 @@ pub struct DatePickerProps {
     pub disabled_matcher: Prop<Option<Matcher>>,
     /// The years the calendar's year view pages through, `[start, end)`.
     pub year_range: Prop<Option<YearRange>>,
-    /// Desktops: the side of the trigger the popup goes on (default
+    /// How the calendar presents itself: `"auto"` (default, a popup at the
+    /// trigger on the desktops, a sheet at the bottom on phones and
+    /// tablets), `"popover"` (always a popup at the trigger) or `"sheet"`
+    /// (always a sheet at the bottom over a backdrop), as `Menu`'s
+    /// `presentation`. A change while it is open or on its way out applies
+    /// at its next opening.
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
+    /// As a popup: the side of the trigger the popup goes on (default
     /// `"bottom"`).
     #[prop(default)]
     pub placement: Prop<Placement>,
-    /// Desktops: how it lines up with the trigger (default `"start"`).
+    /// As a popup: how it lines up with the trigger (default `"start"`).
     #[prop(default = Align::Start)]
     pub align: Prop<Align>,
-    /// Desktops: the gap between the trigger and the popup.
+    /// As a popup: the gap between the trigger and the popup.
     #[prop(default)]
     pub offset: Prop<Points>,
-    /// Desktops: the distance it keeps from the edges of the safe area.
+    /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
-    /// The classes of the popup (desktops) or sheet (touch screens).
+    /// The classes of the popup or sheet.
     pub popup_class: Prop<Option<SharedString>>,
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
-    /// Desktops: classes the popup has in its first frame, which its
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
+    /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
     /// `popupClass` and `popupStyle`, as a state's styles do. A sheet
     /// comes in with its own motion.
     pub popup_starting_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup in its first frame, over
+    /// As a popup: the inline style of the popup in its first frame, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_starting_style: Prop<Style>,
-    /// Desktops: classes the popup has while it goes: it stays, taking no
+    /// As a popup: classes the popup has while it goes: it stays, taking no
     /// presses, until the transitions it has then ran (`onClose` after),
     /// so they run its exit.
     pub popup_ending_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup while it goes, over
+    /// As a popup: the inline style of the popup while it goes, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_ending_style: Prop<Style>,
-    /// Touch screens: the classes of the backdrop behind the sheet.
+    /// As a sheet: the classes of the backdrop behind the sheet.
     pub backdrop_class: Prop<Option<SharedString>>,
     /// The inline style of the backdrop, over its classes.
     #[prop(default)]
@@ -600,7 +630,8 @@ fn display_format(precision: Option<TimePrecision>, cycle: HourCycle) -> String 
 
 /// A date, a range of dates or a date and time picked from a calendar in a
 /// popup at the app's `trigger` (`gpui-component`'s `DatePicker`): on the
-/// desktops at the trigger, on phones and tablets a sheet at the bottom.
+/// desktops at the trigger, on phones and tablets a sheet at the bottom
+/// (`presentation` picks one on any device).
 /// Picking a complete date sets the value and closes it; with
 /// `timePrecision` a time field under the calendar edits the time, and on
 /// the desktops the popup stays open after a day is picked (the selected
@@ -622,6 +653,10 @@ fn display_format(precision: Option<TimePrecision>, cycle: HourCycle) -> String 
 #[component]
 pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
+    // A disabled date picker never shows its popup, even with `defaultOpen` or
+    // a controlled `open = true`.
+    let shown = move || open.get() && !props.disabled.get();
+    let shown_untracked = move || open.get_untracked() && !props.disabled.get_untracked();
     let own = signal(props.default_value.get_untracked());
     let current = computed(move || match props.value.get() {
         DatePickerValue::Controlled(v) => v,
@@ -653,11 +688,24 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
     let anchor = element_ref();
     // Opened by a pointer, the list gives the keyboard focus back where it
     // was as it closes, not to the trigger (`back`).
-    crate::popup::note_focus_origin(move || open.get(), anchor);
+    crate::popup::note_focus_origin(shown, anchor);
     let width = signal(None::<Points>);
     let focused = signal(false);
+    // Turning disabled closes an uncontrolled popup (so re-enabling later
+    // does not reopen it) and drops any keyboard focus on the trigger.
+    effect(move || {
+        if props.disabled.get() {
+            untracked(|| {
+                open.reset_own();
+                if focused.get_untracked() {
+                    focused.set(false);
+                    anchor.blur();
+                }
+            });
+        }
+    });
     let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
-        if next && props.disabled.get_untracked() {
+        if props.disabled.get_untracked() {
             return;
         }
         if open.get_untracked() == next {
@@ -686,6 +734,9 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
     let clear = {
         let change = change.clone();
         Rc::new(move || {
+            if props.disabled.get_untracked() {
+                return;
+            }
             // Nothing to clear: Delete / Backspace on an empty trigger (or a
             // second press before the button unmounts) must not emit a change.
             if !date.with_untracked(Date::is_some) {
@@ -717,7 +768,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                     for_focus: true,
                     ..Default::default()
                 },
-                move |_| change(!open.get_untracked(), OpenChangeReason::TriggerPress),
+                move |_| change(!shown_untracked(), OpenChangeReason::TriggerPress),
             );
             for key in ["delete", "backspace"] {
                 let clear = clear.clone();
@@ -729,7 +780,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                         ..Default::default()
                     },
                     move |_| {
-                        if !open.get_untracked() && props.cleanable.get_untracked() {
+                        if !shown_untracked() && props.cleanable.get_untracked() {
                             clear();
                         }
                     },
@@ -746,7 +797,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         })
     };
     let presence = Presence {
-        open: Rc::new(move || open.get()),
+        open: Rc::new(shown),
         dismiss,
         shown: Rc::new(move |shown| {
             if shown {
@@ -755,15 +806,18 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             }
             cx.emit(DatePickerEvent::Close);
         }),
-        // Back to the trigger, unless a press outside or the app's
-        // `onChange` took the keyboard somewhere else.
+        // Back to the trigger, unless a press outside, disabling the picker or
+        // the app's `onChange` took the keyboard somewhere else.
         back: Rc::new(move |popup| {
-            if open.take_closed_by() != Some(OpenChangeReason::PressOutside) {
+            let reason = open.take_closed_by();
+            if !props.disabled.get_untracked() && reason != Some(OpenChangeReason::PressOutside) {
                 anchor.focus_back(popup);
             }
         }),
+        position: None,
     };
     let frame = DropdownFrame {
+        presentation: props.presentation,
         placement: props.placement,
         align: props.align,
         offset: props.offset,
@@ -776,6 +830,10 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         popup_ending_style: props.popup_ending_style,
         backdrop_class: props.backdrop_class,
         backdrop_style: props.backdrop_style,
+        platform: PopupPlatform {
+            macos: props.popup_macos,
+            windows: props.popup_windows,
+        },
     };
     let config = Config {
         default_month: props.default_month,
@@ -822,6 +880,9 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             let picked: Rc<dyn Fn(Date)> = {
                 let change = change.clone();
                 Rc::new(move |d: Date| {
+                    if props.disabled.get_untracked() {
+                        return;
+                    }
                     // A range's start: the popup stays for its end.
                     if !d.is_complete() {
                         cx.emit(DatePickerEvent::ChangeStart(PickedDate {
@@ -856,24 +917,32 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                         return None;
                     }
                     let change = change.clone();
+                    // One stop of Tab for the column: Up / Down (Home /
+                    // End) move between the presets, Return / Space
+                    // chooses one (WAI-ARIA's dialog has every control in
+                    // the tab sequence).
+                    let group = Roving::new(Pattern::Toolbar(Axis::Vertical));
                     let buttons = presets
                         .into_iter()
                         .map(|p| {
                             let change = change.clone();
                             let label = p.label.clone();
                             let description = p.description.clone();
-                            view()
+                            let node = element_ref();
+                            let item = group.register(node, false.into(), props.disabled, || {});
+                            member(view(), &node, Some(item))
                                 .role(AccessibilityRole::Button)
                                 .label(label.clone())
                                 .when_some(description.clone(), |v, d| {
                                     v.accessibility_description(d)
                                 })
-                                // Not a stop of Tab (`gpui-component`'s
-                                // `tab_stop(false)`).
-                                .focusable(false)
+                                .disabled(props.disabled)
                                 .app_class(props.preset_class)
                                 .inline_style(move || props.preset_style.get())
                                 .on_press(move || {
+                                    if props.disabled.get_untracked() {
+                                        return;
+                                    }
                                     let v = p.value;
                                     let (start, end) = (
                                         v.start().map_or(untracked(default_time), |v| v.time()),
@@ -910,6 +979,9 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                 move || {
                     let field_time = move || times.get().0;
                     let changed: Rc<dyn Fn(NaiveTime)> = Rc::new(move |t| {
+                        if props.disabled.get_untracked() {
+                            return;
+                        }
                         set_times((t, times.get_untracked().1));
                         let d = date.get_untracked();
                         if d.is_complete() {
@@ -954,7 +1026,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
 
     // The terminal's marks are lit while the trigger has the keys or the
     // calendar is open.
-    let lit = move || focused.get() || open.get();
+    let lit = move || !props.disabled.get() && (focused.get() || shown());
     let toggle = change;
     let trigger = props.trigger.place({
         let toggle = toggle.clone();
@@ -967,7 +1039,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                 .disabled(props.disabled)
                 .focusable(move || !props.disabled.get())
                 .accessibility_state(move || AccessibilityState {
-                    expanded: Some(open.get()),
+                    expanded: Some(shown()),
                     has_popup: true,
                     disabled: props.disabled.get(),
                     ..AccessibilityState::default()
@@ -989,9 +1061,20 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                         })
                 })
                 .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
-                .on_focus(move || focused.set(true))
+                .on_focus(move || {
+                    if props.disabled.get_untracked() {
+                        anchor.blur();
+                        return;
+                    }
+                    focused.set(true);
+                })
                 .on_blur(move || focused.set(false))
-                .on_press(move || toggle(!open.get_untracked(), OpenChangeReason::TriggerPress))
+                .on_press(move || {
+                    if props.disabled.get_untracked() {
+                        return;
+                    }
+                    toggle(!shown_untracked(), OpenChangeReason::TriggerPress);
+                })
         }
     });
     let terminal = crate::terminal::is_terminal();
@@ -1021,7 +1104,10 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         // (`trigger_marks`), as a `Select`'s; dimmed with it.
         true => view().child(view().disabled(props.disabled).child(trigger).child(
             crate::terminal::trigger_marks(clear_button, lit, move || {
-                toggle(!open.get_untracked(), OpenChangeReason::TriggerPress)
+                if props.disabled.get_untracked() {
+                    return;
+                }
+                toggle(!shown_untracked(), OpenChangeReason::TriggerPress);
             }),
         )),
         false => view().child(trigger).child(clear_button),
@@ -1050,6 +1136,21 @@ mod tests {
         );
         assert_eq!(parse_date_time("2026-10-28T25:00"), None);
         assert_eq!(parse_date_time("tomorrow"), None);
+    }
+
+    #[test]
+    fn a_format_chrono_cannot_write_gives_no_text() {
+        let v = NaiveDate::from_ymd_opt(2026, 10, 28)
+            .unwrap()
+            .and_hms_opt(9, 5, 0)
+            .unwrap();
+        let single = DateTime::Single(Some(v));
+        let range = DateTime::Range(Some(v), Some(v));
+        assert_eq!(single.format("%H:%M").as_deref(), Some("09:05"));
+        for format in ["%Q", "%Z", "%"] {
+            assert_eq!(single.format(format), None, "{format}");
+            assert_eq!(range.format(format), None, "{format}");
+        }
     }
 
     #[test]

@@ -94,6 +94,8 @@ type PendingFence = (mpsc::Receiver<()>, Box<dyn FnOnce(Result<(), String>)>);
 pub struct TerminalSurface {
     view: Rc<AppView>,
     frames: RefCell<FrameClock>,
+    readback: RefCell<crate::render::Readback>,
+    accumulator: RefCell<nsh_terminal::FrameAccumulator>,
     admissions: RefCell<InputAdmissions>,
     on_frame: RefCell<Box<dyn FnMut(PreparedFrame)>>,
     error: Rc<RefCell<Option<String>>>,
@@ -133,6 +135,8 @@ impl TerminalSurface {
         let result = Self {
             view,
             frames: RefCell::new(frames),
+            readback: RefCell::default(),
+            accumulator: RefCell::default(),
             admissions: RefCell::default(),
             on_frame: RefCell::new(on_frame),
             error,
@@ -261,7 +265,7 @@ impl NativeSurface for TerminalSurface {
     }
     fn set_clipboard_text(&self, text: &str) {
         self.clipboard.borrow_mut().text = Some(text.to_owned());
-        if !crate::system::set_clipboard_text(text) {
+        if !crate::system::set_clipboard_text(self.view.surface().hwnd(), text) {
             *self.error.borrow_mut() = Some("cannot set Windows clipboard".into());
         }
     }
@@ -281,6 +285,11 @@ impl NativeSurface for TerminalSurface {
         }
         self.frames.borrow_mut().set_viewport(size, scale)?;
         self.cancel_pointer();
+        {
+            let mut acc = self.accumulator.borrow_mut();
+            acc.invalidate();
+            acc.resize(size.width.0 as u32, size.height.0 as u32);
+        }
         self.view
             .surface()
             .resized((size.width.0 as u32, size.height.0 as u32), scale);
@@ -369,29 +378,31 @@ impl NativeSurface for TerminalSurface {
             return false;
         }
         let scale = self.frames.borrow().scale();
-        let capture = crate::render::snapshot(surface, scale, None)
+        let mut readback = self.readback.borrow_mut();
+        let capture = crate::render::snapshot_into(&mut readback, surface, scale)
             .map_err(|e| e.to_string())
             .and_then(|pixels| {
-                let mut rgba = pixels.data;
-                for px in rgba.as_chunks_mut::<4>().0 {
-                    let a = px[3] as u32;
-                    let un = |v: u8| {
-                        (v as u32 * 255 + a / 2)
-                            .checked_div(a)
-                            .map_or(0, |q| q.min(255) as u8)
-                    };
-                    let (r, g, b) = (un(px[2]), un(px[1]), un(px[0]));
-                    px[0] = r;
-                    px[1] = g;
-                    px[2] = b;
-                }
-                self.frames.borrow_mut().prepare(rgba)
+                let mut acc = self.accumulator.borrow_mut();
+                let full = nsh_terminal::PixelRect::new(0, 0, pixels.width, pixels.height);
+                let Some((rgba, damage, opaque)) =
+                    acc.commit_bgra_premul(full, &pixels.data, pixels.width as usize * 4)
+                else {
+                    return Ok(None);
+                };
+                self.frames
+                    .borrow_mut()
+                    .prepare_damaged(rgba, damage, opaque)
+                    .map(Some)
             });
         match capture {
-            Ok(frame) => {
+            Ok(Some(frame)) => {
                 self.stamp.set(stamp);
                 (self.on_frame.borrow_mut())(frame);
                 true
+            }
+            Ok(None) => {
+                self.stamp.set(stamp);
+                false
             }
             Err(e) => {
                 *self.error.borrow_mut() = Some(e);
@@ -469,7 +480,7 @@ impl NativeSurface for TerminalSurface {
             self.cancel_pointer();
             crate::text_input::terminal_composition(self.view.surface(), "", "", None, false)?;
         }
-        crate::text_input::window_focus(self.view.surface(), active);
+        crate::text_input::window_focus_for(self.view.surface(), nsh_core::ROOT_ID, active);
         self.view.surface().activation_changed(active);
         crate::system::lifecycle_changed(self.view.surface());
         self.sync_focus();
@@ -507,6 +518,7 @@ impl NativeSurface for TerminalSurface {
         self.error.borrow_mut().take();
         self.admissions.borrow_mut().focus(None);
         self.frames.borrow_mut().revoke();
+        self.accumulator.borrow_mut().invalidate();
         self.cancel_pointer();
         let appearance = match config.environment.color_scheme {
             nsh_engine::ColorScheme::Light => crate::Appearance::Light,
@@ -1268,6 +1280,86 @@ mod tests {
         });
         assert_eq!(terminal.editor_text().as_deref(), Some("seed"));
         assert!(!terminal.pressable_bounds("edits:0").is_empty());
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn stranded_char_after_non_focusing_shortcut_fails_pause_input() {
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        use nsh_engine::{Bundle, EngineConfig};
+        use nsh_terminal::{DevicePixels, NativeSurface, size};
+
+        let code = nsh_bundler::compile_module(
+            "StrandedTerminalPause.tsx",
+            r#"
+            import { View, keymap, mount, signal } from "nsh";
+            mount(() => {
+                const count = signal(0);
+                keymap.bind("f7", () => count.update(n => n + 1), { when: "always" });
+                return <View style={{ flex: 1 }}>
+                    <View accessibilityLabel={`count:${count()}`} onPress={() => {}} style={{ width: 80, height: 20 }} />
+                </View>;
+            });
+            "#,
+            &[],
+        )
+        .unwrap();
+        let terminal = super::TerminalSurface::new(
+            EngineConfig::new(Bundle::source(code)),
+            size(DevicePixels(320), DevicePixels(240)),
+            1.0,
+            Box::new(|frame| {
+                frame.submit().unwrap().complete().unwrap();
+            }),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let until = |label: &str, ready: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                terminal.pump_with_draw(true);
+                assert_eq!(terminal.take_error(), None);
+                if ready() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{label}");
+                std::thread::yield_now();
+            }
+        };
+        until("initial mount", &mut || {
+            !terminal.pressable_bounds("count:0").is_empty() && !terminal.has_pending()
+        });
+        assert!(terminal.text_input_target().is_none());
+
+        // Trigger a non-focusing shortcut (F7) while blurred, then type `x` before the engine
+        // catches up; `flush_pending` must preserve `x` so `pause_input` reports the stranded char.
+        {
+            let _scope = terminal.scope();
+            let mut f7 = nsh_terminal::Keystroke::default();
+            f7.key = "f7".into();
+            terminal.key(f7, true, false);
+            let mut x = nsh_terminal::Keystroke::default();
+            x.key = "x".into();
+            x.key_char = Some("x".into());
+            terminal.key(x, true, false);
+        }
+        let stranded: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+        let slot = stranded.clone();
+        terminal.pause_input(Box::new(move |res| {
+            *slot.borrow_mut() = Some(res);
+        }));
+        until("pause_input settles", &mut || stranded.borrow().is_some());
+        assert_eq!(
+            *stranded.borrow(),
+            Some(Err("pending input has no editable focus target".into()))
+        );
+        terminal.shutdown();
     }
 
     #[test]

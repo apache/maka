@@ -1007,12 +1007,26 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// `view`'s frame changed: an image now shown larger than it was decoded
-/// loads the larger size, showing the smaller one meanwhile.
+/// The size `view` is to show its image at: the frame a running layout
+/// animation heads to, not the in-between one it shows (a load that ends
+/// mid-move would be sized for it and swapped again a bucket later), else
+/// its frame. None while it animates out: it is gone when it ends.
+fn target_size(view: &NshView) -> Option<Size<Points>> {
+    if crate::transition::animating_out(view) {
+        return None;
+    }
+    Some(crate::transition::frame_target(view).map_or(view.state().frame.size, |b| b.size))
+}
+
+/// `view`'s frame changed, or the move it animated ended: an image now
+/// shown larger than it was decoded loads the larger size, showing the
+/// smaller one meanwhile.
 pub(crate) fn resized(surface: &Surface, view: &NshView) {
+    let Some(frame) = target_size(view) else {
+        return;
+    };
     let (generation, source, want) = {
         let s = view.state();
-        let frame = s.frame.size;
         let Some(image) = s.image.as_ref() else {
             return;
         };
@@ -1144,7 +1158,10 @@ fn loaded(
                     image.placeholder_load = None;
                 }
             }
-            Err(message) => log::warn!("image failed: {message}"),
+            Err(message) => {
+                let uri = image.source.as_ref().map_or("", |s| &*s.uri);
+                log::warn!("image `{uri}` failed: {message}");
+            }
         }
         (events, id, image.fade.is_some(), hook)
     };
@@ -1179,6 +1196,44 @@ fn loaded(
     if result.is_ok() {
         resized(surface, view);
     }
+}
+
+/// The images a picture of `root` would miss, by URI: those of its shown
+/// image views still loading (a first load or a larger size), waiting for
+/// the view's first frame, or fading in while it is mapped, and the
+/// bitmaps its shown canvases still load. Views out of sight (hidden, or
+/// a screen under the top one) are left out, as failed images are: the
+/// view shows what it shows on error. A test's screenshot waits for none
+/// to be left ([`crate::agent`]).
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(root: &gtk::Widget) -> Vec<String> {
+    fn walk(widget: &gtk::Widget, uris: &mut Vec<String>) {
+        if !widget.is_visible() || !widget.is_child_visible() {
+            return;
+        }
+        if let Some(view) = widget.downcast_ref::<NshView>() {
+            let s = view.state();
+            if let Some(image) = s.image.as_ref()
+                && let Some(source) = &image.source
+                && (image.deferred
+                    || image.load.is_some()
+                    || (image.fade.is_some() && view.is_mapped()))
+            {
+                uris.push(source.uri.to_string());
+            }
+            if let Some(canvas) = s.canvas.as_ref() {
+                uris.extend(crate::canvas::loading(canvas));
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            walk(&c, uris);
+            child = c.next_sibling();
+        }
+    }
+    let mut uris = Vec::new();
+    walk(root, &mut uris);
+    uris
 }
 
 /// Advances a fade-in to frame time `now` (µs).
@@ -1282,6 +1337,22 @@ fn draw_texture(
     }
 }
 
+/// Draws `texture` at `rect`: its pixels as sharp squares when enlarged
+/// (`imageRendering: "pixelated"`), else as [`draw_texture`] draws them.
+fn draw_picture(
+    snapshot: &gtk::Snapshot,
+    texture: &gdk::Texture,
+    rect: &graphene::Rect,
+    scale: f32,
+    pixelated: bool,
+) {
+    if pixelated && texture.width() as f32 <= rect.width() * scale {
+        snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Nearest, rect);
+    } else {
+        draw_texture(snapshot, texture, rect, scale);
+    }
+}
+
 /// Draws one picture (`texture`, the frame showing) with the view's mode,
 /// tint and blur.
 fn draw_one(
@@ -1299,6 +1370,7 @@ fn draw_one(
         natural(own, source),
         (w, h),
     );
+    let pixelated = image.options.rendering.is_pixelated();
     // On the device pixel grid (the view's origin is on it): an edge
     // between two pixels is resampled across both.
     let snap = |v: f32| crate::view::snap(v, scale);
@@ -1321,12 +1393,12 @@ fn draw_one(
         Some(tint) => {
             // The mask is recorded first, then the source.
             snapshot.push_mask(gsk::MaskMode::Alpha);
-            draw_texture(snapshot, texture, &rect, scale);
+            draw_picture(snapshot, texture, &rect, scale, pixelated);
             snapshot.pop();
             snapshot.append_color(&crate::decor::rgba(tint), &rect);
             snapshot.pop();
         }
-        None => draw_texture(snapshot, texture, &rect, scale),
+        None => draw_picture(snapshot, texture, &rect, scale, pixelated),
     }
     if blur > 0.0 {
         snapshot.pop();
@@ -1371,6 +1443,91 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_lists_the_shown_images_still_loading() {
+        let _ = crate::gtk_test::run(loading_lists_the_shown_images_still_loading_inner);
+    }
+
+    fn loading_lists_the_shown_images_still_loading_inner() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        // A server that takes the request and never answers: the load
+        // stays in flight.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = format!("http://{}/slow.png", listener.local_addr().unwrap());
+        let _held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+        let surface = crate::gtk_test::surface();
+        for id in [2, 3] {
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Image,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        let (shown, broken) = (
+            crate::gtk_test::view(&surface, 2),
+            crate::gtk_test::view(&surface, 3),
+        );
+        let source = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        let root: &gtk::Widget = surface.root.upcast_ref();
+        let ctx = glib::MainContext::default();
+        let iterate = || {
+            let end = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < end {
+                while ctx.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Waiting for its first frame, then reading.
+        set(
+            &surface,
+            &shown,
+            Some(&source(&slow)),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert!(shown.state().image.as_ref().unwrap().deferred);
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+        iterate();
+        assert!(shown.state().image.as_ref().unwrap().load.is_some());
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+
+        // A failed image is not waited for: the view shows its error.
+        set(
+            &surface,
+            &broken,
+            Some(&source("asset:/missing.png")),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        iterate();
+        let state = broken.state();
+        let image = state.image.as_ref().unwrap();
+        assert!(image.image.is_none() && image.load.is_none() && !image.deferred);
+        drop(state);
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+
+        // Nor one out of sight.
+        shown.set_visible(false);
+        assert!(loading(root).is_empty());
+        shown.set_visible(true);
+        shown.set_child_visible(false);
+        assert!(loading(root).is_empty());
+    }
 
     #[test]
     fn deferred_source_change_and_placeholder_epoch_races() {
@@ -1569,6 +1726,86 @@ mod tests {
             "failed placeholder load must clear placeholder_load"
         );
         assert!(img.placeholder.is_none());
+    }
+
+    /// An image on its way to a larger frame is sized for the frame it is
+    /// heading to, checks again once when the move lands, and is not sized
+    /// at all while it animates out.
+    #[test]
+    fn an_image_is_sized_for_where_its_move_ends() {
+        use nsh_core::{
+            LayoutAnimation, LayoutCurve, LayoutTransition, MountItem, ROOT_ID, ViewKind,
+        };
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let small = crate::gtk_test::frame(0.0, 0.0, 32.0, 32.0);
+            let large = crate::gtk_test::frame(0.0, 0.0, 128.0, 128.0);
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Image,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: small,
+                    },
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, 2);
+            assert_eq!(target_size(&view), Some(small.size));
+
+            let linear = LayoutTransition::new(LayoutCurve::Linear, 200.0);
+            let animation = LayoutAnimation {
+                update: Some(linear),
+                delete: Some(linear),
+                ..Default::default()
+            };
+            view.state_mut().frame = large;
+            crate::transition::frame_changed(&surface, &view, small, Some(&animation));
+            assert_eq!(view.state().frame, small, "the old frame shows at first");
+            assert_eq!(
+                target_size(&view),
+                Some(large.size),
+                "it is sized for the target"
+            );
+
+            assert!(!crate::transition::step_for_test(&view, 0.0));
+            assert!(
+                !crate::transition::step_for_test(&view, 100.0),
+                "still on its way"
+            );
+            assert!(view.state().frame.size.width.0 < large.size.width.0);
+            assert_eq!(target_size(&view), Some(large.size));
+            assert!(
+                crate::transition::step_for_test(&view, 1000.0),
+                "the move landed"
+            );
+            assert_eq!(view.state().frame, large);
+            assert_eq!(target_size(&view), Some(large.size));
+            assert!(
+                !crate::transition::step_for_test(&view, 1100.0),
+                "it lands once"
+            );
+
+            assert!(crate::transition::removing(
+                &surface,
+                &view,
+                Some(&animation)
+            ));
+            assert_eq!(
+                target_size(&view),
+                None,
+                "a view animating out is not sized"
+            );
+        });
     }
 
     #[test]

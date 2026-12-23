@@ -202,6 +202,12 @@ impl UiReload {
         self.0.restored.lock().unwrap().clone()
     }
 
+    /// Seeds restored UI state before loading a reconnected workbench so the
+    /// active Root, session, and WSL selection survive a local Host restart.
+    pub fn seed_restored(&self, state: JsonValue) {
+        *self.0.restored.lock().unwrap() = state;
+    }
+
     pub(crate) fn prepare(&self, state: JsonValue) -> Result<PendingReload, String> {
         let mut admission = self.0.pause.lock().unwrap();
         if !matches!(*admission, PauseAdmission::Held) {

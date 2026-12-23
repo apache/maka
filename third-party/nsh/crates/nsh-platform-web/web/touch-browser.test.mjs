@@ -11,6 +11,66 @@ const chromium = [process.env.CHROME, 'chromium', 'chromium-browser', 'google-ch
   try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return true; } catch { return false; }
 });
 
+test('animated commands move through intermediate offsets on a snapping scroll view', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-scroll-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><div id="app" style="width:320px;height:160px"></div>
+      <script type="module">
+        import { Player } from '${module}';
+        const check = (ok, message) => { if (!ok) throw Error(message); };
+        try {
+          const player = new Player(document.querySelector('#app'), { history: false });
+          player.call = () => {};
+          player.op_c(['c', 2, 'scroll']);
+          const track = player.view(2);
+          player.root.append(track);
+          player.op_f(['f', 2, 0, 0, 320, 160]);
+          player.op_sc(['sc', 2, true, false, null, false]);
+          player.op_sbh(['sbh', 2, { paging: false, snapInterval: 320, snapOffsets: [], snapAlignment: 'start',
+            enabled: true, bounces: false, inset: [0, 0, 0, 0], minZoom: 1, maxZoom: 1 }]);
+          player.op_scs(['scs', 2, 1280, 160]);
+          const snaps = () => getComputedStyle(track).scrollSnapType === 'x mandatory';
+          const end = () => player.stepScroll(track, track._smooth, track._smooth.start + 1000);
+          check(snaps(), 'track must start with mandatory snapping');
+          player.scrollCommand(track, 320, 0, true);
+          player.stepScroll(track, track._smooth, track._smooth.start + 80);
+          const middle = track.scrollLeft;
+          check(middle > 0 && middle < 320, 'first frame landed at ' + middle);
+          player.scrollCommand(track, 640, 0, true);
+          check(track.scrollLeft === middle, 'retargeting moved the track');
+          player.stepScroll(track, track._smooth, track._smooth.start + 80);
+          const retargeted = track.scrollLeft;
+          check(retargeted > middle && retargeted < 640 && retargeted % 320 !== 0, 'retargeted frame landed at ' + retargeted);
+          end();
+          check(track.scrollLeft === 640 && snaps(), 'completion did not restore snapping at the target');
+          player.scrollCommand(track, 960, 0, true);
+          player.stepScroll(track, track._smooth, track._smooth.start - 5);
+          check(track.scrollLeft === 640, 'a frame timestamp before the start moved the track backward');
+          track.dispatchEvent(new Event('pointerdown'));
+          check(!track._smooth && snaps(), 'pointer interruption did not restore snapping');
+          player.scrollCommand(track, 960, 0, true);
+          player.scrollCommand(track, 320, 0, false);
+          check(!track._smooth && track.scrollLeft === 320 && snaps(), 'instant command did not restore snapping');
+          document.body.dataset.result = 'passed';
+          document.body.dataset.offsets = [middle, retargeted, track.scrollLeft].join(',');
+        } catch (error) {
+          document.body.dataset.result = 'failed: ' + error.message;
+        }
+      </script>`);
+    const html = execFileSync(chromium, ['--headless', '--disable-gpu', '--disable-dev-shm-usage', '--no-sandbox',
+      '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+    { encoding: 'utf8', timeout: 45000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 4 * 1024 * 1024 });
+    assert.equal(html.match(/<body data-result="([^"]+)"/)?.[1], 'passed');
+    const offsets = html.match(/data-offsets="([^"]+)"/)?.[1];
+    assert.ok(offsets);
+    console.log(`Chromium scroll offsets: ${offsets}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a zoomable view hands the touch drag it cannot take to the pager around it', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-touch-browser-'));
   try {
@@ -464,6 +524,127 @@ test('a view takes presses in its hit slop, outside its parent and under the vie
 
         slop(3, [0, 0, 0, 0]);
         check(at(150, 7) !== 3 && at(150, 15) === 3, 'slop removed: ' + at(150, 7));
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a panning view yields touch drags to an inner scroll view that can scroll that way', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-touch-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; } #app { width:360px; height:300px; }</style>
+    <div id="app"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      try {
+        const p = new Player(document.querySelector('#app'), { history: false });
+        p.size = [360, 300];
+        const pans = [];
+        p.wasm = new Proxy({}, {
+          get: (_t, prop) => prop === 'nsh_pan'
+            ? (id, phase, tx, ty) => { pans.push([id, phase, tx, ty]); return 0; }
+            : () => -1,
+        });
+        p.call = (f) => f(p.wasm);
+        p.event = () => {};
+        p.installInput();
+        const behavior = { paging: false, snapInterval: 0, snapOffsets: [], snapAlignment: 'start', enabled: true,
+          bounces: true, inset: [0, 0, 0, 0], minZoom: 1, maxZoom: 1, bouncesZoom: true, pinch: false, centerContent: false,
+          refreshIndicator: null };
+
+        // A drawer (id 2) that opens on a right swipe, wrapping a horizontal table scroll view (id 4).
+        p.op_c(['c', 2, 'view']);
+        p.root.append(p.view(2));
+        p.op_f(['f', 2, 0, 0, 360, 300]);
+        p.op_e(['e', 2, ['onPanStart', 'onPanEnd']]);
+        p.op_vp(['vp', 2, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', panActivation: [null, null, null, null, 'right', null] }]);
+
+        p.op_c(['c', 4, 'scroll']);
+        p.op_i(['i', 2, 4, null]);
+        p.op_f(['f', 4, 0, 0, 360, 120]);
+        p.op_sc(['sc', 4, true, false, null, false]);
+        p.op_sbh(['sbh', 4, behavior]);
+        p.op_scs(['scs', 4, 900, 120]);
+        p.op_c(['c', 5, 'view']);
+        p.op_i(['i', 4, 5, null]);
+        p.op_f(['f', 5, 0, 0, 900, 120]);
+
+        // A vertical sheet pan (id 6, no panActivation) wrapping a vertical scroll view (id 7).
+        p.op_c(['c', 6, 'view']);
+        p.root.append(p.view(6));
+        p.op_f(['f', 6, 0, 140, 360, 160]);
+        p.op_e(['e', 6, ['onPanStart', 'onPanEnd']]);
+
+        p.op_c(['c', 7, 'scroll']);
+        p.op_i(['i', 6, 7, null]);
+        p.op_f(['f', 7, 0, 0, 360, 160]);
+        p.op_sc(['sc', 7, false, false, null, false]);
+        p.op_sbh(['sbh', 7, behavior]);
+        p.op_scs(['scs', 7, 360, 600]);
+        p.op_c(['c', 8, 'view']);
+        p.op_i(['i', 7, 8, null]);
+        p.op_f(['f', 8, 0, 0, 360, 600]);
+
+        // A swipeable card (id 9) inside the vertical scroll view (id 7): the scroll is outside the card.
+        p.op_c(['c', 9, 'view']);
+        p.op_i(['i', 8, 9, null]);
+        p.op_f(['f', 9, 0, 0, 360, 60]);
+        p.op_e(['e', 9, ['onPanStart', 'onPanEnd']]);
+
+        const swipe = (target, pointerType, x1, y1, x2, y2) => {
+          pans.length = 0;
+          let movePrevented = false;
+          const send = (type, x, y) => {
+            const ev = new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true,
+              pointerType, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y });
+            target.dispatchEvent(ev);
+            if (type === 'pointermove' && ev.defaultPrevented) movePrevented = true;
+          };
+          send('pointerdown', x1, y1);
+          for (let i = 1; i <= 5; i++) send('pointermove', x1 + (x2 - x1) * i / 5, y1 + (y2 - y1) * i / 5);
+          send('pointerup', x2, y2);
+          return { pans: [...pans], movePrevented };
+        };
+
+        const table = p.view(4), cell = p.view(5);
+        // 1. Table scrolled right: swiping right yields to the table so it can scroll back left.
+        table.scrollLeft = 200;
+        const r1 = swipe(cell, 'touch', 40, 60, 120, 60);
+        check(r1.pans.length === 0 && !r1.movePrevented, 'scrolled table must take right swipe: ' + JSON.stringify(r1));
+
+        // 2. Table at its left edge: swiping right opens the drawer.
+        table.scrollLeft = 0;
+        const r2 = swipe(cell, 'touch', 40, 60, 120, 60);
+        check(r2.pans.some(([id, phase]) => id === 2 && phase === 0), 'at left edge drawer must pan: ' + JSON.stringify(r2));
+
+        // 3. Mouse drag never scrolls, so even with scrollLeft > 0 the pan takes it.
+        table.scrollLeft = 200;
+        const r3 = swipe(cell, 'mouse', 40, 60, 120, 60);
+        check(r3.pans.some(([id, phase]) => id === 2 && phase === 0), 'mouse drag must still pan: ' + JSON.stringify(r3));
+
+        // 4. Vertical list inside a panning sheet: yields while scrolled down, pans at top.
+        const list = p.view(7), row = p.view(8);
+        list.scrollTop = 120;
+        const r4 = swipe(row, 'touch', 100, 180, 100, 260);
+        check(r4.pans.length === 0, 'scrolled list must take down swipe: ' + JSON.stringify(r4));
+        list.scrollTop = 0;
+        const r5 = swipe(row, 'touch', 100, 180, 100, 260);
+        check(r5.pans.some(([id, phase]) => id === 6 && phase === 0), 'at top sheet must pan: ' + JSON.stringify(r5));
+
+        // 5. A panning card inside a scroll view is unaffected by the scroll view around it.
+        list.scrollTop = 120;
+        const r6 = swipe(p.view(9), 'touch', 100, 160, 100, 220);
+        check(r6.pans.some(([id, phase]) => id === 9 && phase === 0), 'inner card must still pan: ' + JSON.stringify(r6));
+
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);

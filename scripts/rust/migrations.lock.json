@@ -66,6 +66,10 @@
         "version": 97,
         "sha384": "22c76451ed7fafc8297eb836146ada49483432bf7dbee6bba0618fca25acc6159d8793ca180923752ea0b1ca9a869c2c"
       },
+      "platform/event-log/migrations/0099_content_packs_gc.sql": {
+        "version": 99,
+        "sha384": "d0804cb7b9185adeac44f006bee5d806fa79b5679171806131a44640b7e17891c3af8c878430b360cd016bdf7657c839"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
@@ -385,6 +389,62 @@
       "plugins/agent/state/migrations/0096_artifact_media_kinds.sql": {
         "version": 96,
         "sha384": "ba4c61fc54b277a2846b1cf81e2e0320e77b0c2fdded82db45a247137a58f76319f834ea6f6e20f8a033ad4e984cc755"
+      },
+      "plugins/agent/state/migrations/0098_retire_pending_memories.sql": {
+        "version": 98,
+        "sha384": "14b1b3332ad28dc3b0815293f742e88fdd20d110061511c741714a1970079f18c57adbfcabfc5343fa0d9a8baac16529"
+      },
+      "plugins/agent/state/migrations/0100_catalog_sort_projection.sql": {
+        "version": 100,
+        "sha384": "e1b08289a62ba38c7a8bec4cef7c31d66209b121842a4fb885f46515086e04b805d0113e8c565c873d7a278922883b93"
+      },
+      "plugins/agent/state/migrations/0101_computer_capabilities.sql": {
+        "version": 101,
+        "sha384": "3f2b959aef06698744802e11475ebfde6cd60ec557ea38deac95c1401bbb28e86dc8844bdaf4f8210f1802a5b1924d4d"
+      },
+      "plugins/agent/state/migrations/0102_room_invites.sql": {
+        "version": 102,
+        "sha384": "f9c8377866260c0b9cdb2198f5666316d3bede990c0535a2f8275376d26da614e64f8226e0a4fdc3452e10d8417a4814"
+      },
+      "plugins/agent/state/migrations/0103_room_wakes.sql": {
+        "version": 103,
+        "sha384": "958c602d0aef9dcd9f9700784ed5e09a4c674c66751889b9b24635e3878270afd4314b689e104117791d55bc57f1b657"
+      },
+      "plugins/agent/state/migrations/0104_rename_bot_session_title.sql": {
+        "version": 104,
+        "sha384": "9d5e605c1433eeeb3b08642e0963c96434dd52dd2a363ed5fb1410b60b296846e0c05a3fa8647f003cf9be28b6c9d50d"
+      },
+      "plugins/agent/state/migrations/0105_recall_transcript_visibility.sql": {
+        "version": 105,
+        "sha384": "7ea0804b15f6bb7cbb169e1268bb9f51ea3a2204d1a838e55cd3bbdf9230ba58da856cc635be9bfeb671e98e0f9fe15c"
+      },
+      "plugins/agent/state/migrations/0106_recall_message_index.sql": {
+        "version": 106,
+        "sha384": "69bce513a231a1be6646980e05036159e796bfc26e91bd12e93ee54bb8d9d49a21c7e4cbca5e41d5e25749be2744ecb9"
+      },
+      "plugins/agent/state/migrations/0107_recall_tool_stages.sql": {
+        "version": 107,
+        "sha384": "e49ee47a786470d08a38a88e480180bb09985bfcb5480276bdc95e02da708e2e084e61fd03198aa046ea9bb2f69521b0"
+      },
+      "plugins/agent/state/migrations/0108_recall_repack_zombie_blocks.sql": {
+        "version": 108,
+        "sha384": "63e3017053e1c4d67ee064bcbd14ea2987843c424a6dbe44b1edd290d210b78ec988feeda659adf16672645001335aaf"
+      },
+      "plugins/agent/state/migrations/0109_room_member_display_name.sql": {
+        "version": 109,
+        "sha384": "a567d17f885765e4caa83c26f7dc39058fe7a265324a21a5274e1b93a9d3ae8e28d22e033bb70069f4e76e11a2f88f32"
+      },
+      "plugins/agent/state/migrations/0110_room_member_avatars.sql": {
+        "version": 110,
+        "sha384": "76b80d5505b3bd07690bbfeee41dd8b4c1765800876ad271f95a39be4af8a7345896c7b2334aa33a9a711aab828a1175"
+      },
+      "plugins/agent/state/migrations/0111_room_spaces.sql": {
+        "version": 111,
+        "sha384": "ba277ca516cb1c01955c9fc6d23bb148bcd97bdc3bc5f859ec480dcb3e0c2e450a037870ca381bd08719a870ff59ef41"
+      },
+      "plugins/agent/state/migrations/0112_recall_user_origin.sql": {
+        "version": 112,
+        "sha384": "503d82683b17b7053f17c2995f4205325f949e6c23a6dcbe085f3c96b8c6f0c579ce8b584dfd5c11f267e0924c556f62"
       }
     },
     "checkpoint-repository": {
@@ -449,6 +509,30 @@
       "plugins/settings/store/migrations/0011_channel_proactive_routing.sql": {
         "version": 11,
         "sha384": "11d0244602ca64d70f05f847e36a26bdf7a45e028dda962d37638381539394a5db28739824440fe875b7ea7c351c506b"
+      },
+      "plugins/settings/store/migrations/0012_global_memory_extraction.sql": {
+        "version": 12,
+        "sha384": "d073cd7ee673836b9148d8f073fc4e2808b1d60591c57536f7c56dbf698c5a4b318cdb856c789dd91390f2b3f77329ea"
+      },
+      "plugins/settings/store/migrations/0013_channel_attachments.sql": {
+        "version": 13,
+        "sha384": "248debbde69ae6e54e29644368e3ea5629c6a487dabcfa96273c7c5e17eaebeb0e48dae2c57931271b323b8485685964"
+      },
+      "plugins/settings/store/migrations/0014_channel_outbox_recipient_seq.sql": {
+        "version": 14,
+        "sha384": "7f85161333c123b51fb6be9d9a218909e7b911520456c772b313043dd17b031307feb4751da6831e431edf7927832020"
+      },
+      "plugins/settings/store/migrations/0015_computer_risk.sql": {
+        "version": 15,
+        "sha384": "a7db84ac1fcc5ff4928703a03f3e854d68d2f5de9d3ed2cb77067e5cc7823ca9b90d4d0e8d9b2b3830fca76d283f4519"
+      },
+      "plugins/settings/store/migrations/0016_model_shares.sql": {
+        "version": 16,
+        "sha384": "e6137f5f88803f7a969e750e4a03b2ef37fb918d26529c6989e3c8c395124fcf139447afd379bdcd91dbb904f3f8ef12"
+      },
+      "plugins/settings/store/migrations/0017_model_share_token_limits.sql": {
+        "version": 17,
+        "sha384": "a9df7f5adb1c096395ecf2a174c4ff8ce122c5d5515dccb6e3abcf047329e1742f00efae785804aabbb815d3cc9de946"
       }
     },
     "deployment": {
@@ -489,6 +573,10 @@
       "platform/remote-transport/migrations/0006_repair_default_host_display_name.sql": {
         "version": 6,
         "sha384": "110ae352726007ae28f42060c53296814dc7eb300fdcd2bb7209ba4cb54bb5a333acb25a95f291dc43534460e2d08c54"
+      },
+      "platform/remote-transport/migrations/0007_host_authorization.sql": {
+        "version": 7,
+        "sha384": "bd851a014aad09e4762fc131293571d4c6ad725b326825d85c9cef1d97cba84712e6f9c1b10db9e5fbc00322834e5170"
       }
     }
   }

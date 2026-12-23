@@ -19,11 +19,7 @@
 
 use super::*;
 use crate::owner::ResolvedConfiguration;
-use crate::owner::access::RunAccess;
-use maka_agent_authority::{
-    computer::{NativeCallAccess, NativeCallContext},
-    permissions::Access,
-};
+use maka_agent_authority::computer::{NativeCallAccess, NativeCallContext};
 use maka_agent_facts::{
     durable::ExecutionIdentity,
     interaction::{
@@ -119,7 +115,11 @@ impl Owner {
                         && self.bot.is(&execution.session_id)
                         && target != execution.session_id) =>
             {
-                self.access_for_scope(scope).await?;
+                if execution.is_automation() {
+                    self.caller_store(scope)?;
+                } else {
+                    self.access_for_scope(scope).await?;
+                }
                 Ok(None)
             }
             _ => Ok(Some(InteractionRejection::NotYourChild)),
@@ -159,15 +159,17 @@ impl Owner {
                 .native_context::<NativeCallContext>()
                 .ok_or("agent_native_call_context_missing")?;
             let call = native.access().call();
-            let access = self.access_for_scope(scope).await?;
-            let target = access
-                .target_for_context(call)
-                .await
-                .map_err(|error| error.to_string())?;
-            if native.access().target() != &target
-                || scope.identity.operation_id() != Some(call.operation_id.as_str())
-            {
-                return Err("agent_native_call_obligation_mismatch".into());
+            if !call.execution.is_automation() {
+                let access = self.access_for_scope(scope).await?;
+                let target = access
+                    .target_for_context(call)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if native.access().target() != &target
+                    || scope.identity.operation_id() != Some(call.operation_id.as_str())
+                {
+                    return Err("agent_native_call_obligation_mismatch".into());
+                }
             }
             native
                 .access()
@@ -236,7 +238,9 @@ impl Owner {
             }));
         }
         if let Some(execution) = scope.identity.agent() {
-            if matches!(record.request, InteractionRequest::SessionApproval { .. }) {
+            if matches!(record.request, InteractionRequest::SessionApproval { .. })
+                || matches!(&record.request, InteractionRequest::ServiceApproval { tool_name, .. } if matches!(tool_name.as_str(), "Desktop" | "Browser"))
+            {
                 return Ok(NativeMutation::Returned(InteractionResult::Rejected {
                     reason: InteractionRejection::HumanActionRequired,
                 }));
@@ -246,14 +250,14 @@ impl Owner {
                     record: Box::new(record),
                 }));
             }
-            let access = self.access_for_scope(scope).await?;
+            let access = native_access.ok_or("agent_native_call_context_missing")?;
             let parent = access
                 .live_configuration()
                 .await
                 .map_err(|error| error.to_string())?;
             let mut human_denied = false;
             if !self
-                .may_approve(&record, &input.answer, &parent, execution, access.as_ref())
+                .may_approve(&record, &input.answer, &parent, execution, access)
                 .await?
             {
                 if !parent.permissions.request_permissions
@@ -263,6 +267,11 @@ impl Owner {
                         reason: InteractionRejection::PermissionRequestsDisabled,
                     }));
                 }
+                if execution.is_automation() {
+                    return Ok(NativeMutation::Returned(InteractionResult::Rejected {
+                        reason: InteractionRejection::HumanActionRequired,
+                    }));
+                }
                 match self
                     .confirm_child_response(
                         &record,
@@ -270,7 +279,7 @@ impl Owner {
                         &parent,
                         operation,
                         scope,
-                        native_access.ok_or("agent_native_call_context_missing")?,
+                        access,
                     )
                     .await?
                 {
@@ -330,7 +339,7 @@ impl Owner {
         answer: &InteractionAnswer,
         parent: &ResolvedConfiguration,
         execution: &ExecutionIdentity,
-        access: &RunAccess,
+        access: &dyn NativeCallAccess,
     ) -> Result<bool, String> {
         match (&record.request, answer) {
             (
@@ -344,10 +353,6 @@ impl Owner {
                 | InteractionAnswer::Permissions {
                     decision: PermissionDecision::Deny,
                 }
-                | InteractionAnswer::ComputerApp {
-                    decision: maka_agent_facts::interaction::ComputerAppDecision::Deny,
-                }
-                | InteractionAnswer::ComputerAppCancel {}
                 | InteractionAnswer::SystemPermissionCancel {},
             ) => Ok(true),
             (
@@ -360,6 +365,18 @@ impl Owner {
                         },
                 },
             ) => {
+                if execution.is_automation() {
+                    let requested = permissions.clone();
+                    let floor = access.permission_ceiling().clone();
+                    return tokio::task::spawn_blocking(move || {
+                        let requested =
+                            maka_fs_tools::workspace::permissions::materialize(requested)
+                                .map_err(|error| error.to_string())?;
+                        floor.permits(&requested).map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                }
                 let grants = self
                     .durable
                     .interactions()
@@ -420,10 +437,22 @@ impl Owner {
                     decision: Decision::Allow,
                 },
             ) => {
-                if parent.permissions.access == WorkspaceAccess::DangerFullAccess {
-                    return Ok(true);
+                use maka_agent_facts::interaction::GrantCapability;
+                match target.capability {
+                    GrantCapability::Browser
+                    | GrantCapability::BrowserHistory
+                    | GrantCapability::BrowserDownload
+                    | GrantCapability::BrowserUpload
+                        if !parent.allows_tool("Browser") =>
+                    {
+                        return Ok(false);
+                    }
+                    GrantCapability::ComputerAudio if !parent.allows_tool("Desktop") => {
+                        return Ok(false);
+                    }
+                    _ => {}
                 }
-                access.fresh().await?;
+                access.current().await.map_err(|error| error.to_string())?;
                 let granted = self
                     .durable
                     .interactions()
@@ -432,14 +461,6 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(granted.is_some_and(|grant| grant.basis == Some(parent.permission_basis())))
             }
-            (
-                InteractionRequest::ComputerApp { .. },
-                InteractionAnswer::ComputerApp {
-                    decision:
-                        maka_agent_facts::interaction::ComputerAppDecision::Once
-                        | maka_agent_facts::interaction::ComputerAppDecision::Session,
-                },
-            ) => Ok(parent.permissions.access == WorkspaceAccess::DangerFullAccess),
             (InteractionRequest::Question { .. }, InteractionAnswer::Question { .. })
             | (InteractionRequest::Form { .. }, InteractionAnswer::Form { .. }) => Ok(true),
             _ => Ok(false),

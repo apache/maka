@@ -20,7 +20,7 @@
 //! Application definitions and caller journals share the runtime database.
 use super::*;
 use crate::applications::{
-    DeploymentChanges, LoadedDeployment, PreparedApplication, SourceSnapshot,
+    DeploymentChanges, LoadedDeployment, PreparedApplication, SourceCommit, SourceSnapshot,
     intents::{CallerIntent, RecordedIntent},
     launch::Launch,
 };
@@ -48,6 +48,24 @@ impl RootStore {
             .commit_application(deployment, expected_revision, input, observations, bytes)
             .await
     }
+    /// First launch within one Root: publish the selection and revision one
+    /// together. Even after an unknown commit, reopening observes both or neither.
+    pub async fn initialize_application_launch(
+        &self,
+        deployment: Uuid,
+        prepared: PreparedApplication,
+        configuration: Value,
+    ) -> Result<LoadedDeployment, StoreError> {
+        self.require_open()?;
+        self.log
+            .commit_source(
+                deployment,
+                SourceCommit::InitializeLaunch(configuration),
+                prepared,
+            )
+            .await
+    }
+
     pub async fn commit_prepared_application(
         &self,
         deployment: Uuid,
@@ -103,6 +121,16 @@ impl RootStore {
     ) -> Result<Option<ManagedDeployment>, StoreError> {
         self.require_open()?;
         self.log.read_application_metadata_at(reference).await
+    }
+    pub async fn application_package_install_order_at(
+        &self,
+        source: &DeploymentRef,
+        package_id: &str,
+    ) -> Result<Vec<PackageRef>, StoreError> {
+        self.require_open()?;
+        self.log
+            .application_package_install_order_at(source, package_id)
+            .await
     }
     pub async fn compare_and_set_application_launch_configuration(
         &self,
@@ -233,4 +261,63 @@ impl RootStore {
             .application_deployment_intents(deployment, after, limit)
             .await
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn conflicting_first_launch_does_not_leave_an_orphan_deployment() {
+    use crate::root::{RootNamespaces, RootOwner};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let namespaces = RootNamespaces {
+        ownership: dir.path().join("owners"),
+        control: dir.path().join("control"),
+    };
+    let owner = RootOwner::create(&dir.path().join("root"), &namespaces).unwrap();
+    let store = RootStore::open(std::sync::Arc::new(owner), crate::ROOT_MIGRATIONS)
+        .await
+        .unwrap();
+    let prepared = || {
+        PreparedApplication::new(
+            serde_json::from_value(json!({"instances": {}})).unwrap(),
+            vec![],
+            vec![],
+        )
+        .unwrap()
+    };
+    let first = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let loaded = store
+        .initialize_application_launch(first, prepared(), json!({"name": "first"}))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .initialize_application_launch(other, prepared(), json!({"name": "other"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .read_application_metadata(other)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let selected = store.application_launch().await.unwrap().unwrap();
+    assert_eq!(selected.deployment, first);
+    assert_eq!(selected.configuration, json!({"name": "first"}));
+    assert!(selected.pending.is_none());
+    assert_eq!(
+        store
+            .read_application_metadata(first)
+            .await
+            .unwrap()
+            .unwrap()
+            .source
+            .reference,
+        loaded.source().reference
+    );
+    store.drain().await;
 }

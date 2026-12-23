@@ -346,7 +346,7 @@ async fn execute(
     }
 }
 
-async fn resolve_workspace(workspace: Option<PathBuf>) -> Result<String, HostError> {
+pub(super) async fn resolve_workspace(workspace: Option<PathBuf>) -> Result<String, HostError> {
     let workspace = match workspace {
         Some(path) => path,
         None => std::env::current_dir()?,
@@ -1154,7 +1154,7 @@ pub(crate) async fn query<T: DeserializeOwned>(
     }
 }
 
-async fn mutate<T: DeserializeOwned>(
+pub(super) async fn mutate<T: DeserializeOwned>(
     host: &HostClient,
     endpoint: &str,
     method: &str,
@@ -1284,7 +1284,7 @@ impl Subscription {
     }
 }
 
-fn format_rejection(reason: &Rejection) -> &'static str {
+pub(super) fn format_rejection(reason: &Rejection) -> &'static str {
     match reason {
         Rejection::RoleNotFound => "role not found",
         Rejection::RoleDisabled => "role disabled",
@@ -1346,7 +1346,6 @@ fn format_interaction_kind(kind: &InteractionKind) -> &'static str {
         InteractionKind::Permissions => "permissions",
         InteractionKind::Form => "form",
         InteractionKind::ClientCapability => "client_capability",
-        InteractionKind::ComputerApp => "computer_app",
         InteractionKind::SystemPermission => "system_permission",
     }
 }

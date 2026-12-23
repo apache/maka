@@ -12,29 +12,78 @@ use super::controller::{Span, char_columns};
 use crate::editor::line_break::text_break;
 
 /// The rows' tops and their texts' heights.
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// Prefix sums live in a 1-indexed Fenwick tree (`bit`) in `f64`, so updating
+/// one row's extra height (e.g. an annotation laying out) takes O(log N)
+/// instead of rebuilding all N row tops, while `top` and `row_at` stay
+/// O(log N) and `height` is O(1).
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Geometry {
-    /// The top of every row, then the bottom of the last (`rows + 1`).
-    tops: Vec<Points>,
+    /// 1-indexed Fenwick tree of per-row total heights (`text[i] + extra[i]`).
+    bit: Vec<f64>,
     /// The height of each row's lines: its annotations start below them.
     text: Vec<Points>,
+    /// Extra height below each row's lines (annotations and terminal action rows).
+    extra: Vec<Points>,
+    /// Sum of every row's height.
+    total: f64,
+}
+
+impl PartialEq for Geometry {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text && self.extra == other.extra
+    }
 }
 
 impl Geometry {
     /// Rows of `lines[i]` wrapped lines (at least one) of `line_height`,
     /// and `extra[i]` below them (annotations; missing is none).
     pub(crate) fn new(lines: &[u32], extra: &[Points], line_height: Points) -> Geometry {
-        let mut tops = Vec::with_capacity(lines.len() + 1);
-        let mut text = Vec::with_capacity(lines.len());
-        let mut y = Points::ZERO;
+        let n = lines.len();
+        let mut bit = vec![0.0_f64; n + 1];
+        let mut text = Vec::with_capacity(n);
+        let mut extras = Vec::with_capacity(n);
+        let mut total = 0.0_f64;
         for (row, count) in lines.iter().enumerate() {
-            tops.push(y);
             let height = line_height * (*count).max(1) as f32;
+            let row_extra = extra.get(row).copied().unwrap_or(Points::ZERO);
             text.push(height);
-            y += height + extra.get(row).copied().unwrap_or(Points::ZERO);
+            extras.push(row_extra);
+            let row_h = f64::from(height.0) + f64::from(row_extra.0);
+            total += row_h;
+            let i = row + 1;
+            bit[i] += row_h;
+            let parent = i + i.isolate_lowest_one();
+            if parent <= n {
+                bit[parent] += bit[i];
+            }
         }
-        tops.push(y);
-        Geometry { tops, text }
+        Geometry {
+            bit,
+            text,
+            extra: extras,
+            total,
+        }
+    }
+
+    /// Updates row `row`'s extra height in O(log N). Returns whether it changed.
+    pub(crate) fn set_extra(&mut self, row: usize, extra: Points) -> bool {
+        let Some(slot) = self.extra.get_mut(row) else {
+            return false;
+        };
+        if *slot == extra {
+            return false;
+        }
+        let delta = f64::from(extra.0) - f64::from(slot.0);
+        *slot = extra;
+        self.total += delta;
+        let n = self.text.len();
+        let mut i = row + 1;
+        while i <= n {
+            self.bit[i] += delta;
+            i += i.isolate_lowest_one();
+        }
+        true
     }
 
     /// How many rows there are.
@@ -44,11 +93,17 @@ impl Geometry {
 
     /// The top of row `row` (the bottom of the last past the end).
     pub(crate) fn top(&self, row: usize) -> Points {
-        let last = self.tops.len().saturating_sub(1);
-        self.tops
-            .get(row.min(last))
-            .copied()
-            .unwrap_or(Points::ZERO)
+        let n = self.text.len();
+        if row >= n {
+            return px(self.total as f32);
+        }
+        let mut sum = 0.0_f64;
+        let mut i = row;
+        while i > 0 {
+            sum += self.bit[i];
+            i -= i.isolate_lowest_one();
+        }
+        px(sum as f32)
     }
 
     /// The height of row `row`'s lines.
@@ -58,18 +113,29 @@ impl Geometry {
 
     /// The height of every row.
     pub(crate) fn height(&self) -> Points {
-        self.tops.last().copied().unwrap_or(Points::ZERO)
+        px(self.total as f32)
     }
 
     /// The row at `y` (the first above 0, the last below the end); 0 when
     /// there are none.
     pub(crate) fn row_at(&self, y: Points) -> usize {
-        if self.text.is_empty() {
+        let n = self.text.len();
+        if n == 0 || y.0 < 0.0 {
             return 0;
         }
-        // The first top past `y`, less one.
-        let after = self.tops[..self.text.len()].partition_point(|top| *top <= y);
-        after.saturating_sub(1).min(self.text.len() - 1)
+        let target = f64::from(y.0);
+        let mut idx = 0usize;
+        let mut acc = 0.0_f64;
+        let mut step = n.next_power_of_two();
+        while step > 0 {
+            let next = idx + step;
+            if next < n && acc + self.bit[next] <= target {
+                idx = next;
+                acc += self.bit[next];
+            }
+            step >>= 1;
+        }
+        idx
     }
 
     /// The rows between `y` and `y + height`, `overscan` more each way.
@@ -179,6 +245,7 @@ pub(crate) fn wrap_spans(spans: Vec<Span>, starts: &[usize]) -> Vec<Vec<Span>> {
                 text: span.text[from - at..to - at].to_string(),
                 token: span.token,
                 changed: span.changed,
+                look: span.look.clone(),
             });
             from = to;
         }
@@ -341,8 +408,8 @@ mod tests {
     fn spans_follow_the_wrapped_lines() {
         let span = |text: &str, changed| Span {
             text: text.into(),
-            token: None,
             changed,
+            ..Default::default()
         };
         let spans = vec![span("ab", false), span("cd e", true), span("f", false)];
         // "abcd ef" at 5: "abcd ", "ef".
@@ -392,5 +459,33 @@ mod tests {
         assert_eq!(g.height(), Points::ZERO);
         assert_eq!(g.row_at(px(10.0)), 0);
         assert_eq!(g.range(Points::ZERO, px(100.0), 8), 0..0);
+    }
+
+    #[test]
+    fn incremental_set_extra_matches_full_rebuild() {
+        let lines = vec![1, 2, 1, 3, 1, 1, 2, 1, 4, 1];
+        let mut extras = vec![Points::ZERO; lines.len()];
+        let lh = px(20.0);
+        let mut g = Geometry::new(&lines, &extras, lh);
+        for (row, extra) in [
+            (1, px(48.0)),
+            (5, px(120.0)),
+            (1, px(96.0)),
+            (9, px(32.0)),
+            (5, px(0.0)),
+        ] {
+            extras[row] = extra;
+            assert!(g.set_extra(row, extra));
+            let rebuilt = Geometry::new(&lines, &extras, lh);
+            assert_eq!(g, rebuilt);
+            assert_eq!(g.height(), rebuilt.height());
+            for r in 0..=lines.len() + 2 {
+                assert_eq!(g.top(r), rebuilt.top(r), "row={r}");
+            }
+            for step in -2..=40 {
+                let y = px(step as f32 * 15.0);
+                assert_eq!(g.row_at(y), rebuilt.row_at(y), "y={y:?}");
+            }
+        }
     }
 }

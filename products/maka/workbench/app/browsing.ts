@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { createText, errorText, errorMessage, isObservationCancelled, UiError } from './text';
+import { createText, errorText, isObservationCancelled, UiError } from './text';
 import { batch, cleanup, computed, platform, signal } from 'nsh';
 import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
 import type { Host } from './host';
@@ -37,6 +37,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 
 export type BrowserScope = AgentSessionListScope;
+export type BrowserFilter = 'all' | 'archived' | 'needs_you';
 export type BrowserSession = AgentSession;
 export type BrowserProject = AgentProject;
 export type BrowserSessionGroup = SessionGroup;
@@ -44,7 +45,7 @@ export type BrowserWorkspace = AgentWorkspaceSelection;
 
 export type Browsing = {
   scope(): BrowserScope;
-  filter(): AgentSessionFilter;
+  filter(): BrowserFilter;
   sessions(): BrowserSession[];
   groupedSessions(): BrowserSession[];
   needsYouCount(): number;
@@ -54,12 +55,11 @@ export type Browsing = {
   sessionGroupsError(): string;
   hasMore(): boolean;
   loading(): boolean;
-  waitingForRevision(): boolean;
   error(): string;
   projectError(): string;
   setScope(scope: BrowserScope): void;
-  setFilter(filter: AgentSessionFilter): void;
-  setGroupedSessionsActive(active: boolean): void;
+  setFilter(filter: BrowserFilter): void;
+  acquireGroupedSessions(): () => void;
   loadMore(): Promise<'advanced' | 'waiting' | 'complete'>;
   refresh(): Promise<void>;
 };
@@ -77,7 +77,7 @@ type GroupSubscription = {
 };
 type CatalogRead = {
   scope: BrowserScope;
-  filter: AgentSessionFilter;
+  filter: BrowserFilter;
   stream: Subscription | null;
   // Local read intent: the last published row and one requested next page.
   extent: string | null;
@@ -121,7 +121,7 @@ export function createBrowsing(
 ): Browsing {
   const enableSessionGroups = kind === 'agent' && Boolean(options?.sessionGroups);
   const scope = signal<BrowserScope>({ kind: 'all' });
-  const filter = signal<AgentSessionFilter>('all');
+  const filter = signal<BrowserFilter>('all');
   const catalog = mountedCatalog();
   const groupedCatalog = mountedCatalog();
   const sessions = catalog.sessions;
@@ -132,7 +132,6 @@ export function createBrowsing(
   const sessionGroupsLoaded = signal(!enableSessionGroups);
   const hasMore = signal(false);
   const loading = signal(true);
-  const waitingForRevision = signal(false);
   const error = createText();
   const projectError = createText();
   const groupWatchError = createText();
@@ -140,12 +139,14 @@ export function createBrowsing(
   const sessionGroupsError = () => groupWatchError() || groupedSessionsError();
   let alive = true;
   let current: CatalogRead | null = null;
+  let headRevision: string | null = null;
   let page: SessionPage | null = null;
   let continuation: SessionPage | null = null;
   let projectRead: object | null = null;
   let groupWatchToken: object | null = null;
   let groupStream: GroupSubscription | null = null;
-  let groupedSessionsActive = false;
+  const groupedConsumers = new Set<symbol>();
+  const groupedSessionsActive = () => groupedConsumers.size > 0;
   let groupedStreamToken: object | null = null;
   let groupedStream: Subscription | null = null;
   const checkedMissingProjects = new Set<string>();
@@ -179,16 +180,11 @@ export function createBrowsing(
       scope: read.scope,
       position,
     });
-  const sameRevision = (next: SessionPage, revision: string) => {
-    if (next.revision !== revision) throw new Error('agent_catalog_changed');
-  };
   const after = async (read: CatalogRead, previous: SessionPage): Promise<SessionPage> => {
     const next = await list(read, {
       kind: 'after',
-      revision: previous.revision,
       cursor: previous.after!,
     });
-    sameRevision(next, previous.revision);
     if (next.after === previous.after)
       throw new UiError('Conversation paging did not advance. Refresh to continue.');
     return next;
@@ -217,12 +213,18 @@ export function createBrowsing(
     close(current);
     current = null;
     projectRead = null;
+    groupedConsumers.clear();
     closeGroupWatch();
     closeGroupedStream();
   });
 
   const syncGroupedSessionsStream = (forceRestart = false) => {
-    if (!alive || !enableSessionGroups || !groupedSessionsActive || sessionGroups().length === 0) {
+    if (
+      !alive ||
+      !enableSessionGroups ||
+      !groupedSessionsActive() ||
+      sessionGroups().length === 0
+    ) {
       closeGroupedStream();
       groupedCatalog.replace(new Map());
       groupedSessionsError.set('');
@@ -270,29 +272,27 @@ export function createBrowsing(
             let tail = next;
             const rows = new Map(next.sessions.map((session) => [session.id, session]));
             if (tail.after && groupedSessions().length === 0) groupedCatalog.replace(new Map(rows));
-            try {
-              while (tail.after) {
-                if (tail === next) groupedCatalog.publishHead(tail);
-                else groupedCatalog.publishStatus(tail);
-                const pageNext: SessionPage = await host.query('agent', 'list', {
-                  kind: 'agent',
-                  filter: 'all',
-                  rootsOnly: false,
-                  scope: { kind: 'grouped' },
-                  position: { kind: 'after', revision: next.revision, cursor: tail.after },
-                });
-                if (!ownsGrouped()) return;
-                sameRevision(pageNext, next.revision);
-                if (pageNext.after === tail.after)
-                  throw new UiError('Conversation paging did not advance. Refresh to continue.');
-                for (const session of pageNext.sessions) rows.set(session.id, session);
-                tail = pageNext;
-              }
-            } catch (reason) {
+            const seenCursors = new Set<string>();
+            while (tail.after && !seenCursors.has(tail.after)) {
+              seenCursors.add(tail.after);
+              if (tail === next) groupedCatalog.publishHead(tail);
+              else groupedCatalog.publishStatus(tail);
+              const pageNext: SessionPage = await host.query('agent', 'list', {
+                kind: 'agent',
+                filter: 'all',
+                rootsOnly: false,
+                scope: { kind: 'grouped' },
+                position: { kind: 'after', cursor: tail.after },
+              });
               if (!ownsGrouped()) return;
-              // Subscription-before-read guarantees a newer window for this conflict.
-              if (errorMessage(reason) === 'agent_catalog_changed') continue;
-              throw reason;
+              if (pageNext.sessions.length === 0 || pageNext.after === tail.after) break;
+              let added = 0;
+              for (const session of pageNext.sessions) {
+                if (!rows.has(session.id)) added += 1;
+                rows.set(session.id, session);
+              }
+              if (added === 0) break;
+              tail = pageNext;
             }
             lastRevision = next.revision;
             batch(() => {
@@ -400,11 +400,11 @@ export function createBrowsing(
       ready,
     };
     current = read;
+    headRevision = null;
     page = null;
     continuation = null;
     batch(() => {
       loading.set(clear || sessions().length === 0);
-      waitingForRevision.set(false);
       error.set('');
       if (clear) {
         catalog.replace(new Map());
@@ -435,6 +435,7 @@ export function createBrowsing(
             if (next === null) {
               if (reconnects < 5) {
                 reconnects += 1;
+                headRevision = null;
                 page = null;
                 continuation = null;
                 if (reconnects > 1)
@@ -444,57 +445,60 @@ export function createBrowsing(
               throw new UiError('Conversation updates ended. Refresh to reconnect.');
             }
             reconnects = 0;
-            if (page?.revision === next.revision) continue;
-            // Preserve the requested read range, never append across revisions.
-            // The old snapshot stays mounted while this revision is assembled.
+            if (headRevision === next.revision) continue;
+            // Reassemble the currently mounted range before replacing the snapshot.
             continuation = next;
             if (sessions().length) loading.set(false);
             let tail = next;
             const rows = new Map(next.sessions.map((session) => [session.id, session]));
             const through = read.extent;
             let boundary = through;
-            try {
-              let publishedHead = false;
-              const publishHead = () => {
-                catalog.publishHead(next);
-                needsYouCount.set(next.needsYouCount);
-                publishedHead = true;
-              };
-              if (boundary && !rows.has(boundary) && tail.after) {
-                publishHead();
-                const located = await list(read, { kind: 'at', cursor: boundary });
-                if (!owns(read)) return;
-                sameRevision(located, next.revision);
-                catalog.publishStatus(located);
-                // At returns the current successor window, or the last window if
-                // the old boundary was removed at the end. Do not parse its ID.
-                if (!located.sessions.some((session) => session.id === boundary))
-                  boundary = located.sessions.at(-1)?.id ?? null;
-              }
-              for (;;) {
-                const reached = boundary === null || rows.has(boundary);
-                const extended =
-                  through === null
-                    ? tail !== next
-                    : boundary !== through ||
-                      (rows.has(through) && tail.sessions.at(-1)?.id !== through);
-                if ((reached && (!read.extend || extended)) || !tail.after) break;
-                if (!publishedHead && tail === next) {
-                  publishHead();
-                } else if (tail !== next) {
-                  catalog.publishStatus(tail);
-                }
-                tail = await after(read, tail);
-                if (!owns(read)) return;
-                for (const session of tail.sessions) rows.set(session.id, session);
-              }
-            } catch (reason) {
+            let publishedHead = false;
+            const publishHead = () => {
+              catalog.publishHead(next);
+              needsYouCount.set(next.needsYouCount);
+              publishedHead = true;
+            };
+            if (boundary && !rows.has(boundary) && tail.after) {
+              publishHead();
+              const located = await list(read, { kind: 'at', cursor: boundary });
               if (!owns(read)) return;
-              // Subscription-before-read guarantees a newer catalog window for
-              // this conflict. Keep the gate until it arrives, without retry IO.
-              if (errorMessage(reason) === 'agent_catalog_changed') continue;
-              throw reason;
+              catalog.publishStatus(located);
+              // At returns the current successor window, or the last window if
+              // the old boundary was removed at the end. Do not parse its ID.
+              if (!located.sessions.some((session) => session.id === boundary))
+                boundary = located.sessions.at(-1)?.id ?? null;
             }
+            const seenCursors = new Set<string>();
+            for (;;) {
+              const reached = boundary === null || rows.has(boundary);
+              const extended =
+                through === null
+                  ? tail !== next
+                  : boundary !== through ||
+                    (rows.has(through) && tail.sessions.at(-1)?.id !== through);
+              if (
+                (reached && (!read.extend || extended)) ||
+                !tail.after ||
+                seenCursors.has(tail.after)
+              )
+                break;
+              seenCursors.add(tail.after);
+              if (!publishedHead && tail === next) {
+                publishHead();
+              } else if (tail !== next) {
+                catalog.publishStatus(tail);
+              }
+              tail = await after(read, tail);
+              if (!owns(read)) return;
+              let added = 0;
+              for (const session of tail.sessions) {
+                if (!rows.has(session.id)) added += 1;
+                rows.set(session.id, session);
+              }
+              if (added === 0) break;
+            }
+            headRevision = next.revision;
             page = tail;
             continuation = null;
             read.extend = false;
@@ -505,7 +509,6 @@ export function createBrowsing(
               hasMore.set(tail.after !== null);
               needsYouCount.set(next.needsYouCount);
               loading.set(false);
-              waitingForRevision.set(false);
               error.set('');
               return snapshot;
             });
@@ -516,6 +519,7 @@ export function createBrowsing(
           if (!owns(read)) return;
           if (isObservationCancelled(reason) && reconnects < 5) {
             reconnects += 1;
+            headRevision = null;
             page = null;
             continuation = null;
             if (reconnects > 1)
@@ -533,6 +537,7 @@ export function createBrowsing(
     })()
       .catch((reason) => {
         if (!owns(read)) return;
+        headRevision = null;
         page = null;
         continuation = null;
         batch(() => {
@@ -540,7 +545,6 @@ export function createBrowsing(
             errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
           );
           loading.set(false);
-          waitingForRevision.set(false);
         });
       })
       .finally(() => close(read));
@@ -552,21 +556,14 @@ export function createBrowsing(
     const original = page;
     if (!read || !owns(read) || error()) return 'complete';
     if (!original) {
-      if (read.extent !== null) {
-        read.extend = true;
-        waitingForRevision.set(true);
-      }
+      if (read.extent !== null) read.extend = true;
       return 'waiting';
     }
     if (!original.after) return 'complete';
     read.extend = true;
-    if (continuation || loading()) {
-      if (continuation) waitingForRevision.set(true);
-      return 'waiting';
-    }
+    if (continuation || loading()) return 'waiting';
     continuation = original;
     loading.set(true);
-    let waitForCatalog = false;
     try {
       const next = await after(read, original);
       if (!owns(read) || continuation !== original) return 'waiting';
@@ -583,16 +580,11 @@ export function createBrowsing(
       return 'advanced';
     } catch (reason) {
       if (!owns(read) || continuation !== original) return 'waiting';
-      if (errorMessage(reason) === 'agent_catalog_changed') {
-        waitForCatalog = true;
-        waitingForRevision.set(true);
-        return 'waiting';
-      }
       error.set(errorText(reason, 'Could not update the conversation.'));
       return 'complete';
     } finally {
       if (owns(read) && continuation === original) {
-        if (!waitForCatalog) continuation = null;
+        continuation = null;
         loading.set(false);
       }
     }
@@ -652,10 +644,21 @@ export function createBrowsing(
     }
   };
 
-  const setGroupedSessionsActive = (active: boolean) => {
-    if (!alive || !enableSessionGroups || groupedSessionsActive === active) return;
-    groupedSessionsActive = active;
-    syncGroupedSessionsStream();
+  const acquireGroupedSessions = (): (() => void) => {
+    const lease = Symbol('grouped-sessions');
+    if (alive && enableSessionGroups) {
+      const wasEmpty = groupedConsumers.size === 0;
+      groupedConsumers.add(lease);
+      if (wasEmpty) syncGroupedSessionsStream();
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (groupedConsumers.delete(lease) && groupedConsumers.size === 0) {
+        syncGroupedSessionsStream();
+      }
+    };
   };
   const refresh = async () => {
     if (!alive) return;
@@ -682,7 +685,7 @@ export function createBrowsing(
       void restart(true);
     });
   };
-  const setFilter = (next: AgentSessionFilter) => {
+  const setFilter = (next: BrowserFilter) => {
     if (!alive || next === filter()) return;
     batch(() => {
       filter.set(next);
@@ -702,12 +705,11 @@ export function createBrowsing(
     sessionGroupsError,
     hasMore,
     loading,
-    waitingForRevision,
     error,
     projectError,
     setScope,
     setFilter,
-    setGroupedSessionsActive,
+    acquireGroupedSessions,
     loadMore,
     refresh,
   };

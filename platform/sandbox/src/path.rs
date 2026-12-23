@@ -184,13 +184,20 @@ pub(crate) fn validate(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Compares validated canonical policy paths (from `canonical_policy_path` or
+/// `policy_path_from_resolved`, not raw `\\?\` verbatim or relative paths) using
+/// the OS path-matching rules.
+pub fn compare(a: &Path, b: &Path) -> Ordering {
+    compare_impl(a, b)
+}
+
 #[cfg(target_os = "linux")]
-pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
+fn compare_impl(a: &Path, b: &Path) -> Ordering {
     a.cmp(b)
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
+fn compare_impl(a: &Path, b: &Path) -> Ordering {
     use unicode_normalization::UnicodeNormalization;
     if a.as_os_str().as_encoded_bytes().is_ascii() && b.as_os_str().as_encoded_bytes().is_ascii() {
         return a.cmp(b);
@@ -203,7 +210,7 @@ pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
 }
 
 #[cfg(windows)]
-pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
+fn compare_impl(a: &Path, b: &Path) -> Ordering {
     let mut a = a.components();
     let mut b = b.components();
     loop {
@@ -219,13 +226,20 @@ pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
     }
 }
 
+/// Reports whether `path` is equal to or within `root` for validated canonical
+/// policy paths (from `canonical_policy_path` or `policy_path_from_resolved`,
+/// not raw `\\?\` verbatim or relative paths).
+pub fn within(path: &Path, root: &Path) -> bool {
+    within_impl(path, root)
+}
+
 #[cfg(target_os = "linux")]
-pub(crate) fn within(path: &Path, root: &Path) -> bool {
+fn within_impl(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn within(path: &Path, root: &Path) -> bool {
+fn within_impl(path: &Path, root: &Path) -> bool {
     let mut components = path.components();
     root.components().all(|root| {
         components.next().is_some_and(|part| {
@@ -235,7 +249,7 @@ pub(crate) fn within(path: &Path, root: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn within(path: &Path, root: &Path) -> bool {
+fn within_impl(path: &Path, root: &Path) -> bool {
     let mut components = path.components();
     root.components().all(|root| {
         components

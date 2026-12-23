@@ -23,12 +23,12 @@ import type {
   QuoteRef,
   AgentWorkerProgress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { isObservationCancelled } from './text-value';
+import { isObservationCancelled } from './text-value.ts';
 
 type Query = (
   endpoint: 'agent',
   method: 'botOutbox',
-  input: { after?: number; limit?: number; sessionId?: string },
+  input: { after?: number; before?: number; tail?: boolean; limit?: number; sessionId?: string },
 ) => Promise<{
   /** The current Bot, whichever Session was asked about. */
   sessionId?: string | null;
@@ -36,7 +36,10 @@ type Query = (
   isBot: boolean;
   through: number;
   discoveryLink?: ServiceMethods['agent']['botOutbox']['output']['discoveryLink'];
+  choiceResolution?: ServiceMethods['agent']['botOutbox']['output']['choiceResolution'];
+  choiceResolutions?: ServiceMethods['agent']['botOutbox']['output']['choiceResolutions'];
   nextAfter?: number | null;
+  nextBefore?: number | null;
   messages: BotTranscriptMessage[];
 }>;
 type Subscribe = (
@@ -45,12 +48,19 @@ type Subscribe = (
   input: { limit: number },
 ) => Promise<{ next(): Promise<any | null>; close(): Promise<void> }>;
 export type BotHost = { query: Query; subscribe: Subscribe };
+export type BotTranscriptChoiceResolution = NonNullable<
+  NonNullable<
+    ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices']
+  >['resolution']
+>;
 export type BotTranscriptMessage = {
   discovery?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['discovery'];
   sequence: number;
   messageId: string;
   index: number;
   text: string;
+  attachments?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['attachments'];
+  choices?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices'];
   at: number;
   turnId?: string;
 };
@@ -67,7 +77,13 @@ export function botOutlineSources(messages: readonly BotTranscriptMessage[]) {
 
 /** The latest SendUser in transcript order supplies this turn's preview. */
 export function botTurnReply(messages: readonly BotTranscriptMessage[]): string | undefined {
-  return messages.at(-1)?.text;
+  const latest = messages.at(-1);
+  if (!latest) return undefined;
+  if (latest.text.trim()) return latest.text;
+  if (latest.choices?.prompt?.trim()) return latest.choices.prompt;
+  const atts = latest.attachments;
+  if (!atts || atts.length === 0) return latest.text;
+  return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
 }
 
 export function quoteBotMessage(
@@ -93,7 +109,17 @@ export function quoteBotMessage(
  */
 /** Whether this Session is the Bot is `unknown` until the Host has said so. */
 export type BotIdentity = 'unknown' | 'bot' | 'ordinary';
-const IDENTITY_RETRY_MS = [500, 1500, 4000, 10000];
+export type BotOutboxStatus = 'loading' | 'ready' | 'failed';
+const RETRY_MS = [500, 1500, 4000, 10000];
+
+function isTailPagingUnsupportedError(reason: unknown): boolean {
+  const message = reason instanceof Error ? reason.message : String(reason);
+  return (
+    /\bagent_input_invalid\b/.test(message) ||
+    /Additional properties are not allowed.*\b(?:tail|before)\b/i.test(message) ||
+    /unknown field [`'"](?:tail|before)[`'"]/i.test(message)
+  );
+}
 
 export function createBotTranscriptCore(
   host: BotHost,
@@ -113,45 +139,274 @@ export function createBotTranscriptCore(
   let alive = true;
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
+  let nextBefore: number | null = null;
+  let earliestAt: number | null = null;
+  let tailPagingSupported = true;
+  let olderTask: Promise<boolean> | null = null;
   let linkRevision = 0;
+  let choiceResolutionRevision = 0;
   let latest: BotTranscriptMessage | null = null;
+  let outboxStatus: BotOutboxStatus = 'loading';
+  let initialSynced = false;
+  let resolveInitialSynced: () => void = () => {};
+  const whenInitialSynced = new Promise<void>((resolve) => {
+    resolveInitialSynced = resolve;
+  });
+  const markInitialSynced = () => {
+    if (!initialSynced) {
+      initialSynced = true;
+      resolveInitialSynced();
+    }
+  };
+  // Monotonic cache of terminal choice resolutions (keyed by `sequence:choiceId`) so an
+  // in-flight `catchUp` page returning an older snapshot can never regress a settled card back to null.
+  const knownResolutions = new Map<string, BotTranscriptChoiceResolution>();
+  const resolutionKey = (sequence: number, choiceId: string) => `${sequence}:${choiceId}`;
+
+  const preserveKnownResolution = (message: BotTranscriptMessage): BotTranscriptMessage => {
+    if (!message.choices) return message;
+    const key = resolutionKey(message.sequence, message.choices.id);
+    if (message.choices.resolution) {
+      knownResolutions.set(key, message.choices.resolution);
+      return message;
+    }
+    const known = knownResolutions.get(key);
+    return known ? { ...message, choices: { ...message.choices, resolution: known } } : message;
+  };
+
+  const patchChoiceResolution = (
+    sequence: number,
+    choiceId: string,
+    resolution: BotTranscriptChoiceResolution,
+    turnId?: string | null,
+  ): boolean => {
+    knownResolutions.set(resolutionKey(sequence, choiceId), resolution);
+    const updateMessage = (m: BotTranscriptMessage): BotTranscriptMessage => {
+      if (m.sequence !== sequence || !m.choices || m.choices.id !== choiceId) return m;
+      return { ...m, choices: { ...m.choices, resolution } };
+    };
+    let updated = false;
+    const targetTurnIds = turnId && byTurn.has(turnId) ? [turnId] : [...byTurn.keys()];
+    for (const id of targetTurnIds) {
+      const list = byTurn.get(id);
+      if (!list) continue;
+      let turnChanged = false;
+      const mapped = list.map((m) => {
+        const next = updateMessage(m);
+        if (next !== m) turnChanged = true;
+        return next;
+      });
+      if (turnChanged) {
+        byTurn = new Map(byTurn).set(id, mapped);
+        updated = true;
+        break;
+      }
+    }
+    if (latest) {
+      const nextLatest = updateMessage(latest);
+      if (nextLatest !== latest) {
+        latest = nextLatest;
+        updated = true;
+      }
+    }
+    if (updated) changed();
+    return updated;
+  };
+
+  const mergeMessages = (
+    baseTurns: ReadonlyMap<string, BotTranscriptMessage[]>,
+    baseLatest: BotTranscriptMessage | null,
+    messages: readonly BotTranscriptMessage[],
+  ) => {
+    const next = new Map<string, BotTranscriptMessage[]>(baseTurns);
+    let last = baseLatest;
+    let maxSequence = 0;
+    let minAt: number | null = null;
+    for (const rawMessage of messages) {
+      const message = preserveKnownResolution(rawMessage);
+      if (message.sequence > maxSequence) maxSequence = message.sequence;
+      if (minAt === null || message.at < minAt) minAt = message.at;
+      if (!message.turnId) continue;
+      if (!last || message.sequence >= last.sequence) last = message;
+      const existing = next.get(message.turnId) ?? [];
+      const existingIndex = existing.findIndex((item) => item.sequence === message.sequence);
+      if (existingIndex >= 0) {
+        const replaced = [...existing];
+        replaced[existingIndex] = message;
+        next.set(message.turnId, replaced);
+      } else if (existing.length === 0 || existing.at(-1)!.sequence < message.sequence) {
+        next.set(message.turnId, [...existing, message]);
+      } else if (existing[0]!.sequence > message.sequence) {
+        next.set(message.turnId, [message, ...existing]);
+      } else {
+        const merged = [...existing, message].sort((a, b) => a.sequence - b.sequence);
+        next.set(message.turnId, merged);
+      }
+    }
+    return { turns: next, latest: last, maxSequence, minAt };
+  };
+
+  const applyKnownResolutions = (turns: Map<string, BotTranscriptMessage[]>) => {
+    if (knownResolutions.size === 0) return;
+    for (const [turnId, list] of turns) {
+      let patched = false;
+      const updated = list.map((item) => {
+        const preserved = preserveKnownResolution(item);
+        if (preserved !== item) patched = true;
+        return preserved;
+      });
+      if (patched) turns.set(turnId, updated);
+    }
+  };
 
   const catchUp = async (through: number, rebuild = false) => {
-    let after = rebuild ? 0 : cursor;
+    const rebuildStart = rebuild && nextBefore !== null ? Math.max(0, nextBefore - 1) : 0;
+    let after = rebuild ? rebuildStart : cursor;
     let turns = rebuild ? new Map<string, BotTranscriptMessage[]>() : byTurn;
     let last = rebuild ? null : latest;
+    let rebuildMinAt: number | null = null;
     while (alive && after < through) {
       const page = await host.query('agent', 'botOutbox', { after, sessionId });
       if (!alive || !page.isBot || page.messages.length === 0) return false;
-      const next = new Map(turns);
-      for (const message of page.messages) {
-        after = message.sequence;
-        if (!message.turnId) continue;
-        last = message;
-        next.set(message.turnId, [...(next.get(message.turnId) ?? []), message]);
+      // Start from the latest `byTurn` on incremental catchUp so patches applied while awaiting
+      // the page fetch are never overwritten by a stale local `turns` reference, without
+      // rebuilding untouched historical turn arrays on every page.
+      const merged = mergeMessages(
+        rebuild ? turns : byTurn,
+        rebuild ? last : latest,
+        page.messages,
+      );
+      after = merged.maxSequence;
+      last = merged.latest;
+      if (rebuild && merged.minAt !== null) {
+        rebuildMinAt = rebuildMinAt === null ? merged.minAt : Math.min(rebuildMinAt, merged.minAt);
       }
-      turns = next;
+      if (rebuild && (after >= through || page.nextAfter == null)) {
+        // Preserve any older pages loaded concurrently below `rebuildStart`.
+        if (rebuildStart > 0) {
+          for (const [turnId, list] of byTurn) {
+            const older = list.filter((item) => item.sequence <= rebuildStart);
+            if (older.length > 0) {
+              const combined = mergeMessages(merged.turns, last, older);
+              merged.turns.set(turnId, combined.turns.get(turnId)!);
+              if (combined.minAt !== null) {
+                rebuildMinAt =
+                  rebuildMinAt === null ? combined.minAt : Math.min(rebuildMinAt, combined.minAt);
+              }
+            }
+          }
+        }
+        applyKnownResolutions(merged.turns);
+      }
+      turns = merged.turns;
       if (!rebuild || after >= through || page.nextAfter == null) {
         cursor = after;
         byTurn = turns;
-        latest = last;
+        latest = last ? preserveKnownResolution(last) : null;
+        if (rebuild) {
+          if (rebuildMinAt !== null) {
+            earliestAt = earliestAt === null ? rebuildMinAt : Math.min(earliestAt, rebuildMinAt);
+          }
+        } else if (merged.minAt !== null) {
+          earliestAt = earliestAt === null ? merged.minAt : Math.min(earliestAt, merged.minAt);
+        }
         changed();
       }
       if (page.nextAfter == null) break;
     }
     return true;
   };
+
+  const latestChoiceRevisionFrom = (head: Awaited<ReturnType<Query>>) => {
+    const ring =
+      head.choiceResolutions && head.choiceResolutions.length > 0
+        ? head.choiceResolutions
+        : head.choiceResolution
+          ? [head.choiceResolution]
+          : [];
+    const latestChoice = ring.at(-1) ?? head.choiceResolution ?? null;
+    return { ring, latestChoice, latestChoiceRev: latestChoice?.revision ?? 0 };
+  };
+
   // Only the watch loop reads, one page run at a time, so the cursor never races.
   const sync = async (): Promise<void> => {
+    if (cursor === 0 && tailPagingSupported) {
+      try {
+        const page = await host.query('agent', 'botOutbox', { tail: true, sessionId });
+        if (!alive || !page.isBot) return;
+        const link = page.discoveryLink;
+        const { latestChoiceRev } = latestChoiceRevisionFrom(page);
+        nextBefore = page.nextBefore ?? null;
+        if (page.messages.length > 0) {
+          const merged = mergeMessages(byTurn, latest, page.messages);
+          byTurn = merged.turns;
+          latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
+          cursor = merged.maxSequence;
+          if (merged.minAt !== null) {
+            earliestAt = earliestAt === null ? merged.minAt : Math.min(earliestAt, merged.minAt);
+          }
+          changed();
+        }
+        if (link) linkRevision = link.revision;
+        if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+        if (
+          page.nextAfter != null &&
+          page.nextBefore == null &&
+          cursor > 0 &&
+          cursor < page.through
+        ) {
+          await catchUp(page.through);
+        }
+        return;
+      } catch (reason) {
+        if (!isTailPagingUnsupportedError(reason)) throw reason;
+        tailPagingSupported = false;
+      }
+    }
+
     const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBot) return;
     const link = head.discoveryLink;
-    if (link && link.revision !== linkRevision) {
-      if (cursor && link.revision !== linkRevision + 1) {
-        // After missed link edits, keep the old transcript visible until all replacement pages arrive.
-        if (await catchUp(head.through, true)) linkRevision = link.revision;
-        return;
+    const { ring, latestChoice, latestChoiceRev } = latestChoiceRevisionFrom(head);
+
+    const missedLink = Boolean(
+      link && link.revision !== linkRevision && cursor && link.revision !== linkRevision + 1,
+    );
+
+    let pendingChoices: typeof ring = [];
+    let missedChoice = false;
+    if (latestChoice && latestChoiceRev > choiceResolutionRevision && cursor) {
+      pendingChoices = ring
+        .filter((entry) => entry.revision > choiceResolutionRevision)
+        .sort((a, b) => a.revision - b.revision);
+      let contiguous =
+        pendingChoices.length > 0 && pendingChoices[0]!.revision === choiceResolutionRevision + 1;
+      if (contiguous) {
+        for (let i = 1; i < pendingChoices.length; i += 1) {
+          if (pendingChoices[i]!.revision !== pendingChoices[i - 1]!.revision + 1) {
+            contiguous = false;
+            break;
+          }
+        }
+        if (pendingChoices.at(-1)!.revision !== latestChoiceRev) {
+          contiguous = false;
+        }
       }
+      if (!contiguous) {
+        missedChoice = true;
+      }
+    }
+
+    if (missedLink || missedChoice) {
+      // After missed edits beyond the head ring buffer, keep the old transcript visible until
+      // all replacement pages arrive.
+      if (await catchUp(head.through, true)) {
+        if (link) linkRevision = link.revision;
+        if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+      }
+      return;
+    }
+    if (link && link.revision !== linkRevision) {
       const turn = link.turnId && byTurn.get(link.turnId);
       if (link.turnId && turn) {
         const update = (m: BotTranscriptMessage) =>
@@ -162,7 +417,103 @@ export function createBotTranscriptCore(
       }
       linkRevision = link.revision;
     }
-    await catchUp(head.through);
+    if (pendingChoices.length > 0) {
+      for (const entry of pendingChoices) {
+        patchChoiceResolution(entry.sequence, entry.choiceId, entry.resolution, entry.turnId);
+      }
+      choiceResolutionRevision = latestChoiceRev;
+    }
+    if (await catchUp(head.through)) {
+      if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+    }
+  };
+
+  const loadOlderPage = async (): Promise<boolean> => {
+    await whenInitialSynced;
+    if (!alive || !tailPagingSupported || nextBefore === null) return false;
+    if (olderTask) return olderTask;
+    const beforeCursor = nextBefore;
+    const task = (async () => {
+      try {
+        const page = await host.query('agent', 'botOutbox', { before: beforeCursor, sessionId });
+        if (!alive || !page.isBot) return false;
+        const nextOlder = page.nextBefore ?? null;
+        nextBefore = nextOlder !== null && nextOlder < beforeCursor ? nextOlder : null;
+        if (page.messages.length === 0) return false;
+        const merged = mergeMessages(byTurn, latest, page.messages);
+        byTurn = merged.turns;
+        latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
+        if (merged.minAt !== null) {
+          earliestAt = earliestAt === null ? merged.minAt : Math.min(earliestAt, merged.minAt);
+        }
+        changed();
+        return true;
+      } catch (reason) {
+        if (isTailPagingUnsupportedError(reason)) {
+          tailPagingSupported = false;
+          nextBefore = null;
+        }
+        return false;
+      }
+    })().finally(() => {
+      if (olderTask === task) olderTask = null;
+    });
+    olderTask = task;
+    return task;
+  };
+
+  const ensureTurnLoaded = async (
+    turnId: string,
+    options?: { isActive?: () => boolean; stopBefore?: number },
+  ): Promise<boolean> => {
+    if (byTurn.has(turnId)) return true;
+    const active = () => alive && (options?.isActive ? options.isActive() : true);
+    if (!active()) return false;
+    await whenInitialSynced;
+    while (active() && nextBefore !== null && !byTurn.has(turnId)) {
+      if (
+        options?.stopBefore !== undefined &&
+        earliestAt !== null &&
+        earliestAt < options.stopBefore
+      ) {
+        break;
+      }
+      const loaded = await loadOlderPage();
+      if (!loaded) break;
+    }
+    return byTurn.has(turnId);
+  };
+
+  const ensureCoveredBefore = async (
+    timestamp: number,
+    options?: { isActive?: () => boolean },
+  ): Promise<void> => {
+    const active = () => alive && (options?.isActive ? options.isActive() : true);
+    if (!active()) return;
+    if (initialSynced && (nextBefore === null || (earliestAt !== null && earliestAt < timestamp))) {
+      return;
+    }
+    await whenInitialSynced;
+    while (active() && nextBefore !== null && (earliestAt === null || earliestAt >= timestamp)) {
+      const loaded = await loadOlderPage();
+      if (!loaded) break;
+    }
+  };
+
+  // The Host only emits changed heads, so a failed read may never get another wake-up.
+  const syncWithRetry = async (): Promise<boolean> => {
+    for (let attempt = 0; alive; attempt++) {
+      try {
+        await sync();
+        return true;
+      } catch (reason) {
+        if (isObservationCancelled(reason)) throw reason;
+        const delay = RETRY_MS[attempt];
+        if (!alive || delay === undefined) return false;
+        await wait(delay);
+      }
+    }
+    return false;
   };
 
   let ready: () => void = () => {};
@@ -193,7 +544,7 @@ export function createBotTranscriptCore(
           changed();
           return identity === 'bot';
         } catch {
-          const delay = IDENTITY_RETRY_MS[attempt];
+          const delay = RETRY_MS[attempt];
           if (delay === undefined) return false;
           await wait(delay);
         }
@@ -210,15 +561,24 @@ export function createBotTranscriptCore(
   const run = async () => {
     running = true;
     try {
-      if (!(await identify())) return;
+      if (!(await identify())) {
+        if (identity === 'ordinary') {
+          outboxStatus = 'ready';
+          if (alive) changed();
+        }
+        return;
+      }
       identified = true;
       if (!current) {
-        await sync().catch(() => {});
-        changed();
+        if (await syncWithRetry()) outboxStatus = 'ready';
+        else if (outboxStatus === 'loading') outboxStatus = 'failed';
+        markInitialSynced();
+        if (alive) changed();
         return;
       }
       for (let reconnects = 0; alive; ) {
         let opened: Awaited<ReturnType<Subscribe>> | null = null;
+        let delay = 0;
         try {
           opened = await host.subscribe('agent', 'watchBotOutbox', { limit: 0 });
           if (!alive) {
@@ -227,41 +587,52 @@ export function createBotTranscriptCore(
           }
           stream = opened;
           ready();
-          await sync().catch(() => {});
-          for (;;) {
+          if (await syncWithRetry()) outboxStatus = 'ready';
+          else if (outboxStatus === 'loading') outboxStatus = 'failed';
+          markInitialSynced();
+          if (alive) changed();
+          while (alive) {
             const latest = await opened.next();
             if (!alive) return;
             if (latest === null) {
-              if (reconnects < 5) {
-                reconnects += 1;
-                if (reconnects > 1) await wait(250 * reconnects);
-                break;
-              }
-              return;
+              if (reconnects >= 5) return;
+              reconnects += 1;
+              if (reconnects > 1) delay = 250 * reconnects;
+              break;
             }
+            if (latest.sessionId === sessionId) await syncWithRetry();
             reconnects = 0;
-            if (latest.sessionId === sessionId) await sync().catch(() => {});
-            changed();
+            if (alive) changed();
           }
         } catch (reason) {
           if (!alive) return;
-          if (isObservationCancelled(reason) && reconnects < 5) {
+          if (isObservationCancelled(reason)) {
+            if (reconnects >= 5) throw reason;
             reconnects += 1;
-            if (reconnects > 1) await wait(250 * reconnects);
-            continue;
+            if (reconnects > 1) delay = 250 * reconnects;
+          } else {
+            const backoff = RETRY_MS[reconnects];
+            if (backoff === undefined) throw reason;
+            reconnects += 1;
+            delay = backoff;
           }
-          throw reason;
         } finally {
           if (opened && stream === opened) {
             stream = null;
             await opened.close().catch(() => {});
           }
         }
+        if (alive && delay > 0) await wait(delay);
       }
     } catch {
       // The watch ended; what was read stays.
     } finally {
       running = false;
+      if (outboxStatus === 'loading') {
+        outboxStatus = 'failed';
+        if (alive) changed();
+      }
+      markInitialSynced();
       ready();
     }
   };
@@ -284,12 +655,26 @@ export function createBotTranscriptCore(
       resume();
       return fromKnown() === 'bot';
     },
+    outboxStatus: (): BotOutboxStatus => outboxStatus,
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,
+    hasMoreBefore: () => nextBefore !== null,
+    loadOlder: loadOlderPage,
+    ensureTurnLoaded,
+    ensureCoveredBefore,
+    // Optimistic UI patch only; `watch`/`sync` remains the single source of truth for
+    // `choiceResolutionRevision` so out-of-order AlreadyResolved replies can never skip peer updates.
+    applyChoiceResolution: (
+      sequence: number,
+      choiceId: string,
+      resolution: BotTranscriptChoiceResolution,
+      turnId?: string | null,
+    ) => patchChoiceResolution(sequence, choiceId, resolution, turnId),
     close() {
       alive = false;
       resolveIdentified();
+      markInitialSynced();
       const previous = stream;
       stream = null;
       if (previous) void previous.close().catch(() => {});
@@ -336,29 +721,53 @@ export function botTurnEnding(turn: {
  * finished a run: the Host marks the Turn's opening message with the worker as its origin.
  */
 export function reportedWorker(
-  rows: Iterable<{ turnId?: string; origin?: { kind: string; sessionId?: string | null } }>,
+  rows: Iterable<{
+    turnId?: string;
+    origin?: { kind: string; sessionId?: string | null } | null;
+    work?: { reportedWorker?: string | null } | null;
+    foldedWork?: { reportedWorker?: string | null } | null;
+  }>,
   turnId: string,
 ): string | undefined {
-  for (const row of rows)
+  for (const row of rows) {
+    if (row.turnId !== turnId) continue;
     if (
-      row.turnId === turnId &&
-      (row.origin?.kind === 'bot_worker' ||
-        row.origin?.kind === 'discovery_report' ||
-        row.origin?.kind === 'session_completion')
+      row.origin?.kind === 'bot_worker' ||
+      row.origin?.kind === 'discovery_report' ||
+      row.origin?.kind === 'session_completion'
     )
       return row.origin.sessionId ?? undefined;
+    if (row.work?.reportedWorker) return row.work.reportedWorker;
+    if (row.foldedWork?.reportedWorker) return row.foldedWork.reportedWorker;
+  }
   return undefined;
 }
 
 /** Source attribution comes from the delivered report in the same turn. */
 export function reportedImageSession(
-  rows: Iterable<Pick<import('./history.ts').Row, 'role' | 'field' | 'text' | 'origin'>>,
+  rows: Iterable<
+    Pick<import('./history.ts').Row, 'role' | 'field' | 'text' | 'origin' | 'work' | 'foldedWork'>
+  >,
   target: string,
 ): string | undefined {
   const address = /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/.exec(target);
   if (!address) return undefined;
+  const wanted = address[1]!;
   let source: string | undefined;
+  const claim = (sender: string): boolean => {
+    if (source !== undefined && source !== sender) return false;
+    source = sender;
+    return true;
+  };
   for (const row of rows) {
+    const foldedEntries = [
+      ...(row.work?.reportedAttachments ?? []),
+      ...(row.foldedWork?.reportedAttachments ?? []),
+    ];
+    for (const entry of foldedEntries) {
+      if (entry.attachmentId !== wanted) continue;
+      if (!claim(entry.sessionId)) return undefined;
+    }
     const origin = row.origin;
     if (row.role !== 'user' || row.field !== 'body' || !origin) continue;
     const sender =
@@ -374,9 +783,8 @@ export function reportedImageSession(
       /(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)/g,
     );
     for (const match of references) {
-      if (match[1] !== address[1]) continue;
-      if (source !== undefined && source !== sender) return undefined;
-      source = sender;
+      if (match[1] !== wanted) continue;
+      if (!claim(sender)) return undefined;
       break;
     }
   }
@@ -402,9 +810,13 @@ export async function assembleChildren<S extends Session, P extends Page<S>>(
   while (tail.after && !seen.has(tail.after)) {
     seen.add(tail.after);
     const page = await next(tail);
-    if (page.revision !== first.revision) throw new Error('agent_catalog_changed');
-    if (page.after === tail.after) break;
-    for (const session of page.sessions) rows.set(session.id, session);
+    if (page.sessions.length === 0 || page.after === tail.after) break;
+    let added = 0;
+    for (const session of page.sessions) {
+      if (!rows.has(session.id)) added += 1;
+      rows.set(session.id, session);
+    }
+    if (added === 0) break;
     tail = page;
   }
   return [...rows.values()];

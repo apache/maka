@@ -674,6 +674,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_create_applies_host_capabilities_within_role_and_sandbox() {
+        let harness = TestHarness::new(None).await;
+        let user = harness.user_req();
+        let roles = harness.ws_dir.join(".maka/agents");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(
+            roles.join("web.md"),
+            "---\nname: Web\nhost_capability_ceiling:\n  desktop: false\n  browser: true\n---\nWeb only.",
+        ).unwrap();
+        std::fs::write(
+            roles.join("reader.md"),
+            "---\nname: Reader\npermissions: read_only\n---\nRead only.",
+        )
+        .unwrap();
+        for (role, requested, expected) in [
+            (None, None, json!({"desktop":true,"browser":true})),
+            (
+                None,
+                Some(json!({"desktop": true, "browser": false})),
+                json!({"desktop":true,"browser":false}),
+            ),
+            (Some("web"), None, json!({"desktop":false,"browser":true})),
+            (
+                Some("reader"),
+                None,
+                json!({"desktop":false,"browser":false}),
+            ),
+        ] {
+            let mut input = json!({
+                "title": "New conversation",
+                "automaticTitle": true,
+                "labels": [],
+                "role": role,
+                "workspace": { "kind":"directory","path": harness.ws_dir }
+            });
+            if let Some(host_capabilities) = requested {
+                input["hostCapabilities"] = host_capabilities;
+            }
+            let created = harness.mutate(&user, "create", input).await.unwrap();
+            assert_eq!(created["kind"], "created", "{created}");
+            let observed = harness
+                .query(
+                    &user,
+                    "observe",
+                    json!({"sessionId": created["session"]["id"]}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                observed["session"]["hostCapabilities"], expected,
+                "{observed}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn system_prompt_lifecycle_permissions_and_archived_boundary() {
         let harness = TestHarness::new(None).await;
         let user = harness.user_req();

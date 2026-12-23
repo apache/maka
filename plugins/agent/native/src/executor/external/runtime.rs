@@ -20,6 +20,7 @@
 use super::*;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use maka_process::isolated::TaskOwner;
+use std::ffi::OsString;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
@@ -299,15 +300,20 @@ pub(super) fn validate_command(
     }
     Ok(())
 }
-pub(super) const BATCH_SHIM_UNSUPPORTED: &str = "Windows batch CLI shims (.cmd/.bat) are not supported. Configure a native .exe, or node.exe with the CLI JavaScript entrypoint in args.";
+#[cfg(windows)]
+pub(super) const BATCH_SHIM_UNSUPPORTED: &str = "Unsupported Windows batch CLI shim (.cmd/.bat). Configure a native .exe, a standard npm Node.js/.exe shim, or node.exe with the CLI JavaScript entrypoint in args.";
 
 pub(super) enum Resolution<'a> {
     Native(ResolvedCommand<'a>),
     Missing,
+    #[cfg(windows)]
     UnsupportedBatch,
 }
 pub(super) struct ResolvedCommand<'a> {
     pub(super) executable: PathBuf,
+    pub(super) prefix_args: Vec<String>,
+    /// Unwrapped target file (`script.js` from a Node `.cmd` shim) for probe-cache invalidation.
+    pub(super) shim_target: Option<PathBuf>,
     configuration: &'a NativeCommand,
 }
 impl<'a> Resolution<'a> {
@@ -317,11 +323,19 @@ impl<'a> Resolution<'a> {
             Self::Missing => Err(Error::Provider(
                 "Native executable is unavailable on the configured PATH".into(),
             )),
+            #[cfg(windows)]
             Self::UnsupportedBatch => Err(Error::Provider(BATCH_SHIM_UNSUPPORTED.into())),
         }
     }
 }
 impl ResolvedCommand<'_> {
+    pub fn args(&self) -> Vec<String> {
+        let mut args = Vec::with_capacity(self.prefix_args.len() + self.configuration.args.len());
+        args.extend(self.prefix_args.iter().cloned());
+        args.extend(self.configuration.args.iter().cloned());
+        args
+    }
+
     pub fn command(&self, cwd: &str) -> maka_process::Command {
         self.command_with_defaults(cwd, &[])
     }
@@ -332,6 +346,9 @@ impl ResolvedCommand<'_> {
         defaults: &[(&str, &str)],
     ) -> maka_process::Command {
         let mut command = maka_process::Command::new(&self.executable, cwd);
+        for arg in &self.prefix_args {
+            command.arg(arg);
+        }
         for arg in &self.configuration.args {
             command.arg(arg);
         }
@@ -344,20 +361,49 @@ impl ResolvedCommand<'_> {
         command
     }
 }
+enum Candidate {
+    Native(PathBuf),
+    #[cfg(windows)]
+    Batch(PathBuf),
+}
+
+fn configured_env(
+    config: &NativeCommand,
+    names: &[&str],
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> Option<OsString> {
+    names
+        .iter()
+        .find_map(|name| {
+            #[cfg(windows)]
+            let configured = config
+                .env
+                .iter()
+                .rfind(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value);
+            #[cfg(not(windows))]
+            let configured = config.env.get(*name);
+            configured.map(OsString::from)
+        })
+        .or_else(|| names.iter().find_map(|name| inherited(name)))
+}
+
+fn configured_search_path(config: &NativeCommand) -> Option<OsString> {
+    configured_env(config, &["PATH"], |name| std::env::var_os(name))
+}
+
 pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolution<'a> {
     let executable = std::path::Path::new(&config.executable);
-    let mut native = Vec::new();
-    let mut batch = Vec::new();
-    let mut candidate = |path: PathBuf| {
-        if cfg!(windows)
-            && path.extension().is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-            })
-        {
-            batch.push(path);
-        } else {
-            native.push(path);
+    let mut candidates = Vec::new();
+    let mut push_candidate = |path: PathBuf| {
+        #[cfg(windows)]
+        if path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        }) {
+            candidates.push(Candidate::Batch(path));
+            return;
         }
+        candidates.push(Candidate::Native(path));
     };
     let mut add_candidates = |base: PathBuf| {
         #[cfg(windows)]
@@ -369,20 +415,20 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
                     || ext.eq_ignore_ascii_case("com")
             });
             if explicit_windows_ext {
-                candidate(base);
+                push_candidate(base);
             } else {
                 // Append instead of with_extension so dotted names (e.g. agent.v2) keep their suffix,
-                // and skip extensionless npm shell shims so .cmd resolves as UnsupportedBatch.
+                // and skip extensionless npm shell shims so .cmd is inspected and safely unwrapped.
                 for extension in [".exe", ".cmd", ".bat"] {
                     let mut raw = base.as_os_str().to_owned();
                     raw.push(extension);
-                    candidate(PathBuf::from(raw));
+                    push_candidate(PathBuf::from(raw));
                 }
             }
         }
         #[cfg(not(windows))]
         {
-            candidate(base);
+            push_candidate(base);
         }
     };
     if executable.is_absolute() {
@@ -390,21 +436,13 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
     } else if executable.components().count() > 1 {
         add_candidates(std::path::Path::new(cwd).join(executable));
     } else {
-        #[cfg(windows)]
-        let configured_path = config
-            .env
-            .iter()
-            .rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-            .map(|(_, value)| value);
-        #[cfg(not(windows))]
-        let configured_path = config.env.get("PATH");
-        let Some(search) = configured_path
-            .map(std::ffi::OsString::from)
-            .or_else(|| std::env::var_os("PATH"))
-        else {
+        let Some(search) = configured_search_path(config) else {
             return Resolution::Missing;
         };
         for directory in std::env::split_paths(&search) {
+            if directory.as_os_str().is_empty() {
+                continue;
+            }
             let directory = if directory.is_absolute() {
                 directory
             } else {
@@ -413,40 +451,153 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
             add_candidates(directory.join(executable));
         }
     }
-    resolve_paths(config, native, batch).await
+    resolve_candidates(config, cwd, candidates).await
 }
-async fn resolve_paths<'a>(
+
+async fn resolve_candidates<'a>(
     config: &'a NativeCommand,
-    native: Vec<PathBuf>,
-    batch: Vec<PathBuf>,
+    cwd: &str,
+    candidates: Vec<Candidate>,
 ) -> Resolution<'a> {
-    for executable in native {
-        if let Ok(metadata) = tokio::fs::metadata(&executable).await {
-            if !metadata.is_file() {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o111 == 0 {
-                    continue;
+    #[cfg(not(windows))]
+    let _ = cwd;
+    #[cfg(windows)]
+    let mut saw_unsupported_batch = false;
+    for candidate in candidates {
+        match candidate {
+            Candidate::Native(executable) => {
+                if let Ok(metadata) = tokio::fs::metadata(&executable).await {
+                    if !metadata.is_file() {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if metadata.permissions().mode() & 0o111 == 0 {
+                            continue;
+                        }
+                    }
+                    return Resolution::Native(ResolvedCommand {
+                        executable,
+                        prefix_args: Vec::new(),
+                        shim_target: None,
+                        configuration: config,
+                    });
                 }
             }
-            return Resolution::Native(ResolvedCommand {
-                executable,
-                configuration: config,
-            });
+            #[cfg(windows)]
+            Candidate::Batch(executable) => {
+                if !tokio::fs::metadata(&executable)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    continue;
+                }
+                if let Some((unwrapped, prefix_args, shim_target)) =
+                    unwrap_windows_cmd_shim(&executable, config, cwd).await
+                {
+                    return Resolution::Native(ResolvedCommand {
+                        executable: unwrapped,
+                        prefix_args,
+                        shim_target,
+                        configuration: config,
+                    });
+                }
+                saw_unsupported_batch = true;
+            }
         }
     }
-    for executable in batch {
-        if tokio::fs::metadata(executable)
-            .await
-            .is_ok_and(|metadata| metadata.is_file())
-        {
-            return Resolution::UnsupportedBatch;
-        }
+    #[cfg(windows)]
+    if saw_unsupported_batch {
+        return Resolution::UnsupportedBatch;
     }
     Resolution::Missing
+}
+
+#[cfg(windows)]
+async fn unwrap_windows_cmd_shim(
+    shim_path: &std::path::Path,
+    config: &NativeCommand,
+    cwd: &str,
+) -> Option<(PathBuf, Vec<String>, Option<PathBuf>)> {
+    use maka_process::cmd_shim::{MAX_SHIM_BYTES, ParsedCmdShim, parse_cmd_shim};
+    use tokio::io::AsyncReadExt;
+
+    let file = tokio::fs::File::open(shim_path).await.ok()?;
+    let metadata = file.metadata().await.ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SHIM_BYTES {
+        return None;
+    }
+    let mut contents = String::new();
+    if file
+        .take(MAX_SHIM_BYTES + 1)
+        .read_to_string(&mut contents)
+        .await
+        .is_err()
+        || contents.len() as u64 > MAX_SHIM_BYTES
+    {
+        return None;
+    }
+    match parse_cmd_shim(shim_path, &contents)? {
+        ParsedCmdShim::Executable(exe) => {
+            if !tokio::fs::metadata(&exe)
+                .await
+                .is_ok_and(|meta| meta.is_file())
+            {
+                return None;
+            }
+            Some((exe, Vec::new(), None))
+        }
+        ParsedCmdShim::Node { flags, script } => {
+            if !tokio::fs::metadata(&script)
+                .await
+                .is_ok_and(|meta| meta.is_file())
+            {
+                return None;
+            }
+            let script_arg = script.to_str()?.to_owned();
+            let node = resolve_windows_node_exe(shim_path, config, cwd).await?;
+            let mut prefix_args = flags;
+            prefix_args.push(script_arg);
+            Some((node, prefix_args, Some(script)))
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn resolve_windows_node_exe(
+    shim_path: &std::path::Path,
+    config: &NativeCommand,
+    cwd: &str,
+) -> Option<PathBuf> {
+    if let Some(dir) = shim_path.parent() {
+        let sibling = dir.join("node.exe");
+        if tokio::fs::metadata(&sibling)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            return Some(sibling);
+        }
+    }
+    let search = configured_search_path(config)?;
+    for directory in std::env::split_paths(&search) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let directory = if directory.is_absolute() {
+            directory
+        } else {
+            std::path::Path::new(cwd).join(directory)
+        };
+        let candidate = directory.join("node.exe");
+        if tokio::fs::metadata(&candidate)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 pub(super) async fn command(
     config: &NativeCommand,
@@ -455,11 +606,77 @@ pub(super) async fn command(
     Ok(resolve(config, cwd).await.require()?.command(cwd))
 }
 
+fn codex_no_proxy(mut exclusions: OsString) -> OsString {
+    if exclusions
+        .to_string_lossy()
+        .split(',')
+        .any(|entry| matches!(entry.trim(), "*" | "127.0.0.1"))
+    {
+        return exclusions;
+    }
+    if !exclusions.is_empty() {
+        exclusions.push(",");
+    }
+    exclusions.push("127.0.0.1");
+    exclusions
+}
+
+fn codex_proxy_env(
+    config: &NativeCommand,
+    inherited: impl Fn(&str) -> Option<OsString>,
+    system_bypass: Option<&str>,
+) -> Option<[(&'static str, OsString); 2]> {
+    let env = |names: &[&str]| configured_env(config, names, &inherited);
+    if system_bypass.is_none()
+        && ![
+            ["HTTP_PROXY", "http_proxy"],
+            ["HTTPS_PROXY", "https_proxy"],
+            ["ALL_PROXY", "all_proxy"],
+        ]
+        .iter()
+        .any(|names| env(names).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let exclusions = env(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+    // A nonempty NO_PROXY suppresses hyper-util's Windows ProxyOverride lookup.
+    let exclusions = if exclusions.is_empty() {
+        system_bypass
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.strip_prefix("*.").unwrap_or(entry))
+            .collect::<Vec<_>>()
+            .join(",")
+            .into()
+    } else {
+        exclusions
+    };
+    let value = codex_no_proxy(exclusions);
+    Some([("no_proxy", value.clone()), ("NO_PROXY", value)])
+}
+
 async fn foreground_codex(
     config: &NativeCommand,
     cwd: &str,
 ) -> Result<maka_process::Command, Error> {
     let mut command = command(config, cwd).await?;
+    #[cfg(windows)]
+    let system_bypass = maka_network::Policy::windows_proxy_bypass()
+        .await
+        .map_err(|e| Error::Provider(e.to_string()))?;
+    #[cfg(not(windows))]
+    let system_bypass: Option<String> = None;
+    if let Some(overrides) = codex_proxy_env(
+        config,
+        |name| std::env::var_os(name),
+        system_bypass.as_deref(),
+    ) {
+        for (name, value) in overrides {
+            command.env(name, value);
+        }
+    }
     command.args(["app-server", "--listen", "stdio://"]);
     Ok(command)
 }
@@ -622,6 +839,7 @@ async fn execute_observed(
                             output,
                             bridge,
                             steering,
+                            maka_section: external.codex_maka_section.clone(),
                         },
                     )
                     .await
@@ -809,6 +1027,12 @@ impl From<RpcError> for Error {
     }
 }
 
+pub(super) enum OptionalRpc {
+    Ok(Value),
+    Rejected(String),
+    TimedOut,
+}
+
 pub(super) struct Pipe {
     wire: Wire,
     next_id: u64,
@@ -816,6 +1040,7 @@ pub(super) struct Pipe {
     parsing: Option<BoxFuture<'static, Result<Value, Error>>>,
     encoding: Option<BoxFuture<'static, Result<String, Error>>>,
     events: std::collections::VecDeque<(Value, usize)>,
+    ignored_responses: std::collections::BTreeSet<u64>,
     pub(super) setup_usage: Option<Value>,
     pub cancellation: CancellationToken,
     pub retired: CancellationToken,
@@ -845,6 +1070,7 @@ impl Pipe {
             parsing: None,
             encoding: None,
             events: Default::default(),
+            ignored_responses: Default::default(),
             setup_usage: None,
             cancellation: stop.clone(),
             retired: observation.retired.clone(),
@@ -957,7 +1183,16 @@ impl Pipe {
                 () = failed.cancelled() => return Err(Error::Unknown),
                 () = watch_failed.cancelled() => return Err(Error::Unknown),
                 () = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => return Err(Error::Unknown),
-                value = self.line() => return value,
+                value = self.line() => {
+                    let value = value?;
+                    if value.get("method").is_none()
+                        && let Some(id) = value.get("id").and_then(Value::as_u64)
+                        && self.ignored_responses.remove(&id)
+                    {
+                        continue;
+                    }
+                    return Ok(value);
+                }
                 () = exited.cancelled(), if deadline.is_none() => {},
             }
         }
@@ -996,6 +1231,50 @@ impl Pipe {
     }
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.request_with(method, params, |_| {}).await
+    }
+    pub async fn request_optional(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<OptionalRpc, Error> {
+        let id = self.begin(method, params).await?;
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            let value = tokio::select! {
+                biased;
+                value = self.next_wire() => value?,
+                () = &mut deadline => {
+                    self.ignored_responses.insert(id);
+                    return Ok(OptionalRpc::TimedOut);
+                }
+            };
+            if value.get("id").and_then(Value::as_u64) == Some(id) && value.get("method").is_none()
+            {
+                if value.get("error").is_some() {
+                    let code = value
+                        .pointer("/error/code")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| Error::Invalid("Native RPC rejection has no code".into()))?;
+                    let reason = string(&value, "/error/message")?;
+                    return Ok(OptionalRpc::Rejected(format!(
+                        "Native {method} rejected ({code}): {reason}"
+                    )));
+                }
+                return value
+                    .get("result")
+                    .cloned()
+                    .map(OptionalRpc::Ok)
+                    .ok_or_else(|| Error::Invalid("Native RPC has no result".into()));
+            }
+            if value.get("method").is_some() && value.get("id").is_some() {
+                return self.unsupported(value).await;
+            }
+            if value["method"] == "thread/tokenUsage/updated" {
+                self.setup_usage = Some(value);
+            }
+        }
     }
     pub async fn request_with(
         &mut self,
@@ -1280,6 +1559,7 @@ async fn pipe_owned<P: PipeProtocol<Output = Outcome>>(
                 parsing: None,
                 encoding: None,
                 events: Default::default(),
+                ignored_responses: Default::default(),
                 setup_usage: None,
                 cancellation: cancellation.clone(),
                 retired: retired.clone(),
@@ -1523,6 +1803,7 @@ async fn pipe_unowned<P: PipeProtocol>(
                     parsing: None,
                     encoding: None,
                     events: Default::default(),
+                    ignored_responses: Default::default(),
                     setup_usage: None,
                     cancellation,
                     retired: retired.clone(),
@@ -1629,6 +1910,75 @@ pub(super) fn string<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, Err
         .ok_or_else(|| Error::Invalid(format!("Native response missing {pointer}")))
 }
 
+#[test]
+fn codex_preserves_proxy_exclusions_and_bypasses_host_mcp_idempotently() {
+    for (original, expected) in [
+        ("", "127.0.0.1"),
+        ("example.org,10.0.0.0/8", "example.org,10.0.0.0/8,127.0.0.1"),
+        ("127.0.0.10", "127.0.0.10,127.0.0.1"),
+        ("example.org, 127.0.0.1 ", "example.org, 127.0.0.1 "),
+        ("*", "*"),
+    ] {
+        let exclusions = codex_no_proxy(original.into());
+        assert_eq!(exclusions, expected);
+        assert_eq!(codex_no_proxy(exclusions), expected);
+    }
+}
+
+#[test]
+fn codex_proxy_exclusions_follow_command_precedence_and_sync_both_spellings() {
+    let mut config = NativeCommand {
+        executable: "codex".into(),
+        args: vec![],
+        env: Default::default(),
+    };
+    let inherited = |key: &str| match key {
+        "http_proxy" => Some("http://proxy.test".into()),
+        "NO_PROXY" => Some("host.test".into()),
+        _ => None,
+    };
+    let both = |value: &str| {
+        Some([
+            ("no_proxy", OsString::from(value)),
+            ("NO_PROXY", value.into()),
+        ])
+    };
+    assert_eq!(codex_proxy_env(&config, |_| None, None), None);
+    assert_eq!(
+        codex_proxy_env(&config, inherited, None),
+        both("host.test,127.0.0.1")
+    );
+    config.env.insert("no_proxy".into(), "command.test".into());
+    assert_eq!(
+        codex_proxy_env(&config, inherited, Some("system.test")),
+        both("command.test,127.0.0.1")
+    );
+    config.env.insert("no_proxy".into(), String::new());
+    assert_eq!(codex_proxy_env(&config, inherited, None), both("127.0.0.1"));
+    let bypass = " localhost; *.corp.internal ;127.*;10.*;192.168.*;;<local>";
+    assert_eq!(
+        codex_proxy_env(&config, inherited, Some(bypass)),
+        both("localhost,corp.internal,127.*,10.*,192.168.*,<local>,127.0.0.1")
+    );
+    config.env.clear();
+    assert_eq!(
+        codex_proxy_env(&config, |_| None, Some("")),
+        both("127.0.0.1")
+    );
+    assert_eq!(
+        codex_proxy_env(&config, |_| None, Some("localhost;*.corp.test")),
+        both("localhost,corp.test,127.0.0.1")
+    );
+    #[cfg(windows)]
+    {
+        config.env.insert("No_PrOxY".into(), "mixed.test".into());
+        assert_eq!(
+            codex_proxy_env(&config, inherited, None),
+            both("mixed.test,127.0.0.1")
+        );
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -1689,5 +2039,141 @@ mod tests {
             resolve(&batch, cwd).await,
             Resolution::UnsupportedBatch
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_unwraps_windows_npm_node_and_native_exe_cmd_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let node_dir = dir.path().join("node_home");
+        let codex_js = bin.join(r"node_modules\@openai\codex\bin\codex.js");
+        let claude_exe = bin.join(r"node_modules\@anthropic-ai\claude-code\bin\claude.exe");
+        std::fs::create_dir_all(codex_js.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(claude_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let node_exe = node_dir.join("node.exe");
+        std::fs::write(&node_exe, b"").unwrap();
+        std::fs::write(&codex_js, b"console.log('codex');\n").unwrap();
+        std::fs::write(&claude_exe, b"").unwrap();
+
+        std::fs::write(
+            bin.join("codex.cmd"),
+            "@ECHO off\r\n\
+             GOTO start\r\n\
+             :find_dp0\r\n\
+             SET dp0=%~dp0\r\n\
+             EXIT /b\r\n\
+             :start\r\n\
+             SETLOCAL\r\n\
+             CALL :find_dp0\r\n\
+             IF EXIST \"%dp0%\\node.exe\" (\r\n\
+               SET \"_prog=%dp0%\\node.exe\"\r\n\
+             ) ELSE (\r\n\
+               SET \"_prog=node\"\r\n\
+               SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+             )\r\n\
+             endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\" --no-deprecation \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            bin.join("claude.cmd"),
+            "@ECHO off\r\n\
+             GOTO start\r\n\
+             :find_dp0\r\n\
+             SET dp0=%~dp0\r\n\
+             EXIT /b\r\n\
+             :start\r\n\
+             SETLOCAL\r\n\
+             CALL :find_dp0\r\n\
+             \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n",
+        )
+        .unwrap();
+
+        let cwd = dir.path().to_str().unwrap();
+        let search = std::env::join_paths([&bin, &node_dir])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let mut codex_cfg = command(
+            "codex",
+            BTreeMap::from([("PATH".to_owned(), search.clone())]),
+        );
+        codex_cfg.args = vec!["app-server".to_owned()];
+
+        let resolved_codex = resolve(&codex_cfg, cwd).await.require().unwrap();
+        assert_eq!(resolved_codex.executable, node_exe);
+        assert_eq!(
+            resolved_codex.shim_target.as_deref(),
+            Some(codex_js.as_path())
+        );
+        assert_eq!(
+            resolved_codex.args(),
+            vec![
+                "--no-deprecation".to_owned(),
+                codex_js.to_str().unwrap().to_owned(),
+                "app-server".to_owned(),
+            ]
+        );
+
+        let mut claude_cfg = command("claude", BTreeMap::from([("PATH".to_owned(), search)]));
+        claude_cfg.args = vec!["--version".to_owned()];
+        let resolved_claude = resolve(&claude_cfg, cwd).await.require().unwrap();
+        assert_eq!(resolved_claude.executable, claude_exe);
+        assert!(resolved_claude.prefix_args.is_empty());
+        assert!(resolved_claude.shim_target.is_none());
+        assert_eq!(resolved_claude.args(), vec!["--version".to_owned()]);
+
+        // Missing node.exe on configured PATH falls back to UnsupportedBatch rather than launching cmd.exe.
+        let codex_no_node = command(
+            "codex",
+            BTreeMap::from([("PATH".to_owned(), bin.to_str().unwrap().to_owned())]),
+        );
+        assert!(matches!(
+            resolve(&codex_no_node, cwd).await,
+            Resolution::UnsupportedBatch
+        ));
+
+        // Empty PATH segments (PATH="", ";;", trailing ";") must never fall back to `<cwd>\node.exe`
+        // or `<cwd>\<tool>.exe` in an untrusted workspace.
+        let decoy_cwd_node = dir.path().join("node.exe");
+        let decoy_cwd_tool = dir.path().join("decoy.exe");
+        std::fs::write(&decoy_cwd_node, b"").unwrap();
+        std::fs::write(&decoy_cwd_tool, b"").unwrap();
+
+        let empty_path_tool = command(
+            "decoy",
+            BTreeMap::from([("PATH".to_owned(), String::new())]),
+        );
+        assert!(matches!(
+            resolve(&empty_path_tool, cwd).await,
+            Resolution::Missing
+        ));
+
+        let codex_trailing_empty = command(
+            "codex",
+            BTreeMap::from([("PATH".to_owned(), format!("{};;", bin.to_str().unwrap()))]),
+        );
+        assert!(matches!(
+            resolve(&codex_trailing_empty, cwd).await,
+            Resolution::UnsupportedBatch
+        ));
+
+        let codex_leading_empty_then_node = command(
+            "codex",
+            BTreeMap::from([(
+                "PATH".to_owned(),
+                format!(
+                    ";;{};{};",
+                    bin.to_str().unwrap(),
+                    node_dir.to_str().unwrap()
+                ),
+            )]),
+        );
+        let resolved_skip_empty = resolve(&codex_leading_empty_then_node, cwd)
+            .await
+            .require()
+            .unwrap();
+        assert_eq!(resolved_skip_empty.executable, node_exe);
     }
 }

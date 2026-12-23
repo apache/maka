@@ -1,7 +1,7 @@
 ---
 title: 开发服务器与调试
 description: 用 nsh run 和 nsh dev 运行 TSX 和 Rust 应用，连接模拟器、Android 模拟器和真机，并使用重新构建、模块热替换、日志、错误浮层和经 source map 映射的调用栈。
-order: 60
+order: 20
 group: tools
 ---
 
@@ -50,8 +50,9 @@ nsh dev App.tsx --server-only       # server only
 - **`windows`**（Windows）在一个 1200×800 的窗口中运行 Win32 开发宿主，行为相同；即使关闭控制台，宿主也不会比 `nsh run`
   活得更久。需要 Windows 10 1809 及以上（[Windows](./windows.md)）。
 - **`ios`** 将开发宿主安装到模拟器中，启动它并指向开发服务器，然后持续监听。模拟器与 Mac 共享网络，因此宿主通过
-  `127.0.0.1` 即可访问服务器。停止 `nsh run`（Ctrl-C）会关闭宿主，否则它会接入下一次会话。需要 Xcode。
-- **`android`** 安装开发宿主 APK（同样只在运行时有变化时才安装），执行 `adb reverse tcp:<port> tcp:<port>`，使设备
+  `127.0.0.1` 即可访问服务器；已配对的 iPhone 或 iPad（`--device`，用 `--sign` 和 `--profile` 签名）通过 Mac 的局域网地址访问，
+  Mac 没有局域网地址时，经 USB 线走设备的 CoreDevice 隧道访问。停止 `nsh run`（Ctrl-C）会关闭宿主，否则它会接入下一次会话。需要 Xcode。
+- **`android`** 安装开发宿主 APK（运行时或清单有变化时会重新构建），执行 `adb reverse tcp:<port> tcp:<port>`，使设备
   自己的 `127.0.0.1` 能访问到服务器，然后启动它。支持模拟器或 USB 连接的设备。需要 Android SDK（`ANDROID_HOME`）。
   `nsh run` 结束时（包括 Ctrl-C）会停止宿主并移除这条端口转发，因此该宿主不会接入下一次会话。
 
@@ -63,6 +64,13 @@ nsh dev App.tsx --server-only       # server only
 安装它的一个包。对 TSX，这些宿主是通用的：服务器发来的任何 NSH 应用都能运行，因此不需要为每个应用单独构建宿主（带有自己 crate
 的应用会得到用它构建的宿主）。
 
+开发宿主仍以应用的身份运行：它从 `nsh.json` 取应用的 `id`、`name` 和 `icon`，主屏幕、启动器、Dock 和应用切换器显示的都是这个应用，
+它存下的内容也都归在应用自己的 id 下。在 iOS 和 Android 上，宿主以应用的 id 安装（Android 上和打包时一样转换成包名），带着应用的名称和
+该平台的 `icon`；其中任何一项变了，宿主都会重新安装。它的钥匙串项（iOS）、数据和权限属于这个 id，两个应用不会共用，宿主更新时也会保留。
+`nsh.json` 里没有 `id` 的应用运行在共用的宿主 `com.longbridge.nsh.host` 中，名为 NshDev；没写 `name` 或 `icon` 时宿主沿用 NSH
+自己的，图标文件读不了只会警告，不会报错。macOS 和 Windows 宿主没有应用包，同样显示应用的名称和图标。`nsh test` 让测试打开的所有
+应用都在共用宿主中运行；`--target catalyst` 保留共用身份，以免和应用的 Mac 包冲突。
+
 ## `nsh dev`
 
 ```sh
@@ -70,7 +78,7 @@ nsh dev App.tsx --server-only
 ```
 
 ```text
-✓ built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
+✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
   devices on this network: ws://192.168.1.20:8790/ws
 ```
@@ -108,6 +116,10 @@ UI 集，例如为另一个应用构建的开发宿主）不会收到构建：�
 
 测试会话会立即应用每个构建：`nsh test` 运行自己的会话；`nsh test --attach` 驱动的宿主会在每一步之前先应用等待中的构建。桌面宿主
 （macOS、Linux、Windows 和 GPUI 后端）会先询问；iOS、Android、Web 和终端宿主仍在构建到达时直接应用。
+
+想让桌面宿主也在构建到达时直接应用，运行时加上 `--auto-reload`（或设置 `NSH_AUTO_RELOAD=1`）：`nsh run --auto-reload`、
+`nsh dev --auto-reload`。这时不再显示提示，修改应用的 Rust 代码也会立即重启应用。它默认关闭；适合快速调整布局，或在提示无法点到时
+作为退路。
 
 ## 修改 Rust 代码
 
@@ -314,6 +326,8 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 - **某些操作很慢**：用 [`nsh test --trace`](./testing-and-trace.md) 以无界面方式复现，它会打印每一个原生视图操作；
   或者给 TSX 应用加上 `--trace` 运行。
 - **编辑器中出现类型错误**：`nsh run` 和 `nsh dev` 会保持 `.nsh/types` 为最新；参见[项目结构](./project-structure.md)。
+- **网页视图里的页面行为不对**：在 `nsh run` 和 `nsh dev` 中用网页引擎的开发者工具打开它（见[检查页面](./web-view-and-video.md#检查页面)）；
+  打包后的应用，页面不能被检查。
 
 ## 另请参阅
 

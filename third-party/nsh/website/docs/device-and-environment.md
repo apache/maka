@@ -1,8 +1,8 @@
 ---
 title: Device and environment
 description: Reading the window size, color scheme, font scale, safe areas, the platform, pixel density and layout direction, and reacting when they change.
-order: 47
-group: ui
+order: 100
+group: interaction
 demo: guide-device
 ---
 
@@ -17,7 +17,8 @@ In Rust the accessors are functions of `nsh_core::prelude`; in TSX they come fro
 | `window()` | `windowSize()` (`nsh`) | The surface's width and height, in points. |
 | `horizontal_size_class()`, `vertical_size_class()` | `horizontalSizeClass()`, `verticalSizeClass()` (`nsh`) | Whether the window has little room (`compact`) or plenty (`regular`) along each axis ([Size classes](#size-classes)). |
 | `dark()` | `colorScheme()` (`nsh`) | Dark or light: the system's, or the app's own (`set_color_scheme`, `setColorScheme`). |
-| `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default). |
+| `accent_color()` | `accentColor()` (`nsh`) | The accent color the user chose in the system's settings, or none ([`accentColor`](../modules/nsh.md#accentcolor)). |
+| `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default), or the app's own (`set_font_scale`, `setFontScale`). |
 | `safe_area()` | `safeArea()` (`nsh`) | Insets of the surface not covered by system UI: top, right, bottom, left. |
 | `cx.insets()` | `safeAreaInsets()` (`nsh`) | The insets where the calling component renders (a page, a dialog). |
 | `keyboard_height()`, `keyboard_duration()` | `keyboardFrame()` (`nsh`) | The software keyboard's height and animation duration. |
@@ -233,7 +234,41 @@ text("Today")
 
 Read `font_scale()` to adapt layout that does not follow text automatically, such as switching a row to a column when the text gets large: `.style_when(|| font_scale() > 1.3, |s| s.flex_col())` in Rust, `flexDirection: fontScale() > 1.3 ? "column" : "row"` in TSX.
 
-The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text.
+The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow the whole interface, an embedding app sets its [interface zoom](#interface-zoom).
+
+`set_font_scale(Some(1.3))` (TSX: `setFontScale(1.3)` from `nsh`) shows the app's text at a size of its own, for a text size setting in the app. It is how a desktop app offers one: on macOS, `fontScale()` is otherwise always 1. `font_scale()` reads it at once and every text that allows font scaling is laid out again, as when the user changes the system's setting. It holds when the system's setting changes and over an [embedding app's](#in-an-embedding-app) text size; `None` (`"system"`) follows them again. A scale that is not a finite number above 0 throws a `TypeError` in TSX. The app sets it while it runs: to keep the user's choice, store it and set it again at launch.
+
+```tsx tabs
+import { signal, Text, View } from "nsh";
+import { setFontScale } from "nsh";
+
+const large = signal(false);
+
+<View onPress={() => { large.set(!large()); setFontScale(large() ? 1.3 : "system"); }} role="button" class="rounded-lg px-4 py-2 bg-neutral-200 dark:bg-neutral-800">
+  <Text class="text-neutral-900 dark:text-neutral-50">{large() ? "Default text size" : "Larger text"}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+let large = signal(false);
+
+view()
+    .on_press(move || {
+        large.set(!large.get());
+        set_font_scale(large.get().then_some(1.3));
+    })
+    .role(AccessibilityRole::Button)
+    .rounded_lg()
+    .px_4()
+    .py_2()
+    .bg(AdaptiveColor::rgb(0xe5e5e5, 0x262626))
+    .child(
+        text(move || if large.get() { "Default text size" } else { "Larger text" })
+            .text_color(AdaptiveColor::rgb(0x171717, 0xfafafa)),
+    )
+```
 
 ## Language and region
 
@@ -298,6 +333,7 @@ An app shown inside a native app that sets its own language has that language fi
 The systems keep a few settings of how the user reads times, weeks and measurements beside the language (Language & Region on iPhone and Mac, regional preferences on Android, Region on Windows):
 
 - `hour_cycle` (TSX: `hourCycle`): 12- or 24-hour time, as `Intl` names its hour cycles: `h12` (`12:30 PM`), `h23` (`00:30`), and the rarer `h11` (`0:30 PM`) and `h24` (`24:30`).
+- `short_date_pattern` (TSX: `shortDatePattern`): the short date format, as an ICU / CLDR date pattern (`M/d/yy`, `dd.MM.y`, `y-MM-dd`). On Linux and the web, which tell no such setting, it is the region's (CLDR's for common languages, else `y-MM-dd`).
 - `first_day_of_week` (TSX: `firstDayOfWeek`): the day weeks start on, a calendar's first column; TSX numbers it as ISO 8601 does, 1 for Monday to 7 for Sunday.
 - `measurement_system` (TSX: `measurementSystem`): `metric`, `us` (feet, miles, pounds, gallons) or `uk` (metric, with miles and pints).
 - `temperature_unit` (TSX: `temperatureUnit`): `celsius` or `fahrenheit`.
@@ -368,7 +404,15 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 
 ## In an embedding app
 
-An app shown inside a native app follows that app's own settings when it sets them: the embedding APIs' locale and text size (`AppView::set_locale` and `set_font_scale` in Rust on [GPUI](./gpui.md), [macOS](./macos.md), [Linux](./linux.md) and [Windows](./windows.md), `locale` and `fontScale` in Swift on [iOS](./ios.md), `setLocale` and `setFontScale` in Java on [Android](./android.md)) stand in for the system's language and text size. `locale()`, `localeSettings()`'s languages (the embedding app's language first), `Intl`, `fontScale()` and text follow them at once, as they follow a system change, and the system's come back when the embedding app clears them. Use them when the native app lets its users choose a language or a text size of its own.
+An app shown inside a native app follows that app's own settings when it sets them: the embedding APIs' locale and text size (`AppView::set_locale` and `set_font_scale` in Rust on [GPUI](./gpui.md), [macOS](./macos.md), [Linux](./linux.md) and [Windows](./windows.md), `locale` and `fontScale` in Swift on [iOS](./ios.md), `setLocale` and `setFontScale` in Java on [Android](./android.md)) stand in for the system's language and text size. `locale()`, `localeSettings()`'s languages (the embedding app's language first), `Intl`, `fontScale()` and text follow them at once, as they follow a system change, and the system's come back when the embedding app clears them. Use them when the native app lets its users choose a language or a text size of its own. The app's own language and text size (`setLocale`, `setFontScale`) win over the embedding app's while the app sets them.
+
+### Interface zoom
+
+A desktop app that offers an interface zoom (as code editors and browsers do) draws the app larger or smaller as a whole: `AppView::set_ui_scale(1.25)` in Rust on GPUI, macOS, Linux and Windows, `uiScale` in Swift on iOS, `setUiScale` in Java on Android, the `uiScale` option and `player.setUiScale` on the [web](./web.md). Text, spacing, sizes, corner radii, borders, shadows, images and icons grow together, on whole device pixels, so a hairline stays one pixel thick. The scale goes from 0.5 to 3 (1 is the default); a value outside is held to the range, and one that is not a number above 0 counts as 1.
+
+The app needs nothing for it: it keeps laying out in its own points, in a window that many times smaller. `windowSize()` and the size classes read that window, so a wide window zoomed in can reach a narrower breakpoint, as a page does under a browser's zoom; `pixelRatio()` is the display's pixels per point times the scale; positions in events, layouts and scroll offsets are the app's points. A change of the scale lays the app out again where it is: views keep their state and focus, and scroll views keep the content at their start. What the system draws keeps the system's size: menus, alerts, pickers, title bars and the text cursor; a web view's frame grows with the app and its page keeps its own zoom.
+
+Interface zoom and text size are two conventions. The text size is a phone's system setting: it grows text, and boxes sized by their text, and keeps every other length. Interface zoom is a desktop app's setting: it grows the whole interface. They multiply: with a text size of 1.2 and a zoom of 1.25, text is drawn 1.5 times its size. `fontScale()` reads the text size alone.
 
 ## In the background
 
@@ -569,7 +613,8 @@ area and the keyboard height are 0, `colorScheme()` follows the desktop's settin
 
 On [macOS](./macos.md) (the AppKit backend), `platform.os` is `"macos"`, the idiom `"desktop"` and
 `platform.version` the macOS version. The safe area and the keyboard height are 0, `colorScheme()` follows the
-system's appearance live, `fontScale()` is 1 and `pixelRatio()` the display's backing scale.
+system's appearance live, `fontScale()` is 1 unless the app sets its own ([Text size](#text-size)) and `pixelRatio()`
+the display's backing scale.
 
 On [Windows](./windows.md), `platform.os` is `"windows"`, the idiom `"desktop"` and `platform.version` `"10.0"`, on
 Windows 11 too (Windows kept the version number). The safe area and the keyboard height are 0, `colorScheme()` follows
@@ -585,7 +630,8 @@ come from the browser and follow it live.
 
 In a terminal ([the terminal backend](./tui.md)), `platform.idiom` is `"terminal"`, `platform.desktop` is `true` and
 `platform.os` is the machine's own system. `colorScheme()` follows the terminal's background, `reduceMotion()` is
-`true`, and the safe area and the keyboard height are 0.
+`true`, and the keyboard height is 0. The root's bottom safe area is one row while it hosts a
+`ToastStack` and the terminal has at least two rows. All other insets are 0.
 
 ## The app's data directory
 
@@ -658,11 +704,11 @@ view()
 
 ## Right to left
 
-When the device language is written right to left (Arabic, Hebrew, Persian, ...), NSH lays the app out right to left: rows run from the right, the logical style properties take their right-to-left sides, text aligns to the right, and native widgets mirror. The layout direction follows the user's language by itself. A view's `direction` style (`"ltr"`, `"rtl"` or `"inherit"`; `.direction(LayoutDirection::..)` in Rust) sets the direction of its subtree; on the root view it sets the app's.
+When the device language is written right to left (Arabic, Hebrew, Persian, ...), NSH lays the app out right to left: rows run from the right, the logical style properties take their right-to-left sides, text aligns to the right, and native widgets mirror. The layout direction follows the user's language by itself, and the app's own when it picks one with [`setLocale`](./i18n.md). A view's `direction` style (`"ltr"`, `"rtl"` or `"inherit"`; `.direction(LayoutDirection::..)` in Rust) sets the direction of its subtree; on the root view it sets the app's.
 
 Changes apply at once, without restarting the app; the demo on this page toggles the `direction` style.
 
-Write layouts that work both ways with the logical properties: in Rust `ms` / `me` and `ps` / `pe` (Tailwind's names), in TSX `marginStart` / `marginEnd`, `paddingStart` / `paddingEnd`, `start` / `end`, `borderTopStartRadius`, `textAlign: "start"` and so on, which mean left and right in left-to-right layouts and the reverse right to left. `left` and `right` (`marginLeft`, `paddingRight`, `left`, `textAlign: "left"`, ...) keep their sides in both, as in CSS. The `direction` style (`"inherit"`, `"ltr"`, `"rtl"`) overrides the direction for a subtree, for example to keep a phone number or a media player's controls left to right. The `rtl:` and `ltr:` Tailwind variants apply per direction.
+Write layouts that work both ways with the logical properties: in Rust `ms` / `me`, `ps` / `pe`, `start` / `end` and `text_start` / `text_end` (Tailwind's names), in TSX `marginStart` / `marginEnd`, `paddingStart` / `paddingEnd`, `start` / `end`, `borderTopStartRadius`, `textAlign: "start"` and so on, which mean left and right in left-to-right layouts and the reverse right to left. `left` and `right` (`marginLeft`, `paddingRight`, `left`, `textAlign: "left"`, ...) keep their sides in both, as in CSS. The `direction` style (`"inherit"`, `"ltr"`, `"rtl"`) overrides the direction for a subtree, for example to keep a phone number or a media player's controls left to right. The `rtl:` and `ltr:` Tailwind variants apply per direction.
 
 Horizontal scroll views and lists start at the right end in right-to-left layouts. On Android, the host app must declare `android:supportsRtl="true"` in its manifest for native widgets to mirror.
 

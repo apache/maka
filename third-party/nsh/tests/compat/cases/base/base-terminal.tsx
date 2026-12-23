@@ -15,6 +15,9 @@ function App() {
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
       <Terminal
         testID="term"
+        cursorBlink={false}
+        cursorClass="bg-[#00ff00]"
+        cursorStyle={{ opacity: 0.5 }}
         ref={(r) => {
           term = r;
           r.write("\x1b]0;Build\x07\x1b[31mred\x1b[0m line\r\nsecond\x1b[1Ad");

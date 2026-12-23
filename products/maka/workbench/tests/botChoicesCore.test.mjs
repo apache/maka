@@ -1,0 +1,1831 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
+  botChoiceEntryKey,
+  botChoiceItemKey,
+  buildChoiceRespondInput,
+  canSubmitChoice,
+  computeChoiceScrollOffset,
+  createBotChoiceDispatcher,
+  createChoiceDraft,
+  createChoicePointerClickState,
+  deriveBotActionQueue,
+  deriveBotChoiceViewportStrip,
+  formatBotChoicePlainText,
+  formatBotMessagePlainText,
+  formatChoiceOptionDisplayLabels,
+  formatChoiceResolutionSummary,
+  handleBotChoiceOptionPress,
+  hasNewBotActionQueueItems,
+  initialChoiceFocusIndex,
+  isBotChoiceDismissed,
+  isChoiceCardRectVisible,
+  isOpenChoiceVisibleInViewport,
+  isSingleActionChoice,
+  mapBotChoiceErrorKey,
+  resolveBotChoiceNavPosition,
+  resolveBotChoiceStripStepTarget,
+  resolveChoiceSubmitDraft,
+  setChoiceNote,
+  stepBotChoiceCyclic,
+  stepBotChoiceKeyboard,
+  toggleChoiceOption,
+} from '../app/botChoicesCore.ts';
+import {
+  botTurnEnding,
+  botTurnReply,
+  createBotTranscriptCore,
+  reportedImageSession,
+  reportedWorker,
+} from '../app/botTranscriptCore.ts';
+import { exportMessageFromBotMessage } from '../app/messageExport.ts';
+import { isBotMessageExportable } from '../app/messageExportSelectionCore.ts';
+
+const singlePrompt = {
+  id: 'D12',
+  prompt: 'How should we roll out v2?',
+  mode: 'single',
+  allowOther: true,
+  options: [
+    { id: 'canary', label: 'Canary 10%', description: 'Bake for 30 minutes first' },
+    { id: 'full', label: 'Full rollout' },
+  ],
+};
+
+const multiPrompt = {
+  id: 'qa_targets',
+  prompt: 'Which test suites should run?',
+  mode: 'multi',
+  allowOther: false,
+  options: [
+    { id: 'unit', label: 'Unit tests' },
+    { id: 'e2e', label: 'End-to-end tests' },
+    { id: 'lint', label: 'Lint & format' },
+  ],
+};
+
+test('single choice draft supports selection switch, optional deselect with allowOther, and note-only submit', () => {
+  let draft = createChoiceDraft();
+  assert.equal(canSubmitChoice(singlePrompt, draft), false);
+  assert.equal(buildChoiceRespondInput('s-bot', 12, singlePrompt, draft), null);
+
+  draft = toggleChoiceOption(singlePrompt, draft, 'canary');
+  assert.deepEqual(draft.selectedIds, ['canary']);
+  assert.equal(canSubmitChoice(singlePrompt, draft), true);
+
+  draft = toggleChoiceOption(singlePrompt, draft, 'full');
+  assert.deepEqual(draft.selectedIds, ['full']);
+
+  draft = toggleChoiceOption(singlePrompt, draft, 'full');
+  assert.deepEqual(draft.selectedIds, []);
+  assert.equal(canSubmitChoice(singlePrompt, draft), false);
+
+  draft = setChoiceNote(draft, '  Wait until tomorrow morning  ');
+  assert.equal(canSubmitChoice(singlePrompt, draft), true);
+  assert.deepEqual(buildChoiceRespondInput('s-bot', 12, singlePrompt, draft), {
+    sessionId: 's-bot',
+    sequence: 12,
+    choiceId: 'D12',
+    selectedOptionIds: [],
+    note: 'Wait until tomorrow morning',
+  });
+
+  const afterBad = toggleChoiceOption(singlePrompt, draft, 'unknown');
+  assert.deepEqual(afterBad, draft);
+});
+
+test('multi choice draft toggles independently and ignores note when allowOther is false', () => {
+  let draft = createChoiceDraft();
+  draft = setChoiceNote(draft, 'extra note');
+  assert.equal(canSubmitChoice(multiPrompt, draft), false);
+
+  draft = toggleChoiceOption(multiPrompt, draft, 'unit');
+  draft = toggleChoiceOption(multiPrompt, draft, 'lint');
+  assert.deepEqual(draft.selectedIds, ['unit', 'lint']);
+  assert.equal(canSubmitChoice(multiPrompt, draft), true);
+
+  assert.deepEqual(buildChoiceRespondInput('s-bot', 5, multiPrompt, draft), {
+    sessionId: 's-bot',
+    sequence: 5,
+    choiceId: 'qa_targets',
+    selectedOptionIds: ['unit', 'lint'],
+  });
+
+  draft = toggleChoiceOption(multiPrompt, draft, 'unit');
+  assert.deepEqual(draft.selectedIds, ['lint']);
+});
+
+test('resolved prompt blocks further selection and formats compact summary', () => {
+  const resolved = {
+    ...singlePrompt,
+    resolution: {
+      selectedOptionIds: ['canary'],
+      selectedLabels: ['Canary 10%'],
+      note: 'Watch p99',
+      resolvedAt: 1700000000000,
+      messageId: 'msg-1',
+      turnId: 'turn-2',
+    },
+  };
+  const draft = toggleChoiceOption(resolved, createChoiceDraft(), 'full');
+  assert.deepEqual(draft.selectedIds, []);
+  assert.equal(canSubmitChoice(resolved, { selectedIds: ['canary'], note: '' }), false);
+  assert.equal(formatChoiceResolutionSummary(resolved.resolution), 'Canary 10%');
+  assert.equal(
+    formatChoiceResolutionSummary({
+      selectedOptionIds: [],
+      selectedLabels: [],
+      note: 'Custom decision',
+      resolvedAt: 1700000000000,
+    }),
+    'Custom decision',
+  );
+});
+
+test('plain-text export projection matches explicit D<seq> channel fallback and preserves settled resolution', () => {
+  const singleText = formatBotChoicePlainText(singlePrompt, 12);
+  assert.equal(
+    singleText,
+    [
+      '[Decision D12] How should we roll out v2? (Single choice)',
+      '1. Canary 10% — Bake for 30 minutes first',
+      '2. Full rollout',
+      'Reply "D12 <number>" (e.g. "D12 1"), "D12 <number> <note>", or "D12 other <note>".',
+    ].join('\n'),
+  );
+
+  const multiText = formatBotChoicePlainText(multiPrompt, 2);
+  assert.equal(
+    multiText,
+    [
+      '[Decision D2 / qa_targets] Which test suites should run? (Multiple choice)',
+      '1. Unit tests',
+      '2. End-to-end tests',
+      '3. Lint & format',
+      'Reply "D2 <numbers>" (e.g. "D2 1,2").',
+    ].join('\n'),
+  );
+
+  const combined = formatBotMessagePlainText({
+    sequence: 12,
+    text: 'Checklist ready.',
+    choices: singlePrompt,
+  });
+  assert.ok(combined.startsWith('Checklist ready.\n\n[Decision D12]'));
+
+  const choiceOnly = formatBotMessagePlainText({
+    sequence: 2,
+    text: '   ',
+    choices: multiPrompt,
+  });
+  assert.ok(choiceOnly.startsWith('[Decision D2 / qa_targets]'));
+
+  const resolvedText = formatBotChoicePlainText(
+    {
+      ...singlePrompt,
+      resolution: {
+        selectedOptionIds: ['canary'],
+        selectedLabels: ['Canary 10%'],
+        note: 'Check alerts',
+        resolvedAt: 1700000000000,
+      },
+    },
+    12,
+  );
+  assert.ok(resolvedText.includes('Selected: Canary 10%'));
+  assert.ok(resolvedText.includes('Note: Check alerts'));
+  assert.ok(!resolvedText.includes('Reply '));
+
+  const msg = {
+    sequence: 2,
+    messageId: 'm-2',
+    index: 0,
+    text: '',
+    choices: multiPrompt,
+    at: 1700000000000,
+    turnId: 't-1',
+  };
+  assert.equal(isBotMessageExportable(msg), true);
+  assert.equal(botTurnReply([msg]), multiPrompt.prompt);
+  const exported = exportMessageFromBotMessage(msg);
+  assert.equal(exported.markdown, multiText);
+
+  // Embedded newlines in prompt/label/description are collapsed cleanly
+  const mlText = formatBotChoicePlainText(
+    {
+      ...singlePrompt,
+      prompt: 'How should we\nroll out v2?',
+      options: [
+        { id: 'canary', label: 'Canary\r\n10%', description: 'Bake\n30 min' },
+        { id: 'full', label: 'Full rollout' },
+      ],
+    },
+    12,
+  );
+  assert.equal(mlText.split('\n').length, 4);
+  assert.ok(mlText.includes('[Decision D12] How should we roll out v2? (Single choice)'));
+  assert.ok(mlText.includes('1. Canary 10% — Bake 30 min'));
+});
+
+test('mapBotChoiceErrorKey maps known backend and rejection reasons cleanly', () => {
+  assert.equal(
+    mapBotChoiceErrorKey('workspace_unavailable'),
+    'Workspace is unavailable right now. Try again.',
+  );
+  assert.equal(
+    mapBotChoiceErrorKey({ reason: 'model_unavailable' }),
+    'Model is unavailable right now. Try again.',
+  );
+  assert.equal(
+    mapBotChoiceErrorKey(new Error('bot_choice_option_invalid')),
+    'That option is no longer valid.',
+  );
+  assert.equal(
+    mapBotChoiceErrorKey('bot_choice_note_too_long'),
+    'Your note is too long. Shorten it and try again.',
+  );
+  assert.equal(
+    mapBotChoiceErrorKey('unexpected_failure'),
+    'Could not submit your decision. Try again.',
+  );
+});
+
+function createMockBotHost(initialMessages) {
+  let storedMessages = initialMessages.map((m) => structuredClone(m));
+  let headResolution = null;
+  let headResolutions = [];
+  let pageQueries = 0;
+  let emitWatch = null;
+
+  const host = {
+    async query(_ep, _method, input) {
+      if (input.limit === 0) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through: storedMessages.length,
+          choiceResolution: headResolution,
+          choiceResolutions: headResolutions,
+          messages: [],
+        };
+      }
+      pageQueries += 1;
+      return {
+        sessionId: 'bot-1',
+        isBot: true,
+        through: storedMessages.length,
+        choiceResolution: headResolution,
+        choiceResolutions: headResolutions,
+        nextAfter: null,
+        messages: storedMessages
+          .filter((m) => m.sequence > (input.after ?? 0))
+          .map((m) => structuredClone(m)),
+      };
+    },
+    async subscribe() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            emitWatch = resolve;
+          });
+        },
+        async close() {},
+      };
+    },
+  };
+
+  return {
+    host,
+    getPageQueries: () => pageQueries,
+    setStoredMessages: (next) => {
+      storedMessages = next.map((m) => structuredClone(m));
+    },
+    setHeadResolutions: (ring) => {
+      headResolutions = ring.map((u) => structuredClone(u));
+      headResolution = headResolutions.at(-1) ?? null;
+    },
+    emit: () => emitWatch?.({ sessionId: 'bot-1' }),
+  };
+}
+
+test('a single outbox update survives a failed page read without duplicating earlier replies', async (t) => {
+  const first = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const second = { ...first, sequence: 2, messageId: 'm2', text: 'B', turnId: 't2' };
+  const mock = createMockBotHost([first]);
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [first]);
+  const query = mock.host.query;
+  mock.host.query = async (endpoint, method, input) => {
+    if (input.limit !== 0) {
+      mock.host.query = query;
+      throw new Error('connection interrupted');
+    }
+    return query(endpoint, method, input);
+  };
+  mock.setStoredMessages([first, second]);
+  mock.emit();
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [first]);
+  assert.deepEqual(core.forTurn('t2'), [second]);
+  assert.equal(
+    botTurnEnding({
+      finished: true,
+      outcome: 'completed',
+      sent: core.forTurn('t2').length > 0,
+      slept: false,
+    }),
+    'replied',
+  );
+});
+
+test('a transport failure on an open stream reconnects and catches up without a wake-up', async (t) => {
+  const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const mock = createMockBotHost([]);
+  const subscribe = mock.host.subscribe;
+  mock.host.subscribe = async () => ({
+    async next() {
+      mock.setStoredMessages([reply]);
+      throw new Error('connection interrupted');
+    },
+    async close() {
+      mock.host.subscribe = subscribe;
+    },
+  });
+  const delays = [];
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async (ms) => {
+      delays.push(ms);
+    },
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.latest(), reply);
+  assert.deepEqual(delays, [500]);
+});
+
+test('a cancelled outbox read replaces the invalid stream without waiting for read retries', async (t) => {
+  const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const mock = createMockBotHost([reply]);
+  const query = mock.host.query;
+  const subscribe = mock.host.subscribe;
+  mock.host.subscribe = async () => {
+    mock.host.subscribe = subscribe;
+    mock.host.query = async () => {
+      throw new Error('client subscription cancelled');
+    };
+    return {
+      async next() {
+        return null;
+      },
+      async close() {
+        mock.host.query = query;
+      },
+    };
+  };
+  const delays = [];
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async (ms) => {
+      delays.push(ms);
+    },
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.latest(), reply);
+  assert.deepEqual(delays, []);
+});
+
+test('a failed subscription can recover and load existing replies without a new event', async (t) => {
+  const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const mock = createMockBotHost([reply]);
+  const subscribe = mock.host.subscribe;
+  mock.host.subscribe = async () => {
+    mock.host.subscribe = subscribe;
+    throw new Error('connection interrupted');
+  };
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [reply]);
+});
+
+test('closing during read backoff leaves the transcript untouched', async () => {
+  const mock = createMockBotHost([
+    { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' },
+  ]);
+  const query = mock.host.query;
+  mock.host.query = async () => {
+    mock.host.query = query;
+    throw new Error('connection interrupted');
+  };
+  const pause = Promise.withResolvers();
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    () => pause.promise,
+    () => 'bot-1',
+  );
+  await new Promise(setImmediate);
+  core.close();
+  pause.resolve();
+  await new Promise(setImmediate);
+  assert.equal(core.latest(), null);
+  assert.equal(mock.getPageQueries(), 0);
+});
+
+test('botTranscriptCore applies coalesced multi-card ring buffer updates without full page rescan', async () => {
+  const card2 = { ...singlePrompt, id: 'D2', resolution: null };
+  const card3 = { ...multiPrompt, id: 'qa_targets', resolution: null };
+  const mock = createMockBotHost([
+    { sequence: 1, messageId: 'm-1', index: 0, text: 'Intro', at: 1000, turnId: 'turn-1' },
+    {
+      sequence: 2,
+      messageId: 'm-2',
+      index: 0,
+      text: 'Card 2',
+      choices: card2,
+      at: 1100,
+      turnId: 'turn-1',
+    },
+    {
+      sequence: 3,
+      messageId: 'm-3',
+      index: 0,
+      text: 'Card 3',
+      choices: card3,
+      at: 1200,
+      turnId: 'turn-2',
+    },
+  ]);
+
+  const core = createBotTranscriptCore(mock.host, 'bot-1', () => {});
+  await core.started;
+  await new Promise((r) => setTimeout(r, 15));
+
+  const queriesAfterBoot = mock.getPageQueries();
+  assert.equal(core.forTurn('turn-1')[1].choices.resolution, null);
+  assert.equal(core.forTurn('turn-2')[0].choices.resolution, null);
+
+  // Two DIFFERENT cards (seq=2 and seq=3) settle before the watch delivers a single coalesced
+  // wake carrying rev 1 and rev 2 in the bounded ring buffer (head.choiceResolution only holds rev 2).
+  const res2 = {
+    selectedOptionIds: ['canary'],
+    selectedLabels: ['Canary 10%'],
+    note: 'watch p99',
+    resolvedAt: 2000,
+    messageId: 'u-2',
+    turnId: 't-u2',
+  };
+  const res3 = {
+    selectedOptionIds: ['unit', 'e2e'],
+    selectedLabels: ['Unit tests', 'End-to-end tests'],
+    resolvedAt: 2100,
+    messageId: 'u-3',
+    turnId: null,
+  };
+  mock.setHeadResolutions([
+    { revision: 1, sequence: 2, turnId: 'turn-1', choiceId: 'D2', resolution: res2 },
+    { revision: 2, sequence: 3, turnId: 'turn-2', choiceId: 'qa_targets', resolution: res3 },
+  ]);
+  mock.emit();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Both distinct cards MUST be updated losslessly from the ring buffer with ZERO page rescans.
+  assert.deepEqual(core.forTurn('turn-1')[1].choices.resolution, res2);
+  assert.deepEqual(core.forTurn('turn-2')[0].choices.resolution, res3);
+  assert.equal(
+    mock.getPageQueries(),
+    queriesAfterBoot,
+    'ring buffer recovery must not trigger a full page catchUp',
+  );
+
+  core.close();
+});
+
+test('botTranscriptCore keeps watch/sync as SSOT so local AlreadyResolved never drops peer card resolution and overflow falls back to catchUp', async () => {
+  const card2 = { ...singlePrompt, id: 'D2', resolution: null };
+  const card3 = { ...multiPrompt, id: 'qa_targets', resolution: null };
+  const initial = [
+    { sequence: 1, messageId: 'm-1', index: 0, text: 'Intro', at: 1000, turnId: 'turn-1' },
+    {
+      sequence: 2,
+      messageId: 'm-2',
+      index: 0,
+      text: 'Card 2',
+      choices: card2,
+      at: 1100,
+      turnId: 'turn-1',
+    },
+    {
+      sequence: 3,
+      messageId: 'm-3',
+      index: 0,
+      text: 'Card 3',
+      choices: card3,
+      at: 1200,
+      turnId: 'turn-2',
+    },
+  ];
+  const mock = createMockBotHost(initial);
+
+  const core = createBotTranscriptCore(mock.host, 'bot-1', () => {});
+  await core.started;
+  await new Promise((r) => setTimeout(r, 15));
+  const queriesAfterBoot = mock.getPageQueries();
+
+  // 1. Card A (seq=2) settles at rev=1 via watch/sync.
+  const resA = {
+    selectedOptionIds: ['full'],
+    selectedLabels: ['Full rollout'],
+    resolvedAt: 3000,
+    messageId: 'u-a',
+    turnId: 't-a',
+  };
+  mock.setHeadResolutions([
+    { revision: 1, sequence: 2, turnId: 'turn-1', choiceId: 'D2', resolution: resA },
+  ]);
+  mock.emit();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(core.forTurn('turn-1')[1].choices.resolution, resA);
+
+  // 2. Peer resolves Card B (seq=3) at rev=2; before watch arrives, local client clicks old Card A
+  //    and receives AlreadyResolved -> calls applyChoiceResolution without mutating revision.
+  const resB = {
+    selectedOptionIds: ['unit'],
+    selectedLabels: ['Unit tests'],
+    resolvedAt: 3500,
+    messageId: 'u-b',
+    turnId: 't-b',
+  };
+  assert.equal(core.applyChoiceResolution(2, 'D2', resA, 'turn-1'), true);
+
+  // When sync delivers the rev=2 ring buffer, Card B MUST still be applied (never skipped!) with 0 rescans.
+  mock.setHeadResolutions([
+    { revision: 1, sequence: 2, turnId: 'turn-1', choiceId: 'D2', resolution: resA },
+    { revision: 2, sequence: 3, turnId: 'turn-2', choiceId: 'qa_targets', resolution: resB },
+  ]);
+  mock.emit();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(
+    core.forTurn('turn-2')[0].choices.resolution,
+    resB,
+    'peer card B resolution at rev=2 must not be lost after local AlreadyResolved patch',
+  );
+  assert.equal(mock.getPageQueries(), queriesAfterBoot);
+
+  // 3. Gap exceeding the 16-entry ring buffer (local rev=2, ring starts at rev=5..20) falls back to catchUp.
+  const card4 = { ...multiPrompt, id: 'D4', resolution: null };
+  const evictedRes4 = {
+    selectedOptionIds: ['lint'],
+    selectedLabels: ['Lint & format'],
+    resolvedAt: 4000,
+    messageId: 'u-evicted-4',
+    turnId: 't-evicted-4',
+  };
+  mock.setStoredMessages([
+    initial[0],
+    { ...initial[1], choices: { ...card2, resolution: resA } },
+    { ...initial[2], choices: { ...card3, resolution: resB } },
+    {
+      sequence: 4,
+      messageId: 'm-4',
+      index: 0,
+      text: 'Card 4',
+      choices: { ...card4, resolution: evictedRes4 },
+      at: 1300,
+      turnId: 'turn-2',
+    },
+  ]);
+  const overflowRing = Array.from({ length: 16 }, (_, idx) => ({
+    revision: 5 + idx,
+    sequence: 99 + idx,
+    turnId: 'turn-other',
+    choiceId: `D${99 + idx}`,
+    resolution: resA,
+  }));
+  mock.setHeadResolutions(overflowRing);
+  mock.emit();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(
+    mock.getPageQueries() > queriesAfterBoot,
+    'gap beyond 16-entry ring buffer must trigger full catchUp rebuild',
+  );
+  assert.deepEqual(
+    core.forTurn('turn-2')[1].choices.resolution,
+    evictedRes4,
+    'evicted card 4 resolution must be recovered via full catchUp',
+  );
+
+  core.close();
+});
+
+test('in-flight catchUp returning an older unresolved snapshot never overwrites a locally patched resolution', async () => {
+  const card2 = { ...singlePrompt, id: 'D2', resolution: null };
+  let releaseDelayedPage = null;
+  let pageCallCount = 0;
+  let emitWatch = null;
+
+  const host = {
+    async query(_ep, _method, input) {
+      if (input.limit === 0) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through: pageCallCount === 0 ? 1 : 2,
+          choiceResolution: null,
+          choiceResolutions: [],
+          messages: [],
+        };
+      }
+      pageCallCount += 1;
+      if (pageCallCount === 1) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through: 1,
+          nextAfter: null,
+          messages: [
+            { sequence: 1, messageId: 'm-1', index: 0, text: 'Intro', at: 1000, turnId: 'turn-1' },
+          ],
+        };
+      }
+      // Second page fetch stalls mid-flight while returning an older snapshot where Card 2 is still null.
+      await new Promise((resolve) => {
+        releaseDelayedPage = resolve;
+      });
+      return {
+        sessionId: 'bot-1',
+        isBot: true,
+        through: 2,
+        nextAfter: null,
+        messages: [
+          {
+            sequence: 2,
+            messageId: 'm-2',
+            index: 0,
+            text: 'Card 2',
+            choices: structuredClone(card2),
+            at: 1100,
+            turnId: 'turn-1',
+          },
+        ],
+      };
+    },
+    async subscribe() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            emitWatch = resolve;
+          });
+        },
+        async close() {},
+      };
+    },
+  };
+
+  const core = createBotTranscriptCore(host, 'bot-1', () => {});
+  await core.started;
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Trigger a second catchUp page fetch and pause it in flight.
+  emitWatch({ sessionId: 'bot-1' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(releaseDelayedPage, 'second page fetch should be in flight');
+
+  // While the stale page fetch is still awaiting, a terminal resolution for Card 2 arrives locally.
+  const settled = {
+    selectedOptionIds: ['canary'],
+    selectedLabels: ['Canary 10%'],
+    resolvedAt: 5000,
+    messageId: 'u-settled-2',
+    turnId: 't-settled-2',
+  };
+  core.applyChoiceResolution(2, 'D2', settled, 'turn-1');
+
+  // Now the delayed older snapshot arrives with choices.resolution === null -> MUST NOT regress!
+  releaseDelayedPage();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const msgs = core.forTurn('turn-1');
+  assert.equal(msgs.length, 2);
+  assert.deepEqual(
+    msgs[1].choices.resolution,
+    settled,
+    'in-flight catchUp with older snapshot must preserve settled choice resolution',
+  );
+
+  core.close();
+});
+
+test('settled summary joins multi-select with middle dot and disambiguates duplicate labels via description then id', () => {
+  assert.equal(
+    formatChoiceResolutionSummary(
+      {
+        selectedOptionIds: ['unit', 'lint'],
+        selectedLabels: ['Unit tests', 'Lint & format'],
+        resolvedAt: 1700000000000,
+      },
+      multiPrompt,
+    ),
+    'Unit tests · Lint & format',
+  );
+
+  const dupWithUniqueDescriptions = {
+    id: 'region_approve',
+    prompt: 'Which region should deploy?',
+    mode: 'multi',
+    options: [
+      { id: 'prod_us', label: 'Approve', description: 'US East' },
+      { id: 'prod_eu', label: 'Approve', description: 'EU West' },
+    ],
+  };
+  assert.equal(
+    formatChoiceResolutionSummary(
+      {
+        selectedOptionIds: ['prod_us', 'prod_eu'],
+        selectedLabels: ['Approve', 'Approve'],
+        resolvedAt: 1700000000000,
+      },
+      dupWithUniqueDescriptions,
+    ),
+    'Approve (US East) · Approve (EU West)',
+  );
+
+  const dupWithCollidingOrMissingDescriptions = {
+    id: 'dup_desc',
+    prompt: 'Choose target',
+    mode: 'multi',
+    options: [
+      { id: 'a', label: 'Approve', description: 'Production' },
+      { id: 'b', label: 'Approve', description: 'Production' },
+      { id: 'c', label: 'Approve' },
+      { id: 'd', label: 'Reject', description: 'Abort rollout' },
+    ],
+  };
+  assert.deepEqual(
+    formatChoiceOptionDisplayLabels(
+      {
+        selectedOptionIds: ['a', 'c', 'd'],
+        selectedLabels: ['Approve', 'Approve', 'Reject'],
+      },
+      dupWithCollidingOrMissingDescriptions,
+    ),
+    ['Approve (a)', 'Approve (c)', 'Reject'],
+  );
+
+  // Cross-field collision (item 1 has id="default" with no description; item 2 has
+  // description="default" with id="custom"): group-level policy falls back to id for the whole group.
+  const crossFieldCollision = {
+    id: 'cross_field',
+    prompt: 'Deploy strategy',
+    mode: 'multi',
+    options: [
+      { id: 'default', label: 'Deploy' },
+      { id: 'custom', label: 'Deploy', description: 'default' },
+    ],
+  };
+  assert.equal(
+    formatChoiceResolutionSummary(
+      {
+        selectedOptionIds: ['default', 'custom'],
+        selectedLabels: ['Deploy', 'Deploy'],
+        resolvedAt: 1700000000000,
+      },
+      crossFieldCollision,
+    ),
+    'Deploy (default) · Deploy (custom)',
+  );
+});
+
+test('keyboard state machine enforces two-step Enter confirmation in single and multi modes', () => {
+  // Single choice: up/down wraps, first Enter selects, second Enter confirms, moving resets to select-first.
+  let state = { focusedIndex: -1, draft: createChoiceDraft() };
+  let step = stepBotChoiceKeyboard(singlePrompt, state, 'down');
+  assert.equal(step.focusedIndex, 0);
+  assert.equal(step.submit, false);
+  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['canary']);
+  assert.equal(step.submit, false);
+  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['canary']);
+  assert.equal(step.submit, true);
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'down');
+  assert.equal(step.focusedIndex, 1);
+  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['full']);
+  assert.equal(step.submit, false);
+  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  assert.equal(step.submit, true);
+
+  assert.equal(
+    stepBotChoiceKeyboard(singlePrompt, { focusedIndex: 0, draft: createChoiceDraft() }, 'up')
+      .focusedIndex,
+    1,
+  );
+  assert.equal(initialChoiceFocusIndex(singlePrompt, { selectedIds: ['full'], note: '' }), 1);
+
+  // Multi choice: Space toggles independently; Enter submits existing selection without toggling focused item.
+  let multiState = { focusedIndex: 0, draft: createChoiceDraft() };
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'space');
+  assert.deepEqual(step.draft.selectedIds, ['unit']);
+  assert.equal(step.submit, false);
+  multiState = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'down');
+  multiState = { focusedIndex: step.focusedIndex, draft: step.draft };
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['unit']);
+  assert.equal(step.submit, true);
+
+  // Multi choice pure Arrow+Enter: first Enter selects when nothing is selected, second Enter submits.
+  let emptyMulti = { focusedIndex: 1, draft: createChoiceDraft() };
+  step = stepBotChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['e2e']);
+  assert.equal(step.submit, false);
+  emptyMulti = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['e2e']);
+  assert.equal(step.submit, true);
+
+  // Settled prompt blocks keyboard actions.
+  const settledPrompt = {
+    ...singlePrompt,
+    resolution: {
+      selectedOptionIds: ['canary'],
+      selectedLabels: ['Canary 10%'],
+      resolvedAt: 1700000000000,
+    },
+  };
+  assert.equal(
+    stepBotChoiceKeyboard(
+      settledPrompt,
+      { focusedIndex: 0, draft: { selectedIds: ['canary'], note: '' } },
+      'enter',
+    ).handled,
+    false,
+  );
+});
+
+test('single-choice double-click submits without allowOther deselect bug, blocks triple-click, and never fires in multi mode', () => {
+  const click1 = handleBotChoiceOptionPress(
+    singlePrompt,
+    createChoiceDraft(),
+    createChoicePointerClickState(),
+    'canary',
+    1000,
+  );
+  assert.deepEqual(click1.draft.selectedIds, ['canary']);
+  assert.equal(click1.submit, false);
+
+  const click2 = handleBotChoiceOptionPress(
+    singlePrompt,
+    click1.draft,
+    click1.nextClickState,
+    'canary',
+    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS - 50,
+  );
+  assert.deepEqual(click2.draft.selectedIds, ['canary']);
+  assert.equal(click2.submit, true);
+
+  // Immediate 3rd click cannot re-trigger a second double-click submit.
+  const click3 = handleBotChoiceOptionPress(
+    singlePrompt,
+    click2.draft,
+    click2.nextClickState,
+    'canary',
+    1400,
+  );
+  assert.equal(click3.submit, false);
+
+  // Slow click (> window) deselects allowOther option; quick re-click reselects without auto-submitting.
+  const slowDeselect = handleBotChoiceOptionPress(
+    singlePrompt,
+    click1.draft,
+    click1.nextClickState,
+    'canary',
+    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS + 100,
+  );
+  assert.deepEqual(slowDeselect.draft.selectedIds, []);
+  assert.equal(slowDeselect.submit, false);
+
+  const reselect = handleBotChoiceOptionPress(
+    singlePrompt,
+    slowDeselect.draft,
+    slowDeselect.nextClickState,
+    'canary',
+    1600,
+  );
+  assert.deepEqual(reselect.draft.selectedIds, ['canary']);
+  assert.equal(reselect.submit, false);
+
+  // Multi-choice double-click toggles without auto-submitting.
+  const m1 = handleBotChoiceOptionPress(
+    multiPrompt,
+    createChoiceDraft(),
+    createChoicePointerClickState(),
+    'unit',
+    1000,
+  );
+  const m2 = handleBotChoiceOptionPress(multiPrompt, m1.draft, m1.nextClickState, 'unit', 1150);
+  assert.deepEqual(m2.draft.selectedIds, []);
+  assert.equal(m2.submit, false);
+});
+
+test('single-option CTA, dismissedBy formatting, action queue derivation, and closed error mapping', () => {
+  const ctaPrompt = {
+    id: 'dns_cutover',
+    prompt: 'Switch DNS to 10.0.0.1',
+    mode: 'single',
+    options: [{ id: 'done', label: 'Done', description: 'After TTL propagates' }],
+    allowOther: false,
+  };
+  assert.equal(isSingleActionChoice(ctaPrompt), true);
+  assert.equal(isSingleActionChoice(singlePrompt), false);
+  assert.equal(isSingleActionChoice({ ...ctaPrompt, mode: 'multi' }), false);
+
+  const ctaWithOther = { ...ctaPrompt, allowOther: true };
+  const noteDraft = setChoiceNote(createChoiceDraft(), '暂时无法完成');
+  const noteOnlyPayload = buildChoiceRespondInput(
+    'bot-1',
+    3,
+    ctaWithOther,
+    resolveChoiceSubmitDraft(ctaWithOther, noteDraft, false),
+  );
+  assert.deepEqual(noteOnlyPayload, {
+    sessionId: 'bot-1',
+    sequence: 3,
+    choiceId: 'dns_cutover',
+    selectedOptionIds: [],
+    note: '暂时无法完成',
+  });
+  const ctaPayload = buildChoiceRespondInput(
+    'bot-1',
+    3,
+    ctaWithOther,
+    resolveChoiceSubmitDraft(ctaWithOther, noteDraft, true),
+  );
+  assert.deepEqual(ctaPayload, {
+    sessionId: 'bot-1',
+    sequence: 3,
+    choiceId: 'dns_cutover',
+    selectedOptionIds: ['done'],
+    note: '暂时无法完成',
+  });
+
+  const dismissedByBot = {
+    ...ctaPrompt,
+    resolution: {
+      selectedOptionIds: [],
+      selectedLabels: [],
+      note: 'Superseded by 10.0.0.9',
+      resolvedAt: 1700000000000,
+      dismissedBy: 'bot',
+    },
+  };
+  assert.equal(isBotChoiceDismissed(dismissedByBot.resolution), true);
+  assert.equal(
+    isBotChoiceDismissed({
+      selectedOptionIds: ['done'],
+      selectedLabels: ['Done'],
+      resolvedAt: 1700000000001,
+    }),
+    false,
+  );
+  assert.match(formatBotChoicePlainText(dismissedByBot, 3), /Closed: Superseded by 10\.0\.0\.9/);
+  assert.match(
+    formatBotChoicePlainText(
+      {
+        ...dismissedByBot,
+        resolution: { ...dismissedByBot.resolution, note: null, dismissedBy: 'user' },
+      },
+      3,
+    ),
+    /Closed\./,
+  );
+  assert.equal(mapBotChoiceErrorKey('bot_choice_already_resolved'), 'This item is already closed.');
+
+  const queue = deriveBotActionQueue(
+    [
+      { sequence: 2, at: 20, choices: dismissedByBot },
+      { sequence: 3, at: 30, choices: ctaPrompt },
+    ],
+    [
+      { id: 'w-run', title: 'Indexing repo', activity: 'working' },
+      { id: 'w-wait', title: 'Approve deploy', activity: 'waiting' },
+    ],
+  );
+  assert.equal(queue.totalCount, 2);
+  assert.equal(queue.isEmpty, false);
+  assert.equal(queue.firstSummary, 'Switch DNS to 10.0.0.1');
+  assert.deepEqual(queue.itemKeys, ['c:3:dns_cutover', 'w:w-wait']);
+  assert.equal(hasNewBotActionQueueItems(new Set(['c:3:dns_cutover']), queue.itemKeys), true);
+  assert.equal(
+    hasNewBotActionQueueItems(new Set(['c:3:dns_cutover', 'w:w-wait']), queue.itemKeys),
+    false,
+  );
+});
+
+test('createBotChoiceDispatcher runs distinct cards D1 and D2 concurrently without blocking', async () => {
+  const resolvers = new Map();
+  const calls = [];
+  const dispatcher = createBotChoiceDispatcher((method, input) => {
+    calls.push(`${method}:${input.sequence}`);
+    return new Promise((resolve) => {
+      resolvers.set(input.sequence, resolve);
+    });
+  });
+
+  const p1 = dispatcher.submit({
+    sessionId: 'bot-1',
+    sequence: 1,
+    choiceId: 'deploy',
+    selectedOptionIds: ['canary'],
+  });
+  const p2 = dispatcher.dismiss({
+    sessionId: 'bot-1',
+    sequence: 2,
+    choiceId: 'dns_cutover',
+  });
+  // Duplicate concurrent click on the exact same card (seq 1) coalesces onto p1.
+  const p1Dup = dispatcher.submit({
+    sessionId: 'bot-1',
+    sequence: 1,
+    choiceId: 'deploy',
+    selectedOptionIds: ['canary'],
+  });
+
+  assert.deepEqual(calls, ['respondBotChoice:1', 'dismissBotChoice:2']);
+  assert.equal(p1Dup, p1);
+
+  // Conflicting action on the same card (dismiss while submit is in flight) must reject,
+  // never returning the submit promise typed as a dismiss result.
+  await assert.rejects(
+    dispatcher.dismiss({ sessionId: 'bot-1', sequence: 1, choiceId: 'deploy' }),
+    /bot_choice_action_in_flight/,
+  );
+  assert.deepEqual(calls, ['respondBotChoice:1', 'dismissBotChoice:2']);
+
+  // Resolve D2 before D1 to prove both cards execute independently in parallel.
+  resolvers.get(2)({
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: {
+          kind: 'returned',
+          result: {
+            kind: 'success',
+            value: {
+              kind: 'dismissed',
+              sequence: 2,
+              choiceId: 'dns_cutover',
+              resolution: {
+                selectedOptionIds: [],
+                selectedLabels: [],
+                resolvedAt: 20,
+                dismissedBy: 'user',
+              },
+              choiceResolutionRevision: 1,
+            },
+          },
+        },
+      },
+    },
+  });
+  const r2 = await p2;
+  assert.equal(r2.kind, 'dismissed');
+  assert.equal(r2.resolution.dismissedBy, 'user');
+
+  resolvers.get(1)({
+    reply: {
+      receipt: {
+        kind: 'recorded',
+        outcome: {
+          kind: 'returned',
+          result: {
+            kind: 'success',
+            value: {
+              kind: 'resolved',
+              sequence: 1,
+              choiceId: 'deploy',
+              resolution: {
+                selectedOptionIds: ['canary'],
+                selectedLabels: ['Canary'],
+                resolvedAt: 21,
+              },
+              messageId: 'm1',
+              choiceResolutionRevision: 2,
+            },
+          },
+        },
+      },
+    },
+  });
+  const r1 = await p1;
+  assert.equal(r1.kind, 'resolved');
+  assert.equal(r1.sequence, 1);
+});
+
+test('1/N cyclic card navigation hides on single or settled cards and wraps cleanly across multiple open cards', () => {
+  const c1 = {
+    sequence: 10,
+    turnId: 'turn-1',
+    at: 1000,
+    choices: { ...singlePrompt, id: 'D10', prompt: 'Pick rollout strategy', resolution: null },
+  };
+  const c2 = {
+    sequence: 12,
+    turnId: 'turn-2',
+    at: 2000,
+    choices: { ...multiPrompt, id: 'D12', prompt: 'Select release checks', resolution: null },
+  };
+  const c3 = {
+    sequence: 15,
+    turnId: 'turn-3',
+    at: 3000,
+    choices: {
+      id: 'D15',
+      prompt: 'Approve database migration?',
+      mode: 'single',
+      options: [{ id: 'approve', label: 'Approve migration' }],
+      resolution: null,
+    },
+  };
+  const decided = {
+    sequence: 8,
+    turnId: 'turn-0',
+    at: 800,
+    choices: {
+      ...singlePrompt,
+      id: 'D8',
+      resolution: {
+        selectedOptionIds: ['canary'],
+        selectedLabels: ['Canary 10%'],
+        resolvedAt: 900,
+      },
+    },
+  };
+  const dismissed = {
+    sequence: 9,
+    turnId: 'turn-0b',
+    at: 850,
+    choices: {
+      ...singlePrompt,
+      id: 'D9',
+      resolution: {
+        selectedOptionIds: [],
+        selectedLabels: [],
+        resolvedAt: 860,
+        dismissedBy: 'user',
+      },
+    },
+  };
+
+  // Single open card: no navigation controls.
+  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 10, 'D10'), null);
+  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 8, 'D8'), null);
+  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 9, 'D9'), null);
+
+  // Multiple open cards: decided/dismissed cards are excluded from count and cyclic order.
+  const queue = [decided, c1, dismissed, c2, c3];
+  const nav1 = resolveBotChoiceNavPosition(queue, 10, 'D10');
+  assert.ok(nav1);
+  assert.equal(nav1.index, 1);
+  assert.equal(nav1.total, 3);
+  assert.equal(nav1.prev.sequence, 15);
+  assert.equal(nav1.next.sequence, 12);
+
+  const nav2 = resolveBotChoiceNavPosition(queue, 12, 'D12');
+  assert.ok(nav2);
+  assert.equal(nav2.index, 2);
+  assert.equal(nav2.total, 3);
+  assert.equal(nav2.prev.sequence, 10);
+  assert.equal(nav2.next.sequence, 15);
+
+  const nav3 = resolveBotChoiceNavPosition(queue, 15, 'D15');
+  assert.ok(nav3);
+  assert.equal(nav3.index, 3);
+  assert.equal(nav3.total, 3);
+  assert.equal(nav3.prev.sequence, 12);
+  assert.equal(nav3.next.sequence, 10);
+
+  // Settled cards never get nav metadata even when openCount > 1.
+  assert.equal(resolveBotChoiceNavPosition(queue, 8, 'D8'), null);
+  assert.equal(resolveBotChoiceNavPosition(queue, 9, 'D9'), null);
+
+  // Cyclic stepper helper handles null focus and wrap-around.
+  assert.equal(stepBotChoiceCyclic(queue, null, 1)?.sequence, 10);
+  assert.equal(stepBotChoiceCyclic(queue, null, -1)?.sequence, 15);
+  assert.equal(stepBotChoiceCyclic(queue, botChoiceItemKey(15, 'D15'), 1)?.sequence, 10);
+  assert.equal(stepBotChoiceCyclic(queue, botChoiceItemKey(10, 'D10'), -1)?.sequence, 15);
+  assert.equal(stepBotChoiceCyclic([decided, dismissed], null, 1), null);
+});
+
+test('isChoiceCardRectVisible requires meaningful overlap and rejects barely-peeking or off-screen cards', () => {
+  const viewport = { top: 100, height: 600 }; // [100, 700]
+  assert.equal(isChoiceCardRectVisible({ top: 200, height: 150 }, viewport), true);
+  assert.equal(isChoiceCardRectVisible({ top: 660, height: 150 }, viewport), true); // 40px visible
+  assert.equal(isChoiceCardRectVisible({ top: 690, height: 150 }, viewport), false); // only 10px peeking
+  assert.equal(isChoiceCardRectVisible({ top: -100, height: 150 }, viewport), false); // completely above
+  assert.equal(isChoiceCardRectVisible({ top: 700, height: 150 }, viewport), false); // completely below
+  // Small compact/terminal card (32px tall): threshold caps at 50% (16px).
+  assert.equal(isChoiceCardRectVisible({ top: 682, height: 32 }, viewport), true); // 18px >= 16px
+  assert.equal(isChoiceCardRectVisible({ top: 690, height: 32 }, viewport), false); // 10px < 16px
+  assert.equal(isChoiceCardRectVisible({ top: Number.NaN, height: 100 }, viewport), false);
+  assert.equal(isChoiceCardRectVisible({ top: 200, height: 0 }, viewport), false);
+});
+
+test('viewport-aware strip hides when all open choices are visible, shows when scrolled off or in cold history, and drops settled cards', () => {
+  const cold = {
+    sequence: 2,
+    turnId: 'turn-cold',
+    at: 200,
+    choices: {
+      ...singlePrompt,
+      id: 'D2',
+      prompt: 'Older page rollout approval\nsecond line',
+      resolution: null,
+    },
+  };
+  const c1 = {
+    sequence: 10,
+    turnId: 'turn-1',
+    at: 1000,
+    choices: { ...singlePrompt, id: 'D10', prompt: 'Pick rollout strategy', resolution: null },
+  };
+  const c2 = {
+    sequence: 12,
+    turnId: 'turn-2',
+    at: 2000,
+    choices: { ...multiPrompt, id: 'D12', prompt: 'Select release checks', resolution: null },
+  };
+  const settled = {
+    sequence: 14,
+    turnId: 'turn-3',
+    at: 3000,
+    choices: {
+      ...singlePrompt,
+      id: 'D14',
+      prompt: 'Already handled',
+      resolution: {
+        selectedOptionIds: ['canary'],
+        selectedLabels: ['Canary 10%'],
+        resolvedAt: 3100,
+      },
+    },
+  };
+  const dismissed = {
+    sequence: 16,
+    turnId: 'turn-4',
+    at: 4000,
+    choices: {
+      ...singlePrompt,
+      id: 'D16',
+      prompt: 'Dismissed card',
+      resolution: {
+        selectedOptionIds: [],
+        selectedLabels: [],
+        resolvedAt: 4100,
+        dismissedBy: 'bot',
+      },
+    },
+  };
+
+  // 1. All open choices visible in viewport -> strip auto-hides (zero screen space).
+  const allVisibleSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+  };
+  const hiddenStrip = deriveBotChoiceViewportStrip([c1, c2, settled, dismissed], allVisibleSnap);
+  assert.equal(hiddenStrip.visible, false);
+  assert.equal(hiddenStrip.openCount, 2);
+  assert.equal(hiddenStrip.offViewportCount, 0);
+  assert.equal(hiddenStrip.activeChoice, null);
+
+  // 2. Partial scroll: turn-1 scrolled above viewport, turn-2 still visible -> strip shows.
+  const partialSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-2')]),
+  };
+  const partialStrip = deriveBotChoiceViewportStrip([c1, c2, settled], partialSnap);
+  assert.equal(partialStrip.visible, true);
+  assert.equal(partialStrip.openCount, 2);
+  assert.equal(partialStrip.offViewportCount, 1);
+  assert.equal(partialStrip.activeChoice?.sequence, 10);
+  assert.equal(partialStrip.summary, 'Pick rollout strategy');
+  assert.equal(partialStrip.activeIsColdHistory, false);
+
+  // Single off-viewport choice: both ↑ and ↓ jump straight to it.
+  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, -1)?.sequence, 10);
+  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, 1)?.sequence, 10);
+
+  // 3. Tall turn edge case: row is in visibleRowKeys, but measuredCardVisibility says card is off-screen.
+  const tallTurnSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1')]),
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-1')]),
+    measuredCardVisibility: new Map([[botChoiceItemKey(10, 'D10'), false]]),
+  };
+  assert.equal(isOpenChoiceVisibleInViewport(c1, tallTurnSnap), false);
+  const tallStrip = deriveBotChoiceViewportStrip([c1], tallTurnSnap);
+  assert.equal(tallStrip.visible, true);
+  assert.equal(tallStrip.activeChoice?.sequence, 10);
+
+  // Once the card itself scrolls into view, strip hides.
+  const tallVisibleSnap = {
+    ...tallTurnSnap,
+    measuredCardVisibility: new Map([[botChoiceItemKey(10, 'D10'), true]]),
+  };
+  assert.equal(deriveBotChoiceViewportStrip([c1], tallVisibleSnap).visible, false);
+
+  // 4. Cold history unloaded card (not in loadedEntryKeys) is treated as off-viewport even when loaded cards are visible.
+  const coldStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allVisibleSnap);
+  assert.equal(coldStrip.visible, true);
+  assert.equal(coldStrip.openCount, 3);
+  assert.equal(coldStrip.offViewportCount, 1);
+  assert.equal(coldStrip.activeChoice?.sequence, 2);
+  assert.equal(coldStrip.summary, 'Older page rollout approval second line');
+  assert.equal(coldStrip.activeIsColdHistory, true);
+
+  // 5. All open choices off-viewport (e.g. user scrolled far down or switched to Trajectory view).
+  const allOffSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    visibleRowKeys: new Set(),
+  };
+  const allOffStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allOffSnap);
+  assert.equal(allOffStrip.visible, true);
+  assert.equal(allOffStrip.offViewportCount, 3);
+  assert.equal(allOffStrip.activeChoice?.sequence, 2);
+  // Without prior focus: ↑ jumps to latest off-viewport (12), ↓ jumps to earliest (2).
+  assert.equal(
+    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, -1)?.sequence,
+    12,
+  );
+  assert.equal(resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, 1)?.sequence, 2);
+  // With prior focus on D10: ↑ steps to D2, ↓ steps to D12.
+  assert.equal(
+    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], botChoiceItemKey(10, 'D10'), -1)
+      ?.sequence,
+    2,
+  );
+  assert.equal(
+    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], botChoiceItemKey(10, 'D10'), 1)
+      ?.sequence,
+    12,
+  );
+
+  // Trajectory view treats all open choices as off-viewport.
+  const trajectoryStrip = deriveBotChoiceViewportStrip([c1], {
+    ...allVisibleSnap,
+    inChatView: false,
+  });
+  assert.equal(trajectoryStrip.visible, true);
+
+  // 6. All decided / dismissed -> strip hidden with openCount 0.
+  const emptyStrip = deriveBotChoiceViewportStrip([settled, dismissed], allOffSnap);
+  assert.equal(emptyStrip.visible, false);
+  assert.equal(emptyStrip.openCount, 0);
+});
+
+test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewport height and clamps within scroll bounds', () => {
+  // Viewport [100, 700] (height 600), desired top = 100 + 150 = 250.
+  // Card currently at y=950 (below viewport in a tall turn), currentOffset=400 -> target=400+(950-250)=1100.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 400,
+      maxOffset: 1500,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 950,
+    }),
+    1100,
+  );
+
+  // Card above viewport at y=-150, currentOffset=800 -> target=800+(-150-250)=400.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 800,
+      maxOffset: 1500,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: -150,
+    }),
+    400,
+  );
+
+  // Clamps to 0 at top and maxOffset at bottom.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 50,
+      maxOffset: 1500,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 100,
+    }),
+    0,
+  );
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 1300,
+      maxOffset: 1500,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 900,
+    }),
+    1500,
+  );
+
+  // Unmeasured maxOffset (null) avoids clamping upper bound prematurely.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 0,
+      maxOffset: null,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 1050,
+    }),
+    800,
+  );
+
+  // Invalid / zero viewport returns null.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 0,
+      maxOffset: 1000,
+      viewportTop: 100,
+      viewportHeight: 0,
+      cardTop: 400,
+    }),
+    null,
+  );
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: Number.NaN,
+      maxOffset: 1000,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 400,
+    }),
+    null,
+  );
+});
+
+function createPagedMockBotHost(initialMessages, pageSize = 100) {
+  let stored = initialMessages.map((m) => structuredClone(m));
+  const queries = [];
+  let emitWatch = null;
+
+  const host = {
+    async query(_ep, _method, input) {
+      queries.push(structuredClone(input));
+      const through = stored.at(-1)?.sequence ?? 0;
+      if (input.limit === 0) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through,
+          messages: [],
+        };
+      }
+      if (input.tail || input.before != null) {
+        const upper = input.before ?? through + 1;
+        const eligible = stored.filter((m) => m.sequence < upper);
+        const start = Math.max(0, eligible.length - pageSize);
+        const slice = eligible.slice(start).map((m) => structuredClone(m));
+        const nextBefore = start > 0 && slice.length > 0 ? slice[0].sequence : null;
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through,
+          nextAfter: null,
+          nextBefore,
+          messages: slice,
+        };
+      }
+      const after = input.after ?? 0;
+      const eligible = stored.filter((m) => m.sequence > after);
+      const slice = eligible.slice(0, pageSize).map((m) => structuredClone(m));
+      const nextAfter = eligible.length > pageSize ? slice.at(-1).sequence : null;
+      return {
+        sessionId: 'bot-1',
+        isBot: true,
+        through,
+        nextAfter,
+        messages: slice,
+      };
+    },
+    async subscribe() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            emitWatch = resolve;
+          });
+        },
+        async close() {},
+      };
+    },
+  };
+
+  return {
+    host,
+    queries,
+    append: (msg) => {
+      stored = [...stored, structuredClone(msg)];
+    },
+    emit: () => emitWatch?.({ sessionId: 'bot-1' }),
+  };
+}
+
+test('botTranscriptCore loads the latest tail page in 1 RPC on large outboxes and backfills older pages on demand', async (t) => {
+  const all = Array.from({ length: 851 }, (_, idx) => {
+    const seq = idx + 1;
+    return {
+      sequence: seq,
+      messageId: 'm-' + seq,
+      index: 0,
+      text: 'Reply #' + seq,
+      at: 100_000 + seq * 1000,
+      turnId: 'turn-' + seq,
+    };
+  });
+  const mock = createPagedMockBotHost(all, 100);
+  let changes = 0;
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {
+      changes += 1;
+    },
+    async () => {},
+    () => 'bot-1',
+  );
+  t.after(() => core.close());
+
+  await core.started;
+  await new Promise(setImmediate);
+
+  // Initial mount must do a single tail RPC (zero after=0 full scans) and expose the latest reply immediately.
+  assert.equal(mock.queries.length, 1);
+  assert.deepEqual(mock.queries[0], { tail: true, sessionId: 'bot-1' });
+  assert.equal(core.latest()?.sequence, 851);
+  assert.equal(core.forTurn('turn-851')[0]?.text, 'Reply #851');
+  assert.equal(core.forTurn('turn-752')[0]?.text, 'Reply #752');
+  assert.equal(core.forTurn('turn-5').length, 0);
+  assert.equal(core.hasMoreBefore(), true);
+  assert.ok(changes >= 1);
+
+  // Scrolling up to turn-680 pulls only the single preceding page (652..751), never scanning back to seq 1.
+  await core.ensureCoveredBefore(100_000 + 680 * 1000);
+  assert.equal(mock.queries.length, 2);
+  assert.deepEqual(mock.queries[1], { before: 752, sessionId: 'bot-1' });
+  assert.equal(core.forTurn('turn-680')[0]?.text, 'Reply #680');
+  assert.equal(core.latest()?.sequence, 851);
+
+  // Clicking an old Prompt Anchor (turn-5) backfills on demand without overwriting latest().
+  const found = await core.ensureTurnLoaded('turn-5');
+  assert.equal(found, true);
+  assert.equal(core.forTurn('turn-5')[0]?.text, 'Reply #5');
+  assert.equal(core.hasMoreBefore(), false);
+  assert.equal(core.latest()?.sequence, 851);
+
+  // Live watch updates continue catching up incrementally from cursor=851 without rescanning older pages.
+  mock.append({
+    sequence: 852,
+    messageId: 'm-852',
+    index: 0,
+    text: 'Reply #852',
+    at: 100_000 + 852 * 1000,
+    turnId: 'turn-852',
+  });
+  const countBeforeLive = mock.queries.length;
+  mock.emit();
+  await new Promise(setImmediate);
+  assert.equal(core.latest()?.sequence, 852);
+  assert.equal(core.forTurn('turn-852')[0]?.text, 'Reply #852');
+  assert.equal(core.forTurn('turn-5')[0]?.text, 'Reply #5');
+  const liveAfterQuery = mock.queries.slice(countBeforeLive).find((q) => q.after != null);
+  assert.deepEqual(liveAfterQuery, { after: 851, sessionId: 'bot-1' });
+});
+
+test('botTranscriptCore falls back cleanly to legacy after=0 paging on real jsonschema and agent_input_invalid rejections', async (t) => {
+  for (const rejection of [
+    "Additional properties are not allowed ('tail' was unexpected)",
+    'agent_input_invalid',
+  ]) {
+    const all = Array.from({ length: 120 }, (_, idx) => {
+      const seq = idx + 1;
+      return {
+        sequence: seq,
+        messageId: 'm-' + seq,
+        index: 0,
+        text: 'Legacy #' + seq,
+        at: 1000 + seq,
+        turnId: 'turn-' + seq,
+      };
+    });
+    const mock = createPagedMockBotHost(all, 100);
+    const rawQuery = mock.host.query;
+    mock.host.query = async (ep, method, input) => {
+      if (input.tail || input.before != null) {
+        throw new Error(rejection);
+      }
+      return rawQuery(ep, method, input);
+    };
+    const core = createBotTranscriptCore(
+      mock.host,
+      'bot-1',
+      () => {},
+      async () => {},
+      () => 'bot-1',
+    );
+    t.after(() => core.close());
+
+    await core.started;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(core.latest()?.sequence, 120, rejection);
+    assert.equal(core.forTurn('turn-1')[0]?.text, 'Legacy #1', rejection);
+    assert.equal(core.forTurn('turn-120')[0]?.text, 'Legacy #120', rejection);
+    assert.equal(core.hasMoreBefore(), false, rejection);
+    core.close();
+  }
+});
+
+test('reportedWorker resolves worker attribution from raw origin, WorkGroup, and FoldedWork', () => {
+  assert.equal(
+    reportedWorker([{ turnId: 't1', origin: { kind: 'bot_worker', sessionId: 'w-raw' } }], 't1'),
+    'w-raw',
+  );
+  assert.equal(
+    reportedWorker([{ turnId: 't2', work: { reportedWorker: 'w-group' } }], 't2'),
+    'w-group',
+  );
+  assert.equal(
+    reportedWorker([{ turnId: 't3', foldedWork: { reportedWorker: 'w-folded' } }], 't3'),
+    'w-folded',
+  );
+  assert.equal(reportedWorker([{ turnId: 't4', foldedWork: {} }], 't4'), undefined);
+});
+
+test('reportedImageSession resolves folded WorkGroup and FoldedWork multi-worker attachments and rejects ambiguous ids', () => {
+  const foldedRow = {
+    role: 'assistant',
+    field: 'body',
+    text: '',
+    foldedWork: {
+      reportedAttachments: [
+        { attachmentId: 'img_z', sessionId: 'worker-z' },
+        { attachmentId: 'img_a', sessionId: 'worker-a' },
+        { attachmentId: 'img_shared', sessionId: 'worker-z' },
+        { attachmentId: 'img_shared', sessionId: 'worker-a' },
+      ],
+    },
+  };
+  assert.equal(reportedImageSession([foldedRow], 'attachment:img_z'), 'worker-z');
+  assert.equal(reportedImageSession([foldedRow], 'maka://runtime/attachments/img_a'), 'worker-a');
+  assert.equal(reportedImageSession([foldedRow], 'attachment:img_shared'), undefined);
+
+  const workRow = {
+    role: 'tool_call',
+    field: 'body',
+    text: '',
+    work: {
+      reportedAttachments: [{ attachmentId: 'img_w', sessionId: 'worker-w' }],
+    },
+  };
+  assert.equal(reportedImageSession([workRow], 'attachment:img_w'), 'worker-w');
+});
+
+test('ensureCoveredBefore uses strict < boundary, ensureTurnLoaded honors cancellation, and concurrent catchUp never regresses earliestAt', async (t) => {
+  // 250 messages where seq 150 and seq 151 share the exact same timestamp (boundary turn split across pages).
+  const boundaryAt = 100_000 + 151 * 1000;
+  const all = Array.from({ length: 250 }, (_, idx) => {
+    const seq = idx + 1;
+    const at = seq === 150 ? boundaryAt : 100_000 + seq * 1000;
+    return {
+      sequence: seq,
+      messageId: 'm-' + seq,
+      index: 0,
+      text: 'Msg #' + seq,
+      at,
+      turnId: seq === 150 || seq === 151 ? 'turn-split' : 'turn-' + seq,
+    };
+  });
+  const mock = createPagedMockBotHost(all, 100);
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+    () => 'bot-1',
+  );
+  t.after(() => core.close());
+
+  await core.started;
+  await new Promise(setImmediate);
+  // Tail page loaded 151..250; earliestAt === boundaryAt (seq 151).
+  assert.equal(core.forTurn('turn-split').length, 1);
+
+  // B6: strict < ensures boundary timestamp boundaryAt pulls the preceding page so seq 150 is not missed.
+  await core.ensureCoveredBefore(boundaryAt);
+  assert.equal(core.forTurn('turn-split').length, 2);
+  assert.equal(core.forTurn('turn-split')[0]?.sequence, 150);
+  assert.equal(core.forTurn('turn-split')[1]?.sequence, 151);
+
+  // B7: cancellation stops ensureTurnLoaded before issuing any additional before RPC.
+  const queriesBeforeCancel = mock.queries.length;
+  let active = false;
+  const cancelledFound = await core.ensureTurnLoaded('turn-1', { isActive: () => active });
+  assert.equal(cancelledFound, false);
+  assert.equal(mock.queries.length, queriesBeforeCancel);
+
+  // B8: concurrent incremental catchUp resolving after loadOlderPage must never regress earliestAt.
+  const rawQuery = mock.host.query;
+  const holdCatchUp = Promise.withResolvers();
+  let catchUpStarted = false;
+  mock.host.query = async (ep, method, input) => {
+    if (input.after === 250) {
+      catchUpStarted = true;
+      await holdCatchUp.promise;
+    }
+    return rawQuery(ep, method, input);
+  };
+  mock.append({
+    sequence: 251,
+    messageId: 'm-251',
+    index: 0,
+    text: 'Msg #251',
+    at: 999_000,
+    turnId: 'turn-251',
+  });
+  mock.emit();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(catchUpStarted, true);
+
+  // While catchUp(after=250) is suspended, loadOlderPage pulls page 1..50 (earliestAt -> 101_000).
+  const loadedFinal = await core.loadOlder();
+  assert.equal(loadedFinal, true);
+  assert.equal(core.forTurn('turn-1')[0]?.sequence, 1);
+
+  // Release catchUp(after=250); it must not regress earliestAt back to the pre-loadOlder snapshot.
+  holdCatchUp.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(core.latest()?.sequence, 251);
+  assert.equal(core.forTurn('turn-1')[0]?.sequence, 1);
+
+  // Calling ensureCoveredBefore(200_000) after catchUp must issue ZERO extra queries.
+  const queriesAfter = mock.queries.length;
+  await core.ensureCoveredBefore(200_000);
+  assert.equal(mock.queries.length, queriesAfter);
+});
