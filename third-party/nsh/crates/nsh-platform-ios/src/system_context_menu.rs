@@ -69,6 +69,8 @@ impl Choice {
 
 pub(crate) struct Ivars {
     entries: RefCell<Vec<Entry>>,
+    web_entries: RefCell<Vec<Entry>>,
+    relative_entries: RefCell<Vec<Entry>>,
     title: RefCell<String>,
     disabled: Cell<bool>,
     /// The app gives a preview (`ContextMenu`'s `preview`).
@@ -286,6 +288,29 @@ struct Link {
     point: CGPoint,
 }
 
+// Presentation only. A filename may carry a :line[:column] suffix.
+fn relative_link(href: &str) -> bool {
+    let raw = href.split(['?', '#']).next().unwrap_or_default();
+    if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') {
+        return false;
+    }
+    let Some((name, rest)) = raw.split_once(':') else {
+        return true;
+    };
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    {
+        return true;
+    }
+    (name.contains('.') || name.starts_with(|c: char| c.is_ascii_uppercase()))
+        && rest.split(':').count() <= 2
+        && rest
+            .split(':')
+            .all(|n| n.bytes().all(|c| c.is_ascii_digit()) && !n.trim_start_matches('0').is_empty())
+}
+
 impl Link {
     fn at(host: &UIView, location: CGPoint) -> Option<Self> {
         let view = host
@@ -310,7 +335,7 @@ impl Link {
         })
     }
 
-    fn press(&self) {
+    fn choose(&self, choice: Choice, context: &ComponentContext) {
         // The menu may outlive a recycled row or a streaming edit.
         let Some(view) = self.view.load() else { return };
         let Some(text) = view.text() else { return };
@@ -323,6 +348,15 @@ impl Link {
             return;
         };
         if view.window().is_none() || text.link_href(index) != Some(self.href.as_str()) {
+            return;
+        }
+        if let Choice::Action(id) = choice
+            && id != "open"
+        {
+            context.emit(
+                "linkSelect",
+                serde_json::json!({ "id": id, "url": self.href }),
+            );
             return;
         }
         if let Some(target) = view.keyboard_target() {
@@ -343,7 +377,7 @@ impl Link {
 impl Opening {
     fn tell(&self, choice: Choice, context: &ComponentContext) {
         if let Some(link) = &self.link {
-            link.press();
+            link.choose(choice, context);
         } else {
             choice.tell(context);
         }
@@ -363,6 +397,8 @@ impl NshContextMenu {
     fn new(mtm: MainThreadMarker, context: ComponentContext) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             entries: RefCell::default(),
+            web_entries: RefCell::default(),
+            relative_entries: RefCell::default(),
             title: RefCell::default(),
             disabled: Cell::new(false),
             previews: Cell::new(false),
@@ -476,9 +512,20 @@ impl NshContextMenu {
             drawn(trigger_at(&host, &wrapper, location)?)
         };
         ivars.trigger.replace(Some(Weak::from_retained(&trigger)));
+        let mut entries = ivars.entries.borrow();
         let caption = link.as_ref().map(|link| {
-            nsh_core::open_url::preview_origin(&link.href)
-                .unwrap_or_else(|| ivars.title.borrow().clone())
+            let origin = nsh_core::open_url::preview_origin(&link.href);
+            let specialized = if origin.is_some() {
+                Some(ivars.web_entries.borrow())
+            } else if relative_link(&link.href) {
+                Some(ivars.relative_entries.borrow())
+            } else {
+                None
+            };
+            if let Some(items) = specialized.filter(|items| !items.is_empty()) {
+                entries = items;
+            }
+            origin.unwrap_or_else(|| ivars.title.borrow().clone())
         });
         let opening = Rc::new(Opening {
             link,
@@ -488,7 +535,7 @@ impl NshContextMenu {
         let context = ivars.context.clone();
         // A menu made on each open shows the app's checks without help.
         let choose: Choose = Rc::new(move |id, _| opening.choose(Choice::Action(id), &context));
-        let children = elements(&ivars.entries.borrow(), false, &choose, mtm);
+        let children = elements(&entries, false, &choose, mtm);
         let title = ivars.title.borrow();
         let menu = UIMenu::menuWithTitle_children(
             &NSString::from_str(if caption.is_some() { "" } else { &title }),
@@ -696,8 +743,13 @@ impl NativeComponent for SystemContextMenu {
         match name {
             // A menu shown keeps the items it opened with; new ones are the
             // next opening's.
-            "items" => {
-                ivars.entries.replace(parse_items(
+            "items" | "webLinkItems" | "relativeLinkItems" => {
+                let entries = match name {
+                    "webLinkItems" => &ivars.web_entries,
+                    "relativeLinkItems" => &ivars.relative_entries,
+                    _ => &ivars.entries,
+                };
+                entries.replace(parse_items(
                     value.and_then(JsonValue::as_array).map_or(&[], |v| v),
                 ));
             }
