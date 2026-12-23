@@ -19,7 +19,6 @@
 
 #[cfg(any(target_os = "ios", test))]
 use crate::attachments::MAX_BYTES;
-#[cfg(target_os = "ios")]
 use nsh_core::element::blocking;
 use nsh_core::{
     ImageData,
@@ -43,14 +42,12 @@ fn error(message: impl ToString) -> JsError {
     JsError::Error(message.to_string())
 }
 
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 struct StagedFile {
     _directory: TempDir,
     path: PathBuf,
 }
 
 impl StagedFile {
-    #[cfg(any(target_os = "ios", test))]
     fn new(name: &str) -> Result<Self, JsError> {
         if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name)
             || name.contains(['\\', ':'])
@@ -88,6 +85,57 @@ impl StagedFile {
         })
         .await
         .map_err(error)?
+    }
+}
+
+// Stage one Host range at a time: sharing a workspace file must not allocate
+// the whole document in the UI VM or consume the attachment preview cache.
+#[nsh_core::element::class]
+pub(crate) struct WorkspaceExport {
+    file: Arc<StagedFile>,
+}
+
+pub(crate) fn workspace_export(name: String) -> Later<Instance<WorkspaceExport>> {
+    Later::new(async move {
+        let file = blocking(move || StagedFile::new(&name))
+            .await
+            .map_err(error)??;
+        Ok::<_, JsError>(Instance::new(WorkspaceExport {
+            file: Arc::new(file),
+        }))
+    })
+}
+
+#[nsh_core::element::class]
+impl WorkspaceExport {
+    pub fn append(&self, data: String, length: u32) -> Later<()> {
+        let file = self.file.clone();
+        Later::new(async move {
+            blocking(move || {
+                use std::io::Write;
+                let bytes =
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                        .map_err(error)?;
+                if bytes.len() != length as usize {
+                    return Err(error("Invalid workspace file range length"));
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&file.path)
+                    .and_then(|mut out| out.write_all(&bytes))
+                    .map_err(error)
+            })
+            .await
+            .map_err(error)?
+        })
+    }
+
+    pub fn share(&self) -> Later<()> {
+        #[cfg(target_os = "ios")]
+        return Later::new(ios::share(self.file.clone()));
+        #[cfg(not(target_os = "ios"))]
+        Later::new(async { Err::<(), _>(error("Sharing requires iOS")) })
     }
 }
 

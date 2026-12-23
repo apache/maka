@@ -116,8 +116,12 @@ function chat(t, bytes, intercept, attachmentRange) {
       cleanup: (fn) => cleanups.push(fn),
       Image: { getSize: async () => ({ width: 100, height: 80 }) },
     },
-    './chat': {},
-    './attachments': { isPreviewableImage: (mime) => mime === 'image/png' },
+    './chat': { historyAddressKey: JSON.stringify },
+    'maka/host': { iosAttachments: { supportsDocument: (mime) => mime === 'application/pdf' } },
+    './attachments': {
+      isPreviewableImage: (mime) => mime === 'image/png',
+      isVideo: (mime) => mime.startsWith('video/'),
+    },
     '../bridge': {
       attachmentRange,
       async hostQuery(endpoint, method, { source, offset }, rootId, generation) {
@@ -225,6 +229,29 @@ test('chat links keep workspace files in the source session and web links in the
   assert.deepEqual(currentDeepLink(), { target: 'roomInvite', uri });
   openChatLink('maka://room-invite/joined');
   assert.equal(currentDeepLink().uri, 'maka://room-invite/joined');
+});
+
+test('opening an unsupported or oversized workspace file reads metadata without starting a download', async (t) => {
+  for (const [path, mimeType, totalBytes] of [
+    ['dist/app.ipa', 'application/octet-stream', 12345],
+    ['huge.pdf', 'application/pdf', 500 * 1024 * 1024],
+  ]) {
+    const read = t.mock.fn(async () => ({
+      version: 'v1',
+      mimeType,
+      totalBytes,
+      dataBase64: 'QQ==',
+    }));
+    const { preview } = chat(t, 0, undefined, read);
+    await preview.open({ location: { kind: 'remote', source: { kind: 'workspace', path } } });
+    assert.equal(preview.state().kind, 'file');
+    assert.equal(preview.state().request.info.bytes, totalBytes);
+    assert.equal(preview.state().version, 'v1');
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(read.mock.calls[0].arguments[2].limit, 1);
+    preview.close();
+    assert.equal(preview.state(), null);
+  }
 });
 
 test('workspace movies pin range versions and revalidate the path when reopened', async (t) => {

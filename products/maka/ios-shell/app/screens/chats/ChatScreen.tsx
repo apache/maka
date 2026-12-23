@@ -53,6 +53,7 @@ import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen, ChatMarkdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
 import {
+  attachmentRange,
   hostQuery,
   type AgentHistoryChunk,
   type AgentObservation,
@@ -1163,6 +1164,56 @@ export function ChatScreen(
     openChatLink(url, rootId, (path) =>
       openPreview({ location: { kind: 'remote', source: { kind: 'workspace', path } } }),
     );
+  const exporting = signal<{ name: string; progress: () => number } | null>(null);
+  const cancelExport = () => exporting.set(null);
+  effect(() => {
+    if (!props.active() || generation() === undefined) cancelExport();
+    cleanup(cancelExport);
+  });
+  const shareWorkspaceFile = async (path: string, expectedVersion?: string) => {
+    const epoch = generation();
+    if (epoch === undefined) return showToast(tr('Computer is offline'));
+    if (!props.active() || exporting()) return;
+    const name = path.split('/').at(-1)!;
+    const progress = signal(0);
+    const job = { name, progress };
+    exporting.set(job);
+    const current = () => exporting() === job && props.active() && generation() === epoch;
+    try {
+      const file = await iosAttachments.workspaceExport(name);
+      try {
+        const target = { bytesBase64: Buffer.from(path).toString('base64') };
+        let offset = 0;
+        let version = expectedVersion;
+        while (current()) {
+          const page = await attachmentRange(rootId, epoch, {
+            sessionId,
+            path: target,
+            offset,
+            limit: 256 * 1024,
+            expectedVersion: version,
+          });
+          if (!current()) return;
+          version = page.version;
+          await file.append(page.dataBase64, page.bytesRead);
+          if (!current()) return;
+          offset += page.bytesRead;
+          if (page.eof) {
+            await file.share();
+            return;
+          }
+          progress.set(Math.floor((offset * 100) / page.totalBytes));
+        }
+      } finally {
+        file.dispose();
+      }
+    } catch (cause) {
+      console.warn('Could not share workspace file', cause);
+      if (current()) showToast(tr('Could not share attachment'));
+    } finally {
+      if (exporting() === job) cancelExport();
+    }
+  };
   function* attachmentRows() {
     const fence = ctrl.historyFence();
     for (const row of transcript()) {
@@ -2254,6 +2305,7 @@ export function ChatScreen(
             : undefined
         }
         onLink={onLink}
+        onShareFile={shareWorkspaceFile}
         row={props.row}
         imageActions={(id, url) => {
           const image = attachmentPreview.cachedReplyImage(id, url);
@@ -2576,6 +2628,7 @@ export function ChatScreen(
               >
                 <MessageBody
                   onLink={onLink}
+                  onShareFile={shareWorkspaceFile}
                   row={row()}
                   details={detailsAction(props.turn.key)}
                   selecting={selection.active()}
@@ -4130,6 +4183,7 @@ export function ChatScreen(
                       styles={{
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
                       }}
+                      onShareFile={shareWorkspaceFile}
                       onLinkPress={({ url }) => onLink(url)}
                     />
                   </If>
@@ -4284,6 +4338,7 @@ export function ChatScreen(
                           sessionId={sessionId}
                           ownerAvatarId={ctrl.roomState()?.ownerAvatarId}
                           onLink={onLink}
+                          onShareFile={shareWorkspaceFile}
                           motionKey={sendMotionKey(rootId, sessionId, row().key)}
                           details={detailsAction(row().key)}
                           message={(row() as RoomTranscriptRow).message}
@@ -4429,7 +4484,7 @@ export function ChatScreen(
           </View>
         </If>
 
-        <If when={computer() || showJumps()}>
+        <If when={computer() || showJumps() || !!exporting()}>
           <View
             style={{
               position: 'absolute',
@@ -4445,6 +4500,16 @@ export function ChatScreen(
           >
             <If when={computer()}>
               {(run) => <ComputerPreview run={run()} close={closeComputer} />}
+            </If>
+            <If when={exporting()}>
+              {(job) => (
+                <BannerNotice
+                  title={job().name}
+                  detail={tr('Loading…') + ' ' + job().progress() + '%'}
+                  actionLabel={tr('Cancel')}
+                  onAction={cancelExport}
+                />
+              )}
             </If>
             <If when={showJumps()}>
               <View
@@ -5208,6 +5273,7 @@ export function ChatScreen(
         <If when={attachmentPreview.state() !== null}>
           <AttachmentPreviewModal
             preview={attachmentPreview}
+            onShareFile={shareWorkspaceFile}
             draftAction={imageDraftAction()}
             markup={markupAction()}
             onRemove={
