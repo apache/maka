@@ -70,6 +70,8 @@ pub struct AppOptions {
     pub host: nsh_engine::HostChannel,
     /// Runtime for app work. When omitted NSH owns the runtime.
     pub runtime: Option<tokio::runtime::Handle>,
+    /// Per-surface UI sets override (`None` uses the process default).
+    pub ui_sets: Option<Vec<nsh_core::element::Registry>>,
 }
 
 /// Whether `path` is inside the app's own bundle (which the system verifies
@@ -366,6 +368,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
             fps: options.fps,
             host: options.host,
             runtime: options.runtime,
+            ui_sets: options.ui_sets,
             asset_base: options.asset_base,
             support_dir: options
                 .support_dir

@@ -43,6 +43,29 @@ test('quoted file completion leaves the following line intact after a trailing b
   }
 });
 
+test('quoted file completion keeps typed backslash paths instead of JSON escapes', () => {
+  // The scanner quotes `\` with the next character; `\"` and `\\` collapse,
+  // while path separators survive: JSON escapes reject `C:\Users` and rewrite
+  // `C:\temp` into `C:<TAB>emp`.
+  const caret = (text) => ({ start: text.length, end: text.length });
+
+  const windows = completionToken('Open @"C:\\Users\\docs', caret('Open @"C:\\Users\\docs'));
+  assert.equal(windows?.kind, 'file');
+  assert.equal(windows?.query, 'C:\\Users\\docs');
+
+  const escapes = completionToken('Open @"C:\\temp\\file', caret('Open @"C:\\temp\\file'));
+  assert.equal(escapes?.kind, 'file');
+  assert.equal(escapes?.query, 'C:\\temp\\file');
+
+  const posix = completionToken('Open @"reports\\draft', caret('Open @"reports\\draft'));
+  assert.equal(posix?.kind, 'file');
+  assert.equal(posix?.query, 'reports\\draft');
+
+  const escapedQuote = completionToken('Open @"a\\"b', caret('Open @"a\\"b'));
+  assert.equal(escapedQuote?.kind, 'file');
+  assert.equal(escapedQuote?.query, 'a"b');
+});
+
 test('parseFileCompletionQuery normalizes Windows backslashes for .\\, ~\\, and nested paths', () => {
   const decode = (dir) => (dir ? Buffer.from(dir.bytesBase64, 'base64').toString('utf8') : null);
 

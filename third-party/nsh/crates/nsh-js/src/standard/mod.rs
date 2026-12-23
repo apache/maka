@@ -79,6 +79,34 @@ const LAZY: &[(&[&str], Init)] = &[(&["process"], init_process)];
 /// over `%TypedArray%.prototype` members assignments throw once hardening
 /// has frozen that prototype, so it must exist before
 /// [`crate::sandbox::harden`].
+/// Installs only memory-safe standard globals for a `<PluginSurface>` sandbox
+/// (`Buffer` and optional pure `crypto`; never `process`).
+pub(crate) fn install_sandbox<'js>(cx: &Ctx<'js>) -> Result<()> {
+    init_buffer(cx)?;
+    #[cfg(feature = "crypto")]
+    {
+        let globals = cx.globals();
+        for &name in nsh_core::js::CRYPTO_GLOBALS {
+            globals.prop(
+                name,
+                Accessor::new(
+                    move |cx: Ctx<'js>| -> Result<Value<'js>> {
+                        init_crypto(&cx)?;
+                        cx.globals().get(name)
+                    },
+                    move |cx: Ctx<'js>, value: Value<'js>| -> Result<()> {
+                        init_crypto(&cx)?;
+                        cx.globals().set(name, value)
+                    },
+                )
+                .configurable()
+                .enumerable(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn install<'js>(cx: &Ctx<'js>) -> Result<()> {
     init_buffer(cx)?;
     let globals = cx.globals();

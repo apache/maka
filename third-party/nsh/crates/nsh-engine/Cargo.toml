@@ -46,6 +46,7 @@ oxc_sourcemap = { workspace = true, optional = true }
 nsh-core.workspace = true
 nsh-package = { workspace = true, optional = true }
 serde_json.workspace = true
+sha2.workspace = true
 nsh-js = { workspace = true, optional = true }
 crossbeam-channel.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }

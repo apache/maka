@@ -46,7 +46,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::{
@@ -549,17 +549,73 @@ impl RemoteExternalCall {
 }
 
 struct RemoteOutputSink {
+    tokens: AtomicU64,
     tx: mpsc::Sender<ExternalServerFrame>,
 }
 
 impl OutputSink for RemoteOutputSink {
     fn emit(&self, output: maka_agent_facts::executor::Output) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
+            if let maka_agent_facts::executor::Output::TurnUsage { usage } = &output {
+                let delta = usage
+                    .tokens
+                    .total_tokens()
+                    .max(usage.total_tokens.unwrap_or(0));
+                self.tokens
+                    .update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        used.saturating_add(delta)
+                    });
+            }
             self.tx
                 .send(ExternalServerFrame::Output(output))
                 .await
                 .map_err(|_| Error::ObservationRetired)
         })
+    }
+}
+
+#[tokio::test]
+async fn remote_turn_usage_adds_steered_turns_and_total_only_reports() {
+    use maka_agent_facts::{executor::TurnUsage, model::ModelUsage};
+
+    let (tx, mut rx) = mpsc::channel(1);
+    let sink = RemoteOutputSink {
+        tx,
+        tokens: AtomicU64::new(0),
+    };
+    let tokens = ModelUsage {
+        input_tokens: Some(70),
+        output_tokens: Some(30),
+        cache_read_tokens: Some(40),
+        ..Default::default()
+    };
+    for (tokens, total_tokens, expected) in [
+        (tokens, Some(100), 100),
+        (ModelUsage::default(), Some(25), 125),
+        (
+            ModelUsage {
+                output_tokens: Some(15),
+                ..Default::default()
+            },
+            None,
+            140,
+        ),
+        (ModelUsage::default(), Some(u64::MAX), u64::MAX),
+    ] {
+        let usage = TurnUsage {
+            tokens,
+            total_tokens,
+            duration_ms: None,
+        };
+        sink.turn_usage(usage.clone(), None).await.unwrap();
+        let Some(ExternalServerFrame::Output(maka_agent_facts::executor::Output::TurnUsage {
+            usage: forwarded,
+        })) = rx.recv().await
+        else {
+            panic!("missing remote usage frame");
+        };
+        assert_eq!(forwarded, usage);
+        assert_eq!(sink.tokens.load(Ordering::Relaxed), expected);
     }
 }
 
@@ -1033,7 +1089,10 @@ pub(crate) async fn handle_external_stream(
         Some(existing) => Some(format!("{guidance}\n\n{existing}")),
         None => Some(guidance),
     };
-    let output_sink: Arc<dyn OutputSink> = Arc::new(RemoteOutputSink { tx: tx.clone() });
+    let output_sink = Arc::new(RemoteOutputSink {
+        tx: tx.clone(),
+        tokens: AtomicU64::new(0),
+    });
     let launch_cwd_str = scratch_cwd.to_string_lossy().into_owned();
     let result = external_owner
         .execute_remote(
@@ -1048,7 +1107,7 @@ pub(crate) async fn handle_external_stream(
             images,
             files,
             proxy,
-            output_sink,
+            output_sink.clone(),
             steering_notify,
             steering_queue,
             isolated,
@@ -1056,6 +1115,16 @@ pub(crate) async fn handle_external_stream(
         )
         .await;
 
+    let tokens = output_sink.tokens.load(Ordering::Relaxed);
+    drop(output_sink);
+    let result = if let RootStreamPeer::ModelShare { lease, .. } = &peer
+        && let Err(message) = lease.record_tokens(tokens).await
+    {
+        tracing::error!(%message, "Remote external agent usage accounting failed");
+        Err(Error::Unknown)
+    } else {
+        result
+    };
     let final_frame = match result {
         Ok(outcome) => ExternalServerFrame::Completed(outcome),
         Err(error) => {

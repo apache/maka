@@ -48,6 +48,19 @@ pub struct ModelShareScopeSummary {
     pub external_count: u32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelShareGrant {
+    pub provider_name: String,
+    pub note: String,
+    pub scope_summary: ModelShareScopeSummary,
+    pub grant_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens_used: u64,
+}
+
 pub fn validate_share_note(note: &str) -> Result<&str, PairingError> {
     let trimmed = note.trim();
     if trimmed.len() > MAX_NOTE_BYTES || has_control_characters(trimmed) {
@@ -71,6 +84,14 @@ pub struct ModelShareInvite {
     pub invite_expires_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens_used: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl fmt::Debug for ModelShareInvite {
@@ -95,6 +116,8 @@ impl ModelShareInvite {
         routes: RoomRoutes,
         invite_expires_at_ms: u64,
         grant_expires_at_ms: Option<u64>,
+        token_limit: Option<u64>,
+        tokens_used: u64,
         now_ms: u64,
     ) -> Result<(Self, String), PairingError> {
         let mut random = [0u8; 48];
@@ -118,6 +141,8 @@ impl ModelShareInvite {
             routes,
             invite_expires_at_ms,
             grant_expires_at_ms,
+            token_limit,
+            tokens_used,
         };
         invite.validate(Some(now_ms))?;
         let payload = serde_json::to_vec(&invite)?;
@@ -175,6 +200,9 @@ impl ModelShareInvite {
         }
         if self.grant_expires_at_ms == Some(0) {
             return Err(Field("grantExpiresAtMs"));
+        }
+        if self.token_limit == Some(0) {
+            return Err(Field("tokenLimit"));
         }
         if self.provider_root_id.is_empty()
             || !self
@@ -240,6 +268,8 @@ mod tests {
             routes,
             200_000,
             Some(500_000),
+            Some(500_000_000),
+            123,
             100_000,
         )
         .unwrap();
@@ -250,6 +280,16 @@ mod tests {
         assert_eq!(parsed.share_id, issued.share_id);
         assert_eq!(parsed.secret_hash(), issued.secret_hash());
         assert_eq!(parsed.scope_summary, summary);
+        assert_eq!(
+            (parsed.token_limit, parsed.tokens_used),
+            (Some(500_000_000), 123)
+        );
+        let mut legacy = serde_json::to_value(&parsed).unwrap();
+        legacy.as_object_mut().unwrap().remove("tokenLimit");
+        legacy.as_object_mut().unwrap().remove("tokensUsed");
+        let decoded: ModelShareInvite = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!((decoded.token_limit, decoded.tokens_used), (None, 0));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
 
         assert!(matches!(
             ModelShareInvite::parse(&uri, 200_000),
@@ -296,6 +336,8 @@ mod tests {
             routes,
             200_000,
             None,
+            None,
+            0,
             100_000,
         )
         .unwrap_err();

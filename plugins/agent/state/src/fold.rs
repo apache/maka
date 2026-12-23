@@ -613,6 +613,7 @@ impl RunView {
     }
 
     pub fn blocks_followup(&self) -> bool {
+        let closed_native = self.closed_native_process();
         (self.terminal == Some(Terminal::Failed) || self.cancelled_by_risk)
             && self.has_unsettled_recovery_except(
                 |tool| {
@@ -625,7 +626,7 @@ impl RunView {
                         })
                     )
                 },
-                crate::external_effects::ExternalEffect::ended_unknown,
+                |effect| effect.ended_unknown() || (closed_native && effect.is_host_interaction()),
                 true,
             )
             && !self.interrupted_host_calls()
@@ -655,7 +656,7 @@ impl RunView {
                 .is_some_and(|task| task.cleanup == OperationCleanup::Confirmed)
     }
 
-    fn has_unsettled_recovery_except(
+    pub(super) fn has_unsettled_recovery_except(
         &self,
         ignore_unknown_tool: impl Fn(&Tool) -> bool,
         ignore_unknown_external: impl Fn(&crate::external_effects::ExternalEffect) -> bool,
@@ -726,7 +727,10 @@ impl RunView {
                 task.admitted
                     && (task.closed.is_none() && !closed_native_process
                         || task.cleanup != OperationCleanup::Confirmed
-                        || task.effects.values().any(|effect| effect.unsettled())
+                        || task
+                            .effects
+                            .values()
+                            .any(|effect| !ignore_unknown_external(effect) && effect.unsettled())
                         || task.publication.as_ref().is_some_and(|publication| {
                             !publication.quiescent() || publication.unknown()
                         }))

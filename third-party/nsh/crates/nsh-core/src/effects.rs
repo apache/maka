@@ -1450,7 +1450,7 @@ impl Cursor {
 pub struct TransitionProps(pub u8);
 
 impl TransitionProps {
-    /// Background, border, outline, shadow and text colors.
+    /// Background, border, tint and text colors.
     pub const COLORS: u8 = 1;
     /// `opacity`.
     pub const OPACITY: u8 = 2;

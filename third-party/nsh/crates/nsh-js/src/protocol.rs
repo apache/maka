@@ -1991,6 +1991,42 @@ mod tests {
 
     #[test]
     fn style_longhands_win_whatever_the_key_order() {
+        let shorthand = "transition: 'opacity 100ms ease-in, transform 250ms linear'";
+        let overrides =
+            "transitionDuration: 180, transitionDelay: 25, transitionTimingFunction: 'ease-out'";
+        for (properties, expected) in [
+            ("", vec![2, 4]),
+            (", transitionProperty: 'colors'", vec![1]),
+        ] {
+            for source in [
+                format!("{{ {shorthand}, {overrides}{properties} }}"),
+                format!("{{ {overrides}{properties}, {shorthand} }}"),
+            ] {
+                let mut result = nsh_core::Style::default();
+                style(&source).apply(&mut result);
+                let groups: Vec<_> = result
+                    .view
+                    .transitions()
+                    .map(|t| {
+                        assert_eq!(
+                            (t.duration, t.delay, t.easing),
+                            (180.0, 25.0, [0.0, 0.0, 0.58, 1.0])
+                        );
+                        t.properties.0
+                    })
+                    .collect();
+                assert_eq!(groups, expected, "{source}");
+            }
+        }
+        for source in [
+            "{transition: 'none', transitionDuration: 120}",
+            "{transitionDuration: 120, transition: 'none'}",
+        ] {
+            let mut result = nsh_core::Style::default();
+            style(source).apply(&mut result);
+            assert_eq!(result.view.transitions().count(), 0);
+        }
+
         // As React Native flattens the styles of an array into one object,
         // the longhand of a later style wins too.
         let longhand_last = style("{ borderWidth: 2, borderTopWidth: 5, padding: 4 }");
