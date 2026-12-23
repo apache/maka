@@ -47,13 +47,13 @@ import {
 } from '../../../../../../packages/plugin-sdk/src/index.js';
 import {
   CHAT_PACKAGE,
+  createRoomSpaceViewEvents,
   decodeBase64Bytes,
   defaultChatLayout,
   encodeBase64Bytes,
   flattenInstalledRoomSpaces,
   isChatPrimary,
   isLocalSpaceMessage,
-  isRoomModelShareRequest,
   mountSpaceInLayout,
   normalizeRoomLayout,
   primarySpaceBinding,
@@ -345,6 +345,7 @@ export function IosRoomSpaceStage(props: {
 }): JSX.Element {
   const rpc = settingsRpc(props.rootId);
   const generation = computed(() => activeHostInfo(props.rootId)?.generation);
+  const activeSpaceId = computed(() => props.spaceId);
   const uiSource = signal<string | null>(null);
   const uiRuntime = signal<SpaceUiRuntime>('nsh');
   const webUrl = signal<string | undefined>(undefined);
@@ -360,6 +361,21 @@ export function IosRoomSpaceStage(props: {
   let webViewRef: WebViewRef | null = null;
   let queuedMessages: unknown[] = [];
   let queuedBinaries: Uint8Array[] = [];
+  let closeStream: (() => void) | null = null;
+
+  const disconnect = (message?: string) => {
+    batch(() => {
+      spaceToken.set(null);
+      surfaceReady.set(false);
+      surfaceRef = null;
+      webViewRef = null;
+      queuedMessages = [];
+      queuedBinaries = [];
+      closeStream?.();
+      closeStream = null;
+      if (message !== undefined) connectError.set(message);
+    });
+  };
 
   const deliverMessage = (payload: unknown): boolean => {
     if (!surfaceReady()) return false;
@@ -410,7 +426,7 @@ export function IosRoomSpaceStage(props: {
   effect(() => {
     const connection = generation();
     const roomId = props.roomId;
-    const spaceId = props.spaceId;
+    const spaceId = activeSpaceId();
     void retrySeq();
     if (!props.active() || lifecycle() !== 'active' || connection === undefined || !spaceId) return;
 
@@ -430,13 +446,13 @@ export function IosRoomSpaceStage(props: {
       webUrl.set(undefined);
       webBridgeScript.set(undefined);
       contentHash.set(undefined);
-      spaceToken.set(null);
       isCommunity.set(false);
       connectError.set(null);
-      surfaceReady.set(false);
     });
-    queuedMessages = [];
-    queuedBinaries = [];
+
+    const onError = (cause: unknown) => {
+      if (!disposed) disconnect(cause instanceof Error ? cause.message : String(cause));
+    };
 
     const onFrame = (frame: RoomSpaceConnectFrame) => {
       if (disposed) return;
@@ -449,8 +465,7 @@ export function IosRoomSpaceStage(props: {
             chunkCount: frame.chunkCount,
           });
         } catch (cause) {
-          mountGen += 1;
-          connectError.set(cause instanceof Error ? cause.message : String(cause));
+          onError(cause);
         }
       } else if (frame.kind === 'connected') {
         const runtime: SpaceUiRuntime = frame.uiRuntime === 'webview' ? 'webview' : 'nsh';
@@ -462,8 +477,7 @@ export function IosRoomSpaceStage(props: {
             stagedAssets = assetAssembler.finalize();
           } catch (cause) {
             assetAssembler.clear();
-            mountGen += 1;
-            connectError.set(cause instanceof Error ? cause.message : String(cause));
+            onError(cause);
             return;
           }
           assetAssembler.clear();
@@ -500,9 +514,7 @@ export function IosRoomSpaceStage(props: {
               });
             })
             .catch((cause) => {
-              if (!disposed && myGen === mountGen) {
-                connectError.set(cause instanceof Error ? cause.message : String(cause));
-              }
+              if (myGen === mountGen) onError(cause);
             });
           return;
         }
@@ -530,35 +542,14 @@ export function IosRoomSpaceStage(props: {
           queuedBinaries.push(bytes);
         }
       } else if (frame.kind === 'error') {
-        mountGen += 1;
-        connectError.set(frame.message);
+        disconnect(frame.message);
       } else if (frame.kind === 'closed') {
-        mountGen += 1;
-        batch(() => {
-          spaceToken.set(null);
-          connectError.set(frame.reason ?? tr('Connection to room space closed.'));
-        });
+        disconnect(frame.reason ?? tr('Connection to room space closed.'));
       }
     };
 
-    const onError = (cause: unknown) => {
-      if (disposed) return;
-      mountGen += 1;
-      batch(() => {
-        spaceToken.set(null);
-        connectError.set(cause instanceof Error ? cause.message : String(cause));
-      });
-    };
-
     const onEnd = () => {
-      if (disposed) return;
-      mountGen += 1;
-      batch(() => {
-        spaceToken.set(null);
-        if (!connectError()) {
-          connectError.set(tr('Connection to room space closed.'));
-        }
-      });
+      if (!disposed) disconnect(tr('Connection to room space closed.'));
     };
 
     const stop = watchHost<RoomSpaceConnectFrame>(
@@ -573,80 +564,66 @@ export function IosRoomSpaceStage(props: {
       'agent',
       onEnd,
     );
-    cleanup(() => {
+    closeStream = () => {
       disposed = true;
       mountGen += 1;
       stop();
       releaseRegisteredMount();
-    });
+    };
+    cleanup(disconnect);
   });
 
-  const notifyActionFailure = (payload: unknown, message: string) => {
-    if (
-      payload &&
-      typeof payload === 'object' &&
-      !Array.isArray(payload) &&
-      (payload as { type?: unknown }).type === 'action'
-    ) {
-      const requestId = (payload as { requestId?: unknown }).requestId;
-      deliverMessage({
-        type: 'action_result',
-        ...(typeof requestId === 'string' ? { requestId } : {}),
-        ok: false,
-        error: message,
-      });
-    }
-  };
-
-  const handlePluginMessage = (data: unknown) => {
-    if (isRoomModelShareRequest(data)) {
-      const result = {
-        type: 'model_share_result',
-        requestId: data.requestId,
-        ok: false,
-        error: 'model_sharing_unavailable',
-      };
-      if (!deliverMessage(result)) queuedMessages.push(result);
-      return;
-    }
-    const currentToken = untracked(spaceToken);
-    if (!currentToken) {
-      const msg = tr('Room space is disconnected.');
-      notifyActionFailure(data, msg);
-      connectError.set(msg);
-      return;
-    }
-    void rpc
-      .query('agent', 'roomSpaceSend', {
-        token: currentToken,
-        kind: 'message',
-        payload: data,
-      })
-      .catch((cause) => {
-        const msg = cause instanceof Error ? cause.message : String(cause);
-        notifyActionFailure(data, msg);
-        connectError.set(msg);
-      });
-  };
-
-  const handlePluginBinary = (bytes: Uint8Array) => {
-    const currentToken = untracked(spaceToken);
-    if (!currentToken) return;
-    void rpc
-      .query('agent', 'roomSpaceSend', {
-        token: currentToken,
-        kind: 'binary',
-        data: encodeBase64Bytes(bytes),
-      })
-      .catch(() => {
-        // Best-effort datagrams never tear down the active Space surface.
-      });
+  const renderSurface = (activeToken: string) => {
+    const events = createRoomSpaceViewEvents(activeToken, {
+      currentToken: () => untracked(spaceToken),
+      send: (input) => rpc.query('agent', 'roomSpaceSend', input),
+      deliverMessage(payload) {
+        if (!deliverMessage(payload)) queuedMessages.push(payload);
+      },
+      setReady(ready) {
+        surfaceReady.set(ready);
+        if (!ready) return;
+        flushQueued();
+      },
+      onError: disconnect,
+    });
+    return (
+      <IosRoomPluginSurface
+        spaceId={props.spaceId}
+        title={props.title}
+        trustBadge={isGuest() ? tr('Guest CAS') : undefined}
+        communityBadge={isCommunity() ? tr('Community plugin') : undefined}
+        uiRuntime={uiRuntime()}
+        source={uiSource()!}
+        webUrl={webUrl()}
+        webBridgeScript={webBridgeScript()}
+        contentHash={contentHash()}
+        surfaceRef={(node) => {
+          if (!events.isCurrent()) return;
+          surfaceRef = node;
+          flushQueued();
+        }}
+        webViewRef={(node) => {
+          if (!events.isCurrent()) return;
+          webViewRef = node;
+          flushQueued();
+        }}
+        onLoadStart={events.onLoadStart}
+        onReady={events.onReady}
+        onMessage={events.onMessage}
+        onBinary={events.onBinary}
+        onError={events.onError}
+        onEscape={props.onEscape}
+        onOpenSpaces={props.onOpenSpaces}
+        escapeLabel={tr('Back to chat')}
+      />
+    );
   };
 
   return (
     <View testID={`ios-room-space-stage-${props.spaceId}`} style={{ flex: 1 }}>
       <If
-        when={uiSource() !== null && connectError() === null}
+        when={connectError() === null ? spaceToken() : null}
         else={
           <View
             style={{
@@ -683,37 +660,7 @@ export function IosRoomSpaceStage(props: {
           </View>
         }
       >
-        <IosRoomPluginSurface
-          spaceId={props.spaceId}
-          title={props.title}
-          trustBadge={isGuest() ? tr('Guest CAS') : undefined}
-          communityBadge={isCommunity() ? tr('Community plugin') : undefined}
-          uiRuntime={uiRuntime()}
-          source={uiSource()!}
-          webUrl={webUrl()}
-          webBridgeScript={webBridgeScript()}
-          contentHash={contentHash()}
-          surfaceRef={(node) => {
-            surfaceRef = node;
-            flushQueued();
-          }}
-          webViewRef={(node) => {
-            webViewRef = node;
-            flushQueued();
-          }}
-          onLoadStart={() => surfaceReady.set(false)}
-          onReady={() => {
-            surfaceReady.set(true);
-            flushQueued();
-            handlePluginMessage({ type: 'ready' });
-          }}
-          onMessage={handlePluginMessage}
-          onBinary={handlePluginBinary}
-          onError={(msg) => connectError.set(msg)}
-          onEscape={props.onEscape}
-          onOpenSpaces={props.onOpenSpaces}
-          escapeLabel={tr('Back to chat')}
-        />
+        {(current) => renderSurface(current())}
       </If>
     </View>
   );

@@ -26,6 +26,7 @@ const {
   CHAT_SPACE_ID,
   buildInitialRoomLayout,
   createRoomMediaDispatcher,
+  createRoomSpaceViewEvents,
   decodeBase64Bytes,
   defaultChatLayout,
   encodeBase64Bytes,
@@ -40,6 +41,80 @@ const {
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
 } = await import('../app/roomSpacesCore.ts');
+
+test('poker → arena → poker only accepts events and send failures from the mounted view', async () => {
+  let token = 'poker-1';
+  const sent = [];
+  const delivered = [];
+  const errors = [];
+  const ready = [];
+  const pending = Promise.withResolvers();
+  const mount = () =>
+    createRoomSpaceViewEvents(token, {
+      currentToken: () => token,
+      send(input) {
+        sent.push(input);
+        return input.token === 'poker-1' ? pending.promise : Promise.resolve();
+      },
+      deliverMessage: (message) => delivered.push(message),
+      setReady: (value) => ready.push(value),
+      onError(message) {
+        errors.push(message);
+        token = null;
+      },
+    });
+
+  const poker = mount();
+  poker.onMessage({ type: 'action', requestId: 'bet' });
+  token = null;
+  poker.onMessage({ type: 'ready' });
+  token = 'arena';
+  const arena = mount();
+  poker.onError('cancelled');
+  arena.onReady();
+  token = 'poker-2';
+  const current = mount();
+  for (const stale of [poker, arena]) {
+    stale.onLoadStart();
+    stale.onReady();
+    stale.onMessage({ type: 'action', requestId: 'late' });
+    stale.onBinary(new Uint8Array([42]));
+    stale.onError('old navigation');
+  }
+  pending.reject(new Error('old send'));
+  await Promise.resolve();
+  current.onLoadStart();
+  current.onReady();
+  current.onBinary(new Uint8Array([1, 2]));
+  assert.deepEqual(ready, [true, false, true]);
+  assert.deepEqual(sent, [
+    { kind: 'message', token: 'poker-1', payload: { type: 'action', requestId: 'bet' } },
+    { kind: 'message', token: 'arena', payload: { type: 'ready' } },
+    { kind: 'message', token: 'poker-2', payload: { type: 'ready' } },
+    { kind: 'binary', token: 'poker-2', data: 'AQI=' },
+  ]);
+  current.onError('page failed');
+  assert.deepEqual(errors, ['page failed']);
+  assert.deepEqual(delivered, []);
+});
+
+test('a reliable send failure reaches the current guest and ends its session', async () => {
+  const events = [];
+  const view = createRoomSpaceViewEvents('arena', {
+    currentToken: () => 'arena',
+    send: async () => {
+      throw new Error('connection closed');
+    },
+    deliverMessage: (message) => events.push(message),
+    onError: (message) => events.push(message),
+  });
+  view.onMessage({ type: 'action', requestId: 'move' });
+  await Promise.resolve();
+  assert.deepEqual(events, [
+    { type: 'action_result', requestId: 'move', ok: false, error: 'connection closed' },
+    'connection closed',
+  ]);
+});
 
 test('only the parent can authorize media capture and select the shared microphone', async () => {
   const dispatchRoomMedia = createRoomMediaDispatcher();

@@ -149,7 +149,6 @@ import {
   buildInitialRoomLayout,
   defaultChatLayout,
   hasChatSpace,
-  isChatPrimary,
   loadInstalledRoomSpaces,
   normalizeRoomLayout,
   primarySpaceBinding,
@@ -1907,9 +1906,13 @@ export function RoomTimeline(props: {
     }
   };
 
-  const activeSpaceBinding = () => primarySpaceBinding(roomLayout());
-  const escapedFromPlugin = () => localEscapedToChat() && !isChatPrimary(roomLayout());
-  const pluginSpaceActive = () => !localEscapedToChat() && !isChatPrimary(roomLayout());
+  const activeSpaceBinding = computed(() => primarySpaceBinding(roomLayout()));
+  const pluginSpaceId = computed(() => {
+    const binding = activeSpaceBinding();
+    return binding && binding.package !== CHAT_PACKAGE ? binding.id : null;
+  });
+  const escapedFromPlugin = () => localEscapedToChat() && pluginSpaceId() !== null;
+  const pluginSpaceActive = () => !localEscapedToChat() && pluginSpaceId() !== null;
   const primarySpaceTitle = () => {
     const binding = activeSpaceBinding();
     if (!binding || binding.package === CHAT_PACKAGE) return tr('Chat');
@@ -2735,7 +2738,7 @@ export function RoomTimeline(props: {
             <RoomSpaceStage
               host={props.host}
               roomId={props.sessionId}
-              spaceId={activeSpaceBinding()?.id ?? ''}
+              spaceId={pluginSpaceId()!}
               title={primarySpaceTitle()}
               hasChatDrawer={hasChatSpace(roomLayout())}
               chatDrawerOpen={chatDrawerOpen}

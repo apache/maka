@@ -54,6 +54,7 @@ import { currentLocale, tr } from './locale';
 import {
   CHAT_PACKAGE,
   createRoomMediaDispatcher,
+  createRoomSpaceViewEvents,
   isLocalSpaceMessage,
   decodeBase64Bytes,
   encodeBase64Bytes,
@@ -237,14 +238,16 @@ export function RoomSpaceStage(props: {
   let webViewRef: WebViewRef | null = null;
   let queuedMessages: unknown[] = [];
   let queuedBinaries: Uint8Array[] = [];
-  let subscription: { close(): Promise<void> } | null = null;
+  let closeStream: (() => void) | null = null;
 
   const disconnect = () => {
     token.set(null);
     untracked(mediaPrompt)?.finish(false);
-    const closing = subscription;
-    subscription = null;
-    if (closing) void closing.close().catch((reason) => console.error(reason));
+    surfaceReady.set(false);
+    surfaceRef = null;
+    webViewRef = null;
+    closeStream?.();
+    closeStream = null;
   };
 
   const forwardMediaEvents = async (activeToken: string) => {
@@ -335,10 +338,13 @@ export function RoomSpaceStage(props: {
           spaceId,
         });
         if (!active) {
-          await stream.close().catch(() => {});
+          await stream.close().catch((reason) => console.error(reason));
           return;
         }
-        subscription = stream;
+        closeStream = () => {
+          active = false;
+          void stream.close().catch((reason) => console.error(reason));
+        };
         let closedReason: string | null = null;
         while (active) {
           const frame = await stream.next();
@@ -416,9 +422,7 @@ export function RoomSpaceStage(props: {
         if (active) {
           batch(() => {
             disconnect();
-            if (!connectError()) {
-              connectError.set(closedReason ?? tr('Connection to room space closed.'));
-            }
+            connectError.set(closedReason ?? tr('Connection to room space closed.'));
           });
         }
       } catch (reason) {
@@ -479,75 +483,77 @@ export function RoomSpaceStage(props: {
     }
   };
 
-  const notifyActionFailure = (payload: unknown, message: string) => {
-    if (
-      payload &&
-      typeof payload === 'object' &&
-      !Array.isArray(payload) &&
-      (payload as { type?: unknown }).type === 'action'
-    ) {
-      const requestId = (payload as { requestId?: unknown }).requestId;
-      deliverMessage({
-        type: 'action_result',
-        ...(typeof requestId === 'string' ? { requestId } : {}),
-        ok: false,
-        error: message,
-      });
-    }
-  };
-
-  const handleGuestMessage = (payload: unknown) => {
-    const activeToken = untracked(token);
-    if (!activeToken) {
-      const msg = tr('Room space is disconnected.');
-      notifyActionFailure(payload, msg);
-      connectError.set(msg);
-      return;
-    }
-    const request = payload as {
-      type?: unknown;
-      requestId?: unknown;
-      command?: SpaceMediaCommand;
-    } | null;
-    if (request?.type === 'media') {
-      if (typeof request.requestId === 'string' && request.command) {
-        void handleMedia(activeToken, request.requestId, request.command);
-      }
-      return;
-    }
-    void props.host
-      .query('agent', 'roomSpaceSend', {
-        kind: 'message',
-        token: activeToken,
-        payload,
-      })
-      .catch((reason) => {
-        if (untracked(token) !== activeToken) return;
-        const msg = reason instanceof Error ? reason.message : String(reason);
-        notifyActionFailure(payload, msg);
-        connectError.set(msg);
+  const renderSurface = (activeToken: string) => {
+    const events = createRoomSpaceViewEvents(activeToken, {
+      currentToken: () => untracked(token),
+      send: (input) => props.host.query('agent', 'roomSpaceSend', input),
+      deliverMessage(payload) {
+        if (!deliverMessage(payload)) queuedMessages.push(payload);
+      },
+      setReady(ready) {
+        surfaceReady.set(ready);
+        if (!ready) return;
+        flushQueued();
+        if (mediaEnabled) void forwardMediaEvents(activeToken);
+      },
+      onMedia: (requestId, command) => void handleMedia(activeToken, requestId, command),
+      onError(message) {
+        connectError.set(message);
         disconnect();
-      });
-  };
-
-  const handleGuestBinary = (bytes: Uint8Array) => {
-    const activeToken = untracked(token);
-    if (!activeToken) return;
-    void props.host
-      .query('agent', 'roomSpaceSend', {
-        kind: 'binary',
-        token: activeToken,
-        data: encodeBase64Bytes(bytes),
-      })
-      .catch(() => {
-        // Best-effort datagrams drop silently; disconnect is surfaced via stream/reliable path.
-      });
+      },
+    });
+    return (
+      <RoomPluginSurface
+        spaceId={props.spaceId}
+        mediaScope={activeToken}
+        title={props.title}
+        trustBadge={isGuest() ? tr('Guest CAS') : tr('Host')}
+        communityBadge={isCommunity() ? tr('Community plugin') : undefined}
+        uiRuntime={uiRuntime()}
+        source={uiSource() ?? ''}
+        webUrl={webUrl()}
+        webBridgeScript={webBridgeScript()}
+        contentHash={contentHash()}
+        surfaceRef={(node) => {
+          if (!events.isCurrent()) return;
+          surfaceRef = node;
+          flushQueued();
+        }}
+        webViewRef={(node) => {
+          if (!events.isCurrent()) return;
+          webViewRef = node;
+          flushQueued();
+        }}
+        onLoadStart={events.onLoadStart}
+        onReady={events.onReady}
+        onMessage={events.onMessage}
+        onBinary={events.onBinary}
+        onError={events.onError}
+        onModelShare={(request) =>
+          dispatchRoomModelShare(props.host, request, () =>
+            events.isCurrent() ? activeToken : null,
+          )
+        }
+        onEscape={props.onEscape}
+        escapeLabel={props.hasChatDrawer ? tr('Back to chat') : tr('Close')}
+        capsuleActions={
+          props.hasChatDrawer ? (
+            <ActionButton
+              label={tr('Chat')}
+              tone={props.chatDrawerOpen() ? 'default' : 'quiet'}
+              selected={props.chatDrawerOpen()}
+              onPress={props.onToggleChatDrawer}
+            />
+          ) : undefined
+        }
+      />
+    );
   };
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: C.background }}>
       <If
-        when={uiSource() !== null && connectError() === null}
+        when={connectError() === null ? token() : null}
         else={
           <View
             style={{
@@ -592,8 +598,7 @@ export function RoomSpaceStage(props: {
                       label={tr('Retry')}
                       tone="primary"
                       onPress={() => {
-                        connectError.set(null);
-                        retrySeq.set(retrySeq() + 1);
+                        retrySeq.update((n) => n + 1);
                       }}
                     />
                     <ActionButton
@@ -608,55 +613,7 @@ export function RoomSpaceStage(props: {
           </View>
         }
       >
-        <RoomPluginSurface
-          spaceId={props.spaceId}
-          mediaScope={token() ?? undefined}
-          title={props.title}
-          trustBadge={isGuest() ? tr('Guest CAS') : tr('Host')}
-          communityBadge={isCommunity() ? tr('Community plugin') : undefined}
-          uiRuntime={uiRuntime()}
-          source={uiSource() ?? ''}
-          webUrl={webUrl()}
-          webBridgeScript={webBridgeScript()}
-          contentHash={contentHash()}
-          surfaceRef={(node) => {
-            surfaceRef = node;
-            flushQueued();
-          }}
-          webViewRef={(node) => {
-            webViewRef = node;
-            flushQueued();
-          }}
-          onLoadStart={() => surfaceReady.set(false)}
-          onReady={() => {
-            surfaceReady.set(true);
-            flushQueued();
-            const activeToken = untracked(token);
-            if (mediaEnabled && activeToken) void forwardMediaEvents(activeToken);
-            handleGuestMessage({ type: 'ready' });
-          }}
-          onModelShare={(request) =>
-            dispatchRoomModelShare(props.host, request, () => untracked(token))
-          }
-          onMessage={handleGuestMessage}
-          onBinary={handleGuestBinary}
-          onError={(message) => {
-            connectError.set(message);
-            disconnect();
-          }}
-          onEscape={props.onEscape}
-          escapeLabel={props.hasChatDrawer ? tr('Back to chat') : tr('Close')}
-          capsuleActions={
-            props.hasChatDrawer ? (
-              <ActionButton
-                label={tr('Chat')}
-                tone={props.chatDrawerOpen() ? 'default' : 'quiet'}
-                selected={props.chatDrawerOpen()}
-                onPress={props.onToggleChatDrawer}
-              />
-            ) : undefined
-          }
-        />
+        {(current) => renderSurface(current())}
       </If>
       <If when={mediaPrompt()}>
         {(prompt) => (
