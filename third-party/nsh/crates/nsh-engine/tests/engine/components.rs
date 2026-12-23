@@ -81,11 +81,16 @@ pub(crate) fn app_config(
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &described).unwrap();
     EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }
+        app: nsh_engine::App::Js({
+            let app = unsafe { Bundle::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
-                .unwrap(),
-        ),
+                .unwrap();
+            // Stacks and warnings name the app's lines, as in `nsh dev`.
+            match bundle.source_map {
+                Some(map) => app.with_source_map(map),
+                None => app,
+            }
+        }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -254,6 +259,36 @@ pub(crate) fn shows(batch: &MountBatch, wanted: &str) -> bool {
     text_ids(batch, wanted).is_some()
 }
 
+#[test]
+fn editor_prop_changes_do_not_write_signals_in_effects() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+console.log("editor props app starts");
+const value = signal("one");
+mount(() => (
+  <View>
+    <Editor value={value()} highlighting={false} folding={false}
+      search={{ query: "two" }}
+      onSearchChange={({ result }) => console.log("editor matches", result.count)} />
+    <Text>{() => value() === "two" ? "Replaced" : "Ready"}</Text>
+  </View>
+));
+setTimeout(() => value.set("two"), 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "Replaced"));
+    assert!(batches.iter().any(|b| shows(b, "Replaced")));
+    assert!(!crate::logs::lines_containing("editor matches 1").is_empty());
+    // Only this engine's lines: the capture is shared by the whole binary.
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "editor props app starts",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
 /// `key` as pressed in the window the table's bindings belong to (a
 /// binding made in the app root is app-wide).
 fn find_in_any(
@@ -415,6 +450,101 @@ fn a_component_hears_after_the_apps_answer_to_its_event() {
             .iter()
             .any(|b| shows(b, "answered 1") || shows(b, "pick 1")),
         "nothing ran before the app answered"
+    );
+}
+
+const BATCHED_PICK: &str = r#"import { effect, mount, signal, untracked, Text, View } from "nsh";
+import { Pick } from "test/ui";
+
+function App() {
+  const a = signal(0);
+  const b = signal(0);
+  const runs = signal(0);
+  effect(() => {
+    a();
+    b();
+    untracked(() => runs.update((n) => n + 1));
+  });
+  const write = () => {
+    a.update((n) => n + 1);
+    b.update((n) => n + 1);
+  };
+  return (
+    <View>
+      <Pick value={1} onChange={write} />
+      <Text>{`runs ${runs()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's event handler runs in one handler batch, as a
+/// view's listener does: the effect that reads both signals it writes
+/// runs once after it, not once per write (#6525).
+#[test]
+fn a_components_event_handler_runs_in_one_batch() {
+    let (engine, rx) = start(BATCHED_PICK);
+    let first = until(&rx, |b| shows(b, "runs 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let after = until(&rx, |b| shows(b, "runs 2") || shows(b, "runs 3"));
+    assert!(
+        after.iter().any(|b| shows(b, "runs 2")),
+        "the effect ran after the handler"
+    );
+    // Anything the press still sends.
+    let rest = until(&rx, |b| shows(b, "runs 3"));
+    assert!(
+        !after.iter().chain(&rest).any(|b| shows(b, "runs 3")),
+        "the effect ran once for both writes"
+    );
+}
+
+const THROWING_PICK: &str = r#"import { mount } from "nsh";
+import { Pick } from "test/ui";
+
+mount(() => <Pick value={1} onChange={() => { throw new Error("pick-threw-6525"); }} />);
+"#;
+
+/// What a Rust component's event handler throws is reported as the app's
+/// uncaught exception, with its message.
+#[test]
+fn a_components_event_handler_error_is_reported() {
+    crate::logs::capture();
+    let (engine, rx) = start(THROWING_PICK);
+    let first = until(&rx, |b| shows(b, "pick 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while crate::logs::lines_containing("pick-threw-6525").is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let logged = crate::logs::lines_containing("pick-threw-6525");
+    assert!(
+        logged.iter().any(|l| l.contains("uncaught exception")),
+        "{logged:?}"
     );
 }
 
@@ -2063,6 +2193,194 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
     assert_eq!(asked.expect("a pick").max_size, Some(4));
 }
 
+const FILE_DIALOG_APP: &str = r#"import { mount, signal, Text } from "nsh";
+import { FileDialog } from "nsh/desktop";
+import { readdir, readFile, writeFile } from "fs/promises";
+
+const shown = signal("");
+setTimeout(async () => {
+  const out: string[] = [];
+  const before = await readdir(globalThis.FOLDER).then(() => "read", (e) => e.code);
+  out.push(`before:${before}`);
+  const cancelled = await FileDialog.openFolder();
+  out.push(`cancelled:${cancelled}`);
+  const empty = await FileDialog.openFolder();
+  out.push(`empty:${empty ? (await readdir(empty)).length : "null"}`);
+  const folder = await FileDialog.openFolder();
+  const names = folder ? await readdir(folder) : [];
+  const deep = folder ? await readFile(`${folder}/sub/deep.txt`, "utf8") : "";
+  out.push(`big:${names.length}:${deep}`);
+  const outside = await readFile(`${folder}/../secret.txt`, "utf8").then(() => "read", (e) => e.code);
+  out.push(`outside:${outside}`);
+  const pickedFiles = await FileDialog.openFiles();
+  const fileContents = await Promise.all(pickedFiles.map((p) => readFile(p, "utf8")));
+  out.push(`files:${fileContents.join(",")}`);
+  const savedCancelled = await FileDialog.saveFile({ fileName: "Export.md" });
+  out.push(`saveCancel:${savedCancelled}`);
+  const savePath = await FileDialog.saveFile({ fileName: "Export.md" });
+  if (savePath) {
+    await writeFile(savePath, "saved-content");
+    const roundTrip = await readFile(savePath, "utf8");
+    out.push(`saved:${roundTrip}`);
+    const siblingWrite = await writeFile(`${savePath}.other`, "no").then(() => "wrote", (e) => e.code);
+    out.push(`sibling:${siblingWrite}`);
+  }
+  const refused = await FileDialog.openFile({ filters: [{ name: "None", extensions: [] }] }).catch((e) => e.name);
+  const relative = await FileDialog.openFolder({ directory: "docs" }).catch((e) => e.name);
+  out.push(`${refused} ${relative}`);
+  shown.set(out.join(" "));
+}, 0);
+
+mount(() => <Text>{shown()}</Text>);
+"#;
+
+/// `FileDialog` on a desktop: `openFolder` returns `null` when cancelled,
+/// grants read access below a picked folder (empty or large) while keeping
+/// siblings out of reach; `openFiles` grants exact file reads; `saveFile`
+/// grants exact write + read access to the chosen destination path while
+/// keeping sibling writes out of reach.
+#[test]
+fn file_dialog_grants_picked_and_saved_paths() {
+    let dir = std::env::temp_dir().join(format!("nsh-file-dialog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let empty = dir.join("empty");
+    let big = dir.join("big");
+    let save_dir = dir.join("export");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(big.join("sub")).unwrap();
+    std::fs::create_dir_all(&save_dir).unwrap();
+    for i in 0..500 {
+        std::fs::write(big.join(format!("f{i}.txt")), "x").unwrap();
+    }
+    std::fs::write(big.join("sub/deep.txt"), "deep").unwrap();
+    std::fs::write(dir.join("secret.txt"), "no").unwrap();
+    let note_a = dir.join("a.txt");
+    let note_b = dir.join("b.txt");
+    std::fs::write(&note_a, "alpha").unwrap();
+    std::fs::write(&note_b, "beta").unwrap();
+    let save_target = save_dir.join("Export.md");
+    let app = FILE_DIALOG_APP.replace(
+        "globalThis.FOLDER",
+        &format!("{:?}", big.display().to_string()),
+    );
+    let (engine, rx) = start_with(
+        &app,
+        Environment {
+            os: nsh_engine::Os::Linux,
+            file_requests: true,
+            ..Environment::default()
+        },
+        Some(r#"{ "picker": true }"#),
+        None,
+    );
+    let control = engine.control();
+    let mut answers = vec![
+        vec![],
+        vec![empty.clone()],
+        vec![big.clone()],
+        vec![note_a.clone(), note_b.clone()],
+        vec![],
+        vec![save_target.clone()],
+    ]
+    .into_iter();
+    let mut open_requests = Vec::new();
+    let mut save_requests = 0usize;
+    let wanted = "before:ERR_ACCESS_DENIED cancelled:null empty:0 big:501:deep outside:ERR_ACCESS_DENIED files:alpha,beta saveCancel:null saved:saved-content sibling:ERR_ACCESS_DENIED RangeError TypeError";
+    let batches = until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::FileRequest { id, request },
+            } = item
+            {
+                match request.as_ref() {
+                    nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
+                        open_requests.push((dialog.kind, dialog.multiple));
+                    }
+                    nsh_core::file_dialog::FileRequest::SaveDialog(_) => {
+                        save_requests += 1;
+                    }
+                    _ => {}
+                }
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::FileRequest,
+                    EventPayload::file_answer(*id, answers.next().unwrap_or_default()),
+                );
+            }
+        }
+        shows(batch, wanted)
+    });
+    assert!(batches.iter().any(|b| shows(b, wanted)), "{batches:?}");
+    assert_eq!(
+        open_requests,
+        [
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Files, true),
+        ]
+    );
+    assert_eq!(save_requests, 2);
+    assert_eq!(
+        std::fs::read_to_string(&save_target).unwrap(),
+        "saved-content"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `FileDialog` is desktop-only: iOS, Android and the web reject every
+/// method at once without asking the platform.
+#[test]
+fn file_dialog_is_desktop_only() {
+    const APP: &str = r#"import { mount, signal, Text } from "nsh";
+import { FileDialog } from "nsh/desktop";
+const shown = signal("");
+setTimeout(async () => {
+  const results = await Promise.all([
+    FileDialog.openFile().then(() => "ok", (e) => e.code),
+    FileDialog.openFiles().then(() => "ok", (e) => e.code),
+    FileDialog.openFolder().then(() => "ok", (e) => e.code),
+    FileDialog.openFolders().then(() => "ok", (e) => e.code),
+    FileDialog.saveFile().then(() => "ok", (e) => e.code),
+  ]);
+  shown.set(results.join(" "));
+}, 0);
+mount(() => <Text>{shown()}</Text>);
+"#;
+    let wanted = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    for os in [
+        nsh_engine::Os::Ios,
+        nsh_engine::Os::Android,
+        nsh_engine::Os::Web,
+    ] {
+        let (_engine, rx) = start_in(
+            APP,
+            Environment {
+                os,
+                file_requests: os != nsh_engine::Os::Web,
+                ..Environment::default()
+            },
+        );
+        let batches = until(&rx, |batch| {
+            for item in &batch.items {
+                if let MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::FileRequest { .. },
+                } = item
+                {
+                    panic!("{os:?}: FileDialog must not send FileRequest off desktops");
+                }
+            }
+            shows(batch, wanted)
+        });
+        assert!(
+            batches.iter().any(|b| shows(b, wanted)),
+            "{os:?} {batches:?}"
+        );
+    }
+}
+
 const PASTE_LIMIT: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
@@ -3040,6 +3358,103 @@ fn menus_reach_the_platform_and_call_back() {
     )));
 }
 
+const DOCK_MENU: &str = r#"import { mount, signal, Text } from "nsh";
+import { Menu, Window } from "nsh/desktop";
+
+const chosen = signal("none");
+Menu.setDockMenu([
+  { label: "New Window", onSelect: () => chosen.set("new window") },
+  false,
+  { label: "Clear", onSelect: () => (Menu.setDockMenu(null), chosen.set("cleared")) },
+]);
+
+mount(() => <Window id="main"><Text>{chosen()}</Text></Window>);
+"#;
+
+/// `Menu.setDockMenu` reaches macOS as items with ids, whose choice calls
+/// their function; `null` removes it; the other platforms get nothing.
+#[test]
+fn dock_menu_reaches_macos_and_calls_back() {
+    use nsh_core::desktop::{DesktopCommand, MenuItem};
+
+    let (engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+    );
+    let mut menu = None;
+    until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Desktop(command),
+            } = item
+                && let DesktopCommand::SetDockMenu(Some(items)) = &**command
+            {
+                menu = Some(items.clone());
+            }
+        }
+        shows(batch, "none")
+    });
+    let menu = menu.expect("the Dock menu");
+    let ids: Vec<(String, u32)> = menu
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Action(a) => Some((a.label.clone(), a.id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+        ["New Window", "Clear"],
+        "{menu:?}"
+    );
+    assert!(ids.iter().all(|(_, id)| *id != 0));
+    let control = engine.control();
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[0].1 as f64))]),
+    );
+    assert!(
+        until(&rx, |batch| shows(batch, "new window"))
+            .iter()
+            .any(|b| shows(b, "new window"))
+    );
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(ids[1].1 as f64))]),
+    );
+    let batches = until(&rx, |batch| shows(batch, "cleared"));
+    assert!(batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(None))
+    )));
+
+    // Windows has no Dock menu: nothing is sent.
+    let (_engine, rx) = start_in(
+        DOCK_MENU,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let batches = until(&rx, |batch| shows(batch, "none"));
+    assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
+        i,
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } if matches!(**command, DesktopCommand::SetDockMenu(_))
+    )));
+}
+
 const TRAY: &str = r#"import { mount, signal, Text } from "nsh";
 import { Tray, Window } from "nsh/desktop";
 
@@ -3656,6 +4071,7 @@ fn persian_data_writes_its_own_digits() {
         locale: nsh_engine::Locale::parse("fa-IR"),
         font_scale: None,
         font_weight_offset: None,
+        ui_scale: None,
     }
     .apply(&mut environment);
     engine.control().set_environment(environment);
@@ -13735,4 +14151,216 @@ fn a_component_host_hears_the_focus_come_in_and_leave() {
         until(&rx, |b| shows(b, "log in|out")).last().unwrap(),
         "log in|out"
     ));
+}
+
+const BUTTON_STATE: &str = r##"import { mount, signal, Text } from "nsh";
+import { Button } from "nsh/base";
+
+const on = signal(false);
+
+mount(() => (
+  <Button
+    testID="bold"
+    selected={on()}
+    accessibilityState={{ pressed: on() }}
+    onPress={() => on.set(!on())}
+  >
+    <Text>{on() ? "Bold on" : "Bold off"}</Text>
+  </Button>
+));
+"##;
+
+/// A `Button`'s own `accessibilityState` (a toggle's `pressed`) stays
+/// beside its `selected` prop when either changes: binding the props'
+/// state alone dropped the app's (#5896).
+#[test]
+fn a_buttons_own_state_is_kept_beside_its_props() {
+    use nsh_core::Checked;
+    let (engine, rx) = start(BUTTON_STATE);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let state = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .rev()
+            .flat_map(|b| b.items.iter().rev())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("bold") => {
+                    Some((*id, props.accessibility.state))
+                }
+                _ => None,
+            })
+            .expect("bold")
+    };
+    let (bold, s) = state(std::slice::from_ref(&first));
+    assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
+    let press = || {
+        engine
+            .control()
+            .dispatch_event(bold, EventKind::Press, EventPayload::None)
+    };
+    press();
+    let pressed = until(&rx, |b| shows(b, "Bold on"));
+    let (_, s) = state(&pressed);
+    assert_eq!((s.selected, s.pressed), (true, Some(Checked::True)));
+    press();
+    let released = until(&rx, |b| shows(b, "Bold off"));
+    let (_, s) = state(&released);
+    assert_eq!((s.selected, s.pressed), (false, Some(Checked::False)));
+}
+
+const POPUP_PLATFORM: &str = r##"import { mount, Text, View } from "nsh";
+import { Menu, MenuItem, Popover, Select } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+const macos = { backdrop: { material: "menu", blending: "behindWindow" } } as const;
+const windows = { backdrop: { material: "blur" } } as const;
+
+function App() {
+  return (
+    <View style={{ gap: 8 }}>
+      <Popover
+        open
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View><Text>PopoverTrigger</Text></View>}
+      >
+        <Text>PopoverBody</Text>
+      </Popover>
+      <Select
+        open
+        items={[{ value: "kiwi", title: "Kiwi" }]}
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View style={{ height: 30, width: 100 }}><Text>SelectTrigger</Text></View>}
+      />
+      <Menu
+        open
+        popupMacos={macos}
+        popupWindows={windows}
+        trigger={<View><Text>MenuTrigger</Text></View>}
+      >
+        <MenuItem><Text>MenuBody</Text></MenuItem>
+      </Menu>
+      <Popover open trigger={<View><Text>PlainTrigger</Text></View>}>
+        <Text>PlainBody</Text>
+      </Popover>
+    </View>
+  );
+}
+
+mount(() => <Window id="main"><App /></Window>);
+"##;
+
+/// `popupMacos` and `popupWindows` from TSX reach the view a base popup
+/// builds, as a view's `macos={{ backdrop }}` and `windows={{ backdrop }}`
+/// do: a popover's popup, a select's list and a menu's popup; a popup
+/// without them has none.
+#[test]
+fn base_popups_take_platform_view_props_from_tsx() {
+    use nsh_core::{
+        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, NodeId, WindowsBackdrop,
+    };
+    let (_engine, rx) = start_in(
+        POPUP_PLATFORM,
+        Environment {
+            os: nsh_engine::Os::Windows,
+            ..Environment::default()
+        },
+    );
+    let wanted = ["PopoverBody", "Kiwi", "MenuBody", "PlainBody"];
+    let mut seen: Vec<MountBatch> = Vec::new();
+    let all_shown = |seen: &[MountBatch]| wanted.iter().all(|w| seen.iter().any(|b| shows(b, w)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !all_shown(&seen) && std::time::Instant::now() < deadline {
+        if let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+            seen.push(batch);
+        }
+    }
+    // A little more for the styles mounted after the texts.
+    seen.extend(until(&rx, |_| false));
+    let parents = |child: NodeId| -> Vec<NodeId> {
+        seen.iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match i {
+                MountItem::Insert {
+                    parent, child: c, ..
+                } if *c == child => Some(*parent),
+                _ => None,
+            })
+            .collect()
+    };
+    let style_of = |id: NodeId| {
+        seen.iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match i {
+                MountItem::ViewStyle { id: v, style } if *v == id => Some(style.clone()),
+                _ => None,
+            })
+            .next_back()
+    };
+    // The popup: the nearest view above the text whose style has a
+    // backdrop (the rows sit in the base's own views inside it).
+    let backdrops_above = |text: &str| {
+        let id = seen
+            .iter()
+            .find_map(|b| text_ids(b, text))
+            .unwrap_or_else(|| panic!("{text} is shown"));
+        let mut at = vec![id];
+        for _ in 0..12 {
+            let mut next = Vec::new();
+            for node in at {
+                for parent in parents(node) {
+                    if let Some(style) = style_of(parent)
+                        && (style.macos_backdrop.is_some() || style.windows_backdrop.is_some())
+                    {
+                        return (style.macos_backdrop, style.windows_backdrop);
+                    }
+                    next.push(parent);
+                }
+            }
+            at = next;
+        }
+        (None, None)
+    };
+    let mut macos = MacOsBackdrop::default();
+    macos.material = MacOsBackdropMaterial::Menu;
+    macos.blending = MacOsBackdropBlending::BehindWindow;
+    for text in ["PopoverBody", "Kiwi", "MenuBody"] {
+        assert_eq!(
+            backdrops_above(text),
+            (Some(macos), Some(WindowsBackdrop::default())),
+            "{text}'s popup takes both"
+        );
+    }
+    assert_eq!(
+        backdrops_above("PlainBody"),
+        (None, None),
+        "none given, none taken"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn signal_writes_in_effects_name_the_app_source_line() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { effect, mount, signal, Text } from "nsh";
+console.log("effect write site app starts");
+const source = signal("one");
+const copy = signal("");
+effect(() => copy.set(source()));
+mount(() => <Text>{() => copy() === "two" ? "Copied" : "Ready"}</Text>);
+setTimeout(() => source.set("two"), 0);
+"#,
+    );
+    until(&rx, |b| shows(b, "Copied"));
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "effect write site app starts",
+        "a signal was written in",
+    );
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    // The bundle's location is mapped back to the app's file and line.
+    assert!(warned[0].contains(".tsx:5:"), "{warned:?}");
 }

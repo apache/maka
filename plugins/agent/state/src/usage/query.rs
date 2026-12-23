@@ -19,7 +19,7 @@
 
 //! Accounting cuts are read on one Root DEFERRED snapshot, never current projections.
 use super::*;
-use maka_agent_facts::accounting::{Group, Selection};
+use maka_agent_facts::accounting::{Group, Selection, ToolScope};
 use maka_event_log::connection::Query;
 use rusqlite::{Connection, types::Value};
 mod activity;
@@ -42,7 +42,6 @@ impl UsageStore {
                 || cursor.completed_at < query.from
                 || cursor.completed_at > query.to
                 || cursor.request_id.is_empty()
-                || cursor.request_id.chars().any(char::is_control)
         }) {
             return Err(Error::Invalid("invalid activity cursor".into()));
         }
@@ -61,17 +60,15 @@ impl UsageStore {
         &self,
         query: UsageQuery,
         group: Group,
+        tool_scope: ToolScope,
         after: Option<UsageGroupCursor>,
     ) -> Result<UsageReport, Error> {
         validate(&query)?;
         if after.as_ref().is_some_and(|cursor| {
             query.through.is_none()
                 || cursor.group != group
+                || cursor.tool_scope != tool_scope
                 || (cursor.key.is_none() && group != Group::ByProvider)
-                || cursor
-                    .key
-                    .as_ref()
-                    .is_some_and(|key| key.chars().any(char::is_control))
         }) {
             return Err(Error::Invalid("invalid group cursor".into()));
         }
@@ -80,6 +77,7 @@ impl UsageStore {
             .query(summary::Read {
                 query,
                 group: Some(group),
+                tool_scope,
                 after,
                 domain: self.data.root_id()?,
             })
@@ -93,6 +91,7 @@ impl UsageStore {
             .query(summary::Read {
                 query,
                 group: None,
+                tool_scope: ToolScope::All,
                 after: None,
                 domain: self.data.root_id()?,
             })
@@ -239,13 +238,6 @@ fn scope(
 const CUT: &str =
     "CASE c.source WHEN 'fact' THEN ?3 WHEN 'auxiliary' THEN ?4 WHEN 'cell' THEN ?5 END";
 
-fn settled(scope: &str) -> String {
-    format!(
-        "FROM agent_usage_results r JOIN agent_usage_calls c ON c.request=r.request
-         LEFT JOIN agent_usage_json_blobs q ON q.id=c.quote_id {}",
-        settled_where(scope)
-    )
-}
 fn settled_where(scope: &str) -> String {
     format!(
         "WHERE r.completed_at>=?1 AND r.completed_at<=?2

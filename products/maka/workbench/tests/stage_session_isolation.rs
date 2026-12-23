@@ -20,11 +20,14 @@
 use std::path::Path;
 
 use nsh_core::{
-    Size,
+    EventKind, EventPayload, PayloadValue, Point, Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::{Callback, px},
 };
+
+#[path = "fixtures/pdf_bridge.rs"]
+mod pdf_bridge;
 
 #[nsh_core::element::class]
 struct StageIsolationHost;
@@ -40,6 +43,17 @@ impl StageIsolationHost {
     pub fn root_id(&self) -> String {
         "local".into()
     }
+
+    pub fn register_space_web_assets(
+        &self,
+        space_id: String,
+        _entry: String,
+        _files: nsh_core::JsonValue,
+    ) -> String {
+        space_id
+    }
+
+    pub fn unregister_space_web_assets(&self, _mount_id: String) {}
 
     pub fn refresh_directory(&self) {}
 
@@ -101,6 +115,70 @@ fn ask_about_cell(app: &mut nsh_testing::Headless) {
     app.press_key("enter").unwrap();
     app.type_text("label:Ask about these cells…", "Explain")
         .unwrap();
+}
+
+#[test]
+fn room_watch_keeps_the_live_webview_until_the_primary_space_changes() {
+    let mut app = session_app("room-split.tsx");
+    app.wait_for("text:reads:1 connections:0").unwrap();
+    app.press("role:button[Poker]").unwrap();
+    let poker = "id:room-plugin-webview-poker";
+    app.wait_for(poker).unwrap();
+    let first = app.screen().id(poker).unwrap();
+    app.press("role:button[Poker]").unwrap();
+    app.wait_for("text:reads:3 connections:1").unwrap();
+    assert_eq!(app.screen().id(poker).unwrap(), first);
+
+    app.press("role:button[Arena]").unwrap();
+    app.wait_for("id:room-plugin-webview-arena").unwrap();
+    app.press("role:button[Poker]").unwrap();
+    app.wait_for(poker).unwrap();
+    app.wait_for("text:reads:5 connections:3").unwrap();
+    let current = app.screen().id(poker).unwrap();
+    assert_ne!(current, first);
+    app.engine().control().dispatch_event(
+        first,
+        EventKind::Error,
+        EventPayload::Map(vec![("message", PayloadValue::Str("cancelled".into()))]),
+    );
+    app.engine().control().dispatch_event(
+        current,
+        EventKind::Message,
+        EventPayload::Map(vec![(
+            "data",
+            PayloadValue::Str(r#"{"__makaSpaceBridge":1,"kind":"ready"}"#.into()),
+        )]),
+    );
+    app.wait_for("text:poker5:ready").unwrap();
+    app.press("role:button[Chat only]").unwrap();
+    app.wait_for_gone(poker, std::time::Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn deploying_a_new_room_package_replaces_only_its_live_webview() {
+    let mut app = session_app("room-split.tsx");
+    app.wait_for("text:reads:1 connections:0").unwrap();
+    app.press("role:button[Poker]").unwrap();
+    let poker = "id:room-plugin-webview-poker";
+    app.wait_for(poker).unwrap();
+    let first = app.screen().id(poker).unwrap();
+    app.press("role:button[Deploy]").unwrap();
+    app.wait_for("text:reads:2 connections:2").unwrap();
+    app.wait_for(poker).unwrap();
+    let updated = app.screen().id(poker).unwrap();
+    assert_ne!(updated, first);
+
+    app.press("role:button[Deploy]").unwrap();
+    app.wait_for("text:reads:2 connections:3").unwrap();
+    app.wait_for(poker).unwrap();
+    let rebuilt = app.screen().id(poker).unwrap();
+    assert_ne!(rebuilt, updated);
+
+    app.press("role:button[Deploy]").unwrap();
+    app.press("role:button[Poker]").unwrap();
+    app.wait_for("text:reads:3 connections:3").unwrap();
+    assert_eq!(app.screen().id(poker).unwrap(), rebuilt);
 }
 
 #[test]
@@ -554,4 +632,90 @@ fn opening_another_stage_respects_the_current_workbook_question() {
         "text:handoff:scope=session-a:active=stage:Artideck:ro=none:ext=none:delivered=none",
     )
     .unwrap();
+}
+
+#[test]
+fn docx_reads_from_the_source_session_and_delivers_only_to_the_display_session() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Shared DOCX]").unwrap();
+    app.press("role:button[Shared DOCX]").unwrap();
+    app.wait_for("text:Payment terms").unwrap();
+    app.drag(
+        "text:Payment terms",
+        Point::new(px(-340.), px(0.)),
+        Default::default(),
+    )
+    .unwrap();
+    app.press("role:button[Ask about selected text in shared.docx]")
+        .unwrap();
+    app.type_text("label:Ask about this text…", "Explain")
+        .unwrap();
+    app.press("role:button[Open Default Stage]").unwrap();
+    app.wait_for("text:Discard the unsent question?").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    app.press("role:button[Add to draft]").unwrap();
+    app.wait_for("text:handoff:scope=session-b:active=file:shared.docx:ro=true:ext=none:delivered=session-b:shared.docx").unwrap();
+}
+
+#[test]
+fn pdf_reads_from_the_source_session_and_delivers_only_to_the_display_session() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Shared PDF]").unwrap();
+    app.press("role:button[Shared PDF]").unwrap();
+    pdf_bridge::ready(&mut app);
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
+    app.press("role:button[Ask about selected text in shared.pdf · Page 2]")
+        .unwrap();
+    app.type_text("label:Ask about this text…", "Explain")
+        .unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("text:handoff:scope=session-b:active=file:shared.pdf:ro=true:ext=none:delivered=session-b:shared.pdf · Page 2").unwrap();
+}
+
+#[test]
+fn pdf_asks_in_the_preview_dialog_and_keeps_the_quote_when_redocked() {
+    let mut app = stage_isolation_app();
+    app.set_viewport(Size::new(px(720.), px(900.))).unwrap();
+    app.press("role:button[Open PDF in Workbench]").unwrap();
+    pdf_bridge::ready(&mut app);
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
+    app.press("role:button[Ask about selected text in shared.pdf · Page 2]")
+        .unwrap();
+    app.type_text("label:Ask about this text…", "Keep this")
+        .unwrap();
+    for width in [1200., 720.] {
+        app.set_viewport(Size::new(px(width), px(900.))).unwrap();
+        pdf_bridge::ready(&mut app);
+        pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 3));
+        app.wait_for("text:Quoted · shared.pdf · Page 2").unwrap();
+        app.wait_for("text:Keep this").unwrap();
+    }
+    app.press("role:button[Add to draft]").unwrap();
+    app.wait_for("text:session-a:shared.pdf · Page 2").unwrap();
+}
+
+#[test]
+fn leaving_a_retained_pdf_clears_the_matching_viewer_selection() {
+    let mut app = stage_isolation_app();
+    app.set_viewport(Size::new(px(1200.), px(900.))).unwrap();
+    app.press("role:button[Open PDF in Workbench]").unwrap();
+    pdf_bridge::ready(&mut app);
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
+    pdf_bridge::post(
+        &mut app,
+        serde_json::json!({"type":"dock","docId":1,"seq":1}),
+    );
+    let ask = "role:button[Ask about selection · shared.pdf · Page 2]";
+    app.wait_for(ask).unwrap();
+    app.press("role:button[Prepare to leave]").unwrap();
+    app.wait_for("text:Ready to leave").unwrap();
+    pdf_bridge::wait_command(
+        &mut app,
+        serde_json::json!({"type":"clear_selection","docId":1,"seq":1}),
+    );
+    assert!(!app.screen().matches(ask).unwrap());
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 2, 3));
+    app.press("role:button[Ask about selected text in shared.pdf · Page 3]")
+        .unwrap();
+    app.wait_for("text:Quoted · shared.pdf · Page 3").unwrap();
 }

@@ -136,6 +136,121 @@ mount(() => <Text>{valid.join(" ")}</Text>);
     assert!(output.status.success(), "{stderr}\n{stdout}");
 }
 
+/// `computed` is a value or, for an `async` function, a resource, and each
+/// call keeps its types: `previous` and the literals of one whose type is
+/// given, the value and the load's info of an `async` one.
+#[test]
+fn check_types_computed_values_and_resources() {
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "nsh-cli-computed-typed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    let root = &dir.0;
+    fs::create_dir_all(root).unwrap();
+    fs::write(
+        root.join("nsh.json"),
+        "{\n  \"name\": \"ComputedTest\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        "{\n  \"extends\": \"./.nsh/tsconfig.json\",\n  \"include\": [\"**/*.ts\", \"**/*.tsx\"]\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("App.tsx"),
+        r#"import { computed, mount, signal, Text } from "nsh";
+import type { Accessor, InitializedResource, Resource, ResourceInfo } from "nsh";
+
+type Same<A, B> = (<X>() => X extends A ? 1 : 2) extends <X>() => X extends B ? 1 : 2 ? true : false;
+function same<_ extends true>() {}
+
+type Tab = "all" | "sent";
+type User = { name: string };
+const rest = signal<Tab[]>([]);
+async function load(_signal?: AbortSignal): Promise<User> {
+  return { name: "Ada" };
+}
+
+const literals = computed<Tab[]>(() => ["all", ...rest()]);
+same<Same<typeof literals, Accessor<Tab[]>>>();
+const kept = computed<Tab[]>((previous) => {
+  const next = rest();
+  return previous && previous.join() === next.join() ? previous : next;
+});
+same<Same<typeof kept, Accessor<Tab[]>>>();
+const counted = computed<number>((n = 0) => n + 1, { equals: (a, b) => a === b });
+same<Same<typeof counted, Accessor<number>>>();
+const annotated: Accessor<Tab[]> = computed(() => ["all", ...rest()]);
+const inferred = computed(() => rest().length);
+same<Same<typeof inferred, Accessor<number>>>();
+const typedPrevious = computed((previous: number | undefined) => (previous ?? 0) + 1);
+same<Same<typeof typedPrevious, Accessor<number>>>();
+function list<T>(items: () => T[]): Accessor<T[]> {
+  return computed<T[]>((previous) => previous ?? items());
+}
+
+const user = computed(async () => load());
+same<Same<typeof user, Resource<User>>>();
+const aborted = computed(async (info) => load(info.signal));
+same<Same<typeof aborted, Resource<User>>>();
+const initial = computed(async ({ signal }) => load(signal), { initialValue: { name: "" } });
+same<Same<typeof initial, InitializedResource<User>>>();
+const typedUser = computed<User>(async () => load());
+same<Same<typeof typedUser, Resource<User>>>();
+const typedInitial = computed<User>(async () => load(), { initialValue: { name: "" } });
+same<Same<typeof typedInitial, InitializedResource<User>>>();
+const typedInfo = computed<User>(async (info: ResourceInfo) => load(info.signal));
+same<Same<typeof typedInfo, Resource<User>>>();
+// A type a promise is assignable to as well.
+const ran = computed<void>(async () => {});
+same<Same<typeof ran, Resource<void>>>();
+const ranInfo = computed<void>(async (info: ResourceInfo) => void (await load(info.signal)));
+same<Same<typeof ranInfo, Resource<void>>>();
+const unknownLoad = computed<unknown>(async () => 1);
+same<Same<typeof unknownLoad, Resource<unknown>>>();
+const anyLoad = computed<any>(async () => 1);
+same<Same<typeof anyLoad, Resource<any>>>();
+const objectLoad = computed<object>(async () => load());
+same<Same<typeof objectLoad, Resource<object>>>();
+[ran.loading, unknownLoad.loading, anyLoad.loading, objectLoad.loading];
+const effectful = computed<void>(() => {});
+same<Same<typeof effectful, Accessor<void>>>();
+const unknownKept = computed<unknown>((previous) => previous ?? rest());
+same<Same<typeof unknownKept, Accessor<unknown>>>();
+const anyKept = computed<any>((previous) => previous?.name ?? "none");
+same<Same<typeof anyKept, Accessor<any>>>();
+const annotatedInfo: Resource<User> = computed(async (info: ResourceInfo) => load(info.signal));
+
+// @ts-expect-error not a tab
+computed<Tab[]>(() => ["none"]);
+
+mount(() => <Text>{[annotated(), list(rest)(), annotatedInfo()].join(" ")}</Text>);
+"#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
+        .args(["check"])
+        .arg(root)
+        .args(["--", "--skipLibCheck", "false"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stderr}\n{stdout}");
+}
+
 #[test]
 fn check_keeps_t_permissive_without_locales() {
     struct Directory(std::path::PathBuf);
@@ -263,4 +378,54 @@ fn check_warns_of_inconsistent_locales() {
         "{stderr}"
     );
     assert!(!stderr.contains("`zh-TW` is missing"), "{stderr}");
+}
+
+#[test]
+fn check_allows_explicit_ts_and_tsx_import_extensions() {
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "nsh-cli-ts-ext-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    let root = &dir.0;
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("nsh.json"), "{\n  \"name\": \"TsExtTest\"\n}\n").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        "{\n  \"extends\": \"./.nsh/tsconfig.json\",\n  \"include\": [\"**/*.ts\", \"**/*.tsx\"]\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("helper.ts"),
+        "export function greet(name: string): string {\n  return `Hello, ${name}`;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Badge.tsx"),
+        "import { Text } from \"nsh\";\nexport function Badge(props: { label: string }) {\n  return <Text>{props.label}</Text>;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("App.tsx"),
+        "import { mount } from \"nsh\";\nimport { greet } from \"./helper.ts\";\nimport { Badge } from \"./Badge.tsx\";\nmount(() => <Badge label={greet(\"NSH\")} />);\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
+        .args(["check"])
+        .arg(root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stderr}\n{stdout}");
 }

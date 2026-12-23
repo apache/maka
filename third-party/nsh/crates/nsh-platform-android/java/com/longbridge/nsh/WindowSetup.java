@@ -38,7 +38,9 @@ final class WindowSetup {
      * of the cutout's side, a black bar the app cannot paint. From API 30
      * on, where `safeArea()` counts the cutout (`NshView.publishEnvironment`),
      * so nothing of the app is drawn under it unasked. Android 15 does
-     * this by itself for an app that targets it.
+     * this by itself for an app that targets it (it lays the window out as
+     * `ALWAYS`, and has deprecated this mode), so there the window keeps
+     * the system's.
      */
     static int layoutInDisplayCutoutMode(int sdkInt) {
         return sdkInt >= 30
@@ -46,32 +48,35 @@ final class WindowSetup {
                 : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
     }
 
+    /**
+     * Whether the system draws the window edge to edge by itself: from
+     * Android 15 on, for an app that targets it, the window is laid out
+     * behind transparent bars. `setDecorFitsSystemWindows`,
+     * `setStatusBarColor` and `setNavigationBarColor` are deprecated there
+     * (the colours do nothing), and Google Play reports an app that reaches
+     * them, so the runtime does not ({@link LegacySystemBars#edgeToEdge}).
+     */
+    static boolean systemDrawsEdgeToEdge(int sdkInt, int targetSdk) {
+        return sdkInt >= 35 && targetSdk >= 35;
+    }
+
     /** Applies the setup to `activity`'s window. */
-    @SuppressWarnings("deprecation")
     static void apply(Activity activity) {
+        android.view.Window window = activity.getWindow();
         // The decor view first: creating it reads the window's theme again
         // and resets what was set before from it, the navigation bar's
         // contrast among them (measured on API 34: set false here, read
         // true right after, the scrim still drawn).
-        activity.getWindow().getDecorView();
-        if (Build.VERSION.SDK_INT >= 30) {
-            activity.getWindow().setDecorFitsSystemWindows(false);
-        } else {
-            activity.getWindow().getDecorView().setSystemUiVisibility(
-                    android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
-        }
-        activity.getWindow().setStatusBarColor(0);
-        activity.getWindow().setNavigationBarColor(0);
+        window.getDecorView();
+        boolean bySystem = systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, activity.getApplicationInfo().targetSdkVersion);
+        if (!bySystem) LegacySystemBars.edgeToEdge(window);
         if (hasNavigationBarContrast(Build.VERSION.SDK_INT)) {
-            activity.getWindow().setNavigationBarContrastEnforced(
-                    navigationBarContrastEnforced(Build.VERSION.SDK_INT));
+            window.setNavigationBarContrastEnforced(navigationBarContrastEnforced(Build.VERSION.SDK_INT));
         }
-        if (Build.VERSION.SDK_INT >= 30) {
-            android.view.WindowManager.LayoutParams attributes = activity.getWindow().getAttributes();
+        if (!bySystem && Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowManager.LayoutParams attributes = window.getAttributes();
             attributes.layoutInDisplayCutoutMode = layoutInDisplayCutoutMode(Build.VERSION.SDK_INT);
-            activity.getWindow().setAttributes(attributes);
+            window.setAttributes(attributes);
         }
     }
 }

@@ -33,17 +33,8 @@ export function codeBlockReader({ code, language }: CodeBlock) {
   };
 }
 
-export async function writeCode(
-  code: string,
-  write: typeof Clipboard.writeText,
-  impact: (style: 'light') => void,
-): Promise<'Copied' | 'Copy failed'> {
-  try {
-    if ((await write(code)) === 'failed') return 'Copy failed';
-  } catch (cause) {
-    console.warn('Could not copy code block', cause);
-    return 'Copy failed';
-  }
-  impact('light');
-  return 'Copied';
+export function copyFeedback(result: Awaited<ReturnType<typeof Clipboard.writeText>>) {
+  return result === 'failed'
+    ? ({ message: 'Copy failed', impact: null } as const)
+    : ({ message: 'Copied', impact: 'light' } as const);
 }

@@ -1,6 +1,6 @@
 // A held clock (`clock.pause()`): what takes time stands until the test moves
 // the clock, and goes on from where it stood once the test lets go. Headless,
-// and on Windows, whose animations are timed by the held clock.
+// and on Windows, Linux and macOS, whose animations are timed by the held clock.
 import { expect, open, test } from "nsh/test";
 
 type App = Awaited<ReturnType<typeof open>>;

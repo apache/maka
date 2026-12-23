@@ -27,6 +27,7 @@ use maka_event_log::{
     root::{ROOT_MARKER, RootNamespaces, RootOwner},
     root_store::RootStore,
 };
+use maka_host_runtime::application::host::remote_access::PathSource;
 use maka_host_runtime::{
     application::{
         host::{
@@ -96,6 +97,10 @@ pub(super) async fn open_host(sandbox: &fixture::Sandbox) -> Arc<Host> {
             .await
             .unwrap(),
     );
+    open_stored_host(store).await
+}
+
+pub(super) async fn open_stored_host(store: Arc<RootStore>) -> Arc<Host> {
     let package = |id: &str, host: Value| {
         Package::new(BTreeMap::from([(
             "maka.extension.json".into(),
@@ -244,7 +249,7 @@ async fn host_access_invite_redeems_over_the_running_hosts_advertised_relay() {
             ..route.clone()
         };
         assert!(
-            host.set_native_relays(vec![invalid])
+            host.set_native_relays(PathSource::ManualPublic, vec![invalid])
                 .unwrap_err()
                 .contains("requires https://")
         );
@@ -255,7 +260,8 @@ async fn host_access_invite_redeems_over_the_running_hosts_advertised_relay() {
             .await
             .unwrap();
         endpoint.online().await;
-        host.set_native_relays(vec![route]).unwrap();
+        host.set_native_relays(PathSource::ManualPublic, vec![route])
+            .unwrap();
 
         let now = u64::try_from(
             SystemTime::now()
@@ -464,4 +470,206 @@ async fn host_access_keeps_bearer_prepare_and_revoke_and_requires_one_revoke_tar
     stop.cancel();
     server.await.unwrap().unwrap();
     registration.remove().unwrap();
+}
+
+#[tokio::test]
+async fn host_relay_persists_offline_activates_on_start_and_clears_live() {
+    timeout(Duration::from_secs(60), async {
+        let sandbox = fixture::Sandbox::new().await.unwrap();
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            0,
+        ))));
+        let relay = Server::spawn(config).await.unwrap();
+        let relay_url = format!("http://{}", relay.http_addr().unwrap());
+        let expected_url = format!("{relay_url}/");
+        let executable = crate::maka_executable();
+        let cli = |args: &[&str]| {
+            let mut cmd = fixture::command_for(&executable, &sandbox.home, &sandbox.workspace);
+            cmd.args(args)
+                .args(["--timeout-ms", "15000", "--root"])
+                .arg(&sandbox.root);
+            cmd
+        };
+
+        // Configure persistent Public Relay while Host is stopped.
+        let set_out = json_output(
+            cli(&["host", "relay", "set", &relay_url, "--relay-only"])
+                .output()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(set_out["enabled"], true);
+        assert_eq!(set_out["relayOnly"], true);
+        assert_eq!(set_out["hostRunning"], false);
+        assert_eq!(set_out["appliedLive"], false);
+        assert_eq!(set_out["relays"][0]["endpoint"]["url"], expected_url);
+
+        let show_offline = json_output(
+            cli(&["host", "relay", "show", "--json"])
+                .output()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(show_offline["enabled"], true);
+        assert_eq!(show_offline["hostRunning"], false);
+        assert_eq!(show_offline["relays"][0]["endpoint"]["url"], expected_url);
+
+        // Start Host without --relay CLI flags (matching supervised ServiceRun startup).
+        let host_cmd = fixture::command_for(&executable, &sandbox.home, &sandbox.workspace);
+        let mut host = crate::host_support::Host::spawn_command(host_cmd, &sandbox.root).unwrap();
+        let (mut local, _socket) = host.ready().await.unwrap();
+
+        // Persisted host_remote_transport must auto-connect on startup.
+        let last_status = loop {
+            let status = json_output(cli(&["host", "relay", "show"]).output().await.unwrap());
+            if status["hostRunning"] == true
+                && status["status"] == "connected"
+                && status["connectedRelays"].as_array().is_some_and(|relays| {
+                    relays
+                        .iter()
+                        .any(|r| r.as_str() == Some(expected_url.as_str()))
+                })
+            {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(last_status["enabled"], true);
+
+        // Personal pairing invite succeeds through the auto-connected persisted relay.
+        let invite = json_output(cli(&["host", "access", "invite"]).output().await.unwrap());
+        assert!(
+            invite["uri"]
+                .as_str()
+                .unwrap()
+                .starts_with("maka://pair/v1?")
+        );
+        assert_eq!(invite["relays"][0]["url"], expected_url);
+
+        // Clearing while running hot-disables Public Relay.
+        let cleared = json_output(cli(&["host", "relay", "clear"]).output().await.unwrap());
+        assert_eq!(cleared["enabled"], false);
+        assert_eq!(cleared["hostRunning"], true);
+        assert_eq!(cleared["appliedLive"], true);
+        assert_eq!(cleared["relays"], json!([]));
+
+        // Inviting without an active relay now fails with actionable CLI guidance.
+        let rejected = cli(&["host", "access", "invite"]).output().await.unwrap();
+        assert!(!rejected.status.success());
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            diagnostic.contains("no active native relay routes"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("maka host relay set"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("maka host join --invite-link"),
+            "{diagnostic}"
+        );
+
+        host.quit(&mut local).await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("host relay persistence and live clear test timed out");
+}
+
+#[tokio::test]
+async fn host_leave_without_membership_keeps_public_relay_rejects_bad_ca_and_cleans_corrupt_file() {
+    timeout(Duration::from_secs(60), async {
+        let sandbox = fixture::Sandbox::new().await.unwrap();
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            0,
+        ))));
+        let relay = Server::spawn(config).await.unwrap();
+        let relay_url = format!("http://{}", relay.http_addr().unwrap());
+        let expected_url = format!("{relay_url}/");
+        let executable = crate::maka_executable();
+        let cli = |args: &[&str]| {
+            let mut cmd = fixture::command_for(&executable, &sandbox.home, &sandbox.workspace);
+            cmd.args(args)
+                .args(["--timeout-ms", "15000", "--root"])
+                .arg(&sandbox.root);
+            cmd
+        };
+
+        let _ = json_output(
+            cli(&["host", "relay", "set", &relay_url, "--relay-only"])
+                .output()
+                .await
+                .unwrap(),
+        );
+
+        // Invalid --ca-der must be rejected before overwriting the saved valid relay config.
+        let bad_ca = sandbox.directory.path().join("bad-ca.der");
+        std::fs::write(&bad_ca, b"not-a-valid-der-certificate").unwrap();
+        let mut bad_set = cli(&["host", "relay", "set", "https://relay.example.com"]);
+        bad_set.arg("--ca-der").arg(&bad_ca);
+        let bad_out = bad_set.output().await.unwrap();
+        assert!(!bad_out.status.success());
+        let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+        assert!(
+            bad_err.contains("invalid relay CA certificate"),
+            "{bad_err}"
+        );
+        let still_saved = json_output(cli(&["host", "relay", "show"]).output().await.unwrap());
+        assert_eq!(still_saved["relays"][0]["endpoint"]["url"], expected_url);
+
+        // Place a marker at shared-config.json to verify no-membership leave never deletes it.
+        let shared_cfg = sandbox.root.join(maka_skills::SHARED_CONFIG_STATE);
+        std::fs::write(&shared_cfg, br#"{"marker":true}"#).unwrap();
+
+        let host_cmd = fixture::command_for(&executable, &sandbox.home, &sandbox.workspace);
+        let mut host = crate::host_support::Host::spawn_command(host_cmd, &sandbox.root).unwrap();
+        let (mut local, _socket) = host.ready().await.unwrap();
+
+        loop {
+            let status = json_output(cli(&["host", "relay", "show"]).output().await.unwrap());
+            if status["hostRunning"] == true && status["status"] == "connected" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Running host leave with only Public Relay (no server membership) must be a no-op.
+        let left = json_output(cli(&["host", "leave"]).output().await.unwrap());
+        assert_eq!(left["left"], false);
+        assert_eq!(left["live"], true);
+        assert!(left.get("serverUrl").is_none());
+        assert!(
+            shared_cfg.exists(),
+            "shared-config.json must not be deleted when not joined"
+        );
+
+        // Public Relay must remain connected and ready to issue invites immediately.
+        let status_after = json_output(cli(&["host", "relay", "show"]).output().await.unwrap());
+        assert_eq!(status_after["status"], "connected");
+        let invite = json_output(cli(&["host", "access", "invite"]).output().await.unwrap());
+        assert!(
+            invite["uri"]
+                .as_str()
+                .unwrap()
+                .starts_with("maka://pair/v1?")
+        );
+
+        host.quit(&mut local).await.unwrap();
+
+        // Offline leave must clean up a corrupted maka-server.json cleanly.
+        let membership_file = sandbox.root.join("maka-server.json");
+        std::fs::write(&membership_file, b"{corrupt json").unwrap();
+        let cleaned = json_output(cli(&["host", "leave"]).output().await.unwrap());
+        assert_eq!(cleaned["left"], true);
+        assert_eq!(cleaned["live"], false);
+        assert!(cleaned.get("serverUrl").is_none());
+        assert!(!membership_file.exists());
+        assert!(!shared_cfg.exists());
+
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("host leave no-op and corrupt membership cleanup test timed out");
 }

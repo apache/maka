@@ -45,6 +45,7 @@ pub fn ios_bundle() -> Bundle {
     caps.status_bar = true;
     caps.notifications = true;
     caps.application = true;
+    caps.webview = Some(Vec::new());
     let mut open_url = nsh_core::access::OpenUrlGrant::default();
     open_url.schemes.push("https".into());
     caps.open_url = Some(open_url);
@@ -85,11 +86,29 @@ pub fn engine_config_with_bridge(
     shell_config(host, runtime, Some(bridge))
 }
 
+pub fn register_space_web_scheme() {
+    if let Ok(scheme) = nsh_core::web_resource::WebUrlScheme::new(
+        maka_plugin_core::space_web::SPACE_WEB_SCHEME,
+        |request| match maka_plugin_core::space_web::global_space_web_assets()
+            .resolve_url(request.url())
+        {
+            Ok(asset) => request.respond(nsh_core::web_resource::WebResource::new(
+                asset.mime_type,
+                asset.bytes,
+            )),
+            Err(_) => request.fail(),
+        },
+    ) {
+        nsh_core::web_resource::register_global_url_scheme(scheme);
+    }
+}
+
 fn shell_config(
     host: HostChannel,
     runtime: tokio::runtime::Handle,
     bridge: Option<&bridge::HostBridge>,
 ) -> EngineConfig {
+    register_space_web_scheme();
     EngineConfig {
         header_heights: nsh_core::NO_NATIVE_HEADER,
         limits: Limits::standalone(),

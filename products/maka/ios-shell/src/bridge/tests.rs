@@ -26,6 +26,14 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use uuid::Uuid;
 
+#[test]
+fn not_executed_is_a_terminal_rejection() {
+    assert!(matches!(
+        MutationFailure::from(RemoteClientError::MutationNotExecuted),
+        MutationFailure::Rejected(_)
+    ));
+}
+
 fn message(error: MutationFailure) -> String {
     match error {
         MutationFailure::NotSubmitted(detail)
@@ -137,6 +145,30 @@ fn roster(bridge: &Bridge, root: &str, peer: &str, online: bool) -> Value {
             "joinedAtMs": 1, "revision": 1}],
         "revokedPeers": [], "revokedHosts": []
     })
+}
+
+#[tokio::test]
+async fn room_invite_is_delivered_once_at_launch_without_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let uri = "maka://room-invite/v1?payload=test";
+    host.queue_launch_uri(uri.into());
+    let initial = host
+        .bridge
+        .dispatch("ios.bootstrap", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(initial["pendingUri"], uri);
+    assert_eq!(initial["hosts"], json!([]));
+    let next = host
+        .bridge
+        .dispatch("ios.bootstrap", json!({}))
+        .await
+        .unwrap();
+    assert!(next.get("pendingUri").is_none());
+    host.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1850,4 +1882,184 @@ fn background_refresh_rotates_through_large_fleets() {
     assert_eq!(second.len(), 12);
     let visited: BTreeSet<_> = first.into_iter().chain(second).map(|b| b.root).collect();
     assert_eq!(visited.len(), 17);
+}
+
+#[tokio::test]
+async fn ios_enroll_server_accepts_private_relay_profile_upgrades_grant_and_clears_on_revoke() {
+    use maka_remote_pairing::{RelayEndpoint, RelayGrantScope, RelaySecret};
+    use maka_remote_transport::{
+        Relay, ServerProfile,
+        maka_server::{InviteRequest, InviteRole, MakaServer, MakaServerConfig, ServerUpdates},
+        server::{RelayServer, RelayTls},
+    };
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let root_secret = "ios-private-relay-root-secret-never-leaked";
+        let secret = RelaySecret::new(root_secret).unwrap();
+        let tls = RelayTls::self_signed(vec!["localhost".into()]).unwrap();
+        let relay = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls),
+            Some(root_secret),
+        )
+        .await
+        .unwrap();
+        let route = RelayEndpoint {
+            url: format!("https://localhost:{}/", relay.https_addr().unwrap().port()),
+            quic_port: None,
+            cert_sha256: relay.cert_sha256().map(hex::encode),
+        };
+        let configured = Relay::new(&route, None, Some(root_secret.into())).unwrap();
+        let loopback = "127.0.0.1:0".parse().unwrap();
+        let server_tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let (server, ready) = MakaServer::bind_with_control_relays(
+            MakaServerConfig {
+                state_dir: dir.path().join("server"),
+                relay_http: None,
+                relay_https: Some(loopback),
+                quic: Some(loopback),
+                api_http: Some(loopback),
+                api_https: None,
+                advertise_host: None,
+                extra_advertise_hosts: Vec::new(),
+                credentials: Some(server_tls),
+                publish_pin: true,
+                relay_auth_token: None,
+                admin_token: None,
+                notify_webhook: None,
+                limits: Default::default(),
+                web_origins: Vec::new(),
+                web_limits: Default::default(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                updates: ServerUpdates::Development,
+                web_ui: None,
+                allow_insecure_http: false,
+            },
+            &[configured],
+        )
+        .await
+        .unwrap();
+
+        let invite = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Device,
+                label: Some("iPhone".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let profile = invite.profile.expect("private relay profile");
+        let http_url = format!("http://{}/", ready.api_http_addr.unwrap());
+
+        let support_dir = dir.path().join("ios-support");
+        let attached =
+            HostBridge::attach(HostChannel::new(), support_dir.clone(), Handle::current())
+                .await
+                .unwrap();
+        let ios_identity = crate::identity::load(&support_dir).unwrap();
+
+        // Payload matches parseServerInviteLink output from ScanScreen / deep link / ServerEnrollmentForm.
+        let enrolled = attached
+            .bridge
+            .dispatch(
+                "ios.enrollServer",
+                json!({
+                    "serverUrl": profile.locator().unwrap(),
+                    "serverUrls": [http_url],
+                    "inviteToken": invite.token,
+                    "deviceName": "iPhone 18 Pro",
+                }),
+            )
+            .await
+            .unwrap();
+        let generation = enrolled["server"]["generation"].as_u64().unwrap();
+
+        let saved_text = std::fs::read_to_string(support_dir.join("maka-server.json")).unwrap();
+        assert!(!saved_text.contains(root_secret));
+        let saved_json: Value = serde_json::from_str(&saved_text).unwrap();
+        let saved_profile: ServerProfile =
+            serde_json::from_value(saved_json["serverProfile"].clone()).unwrap();
+        let fleet_grant = &saved_profile.relay_grants[&route.url];
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let verified = secret
+            .verify_grant(fleet_grant, &ios_identity.public_key(), now_secs)
+            .expect("iOS Fleet grant must verify against iOS DeviceIdentity");
+        assert_eq!(verified.scope, RelayGrantScope::Fleet);
+        assert_eq!(verified.sub, Some(ios_identity.public_key()));
+
+        let synced = attached
+            .bridge
+            .dispatch("ios.refreshServer", json!({ "generation": generation }))
+            .await
+            .unwrap();
+        assert_eq!(synced["server"]["sync"], "ready");
+
+        // Cold restart iOS HostBridge and verify load_with_identity works over the private relay.
+        attached.close().await.unwrap();
+        let restarted =
+            HostBridge::attach(HostChannel::new(), support_dir.clone(), Handle::current())
+                .await
+                .unwrap();
+        let snap = restarted
+            .bridge
+            .dispatch("ios.bootstrap", json!({}))
+            .await
+            .unwrap();
+        let gen2 = snap["server"]["generation"].as_u64().unwrap();
+        let synced2 = restarted
+            .bridge
+            .dispatch("ios.refreshServer", json!({ "generation": gen2 }))
+            .await
+            .unwrap();
+        assert_eq!(synced2["server"]["sync"], "ready");
+
+        // Revoke iOS device and confirm deny_server clears persisted relayGrants on disk.
+        let admin_client = maka_remote_transport::maka_server::MakaServerClient::new(
+            &format!("http://{}/", ready.api_http_addr.unwrap()),
+            maka_remote_transport::TlsTrust::System,
+        )
+        .unwrap();
+        assert!(
+            admin_client
+                .revoke(
+                    ready.admin_token.as_deref().unwrap(),
+                    ios_identity.public_key().to_string().try_into().unwrap(),
+                )
+                .await
+                .unwrap()
+                .revoked
+        );
+        let denied = restarted
+            .bridge
+            .dispatch("ios.refreshServer", json!({ "generation": gen2 }))
+            .await
+            .unwrap();
+        assert_eq!(denied["server"]["sync"], "accessDenied");
+
+        let cleared_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(support_dir.join("maka-server.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cleared_json["serverProfile"]
+                .get("relayGrants")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
+            "revocation must clear persisted relayGrants: {cleared_json}"
+        );
+
+        restarted.close().await.unwrap();
+        server.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("iOS private relay enrollServer test timed out");
 }

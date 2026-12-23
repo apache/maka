@@ -1,8 +1,8 @@
 ---
 title: 动画
 description: 动效（现成的入场、退场、吸引注意和循环动效，或你自己的关键帧），样式过渡与关键帧动画，动画值的 timing、spring、decay 和关键帧，插值，组合动画，缓动，布局动画，以及哪些部分运行在 UI 线程上，用 TSX 和 Rust 编写。
-order: 43
-group: ui
+order: 60
+group: interaction
 demo: guide-animation
 ---
 
@@ -840,7 +840,7 @@ let remove = move || {
 
 | TSX | Rust | 说明 |
 |---|---|---|
-| `configureNext(config, onEnd?)` | `animate_layout(config)` | 为下一次提交的变化添加动画；在 TSX 中，完成后调用 `onEnd`。 |
+| `configureNext(config, onEnd?)` | `animate_layout(config)` | 为下一次提交的变化添加动画；在 TSX 中，Web 在该批次的布局动画全部结束或取消后调用 `onEnd`；原生平台按所配置阶段中最晚的结束时间（延迟加持续时间）调用。 |
 | `create(duration, type?, property?)` | `LayoutAnimation::all(LayoutTransition::new(curve, ms))` | 三个阶段使用同一曲线的配置。 |
 | `Presets.easeInEaseOut`、`Presets.linear`、`Presets.spring` | `LayoutAnimation::EASE_IN_EASE_OUT`、`LINEAR`、`SPRING` | 现成的配置。 |
 | `easeInEaseOut(onEnd?)`、`linear(onEnd?)`、`spring(onEnd?)` | 用预设调用 `animate_layout` | 使用预设调用 `configureNext`。 |
@@ -920,7 +920,7 @@ use nsh_core::element::{LayoutTransition, Spring};
 region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).damping_ratio(0.6)));
 ```
 
-`configureNext` 的 `onEnd` 在配置的 `duration` 之后调用；有逻辑要等弹簧停下时，把 `duration` 设为弹簧的停稳时间。
+使用物理弹簧时，`configureNext` 会自动将弹簧的停稳时间计入 `onEnd` 的调用时机。
 
 ## 共享元素
 
@@ -948,11 +948,11 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
-移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
+移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。同一次更新里开始的两段移动互相交叉时（例如一张照片缩回所在的行，同时另一张展开），结束时更大的那个画在前面；从另一个视图里面出发、单独移动的那个，画在那个视图前面。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
 
 只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。同一个 `Dialog` 或浮层内的视图可以配对，但不能跨越它们配对：核心不知道平台把它放在哪里，所以 `Dialog` 中的视图不会与外部的视图配对。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
 
-两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：新视图淡入，圆角从旧视图的半径过渡到自己的半径；旧视图一边淡出，一边把边框移到新视图的位置和尺寸（内部内容保持原有布局）。旧视图从第一帧起就显示在原来的位置，位于周围视图之上；即使它随父视图一起被移除也是如此，因此两端中总有一端可见。
+两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：旧视图一边淡出，一边把边框移到新视图的位置和尺寸（内部内容按下文的 `sharedResize` 跟随）；新视图的圆角从旧视图的半径过渡到自己的半径。两端都以不透明背景填满自身边界、没有 transform、filter、关键帧动画等效果，并且页面内有一个视图同时包含两端、两者与它之间没有会裁剪它们的视图（滚动视图、列表单元格、着色器效果，或用 `overflow: hidden`、裁剪路径、遮罩裁剪内容的视图）时，新视图一开始就完整显示在旧视图下方，交叉淡化全程保持实色，背后的内容不会透出来。否则新视图随旧视图淡出而淡入，例如两端位于同一列表的不同单元格中、某个视图只裁剪其中一端、同时包含两端的最近视图就是页面或窗口本身，或同一次更新中画在前面的（规则同上）`sharedBounds` 移动经过其中一端所在的视图时。旧视图从第一帧起就显示在原来的位置，位于周围视图之上；即使它随父视图一起被移除也是如此，因此两端中总有一端可见。
 
 ```tsx tabs
 <View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
@@ -961,13 +961,84 @@ view()
 ```
 
 ```rust tabs
-view().shared_bounds(Some(format!("card-{id}").into()))
+// 在网格中
+when(move || open.get() != Some(id), move || {
+    view()
+        .shared_bounds(Some(format!("card-{id}").into()))
+        .rounded(px(18.0))
+        .on_press(move |_: &()| open.set(Some(id)))
+})
+// 详情视图，替换卡片渲染
+when(move || open.get() == Some(id), move || {
+    view().shared_bounds(Some(format!("card-{id}").into())).flex_1().rounded(px(6.0))
+})
 ```
 
-配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。
+在 Rust 中，两端可以像上面这样各写一个 `when`，也可以写在同一个 `when(..).otherwise(..)` 的两个分支里：条件切换时，带 `sharedBounds` 或 `sharedElement` key 的视图（无论在哪个分支）不会被就地改成别的视图，也不会占用别的视图的位置，而是新建，两端作为共享元素移动，与 TSX 的分支一致。没有共享元素 key 的视图只有在另一个分支的相同位置（按没有共享元素 key 的视图的顺序）有同类视图时才就地修改，从而保留它的状态（滚动位置、正在输入的文本）；否则同样新建。带共享元素 key 的视图在任意层级都会新建，包括嵌在两个分支都保留的、没有共享元素 key 的视图里，因此它自身的状态（滚动位置、正在输入的文本）不会保留。以上规则在有视图带着共享元素 key 显示、或有带共享元素 key 的视图在 `when` 切换时离开的情况下成立；两者都没有时，新的带共享元素 key 的视图没有可以移动的起点，按没有共享元素 key 的视图匹配。`catch_error` 从视图切换到 fallback、或重置后切换回视图时，遵循同样的规则：视图和 fallback 中带共享元素 key 的视图作为共享元素移动；视图正在显示时重置、在同一侧重新生成视图，则不算切换：视图像 `dynamic` 的运行一样按同类就地修改，带共享元素 key 的视图也不会因此新建。`dynamic` 的多次运行会就地修改所有同类视图，无论是否带共享元素 key，因此它的视图不会在两次运行之间作为共享元素移动。
+
+普通的 `sharedElement` 也会过渡圆角：从它来自的那个视图的圆角，过渡到自己的圆角。
+
+`sharedResize` 决定移动中视图的内容怎样跟随边框，可用于 `sharedElement`、`sharedBounds` 视图，以及 `animation="shared"` 的 `NavPage` 里的视图：
+
+- `"layout"`（默认）：内容在两端各布局一次，其中每个视图都随边框、按同一条曲线，从它在一端的位置移动到在另一端的位置。铺满视图的照片在每一步都按自己的 `objectFit` 铺满，角落里的标签始终待在角落。文字保持它在目标一端的尺寸，移动中不会重新换行，从另一端布局给它的位置滑过去，按 `textAlign` 对齐的那条边定位。其中的 `ScrollView` 作为一个整体移动，它滚动的内容保持原有布局。某一端放不下的内容（比最小尺寸还小）按视图的 `overflow` 显示。
+- `"clip"`：内容保持目标一端的布局，裁剪在移动中的边框内，不论视图的 `overflow` 是什么。移动结束后恢复视图自己的 `overflow`。
+- `"scale"`：内容保持那个布局，随边框缩放，宽度铺满、垂直居中，缩略图会作为一张完整的画面放大成大图。视图自己的背景、边框和圆角不缩放，跟着边框一起移动。
+
+```tsx tabs
+<View sharedElement={`photo-${id}`} sharedResize="scale" style={{ borderRadius: 12 }}>
+  <Image source={photo} style={{ width: "100%", aspectRatio: 4 / 3 }} />
+  <Text>{caption}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::SharedResize;
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_resize(SharedResize::Scale)
+```
+
+对 `sharedBounds`，两端各自按自己的 `sharedResize`：用 `"layout"` 时，旧内容一边淡出一边移动到它按新尺寸的布局，新内容从它按旧尺寸的布局移动过来。`sharedBounds` 视图里的 `sharedElement`（卡片里的照片，卡片展开成详情）单独移动，从它的配对视图在卡片起点时所在的位置出发：照片整体飞过去，周围的文字交叉淡化。
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} style={{ borderRadius: 18, overflow: "hidden" }}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ flex: 1, objectFit: "cover" }} />
+  <Text>{title}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::ResizeMode;
+
+view()
+    .shared_bounds(Some(format!("card-{id}").into()))
+    .rounded(px(18.0))
+    .overflow_hidden()
+    .child(
+        view()
+            .shared_element(Some(format!("photo-{id}").into()))
+            .flex_1()
+            .child(image(photo).size_full().object_fit(ResizeMode::Cover)),
+    )
+    .child(text(title))
+```
+
+键在自己的作用域内唯一。同一个条目同时显示在两处时（例如同一张照片既在“最近”一行，又在“收藏”一行），给每组设一个 `sharedScope`（`.shared_scope(..)`）：只有键和作用域都相同的视图才会配对。视图的作用域是它自身或外层视图上最近的那个 `sharedScope`；最近的优先，作用域之间不会拼接。没有作用域的视图按上面的规则配对。设置或修改作用域不会让任何视图移动。
+
+```tsx tabs
+<View sharedScope="recent">{recent.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+<View sharedScope="favorites">{favorites.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+```
+
+```rust tabs
+view().shared_scope(Some("favorites".into())).children(/* 收藏的缩略图 */)
+```
+
+配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对，除非页面设了 `animation="shared"`：这时它的视图从下层的视图展开，返回时再缩回去（见 [NavStack](../elements/nav-stack.md#共享元素转场)）。在 Android 10 及以上，用户用返回键或工具栏的返回箭头弹出页面时，它们同样缩回；预测性返回手势（Android 14 及以上）进行中，它们跟随手指移动，用户松手后随页面自身的转场落地。在 iOS 上，它们也随侧滑返回和返回按钮缩回：跟随手指移动，用户松手后随 UIKit 自带的转场落地。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。两者都在页面的作用域里找这个视图：给推入的页面设上它所来自那一组的 `sharedScope`。
 
 ```tsx
-<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+<NavPage title="Photo" sharedScope={from} ios={{ zoomTransition: `photo-${id}` }}>
   <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
 </NavPage>
 ```
@@ -1009,7 +1080,7 @@ opacity.timing_with(1.0, Timing::new(600.0, Easing::Linear).frame_rate(30.0));
 glow.keyframes([Keyframe::new(0.4), Keyframe::new(1.0), Keyframe::new(0.4)], KeyframeTiming::new(1600.0).infinite().frame_rate(24.0));
 ```
 
-屏幕以其上所有内容所需的最高帧率运行：没有 `frameRate` 的动画、过渡、滚动、手势或 `requestAnimationFrame` 循环运行时，屏幕回到最高帧率；组合动画以其步骤中最高的帧率运行。动画的时间与帧率无关：它在全帧率下结束的时刻结束。macOS 和 iOS 会按这些声明降低屏幕帧率，Android 会跳过中间动画帧使视图仅按请求的帧率重绘；其他平台以屏幕的帧率运行所有动画。
+屏幕以其上所有内容所需的最高帧率运行：没有 `frameRate` 的动画、过渡、滚动、手势或 `requestAnimationFrame` 循环运行时，屏幕回到最高帧率；组合动画以其步骤中最高的帧率运行。动画的时间与帧率无关：它在全帧率下结束的时刻结束。macOS 和 iOS 会按这些声明降低屏幕帧率。Android 和 Windows 会跳过中间动画帧，使视图仅按请求的帧率重绘。其他平台以屏幕的帧率运行所有动画。
 
 ## 减少动态效果
 

@@ -868,12 +868,18 @@ fn is_response(row: &Value, id: u64) -> bool {
 fn usage(result: &Value) -> Option<TurnUsage> {
     let usage = result["usage"].as_object()?;
     let counter = |key| usage.get(key).and_then(Value::as_u64);
+    let cache_read_tokens = counter("cachedReadTokens");
+    let cache_write_tokens = counter("cachedWriteTokens");
     Some(TurnUsage {
         tokens: ModelUsage {
-            input_tokens: counter("inputTokens"),
+            input_tokens: counter("inputTokens").map(|uncached| {
+                uncached
+                    .saturating_add(cache_read_tokens.unwrap_or(0))
+                    .saturating_add(cache_write_tokens.unwrap_or(0))
+            }),
             output_tokens: counter("outputTokens"),
-            cache_read_tokens: counter("cachedReadTokens"),
-            cache_write_tokens: counter("cachedWriteTokens"),
+            cache_read_tokens,
+            cache_write_tokens,
             reasoning_tokens: counter("thoughtTokens"),
         },
         total_tokens: counter("totalTokens"),
@@ -991,6 +997,17 @@ pub(super) async fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_usage_includes_cache_in_input_once() {
+        let report = usage(&json!({"usage": {
+            "inputTokens": 10, "cachedReadTokens": 50, "cachedWriteTokens": 20,
+            "outputTokens": 30, "thoughtTokens": 12
+        }}))
+        .unwrap();
+        assert_eq!(report.tokens.input_tokens, Some(80));
+        assert_eq!(report.tokens.total_tokens(), 110);
+    }
 
     #[tokio::test]
     async fn captionless_video_and_image_reach_agy_prompt_as_bytes_or_path() {

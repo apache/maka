@@ -113,7 +113,7 @@ export function MarkdownImageView(props: {
   const width = () => dimensions()?.width;
   const aspectRatio = () => {
     const size = dimensions();
-    return size ? size.width / size.height : undefined;
+    return size && size.width > 0 && size.height > 0 ? size.width / size.height : undefined;
   };
   const activate = (selected: { sessionId: string; target: string }) => {
     if (!owns() || selected.sessionId !== sessionId || selected.target !== target) return;
@@ -188,7 +188,12 @@ export function MarkdownImageView(props: {
           })}
           disabled={!error() && !dimensions()}
           onPress={inputAction(activate, { sessionId, target })}
-          style={{ padding: 0, alignItems: 'flex-start', backgroundColor: 'transparent' }}
+          style={{
+            padding: 0,
+            maxWidth: '100%',
+            alignItems: 'flex-start',
+            backgroundColor: 'transparent',
+          }}
           focusStyle={quietFocusStyle()}
         >
           {content()}

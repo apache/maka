@@ -26,7 +26,29 @@ mod facts;
 pub mod image_generation;
 mod metadata;
 mod usage;
+pub use facts::AudioTranscriptionProtocol;
 pub use metadata::{model_metadata, model_request};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DictationProviderInfo {
+    pub protocol: AudioTranscriptionProtocol,
+    pub default_model: Option<&'static str>,
+    pub api_key_required: bool,
+}
+
+/// Returns explicit audio transcription capability facts compiled into the provider catalog.
+pub fn dictation_provider_info(provider_name: &str) -> Option<DictationProviderInfo> {
+    let provider = facts::provider_facts(provider_name).ok()?;
+    if provider.retired || provider.auth_kind == facts::AuthKind::OauthToken {
+        return None;
+    }
+    let audio = provider.audio_transcription.as_ref()?;
+    Some(DictationProviderInfo {
+        protocol: audio.protocol,
+        default_model: audio.default_model.as_deref(),
+        api_key_required: provider.auth_kind == facts::AuthKind::ApiKey,
+    })
+}
 
 /// Compiled native provider policy. Persisted identities cannot name arbitrary
 /// code or change the provider scope accepted by a native application.
@@ -44,5 +66,95 @@ pub fn definition(
             .definition()
             .map_err(|e| e.to_string()),
         _ => Err("provider is unavailable".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_audio_transcription_facts_cover_only_verified_providers() {
+        let catalog = facts::all().expect("compiled provider facts");
+        let eligible: Vec<&str> = catalog
+            .keys()
+            .filter_map(|id| dictation_provider_info(id).map(|_| id.as_str()))
+            .collect();
+        assert_eq!(
+            eligible,
+            vec![
+                "deepinfra",
+                "deepseek",
+                "groq",
+                "localai",
+                "mistral",
+                "openai",
+                "openai-compatible",
+                "siliconflow",
+                "togetherai",
+            ]
+        );
+
+        assert_eq!(
+            dictation_provider_info("deepseek"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::DeepseekToolsAsr,
+                default_model: None,
+                api_key_required: true,
+            })
+        );
+        assert_eq!(
+            dictation_provider_info("openai"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::OpenaiAudioTranscriptions,
+                default_model: Some("gpt-4o-mini-transcribe"),
+                api_key_required: true,
+            })
+        );
+        assert_eq!(
+            dictation_provider_info("openai-compatible"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::OpenaiAudioTranscriptions,
+                default_model: None,
+                api_key_required: true,
+            })
+        );
+        assert_eq!(
+            dictation_provider_info("localai"),
+            Some(DictationProviderInfo {
+                protocol: AudioTranscriptionProtocol::OpenaiAudioTranscriptions,
+                default_model: None,
+                api_key_required: false,
+            })
+        );
+
+        for non_asr in [
+            "tencent-coding-plan",
+            "volcengine-coding-plan",
+            "volcengine-agent-plan",
+            "alibaba-coding-plan",
+            "alibaba-coding-plan-cn",
+            "openrouter",
+            "cerebras",
+            "moonshot",
+            "moonshot-global",
+            "xai",
+            "xai-oauth",
+            "anthropic",
+            "anthropic-compatible",
+            "google",
+            "ollama",
+            "lm-studio",
+            "magpie",
+            "claude-subscription",
+            "github-copilot",
+            "openai-codex",
+        ] {
+            assert_eq!(
+                dictation_provider_info(non_asr),
+                None,
+                "{non_asr} must not be marked audio-transcription eligible"
+            );
+        }
     }
 }

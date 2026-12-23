@@ -201,10 +201,10 @@ JSX 文本遵循 React 的规则：除文本首尾外，每行都会去掉首尾
 | `adjustsFontSizeToFit` | `.shrink_to_fit(min_scale)` | `boolean` | `false` | 缩小字号，直到文本能放进其行数（`numberOfLines`）和盒子。 |
 | `minimumFontScale` | `.shrink_to_fit(min_scale)` | `number` | | `adjustsFontSizeToFit` 最多缩小到的比例（0..1；至少 0.1）。 |
 | `userSelect`（样式） | `.select_text()`、`.select_none()` | `"auto" \| "none" \| "text"` | `"auto"` | `"text"`：用户可以选择文本的任意范围：长按选中一个词，拖动选择柄扩展，编辑菜单复制。`"auto"` 取外层视图的设置；都没有设置时文字不可选择，但桌面浏览器除外：在那里文字默认可选，交互元素里的除外；设为 `"none"` 在那里也不可选择。 |
-| `selectionColor`（样式） | `.selection_color(..)` | `ColorValue` | 平台的强调色 | 选区高亮和选择柄的颜色。 |
+| `selectionColor`（样式） | `.selection_color(..)` | `ColorValue` | 平台的强调色 | 选区高亮和选择柄的颜色。不透明的颜色是着色，高亮按系统自身高亮的不透明度绘制；自带透明度的颜色按原样作为高亮（`selection:bg-primary/20`）。选择柄用这个颜色去掉透明度后的不透明色，和系统的一样醒目；全透明的颜色连同高亮一起隐藏选择柄。iOS 上单段可选文本的高亮由 UIKit 从这个不透明色（文本的 tint）推导。 |
 | `onTextLayout` | | `(e: { lines: TextLayoutLine[] }) => void` | | 每次布局后给出排好的各行。 |
 
-Tailwind 类 `select-text`、`select-none` 和 `select-auto` 设置 `userSelect`，`line-clamp-*` 设置 `numberOfLines`，`text-ellipsis` 和 `text-clip` 设置 `textOverflow`，`truncate` 是单行并以省略号截断。选区高亮和选择柄的颜色由样式键 `selectionColor`（`selection:text-*`）设置，默认为平台的强调色。
+Tailwind 类 `select-text`、`select-none` 和 `select-auto` 设置 `userSelect`，`line-clamp-*` 设置 `numberOfLines`，`text-ellipsis` 和 `text-clip` 设置 `textOverflow`，`truncate` 是单行并以省略号截断。选区高亮和选择柄的颜色由样式键 `selectionColor`（`selection:bg-*`）设置，默认为平台的强调色。iOS 上单段可选文本显示 UIKit 的高亮，由 UIKit 把这个颜色作为文本的 tint 来绘制。
 
 ## 文本样式
 

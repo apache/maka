@@ -234,10 +234,10 @@ impl Index {
         let folded = items
             .iter()
             .map(|item| {
-                let mut text = item.label.to_lowercase();
+                let mut text = crate::fold::fold(&item.label);
                 for keyword in &item.keywords {
                     text.push('\n');
-                    text.push_str(&keyword.to_lowercase());
+                    crate::fold::push(&mut text, keyword);
                 }
                 text.into_boxed_str()
             })
@@ -379,7 +379,7 @@ impl Shown {
         Self::new(
             items,
             &index,
-            &matching(&index, &query.trim().to_lowercase(), None),
+            &matching(&index, &crate::fold::fold(query.trim()), None),
             separators,
         )
     }
@@ -868,7 +868,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         let index = index.get().0;
         let filters = props.searchable.get() && props.filterable.get();
         let query = if filters {
-            query_of(props.query, own_query).trim().to_lowercase()
+            crate::fold::fold(query_of(props.query, own_query).trim())
         } else {
             String::new()
         };

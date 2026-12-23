@@ -83,6 +83,8 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.ackMutationProgress",
     "ios.subscribe",
     "ios.unsubscribe",
+    "ios.registerSpaceWebAssets",
+    "ios.unregisterSpaceWebAssets",
 ];
 
 #[derive(Deserialize)]
@@ -98,6 +100,7 @@ enum LiveActivity {
         waiting: i32,
         observed_at: f64,
         partial: bool,
+        offline_waiting: bool,
     },
     Reconcile,
     Clear,
@@ -105,7 +108,13 @@ enum LiveActivity {
 
 #[cfg(target_os = "ios")]
 unsafe extern "C" {
-    fn maka_activity_update(running: i32, waiting: i32, observed_at: f64, partial: bool);
+    fn maka_activity_update(
+        running: i32,
+        waiting: i32,
+        observed_at: f64,
+        partial: bool,
+        offline_waiting: bool,
+    );
     fn maka_activity_available() -> bool;
     fn maka_activity_control(clear: bool);
 }
@@ -599,6 +608,7 @@ struct Bridge {
     chat_mutation_timeout: Duration,
     tasks: TaskTracker,
     runtime: Handle,
+    web_mounts: maka_plugin_core::space_web::SpaceWebMountScope<'static>,
 }
 
 impl HostBridge {
@@ -628,7 +638,6 @@ impl HostBridge {
         let dictation_path = support_dir.join("dictation.json");
         let paused_directory_path = support_dir.join("paused-directory-hosts.json");
         let server_path = support_dir.join("maka-server.json");
-        let server = ServerConnection::load(&server_path).await.map_err(error)?;
         let (identity, saved, paused_directory_hosts, grants) = tokio::task::spawn_blocking({
             let support_dir = support_dir.clone();
             let profile_path = profile_path.clone();
@@ -648,6 +657,9 @@ impl HostBridge {
         })
         .await
         .map_err(error)??;
+        let server = ServerConnection::load_with_identity(&server_path, Some(&identity))
+            .await
+            .map_err(error)?;
         let journal = PendingOperationJournal::open(support_dir.join("pending-operations.sqlite3"))
             .await
             .map_err(error)?;
@@ -681,6 +693,7 @@ impl HostBridge {
             shutdown: CancellationToken::new(),
             chat_mutation_timeout,
             tasks: TaskTracker::new(),
+            web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
         });
         for &name in ALLOWED_HOST_CALLS {
             let bridge = bridge.clone();
@@ -704,6 +717,7 @@ impl HostBridge {
     }
 
     fn stop(&self) {
+        self.bridge.web_mounts.clear();
         if !self.bridge.shutdown.is_cancelled() {
             for name in ALLOWED_HOST_CALLS {
                 self.bridge.channel.remove_handler(name);
@@ -713,9 +727,12 @@ impl HostBridge {
         }
     }
 
-    pub fn queue_onboarding_uri(&self, uri: String) {
-        if uri.starts_with("maka://pair/v1?payload=") || uri.starts_with("maka://server/v1?") {
-            *self.bridge.pending_uri.lock().expect("pairing URI lock") = Some(uri);
+    pub fn queue_launch_uri(&self, uri: String) {
+        if uri.starts_with("maka://pair/v1?payload=")
+            || uri.starts_with("maka://server/v1?")
+            || uri.starts_with("maka://room-invite/v1?")
+        {
+            *self.bridge.pending_uri.lock().expect("launch URI lock") = Some(uri);
         }
     }
 }
@@ -750,7 +767,8 @@ impl From<String> for MutationFailure {
 impl From<RemoteClientError> for MutationFailure {
     fn from(cause: RemoteClientError) -> Self {
         match cause {
-            RemoteClientError::MutationNotExecuted => Self::NotSubmitted(error(cause)),
+            // Unlike a preflight failure, this receipt retires the operation ID.
+            RemoteClientError::MutationNotExecuted => Self::Rejected(error(cause)),
             _ => Self::Unconfirmed(error(cause)),
         }
     }
@@ -964,8 +982,8 @@ impl Bridge {
                             .map_err(error)?;
                     snapshot["liveActivityAvailable"] = json!(available);
                 }
-                if let Some(uri) = self.pending_uri.lock().expect("pairing URI lock").take() {
-                    snapshot["pendingPairUri"] = Value::String(uri);
+                if let Some(uri) = self.pending_uri.lock().expect("launch URI lock").take() {
+                    snapshot["pendingUri"] = Value::String(uri);
                 }
                 Ok(snapshot)
             }
@@ -978,13 +996,22 @@ impl Bridge {
                         waiting,
                         observed_at,
                         partial,
+                        offline_waiting,
                     } if running >= 0
                         && waiting >= 0
                         && observed_at.is_finite()
                         && observed_at >= 0.0 =>
                     {
                         // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
-                        unsafe { maka_activity_update(running, waiting, observed_at, partial) };
+                        unsafe {
+                            maka_activity_update(
+                                running,
+                                waiting,
+                                observed_at,
+                                partial,
+                                offline_waiting,
+                            )
+                        };
                     }
                     LiveActivity::Update { .. } => {
                         return Err("invalid Live Activity snapshot".into());
@@ -1149,6 +1176,40 @@ impl Bridge {
                     sub.abort();
                 }
                 Ok(json!({"cancelled": subscription.is_some()}))
+            }
+            "ios.registerSpaceWebAssets" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct RegisterSpaceWebAssetsInput {
+                    space_id: String,
+                    entry_path: String,
+                    files: std::collections::BTreeMap<String, String>,
+                }
+                let input: RegisterSpaceWebAssetsInput = decode(data)?;
+                crate::register_space_web_scheme();
+                let mut decoded = std::collections::BTreeMap::new();
+                for (path, b64) in input.files {
+                    let bytes =
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                            .map_err(|e| {
+                                format!("invalid base64 for space web asset {path}: {e}")
+                            })?;
+                    decoded.insert(path, bytes);
+                }
+                let mount_id =
+                    self.web_mounts
+                        .register(&input.space_id, &input.entry_path, decoded)?;
+                Ok(json!({"ok": true, "mountId": mount_id}))
+            }
+            "ios.unregisterSpaceWebAssets" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct UnregisterSpaceWebAssetsInput {
+                    mount_id: String,
+                }
+                let input: UnregisterSpaceWebAssetsInput = decode(data)?;
+                self.web_mounts.unregister(&input.mount_id);
+                Ok(json!({"ok": true}))
             }
             _ => unreachable!("registered iOS Host call"),
         }
@@ -1539,13 +1600,18 @@ impl Bridge {
             let mut directory = match response {
                 Ok(directory) => directory,
                 Err(cause) => {
-                    if cause.is_auth_rejected() {
+                    let auth_rejected = cause.is_auth_rejected();
+                    if auth_rejected {
                         self.deny_server(&mut state, DirectorySync::AccessDenied);
                     } else if !state.server.as_ref().unwrap().sync.denied() {
                         let last = state.directory().cloned();
                         state.server.as_mut().unwrap().sync = DirectorySync::Unavailable(last);
                     }
                     let snapshot = self.snapshot(&state);
+                    drop(state);
+                    if auth_rejected {
+                        server.clear_relay_grants().await;
+                    }
                     self.emit("ios.hostState", snapshot.clone());
                     return if manual_root.is_some() {
                         Err(error(cause))
@@ -1576,6 +1642,8 @@ impl Bridge {
                     .collect();
                 self.deny_server(&mut state, DirectorySync::DeviceDenied(denial, roots));
                 let snapshot = self.snapshot(&state);
+                drop(state);
+                server.clear_relay_grants().await;
                 self.emit("ios.hostState", snapshot.clone());
                 return if manual_root.is_some() {
                     Err(error(denial))
@@ -1976,7 +2044,7 @@ impl Bridge {
             &self.runtime,
         );
         if can_recover {
-            self.start_reconciliation(root_id, id, retired, calls.clone());
+            self.start_reconciliation(root_id, retired, calls.clone());
         }
         if let Some((scope, references)) = uploads {
             for reference in references {

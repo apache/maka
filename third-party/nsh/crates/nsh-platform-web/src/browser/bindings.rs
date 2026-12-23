@@ -495,19 +495,11 @@ impl JsHost for Bindings {
             J::Bool(v) => self.new_bool(*v),
             J::Number(v) => self.new_number(v.as_f64().unwrap_or(f64::NAN)),
             J::String(v) => self.new_string(v)?,
-            J::Array(items) => {
-                let mut out = Vec::new();
-                for item in items {
-                    out.push(Value(id(self.json(item)?)));
-                }
-                owned(Value::array(out)?)
-            }
-            J::Object(fields) => {
-                let out = Value::object()?;
-                for (key, value) in fields {
-                    out.set(key, &Value(id(self.json(value)?)))?;
-                }
-                owned(out)
+            J::Array(items) if items.is_empty() => owned(Value::array([])?),
+            J::Object(fields) if fields.is_empty() => owned(Value::object()?),
+            J::Array(_) | J::Object(_) => {
+                let encoded = serde_json::to_string(value).map_err(|e| PropError(e.to_string()))?;
+                owned(Value::from_json(&encoded)?)
             }
         })
     }

@@ -54,12 +54,12 @@ static void *activityLibrary(void) {
     return NULL;
 }
 
-void maka_activity_update(int32_t running, int32_t waiting, double observedAt, bool partial) {
+void maka_activity_update(int32_t running, int32_t waiting, double observedAt, bool partial, bool offlineWaiting) {
     dispatch_async(dispatch_get_main_queue(), ^{
         void *library = activityLibrary();
         if (!library) return;
-        void (*update)(int32_t, int32_t, double, bool) = dlsym(library, "maka_live_activity_update");
-        if (update) update(running, waiting, observedAt, partial);
+        void (*update)(int32_t, int32_t, double, bool, bool) = dlsym(library, "maka_live_activity_update");
+        if (update) update(running, waiting, observedAt, partial, offlineWaiting);
         else NSLog(@"Live Activity library has no update entry point");
     });
 }

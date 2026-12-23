@@ -1,7 +1,7 @@
 ---
 title: Goals and design principles
 description: "Native Shell's goals: native views and interaction, app-owned design, shared components, and TSX and Rust on one engine."
-order: 1.5
+order: 50
 group: start
 ---
 

@@ -78,6 +78,8 @@ pub(crate) struct Ambient {
     main_close_press: Option<Signal<(u64, crate::desktop::CloseReason)>>,
     /// The app's address (`set_app_url` resolves against its page base).
     app_url: Option<crate::url_scheme::AppUrlCell>,
+    /// The engine's media session snapshot ([`media_metadata`]).
+    media_session: Option<crate::media_session::MediaSessionCell>,
 }
 
 impl Ambient {
@@ -182,6 +184,12 @@ impl super::Runtime {
     pub(crate) fn set_app_url(&self, app_url: crate::url_scheme::AppUrlCell) {
         let _entered = self.enter();
         with_data(|d| d.ambient.app_url = Some(app_url));
+    }
+
+    /// The engine's shared media session snapshot.
+    pub(crate) fn set_media_session(&self, media_session: crate::media_session::MediaSessionCell) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.media_session = Some(media_session));
     }
 
     /// Where the app's storage is kept.
@@ -429,6 +437,11 @@ pub fn reduce_motion() -> bool {
 }
 
 /// A screen reader runs (TS: `screenReaderEnabled()`).
+///
+/// On Windows this is the system's screen reader flag
+/// (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set. Whether any
+/// UI Automation client listens (`UiaClientsAreListening`) is not used: input
+/// methods, the touch keyboard and automation tools listen too.
 pub fn screen_reader() -> bool {
     env(|e| e.screen_reader)
 }
@@ -995,36 +1008,40 @@ pub fn register_font(data: impl Into<Vec<u8>>) -> Answer<Result<String, String>>
     answer
 }
 
-/// Shows the system's open dialog and gives the files (or folders,
-/// [`OpenDialog::folders`](crate::file_dialog::OpenDialog::folders)) the
-/// user picked, to await in a task: `None` when cancelled, the error when
-/// the dialog could not show (on Linux without a file chooser portal, or
-/// on a platform without file dialogs, such as the web;
-/// [`crate::platform::Environment::file_requests`]). GPUI's
-/// `prompt_for_paths`. On iOS and Android, returns app-owned copies without
-/// loading the files into memory or imposing a size limit. Android copies
-/// into the app cache; move files you need to keep to persistent storage.
-/// Android's folder picker selects one folder at a time. Mobile pickers use
-/// the system's title, button label and initial location.
-pub fn pick_paths(
+/// Starts a system file or folder dialog builder ([`crate::file_dialog::FileDialog`]):
+/// `.open_file()`, `.open_files()`, `.open_folder()`, `.open_folders()` or
+/// `.save_file()` (TS: `nsh/desktop`'s `FileDialog`).
+pub fn file_dialog() -> crate::file_dialog::FileDialog {
+    crate::file_dialog::FileDialog::new()
+}
+
+/// Shows the open dialog for a single file or folder (`None` when cancelled).
+pub(crate) fn open_dialog_single(
     dialog: crate::file_dialog::OpenDialog,
-) -> Answer<Result<Option<Vec<PathBuf>>, String>> {
+) -> Answer<Result<Option<PathBuf>, String>> {
     file_request(
         crate::file_dialog::FileRequest::OpenDialog(dialog),
-        FileAnswer::OpenDialog,
+        FileAnswer::SinglePath,
     )
 }
 
-/// Shows the system's save dialog and gives the path the user chose to
-/// save to, to await in a task: `None` when cancelled, the error when the
-/// dialog could not show ([`pick_paths`]). The file is not created. GPUI's
-/// `prompt_for_new_path`.
-pub fn pick_save_path(
+/// Shows the open dialog for multiple files or folders (empty when cancelled).
+pub(crate) fn open_dialog_multiple(
+    dialog: crate::file_dialog::OpenDialog,
+) -> Answer<Result<Vec<PathBuf>, String>> {
+    file_request(
+        crate::file_dialog::FileRequest::OpenDialog(dialog),
+        FileAnswer::MultiplePaths,
+    )
+}
+
+/// Shows the save dialog (`None` when cancelled). The file is not created.
+pub(crate) fn save_dialog(
     dialog: crate::file_dialog::SaveDialog,
 ) -> Answer<Result<Option<PathBuf>, String>> {
     file_request(
         crate::file_dialog::FileRequest::SaveDialog(dialog),
-        FileAnswer::SaveDialog,
+        FileAnswer::SinglePath,
     )
 }
 
@@ -1085,7 +1102,9 @@ pub fn pick_images(request: crate::picker::PickRequest) -> Answer<Vec<crate::pic
 /// Shows the system's picker for files of any type (the open dialog on the
 /// desktops, the document picker on iOS and Android, a file input on the web;
 /// TS: `Picker.pickFiles`), to await in a task: the files the user picked,
-/// their bytes as they are; none when cancelled ([`crate::picker`]).
+/// their bytes as they are; none when cancelled ([`crate::picker`]). To
+/// pick a folder, ask for its path ([`crate::file_dialog::FileDialog::open_folder`])
+/// and read it with the file system APIs.
 pub fn pick_files(
     request: crate::picker::FilePickRequest,
 ) -> Answer<Vec<crate::picker::PickedFile>> {
@@ -1165,6 +1184,126 @@ pub fn next_notification_press() -> Answer<String> {
     answer
 }
 
+/// The track metadata currently set on the media session (TS:
+/// `MediaSession.metadata`), or `None` when cleared.
+pub fn media_metadata() -> Option<crate::media_session::MediaMetadata> {
+    with_data(|d| {
+        d.ambient
+            .media_session
+            .as_ref()
+            .and_then(crate::media_session::MediaSessionCell::metadata)
+    })
+}
+
+/// Sets or clears (`None`) the media session's track metadata (TS:
+/// `MediaSession.metadata = ...`). Ignored when the app's capabilities do not
+/// grant `mediaSession`.
+pub fn set_media_metadata(metadata: impl Into<Option<crate::media_session::MediaMetadata>>) {
+    let metadata = metadata.into();
+    if access().is_none_or(|a| a.allows_media_session()) {
+        with_data(|d| {
+            if let Some(cell) = &d.ambient.media_session {
+                cell.set_metadata(metadata.clone());
+            }
+        });
+    }
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetMetadata(metadata),
+    ));
+}
+
+/// The playback state currently set on the media session (TS:
+/// `MediaSession.playbackState`).
+pub fn media_playback_state() -> crate::media_session::MediaSessionPlaybackState {
+    with_data(|d| {
+        d.ambient
+            .media_session
+            .as_ref()
+            .map_or_else(Default::default, |c| c.playback_state())
+    })
+}
+
+/// Sets the media session's playback state (TS:
+/// `MediaSession.playbackState = ...`). Ignored when the app's capabilities do
+/// not grant `mediaSession`.
+pub fn set_media_playback_state(state: crate::media_session::MediaSessionPlaybackState) {
+    if access().is_none_or(|a| a.allows_media_session()) {
+        with_data(|d| {
+            if let Some(cell) = &d.ambient.media_session {
+                cell.set_playback_state(state);
+            }
+        });
+    }
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetPlaybackState(state),
+    ));
+}
+
+/// Sets the handler for system transport `action` while the current owner
+/// lives, replacing any handler set for `action` before it (TS:
+/// `MediaSession.setActionHandler(action, handler)`). Ignored when the app's
+/// capabilities do not grant `mediaSession`.
+pub fn set_media_action_handler(
+    action: crate::media_session::MediaSessionAction,
+    handler: impl Fn() + 'static,
+) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owner = Owner::current();
+    let handler: Rc<dyn Fn()> = Rc::new(move || owner.run(&handler));
+    cleanup(move || {
+        act_if_running(Action::MediaSession(
+            super::MediaSessionRequest::ClearActionIf { action, id },
+        ));
+    });
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id,
+            handler: Some(handler),
+        },
+    ));
+}
+
+/// Clears the handler for system transport `action` (TS:
+/// `MediaSession.setActionHandler(action, null)`).
+pub fn clear_media_action_handler(action: crate::media_session::MediaSessionAction) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id: 0,
+            handler: None,
+        },
+    ));
+}
+
+pub(crate) fn set_media_metadata_from_js(metadata: Option<crate::media_session::MediaMetadata>) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetMetadata(metadata),
+    ));
+}
+
+pub(crate) fn set_media_playback_state_from_js(
+    state: crate::media_session::MediaSessionPlaybackState,
+) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetPlaybackState(state),
+    ));
+}
+
+pub(crate) fn set_media_action_from_js(
+    action: crate::media_session::MediaSessionAction,
+    handler: Option<Rc<dyn Fn()>>,
+) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetAction {
+            action,
+            id: 0,
+            handler,
+        },
+    ));
+}
+
 /// The next files the system opens the app with (TS:
 /// `Application.on("openFiles", ...)`, GPUI's `on_open_urls` for files):
 /// files of the types the app declares (`nsh.json` `fileTypes`) the user
@@ -1178,6 +1317,19 @@ pub fn next_notification_press() -> Answer<String> {
 pub fn next_open_files() -> Answer<Vec<std::path::PathBuf>> {
     let (answer, slot) = Answer::new();
     act(Action::NextOpenFiles(slot));
+    answer
+}
+
+/// The next text another app shared to the app (TS:
+/// `Application.on("openText", ...)`): the text and the subject the sender
+/// gave it, from Android's share sheet, at launch or while the app runs.
+/// Those that came before anything listened, the share that launched the
+/// app included, come first (at most [`crate::share_text::MAX_PENDING`]).
+/// Files shared with the text come apart ([`next_open_files`]). One call
+/// waits at a time. To await in a task.
+pub fn next_open_text() -> Answer<crate::share_text::SharedText> {
+    let (answer, slot) = Answer::new();
+    act(Action::NextOpenText(slot));
     answer
 }
 

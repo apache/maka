@@ -225,6 +225,11 @@ pub struct EditorProps {
     /// (default 300).
     #[prop(default = 300.0)]
     pub inline_completion_delay: Prop<f64>,
+    /// What a paste does: `Insert` (default) inserts the pasted text after
+    /// reporting `onPaste`; `Report` inserts nothing, for the app to handle
+    /// what `onPaste` reports. Images and files are never inserted.
+    #[prop(default)]
+    pub paste_behavior: Prop<PasteBehavior>,
 }
 
 /// The events of an [`Editor`].
@@ -307,6 +312,12 @@ pub enum EditorEvent {
     /// app draws a line or a fade at an edge the text scrolls under.
     #[args(offset, content_size, size)]
     Scroll(Point<Points>, Size<Points>, Size<Points>),
+    /// The user pasted: the text, its formatting as HTML (when the
+    /// clipboard holds it), images as `File`s, any unread files (`tooLarge`),
+    /// and local files' `file:` URLs. Fired before the `onChange` of any text
+    /// inserted.
+    #[args(event)]
+    Paste(PasteEvent),
 }
 
 /// What an [`Editor`]'s `replaceAll` did.

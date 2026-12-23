@@ -1,7 +1,7 @@
 ---
 title: Windows
 description: Run TSX and Rust NSH apps on Windows in Win32 windows drawn with Direct2D, package them, embed them in a Win32 app with AppView, and what differs on Windows.
-order: 14
+order: 60
 group: platforms
 ---
 
@@ -95,8 +95,10 @@ script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup 6 is inst
 JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs for the current user in
 `%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar and notifications use)
 and an entry in Installed apps that uninstalls it. Its AppId is the app id, so the installer of a newer version
-upgrades the installed one in place, closing the app first; the app's data is never touched, by upgrades or by the
-uninstaller, which removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
+upgrades the installed one in place, closing the app first; the app's data is kept, by upgrades and by the
+uninstaller, except what `nsh.json` `windows.removeOnUninstall` names: paths in the app's data directory (`%APPDATA%\<id>`,
+or `"dataDir"`) that the uninstaller deletes, such as files the app unpacks or caches there
+(`"windows": { "removeOnUninstall": ["engine"] }`). The uninstaller removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
 it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
 class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
 does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
@@ -181,6 +183,18 @@ top-level window and follow it.
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
 
+`AppView::set_appearance(Appearance::Dark)` (or `Light`) gives the app your app's light or dark mode in place of the
+system's, at once and for every app loaded later; `Appearance::System` follows the system's again. An appearance the
+app sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins, as it does over the system's.
+
+With the `dev` feature, `view.connect_dev_server(url)` loads the app from a `nsh dev` server (`ws://host:port/ws`)
+and reloads it as you edit, with errors shown over the view (Ctrl+R or F5 loads the latest build again). Call
+`nsh_platform_windows::dev::init_logging()` first for the app's logs to reach the `nsh dev` terminal.
+
+`AppView::set_ui_scale(scale)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text, spacing,
+sizes, borders and images grow together, and the app lays out in a window that many times smaller
+([Interface zoom](./device-and-environment.md#interface-zoom)).
+
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file
 in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light and dark mode
 while the app's others stay; classes such as `bg-primary` restyle at once, and apps loaded later start with it
@@ -228,7 +242,7 @@ closes only that window, and closing the last one quits only when the app's quit
 | Return | In an `Input`, what `submitBehavior` says: submit (`onSubmit`), submit and leave the field, or a new line (multiline inputs) |
 | Shift+Return, Alt+Return | A new line in a multiline input whose return submits (Ctrl+Return submits) |
 | Tab, Shift+Tab | The next / previous text field, within the newest dialog; the field's text is selected, as in Windows' dialogs |
-| Escape | Leaves the focused field; else clears a text selection, then closes the newest dialog or goes back |
+| Escape | Leaves a focused field outside a dialog (a field inside the newest dialog hands Escape to that dialog); else clears a text selection, then closes the newest dialog or goes back |
 | Alt+Left, Browser Back key, mouse back button | Go back (also from a field) |
 | Ctrl+arrows, Home / End, Ctrl+Home / End, with Shift; Ctrl+Backspace / Delete | Move, select and delete by word and line in a field, as in every Windows app |
 | Ctrl+Z, Ctrl+Y, Ctrl+X / C / V / A; Shift+Delete, Ctrl+Insert, Shift+Insert | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Ctrl+A / Ctrl+C select and copy selectable text |
@@ -249,8 +263,9 @@ Different, or not supported:
   page does not blur it. `baseUrl` takes `http(s)` URLs. A native component that brings a window of its own
   stays above everything NSH draws.
 - **Video**: the formats the installed codecs decode; the control bar always shows with `controls`.
-- **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform;
-  `borderCurve: "continuous"` draws circular corners.
+- **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform.
+- **`borderCurve: "continuous"`** smooths view backgrounds, borders, shadows and clips. Separate native surfaces
+  such as WebView2 keep circular corners.
 - **Text**: head and middle ellipses on a single line only (more lines get a tail ellipsis); color emoji from COLR
   fonts only; small caps only where the font has them.
 - **Text inputs**: keyboard types and autofill do not apply (there is no software keyboard); Tab moves between text

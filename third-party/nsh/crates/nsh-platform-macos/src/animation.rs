@@ -15,36 +15,43 @@ use crate::mount::Mounter;
 
 /// The surface's [`Animator`], writing into this backend's views.
 #[derive(Default)]
-pub(crate) struct UiAnimation(Animator);
+pub(crate) struct UiAnimation {
+    animator: Animator,
+    /// True after a running driver changed any view's transform (`Update::Move`),
+    /// so `Surface::write_animations` schedules one coalesced hover/cursor repick
+    /// once a driver finishes.
+    moved: bool,
+}
 
 impl Deref for UiAnimation {
     type Target = Animator;
 
     fn deref(&self) -> &Animator {
-        &self.0
+        &self.animator
     }
 }
 
 impl DerefMut for UiAnimation {
     fn deref_mut(&mut self) -> &mut Animator {
-        &mut self.0
+        &mut self.animator
     }
 }
 
 impl UiAnimation {
     /// A scroll view moved: feeds its scroll value.
     pub(crate) fn scrolled(&mut self, id: u32, x: f32, y: f32) -> bool {
-        self.0.scrolled(id, Point::new(Points(x), Points(y)))
+        self.animator.scrolled(id, Point::new(Points(x), Points(y)))
     }
 
     /// Scroll view `id` came to rest: true if a snapping value settles.
     pub(crate) fn scroll_ended(&mut self, id: u32) -> bool {
-        self.0.scroll_ended(id)
+        self.animator.scroll_ended(id)
     }
 
     /// The drag moved by `(tx, ty)` points since it began.
     pub(crate) fn pan_moved(&mut self, id: u32, tx: f32, ty: f32) {
-        self.0.pan_moved(id, Point::new(Points(tx), Points(ty)));
+        self.animator
+            .pan_moved(id, Point::new(Points(tx), Points(ty)));
     }
 
     /// Hands `set` the bound native component props that moved, for the
@@ -55,15 +62,22 @@ impl UiAnimation {
         has: impl Fn(u32) -> bool,
         mut set: impl FnMut(u32, &str, nsh_core::animation::AnimatedPropValue),
     ) {
-        self.0.write_components(
+        self.animator.write_components(
             |id| has(id).then_some(id),
             |id, name, value| set(id, name, value),
         );
     }
 
+    /// Consumes whether any running driver moved a view's transform since the
+    /// last settled repick.
+    pub(crate) fn take_moved(&mut self) -> bool {
+        std::mem::replace(&mut self.moved, false)
+    }
+
     /// Writes every dirty bound property's current value into its view.
     pub(crate) fn write(&mut self, mounter: &Mounter) {
-        self.0.write_dirty(
+        let mut any_moved = false;
+        self.animator.write_dirty(
             |id| mounter.views.get(&id),
             |view, values, canvas| {
                 let update = {
@@ -76,6 +90,7 @@ impl UiAnimation {
                     Update::None => {}
                     Update::Move { redraw } | Update::Restyle { redraw } => {
                         if matches!(update, Update::Move { .. }) {
+                            any_moved = true;
                             view.moved();
                         } else {
                             view.restyle();
@@ -100,6 +115,9 @@ impl UiAnimation {
                 }
             },
         );
+        if any_moved && (self.animator.animating() || !self.animator.finished.is_empty()) {
+            self.moved = true;
+        }
     }
 }
 

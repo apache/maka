@@ -28,6 +28,7 @@ import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
 import BaseEditorBlocks from "./base-editor-blocks";
+import BaseEditorPaste from "./base-editor-paste";
 import BaseEditorProps from "./base-editor-props";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
@@ -35,6 +36,7 @@ import BaseHostProps from "./base-host-props";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
 import BaseNavTransition from "./base-nav-transition";
+import BaseNavSharedScope from "./base-nav-shared-scope";
 import BaseNavHeaderItems from "./base-nav-header-items";
 import BaseNavStack from "./base-nav-stack";
 import BaseNavStackChange from "./base-nav-stack-change";
@@ -75,8 +77,12 @@ import BaseCalendarParts from "./base-calendar-parts";
 import BasePlotPaint from "./base-plot-paint";
 import BaseDataTableProps from "./base-data-table-props";
 import BaseDataTableRows from "./base-data-table-rows";
+import BaseTerminalOptions from "./base-terminal-options";
 import BaseTerminalProps from "./base-terminal-props";
 import BaseDiffProps from "./base-diff-props";
+import BaseDiffDecorations from "./base-diff-decorations";
+import BaseDiffVisibleRange from "./base-diff-visible-range";
+import BaseDiffReveal from "./base-diff-reveal";
 import BaseCommand from "./base-command";
 import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
@@ -101,6 +107,7 @@ import BaseToggle from "./base-toggle";
 import BaseTitleBar from "./base-title-bar";
 import BaseToolbar from "./base-toolbar";
 import BaseTree from "./base-tree";
+import BaseTreeItemPress from "./base-tree-item-press";
 import BaseTreeSlots from "./base-tree-slots";
 import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
@@ -109,6 +116,7 @@ import BaseTokenLineHeights from "./base-token-line-heights";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
 import BaseMenuPresentation from "./base-menu-presentation";
+import BaseDropdownPresentation from "./base-dropdown-presentation";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -131,6 +139,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor": BaseEditor,
   "base-editor-fonts": BaseEditorFonts,
   "base-editor-blocks": BaseEditorBlocks,
+  "base-editor-paste": BaseEditorPaste,
   "base-editor-props": BaseEditorProps,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
@@ -138,6 +147,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
   "base-nav-transition": BaseNavTransition,
+  "base-nav-shared-scope": BaseNavSharedScope,
   "base-nav-header-items": BaseNavHeaderItems,
   "base-nav-stack": BaseNavStack,
   "base-nav-stack-change": BaseNavStackChange,
@@ -178,6 +188,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-title-bar": BaseTitleBar,
   "base-toolbar": BaseToolbar,
   "base-tree": BaseTree,
+  "base-tree-item-press": BaseTreeItemPress,
   "base-tree-slots": BaseTreeSlots,
   "base-collapsible": BaseCollapsible,
   "base-color-picker": BaseColorPicker,
@@ -192,8 +203,12 @@ const cases: Record<string, () => JSX.Element> = {
   "base-plot-paint": BasePlotPaint,
   "base-data-table-props": BaseDataTableProps,
   "base-data-table-rows": BaseDataTableRows,
+  "base-terminal-options": BaseTerminalOptions,
   "base-terminal-props": BaseTerminalProps,
   "base-diff-props": BaseDiffProps,
+  "base-diff-decorations": BaseDiffDecorations,
+  "base-diff-visible-range": BaseDiffVisibleRange,
+  "base-diff-reveal": BaseDiffReveal,
   "base-command": BaseCommand,
   "base-command-parts": BaseCommandParts,
   "base-date-picker": BaseDatePicker,
@@ -216,6 +231,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
   "base-menu-presentation": BaseMenuPresentation,
+  "base-dropdown-presentation": BaseDropdownPresentation,
 };
 const shown = signal("");
 

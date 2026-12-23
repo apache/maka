@@ -43,6 +43,7 @@ pub fn main() -> std::process::ExitCode {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" => break,
             "--dev-server" => source = args.next().map(AppSource::DevServer),
             "--bundle" => {
                 let path = PathBuf::from(args.next().unwrap_or_default());
@@ -103,6 +104,7 @@ pub fn main() -> std::process::ExitCode {
             other => log::warn!("unknown argument {other}"),
         }
     }
+    let _launch = nsh_engine::dev_launch(args);
     let source = source.unwrap_or_else(|| {
         use nsh_dev::protocol::{DEFAULT_PORT, WS_PATH};
         AppSource::DevServer(format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}"))

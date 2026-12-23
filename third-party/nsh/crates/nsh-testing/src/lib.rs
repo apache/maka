@@ -45,6 +45,8 @@ pub mod menu;
 mod module;
 #[cfg(feature = "js")]
 mod page_host;
+#[cfg(any(feature = "agent", feature = "js"))]
+mod pick_protocol;
 pub mod root;
 #[cfg(feature = "js")]
 mod run;
@@ -97,8 +99,8 @@ pub use self::{
         ViewStyle, registry,
     },
     run::{
-        Built, Compile, Entry, Failure, HostOptions, HostTarget, Output, StartHost, TestResult,
-        TestRun, TestStatus, run_file,
+        BailCounter, Built, Compile, Entry, Failure, FailureLocation, HostOptions, HostTarget,
+        Output, StartHost, TestFilter, TestResult, TestRun, TestStatus, extract_location, run_file,
     },
     runner::{PROTOCOL, Reply, RunnerMessage, TestRequest, runner},
 };

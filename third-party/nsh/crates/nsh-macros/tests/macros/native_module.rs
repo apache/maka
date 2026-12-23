@@ -118,6 +118,28 @@ fn each_part_registers_on_its_own() {
     assert_eq!(names, ["Chip"]);
 }
 
+#[test]
+fn the_set_records_the_crate_that_defines_it() {
+    use nsh_core::element::SetCrate;
+    // The test binary stands in for an app's crate: the set reports the
+    // crate it was made in, at that crate's version.
+    let defining = SetCrate::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    assert_eq!(crate::registry().defining_crate(), Some(defining));
+    assert_eq!(crate::__NSH_NATIVE_MODULE_CRATE, defining);
+    // A set made of any one of its parts reports it too.
+    let mut set = Registry::ui_set("macros-test/ui");
+    crate::__nsh_native_part_Chip(&mut set);
+    assert_eq!(set.defining_crate(), Some(defining));
+    assert_eq!(
+        made(crate::__nsh_native_module_split)
+            .unwrap()
+            .defining_crate(),
+        Some(defining)
+    );
+    // A set made by hand records none.
+    assert_eq!(Registry::ui_set("macros-test/ui").defining_crate(), None);
+}
+
 mod side_effect {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
