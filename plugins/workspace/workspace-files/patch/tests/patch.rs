@@ -42,6 +42,53 @@ fn exact_context_and_multiple_chunks() {
 }
 
 #[test]
+fn utf8_bom_stays_at_the_file_boundary_during_updates() {
+    let bom = '\u{feff}';
+    for eol in ["\r\n", "\n", "\r"] {
+        let source = format!("{bom}old{eol}old{eol}");
+        assert_eq!(
+            update(&source, "@@\n-old\n+new"),
+            format!("{bom}new{eol}old{eol}")
+        );
+        assert_eq!(
+            update(&source, "@@\n old\n-old\n+new"),
+            format!("{bom}old{eol}new{eol}")
+        );
+        assert_eq!(
+            update(&source, "@@ old\n-old\n+new"),
+            format!("{bom}old{eol}new{eol}")
+        );
+    }
+    assert_eq!(update("\u{feff}old", "@@\n-old"), "\u{feff}");
+    assert_eq!(update("\u{feff}", "@@\n+new"), "\u{feff}new\n");
+    assert_eq!(
+        update("\u{feff}old\r\n", "@@\n-\u{feff}old\n+\u{feff}new"),
+        "\u{feff}new\r\n"
+    );
+    assert_eq!(
+        update(
+            "\u{feff}old\n\u{feff}old\n",
+            "@@\n- \u{feff}old\n+\u{feff}new"
+        ),
+        "\u{feff}new\n\u{feff}old\n"
+    );
+    assert_eq!(
+        update("\u{feff}old\r\n", "@@\n-old\n+\u{feff}new"),
+        "\u{feff}new\r\n"
+    );
+    assert_eq!(
+        update("\u{feff}a\n\u{feff}b\n", "@@\n-a"),
+        "\u{feff}\u{feff}b\n"
+    );
+
+    assert_eq!(
+        update("\u{feff}old\r\n", "@@\n-old\n@@\n+\u{feff}new"),
+        "\u{feff}new\r\n"
+    );
+    assert!(try_update("first\n\u{feff}old\n", "@@\n-old\n+new").is_err());
+}
+
+#[test]
 fn fuzzy_matching_preserves_original_context() {
     assert_eq!(
         update(

@@ -99,6 +99,7 @@ pub(crate) const PRIMITIVES: &[(&str, &str, Compiled)] = &[
     ("nsh", "Image", Compiled::Host("image")),
     ("nsh", "WebView", Compiled::Host("webview")),
     ("nsh", "Video", Compiled::Host("video")),
+    ("nsh", "PluginSurface", Compiled::Host("pluginsurface")),
     ("nsh", "List", Compiled::List),
     ("nsh", "Canvas", Compiled::Component("canvas")),
     ("nsh/base", "Input", Compiled::Host("input")),

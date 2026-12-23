@@ -23,6 +23,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+maka-packages.workspace = true
+maka-room-media.workspace = true
+maka-room-runtime.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+async-channel = "2.5.0"
 asyncband = { workspace = true, features = ["completion"] }
 thiserror.workspace = true
 rusqlite.workspace = true
@@ -98,7 +103,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 
 [dev-dependencies]
 maka-mock-ai.workspace = true
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 maka-packages.workspace = true
 maka-processes-native.workspace = true

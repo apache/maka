@@ -3568,6 +3568,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 > [!NOTE]
 > 属性、事件和命令参数都以 JSON 形式传到原生侧。注册的组件和函数是宿主应用自己的代码：NSH 的[沙箱限制与权限](../docs/sandbox-and-capabilities.md)不约束它们的行为。
 
+## MediaSurface
+
+```tsx
+import { MediaSurface } from "nsh/rtc";
+
+<MediaSurface trackId={cameraId} fit="cover" mirror style={{ width: 320, height: 180 }} />
+```
+
+`MediaSurface` 显示原生视频轨道，像素不经过 JS。默认的 `fit="contain"` 显示完整画面，留白区域透明。`"cover"` 居中裁剪，铺满视图。`mirror` 只水平翻转视频，叠在上面的子元素保持原方向。
+
+宿主用 `nsh_core::gpu::MEDIA_SURFACE` 注册 `nsh_gpu::media_renderer`。在 macOS 上，父应用可以给 `PluginSurface` 指定 `mediaScope`，由 Rust 侧的 `PluginMediaResolver` 解析出该实例的渲染器。轨道或渲染器不可用时，视图保持透明。
+
 ## gpuView
 
 `gpuView` 给你一个组件，它的区域由你自己的 Rust 代码用 [wgpu](https://wgpu.rs) 绘制，需要出帧时每帧绘制一次：几十万条线段的图纸、3D 模型、仿真，都能跟上显示器的刷新率。渲染器运行在渲染线程上，不经过 JS，也不占用主线程；它的帧像背景一样显示在视图的子元素下面，按圆角裁剪，像其他视图一样滚动和层叠。

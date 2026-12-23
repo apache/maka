@@ -160,6 +160,11 @@ fn press(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     }
     match event.r#type() {
         NSEventType::KeyDown => {
+            // Escape unconditionally releases pointer lock before any shortcut
+            // or view capture rule can intercept it.
+            if crate::pointer_lock::release_on_escape(event) {
+                return true;
+            }
             // The app's shortcuts keep their precedence: a binding that
             // fires consumes the key before any view or menu sees it.
             if crate::keymap::pressed(surface, event) {

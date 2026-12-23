@@ -42,7 +42,7 @@ import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences } from './sidebarPreferences';
 import { initializeTrayMenuPreferences } from './trayMenuPreferences';
-import { Button, C, controlStyle, lineWidth, quietFocusStyle, fontSizes } from './ui';
+import { Button, C, controlStyle, lineWidth, motion, quietFocusStyle, fontSizes } from './ui';
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { LoadingState } from './Loading';
@@ -60,7 +60,7 @@ function BrandBootState() {
         alignItems: 'center',
         justifyContent: 'center',
         animationName: reduceMotion() ? 'none' : 'pulse',
-        animationDuration: 2000,
+        animationDuration: motion.pulse,
         animationTimingFunction: 'ease-in-out',
         animationIterationCount: 'infinite',
         animationFrameRate: 24,

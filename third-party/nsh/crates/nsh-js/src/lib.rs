@@ -52,6 +52,7 @@ mod reactive;
 mod rejections;
 mod resource;
 mod sandbox;
+mod space_bridge;
 mod standard;
 mod state;
 #[doc(hidden)]
@@ -84,7 +85,8 @@ pub use nsh_core::{
 pub use crate::{
     bytecode::{
         BUNDLE_NAME, BYTECODE_VERSION, Strip, compile_bytecode, compile_bytecode_with,
-        compile_chunk_bytecode, compile_extension_bytecode,
+        compile_chunk_bytecode, compile_extension_bytecode, compile_sandbox_bytecode,
+        compile_sandbox_bytecode_with_stop,
     },
     coverage::{COVERAGE_GLOBAL, CoveragePoint, CoverageSink, CoverageSnapshot, CoveredModule},
     declarations::type_definitions,

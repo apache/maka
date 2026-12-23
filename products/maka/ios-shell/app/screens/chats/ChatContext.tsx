@@ -29,6 +29,7 @@ export type ContextPin = {
   id: 'goal' | 'family' | 'sides';
   title: string;
   detail: string;
+  zoomSource?: string;
 };
 
 export function contextPageHeight(folded: boolean) {
@@ -42,21 +43,16 @@ export function ChatContext(props: {
   pins: readonly ContextPin[];
   folded: boolean;
   status: string | null;
-  selected?: ContextPin['id'];
+  page: number;
   onSelect: (id: ContextPin['id']) => void;
   onOpen: (id: string) => void;
 }) {
   const height = () => contextPageHeight(props.folded);
   const multiple = () => props.pins.length > 1;
-  const page = () =>
-    Math.max(
-      0,
-      props.pins.findIndex((pin) => pin.id === props.selected),
-    );
   let pages: ScrollRef | undefined;
   const select = (index: number) => {
     const pin = props.pins[index];
-    if (!pin || index === page()) return false;
+    if (!pin || index === props.page) return false;
     props.onSelect(pin.id);
     hapticSelection();
     return true;
@@ -71,6 +67,7 @@ export function ChatContext(props: {
   const layout = () => [height(), ...props.pins.map((pin) => pin.id)].join(':');
   return (
     <View
+      sharedElement={props.pins[props.page]?.zoomSource}
       style={{
         ...glassSurfaceStyle(spacing.panelRadius),
         width: '100%',
@@ -88,7 +85,9 @@ export function ChatContext(props: {
               style={{
                 flex: 1,
                 borderRadius: 2,
-                backgroundColor: token(page() === index() ? 'glass-accent' : 'glass-slider-track'),
+                backgroundColor: token(
+                  props.page === index() ? 'glass-accent' : 'glass-slider-track',
+                ),
               }}
             />
           )}
@@ -96,7 +95,7 @@ export function ChatContext(props: {
       </View>
       <Each of={[layout()]} key={(key) => key}>
         {() => {
-          const initialOffset = { y: page() * height() };
+          const initialOffset = { y: props.page * height() };
           let userScroll = false;
           return (
             <Scroll

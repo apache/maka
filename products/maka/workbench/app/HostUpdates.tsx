@@ -18,7 +18,7 @@
  */
 
 import { Scroll, Text, effect, signal } from 'nsh';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import { SettingsButton, SettingsProblem, SettingsRow, SettingsSwitch } from './SettingsPage';
 import { C, captionTextStyle } from './ui';
@@ -143,12 +143,21 @@ export function HostUpdates({
   return (
     <ModalDialog
       size="form"
+      dismissOnBackdrop={!confirming()}
       accessibilityLabel={tr('Update {name}', { name: name })}
       onOpen={refresh}
       onCancel={cancel}
     >
+      <DialogHeader
+        title={name}
+        detail={rootId.slice(0, 8) + '…' + rootId.slice(-4)}
+        trailing={
+          <If when={!confirming()}>
+            <DialogClose onPress={close} />
+          </If>
+        }
+      />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
-        <DialogHeader title={name} detail={rootId.slice(0, 8) + '…' + rootId.slice(-4)} />
         <If when={error()}>
           <SettingsProblem message={error()} />
         </If>
@@ -230,11 +239,6 @@ export function HostUpdates({
         </If>
       </Scroll>
       <DialogFooter>
-        <SettingsButton
-          label={confirming() ? tr('Cancel') : tr('Close')}
-          tone="quiet"
-          onPress={cancel}
-        />
         <If when={!confirming()}>
           <SettingsButton label={tr('Refresh')} disabled={busy()} onPress={refresh} />
           <If when={status()}>
@@ -260,11 +264,14 @@ export function HostUpdates({
         </If>
         <If when={confirming()}>
           {(request) => (
-            <SettingsButton
-              label={request().whenIdle ? tr('Update when idle') : tr('Update now')}
-              tone={request().whenIdle ? 'primary' : 'danger'}
-              onPress={() => void run(request())}
-            />
+            <>
+              <SettingsButton label={tr('Cancel')} tone="quiet" onPress={cancel} />
+              <SettingsButton
+                label={request().whenIdle ? tr('Update when idle') : tr('Update now')}
+                tone={request().whenIdle ? 'primary' : 'danger'}
+                onPress={() => void run(request())}
+              />
+            </>
           )}
         </If>
       </DialogFooter>

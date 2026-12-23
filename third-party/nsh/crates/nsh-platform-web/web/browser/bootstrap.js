@@ -3824,6 +3824,8 @@
 		for (const name of [
 			"focus",
 			"blur",
+			"requestPointerLock",
+			"exitPointerLock",
 			"clearSelection",
 			"selectAll",
 			"scrollTo",
@@ -3837,6 +3839,7 @@
 			"stopLoading",
 			"injectJavaScript",
 			"postMessage",
+			"postBinary",
 			"insertText",
 			"commitComposition",
 			"sendInput",
@@ -5758,7 +5761,7 @@
 			let closedByUser = false;
 			const tick = signal(0);
 			const close = (reason) => {
-				props.onCancel?.();
+				props.onCancel?.({ reason });
 				if (props[{
 					backdropPress: "closeOnBackdropPress",
 					swipe: "closeOnSwipe",
@@ -7253,6 +7256,11 @@
 			if ("children" in props) dom.rt.insert(node, () => props.children);
 			return node;
 		};
+		nsh.MediaSurface = nsh.gpuView("nsh/media-surface", { props: [
+			"trackId",
+			"fit",
+			"mirror"
+		] });
 		nsh.nativeModule = (specifier) => {
 			const namespace = modules.exports.get(specifier);
 			if (!namespace) throw new Error(`unknown native module ${specifier}`);

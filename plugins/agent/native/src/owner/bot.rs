@@ -65,6 +65,8 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionSend",
     "SessionRespond",
     "SessionStop",
+    "RoomSpaceObserve",
+    "RoomSpaceAct",
     "SessionManage",
     "Read",
     super::video_view::NAME,
@@ -1359,6 +1361,9 @@ impl ToolPreparer for Bot {
                 .collect::<Result<_, _>>()
                 .map_err(invalid)?;
             let discovery = input.discovery;
+            if context.execution.is_automation() && discovery.is_some() {
+                return Err(invalid("Discovery decisions require a live Bot turn"));
+            }
             let fingerprint =
                 send_user_fingerprint(&input.messages, &normalized_choices, &discovery)
                     .map_err(invalid)?;
@@ -1390,7 +1395,7 @@ impl ToolPreparer for Bot {
                                 Some(captured.validate_discovery_decision(&context, &decision.record, &decision.reason).await?)
                             }
                         } else { None };
-                        let proactive = captured
+                        let proactive = context.execution.is_automation() || captured
                             .is_proactive_bot_run(context.execution.run_id)
                             .await
                             .map_err(ToolError::Failed)?;
@@ -1623,6 +1628,10 @@ impl Owner {
         {
             return Err("bot_unavailable".into());
         }
+        if execution.is_automation() {
+            self.tool_store(context)?;
+            return Ok(());
+        }
         let view = self
             .durable
             .frontier(execution.run_id)
@@ -1702,6 +1711,7 @@ impl Owner {
             },
         ];
         let create = Create {
+            layout: None,
             host_capabilities: Default::default(),
             incognito: false,
             kind: SessionKind::Agent,

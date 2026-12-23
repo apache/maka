@@ -710,7 +710,7 @@ function createFakeTimers(initialNow = 100_000) {
   return { timers, advance, flushMicrotasks };
 }
 
-test('worker closes half-open WebSocket with pong_timeout and reconnects, and stays alive when pong arrives', async () => {
+function createWorkerWithFakeTimers(submitInbound) {
   const wsHub = createMockWsHub();
   const { timers, advance, flushMicrotasks } = createFakeTimers(100_000);
   const statuses = [];
@@ -730,9 +730,7 @@ test('worker closes half-open WebSocket with pong_timeout and reconnects, and st
       statuses.push({ status, detail: detail ?? null });
       return { kind: 'applied' };
     },
-    async submitInbound() {
-      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
-    },
+    submitInbound,
     async pullOutbox() {
       return { kind: 'ready', items: [], feedback: [] };
     },
@@ -793,6 +791,40 @@ test('worker closes half-open WebSocket with pong_timeout and reconnects, and st
     timers,
   );
 
+  return { coordinator, wsHub, statuses, advance, flushMicrotasks };
+}
+
+test('worker deduplicates only admitted events and messages across redelivery', async () => {
+  const attempts = [];
+  const { coordinator, wsHub, flushMicrotasks } = createWorkerWithFakeTimers(async ({ text }) => {
+    attempts.push(text);
+    if (attempts.length === 1) throw new Error('temporary admission failure');
+    if (attempts.length === 2) return { outcome: 'backpressure' };
+    return { outcome: 'accepted', sequence: attempts.length, feedbackStage: 'accepted' };
+  });
+  try {
+    await coordinator.reconcileNow();
+    await flushMicrotasks();
+    const send = (seq, message, event) =>
+      wsHub.pushFrame(1, makeInboundEventFrame(seq, message, event, String(seq)));
+    send(1n, 'm1', 'a'); // Throws.
+    send(2n, 'm1', 'a'); // Retry receives backpressure.
+    send(3n, 'm1', 'b'); // Fresh event, same message, accepted.
+    send(4n, 'm1', 'c'); // Duplicate message must not reserve event c.
+    send(5n, 'm2', 'b'); // Duplicate event.
+    send(6n, 'm2', 'c');
+    send(7n, 'sentinel', 'end');
+    await waitFor(() => attempts.includes('7'));
+    assert.deepEqual(attempts, ['1', '2', '3', '6', '7']);
+  } finally {
+    await coordinator.cleanup();
+  }
+});
+
+test('worker closes half-open WebSocket with pong_timeout and reconnects, and stays alive when pong arrives', async () => {
+  const { coordinator, wsHub, statuses, advance, flushMicrotasks } = createWorkerWithFakeTimers(
+    async () => ({ outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' }),
+  );
   try {
     await coordinator.reconcileNow();
     await flushMicrotasks();

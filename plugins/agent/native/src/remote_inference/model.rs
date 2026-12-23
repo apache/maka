@@ -36,7 +36,7 @@ use maka_agent_facts::{
     execution::ThinkingLevel,
     executor::BackendPreference,
     model::{
-        ToolInput,
+        ModelEvent, ToolInput,
         error::ModelError,
         prompt::{AssistantPart, ContentPart, FileData, Message, Prompt, ToolOutput},
         prompt_source::source::{
@@ -903,6 +903,23 @@ pub(crate) async fn handle_model_stream(
                     while let Some(item) = model_stream.next().await {
                         match item {
                             Ok(emission) => {
+                                if let ModelEvent::Finished { usage, .. } = &emission.event
+                                    && let RootStreamPeer::ModelShare { lease, .. } = &peer
+                                    && let Err(message) =
+                                        lease.record_tokens(usage.total_tokens()).await
+                                {
+                                    tracing::error!(%message, "Remote model usage accounting failed");
+                                    let _ = write_frame_cancellable(
+                                        &mut writer,
+                                        &ModelServerFrame::Error(ModelError::Adapter(
+                                            "model share usage accounting failed".into(),
+                                        )),
+                                        &exec_cancel,
+                                    )
+                                    .await;
+                                    failed = true;
+                                    break;
+                                }
                                 if write_frame_cancellable(
                                     &mut writer,
                                     &ModelServerFrame::Event(Box::new(emission.event)),

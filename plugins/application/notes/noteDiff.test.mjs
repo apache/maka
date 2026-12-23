@@ -129,6 +129,11 @@ test('locateSelectionLines disambiguates duplicate text by section and rejects s
   assert.equal(locateSelectionLines(md, 'dup', 'C'), null);
 });
 
+test('a line-leading inline code span leaves the next section visible', () => {
+  const md = '# A\nshared\n```a``b```\n# B\nshared';
+  assert.deepEqual(locateSelectionLines(md, 'shared', 'B'), { startLine: 5, endLine: 5 });
+});
+
 test('computeLineHunks splits large 600-line docs via unique anchors instead of collapsing to one hunk', () => {
   const beforeLines = Array.from({ length: 600 }, (_, i) => `line-${i + 1}`);
   const afterLines = [...beforeLines];

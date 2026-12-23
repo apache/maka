@@ -75,7 +75,7 @@ impl Turns {
             self.assistant_seen = false;
         }
         let category = category(row).map(|(_, category, _)| category);
-        if !self.explicit && category == Some("user") && self.assistant_seen {
+        if !self.explicit && matches!(category, Some("user" | "context")) && self.assistant_seen {
             self.current = None;
             self.assistant_seen = false;
         }
@@ -140,6 +140,9 @@ fn category(row: &Value) -> Option<(u8, &'static str, &Value)> {
                 _ => None,
             },
             "reasoning" => Some((2, "reasoning", payload)),
+            "function_call_output" if is_delegated_call_output(payload) => {
+                Some((2, "context", payload))
+            }
             "function_call"
             | "custom_tool_call"
             | "function_call_output"
@@ -208,7 +211,7 @@ pub async fn read(
                 }
             }
             if let Some((priority, category, item)) = category(&row)
-                && category != "tool"
+                && !matches!(category, "tool" | "context")
             {
                 let claims = if matches!(category, "user" | "system") {
                     let item = item.clone();
@@ -239,7 +242,7 @@ pub async fn read(
             let turn = turns.observe(row, raw.number)?;
             if let Some((priority, category, item)) = category(row) {
                 let retained = plan.active.contains(&turn);
-                let preferred = category == "tool"
+                let preferred = matches!(category, "tool" | "context")
                     || preferred
                         .get(&(turn.clone(), category.into()))
                         .is_some_and(|entry| entry.priority == priority);
@@ -383,6 +386,28 @@ pub async fn read(
                                 content::text(&text, true, options),
                             ));
                         }
+                        "context" => {
+                            // Codex delegated sub-threads inject parent prompts as
+                            // `function_call_output` items with `id` + `name` (e.g.
+                            // `codex_app` `create_thread` / `send_message_to_thread`) and
+                            // no local `function_call` or `call_id`. Preserve them as
+                            // context input rather than emitting an orphan ToolReturn.
+                            let output = item
+                                .get("output")
+                                .filter(|value| !value.is_null())
+                                .ok_or(Error::Invalid("Codex tool output is absent"))?;
+                            for part in
+                                delegated_output_parts(views, output, cwd.as_deref()).await?
+                            {
+                                if title.is_none()
+                                    && let ExactPart::Input { content, .. } = &part
+                                    && !content.text.trim().is_empty()
+                                {
+                                    title = Some(crate::transcript::title(&content.text));
+                                }
+                                parts.push((HistoricalRole::Context, part));
+                            }
+                        }
                         "tool" => match content::string(item, "type")? {
                             "function_call" | "custom_tool_call" => parts.push((
                                 HistoricalRole::Assistant,
@@ -489,6 +514,7 @@ fn is_skippable_response_item(row: &Value) -> bool {
                 | "tool_search_call"
                 | "tool_search_output"
                 | "additional_tools"
+                | "configuration_update"
                 | "image_generation_call"
                 | "agent_message"
                 | "ghost_snapshot"
@@ -496,6 +522,50 @@ fn is_skippable_response_item(row: &Value) -> bool {
                 | "compaction_summary"
         )
     )
+}
+
+fn is_delegated_call_output(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("function_call_output")
+        && matches!(item.get("call_id"), None | Some(Value::Null))
+        && item
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| crate::transcript::identity(id).is_ok())
+        && item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| crate::transcript::identity(name).is_ok())
+}
+
+async fn delegated_output_parts(
+    views: &(impl ReadSource + ?Sized),
+    output: &Value,
+    cwd: Option<&str>,
+) -> Result<Vec<ExactPart>, Error> {
+    match output {
+        Value::String(text) => Ok(vec![ExactPart::Input {
+            content: text.to_owned().into(),
+            media: vec![],
+        }]),
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for block in items {
+                if block.get("type").and_then(Value::as_str) == Some("output_text") {
+                    parts.push(ExactPart::Input {
+                        content: content::string(block, "text")?.to_owned().into(),
+                        media: vec![],
+                    });
+                } else {
+                    parts.push(content::input(views, block, cwd).await?);
+                }
+            }
+            Ok(parts)
+        }
+        value => Ok(vec![ExactPart::Input {
+            content: serde_json::to_string(value)?.into(),
+            media: vec![],
+        }]),
+    }
 }
 
 fn blocks(value: &Value) -> Vec<&Value> {
