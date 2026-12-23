@@ -75,9 +75,30 @@ fn lines(values: Vec<Value>) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn claude_exact_skips_non_message_auxiliary_records_with_embedded_message() {
+async fn claude_exact_reads_forked_history_and_skips_auxiliary_records() {
     let directory = tempfile::tempdir().unwrap();
     let bytes = lines(vec![
+        json!({
+            "type": "assistant",
+            "sessionId": "parent-1",
+            "uuid": "f-1",
+            "message": {
+                "content": [{"type": "tool_use", "id": "call-1", "name": "ToolSearch", "input": {}}]
+            }
+        }),
+        json!({
+            "type": "user",
+            "sessionId": "parent-1",
+            "uuid": "f-2",
+            "parentUuid": "f-1",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call-1",
+                    "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]
+                }]
+            }
+        }),
         json!({
             "type": "api-request-blob",
             "sessionId": "session-1",
@@ -155,10 +176,19 @@ async fn claude_exact_skips_non_message_auxiliary_records_with_embedded_message(
 
     assert_eq!(transcript.title, "Explain LayerFS");
     assert_eq!(transcript.cwd.as_deref(), Some("/workspace/demo"));
-    assert_eq!(sink.raw_records, 5);
-    assert_eq!(sink.messages.len(), 2);
-    assert_eq!(sink.messages[0].role, HistoricalRole::User);
-    assert_eq!(sink.messages[0].source_message_id.as_deref(), Some("u-1"));
-    assert_eq!(sink.messages[1].role, HistoricalRole::Assistant);
-    assert_eq!(sink.messages[1].source_message_id.as_deref(), Some("a-1"));
+    assert_eq!(sink.raw_records, 7);
+    let messages: Vec<_> = sink
+        .messages
+        .iter()
+        .map(|message| (message.role, message.source_message_id.as_deref()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (HistoricalRole::Assistant, Some("f-1")),
+            (HistoricalRole::Tool, Some("f-2")),
+            (HistoricalRole::User, Some("u-1")),
+            (HistoricalRole::Assistant, Some("a-1")),
+        ]
+    );
 }

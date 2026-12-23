@@ -50,6 +50,7 @@ import {
   layered,
   quietFocusStyle,
   radius,
+  SearchClearButton,
   sheetStyle,
   stateLayer,
   textTooltip,
@@ -436,22 +437,7 @@ export function StageLaunchpad(props: {
                 color: C.text,
               }}
             />
-            <If when={query().length > 0}>
-              <Button
-                accessibilityLabel={tr('Clear')}
-                onPress={() => query.set('')}
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: radius(PILL),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon name="close" size={12} color={C.muted} />
-              </Button>
-            </If>
+            <SearchClearButton visible={query().length > 0} onPress={() => query.set('')} />
           </View>
 
           {/* Instant Search Results */}

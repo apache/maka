@@ -45,6 +45,7 @@ import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import { PreviewSession } from '../../state/previewSession';
 import { sizeLabel } from './AttachmentStrip';
+import { PreviewImage } from './PreviewImage';
 
 function previewGlass(interactive = false) {
   if (hasLiquidGlass) return glassSurfaceStyle(22, { interactive });
@@ -338,7 +339,7 @@ function PreviewBody(
                 scrollbar={false}
                 style={{ flex: 1 }}
               >
-                <Image
+                <PreviewImage
                   testID="chat-image-preview"
                   sharedElement={zoomSource(props.preview)}
                   src={file()}

@@ -200,6 +200,49 @@ impl IosAttachments {
         Later::new(media::share(blob.0, name))
     }
 
+    pub fn scan_text_available(&self, sys: System) -> Later<bool> {
+        if !sys.access.allows_picker() {
+            return Later::new(ready(Ok::<_, JsError>(false)));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Later::new(ready(Ok::<_, JsError>(false)))
+        }
+
+        #[cfg(target_os = "ios")]
+        Later::new(async {
+            nsh_core::element::run_on_main_thread(|| {
+                let view = objc2_ui_kit::UITextView::new(objc2::MainThreadMarker::new().unwrap());
+                // SAFETY: iOS 15 standard edit action, with no sender.
+                unsafe {
+                    view.canPerformAction_withSender(objc2::sel!(captureTextFromCamera:), None)
+                }
+            })
+            .await
+            .map_err(|err| JsError::Error(err.to_string()))
+        })
+    }
+
+    pub fn live_text(&self, image: nsh_core::element::NodeRef) {
+        #[cfg(target_os = "ios")]
+        drop(nsh_core::element::run_on_main_thread(move || {
+            use objc2::MainThreadMarker;
+            use objc2_ui_kit::UIView;
+
+            unsafe extern "C" {
+                fn maka_live_text(view: &UIView);
+            }
+
+            let mtm = MainThreadMarker::new().expect("NSH iOS main thread");
+            if let Some(view) = nsh_platform_ios::native_view(mtm, image.0) {
+                // SAFETY: Swift borrows this retained view on the main thread.
+                unsafe { maka_live_text(&view) };
+            }
+        }));
+        #[cfg(not(target_os = "ios"))]
+        let _ = image;
+    }
+
     pub fn scan_available(&self, sys: System) -> Later<bool> {
         if !sys.access.allows_picker() {
             return Later::new(ready(Ok::<_, JsError>(false)));

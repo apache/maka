@@ -4393,7 +4393,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   hostForRoot: () => targetHost,
                 });
               }}
-              groupsLoaded={() => allSessionGroupsLoaded()}
               groupsError={() => activeSessionGroupsError()}
               blocked={() => !isGroupTargetRootOnline(dialog.targetRootId) || groupBusy()}
               close={closeDialog}

@@ -428,7 +428,7 @@ impl InputState {
         Rc::new_cyclic(|weak: &std::rc::Weak<InputState>| {
             let weak_view = view.downgrade();
             let editor = make_editor(
-                surface.hwnd(),
+                surface.display_hwnd(),
                 view.id(),
                 weak_view.clone(),
                 weak.clone(),
@@ -888,21 +888,8 @@ impl InputState {
         }
     }
 
-    /// Computes the content box's window-pixel origin and client-to-window
-    /// coordinate transform for `view` at owner-window DPI scale `s`.
-    fn geometry_of(
-        view: &NshView,
-        content: Bounds<Points>,
-        s: f32,
-    ) -> ((i32, i32), richedit::ClientTransform) {
-        Self::geometry_of_scales(view, content, s, s)
-    }
-
-    /// Computes the content box's window-pixel origin and client-to-window
-    /// coordinate transform when RichEdit client layout uses `client_scale`
-    /// (e.g., an offscreen/clamped projected pass) and the showing window uses
-    /// `window_scale`.
     fn geometry_of_scales(
+        surface: &Surface,
         view: &NshView,
         content: Bounds<Points>,
         client_scale: f32,
@@ -919,6 +906,19 @@ impl InputState {
             1.0
         };
         let content_to_window = view.to_window().map(|m| {
+            let m = if let Some(at) = surface.portal.get().and_then(|portal| portal.placement()) {
+                let t = at.matrix;
+                let mut outer = crate::geom::Mat4::new();
+                outer.m[0][0] = t.M11;
+                outer.m[0][1] = t.M12;
+                outer.m[1][0] = t.M21;
+                outer.m[1][1] = t.M22;
+                outer.m[3][0] = t.M31 / window_scale;
+                outer.m[3][1] = t.M32 / window_scale;
+                m.then(&outer)
+            } else {
+                m
+            };
             crate::geom::Mat4::new()
                 .translate(content.origin.x.0, content.origin.y.0)
                 .then(&m)
@@ -954,7 +954,7 @@ impl InputState {
             crate::window::dpi(shown) as f32 / 96.0
         };
         let content = content_rect(view, self);
-        let (origin, transform) = Self::geometry_of(view, content, s);
+        let (origin, transform) = Self::geometry_of_scales(&surface, view, content, s, s);
         self.set_size((content.size.width.0, content.size.height.0));
         let scale_changed = self.scale.replace(s) != s;
         self.origin.set(origin);
@@ -1069,7 +1069,7 @@ impl InputState {
             }
         }
         let text = String::from_utf16_lossy(&units);
-        let shown_in = self.view.upgrade().map_or(surface.hwnd(), |v| {
+        let shown_in = self.view.upgrade().map_or(surface.display_hwnd(), |v| {
             crate::app_window::hwnd_showing(&surface, &v)
         });
         let mut bits = base_bits(&self.config.borrow());
@@ -1080,7 +1080,7 @@ impl InputState {
             bits &= !TXTBIT_D2DDWRITE;
         }
         let Some(new_editor) = make_editor(
-            surface.hwnd(),
+            surface.display_hwnd(),
             self.id,
             self.view.clone(),
             self.me.clone(),
@@ -1214,7 +1214,7 @@ impl InputState {
         };
         let s = self.scale.get().max(0.01);
         // Points → pixels → the twips RichEdit converts back at GDI's DPI.
-        let twips = 1440.0 / richedit::dpi(surface.hwnd());
+        let twips = 1440.0 / richedit::dpi(surface.display_hwnd());
         let config = self.config.borrow();
         let style = &config.style;
         let color = self.anim_color.get().unwrap_or(style.color);
@@ -1535,8 +1535,9 @@ impl InputState {
                 // not the target's: scaled to the target's (nothing on a
                 // monitor at the system's scale), then the origin comes
                 // back to the view's points.
-                let k = Surface::by_key(self.surface)
-                    .map_or(1.0, |surface| richedit::target_scale(surface.hwnd(), s));
+                let k = Surface::by_key(self.surface).map_or(1.0, |surface| {
+                    richedit::target_scale(surface.display_hwnd(), s)
+                });
                 dc.SetTransform(&Matrix3x2 {
                     M11: k,
                     M12: 0.0,
@@ -1582,7 +1583,7 @@ impl Hosted for InputState {
             };
             let content = content_rect(&view, self);
             let (origin, transform) =
-                Self::geometry_of_scales(&view, content, cx.scale, window_scale);
+                Self::geometry_of_scales(&surface, &view, content, cx.scale, window_scale);
             self.origin.set(origin);
             self.client_transform.set(transform);
             shown = Some(hwnd);
@@ -3033,9 +3034,18 @@ fn update_ime(surface: &Surface) {
                 })
         })
         .map(|v| crate::app_window::hwnd_showing(surface, &v));
-    let host = surface.hwnd();
+    let host = surface.display_hwnd();
+    if surface.portal.get().is_some() && !window_active_in(surface, nsh_core::ROOT_ID) {
+        return;
+    }
     for hwnd in crate::app_window::hwnds(surface).into_iter().chain([host]) {
         if hwnd.is_invalid() {
+            continue;
+        }
+        // A host mounting another field must leave the focused plugin's
+        // IME association alone. Both editors share the same real HWND.
+        let window = crate::window::app_window_root(hwnd).unwrap_or(nsh_core::ROOT_ID);
+        if crate::keyboard::focused_plugin(surface, window).is_some() {
             continue;
         }
         let on = shown.is_some_and(|w| hwnd == w || hwnd == host);
@@ -3075,7 +3085,7 @@ pub(crate) fn commit_composition(view: &NshView) {
 #[cfg(test)]
 struct CompositionRecorder {
     log: Vec<(isize, NOTIFY_IME_INDEX)>,
-    dispatch_end: bool,
+    reply: fn(&Surface, HWND),
 }
 
 #[cfg(test)]
@@ -3089,6 +3099,22 @@ pub(crate) fn record_composition_notifications_for_test<T>(
     dispatch_end: bool,
     f: impl FnOnce() -> T,
 ) -> (T, Vec<(HWND, NOTIFY_IME_INDEX)>) {
+    let reply: fn(&Surface, HWND) = if dispatch_end {
+        |surface, hwnd| {
+            let surface = Surface::by_key(surface.key()).unwrap();
+            let _ = ime(&surface, hwnd, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+        }
+    } else {
+        |_, _| {}
+    };
+    with_ime_reply_for_test(reply, f)
+}
+
+#[cfg(test)]
+pub(crate) fn with_ime_reply_for_test<T>(
+    reply: fn(&Surface, HWND),
+    f: impl FnOnce() -> T,
+) -> (T, Vec<(HWND, NOTIFY_IME_INDEX)>) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -3100,7 +3126,7 @@ pub(crate) fn record_composition_notifications_for_test<T>(
     COMPOSITION_NOTIFICATIONS.with(|slot| {
         *slot.borrow_mut() = Some(CompositionRecorder {
             log: Vec::new(),
-            dispatch_end,
+            reply,
         });
     });
     let _reset = Reset;
@@ -3152,14 +3178,13 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
     if hwnd.is_invalid() {
         return;
     }
+    let _target = crate::window::notifying_plugin(hwnd, surface);
     #[cfg(test)]
-    let dispatch_end = COMPOSITION_NOTIFICATIONS.with(|slot| {
-        if let Some(recorder) = slot.borrow_mut().as_mut() {
-            recorder.log.push((hwnd.0 as isize, action));
-            recorder.dispatch_end
-        } else {
-            false
-        }
+    let reply = COMPOSITION_NOTIFICATIONS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let recorder = slot.as_mut()?;
+        recorder.log.push((hwnd.0 as isize, action));
+        Some(recorder.reply)
     });
     // SAFETY: the context is released after use.
     unsafe {
@@ -3170,16 +3195,8 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
         }
     }
     #[cfg(test)]
-    if dispatch_end && let Some(surface_rc) = Surface::by_key(surface.key()) {
-        // Mirror Windows synchronously dispatching WM_IME_ENDCOMPOSITION back
-        // through the window procedure while ImmNotifyIME is on the stack.
-        let _ = ime(
-            &surface_rc,
-            hwnd,
-            WM_IME_ENDCOMPOSITION,
-            WPARAM(0),
-            LPARAM(0),
-        );
+    if let Some(reply) = reply {
+        reply(surface, hwnd);
     }
 }
 
@@ -3281,7 +3298,11 @@ pub(crate) fn ime(
     if surface.input_paused.get() && !surface.blurring_for_pause.get() && !is_replaying(surface) {
         return Some(LRESULT(0));
     }
-    let window = crate::window::app_window_root(hwnd).unwrap_or(nsh_core::ROOT_ID);
+    let window = if surface.portal.get().is_some() && hwnd == surface.display_hwnd() {
+        nsh_core::ROOT_ID
+    } else {
+        crate::window::app_window_root(hwnd).unwrap_or(nsh_core::ROOT_ID)
+    };
     let view = focused_in(surface, window)?;
     let input = input_of(&view)?;
     let lparam = if msg == WM_IME_SETCONTEXT {
@@ -3941,7 +3962,7 @@ pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
     char_input_now(surface, text);
 }
 
-fn char_input_now(surface: &Rc<Surface>, text: &str) {
+pub(crate) fn char_input_now(surface: &Rc<Surface>, text: &str) {
     let Some(view) = focused_in(surface, surface.input_root().id()) else {
         return;
     };

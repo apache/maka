@@ -76,29 +76,18 @@ impl TerminalGrid {
             if write_err.is_some() {
                 return;
             }
-            let cap = maka_plugin_core::terminal::history_rows(live.screen.size().cols());
-            let prev_hist = live.screen.history_size();
-            let prev_alt = View::Live(&live.screen).is_alternate_screen();
             if let Err(err) = live.write(slice, false) {
                 write_err = Some(err);
                 return;
             }
-            let view = View::Live(&live.screen);
-            let new_hist = view.history_size();
-            if !prev_alt
-                && !view.is_alternate_screen()
-                && cap > 0
-                && prev_hist >= cap
-                && new_hist >= cap
-            {
-                let lf = slice.iter().filter(|&&b| b == b'\n').count();
-                if lf > 0 {
-                    meta.shift_lines(lf);
-                }
+            match live.screen.history_shift() {
+                Some(dropped) => meta.shift_lines(dropped),
+                None => meta.clear_positions(),
             }
             let Some(event) = event else {
                 return;
             };
+            let view = View::Live(&live.screen);
             let abs_line = view.history_size() + usize::from(view.cursor().y);
             match event {
                 OscEvent::Title(title) => meta.title = title,
@@ -428,5 +417,87 @@ impl Decoder {
         }
         self.pending.drain(..consumed);
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COLS: u16 = 1024;
+    const ROWS: usize = 4;
+    const PROMPT: &[u8] = b"\x1b]133;A\x07";
+
+    fn send(grid: &mut TerminalGrid, bytes: &[u8]) {
+        let size = json!({"cols": COLS, "rows": ROWS});
+        grid.apply(json!({
+            "kind": "data",
+            "sequence": grid.after + 1,
+            "size": size,
+            "initialSize": size,
+            "dataBase64": STANDARD.encode(bytes),
+        }))
+        .unwrap();
+    }
+
+    fn near_cap() -> TerminalGrid {
+        let mut grid = TerminalGrid::new(json!({"cols": COLS, "rows": ROWS})).unwrap();
+        let cap = maka_plugin_core::terminal::history_rows(COLS);
+        send(&mut grid, PROMPT);
+        send(&mut grid, &[b'\n'; ROWS - 1]);
+        send(&mut grid, &vec![b'\n'; cap - 1]);
+        send(&mut grid, PROMPT);
+        assert_eq!(grid.view().history_size(), cap - 1);
+        assert_eq!(grid.prompt_lines().len(), 2);
+        grid
+    }
+
+    #[test]
+    fn prompt_lines_follow_history_evictions_at_and_across_the_cap() {
+        let mut grid = near_cap();
+        let last = grid.prompt_lines()[1];
+        send(&mut grid, b"\n");
+        assert_eq!(grid.prompt_lines(), &[0, last]);
+        send(&mut grid, b"\n");
+        assert_eq!(grid.prompt_lines(), &[last - 1]);
+        send(&mut grid, b"\n\n\n");
+        assert_eq!(grid.prompt_lines(), &[last - 4]);
+
+        let mut grid = near_cap();
+        send(&mut grid, b"\n\n\n");
+        assert_eq!(grid.prompt_lines(), &[last - 2]);
+
+        let mut grid = near_cap();
+        send(&mut grid, b"\x1b[H\n\n");
+        assert_eq!(grid.prompt_lines(), &[0, last]);
+        send(&mut grid, b"\n\n\n");
+        assert_eq!(grid.prompt_lines(), &[last - 1]);
+    }
+
+    #[test]
+    fn prompt_lines_ignore_alternate_output_and_track_wraps_and_scroll_regions() {
+        let mut grid = near_cap();
+        let last = grid.prompt_lines()[1];
+        send(&mut grid, b"\x1b[?1049h\n\n\n\n\n\x1b[?1049l");
+        assert_eq!(grid.prompt_lines(), &[0, last]);
+        send(&mut grid, b"\x1b[2;4r\x1b[4;1H\n\n\n\x1b[r\x1b[4;1H");
+        assert_eq!(grid.prompt_lines(), &[0, last]);
+        send(&mut grid, &vec![b'x'; usize::from(COLS) * 2 + 1]);
+        assert_eq!(grid.prompt_lines(), &[last - 1]);
+        send(&mut grid, b"\x1b[2S");
+        assert_eq!(grid.prompt_lines(), &[last - 3]);
+        send(&mut grid, b"x\x1b[2J");
+        assert_eq!(grid.prompt_lines(), &[last - 3 - ROWS]);
+    }
+
+    #[test]
+    fn prompt_lines_do_not_survive_scrollback_clear_or_terminal_reset() {
+        let mut grid = near_cap();
+        send(&mut grid, b"\x1b[3J\n\n");
+        assert!(grid.prompt_lines().is_empty());
+        send(&mut grid, PROMPT);
+        assert_eq!(grid.prompt_lines().len(), 1);
+        send(&mut grid, b"\x1bc");
+        assert!(grid.prompt_lines().is_empty());
     }
 }
