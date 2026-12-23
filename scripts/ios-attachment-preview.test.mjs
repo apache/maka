@@ -17,6 +17,12 @@
  * under the License.
  */
 
+import * as policy from '../products/maka/ios-shell/app/state/attachmentPolicy.ts';
+import * as intake from '../products/maka/ios-shell/app/state/attachmentIntake.ts';
+import { PreviewSession } from '../products/maka/ios-shell/app/state/previewSession.ts';
+import { mkdtempDisposableSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -39,46 +45,56 @@ function signal(value) {
   return read;
 }
 
-function quickLookPreview(t, markup) {
-  const modal = new URL('../screens/chats/AttachmentPreviewModal.tsx', file);
-  const { code } = transformSync(readFileSync(modal, 'utf8'), { loader: 'tsx', format: 'cjs' });
-  const pending = Promise.withResolvers();
-  const dispose = t.mock.fn();
-  const warn = t.mock.fn();
-  let unmount;
-  const modules = {
-    nsh: {
-      signal,
-      effect: (fn) => fn(),
-      cleanup: (fn) => {
-        unmount = fn;
-      },
-    },
+test('only a saved, live preview can append a copy to its opening draft', async () => {
+  const owner = { rootId: 'host', sessionId: 'chat', generation: 1 };
+  const original = new File(['original'], 'Screenshot.png', { type: 'image/png' });
+  const copy = new File(['edited'], 'Markup.jpg', { type: 'image/jpeg' });
+  let items = [];
+  const append = (blob, target = owner) => {
+    const image = { ...target, name: blob.name, blob };
+    if (!policy.belongsToDraft(image, 'host', 'chat', 1)) return false;
+    items = policy.putAttachment(items, policy.imageEntry(image, items.length));
+    return true;
   };
-  const mod = { exports: {} };
-  compileFunction(code, ['module', 'require', 'console'])(mod, (name) => modules[name], { warn });
-  const { action, quickLook } = mod.exports.createPreviewActions(
-    () => 'blob:report',
-    () => ({ present: () => pending.promise, dispose }),
-    markup,
+  assert.equal(append(original), true);
+  for (const change of [{ rootId: 'other' }, { sessionId: 'other' }, { generation: 2 }])
+    assert.equal(append(copy, { ...owner, ...change }), false);
+  const source = items[0].local.url;
+  for (const outcome of ['cancel', 'failed', 'disposed', 'late rejection', 'changed', 'saved']) {
+    const dir = mkdtempDisposableSync(join(tmpdir(), 'preview-'));
+    const session = new PreviewSession({ dispose: dir.remove });
+    const pending = Promise.withResolvers();
+    let current = source;
+    const target = { add: append };
+    const editing = session.present(source, () => current, pending.promise, target.add);
+    target.add = () => assert.fail('must not use the newly selected draft');
+    if (outcome === 'disposed' || outcome === 'late rejection') session.dispose();
+    if (outcome === 'changed') current = null;
+    assert.equal(items.length, 1);
+    if (outcome === 'failed' || outcome === 'late rejection')
+      pending.reject(new Error('Invalid Markup image'));
+    else pending.resolve(outcome === 'cancel' ? null : copy);
+    if (outcome === 'failed') await assert.rejects(editing, /Invalid Markup/);
+    else assert.equal(await editing, ['cancel', 'saved'].includes(outcome) ? null : undefined);
+    if (existsSync(dir.path)) {
+      assert.ok(!['disposed', 'late rejection'].includes(outcome));
+      session.dispose();
+    }
+    assert.equal(existsSync(dir.path), false);
+  }
+  assert.deepEqual(
+    await Promise.all(
+      items.map(async ({ info, local }) => {
+        const blob = await (await fetch(local.url)).blob();
+        URL.revokeObjectURL(local.url);
+        return [info.name, await blob.text(), blob.type];
+      }),
+    ),
+    [
+      ['Screenshot.png', 'original', 'image/png'],
+      ['Markup.jpg', 'edited', 'image/jpeg'],
+    ],
   );
-  return { pending, action, quickLook, unmount, dispose, warn };
-}
-
-test('Quick Look ignores a rejection after unmount', async (t) => {
-  const { pending, action, quickLook, unmount, dispose, warn } = quickLookPreview(
-    t,
-    () => undefined,
-  );
-  const presenting = quickLook('blob:report');
-  assert.equal(action(), 'preview');
-  unmount();
-  assert.equal(dispose.mock.callCount(), 1);
-  const changes = t.mock.method(action, 'set');
-  pending.reject(new Error('Could not present Quick Look'));
-  await presenting;
-  assert.equal(warn.mock.callCount(), 0);
-  assert.equal(changes.mock.callCount(), 0);
 });
 
 function chat(t, bytes, intercept, attachmentRange) {
@@ -429,6 +445,8 @@ function attachmentDraft({ upload, pickMedia, pickFiles, showToast }) {
   const source = new URL('./attachments.ts', file);
   const { code } = transformSync(readFileSync(source, 'utf8'), { loader: 'ts', format: 'cjs' });
   const modules = {
+    './attachmentPolicy': policy,
+    './attachmentIntake': intake,
     nsh: {
       signal,
       computed: (fn) => fn,
@@ -465,164 +483,118 @@ function attachmentDraft({ upload, pickMedia, pickFiles, showToast }) {
   return { composer, snapshot };
 }
 
-test('pasted files share attachment review, batch limits and upload', async (t) => {
-  const showToast = t.mock.fn();
-  const upload = t.mock.fn(async (_root, _generation, sessionId, _attempt, name, url) => {
-    const blob = await (await fetch(url)).blob();
-    return {
-      kind: 'uploaded',
-      attachment: { id: name, name, mimeType: blob.type, bytes: blob.size, sessionId },
-    };
-  });
-  const { composer, snapshot } = attachmentDraft({ upload, showToast });
-  const target = composer.dropTarget(() => true);
+const MiB = 1024 ** 2;
+
+function uploaded(entry, id) {
+  const attachment = { ...entry.info, sessionId: 'chat', id };
+  return intake.settleUpload(
+    { ...entry, kind: 'uploading', attempt: id, phase: 'confirming' },
+    { kind: 'uploaded', attachment },
+    'chat',
+    entry.local?.picker,
+  );
+}
+
+test('paste and drop review whole batches; picks preserve order across batches and completions', async () => {
+  const drafts = new Map();
+  const text = { text: 'hello', files: [], tooLarge: [], uris: [] };
   const image = new File(['png'], 'image.png', { type: 'image/png' });
   const pdf = new File(['document'], 'report.pdf', { type: 'application/pdf' });
-  const text = { text: 'hello', files: [], tooLarge: [], uris: [] };
-  target.paste(text);
-  assert.equal(target.review(), null);
-  assert.equal(showToast.mock.callCount(), 0);
-  target.paste({ ...text, files: [image], tooLarge: [{ name: 'large.pdf' }] });
-  assert.equal(showToast.mock.calls[0].arguments[0], '{name} exceeds 16 MiB');
-  assert.equal(target.review(), null);
-  target.paste({ ...text, files: [image, pdf] });
-  assert.equal(upload.mock.callCount(), 0);
-  target.review().confirm();
-  await Promise.all(upload.mock.calls.map((call) => call.result));
-  assert.deepEqual(snapshot(), [
-    { id: image.name, name: image.name, mimeType: image.type, bytes: image.size },
-    { id: pdf.name, name: pdf.name, mimeType: pdf.type, bytes: pdf.size },
-  ]);
-  const files = Array.from({ length: 5 }, (_, i) => new File(['text'], i + '.txt'));
-  target.paste({ ...text, files });
-  assert.equal(target.review().entries.length, files.length);
-  target.review().confirm();
-  target.enter({ mimeTypes: files.map((file) => file.type) });
-  assert.equal(target.hovering(), true);
-  target.receive({ files: files.map((file) => ({ file, name: file.name, status: 'read' })) });
-  target.review().confirm();
-  await Promise.all(upload.mock.calls.map((call) => call.result));
-  assert.deepEqual(
-    snapshot().map(({ name }) => name),
-    [image, pdf, ...files, ...files].map((file) => file.name),
-  );
-  assert.equal(composer.canPick(), true);
-  assert.equal(showToast.mock.callCount(), 1);
-  const large = new File([new Uint8Array(16 * 1024 ** 2)], 'large.pdf');
-  target.paste({ ...text, files: [large, large, large, large] });
-  assert.equal(target.review(), null);
-  assert.match(showToast.mock.calls[1].arguments[0], /memory/);
-  assert.equal(snapshot().length, 12);
-  for (const item of composer.items()) composer.remove(item.key);
-});
-
-test('file and photo picks append every item beyond four in selection order', async () => {
+  const paste = (files, tooLarge = []) =>
+    intake.reviewBatch(intake.pasteBatch({ ...text, files, tooLarge }), drafts);
+  assert.equal(intake.pasteBatch(text), undefined);
+  assert.deepEqual(paste([image], [{ name: 'large.pdf' }]), {
+    kind: 'too_large',
+    name: 'large.pdf',
+  });
+  assert.equal(paste(Array(101).fill(image)).kind, 'limit');
   const files = Array.from(
     { length: 6 },
-    (_, i) => new File(['img'], i + '.jpg', { type: 'image/jpeg' }),
+    (_, i) => new File([String(i)], i + '.jpg', { type: 'image/jpeg' }),
   );
-  const { composer, snapshot } = attachmentDraft({
-    pickFiles: async ({ limit }) =>
-      files
-        .slice(0, limit)
-        .map((file) => ({ file, name: file.name, type: file.type, size: file.size })),
-    pickMedia: async (_, limit) =>
-      files.slice(0, limit).map((file) => ({
-        video: false,
-        name: file.name,
-        load: async () => ({ name: file.name }),
-        encode: async () => file,
-        dispose() {},
-      })),
-    upload: async (_, __, sessionId, id, name) => ({
-      kind: 'uploaded',
-      attachment: { sessionId, id, name, mimeType: 'image/jpeg', bytes: 3 },
-    }),
-  });
-  await composer.pick('files');
-  await composer.pick('photos');
-  await setImmediate();
-  assert.deepEqual(
-    snapshot().map(({ name }) => name),
-    [...files, ...files].map((file) => file.name),
+  const drop = intake.reviewBatch(
+    files.map((file) => ({ file, name: file.name, status: 'read' })),
+    drafts,
   );
-  for (const item of composer.items()) composer.remove(item.key);
-});
-
-test('Markup adds a separate copy to the opening draft only after save', async (t) => {
-  const upload = t.mock.fn(async (root, generation, sessionId, _, name, url) => {
-    const blob = await (await fetch(url)).blob();
-    return {
-      kind: 'uploaded',
-      attachment: { sessionId, name, id: await blob.text(), mimeType: blob.type, bytes: blob.size },
-    };
-  });
-  const { composer } = attachmentDraft({ upload });
-  const owner = { rootId: 'host', sessionId: 'chat', generation: 1 };
-  const add = (blob, target = owner) =>
-    composer.addDraftImage({ ...target, name: blob.name, blob });
-  const original = new File(['original'], 'Screenshot.png', { type: 'image/png' });
-  const copy = new File(['edited'], 'Markup.jpg', { type: 'image/jpeg' });
-  assert.equal(add(original), true);
-  assert.equal(add(copy, { ...owner, sessionId: 'other' }), false);
-  assert.equal(add(copy, { ...owner, generation: 2 }), false);
-  for (const outcome of ['cancel', 'failed', 'disposed', 'saved']) {
-    let target = add;
-    const preview = quickLookPreview(t, () => target);
-    const editing = preview.quickLook('blob:report');
-    target = () => assert.fail('must not use the newly selected draft');
-    if (outcome === 'disposed') preview.unmount();
-    assert.equal(upload.mock.callCount(), 1);
-    if (outcome === 'failed') preview.pending.reject(new Error('Invalid Markup image'));
-    else preview.pending.resolve(outcome === 'cancel' ? null : copy);
-    await editing;
-    if (outcome === 'failed') assert.equal(preview.action(), 'previewFailed');
+  const expected = [image, pdf, ...files, ...files, ...files, ...files];
+  let items = [];
+  for (const batch of [
+    paste([image, pdf]).accepted,
+    paste(files).accepted,
+    drop.accepted,
+    ...['files', 'photos'].map((picker) => files.slice(0, intake.selectionLimit(picker))),
+  ]) {
+    const start = items.length;
+    for (const blob of batch) {
+      const key = items.length;
+      const entry = policy.imageEntry({ blob, name: blob.name }, key);
+      items = policy.putAttachment(items, {
+        ...entry,
+        kind: 'uploading',
+        attempt: String(key),
+        phase: 'waiting',
+      });
+    }
+    assert.equal(policy.snapshot(items), null);
+    for (let key = items.length - 1; key >= start; key--) {
+      const item = items[key];
+      const bytes = await (await fetch(item.local.url)).text();
+      assert.equal(bytes, await expected[key].text());
+      items = policy.putAttachment(items, uploaded(item, String(key)), key);
+    }
+    drafts.set('chat', items);
   }
-  assert.equal(upload.mock.callCount(), 2);
-  assert.deepEqual(upload.mock.calls[1].arguments.slice(0, 3), ['host', 1, 'chat']);
-  await Promise.all(upload.mock.calls.map((call) => call.result));
   assert.deepEqual(
-    composer.items().map((item) => [item.info.id, item.info.mimeType]),
-    [
-      ['original', 'image/png'],
-      ['edited', 'image/jpeg'],
-    ],
+    policy.snapshot(items),
+    expected.map((file, i) => ({
+      id: String(i),
+      name: file.name,
+      mimeType: file.type,
+      bytes: file.size,
+    })),
   );
-  for (const item of composer.items()) composer.remove(item.key);
+  assert.equal(intake.selectionLimit('files'), 100);
+  assert.equal(intake.selectionLimit('photos', 0), 1);
+  const large = new File([new Uint8Array(16 * MiB)], 'large.pdf');
+  assert.equal(paste(Array(4).fill(large)).kind, 'memory');
+  assert.equal(policy.snapshot(items).length, 26);
+  for (const item of items) URL.revokeObjectURL(item.local.url);
 });
 
-test('Markup checks resident bytes at save and frees space when an image is removed', async (t) => {
-  const upload = t.mock.fn(async (_, __, sessionId, id, name) => ({
-    kind: 'uploaded',
-    attachment: { sessionId, id, name, mimeType: 'image/jpeg', bytes: sizes.get(name) },
-  }));
-  const { composer, snapshot } = attachmentDraft({ upload });
-  const owner = { rootId: 'host', sessionId: 'chat', generation: 1 };
-  const sizes = new Map();
-  const add = (blob) => {
-    sizes.set(blob.name, blob.size);
-    return composer.addDraftImage({ ...owner, blob, name: blob.name });
-  };
-  const full = new File([new Uint8Array(16 * 1024 ** 2)], 'original.jpg', { type: 'image/jpeg' });
+test('Markup rechecks the shared resident budget at save and removal restores capacity', async () => {
+  const drafts = new Map();
+  const full = new File([new Uint8Array(16 * MiB)], 'original.jpg', { type: 'image/jpeg' });
   const copy = new File(['edited'], 'Markup.jpg', { type: 'image/jpeg' });
-  for (let i = 0; i < 3; i++) assert.equal(add(full), true);
-  const preview = quickLookPreview(t, () => add);
-  const editing = preview.quickLook('blob:report');
+  let key = 0;
+  const add = (blob, owner = 'chat') => {
+    if (blob.size > intake.availableBytes(drafts)) return false;
+    const entry = policy.imageEntry({ blob, name: blob.name }, ++key);
+    drafts.set(owner, policy.putAttachment(drafts.get(owner) ?? [], uploaded(entry, String(key))));
+    return true;
+  };
+  assert.equal(add(full, 'other'), true);
+  for (let i = 0; i < 2; i++) assert.equal(add(full), true);
+  const dir = mkdtempDisposableSync(join(tmpdir(), 'preview-'));
+  const session = new PreviewSession({ dispose: dir.remove });
+  const pending = Promise.withResolvers();
+  const editing = session.present('original', () => 'original', pending.promise, add);
   assert.equal(add(full), true);
-  preview.pending.resolve(copy);
-  await editing;
-  assert.equal(preview.action(), 'previewFailed');
-  assert.equal(upload.mock.callCount(), 4);
-  assert.equal(snapshot().length, 4);
-  composer.remove(composer.items()[0].key);
+  assert.equal(intake.availableBytes(drafts), 0);
+  pending.resolve(copy);
+  assert.equal(await editing, 'previewFailed');
+  session.dispose();
+  assert.equal(key, 4);
+  const [removed] = drafts.get('other');
+  drafts.delete('other');
+  URL.revokeObjectURL(removed.local.url);
+  assert.equal(intake.availableBytes(drafts), 16 * MiB);
   assert.equal(add(copy), true);
   assert.equal(add(copy), true);
-  await Promise.all(upload.mock.calls.map((call) => call.result));
   assert.deepEqual(
-    snapshot().map((item) => item.name),
+    policy.snapshot(drafts.get('chat')).map((item) => item.name),
     [full.name, full.name, full.name, copy.name, copy.name],
   );
-  for (const item of composer.items()) composer.remove(item.key);
+  for (const item of drafts.get('chat')) URL.revokeObjectURL(item.local.url);
 });
 
 test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
