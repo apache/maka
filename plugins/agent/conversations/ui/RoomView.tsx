@@ -199,6 +199,7 @@ export function RoomView(props: {
 
   const foreground = createWindowForeground();
   const rooms = createRoomWorkspace({
+    deploymentRevision: () => props.runtime?.source()?.revision,
     host: props.host,
     directory: input.directory,
     selected,

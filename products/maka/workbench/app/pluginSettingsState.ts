@@ -38,6 +38,7 @@ import type {
   ManagementResultForDeploymentRef,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { readManagedInstances, type SettingsOperations } from './settingsOperations';
+import { installCommunityRoomPlugin, latestRoomPackages } from './roomSpacesCore';
 import { createRootUiSettings } from './rootUiSettingsState';
 import { createSettingsDiscard } from './settingsDiscard';
 import { allocateGroupBase, groupManagedInstances, type PluginEntryGroup } from './pluginGrouping';
@@ -225,19 +226,11 @@ export function createPluginSettings(
   const inspectedRepos = signal<Record<string, CommunityPluginRepo>>({});
   const updateFeedback = signal<PluginUpdateFeedback | null>(null);
   const installedCommunityIds = signal<Record<string, string>>({});
-  const installedRoomPackages = signal<Map<string, { version: string | null }>>(new Map());
+  const installedRoomPackages = signal<ReturnType<typeof latestRoomPackages>>(new Map());
   const refreshRoomPackages = async () => {
-    try {
-      const res = await host.query('management', 'roomSpaces', {});
-      if (!alive) return;
-      const next = new Map<string, { version: string | null }>();
-      for (const pkg of res.packages ?? []) {
-        next.set(pkg.package.id, { version: pkg.version ?? null });
-      }
-      installedRoomPackages.set(next);
-    } catch {
-      // Keep prior snapshot while host reconnects or in minimal unit test stubs.
-    }
+    const current = inventory();
+    const res = await host.query('management', 'roomSpaces', {});
+    if (alive && current === inventory()) installedRoomPackages.set(latestRoomPackages(res));
   };
   const communityQuery = signal(restored?.communityQuery ?? '');
   const communityCategory = signal<CommunityPluginCategory>(restored?.communityCategory ?? 'all');
@@ -506,9 +499,12 @@ export function createPluginSettings(
         selected.set(retainedGroup?.primary ?? retained);
         loading.set(false);
       });
-      void refreshRoomPackages();
+      const roomPackages = refreshRoomPackages().catch((reason) => {
+        if (visible() && reading === generation) operations.report(reason);
+      });
       if (retainedGroup) await readGroupFields(retainedGroup, source);
       else detailFields.set(null);
+      await roomPackages;
     } catch (reason) {
       if (visible() && reading === generation) operations.report(reason);
     } finally {
@@ -780,10 +776,8 @@ export function createPluginSettings(
       const rooms = installedRoomPackages();
       const ids = installedCommunityIds();
       const candidate = packageId || ids[repo] || null;
-      if (candidate && rooms.has(candidate)) {
-        return { packageId: candidate, version: rooms.get(candidate)!.version };
-      }
-      return null;
+      const pkg = candidate && rooms.get(candidate);
+      return pkg ? { packageId: pkg.package.id, version: pkg.version ?? null } : null;
     },
     communityInstance(repo: string, packageId?: string | null) {
       return this.communityGroup(repo, packageId)?.primary;
@@ -889,6 +883,21 @@ export function createPluginSettings(
           checkingUpdate.set(null);
         }
       }
+    },
+    updateCommunityRoom(repo: string) {
+      if (disabled() || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
+      return operations.run(
+        async () => {
+          updatingCommunity.set(repo);
+          try {
+            await installCommunityRoomPlugin(host, repo);
+            await load();
+          } finally {
+            updatingCommunity.set(null);
+          }
+        },
+        { background: true },
+      );
     },
     updateCommunity(repo: string, targetGroup?: PluginEntryGroup) {
       const current = inventory();

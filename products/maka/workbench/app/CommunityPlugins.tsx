@@ -56,6 +56,7 @@ import {
   radius,
   stateLayer,
 } from './ui';
+import { communityRoomAction } from './roomSpacesCore';
 import { currentLocale, tr } from './locale';
 
 import {
@@ -284,13 +285,16 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                 r().installable ? props.owner.installedRoomPackage(r().name, r().id) : null;
               const updateAvailable = () => {
                 const group = updatableGroup();
-                return !!group && hasAvailableUpdate(group, r());
+                return group
+                  ? hasAvailableUpdate(group, r())
+                  : !installedGroup() && communityRoomAction(r(), installedRoom()) === 'update';
               };
               const versionTransition = () => {
                 const group = updatableGroup();
-                return group
-                  ? formatVersionTransition(groupInstalledVersion(group), r().version)
-                  : null;
+                return formatVersionTransition(
+                  group ? groupInstalledVersion(group) : installedRoom()?.version,
+                  r().version,
+                );
               };
               const installedVersionLabel = () => {
                 const group = installedGroup();
@@ -393,21 +397,24 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                                 onPress={() => {
                                   const group = updatableGroup();
                                   if (group) void props.owner.updateCommunity(r().name, group);
+                                  else void props.owner.updateCommunityRoom(r().name);
                                 }}
                               />
-                              <SettingsButton
-                                label={tr('Details')}
-                                tone="quiet"
-                                disabled={props.owner.disabled()}
-                                onPress={() => {
-                                  const group = updatableGroup() ?? installedGroup();
-                                  if (group)
-                                    props.owner.open({
-                                      request: props.owner.action(),
-                                      instance: group.primary.instance,
-                                    });
-                                }}
-                              />
+                              <If when={updatableGroup()}>
+                                {(group) => (
+                                  <SettingsButton
+                                    label={tr('Details')}
+                                    tone="quiet"
+                                    disabled={props.owner.disabled()}
+                                    onPress={() =>
+                                      props.owner.open({
+                                        request: props.owner.action(),
+                                        instance: group().primary.instance,
+                                      })
+                                    }
+                                  />
+                                )}
+                              </If>
                             </View>
                           }
                         >

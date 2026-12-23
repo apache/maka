@@ -338,6 +338,7 @@ function SidebarRoomGlyph(props: {
 }
 
 export function createRoomWorkspace(options: {
+  deploymentRevision?: () => number | undefined;
   directory?: RoomDirectory;
   host: Host;
   selected(): string | null;
@@ -1263,6 +1264,7 @@ export function createRoomWorkspace(options: {
             const { id, guest } = room();
             return (
               <RoomTimeline
+                deploymentRevision={options.deploymentRevision}
                 sessionId={id}
                 guest={guest}
                 guestLocalSessionId={
@@ -1620,6 +1622,7 @@ type RoomVisit =
   | { phase: 'reading'; readSeq: number | null };
 
 export function RoomTimeline(props: {
+  deploymentRevision?: () => number | undefined;
   guest?: JoinedRoom;
   guestLocalSessionId?(): string | undefined;
   onGuestUnavailable?(): void;
@@ -1950,15 +1953,29 @@ export function RoomTimeline(props: {
   const chatDrawerOpen = signal(false);
   const localEscapedToChat = signal(false);
   const detailInstalledSpaces = signal<InstalledRoomSpaceOption[]>([]);
+  const installedError = signal('');
+  let installedRead = 0;
 
   const refreshDetailInstalledSpaces = async (): Promise<void> => {
     if (guest) return;
+    const reading = ++installedRead;
+    installedError.set('');
     try {
       const list = await loadInstalledRoomSpaces(props.host);
-      if (alive) detailInstalledSpaces.set(list);
-    } catch {
-      // Keep previous list while host refreshes.
+      if (alive && reading === installedRead) detailInstalledSpaces.set(list);
+    } catch (reason) {
+      if (alive && reading === installedRead) installedError.set(reasonText(reason));
     }
+  };
+
+  effect(() => {
+    void props.deploymentRevision?.();
+    void refreshDetailInstalledSpaces();
+  });
+
+  const openSpaces = () => {
+    void refreshDetailInstalledSpaces();
+    spacesOpen.set(true);
   };
 
   const loadRoomLayout = async (): Promise<void> => {
@@ -2006,13 +2023,20 @@ export function RoomTimeline(props: {
   });
   const escapedFromPlugin = () => localEscapedToChat() && pluginSpaceId() !== null;
   const pluginSpaceActive = () => !localEscapedToChat() && pluginSpaceId() !== null;
+  const activeInstalledSpace = computed(() => {
+    const binding = activeSpaceBinding();
+    return detailInstalledSpaces().find(
+      (item) => item.packageId === binding?.package && item.spaceId === binding.entry,
+    );
+  });
+  const activePackageRevision = computed(() => {
+    const config = activeSpaceBinding()?.config as { packageRevision?: string } | undefined;
+    return config?.packageRevision ?? activeInstalledSpace()?.packageRevision;
+  });
   const primarySpaceTitle = () => {
     const binding = activeSpaceBinding();
     if (!binding || binding.package === CHAT_PACKAGE) return tr('Chat');
-    const matched = detailInstalledSpaces().find(
-      (item) => item.packageId === binding.package && item.spaceId === binding.entry,
-    );
-    return matched?.displayName ?? binding.id;
+    return activeInstalledSpace()?.displayName ?? binding.id;
   };
   const activeSpaceTitle = () => (escapedFromPlugin() ? tr('Chat') : primarySpaceTitle());
   const escapePluginSpace = () => {
@@ -2037,7 +2061,6 @@ export function RoomTimeline(props: {
     });
     void loadRoomLayout();
     if (guest) return;
-    void refreshDetailInstalledSpaces();
     props.rememberParticipants?.(state.members);
     void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
   };
@@ -2762,13 +2785,7 @@ export function RoomTimeline(props: {
           }}
         />
       </If>
-      <RoomMenuItem
-        label={tr('Room spaces')}
-        select={() => {
-          void refreshDetailInstalledSpaces();
-          spacesOpen.set(true);
-        }}
-      />
+      <RoomMenuItem label={tr('Room spaces')} select={openSpaces} />
       <RoomMenuItem label={tr('Room members')} select={() => membersOpen.set(true)} />
     </>
   );
@@ -2822,10 +2839,7 @@ export function RoomTimeline(props: {
               spacePluginActive={pluginSpaceActive}
               returnToSpaceLabel={() => (escapedFromPlugin() ? primarySpaceTitle() : null)}
               onReturnToSpace={() => localEscapedToChat.set(false)}
-              onOpenSpaces={() => {
-                void refreshDetailInstalledSpaces();
-                spacesOpen.set(true);
-              }}
+              onOpenSpaces={openSpaces}
               onOpenAgent={openAgent}
               onOpenMembers={() => membersOpen.set(true)}
               onJump={(id) => void focusMessage(id)}
@@ -2849,6 +2863,7 @@ export function RoomTimeline(props: {
               host={props.host}
               roomId={props.sessionId}
               spaceId={pluginSpaceId()!}
+              packageRevision={activePackageRevision()}
               title={primarySpaceTitle()}
               hasChatDrawer={hasChatSpace(roomLayout())}
               chatDrawerOpen={chatDrawerOpen}
@@ -3411,6 +3426,7 @@ export function RoomTimeline(props: {
         guest={Boolean(guest)}
         layout={roomLayout}
         installed={detailInstalledSpaces}
+        installedError={installedError}
         escapedFromSpace={escapedFromPlugin}
         onReturnToSpace={() => localEscapedToChat.set(false)}
         chatDrawerOpen={chatDrawerOpen}
