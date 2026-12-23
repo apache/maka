@@ -227,8 +227,11 @@ impl TextView {
             _ => {}
         }
         if selectable {
+            // UIKit draws the handles, and the highlight from them, in one
+            // tint: the color made opaque, so a translucent highlight keeps
+            // handles as solid as UIKit's (`handle_color`).
             let tint = color.map(|c| {
-                let (r, g, b, a) = c.to_f64();
+                let (r, g, b, a) = nsh_core::selection::handle_color(c).to_f64();
                 objc2_ui_kit::UIColor::colorWithRed_green_blue_alpha(r, g, b, a)
             });
             // SAFETY: a plain setter.

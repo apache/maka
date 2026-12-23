@@ -336,6 +336,8 @@ export interface ReorderSessionOptions<Id extends string> {
   readonly axis: ReorderAxis;
   getOrder(): readonly Id[];
   onCommit(id: Id, targetIndex: number): void;
+  measureDropTarget?(id: Id): Promise<RectBox | null>;
+  onDrop?(id: Id): void;
   alongMargin?: number;
   crossMargin?: number;
 }
@@ -351,11 +353,15 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   let trackRef: ViewRef | null = null;
   let invalidateScheduled = false;
 
-  const measureTrack = (order: readonly Id[]): Promise<MeasuredReorderTrack | null> => {
+  const measureTrack = (
+    order: readonly Id[],
+    dragged: Id,
+  ): Promise<MeasuredReorderTrack | null> => {
     const track = trackRef;
     if (!track) return Promise.resolve(null);
     return Promise.all([
       track.measure().catch(() => null),
+      options.measureDropTarget?.(dragged).catch(() => null),
       ...order.map((id) => {
         const node = slotRefs.get(id);
         return node
@@ -376,12 +382,13 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
             )
           : Promise.resolve(null);
       }),
-    ]).then(([trackBox, ...slotBoxes]) => {
+    ]).then(([trackBox, dropRect, ...slotBoxes]) => {
       if (!trackBox) return null;
       const slots = slotBoxes.filter((slot): slot is ReorderSlotBox => slot !== null);
       if (!slots.length) return null;
       return {
         axis: options.axis,
+        dropRect,
         rect: {
           left: trackBox.pagePosition.x,
           top: trackBox.pagePosition.y,
@@ -396,17 +403,19 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   const core = createReorderCore<Id>({
     alongMargin: options.alongMargin,
     crossMargin: options.crossMargin,
-    onChange: (next) => state.set(next),
-    onCommit: (id, targetIndex) => {
-      icon.set(undefined);
-      options.onCommit(id, targetIndex);
+    onDrop: options.onDrop,
+    onCommit: options.onCommit,
+    onChange: (next) => {
+      if (!next) icon.set(undefined);
+      state.set(next);
     },
   });
 
   const invalidate = () => {
     invalidateScheduled = false;
-    if (!core.isActive()) return;
-    core.invalidate(measureTrack(options.getOrder()));
+    const current = state();
+    if (!current || !core.isActive()) return;
+    core.invalidate(measureTrack(options.getOrder(), current.id));
   };
 
   const scheduleInvalidate = () => {
@@ -421,7 +430,6 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   const cancel = () => {
     activeOwner = null;
     invalidateScheduled = false;
-    icon.set(undefined);
     core.cancel();
   };
 
@@ -489,7 +497,7 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
           meta.label,
           initialIndex,
           { pageX: event.pageX, pageY: event.pageY },
-          measureTrack(order),
+          measureTrack(order, id),
         );
         return true;
       },

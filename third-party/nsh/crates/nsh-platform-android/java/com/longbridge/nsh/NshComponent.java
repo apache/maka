@@ -60,6 +60,30 @@ public interface NshComponent {
      */
     default void command(String name, Object args) {}
 
+    /** {@link #focus} direction: Tab reached the component; its first control takes the focus. */
+    int FOCUS_FORWARD = View.FOCUS_FORWARD;
+    /** {@link #focus} direction: Shift+Tab reached the component; its last control takes the focus. */
+    int FOCUS_BACKWARD = View.FOCUS_BACKWARD;
+    /** {@link #focus} direction: {@code ref.focus()} (or a press) focused the component. */
+    int FOCUS_PROGRAMMATIC = 0;
+
+    /**
+     * NSH's keyboard focus landed on the component, whose element is
+     * {@code focusable} (only those are Tab stops). By default it declines
+     * and its box holds the focus.
+     *
+     * @param direction {@link #FOCUS_FORWARD}, {@link #FOCUS_BACKWARD} or
+     *     {@link #FOCUS_PROGRAMMATIC}
+     * @return true when it moved the focus into a view of its own
+     *     ({@code requestFocus})
+     */
+    default boolean focus(int direction) {
+        return false;
+    }
+
+    /** NSH's keyboard focus left the component, after a {@link #focus}. */
+    default void blur() {}
+
     /**
      * The element is gone: removed by the app, or its app stopped
      * ({@link NshView#destroy}, or another app loaded in its place). Called

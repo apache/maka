@@ -307,13 +307,14 @@ export function Logo(props: { size: number }) {
  * phone's bar shows it there) and what it shows as the lead.
  */
 function DemoHead() {
+  const shown = computed(() => shownDemo(desktop()));
   return (
-    <If when={shownDemo()}>
+    <If when={shown()}>
       <View style={{ gap: terminal ? 0 : 4 }}>
         <If when={desktop()}>
-          <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>{shownDemo()!.name}</Text>
+          <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>{shown()!.name}</Text>
         </If>
-        <Text style={{ fontSize: desktop() ? 13 : 15, lineHeight: desktop() ? 18 : 21, color: colors.muted }}>{shownDemo()!.detail}</Text>
+        <Text style={{ fontSize: desktop() ? 13 : 15, lineHeight: desktop() ? 18 : 21, color: colors.muted }}>{shown()!.detail}</Text>
       </View>
     </If>
   );

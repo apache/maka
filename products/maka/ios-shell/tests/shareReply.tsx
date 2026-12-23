@@ -92,6 +92,14 @@ mount(() => {
     ],
   } as const;
   const reply = { key: 'a', role: 'assistant', bodies } as const;
+  const actions = createReplyActions(
+    () => reply,
+    async () => {
+      throw new Error('The share fixture has no folded rows');
+    },
+    () => true,
+    () => false,
+  );
   const preview = signal('');
   let previews = 0;
   const previewImage = (rows: Parameters<typeof projectReply>[0]) =>
@@ -110,13 +118,6 @@ mount(() => {
     expanded: () => false,
     compact: () => true,
   });
-  const actions = createReplyActions(
-    () => ({ bodies }),
-    async () => {
-      throw new Error('Unexpected folded reply');
-    },
-    () => true,
-  );
   const status = signal('ready');
   let closed = 0;
   const didClose = () => status.set(currentToastMessage() ?? 'closed ' + ++closed);

@@ -125,6 +125,21 @@ pub enum Pending {
     Dispatch {
         request: Submit,
     },
+    SupersededRun {
+        run: maka_agent_facts::durable::RunId,
+        managed: bool,
+    },
+    SupersededDispatch {
+        request: Submit,
+    },
+}
+impl Pending {
+    pub fn superseded(&self) -> bool {
+        matches!(
+            self,
+            Self::SupersededRun { .. } | Self::SupersededDispatch { .. }
+        )
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,11 +161,15 @@ pub enum Scheduled {
 impl ScheduleIndex {
     fn update<A>(&mut self, goal: &Goal<A>) {
         let entry = match &goal.pending {
-            Some(Pending::Existing { run, managed }) => Some(Scheduled::Waiting {
-                run: *run,
-                stop: *managed && matches!(goal.status, Status::Paused | Status::Cancelled),
-            }),
-            Some(Pending::Dispatch { .. }) => Some(Scheduled::Ready),
+            Some(Pending::Existing { run, managed } | Pending::SupersededRun { run, managed }) => {
+                Some(Scheduled::Waiting {
+                    run: *run,
+                    stop: *managed && matches!(goal.status, Status::Paused | Status::Cancelled),
+                })
+            }
+            Some(Pending::Dispatch { .. } | Pending::SupersededDispatch { .. }) => {
+                Some(Scheduled::Ready)
+            }
             None if goal.status == Status::Active && !goal.authority_blocked => {
                 Some(match goal.retry_at {
                     Some(at) => Scheduled::Due { at },
@@ -240,6 +259,27 @@ impl<A> Goal<A> {
                     && self.pending.is_some()))
     }
 
+    pub fn edit(&mut self, objective: &str) -> Result<(), Error> {
+        let objective = objective.trim();
+        if self.status.terminal() || objective.is_empty() {
+            return Err(invalid("goal_edit_invalid"));
+        }
+        if self.arm.objective == objective {
+            return Ok(());
+        }
+        self.arm.objective = objective.into();
+        self.report = None;
+        if self.status != Status::BudgetLimited {
+            self.note.clear();
+        }
+        self.pending = self.pending.take().map(|pending| match pending {
+            Pending::Existing { run, managed } => Pending::SupersededRun { run, managed },
+            Pending::Dispatch { request } => Pending::SupersededDispatch { request },
+            other => other,
+        });
+        Ok(())
+    }
+
     pub fn control(&mut self, action: Control) -> Result<(), Error> {
         match action {
             Control::Pause if !self.status.terminal() => self.status = Status::Paused,
@@ -326,7 +366,12 @@ impl<A> Goal<A> {
             self.retry_at = failure.retry_at;
         }
     }
-    pub fn report(&mut self, report: Report) {
+    pub fn report(&mut self, report: Report) -> Result<(), Error> {
+        if self.pending.as_ref().is_some_and(Pending::superseded) {
+            return Err(invalid(
+                "The user edited the Goal. Leave status reporting to the next iteration.",
+            ));
+        }
         self.note = report.note.clone();
         self.pause_reason = None;
         self.status = match report.status {
@@ -336,6 +381,7 @@ impl<A> Goal<A> {
             ReportKind::Paused => Status::Paused,
         };
         self.report = Some(report);
+        Ok(())
     }
     pub fn elapsed_seconds(&self) -> u64 {
         (self.elapsed_ms
@@ -712,5 +758,80 @@ impl<A: Clone + Serialize + serde::de::DeserializeOwned> Repository<A> {
             });
         }
         Ok(result)
+    }
+}
+
+#[test]
+fn editing_fences_previous_iteration_reports_until_settlement() {
+    use maka_agent_facts::durable::{RunId, Terminal};
+
+    for pending in [
+        None,
+        Some(Pending::Existing {
+            run: RunId::new(),
+            managed: false,
+        }),
+    ] {
+        let (mut goal, _) = Repository::prepare_arm(
+            "session",
+            Arm {
+                language: Language::EN,
+                operation_id: Uuid::new_v4(),
+                objective: "Original".into(),
+                grant: (),
+                token_budget: Some(100),
+                start: true,
+            },
+            Meter::default(),
+            pending,
+            None,
+            None,
+            ScheduleIndex::default(),
+        )
+        .unwrap();
+        if goal.pending.is_none() {
+            assert!(goal.reserve().unwrap());
+        }
+        goal.edit("Revision").unwrap();
+        goal.edit("Final").unwrap();
+        let mut restored: Goal<()> =
+            serde_json::from_value(serde_json::to_value(goal).unwrap()).unwrap();
+        for status in [
+            ReportKind::Progress,
+            ReportKind::Achieved,
+            ReportKind::Blocked,
+            ReportKind::Paused,
+        ] {
+            assert!(
+                restored
+                    .report(Report {
+                        status,
+                        note: "Old".into()
+                    })
+                    .is_err()
+            );
+        }
+        assert_eq!(restored.status, Status::Active);
+        assert!(restored.note.is_empty());
+        assert!(restored.reserve().is_err());
+        restored
+            .settled(
+                Terminal::Completed,
+                Ok(Meter {
+                    known: 25,
+                    missing: 0,
+                }),
+            )
+            .unwrap();
+        assert_eq!(restored.token_allowance().ok(), Some(Some(75)));
+        assert!(restored.reserve().unwrap());
+        restored
+            .report(Report {
+                status: ReportKind::Achieved,
+                note: "New".into(),
+            })
+            .unwrap();
+        assert_eq!(restored.status, Status::Achieved);
+        assert_eq!(restored.arm.objective, "Final");
     }
 }

@@ -286,6 +286,8 @@ impl MetalCapture {
             CARenderer::rendererWithMTLTexture_options(&texture, Some(dict))
         };
 
+        // Commit AppKit’s pending layer updates before detaching the tree from its window.
+        objc2_quartz_core::CATransaction::flush();
         let host_layer = CALayer::layer();
         crate::surface::quiet(|| {
             // CARenderer requires a root layer detached from NSWindow's CAContext.

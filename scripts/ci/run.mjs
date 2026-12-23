@@ -391,6 +391,19 @@ export function executor(
       await cargo(['check', '--locked', ...packages, '--target', iosValidation.simulator]);
     } else if (id === 'contracts') {
       await verify('contracts');
+    } else if (id === 'typecheck-ts') {
+      await node(['scripts/ui-button-imports.mjs']);
+      await node([
+        'node_modules/typescript/bin/tsc',
+        '-p',
+        'packages/plugin-sdk/tsconfig.acceptance.json',
+      ]);
+      await node(['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json']);
+      await node([
+        'node_modules/typescript/bin/tsc',
+        '-p',
+        'products/maka/workbench/tsconfig.json',
+      ]);
     } else if (id === 'format') {
       await checkRustFormat();
       await node(['node_modules/@biomejs/biome/bin/biome', 'format', '.']);
@@ -771,50 +784,38 @@ export function executor(
     } else if (id === 'native' && process.platform === 'darwin') {
       await nextest(id, false, filter, extra);
     } else if (id === 'contracts') {
-      await node(['scripts/ui-button-imports.mjs']);
       await node(['packages/plugin-sdk/scripts/generate.mjs', 'check']);
-      await node([
-        'node_modules/typescript/bin/tsc',
-        '-p',
-        'packages/plugin-sdk/tsconfig.acceptance.json',
-      ]);
-      await node(['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json']);
-      const temporary = mkdtempSync(join(tmpdir(), 'maka-ci-types-'));
-      try {
-        const output = join(temporary, 'ui-types');
-        const built = await cargo(
-          [
-            'build',
-            '--locked',
-            '--workspace',
-            '--example',
-            'ui_types',
-            '--message-format=json-render-diagnostics',
-          ],
-          { capture: true },
+      const built = await cargo(
+        [
+          'build',
+          '--locked',
+          '--workspace',
+          '--example',
+          'ui_types',
+          '--message-format=json-render-diagnostics',
+        ],
+        { capture: true },
+      );
+      const uiTypes = built
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('{'))
+        .map((line) => JSON.parse(line))
+        .filter(
+          (record) =>
+            record.reason === 'compiler-artifact' &&
+            record.target?.name === 'ui_types' &&
+            record.target.kind?.includes('example') &&
+            typeof record.executable === 'string',
         );
-        const uiTypes = built
-          .split(/\r?\n/)
-          .filter((line) => line.startsWith('{'))
-          .map((line) => JSON.parse(line))
-          .filter(
-            (record) =>
-              record.reason === 'compiler-artifact' &&
-              record.target?.name === 'ui_types' &&
-              record.target.kind?.includes('example') &&
-              typeof record.executable === 'string',
-          );
-        if (uiTypes.length !== 1) throw new Error('Expected one ui_types example executable');
-        await run(uiTypes[0].executable, [output]);
-        await node(['node_modules/typescript/bin/tsc', '-p', join(output, 'tsconfig.json')]);
-      } finally {
-        rmSync(temporary, { recursive: true, force: true });
-      }
+      if (uiTypes.length !== 1) throw new Error('Expected one ui_types example executable');
+      await run(uiTypes[0].executable, ['--check']);
+      await check('typecheck-ts');
     } else if (id === 'product') {
       await node(['scripts/rust/product.mjs', 'test']);
       await check('notices');
     } else if (id === 'nsh') {
-      await runSuites(['native', 'docs', 'web-text', 'bootstrap', 'browser'], async (stage) => {
+      const stages = ['native', 'docs', 'web-text', 'bootstrap', 'browser', 'mouse-browser'];
+      await runSuites(stages, async (stage) => {
         if (stage === 'native') await nextest(id);
         else if (stage === 'docs')
           await cargo(['test', ...suites.nsh.cargoArgs, '--doc', '--no-fail-fast']);
@@ -833,15 +834,19 @@ export function executor(
             '--',
             '--check',
           ]);
-        else
+        else if (stage === 'browser')
           await node([
             '--test',
             'third-party/nsh/crates/nsh-platform-web/web/nsh.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/browser/dom.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/mouse.test.mjs',
-            'third-party/nsh/crates/nsh-platform-web/web/mouse-browser.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/local-time.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/touch-browser.test.mjs',
+          ]);
+        else
+          await node([
+            '--test',
+            'third-party/nsh/crates/nsh-platform-web/web/mouse-browser.test.mjs',
           ]);
       });
     } else if (!['native', 'native-build'].includes(id)) {

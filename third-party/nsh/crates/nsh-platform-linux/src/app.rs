@@ -91,6 +91,17 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
         })
 }
 
+/// What this host offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`set_ui_sets`]). A launcher choosing a package
+/// (`nsh_engine::updates::launch`) or verifying one
+/// (`nsh_engine::load_package`) passes it, so a package needing a Rust
+/// nshm or a runtime part this build lacks is refused before it runs.
+#[cfg(feature = "js")]
+pub fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
+}
+
 /// What [`run_app`] runs.
 #[derive(Debug)]
 #[allow(
@@ -286,7 +297,14 @@ pub struct AppView {
 impl AppView {
     /// A view with no app yet.
     pub fn new(options: AppOptions) -> Rc<AppView> {
-        Self::new_inner(options, false)
+        Self::new_inner(options, false, false)
+    }
+
+    /// Creates an isolated child view for an embedded `<PluginSurface>`: does
+    /// not mutate global process notification identity or install independent
+    /// system environment watchers that would overwrite parent-synced state.
+    pub(crate) fn new_plugin_child(options: AppOptions) -> Rc<AppView> {
+        Self::new_inner(options, false, true)
     }
 
     /// Creates a view; when `defer_install` is true, initializes the
@@ -294,7 +312,7 @@ impl AppView {
     /// [`crate::system::finish_watch_environment`] after starting the engine so
     /// GTK style-sheet installation runs in parallel with the engine's first
     /// commit.
-    fn new_inner(options: AppOptions, defer_install: bool) -> Rc<AppView> {
+    fn new_inner(options: AppOptions, defer_install: bool, plugin_child: bool) -> Rc<AppView> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
         let overlay = gtk::Overlay::new();
@@ -310,7 +328,9 @@ impl AppView {
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
         surface.native.set_app_id(&options.app_id);
-        crate::notifications::set_app(&options.app_id, &options.title);
+        if !plugin_child {
+            crate::notifications::set_app(&options.app_id, &options.title);
+        }
         let view = Rc::new(AppView {
             surface,
             overlay,
@@ -319,10 +339,12 @@ impl AppView {
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
-        if defer_install {
-            crate::system::init_environment(&view.surface);
-        } else {
-            crate::system::watch_environment(&view.surface);
+        if !plugin_child {
+            if defer_install {
+                crate::system::init_environment(&view.surface);
+            } else {
+                crate::system::watch_environment(&view.surface);
+            }
         }
         if view.options.borrow().fps || nsh_engine::perf::enabled_by_env() {
             view.surface.enable_fps();
@@ -402,7 +424,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: self.root_context(),
+            context: nsh_engine::desktop_context(self.surface.standalone.get()),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -424,7 +446,11 @@ impl AppView {
 
     /// Loads the host's engine configuration unchanged except for the native
     /// viewport and environment. Its asset reader also serves image views.
-    pub fn load_with_config(&self, mut config: EngineConfig) {
+    pub fn load_with_config(&self, config: EngineConfig) {
+        let _ = self.try_load_with_config(config);
+    }
+
+    pub(crate) fn try_load_with_config(&self, mut config: EngineConfig) -> Result<(), String> {
         if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
@@ -439,8 +465,9 @@ impl AppView {
         *self.surface.image_assets.borrow_mut() = config.assets.clone().map(|assets| {
             Arc::new(move |uri: &str| assets.read(uri)) as nsh_core::image::loader::ReadAsset
         });
-        self.surface.start(config);
+        let started = self.surface.try_start(config);
         self.resume_input();
+        started
     }
 
     /// Refuses physical input and drains already admitted native edits before
@@ -477,19 +504,6 @@ impl AppView {
         }
     }
 
-    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
-    /// as it does a Rust app and as on macOS, rather than in an implicit
-    /// `main` window of its own (#4143). The app's `<Window>`s still open
-    /// windows.
-    fn root_context(&self) -> nsh_core::element::EngineContext {
-        let context = nsh_core::element::EngineContext::default();
-        #[cfg(feature = "js")]
-        if !self.surface.standalone.get() {
-            return nsh_engine::with_inline_root(context);
-        }
-        context
-    }
-
     /// The login item of the app this view runs: the standalone app's alone
     /// ([`run_app`]'s view, not one embedded in another app, also while the
     /// standalone app runs on this thread), when its runner says.
@@ -515,6 +529,33 @@ impl AppView {
     /// created from now on.
     pub fn register_component(&self, name: &str, factory: crate::native::ComponentFactory) {
         self.surface.native.components().register(name, factory);
+    }
+
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.surface.host_dark.set(match appearance {
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+            Appearance::System => None,
+        });
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)
+    /// and loads it again on every rebuild (in place when it can: hot
+    /// updates), with the dev server's assets, and build and runtime errors
+    /// shown over the app (Ctrl+R loads the latest build again). Its
+    /// logs reach the developer's terminal once the embedding app installed
+    /// [`crate::dev::init_logging`]. Connecting again replaces the session;
+    /// dropping the view ends it.
+    #[cfg(feature = "dev")]
+    pub fn connect_dev_server(self: &Rc<Self>, url: impl Into<String>) {
+        crate::dev::start(self, url.into());
     }
 
     /// The embedding app's locale, which stands in for the user's: what
@@ -553,6 +594,24 @@ impl AppView {
         crate::system::host_environment_changed(&self.surface);
     }
 
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let mut host = self.surface.host_environment.get();
+        host.ui_scale = Some(scale);
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
     /// The embedding app's theme overrides: a theme file of shadcn/ui's
     /// (`{ "cssVars": { "theme": { … }, "light": { … }, "dark": { … } } }`,
     /// values as CSS writes them, as `nsh.json`'s `"theme"`), whose tokens
@@ -564,6 +623,7 @@ impl AppView {
     pub fn set_theme_overrides(&self, json: Option<&str>) -> Result<(), nsh_base::ThemeError> {
         let tokens = json.map(nsh_base::theme_overrides).transpose()?;
         *self.surface.host_tokens.borrow_mut() = tokens.clone();
+        crate::native::sync_plugin_tokens(&self.surface, tokens.clone());
         self.surface.control(|c| c.set_tokens(tokens));
         Ok(())
     }
@@ -580,7 +640,6 @@ impl AppView {
         self.surface.stop();
     }
 
-    #[cfg(any(feature = "dev", test))]
     pub(crate) fn surface(&self) -> &Rc<Surface> {
         &self.surface
     }
@@ -888,9 +947,14 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
                 release_prepared_renderer();
             }
         });
-        let view = AppView::new_inner(options.clone(), true);
+        let view = AppView::new_inner(options.clone(), true, false);
         // Before the launch attributes apply: the main window is the app's.
         view.surface.standalone.set(true);
+        {
+            let mut env = view.surface.environment.get();
+            env.media_session = true;
+            view.surface.environment.set(env);
+        }
         window.set_child(Some(&view.widget()));
         crate::window::launch_main(
             &view.surface,
@@ -1179,15 +1243,7 @@ fn install_shortcuts(
     // before everything, and an app may bind Ctrl+W itself (`nsh/keymap`,
     // e.g. to close a tab); this one comes last.
     crate::window::close_shortcut(window.upcast_ref());
-    let fullscreen = gtk::gio::SimpleAction::new("fullscreen", None);
-    let weak = window.downgrade();
-    fullscreen.connect_activate(move |_, _| {
-        if let Some(window) = weak.upgrade() {
-            window.set_fullscreened(!window.is_fullscreen());
-        }
-    });
-    window.add_action(&fullscreen);
-    app.set_accels_for_action("win.fullscreen", &["F11"]);
+    crate::window::fullscreen_action(window.upcast_ref());
 }
 
 /// Ties `view` to `window`'s lifetime.
@@ -1295,6 +1351,35 @@ mod desktop_entry_tests {
     use super::*;
 
     const HOME_DATA: &str = "/home/user/.local/share";
+
+    /// The embedding app's appearance stands in for the system's, and the
+    /// app's own still wins over it.
+    #[test]
+    fn host_appearance_stands_in_for_the_system_under_the_apps_own() {
+        use nsh_core::platform::ColorScheme;
+        crate::gtk_test::run(|| {
+            let view = AppView::new(AppOptions::default());
+            let surface = view.surface.clone();
+            let scheme = || surface.environment.get().color_scheme;
+            view.set_appearance(Appearance::Dark);
+            assert_eq!(scheme(), ColorScheme::Dark);
+            view.set_appearance(Appearance::Light);
+            assert_eq!(scheme(), ColorScheme::Light);
+            // The app's own appearance wins over the host's.
+            crate::system::set_appearance(&surface, Appearance::Dark);
+            assert_eq!(scheme(), ColorScheme::Dark);
+            view.set_appearance(Appearance::Light);
+            assert_eq!(scheme(), ColorScheme::Dark);
+            // Under "system" the host's again.
+            crate::system::set_appearance(&surface, Appearance::System);
+            assert_eq!(scheme(), ColorScheme::Light);
+            view.set_appearance(Appearance::Dark);
+            assert_eq!(scheme(), ColorScheme::Dark);
+            assert_eq!(surface.host_dark.get(), Some(true));
+            view.set_appearance(Appearance::System);
+            assert_eq!(surface.host_dark.get(), None);
+        });
+    }
 
     #[test]
     fn data_dirs_keep_a_value_the_launcher_passed() {

@@ -17,11 +17,12 @@
  * under the License.
  */
 
+use futures_util::future::BoxFuture;
 use maka_agent_facts::import::Content;
-use maka_capabilities::filesystem::OpenFile;
-use maka_capabilities::filesystem::ReadRoot;
-use maka_session_import::{Error, codex};
+use maka_capabilities::filesystem::{OpenFile, ReadDirectory, ReadError, ReadRoot, database};
+use maka_session_import::{Error, ExactMessage, ExactRecord, ExactSink, access::ReadSource, codex};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 async fn read(bytes: &[u8], id: &str) -> Result<maka_session_import::Transcript, Error> {
@@ -286,4 +287,598 @@ async fn codex_omits_only_complete_maka_instruction_messages() {
     assert!(
         matches!(&transcript.records[2].content, Content::ToolResult { output, .. } if output == "/source/workspace")
     );
+}
+
+struct NoopSource;
+impl ReadSource for NoopSource {
+    fn open_file(
+        &self,
+        _path: String,
+    ) -> BoxFuture<'_, Result<maka_capabilities::filesystem::PinnedFile, Error>> {
+        Box::pin(async { Err(Error::Invalid("unexpected file read")) })
+    }
+    fn directory(&self, _path: String) -> BoxFuture<'_, Result<ReadDirectory, Error>> {
+        Box::pin(async { Err(Error::Invalid("unexpected directory read")) })
+    }
+    fn query_database(
+        &self,
+        _input: database::Read,
+    ) -> BoxFuture<'_, Result<Vec<database::Table>, database::Error>> {
+        Box::pin(async { Err(database::Error::Denied) })
+    }
+}
+
+#[derive(Default)]
+struct CollectSink {
+    raw_records: usize,
+    messages: Vec<ExactMessage>,
+}
+impl ExactSink for CollectSink {
+    fn record(&mut self, record: ExactRecord) -> BoxFuture<'_, Result<(), Error>> {
+        self.raw_records += 1;
+        self.messages.extend(record.messages);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn read_exact(
+    bytes: &[u8],
+    id: &str,
+) -> Result<(maka_session_import::ExactTranscript, CollectSink), Error> {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("rollout.jsonl.zst"), bytes).unwrap();
+    let owner = maka_capabilities::call::Issuer::default()
+        .issue(
+            maka_capabilities::call::Identity::Remote {
+                request_id: uuid::Uuid::new_v4(),
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let root = ReadRoot::open(directory.path()).await.unwrap();
+    let file = root
+        .bind_scope(&owner)
+        .open_file(OpenFile::from("rollout.jsonl.zst".to_owned()))
+        .await
+        .unwrap();
+    let mut sink = CollectSink::default();
+    let result = codex::read_exact(&NoopSource, &file, id, &mut sink).await;
+    file.close().await.unwrap();
+    owner.finish().await.unwrap();
+    result.map(|transcript| (transcript, sink))
+}
+
+#[tokio::test]
+async fn codex_reads_zstd_rollouts_and_skips_modern_non_conversation_response_items() {
+    let part1 = lines(vec![
+        meta(),
+        json!({"type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5"}}),
+        json!({"type":"response_item","payload":{"type":"additional_tools","id":"at_1","role":"developer","tools":[]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check web search and tools"}]}}),
+        json!({"type":"response_item","payload":{"type":"web_search_call","status":"completed","action":{"type":"search","query":"rust zstd"}}}),
+        json!({"type":"response_item","payload":{"type":"tool_search_call","call_id":"ts_1","status":"completed","arguments":{"query":"fs"}}}),
+        json!({"type":"response_item","payload":{"type":"tool_search_output","call_id":"ts_1","status":"completed","tools":[]}}),
+    ]);
+    let part2 = lines(vec![
+        json!({"type":"response_item","payload":{"type":"image_generation_call","id":"ig_1","status":"completed","result":""}}),
+        json!({"type":"response_item","payload":{"type":"agent_message","id":"am_1","author":"/root/worker","recipient":"/root","content":[]}}),
+        json!({"type":"response_item","payload":{"type":"ghost_snapshot","ghost_commit":{}}}),
+        json!({"type":"response_item","payload":{"type":"compaction","encrypted_content":"abc"}}),
+        json!({"type":"response_item","payload":{"type":"compaction_summary","summary":"compact"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All done."}]}}),
+    ]);
+    // Concatenate two independent zstd frames to verify multi-frame streaming decompression.
+    let mut compressed = zstd::bulk::compress(&part1, 3).unwrap();
+    compressed.extend_from_slice(&zstd::bulk::compress(&part2, 3).unwrap());
+
+    let (exact, sink) = read_exact(&compressed, "source").await.unwrap();
+    assert_eq!(exact.title, "Check web search and tools");
+    assert_eq!(exact.fingerprint.bytes, compressed.len() as u64);
+    assert!(!exact.fingerprint.incomplete_tail);
+    assert_eq!(sink.raw_records, 13);
+    assert_eq!(sink.messages.len(), 2);
+
+    // Legacy reader also transparently reads `.jsonl.zst` multi-frame rollouts.
+    let legacy_p1 = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Hello compressed"}}),
+    ]);
+    let legacy_p2 = lines(vec![
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"World"}}),
+    ]);
+    let mut legacy_zst = zstd::bulk::compress(&legacy_p1, 3).unwrap();
+    legacy_zst.extend_from_slice(&zstd::bulk::compress(&legacy_p2, 3).unwrap());
+    let legacy = read(&legacy_zst, "source").await.unwrap();
+    assert_eq!(legacy.title, "Hello compressed");
+    assert_eq!(legacy.fingerprint.bytes, legacy_zst.len() as u64);
+    assert_eq!(legacy.records.len(), 2);
+
+    // Multi-page (> 64 KiB compressed) zstd rollout verifies raw-byte SHA-256 fingerprint across pages.
+    let mut large_payload = lines(vec![meta()]);
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut pseudo_random = String::with_capacity(140 * 1024);
+    for _ in 0..(140 * 1024) {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let ch = b'!' + ((seed >> 56) as u8 % 93);
+        let ch = if ch == b'"' || ch == b'\\' { b'x' } else { ch };
+        pseudo_random.push(ch as char);
+    }
+    large_payload.extend_from_slice(&lines(vec![
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":pseudo_random}]}}),
+    ]));
+    let large_zst = zstd::bulk::compress(&large_payload, 1).unwrap();
+    assert!(
+        large_zst.len() > 64 * 1024,
+        "test fixture must exceed 64 KiB compressed page boundary"
+    );
+    let (large_exact, _) = read_exact(&large_zst, "source").await.unwrap();
+    assert_eq!(large_exact.fingerprint.bytes, large_zst.len() as u64);
+    assert_eq!(
+        large_exact.fingerprint.sha256,
+        hex::encode(Sha256::digest(&large_zst))
+    );
+
+    // Corrupt, truncated, and trailing-garbage zstd streams must all be rejected strictly.
+    let mut corrupt = legacy_zst.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xff;
+    assert!(matches!(
+        read_exact(&corrupt, "source").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        read(&corrupt, "source").await,
+        Err(Error::Invalid(_))
+    ));
+    let truncated = &legacy_zst[..legacy_zst.len() - 4];
+    assert!(matches!(
+        read_exact(truncated, "source").await,
+        Err(Error::Invalid(_))
+    ));
+    let mut trailing = legacy_zst.clone();
+    trailing.push(0x42);
+    assert!(matches!(
+        read_exact(&trailing, "source").await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Tiny zstd decompression bomb (> 16 MiB at > 128x ratio) must be rejected cleanly.
+    let bomb_plain = vec![b' '; 18 * 1024 * 1024];
+    let bomb_zst = zstd::bulk::compress(&bomb_plain, 3).unwrap();
+    assert!(bomb_zst.len() < 16 * 1024);
+    assert!(matches!(
+        read_exact(&bomb_zst, "source").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        read(&bomb_zst, "source").await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Cancellation during zstd streaming propagates ReadError::Retired.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rollout.jsonl.zst"), &large_zst).unwrap();
+        let cancel = CancellationToken::new();
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Remote {
+                    request_id: uuid::Uuid::new_v4(),
+                },
+                cancel.clone(),
+            )
+            .unwrap();
+        let root = ReadRoot::open(dir.path()).await.unwrap();
+        let file = root
+            .bind_scope(&scope)
+            .open_file(OpenFile::from("rollout.jsonl.zst".to_owned()))
+            .await
+            .unwrap();
+        cancel.cancel();
+        let mut sink = CollectSink::default();
+        assert!(matches!(
+            codex::read_exact(&NoopSource, &file, "source", &mut sink).await,
+            Err(Error::Read(ReadError::Retired))
+        ));
+        assert!(matches!(
+            codex::read(&file, "source").await,
+            Err(Error::Read(ReadError::Retired))
+        ));
+        file.close().await.unwrap();
+        scope.finish().await.unwrap();
+    }
+
+    // Unknown future `response_item` kinds must still fail closed with Error::Unsupported.
+    let unknown = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hi"}]}}),
+        json!({"type":"response_item","payload":{"type":"future_unknown_item"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&unknown, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    let img_a = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    // Priority-2 response_item inline data URI covers priority-1 local_image path mirror.
+    let pasted = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"See screenshot"},
+            {"type":"input_image","image_url":img_a}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"See screenshot"},
+                {"type":"local_image","path":"C:\\Users\\Alice\\AppData\\Local\\Temp\\codex-clipboard-1.png"}
+            ]
+        }}}),
+    ]);
+    let (_, pasted_sink) = read_exact(&pasted, "source").await.unwrap();
+    assert_eq!(pasted_sink.messages.len(), 2);
+
+    // Migrated turn-boundary shift: inline image selected in active turn t1 covers mirror in t2.
+    let shifted = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Turn 2 prompt"},
+            {"type":"input_image","image_url":img_a}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"Turn 2 prompt"},
+                {"type":"image","image_url":img_a}
+            ]
+        }}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Turn 3 prompt"}
+        ]}}),
+    ]);
+    assert!(read_exact(&shifted, "source").await.is_ok());
+
+    // Lossy drop must still fail closed when priority-2 lacks inline coverage for local_image.
+    let dropped_local = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"No image here"}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"No image here"},
+                {"type":"local_image","path":"C:\\Users\\Alice\\Temp\\lost.png"}
+            ]
+        }}}),
+    ]);
+    assert!(matches!(
+        read_exact(&dropped_local, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // Inline image paired with an inline mirror cannot also be double-counted for an extra local_image.
+    let double_count = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Only one image kept"},
+            {"type":"input_image","image_url":img_a}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"Two images in mirror"},
+                {"type":"image","image_url":img_a},
+                {"type":"local_image","path":"C:\\Users\\Alice\\Temp\\dropped-second.png"}
+            ]
+        }}}),
+    ]);
+    assert!(matches!(
+        read_exact(&double_count, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // P0 inline + P1 local_image + P2 inline in the same turn must pass (per-layer validation).
+    let three_layer = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Look","images":[img_a]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Look"},
+            {"type":"input_image","image_url":img_a}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"Look"},
+                {"type":"local_image","path":"C:\\Users\\Alice\\Temp\\clip.png"}
+            ]
+        }}}),
+    ]);
+    assert!(read_exact(&three_layer, "source").await.is_ok());
+
+    // Duplicate identical pasted images in one turn preserve multiplicity (2 inline cover 2 local paths).
+    let dup_pasted = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Two identical pastes"},
+            {"type":"input_image","image_url":img_a},
+            {"type":"input_image","image_url":img_a}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"Two identical pastes"},
+                {"type":"local_image","path":"C:\\Users\\Alice\\Temp\\clip-1.png"},
+                {"type":"local_image","path":"C:\\Users\\Alice\\Temp\\clip-2.png"}
+            ]
+        }}}),
+    ]);
+    assert!(read_exact(&dup_pasted, "source").await.is_ok());
+
+    // Non-image attachments (file, audio) and remote URLs must NEVER be masked by an inline image.
+    for dropped_block in [
+        json!({"type":"file","path":"/work/spec.pdf"}),
+        json!({"type":"audio","path":"/work/clip.wav"}),
+        json!({"type":"image","image_url":"https://example.com/remote.png"}),
+    ] {
+        let dropped = lines(vec![
+            meta(),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                {"type":"input_text","text":"Has image"},
+                {"type":"input_image","image_url":img_a}
+            ]}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+                "type":"UserMessage","content":[
+                    {"type":"text","text":"Has dropped non-local-image"},
+                    dropped_block
+                ]
+            }}}),
+        ]);
+        assert!(matches!(
+            read_exact(&dropped, "source").await,
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    // Cross-category leak: system/developer inline image cannot cover a dropped user mirror image.
+    let cross_category = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[
+            {"type":"input_image","image_url":img_a}
+        ]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"User dropped image"}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"User dropped image"},
+                {"type":"image","image_url":img_a}
+            ]
+        }}}),
+    ]);
+    assert!(matches!(
+        read_exact(&cross_category, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // Already-paired image in t1 cannot also mask a dropped mirror image in t2.
+    let reuse_paired = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Turn 1"},
+            {"type":"input_image","image_url":img_a}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"Turn 1"},
+                {"type":"image","image_url":img_a}
+            ]
+        }}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Turn 2 dropped"}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"Turn 2 dropped"},
+                {"type":"image","image_url":img_a}
+            ]
+        }}}),
+    ]);
+    assert!(matches!(
+        read_exact(&reuse_paired, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // Cross-turn double counting: t1's inline image used for t1's local_image cannot also cover t2's inline mirror.
+    let cross_turn_double = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Turn 1"},
+            {"type":"input_image","image_url":img_a}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"Turn 1"},
+                {"type":"local_image","path":"C:\\Users\\Alice\\Temp\\clip-1.png"}
+            ]
+        }}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Turn 2 dropped"}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{
+            "type":"UserMessage","content":[
+                {"type":"text","text":"Turn 2 dropped"},
+                {"type":"image","image_url":img_a}
+            ]
+        }}}),
+    ]);
+    assert!(matches!(
+        read_exact(&cross_turn_double, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[tokio::test]
+async fn codex_reads_delegated_thread_call_outputs_and_skips_configuration_update() {
+    let raw = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"turn_context","payload":{"turn_id":"t1","model":"gpt-6"}}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_1",
+            "name":"create_thread",
+            "namespace":"codex_app",
+            "output":"<codex_delegation>\n  <input>Review UTF-8 BOM patch</input>\n</codex_delegation>"
+        }}),
+        json!({"type":"response_item","payload":{"type":"configuration_update","reasoning":{"effort":"xhigh"}}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_1","name":"exec","input":"git diff"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_1","output":"ok"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looks good."}]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"msg_1","content":[{"type":"Text","text":"Looks good."}]}}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+        json!({"type":"turn_context","payload":{"turn_id":"t2","model":"gpt-6"}}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_2",
+            "name":"send_message_to_thread",
+            "namespace":"codex_app",
+            "output":[{"type":"output_text","text":"Follow-up check"}]
+        }}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Confirmed."}]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"AgentMessage","id":"msg_2","content":[{"type":"Text","text":"Confirmed."}]}}}),
+    ]);
+
+    let (exact, sink) = read_exact(&raw, "source").await.unwrap();
+    assert_eq!(sink.raw_records, 15);
+    assert_eq!(
+        sink.messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![
+            maka_agent_facts::history_snapshot::HistoricalRole::Context,
+            maka_agent_facts::history_snapshot::HistoricalRole::Assistant,
+            maka_agent_facts::history_snapshot::HistoricalRole::Tool,
+            maka_agent_facts::history_snapshot::HistoricalRole::Assistant,
+            maka_agent_facts::history_snapshot::HistoricalRole::Context,
+            maka_agent_facts::history_snapshot::HistoricalRole::Assistant,
+        ]
+    );
+    assert!(exact.title.contains("codex_delegation"));
+
+    // Legacy reader also accepts delegated `function_call_output` without `call_id`.
+    let legacy = read(&raw, "source").await.unwrap();
+    assert!(legacy.records.iter().any(|record| matches!(
+        &record.content,
+        Content::Note { text } if text.contains("Review UTF-8 BOM patch")
+    )));
+    assert!(legacy.records.iter().any(|record| matches!(
+        &record.content,
+        Content::Note { text } if text == "Follow-up check"
+    )));
+
+    // Without explicit `turn_id` events, consecutive delegated prompts split into distinct derived turns.
+    let implicit_turns = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_1",
+            "name":"create_thread",
+            "namespace":"codex_app",
+            "output":"First delegated prompt"
+        }}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First reply"}]}}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_2",
+            "name":"send_message_to_thread",
+            "namespace":"codex_app",
+            "output":"Second delegated prompt"
+        }}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second reply"}]}}),
+    ]);
+    let (_, implicit_sink) = read_exact(&implicit_turns, "source").await.unwrap();
+    assert_eq!(implicit_sink.messages.len(), 4);
+    assert_eq!(
+        implicit_sink.messages[0].turn_ordinal,
+        implicit_sink.messages[1].turn_ordinal
+    );
+    assert_ne!(
+        implicit_sink.messages[0].turn_ordinal,
+        implicit_sink.messages[2].turn_ordinal
+    );
+    assert_eq!(
+        implicit_sink.messages[2].turn_ordinal,
+        implicit_sink.messages[3].turn_ordinal
+    );
+
+    // Malformed `function_call_output` without `call_id` or `name` still fails closed.
+    let malformed = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_bad","output":"orphan"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&malformed, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        read(&malformed, "source").await,
+        Err(Error::Invalid(_))
+    ));
+
+    // `custom_tool_call_output` missing `call_id` always fails closed even with `id` + `name`.
+    let malformed_custom = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","id":"cto_1","name":"exec","output":"orphan"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&malformed_custom, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        read(&malformed_custom, "source").await,
+        Err(Error::Decode { .. })
+    ));
+
+    // Delegated `function_call_output` with null output or unknown block type fails closed.
+    let null_output = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_null","name":"create_thread","output":null}}),
+    ]);
+    assert!(matches!(
+        read_exact(&null_output, "source").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        read(&null_output, "source").await,
+        Err(Error::Invalid(_))
+    ));
+
+    let unknown_block = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_blk","name":"create_thread","output":[{"type":"mystery_block"}]}}),
+    ]);
+    assert!(matches!(
+        read_exact(&unknown_block, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // A normal `function_call_output` with a `call_id` that has no matching call still fails closed.
+    let unmatched = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_missing","name":"create_thread","output":"orphan"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&unmatched, "source").await,
+        Err(Error::Unsupported(_))
+    ));
 }

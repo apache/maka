@@ -21,7 +21,8 @@ import { iosAttachments } from 'maka/host';
 import { AlertDialog, TextView } from 'nsh/base';
 import { Share } from 'nsh-extra';
 import { tr } from '../../locale';
-import { historyTurnKey, isCompleteHistoryRow, type HistoryRow } from '../../state/chat';
+import { historyTurnKey } from '../../state/historyTurns';
+import { isCompleteHistoryRow, type HistoryRow } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { literalText, projectBody, type BodyFormat } from './bodyExport';
 

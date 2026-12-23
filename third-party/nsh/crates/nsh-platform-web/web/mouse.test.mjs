@@ -173,3 +173,212 @@ test('mouse up names the released button, and a number no button has reports not
   delete globalThis.document;
   delete globalThis.getComputedStyle;
 });
+
+test('auxClick tracks non-primary buttons, chorded transitions, slop, consumption, removal and common ancestors', () => {
+  const mkView = (id, parentNode, events, left = 0, top = 0, extra = {}) => ({
+    _id: id,
+    parentNode,
+    _events: new Set(events),
+    getBoundingClientRect: () => ({ left, top, right: left + 100, bottom: top + 40 }),
+    ...extra,
+  });
+  const root = {
+    _id: 1,
+    parentNode: null,
+    _events: new Set(),
+    contains(el) {
+      for (let p = el; p; p = p.parentNode) if (p === this) return true;
+      return false;
+    },
+  };
+  const strip = mkView(2, root, ['onMouseUp', 'onAuxClick'], 10, 20);
+  const tabA = mkView(3, strip, ['onMouseUp', 'onAuxClick'], 10, 20);
+  const tabB = mkView(4, strip, ['onMouseUp', 'onAuxClick'], 14, 20);
+  let hit = tabA;
+  globalThis.document = { elementFromPoint: () => hit };
+  globalThis.getComputedStyle = () => ({ transform: 'none', width: '100px', height: '40px' });
+
+  const player = Object.create(Player.prototype);
+  player.root = root;
+  player.pointers = new Map();
+  const sent = [];
+  player.event = (...args) => sent.push(args);
+  player.point = (e) => [e.clientX, e.clientY];
+  player.windowLayer = () => null;
+
+  // 1. Middle click fires onMouseUp first, then onAuxClick inside out, omitting nativeButton.
+  hit = tabA;
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 30, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 20, clientY: 30, shiftKey: true }, false);
+  assert.deepEqual(
+    sent.map(([id, kind, payload]) => [id, kind, payload.button, 'nativeButton' in payload, payload.modifiers.shift]),
+    [
+      [3, 'onMouseUp', 'middle', false, true],
+      [2, 'onMouseUp', 'middle', false, true],
+      [3, 'onAuxClick', 'middle', false, true],
+      [2, 'onAuxClick', 'middle', false, true],
+    ],
+  );
+  assert.deepEqual(sent[2][2].position, { x: 10, y: 10 });
+  assert.deepEqual(sent[2][2].pagePosition, { x: 20, y: 30 });
+  sent.length = 0;
+
+  // 2. Extra button >= 5 omits onMouseUp and emits { button: 'other', nativeButton }.
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 5, buttons: 32, clientX: 20, clientY: 30, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 5, buttons: 0, clientX: 20, clientY: 30 }, false);
+  assert.deepEqual(
+    sent.map(([id, kind, payload]) => [id, kind, payload.button, payload.nativeButton]),
+    [
+      [3, 'onAuxClick', 'other', 5],
+      [2, 'onAuxClick', 'other', 5],
+    ],
+  );
+  sent.length = 0;
+
+  // 3. Press on Tab A, release on sibling Tab B within Euclidean 10pt slop (hypot(6, 8) === 10):
+  // Tab A and Tab B do not hear onAuxClick; shared ancestor strip does.
+  hit = tabA;
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 25, target: tabA });
+  hit = tabB;
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 26, clientY: 33 }, false);
+  assert.deepEqual(
+    sent.map(([id, kind]) => [id, kind]),
+    [
+      [4, 'onMouseUp'],
+      [2, 'onMouseUp'],
+      [2, 'onAuxClick'],
+    ],
+  );
+  sent.length = 0;
+
+  // 4. Crossing PRESS_SLOP (> 10pt) irreversibly cancels even after moving back to origin.
+  hit = tabA;
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 25, target: tabA });
+  player.pointerMove({ pointerType: 'mouse', pointerId: 1, button: -1, buttons: 4, clientX: 26.1, clientY: 33 });
+  player.pointerMove({ pointerType: 'mouse', pointerId: 1, button: -1, buttons: 4, clientX: 20, clientY: 25 });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.deepEqual(sent.map(([id, kind]) => [id, kind]), [[3, 'onMouseUp'], [2, 'onMouseUp']]);
+  sent.length = 0;
+
+  // 5. Overlapping / W3C chorded buttons (middle held while button 5 is pressed and released via pointermove).
+  hit = tabA;
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 25, target: tabA });
+  // Chorded press of button 5 on root pointermove:
+  player.auxDown({ pointerType: 'mouse', pointerId: 1, button: 5, buttons: 36, clientX: 20, clientY: 25, target: tabA });
+  assert.equal(player.isMouseButtonHeld({ pointerId: 1, button: 5, buttons: 36 }), true);
+  assert.equal(player.isMouseButtonHeld({ pointerId: 1, button: 5, buttons: 4 }), false);
+  // Chorded release of button 5 while middle (bit 4) stays held:
+  const chordRelease = { pointerType: 'mouse', pointerId: 1, button: 5, buttons: 4, clientX: 21, clientY: 26 };
+  player.mouseUp(chordRelease);
+  player.auxUp(chordRelease);
+  // Final release of middle:
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 21, clientY: 26 }, false);
+  assert.deepEqual(
+    sent.filter(([, kind]) => kind === 'onAuxClick').map(([id, , p]) => [id, p.button, p.nativeButton]),
+    [
+      [3, 'other', 5],
+      [2, 'other', 5],
+      [3, 'middle', undefined],
+      [2, 'middle', undefined],
+    ],
+  );
+  sent.length = 0;
+
+  // 6. Context menu, link middle-click, and back-navigation priority.
+  // Unconsumed right-click emits onAuxClick:
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 2, buttons: 2, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 2, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.deepEqual(sent.filter(([, k]) => k === 'onAuxClick').map(([id, , p]) => [id, p.button]), [[3, 'right'], [2, 'right']]);
+  sent.length = 0;
+
+  // Consumed right-click (ancestor listens to onContextMenu) emits no onAuxClick:
+  strip._events.add('onContextMenu');
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 2, buttons: 2, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 2, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.equal(sent.filter(([, k]) => k === 'onAuxClick').length, 0);
+  strip._events.delete('onContextMenu');
+  sent.length = 0;
+
+  // Middle-click on a link is the browser's and emits no onAuxClick:
+  const linkView = mkView(5, strip, ['onAuxClick'], 10, 20, {
+    localName: 'a',
+    hasAttribute: (n) => n === 'href',
+    closest: (sel) => (sel.includes('a.nsh-v[href]') ? linkView : null),
+  });
+  hit = linkView;
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 25, target: linkView });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.equal(sent.filter(([, k]) => k === 'onAuxClick').length, 0);
+  sent.length = 0;
+
+  // Back button (3): unconsumed emits onAuxClick; consumed by root onBackPress does not.
+  hit = tabA;
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 3, buttons: 8, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 3, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.deepEqual(sent.filter(([, k]) => k === 'onAuxClick').map(([id, , p]) => [id, p.button]), [[3, 'back'], [2, 'back']]);
+  sent.length = 0;
+  root._events.add('onBackPress');
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 3, buttons: 8, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 3, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.equal(sent.filter(([, k]) => k === 'onAuxClick').length, 0);
+  root._events.delete('onBackPress');
+  sent.length = 0;
+
+  // Browser history mode (`this.history`): back (3) and forward (4) are consumed when browser
+  // history has an entry in that direction (including earlier entries before `historyIndex === 0`).
+  player.history = true;
+  player.historyIndex = 0;
+  player.historyUrls = ['https://app.test/a'];
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 4, buttons: 16, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 4, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.deepEqual(sent.filter(([, k]) => k === 'onAuxClick').map(([id, , p]) => [id, p.button]), [[3, 'forward'], [2, 'forward']]);
+  sent.length = 0;
+
+  player.historyUrls = ['https://app.test/a', 'https://app.test/b'];
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 4, buttons: 16, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 4, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.equal(sent.filter(([, k]) => k === 'onAuxClick').length, 0);
+  player.historyUrls = ['https://app.test/a'];
+  sent.length = 0;
+
+  globalThis.navigation = { canGoBack: true, canGoForward: true, currentEntry: { index: 1 } };
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 3, buttons: 8, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 3, buttons: 0, clientX: 20, clientY: 25 }, false);
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 4, buttons: 16, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 4, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.equal(sent.filter(([, k]) => k === 'onAuxClick').length, 0);
+  delete globalThis.navigation;
+  player.history = false;
+  sent.length = 0;
+
+  // 7. Cancellations: pointercancel, blur (cancelAllAux), target removed during onMouseUp, and disabled child.
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 20, clientY: 25 }, true);
+  assert.equal(sent.length, 0);
+
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 25, target: tabA });
+  player.cancelAllAux();
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.equal(sent.filter(([, k]) => k === 'onAuxClick').length, 0);
+  sent.length = 0;
+
+  // Disabled child does not hear onAuxClick, but its enabled ancestor still does.
+  tabA._props = { disabled: true };
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.deepEqual(sent.filter(([, k]) => k === 'onAuxClick').map(([id]) => id), [2]);
+  tabA._props = {};
+  sent.length = 0;
+
+  // Target marked removing during onMouseUp cancels onAuxClick even for live ancestor strip.
+  player.event = (id, kind, payload) => {
+    sent.push([id, kind, payload]);
+    if (id === 3 && kind === 'onMouseUp') tabA._removing = true;
+  };
+  player.pointerDown({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 4, clientX: 20, clientY: 25, target: tabA });
+  player.pointerUp({ pointerType: 'mouse', pointerId: 1, button: 1, buttons: 0, clientX: 20, clientY: 25 }, false);
+  assert.equal(sent.filter(([, k]) => k === 'onAuxClick').length, 0);
+
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+});

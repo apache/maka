@@ -37,6 +37,7 @@ pub(crate) fn pick_images(surface: &Rc<Surface>, id: u32, request: PickRequest) 
     let spawned = std::thread::Builder::new()
         .name("nsh-picker".into())
         .spawn(move || {
+            let _cover = crate::headless::cover_thread();
             let paths = open(HWND(owner as *mut _), &request).unwrap_or_else(|e| {
                 log::warn!("the file dialog failed: {e}");
                 Vec::new()

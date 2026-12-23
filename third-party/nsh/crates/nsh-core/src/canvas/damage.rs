@@ -610,8 +610,12 @@ impl DamageScan {
                     None
                 }
                 CanvasOp::GlobalAlpha(a) => {
-                    state.alpha_zero = matches!(a, Num::Const(v) if *v <= 0.0);
-                    state.alpha_dep = dep(a);
+                    // A constant outside 0..1 (or NaN) is ignored, as in
+                    // canvas: the previous alpha stays.
+                    if !matches!(a, Num::Const(v) if !(0.0..=1.0).contains(v)) {
+                        state.alpha_zero = matches!(a, Num::Const(v) if *v <= 0.0);
+                        state.alpha_dep = dep(a);
+                    }
                     None
                 }
                 CanvasOp::Composite(c) => {
@@ -1195,6 +1199,25 @@ mod tests {
             CanvasOp::FillRect([c(20.0), c(30.0), c(50.0), c(50.0)]),
         ];
         assert_eq!(scan.painted_after(&zero_alpha, 0, |_| 0.0), Damage::None);
+
+        // An alpha outside 0..1 is ignored, so the previous one still paints.
+        for ignored in [-1.0, f32::NAN, 2.0] {
+            let invalid = vec![
+                CanvasOp::GlobalAlpha(c(ignored)),
+                CanvasOp::FillRect([c(20.0), c(30.0), c(50.0), c(50.0)]),
+            ];
+            assert!(matches!(
+                scan.painted_after(&invalid, 0, |_| 0.0),
+                Damage::Rect(_)
+            ));
+        }
+        // ... and an ignored alpha leaves a zero one in place.
+        let kept = vec![
+            CanvasOp::GlobalAlpha(c(0.0)),
+            CanvasOp::GlobalAlpha(c(-1.0)),
+            CanvasOp::FillRect([c(20.0), c(30.0), c(50.0), c(50.0)]),
+        ];
+        assert_eq!(scan.painted_after(&kept, 0, |_| 0.0), Damage::None);
 
         // A configured shadow still paints even when the foreground fill is
         // transparent (`canvas.md`).

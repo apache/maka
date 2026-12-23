@@ -9,17 +9,32 @@
 //! the binding is replaced or the page goes. The platform reports a
 //! chosen id as the root's [`crate::EventKind::Menu`].
 
-use std::{fmt, rc::Rc, sync::Arc};
+use std::{
+    fmt,
+    rc::Rc,
+    sync::{Arc, Weak},
+};
 
 use super::{cleanup, desktop, menus::MenuHandler, reactive::Owner, view_menus};
-use crate::{HeaderItemContent, HeaderSystemItem};
+use crate::{HeaderItemContent, HeaderSystemItem, NodeId};
 
 /// Shared by a JS menu, its native actions and queued selections.
 #[doc(hidden)]
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct MenuLifetime {
-    pub screen: crate::NodeId,
-    pub release: std::sync::Weak<dyn Fn(crate::NodeId) + Send + Sync>,
+    screen: NodeId,
+    release: Weak<dyn Fn(NodeId) + Send + Sync>,
+}
+
+impl MenuLifetime {
+    /// Notify the VM on last release without keeping it alive for UIKit.
+    pub fn new(screen: NodeId, release: &Arc<dyn Fn(NodeId) + Send + Sync>) -> Self {
+        Self {
+            screen,
+            release: Arc::downgrade(release),
+        }
+    }
 }
 
 impl PartialEq for MenuLifetime {
@@ -361,6 +376,20 @@ mod tests {
             shares_background: true,
             badge: None,
         }
+    }
+
+    #[test]
+    fn header_menu_reports_release_only_after_the_last_action_drops() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let release: Arc<dyn Fn(NodeId) + Send + Sync> =
+            Arc::new(move |screen| tx.send(screen).unwrap());
+        let mut item = keyed("more", HeaderItemContent::Symbol("ellipsis".into()));
+        item.menu_lifetime = Some(Arc::new(MenuLifetime::new(7, &release)));
+        let action = item.menu_lifetime.clone();
+        drop(item);
+        assert!(rx.try_recv().is_err());
+        drop(action);
+        assert_eq!(rx.try_recv().unwrap(), 7);
     }
 
     #[test]

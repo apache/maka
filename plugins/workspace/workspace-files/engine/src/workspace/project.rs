@@ -84,9 +84,10 @@ pub fn resolve_selected_sync(path: &Path) -> io::Result<ResolvedProject> {
             .ok_or_else(|| invalid("selected Git repository has no worktree"))?
             .canonicalize()?;
         if root == path {
-            let common_dir = repository.common_dir().canonicalize()?;
+            let common_dir = dunce::canonicalize(repository.common_dir())?;
+            let git_dir = dunce::canonicalize(repository.git_dir())?;
             ProjectKind::Git {
-                is_worktree: repository.git_dir().canonicalize()? != common_dir,
+                is_worktree: git_dir != common_dir,
                 common_dir,
             }
         } else {
@@ -147,4 +148,65 @@ pub fn host_path(path: &Path) -> io::Result<&str> {
         .to_str()
         .filter(|p| !p.is_empty())
         .ok_or_else(|| invalid("project path is not nonempty UTF-8"))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn resolve_selected_git_common_dir_omits_windows_verbatim_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_dir = temp.path().join("demo-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let remote = Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/apache/maka.git",
+            ])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(remote.success());
+
+        let resolved = resolve_selected_sync(&repo_dir).unwrap();
+        let ProjectKind::Git {
+            common_dir,
+            is_worktree,
+        } = resolved.kind
+        else {
+            panic!("expected ProjectKind::Git, got {:?}", resolved.kind);
+        };
+        assert!(!is_worktree);
+        assert!(
+            !common_dir.to_string_lossy().starts_with(r"\\?\"),
+            "common_dir leaked Windows verbatim prefix: {}",
+            common_dir.display()
+        );
+
+        let output = Command::new("git")
+            .args(["config", "--no-includes", "--file"])
+            .arg(common_dir.join("config"))
+            .args(["--get-regexp", r"^remote\..*\.url$"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git config failed on common_dir {}: status={:?} stderr={}",
+            common_dir.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("remote.origin.url https://github.com/apache/maka.git"));
+    }
 }

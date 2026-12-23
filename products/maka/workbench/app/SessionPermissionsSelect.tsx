@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Button, PILL, radius, stateLayer, textTooltip } from './ui';
+import { Button, dropdownMotionProps, PILL, radius, stateLayer, textTooltip } from './ui';
 import { inputAction, Scroll, signal, Text, View } from 'nsh';
 import { Popover } from 'nsh/base';
 import { windowSize } from 'nsh';
@@ -208,6 +208,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
       align="start"
       offset={8}
       margin={8}
+      {...dropdownMotionProps('top', 'start')}
       style={{ minWidth: 0, flexShrink: iconOnly() ? 0 : 1, maxWidth: '100%' }}
       popupStyle={{
         ...floatingStyle(),

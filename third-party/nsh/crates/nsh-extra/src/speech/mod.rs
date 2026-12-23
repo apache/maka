@@ -8,7 +8,7 @@
 //! whole transcript so far each time it changes, and one
 //! [`SpeechEvent::End`] (with a [`SpeechError`] when it failed), after
 //! which nothing comes. Stopping a session lets the recognizer finish what
-//! it heard (a last, final result, then the end); aborting it ends it at
+//! it heard (on success, a final result, then the end); aborting it ends it at
 //! once and drops what was not reported. One session runs at a time in the
 //! process, whichever surface started it: the microphone is one, so
 //! starting another ends the one running. A session its own engine
@@ -27,8 +27,12 @@
 //!
 //! # Platforms
 //!
-//! Each platform is one file of this directory: `apple.rs` (macOS and iOS:
-//! the Speech framework fed by the microphone), `android.rs`
+//! On iOS an interruption or audio device change ends capture with
+//! [`SpeechError::AudioCapture`]. A failed or timed-out stop never turns
+//! an interim transcript into a final result.
+//!
+//! The platform implementations are `apple.rs` (macOS and iOS: the Speech
+//! framework fed by the microphone, with iOS audio in `apple/ios.rs`), `android.rs`
 //! (`android.speech.SpeechRecognizer`), `winrt.rs` (Windows:
 //! `Windows.Media.SpeechRecognition`'s continuous dictation, which needs
 //! the user's online speech recognition setting on), `web.rs` (the
@@ -551,8 +555,8 @@ impl SpeechRecognition {
         poll
     }
 
-    /// Stops listening: the recognizer finishes what it heard (a last,
-    /// final result), then the session ends.
+    /// Stops listening and asks the recognizer for a final result. On iOS,
+    /// a timeout ends the session with [`SpeechError::Failed`] instead.
     pub fn stop(&self) {
         if self.ended {
             return;
@@ -1006,9 +1010,9 @@ impl SpeechSession {
         self.state.ended.borrow().is_some()
     }
 
-    /// Stops listening: the recognizer finishes what it heard, then the
-    /// session ends (a last, final `result`, then `end`). Nothing once it
-    /// ended.
+    /// Stops listening and asks for a final `result` before `end`. On iOS,
+    /// a timeout reports `end` with `error: "failed"` instead. Does nothing
+    /// once the session has ended.
     pub(crate) fn stop(&self) {
         self.state.stop();
     }

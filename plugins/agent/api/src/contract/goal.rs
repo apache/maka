@@ -69,6 +69,12 @@ pub enum GoalChange {
         start: bool,
         approval: GoalApproval,
     },
+    Edit {
+        session_id: String,
+        goal_id: uuid::Uuid,
+        revision: u64,
+        objective: String,
+    },
     Control {
         session_id: String,
         goal_id: uuid::Uuid,

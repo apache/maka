@@ -1,6 +1,7 @@
 // Switches the tabbed code blocks of `remark-code-tabs.js`. Choosing a tab
 // switches every group on the page that has one for the same language, and
-// the choice is remembered (localStorage, when the browser allows it).
+// a language choice is remembered (localStorage, when the browser allows it).
+// Named tabs (keys `tab:…`, such as the ways to install) are not remembered.
 import { playSelect } from './sound';
 
 const KEY = 'codeTab';
@@ -49,6 +50,7 @@ export function initCodeTabs() {
         const key = tab.dataset.tab ?? '';
         if (tab.getAttribute('aria-selected') !== 'true') playSelect();
         selectEverywhere(key, group);
+        if (key.startsWith('tab:')) return;
         try {
           localStorage.setItem(KEY, key);
         } catch {}
