@@ -20,6 +20,14 @@ export interface ClipboardEntry {
   dimensions?: string | null;
 }
 
+export interface CommunityRoomSpace {
+  id: string;
+  displayName: string;
+  description: string;
+  defaultCompanionSpaces: (string)[];
+  capabilities: (string)[];
+}
+
 export interface ComposerChange {
   value: string;
   count: number;
@@ -140,6 +148,7 @@ export interface Repository {
   category: string;
   title: string;
   version?: string | null;
+  roomSpaces: (CommunityRoomSpace)[];
 }
 
 /** A file pasted into a `RichEditor` with its bytes (an image, a screenshot). */
@@ -431,6 +440,7 @@ export interface TerminalViewProps extends Omit<ComponentHostProps, "ref" | "acc
   ref?: TerminalViewRef | ((ref: TerminalViewRef) => void);
   grid?: TerminalGrid | null;
   readOnly: boolean;
+  powershellQuoting: boolean;
   palette: TerminalPalette;
   accessibilityLabel: string;
   accent?: string | null;
@@ -510,6 +520,9 @@ export declare class ApplicationHost {
   joinMakaServer(input: unknown): Promise<void>;
   leaveMakaServer(role: string): Promise<void>;
   communityPlugins(query: string, page: number, locale: string): Promise<Page>;
+  communityRoomPlugins(query: string, page: number, locale: string): Promise<Page>;
+  registerSpaceWebAssets(spaceId: string, entryPath: string, files: unknown): string;
+  unregisterSpaceWebAssets(mountId: string): void;
   communityPlugin(repo: string, locale: string): Promise<Repository>;
   exchangeRates(): Promise<ExchangeRates>;
   installedApplications(): Promise<(InstalledApplication)[]>;
@@ -608,6 +621,8 @@ export declare class ApplicationHost {
   query(endpoint: string, method: string, input: unknown): Promise<unknown>;
   /** Read the platform UI catalog and publish its immutable package locators. */
   readUi(input: unknown): Promise<unknown>;
+  roomMedia(token: string, command: unknown): Promise<unknown>;
+  nextMediaEvent(token: string): Promise<unknown>;
   /** Return an owned generic subscription, with no second handle table. */
   subscribe(endpoint: string, method: string, input: unknown): Promise<ScopedSubscription>;
   /** Keep the original Agent file stream with its typed native collector. */

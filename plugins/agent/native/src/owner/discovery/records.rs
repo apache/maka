@@ -695,6 +695,9 @@ impl Owner {
                         if !bot {
                             return Err(fail("feedback_requires_bot".into()));
                         }
+                        if context.execution.is_automation() {
+                            return Err(fail("Discovery feedback requires a user message".into()));
+                        }
                         text(&note).map_err(fail)?;
                         let message_id = if let Some(id) = message_id {
                             id

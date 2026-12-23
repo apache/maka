@@ -496,21 +496,16 @@ pub(super) struct RunProjection<'a> {
     pub terminated: bool,
 }
 
+type RunViews = std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>;
+
 pub(super) async fn project(
     reader: &data::DataSource,
     item: &HistoryItem,
     address: &wire::HistoryRowAddress,
-    views: &mut std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>,
+    views: &mut RunViews,
     run: RunProjection<'_>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Row>, String> {
-    let RunProjection {
-        source,
-        executor,
-        final_attempt,
-        terminated,
-    } = run;
-    let turn = source.spec.turn_id.as_str();
     let ordinal = match address {
         wire::HistoryRowAddress::Live { item_index, .. }
         | wire::HistoryRowAddress::Snapshot { item_index, .. } => *item_index,
@@ -518,25 +513,40 @@ pub(super) async fn project(
             return Err("agent_history_canonical_address_invalid".into());
         }
     };
+    match &item.recorded.fact {
+        Fact::RunAdmitted { .. }
+        | Fact::StepPrepared { .. }
+        | Fact::ExternalTaskPrepared { .. } => {
+            project_input(reader, item, address, ordinal, run.source).await
+        }
+        Fact::ModelObserved { .. }
+        | Fact::LocalToolReturned { .. }
+        | Fact::HostToolResultRecorded { .. }
+        | Fact::ToolResultAccepted { .. }
+        | Fact::OperationObserved { .. } => project_model(reader, item, address, views, run).await,
+        _ => project_activity(reader, item, address, views, run, stop).await,
+    }
+}
+
+async fn project_input(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    address: &wire::HistoryRowAddress,
+    ordinal: u64,
+    source: &maka_agent_state::session_history::RunSource,
+) -> Result<Vec<Row>, String> {
+    let turn = source.spec.turn_id.as_str();
     let mut result = Vec::new();
-    if matches!(
-        item.recorded.fact,
-        Fact::RunAdmitted { .. } | Fact::StepPrepared { .. } | Fact::ExternalTaskPrepared { .. }
-    ) {
-        if let Some(message) = data::input(reader, item.sequence, ordinal).await? {
-            result.push(user(
-                item,
-                turn,
-                ordinal,
-                &message.message.content,
-                Some(message.message.message_id),
-                message.message.origin,
-                address,
-            )?);
-        }
-        if !result.is_empty() {
-            return Ok(result);
-        }
+    if let Some(message) = data::input(reader, item.sequence, ordinal).await? {
+        return Ok(vec![user(
+            item,
+            turn,
+            ordinal,
+            &message.message.content,
+            Some(message.message.message_id),
+            message.message.origin,
+            address,
+        )?]);
     }
     match &item.recorded.fact {
         Fact::RunAdmitted { .. } => {
@@ -604,6 +614,28 @@ pub(super) async fn project(
                 )?);
             }
         }
+        Fact::ExternalTaskPrepared { .. } => {}
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+async fn project_model(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    address: &wire::HistoryRowAddress,
+    views: &mut RunViews,
+    run: RunProjection<'_>,
+) -> Result<Vec<Row>, String> {
+    let RunProjection {
+        source,
+        final_attempt,
+        terminated,
+        ..
+    } = run;
+    let turn = source.spec.turn_id.as_str();
+    let mut result = Vec::new();
+    match &item.recorded.fact {
         Fact::ModelObserved {
             attempt,
             index,
@@ -938,6 +970,28 @@ pub(super) async fn project(
             ));
             result.push(row);
         }
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+async fn project_activity(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    address: &wire::HistoryRowAddress,
+    views: &mut RunViews,
+    run: RunProjection<'_>,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<Row>, String> {
+    let RunProjection {
+        source,
+        executor,
+        terminated,
+        ..
+    } = run;
+    let turn = source.spec.turn_id.as_str();
+    let mut result = Vec::new();
+    match &item.recorded.fact {
         Fact::ExternalEffect { event } => {
             use maka_agent_facts::external_effects::{
                 ExternalEffectEvent, StoredExternalEffectDescriptor,

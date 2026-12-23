@@ -470,7 +470,6 @@ pub(crate) struct Parts {
     ease: Option<[f32; 4]>,
     spring: Option<crate::element::Spring>,
     delay: Option<f32>,
-    transition_none: bool,
     animate: Option<Option<KeyframeAnimation>>,
     text_shadow: Option<Arc<[TextShadow]>>,
     text_shadow_color: Option<Color>,
@@ -599,19 +598,13 @@ impl Parts {
                 let bits = self.font_variant.unwrap_or(0);
                 self.font_variant = Some(bits & !clear | set);
             }
-            TransitionProps(p) => {
-                self.transition_props = Some(p);
-                self.transition_none = false;
-            }
+            TransitionProps(p) => self.transition_props = Some(p),
             Duration(ms) => self.duration = Some(ms),
             // The later timing function wins, as one property.
             Ease(e) => (self.ease, self.spring) = (Some(e), None),
             Spring(s) => self.spring = Some(s),
             Delay(ms) => self.delay = Some(ms),
-            TransitionNone => {
-                self.transition_none = true;
-                self.transition_props = None;
-            }
+            TransitionNone => self.transition_props = Some(0),
             Animate(k) => self.animate = Some(k.map(preset)),
             Animation(a) => self.animate = Some(Some(a)),
             TextShadow(layers) => self.text_shadow = Some(layers),
@@ -821,15 +814,28 @@ impl Parts {
             style.text.font_variant = Some(FontVariant(bits));
         }
         if !has(touched::TRANSITION) {
-        } else if self.transition_none {
-            style.view.transition = None;
+        } else if self.transition_props.is_none() && style.view.transition.is_some() {
+            style.view.edit_transitions(|t| {
+                if let Some(ms) = self.duration {
+                    t.duration = ms;
+                }
+                if let Some(ms) = self.delay {
+                    t.delay = ms;
+                }
+                if let Some(easing) = self.ease {
+                    t.easing = easing;
+                }
+                if self.ease.is_some() || self.spring.is_some() {
+                    t.spring = self.spring;
+                }
+            });
         } else if self.transition_props.is_some()
             || self.duration.is_some()
             || self.ease.is_some()
             || self.spring.is_some()
         {
             let (duration, ease) = theme.transition;
-            style.view.transition = Some(Transition {
+            style.view.set_transition(Some(Transition {
                 // CSS's initial `transition-property` is `all`.
                 properties: TransitionProps(self.transition_props.unwrap_or(TransitionProps::ALL)),
                 duration: self.duration.unwrap_or(if self.transition_props.is_some() {
@@ -840,7 +846,7 @@ impl Parts {
                 delay: self.delay.unwrap_or(0.0),
                 easing: self.ease.unwrap_or(ease),
                 spring: self.spring,
-            });
+            }));
         }
         if let Some(k) = self.animate.filter(|_| has(touched::ANIMATE)) {
             style.view.animation = k;
@@ -1510,6 +1516,10 @@ fn scale_factor(v: &str) -> Option<f32> {
 
 /// Parses one utility.
 pub(crate) fn parse(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
+    if utility.starts_with("[transition:") {
+        let decoded = arbitrary(utility)?;
+        return one(arb(K::Transition, decoded.strip_prefix("transition:")?)?);
+    }
     if let Some(value) = utility.strip_prefix("[font-feature-settings:") {
         let value = value.strip_suffix(']')?;
         let decoded = arbitrary(&format!("[{value}]"))?.into_owned();

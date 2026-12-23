@@ -74,6 +74,8 @@ pub struct AppOptions {
     pub shortcut_urls: &'static [&'static str],
     /// Runtime for app work. When omitted NSH owns the runtime.
     pub runtime: Option<tokio::runtime::Handle>,
+    /// Per-surface UI sets override (`None` uses the process default).
+    pub ui_sets: Option<Vec<nsh_core::element::Registry>>,
 }
 
 /// Whether `path` is inside the app's own bundle (which the system verifies
@@ -99,8 +101,13 @@ struct AppState {
     shortcut_urls: &'static [&'static str],
 }
 
+enum Scene {
+    Waiting(Vec<String>),
+    Connected(AppState),
+}
+
 thread_local! {
-    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    static APP: RefCell<Scene> = const { RefCell::new(Scene::Waiting(Vec::new())) };
 }
 
 define_class!(
@@ -219,7 +226,7 @@ fn perform_shortcut(item: &UIApplicationShortcutItem) -> bool {
     let url = item.r#type().to_string();
     APP.with(|app| {
         let app = app.borrow();
-        let Some(app) = app.as_ref() else {
+        let Scene::Connected(app) = &*app else {
             log::warn!("shortcut dropped: no app runs");
             return false;
         };
@@ -351,9 +358,15 @@ fn continue_activity(activity: &NSUserActivity) {
     else {
         return;
     };
-    APP.with(|app| match &*app.borrow() {
-        Some(app) => app.view.url_scheme(url),
-        None => log::warn!("link dropped: no app runs"),
+    deliver_url(url);
+}
+
+/// Delivers a link in process, including App Intents arriving before scene connection.
+pub fn deliver_url(url: String) {
+    MainThreadMarker::new().expect("deliver_url must be called on the main thread");
+    APP.with_borrow_mut(|scene| match scene {
+        Scene::Connected(app) => app.view.url_scheme(url),
+        Scene::Waiting(urls) => urls.push(url),
     });
 }
 
@@ -365,10 +378,7 @@ fn url_schemes(contexts: &NSSet<AnyObject>) {
         let Some(url) = url.absoluteString() else {
             continue;
         };
-        APP.with(|app| match &*app.borrow() {
-            Some(app) => app.view.url_scheme(url.to_string()),
-            None => log::warn!("link dropped: no app runs"),
-        });
+        deliver_url(url.to_string());
     }
 }
 
@@ -393,6 +403,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
             fps: options.fps,
             host: options.host,
             runtime: options.runtime,
+            ui_sets: options.ui_sets,
             asset_base: options.asset_base,
             support_dir: options
                 .support_dir
@@ -412,12 +423,18 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
         #[cfg(feature = "dev")]
         AppSource::DevServer(url) => view.connect_dev_server(url),
     }
-    APP.with(|app| {
-        *app.borrow_mut() = Some(AppState {
+    APP.with_borrow_mut(|scene| {
+        let Scene::Waiting(urls) = scene else {
+            unreachable!("launch parameters are consumed once");
+        };
+        for url in urls.drain(..) {
+            view.url_scheme(url);
+        }
+        *scene = Scene::Connected(AppState {
             _window: window,
             shortcut_urls: options.shortcut_urls,
             view,
-        })
+        });
     });
 }
 

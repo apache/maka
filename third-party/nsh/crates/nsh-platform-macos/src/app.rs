@@ -765,6 +765,7 @@ impl AppView {
     pub fn set_theme_overrides(&self, json: Option<&str>) -> Result<(), nsh_base::ThemeError> {
         let tokens = json.map(nsh_base::theme_overrides).transpose()?;
         *self.surface.host_tokens.borrow_mut() = tokens.clone();
+        crate::native::sync_plugin_tokens(&self.surface, tokens.clone());
         self.surface.control(|c| c.set_tokens(tokens));
         Ok(())
     }
@@ -1174,6 +1175,7 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
+            crate::pointer_lock::unlock_all();
             dispatch2::DispatchQueue::main().exec_async(move || {
                 crate::popup::resign_key_unfocused();
                 sync_running_active();

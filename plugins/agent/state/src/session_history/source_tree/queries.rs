@@ -42,46 +42,77 @@ impl Query for Latest {
 pub(crate) const TRANSCRIPT_CELL_SQL: &str =
     " AND (h.kind <> 'cell' OR (h.tool_use_id IS NOT NULL AND d.transcript_visible=1))";
 
-pub(crate) const LIVE_POSITIONS_CHAT_SQL: &str = r#" AND ?11 IS NULL AND (
-                    d.role='"compaction"'
-                    OR NOT EXISTS (
-                        SELECT 1 FROM agent_recall_messages rm INDEXED BY agent_recall_turn
-                        WHERE rm.namespace_id=d.namespace_id
-                          AND rm.turn=d.turn
-                          AND rm.sequence<=?2
-                          AND rm.role='"user"'
-                          AND json_extract(rm.origin_json,'$.kind')='room'
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM agent_recall_messages nu INDEXED BY agent_recall_turn
-                        WHERE nu.namespace_id=d.namespace_id
-                          AND nu.turn=d.turn
-                          AND nu.sequence<=?2
-                          AND nu.role='"user"'
-                          AND (nu.origin_json IS NULL OR json_extract(nu.origin_json,'$.kind')<>'room')
-                    )
-                )"#;
+pub(crate) const ROOM_USER_SQL: &str = r#"SELECT 1 FROM agent_recall_messages INDEXED BY agent_recall_user_origin
+    WHERE namespace_id=?1 AND role='"user"' AND json_extract(origin_json,'$.kind')='room'
+      AND sequence<=?2 LIMIT 1"#;
 
-pub(crate) const LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL: &str = r#" AND (
+fn room_only_sql(key: &str) -> String {
+    format!(
+        r#"SELECT {key} FROM agent_recall_messages INDEXED BY agent_recall_user_origin
+           WHERE namespace_id=?1 AND role='"user"' AND sequence<=?2
+             AND json_extract(origin_json,'$.kind')='room'
+           EXCEPT
+           SELECT {key} FROM agent_recall_messages INDEXED BY agent_recall_user_origin
+           WHERE namespace_id=?1 AND role='"user"' AND sequence<=?2
+             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind')<>'room')"#
+    )
+}
+
+pub(crate) fn unsealed_room_runs_sql() -> String {
+    format!(
+        "{} INTERSECT SELECT value FROM json_each(?3)",
+        room_only_sql("run")
+    )
+}
+
+pub(crate) fn live_positions_sql(
+    reverse: bool,
+    internal: bool,
+    filter: &PositionFilter,
+    has_room: bool,
+) -> String {
+    let (comparison, order) = if reverse {
+        ("<=", "DESC")
+    } else {
+        (">=", "ASC")
+    };
+    let visible = if internal { "" } else { " AND d.internal=0" };
+    let cell_steps = if matches!(filter, PositionFilter::Transcript { .. }) {
+        TRANSCRIPT_CELL_SQL
+    } else {
+        ""
+    };
+    let transcript_sql = if has_room {
+        format!(
+            r#" AND (d.role='"compaction"' OR d.turn NOT IN ({})
+                 OR d.turn IN (SELECT value FROM json_each(?11)))"#,
+            room_only_sql("turn")
+        )
+    } else {
+        " AND ?11 IS NULL".to_owned()
+    };
+    let constraint = match filter.run() {
+        None => "?7 IS NULL AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL",
+        Some(RunRows::Only { .. }) => "d.run=?7 AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL",
+        Some(RunRows::Folded { .. }) => {
+            r#"(d.run<>?7 OR (
                     d.role='"compaction"'
-                    OR NOT EXISTS (
-                        SELECT 1 FROM agent_recall_messages rm INDEXED BY agent_recall_turn
-                        WHERE rm.namespace_id=d.namespace_id
-                          AND rm.turn=d.turn
-                          AND rm.sequence<=?2
-                          AND rm.role='"user"'
-                          AND json_extract(rm.origin_json,'$.kind')='room'
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM agent_recall_messages nu INDEXED BY agent_recall_turn
-                        WHERE nu.namespace_id=d.namespace_id
-                          AND nu.turn=d.turn
-                          AND nu.sequence<=?2
-                          AND nu.role='"user"'
-                          AND (nu.origin_json IS NULL OR json_extract(nu.origin_json,'$.kind')<>'room')
-                    )
-                    OR d.turn IN (SELECT value FROM json_each(?11))
-                )"#;
+                    OR (d.role='"user"' AND coalesce(json_extract(d.origin_json,'$.kind'),'')
+                        NOT IN ('session','session_completion','automation','bot_worker','discovery_report','room'))
+                    OR (?8 IS NOT NULL AND d.role='"assistant"' AND d.internal=0 AND h.attempt=?8)
+                    OR (?9 IS NOT NULL AND d.sequence=?9 AND d.ordinal=?10)
+                ))"#
+        }
+    };
+    format!(
+        "SELECT d.run,d.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal
+         FROM agent_recall_messages d
+         JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+         WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3
+           AND (d.sequence,d.ordinal){comparison}(?4,?5){visible}{cell_steps}{transcript_sql} AND {constraint}
+         ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?6"
+    )
+}
 
 pub(super) struct LivePositions(
     pub(super) HistoryNamespace,
@@ -107,88 +138,44 @@ impl Query for LivePositions {
         } else {
             (0, 0)
         });
-        let (comparison, order) = if self.3 {
-            ("<=", "DESC")
-        } else {
-            (">=", "ASC")
-        };
-        let visible = if self.4 { "" } else { " AND d.internal=0" };
-        // Internal Cell bookkeeping is addressable by Recall but has no transcript row.
-        let cell_steps = if matches!(self.7, PositionFilter::Transcript { .. }) {
-            TRANSCRIPT_CELL_SQL
-        } else {
-            ""
-        };
+        let through = sql::bind_u64(self.1.through_sequence)?;
         let transcript = self.7.transcript();
-        let (transcript_sql, send_user_turns_json) = match transcript {
-            TranscriptFilter::All => (" AND ?11 IS NULL", None),
-            TranscriptFilter::Chat => (LIVE_POSITIONS_CHAT_SQL, None),
-            TranscriptFilter::BotChat { send_user_turns } if send_user_turns.is_empty() => {
-                (LIVE_POSITIONS_CHAT_SQL, None)
+        let has_room = !matches!(transcript, TranscriptFilter::All)
+            && c.prepare_cached(ROOM_USER_SQL)?
+                .exists(params![namespace_id, through])?;
+        let allowed_turns = match transcript {
+            TranscriptFilter::BotChat { send_user_turns }
+                if has_room && !send_user_turns.is_empty() =>
+            {
+                Some(send_user_turns.as_ref())
             }
-            TranscriptFilter::BotChat { send_user_turns } => (
-                LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL,
-                Some(
-                    serde_json::to_string(send_user_turns.as_ref())
-                        .map_err(|error| invalid(error.to_string()))?,
-                ),
-            ),
+            _ => None,
         };
-        let (constraint, run, attempt, anchor_seq, anchor_ord) = match self.7.run() {
-            None => (
-                "?7 IS NULL AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL",
-                None,
-                None,
-                None,
-                None,
-            ),
-            Some(RunRows::Only { run, .. }) => (
-                "d.run=?7 AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL",
-                Some(run),
-                None,
-                None,
-                None,
-            ),
+        let (run, attempt, anchor) = match self.7.run() {
+            None => (None, None, None),
+            Some(RunRows::Only { run, .. }) => (Some(run), None, None),
             Some(RunRows::Folded {
                 run,
                 attempt,
                 anchor_step,
-            }) => (
-                r#"(d.run<>?7 OR (
-                    d.role='"compaction"'
-                    OR (d.role='"user"' AND coalesce(json_extract(d.origin_json,'$.kind'),'')
-                        NOT IN ('session','session_completion','automation','bot_worker','discovery_report','room'))
-                    OR (?8 IS NOT NULL AND d.role='"assistant"' AND d.internal=0 AND h.attempt=?8)
-                    OR (?9 IS NOT NULL AND d.sequence=?9 AND d.ordinal=?10)
-                ))"#,
-                Some(run),
-                attempt,
-                anchor_step.map(|(seq, _)| seq),
-                anchor_step.map(|(_, ord)| ord),
-            ),
+            }) => (Some(run), attempt, anchor_step),
         };
-        let mut statement = c.prepare_cached(&format!(
-            "SELECT d.run,d.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal
-             FROM agent_recall_messages d
-             JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
-             WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3
-               AND (d.sequence,d.ordinal){comparison}(?4,?5){visible}{cell_steps}{transcript_sql} AND {constraint}
-             ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?6"
-        ))?;
+        let mut statement =
+            c.prepare_cached(&live_positions_sql(self.3, self.4, &self.7, has_room))?;
         let rows = statement
             .query_map(
                 params![
                     namespace_id,
-                    sql::bind_u64(self.1.through_sequence)?,
+                    through,
                     sql::bind_u64(self.5)?,
                     sql::bind_u64(bound.0)?,
                     sql::bind_u64(bound.1)?,
                     i64::from(self.6),
                     run.map(|run| run.to_string()),
                     attempt.map(|attempt| attempt.to_string()),
-                    anchor_seq.map(sql::bind_u64).transpose()?,
-                    anchor_ord.map(sql::bind_u64).transpose()?,
-                    send_user_turns_json,
+                    anchor.map(|(seq, _)| sql::bind_u64(seq)).transpose()?,
+                    anchor.map(|(_, ord)| sql::bind_u64(ord)).transpose()?,
+                    allowed_turns.map(serde_json::to_string).transpose()?,
                 ],
                 |r| {
                     Ok((
@@ -224,7 +211,18 @@ impl Query for LivePositions {
             self.5,
         )?;
         if !unsealed.is_empty() {
-            let mut keep_runs = std::collections::HashMap::<RunId, bool>::new();
+            let hidden_runs = if has_room {
+                let runs = unsealed.iter().map(|delta| delta.run).collect::<Vec<_>>();
+                c.prepare_cached(&unsealed_room_runs_sql())?
+                    .query_map(
+                        params![namespace_id, through, serde_json::to_string(&runs)?],
+                        |row| row.get::<_, String>(0),
+                    )?
+                    .map(|run| sql::identity::<RunId>(run?))
+                    .collect::<Result<std::collections::HashSet<_>, StoreError>>()?
+            } else {
+                Default::default()
+            };
             for delta in unsealed {
                 if !self.4 && delta.is_thinking {
                     continue;
@@ -245,87 +243,10 @@ impl Query for LivePositions {
                 if !matches_run {
                     continue;
                 }
-                if !matches!(transcript, TranscriptFilter::All) {
-                    let keep_run = if let Some(&cached) = keep_runs.get(&delta.run) {
-                        cached
-                    } else {
-                        let allowed: bool = match transcript {
-                            TranscriptFilter::All => true,
-                            TranscriptFilter::Chat => c
-                                .prepare_cached(
-                                    r#"SELECT NOT EXISTS (
-                                           SELECT 1 FROM agent_recall_messages rm
-                                           WHERE rm.namespace_id=?1 AND rm.run=?2 AND rm.sequence<=?3
-                                             AND rm.role='"user"'
-                                             AND json_extract(rm.origin_json,'$.kind')='room'
-                                       ) OR EXISTS (
-                                           SELECT 1 FROM agent_recall_messages nu
-                                           WHERE nu.namespace_id=?1 AND nu.run=?2 AND nu.sequence<=?3
-                                             AND nu.role='"user"'
-                                             AND (nu.origin_json IS NULL OR json_extract(nu.origin_json,'$.kind')<>'room')
-                                       )"#,
-                                )?
-                                .query_row(
-                                    params![
-                                        namespace_id,
-                                        delta.run.to_string(),
-                                        sql::bind_u64(self.1.through_sequence)?
-                                    ],
-                                    |r| r.get(0),
-                                )?,
-                            TranscriptFilter::BotChat { send_user_turns } => {
-                                let not_room_only: bool = c
-                                    .prepare_cached(
-                                        r#"SELECT NOT EXISTS (
-                                               SELECT 1 FROM agent_recall_messages rm
-                                               WHERE rm.namespace_id=?1 AND rm.run=?2 AND rm.sequence<=?3
-                                                 AND rm.role='"user"'
-                                                 AND json_extract(rm.origin_json,'$.kind')='room'
-                                           ) OR EXISTS (
-                                               SELECT 1 FROM agent_recall_messages nu
-                                               WHERE nu.namespace_id=?1 AND nu.run=?2 AND nu.sequence<=?3
-                                                 AND nu.role='"user"'
-                                                 AND (nu.origin_json IS NULL OR json_extract(nu.origin_json,'$.kind')<>'room')
-                                           )"#,
-                                    )?
-                                    .query_row(
-                                        params![
-                                            namespace_id,
-                                            delta.run.to_string(),
-                                            sql::bind_u64(self.1.through_sequence)?
-                                        ],
-                                        |r| r.get(0),
-                                    )?;
-                                if not_room_only || send_user_turns.is_empty() {
-                                    not_room_only
-                                } else {
-                                    let run_turn: Option<String> = c
-                                        .prepare_cached(
-                                            "SELECT turn FROM agent_recall_messages
-                                             WHERE namespace_id=?1 AND run=?2 AND sequence<=?3
-                                             LIMIT 1",
-                                        )?
-                                        .query_row(
-                                            params![
-                                                namespace_id,
-                                                delta.run.to_string(),
-                                                sql::bind_u64(self.1.through_sequence)?
-                                            ],
-                                            |r| r.get(0),
-                                        )
-                                        .optional()?;
-                                    run_turn
-                                        .as_deref()
-                                        .is_some_and(|turn| send_user_turns.iter().any(|t| t == turn))
-                                }
-                            }
-                        };
-                        keep_runs.insert(delta.run, allowed);
-                        allowed
-                    };
-                    if !keep_run {
-                        continue;
-                    }
+                if hidden_runs.contains(&delta.run)
+                    && !allowed_turns.is_some_and(|turns| turns.contains(&delta.turn_id))
+                {
+                    continue;
                 }
                 out.push(SnapshotPosition::Canonical {
                     run: delta.run,

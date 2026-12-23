@@ -103,7 +103,7 @@ pub(crate) fn admit_continuation(
         if matches!(view.spec.trigger, Trigger::HistorySource) {
             let input: RunInput =
                 serde_json::from_slice(&crate::sql::owned_content(c, view.run, &view.spec.input)?)?;
-            let RunInput::HistorySource { source } = input else {
+            let RunInput::HistorySource { source, .. } = input else {
                 return Err(invalid(
                     "historical installation must carry its actual typed source input",
                 ));

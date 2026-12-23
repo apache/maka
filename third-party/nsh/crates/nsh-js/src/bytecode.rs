@@ -180,6 +180,67 @@ pub fn compile_extension_bytecode(
     )
 }
 
+/// Compiles untrusted plugin JS source locally for a `<PluginSurface>`
+/// sandbox under explicit heap, stack, and CPU limits using the restricted
+/// sandbox module table.
+pub fn compile_sandbox_bytecode(
+    source: &str,
+    limits: nsh_core::js::Limits,
+    ui_sets: &[SetDescription],
+) -> Result<Vec<u8>, JsError> {
+    compile_sandbox_bytecode_with_stop(source, limits, ui_sets, None)
+}
+
+/// Like [`compile_sandbox_bytecode`], additionally aborting compilation
+/// immediately if `stop` is signaled (for example when a `<PluginSurface>`
+/// unmounts mid-compile).
+pub fn compile_sandbox_bytecode_with_stop(
+    source: &str,
+    limits: nsh_core::js::Limits,
+    ui_sets: &[SetDescription],
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Vec<u8>, JsError> {
+    let (allocator, exhausted, _) = crate::sandbox::HeapAllocator::new(limits.memory_bytes);
+    let rt = Runtime::new_with_alloc(allocator)?;
+    rt.set_max_stack_size(limits.stack_bytes);
+    let budget = crate::sandbox::Budget::new(limits);
+    rt.set_interrupt_handler(Some(budget.interrupt_handler(stop)));
+    rt.set_loader(crate::modules::Resolver, crate::modules::Loader);
+    let modules = crate::modules::ModuleTable::compiling_sandbox(ui_sets);
+    let cx = Context::full(&rt)?;
+    let _running = budget.run(crate::sandbox::Phase::Load);
+    cx.with(|cx| {
+        crate::modules::install(&cx, &modules);
+        let module = Module::declare(cx.clone(), BUNDLE_NAME, source)
+            .catch(&cx)
+            .map_err(JsError::caught)
+            .map_err(|err| {
+                if exhausted.load(std::sync::atomic::Ordering::Relaxed) {
+                    JsError::from(rquickjs::Error::Allocation)
+                } else if let Some(msg) = budget.take_trip() {
+                    JsError::new(msg)
+                } else {
+                    err
+                }
+            })?;
+        let options = WriteOptions {
+            endianness: WriteOptionsEndianness::Little,
+            strip_source: false,
+            strip_debug: false,
+            ..WriteOptions::default()
+        };
+        module.write(options).map_err(|e| {
+            if exhausted.load(std::sync::atomic::Ordering::Relaxed) {
+                JsError::from(rquickjs::Error::Allocation)
+            } else if let Some(msg) = budget.take_trip() {
+                JsError::new(msg)
+            } else {
+                JsError::from_engine(&cx, e)
+            }
+        })
+    })
+}
+
 /// Compiles module `name` with the loader of `modules`.
 fn compile(
     name: &str,

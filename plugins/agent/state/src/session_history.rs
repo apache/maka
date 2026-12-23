@@ -253,6 +253,7 @@ pub struct LiveObservation {
 }
 pub struct LiveRunObservation {
     pub source: RunSource,
+    pub model_terminal: Option<Terminal>,
     pub pending_interactions: u64,
 }
 
@@ -943,10 +944,24 @@ impl Query for ReadLiveObservation {
         let cut = sql::capture(c, &self.0.namespace, None)?;
         let latest = sql::latest(c, &self.0.namespace, &cut)?
             .map(|source| -> Result<_, StoreError> {
-                let pending_interactions =
-                    pending_interaction_count(c, source.run, &self.0.namespace.session)?;
+                let model_terminal = if matches!(source.spec.backend, BackendSpec::Model { .. }) {
+                    c.prepare_cached("SELECT terminal FROM agent_runs WHERE run=?")?
+                        .query_row([source.run.to_string()], |row| {
+                            row.get::<_, Option<String>>(0)
+                        })?
+                        .map(|raw| serde_json::from_str(&raw))
+                        .transpose()?
+                } else {
+                    None
+                };
+                let pending_interactions = if model_terminal.is_some() {
+                    0
+                } else {
+                    pending_interaction_count(c, source.run, &self.0.namespace.session)?
+                };
                 Ok(LiveRunObservation {
                     source,
+                    model_terminal,
                     pending_interactions,
                 })
             })

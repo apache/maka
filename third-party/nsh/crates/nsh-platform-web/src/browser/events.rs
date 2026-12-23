@@ -426,5 +426,6 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                 ("points", Value::array(points)?),
             ])?
         }
+        EventPayload::Binary(bytes) => Value::bytes(bytes)?,
     })
 }

@@ -17,10 +17,11 @@
  * under the License.
  */
 
-import { createAnimatedValue, reduceMotion, Text, View } from 'nsh';
+import { cleanup, createAnimatedValue, effect, platform, reduceMotion, Text, View } from 'nsh';
+import { Presence } from 'nsh/base';
 import { tr } from './locale';
 import { Icon } from './Icon';
-import { C, captionTextStyle } from './ui';
+import { C, captionTextStyle, lineWidth, motion } from './ui';
 
 // An image, files and a folder, fanned out as the kinds of things a drop takes.
 const fan = [
@@ -30,12 +31,32 @@ const fan = [
 ] as const;
 
 /** Covers the composer card while files dragged from another application are over the conversation. */
-export function FileDropHint(props: { radius: number }) {
+export function FileDropHint(props: { radius: number; visible?: boolean }) {
+  const terminal = platform.idiom === 'terminal';
+  const shown = () => props.visible !== false;
   // The icons rise into place each time a drag arrives.
-  const rise = createAnimatedValue(reduceMotion() ? 0 : 12);
-  if (!reduceMotion()) void rise.spring(0, { stiffness: 360, damping: 17 });
+  const rise = createAnimatedValue(reduceMotion() ? 0 : 10);
+  effect(() => {
+    if (!shown()) return;
+    rise.stop();
+    if (reduceMotion() || terminal) {
+      rise.set(0);
+      return;
+    }
+    rise.set(10);
+    void rise.spring(0, { stiffness: 360, damping: 18 });
+  });
+  cleanup(() => rise.stop());
   return (
-    <View
+    <Presence
+      when={shown()}
+      class={
+        terminal
+          ? undefined
+          : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+      }
+      startingClass={terminal ? undefined : 'opacity-0 scale-[0.985] translate-y-[4px]'}
+      endingClass={terminal ? undefined : `opacity-0 scale-[0.99] duration-${motion.overlayExit}`}
       style={[
         {
           position: 'absolute',
@@ -44,6 +65,8 @@ export function FileDropHint(props: { radius: number }) {
           top: 0,
           bottom: 0,
           borderRadius: props.radius,
+          borderWidth: lineWidth(),
+          borderColor: C.accent,
           backgroundColor: C.cardRaised,
           alignItems: 'center',
           justifyContent: 'center',
@@ -67,6 +90,6 @@ export function FileDropHint(props: { radius: number }) {
         ))}
       </View>
       <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Drop files here')}</Text>
-    </View>
+    </Presence>
   );
 }

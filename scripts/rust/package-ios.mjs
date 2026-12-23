@@ -21,7 +21,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
@@ -158,7 +158,7 @@ function validateVersion(version) {
     throw new Error('iOS app version must have exactly three numeric components');
 }
 
-function plist(value) {
+export function plist(value) {
   const xml = (value) => {
     if (Array.isArray(value)) return `<array>${value.map(xml).join('')}</array>`;
     if (typeof value === 'boolean') return value ? '<true/>' : '<false/>';
@@ -302,20 +302,23 @@ async function signApp(app, signing, bundleId, staging) {
   validateProfileCertificate(certificates, await extractSigningLeaf(app, cert));
 }
 
-export function validateIpa(path) {
+export function validateIpa(path, extraEntries = []) {
   const entries = new Set(command('unzip', ['-Z1', path]).trimEnd().split('\n'));
   for (const file of ['Info.plist', executable, ...legalResources.map(([, dest]) => dest)]) {
     const entry = `Payload/Maka.app/${file}`;
     if (!entries.has(entry)) throw new Error(`IPA missing ${entry}`);
   }
+  for (const entry of extraEntries) {
+    if (!entries.has(entry)) throw new Error(`IPA missing ${entry}`);
+  }
 }
 
-export async function archiveIpa(payload, path) {
+export async function archiveIpa(payload, path, extraEntries = []) {
   command('ditto', ['-c', '-k', '--norsrc', '--keepParent', payload, path]);
-  validateIpa(path);
+  validateIpa(path, extraEntries);
   const digest = createHash('sha256');
   for await (const chunk of createReadStream(path)) digest.update(chunk);
-  await writeFile(`${path}.sha256`, `${digest.digest('hex')}  ${ipaName}\n`);
+  await writeFile(`${path}.sha256`, `${digest.digest('hex')}  ${basename(path)}\n`);
 }
 
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);

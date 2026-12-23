@@ -321,6 +321,10 @@ impl Owner {
         if !self.settings.goals || self.session(&context.execution.session_id).await?.archived {
             return Err("goal_unavailable".into());
         }
+        if context.execution.is_automation() {
+            self.tool_store(context)?;
+            return Ok(context.execution.clone());
+        }
         let view = self
             .durable
             .frontier(context.execution.run_id)

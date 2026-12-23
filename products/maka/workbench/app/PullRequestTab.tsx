@@ -50,6 +50,7 @@ import {
   codeTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   layered,
   lineWidth,
@@ -513,6 +514,7 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
+              {...dropdownMotionProps('bottom', 'end')}
               popupStyle={{ ...floatingStyle(), width: 320, padding: 12, gap: 12 }}
               trigger={
                 <Button
@@ -665,6 +667,7 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
+              {...dropdownMotionProps('bottom', 'end')}
               popupStyle={{ ...floatingStyle(), width: 280, padding: 12, gap: 8 }}
               trigger={
                 <Button

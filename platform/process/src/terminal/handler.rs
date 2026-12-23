@@ -54,6 +54,7 @@ pub(super) struct State {
     pub term: Term<Events>,
     events: Events,
     pub truncated: bool,
+    pub history_shift: Option<usize>,
     pub last_alternate: Option<std::sync::Arc<maka_plugin_core::terminal::display::Alternate>>,
     pub mouse: MouseTracking,
     pub encoding: MouseEncoding,
@@ -67,6 +68,7 @@ impl State {
             term,
             events,
             truncated: false,
+            history_shift: Some(0),
             last_alternate: None,
             mouse: MouseTracking::None,
             encoding: MouseEncoding::Default,
@@ -81,10 +83,19 @@ impl State {
         std::mem::take(&mut self.events.0.borrow_mut().text)
     }
     fn loses_history(&mut self, origin: usize, lines: usize) {
-        self.truncated |= !self.term.mode().contains(TermMode::ALT_SCREEN)
-            && origin == 0
-            && self.term.history_size().saturating_add(lines)
-                > maka_plugin_core::terminal::history_rows(self.term.columns() as u16);
+        if origin != 0 || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let cap = maka_plugin_core::terminal::history_rows(self.term.columns() as u16);
+        let dropped = self
+            .term
+            .history_size()
+            .saturating_add(lines)
+            .saturating_sub(cap);
+        self.truncated |= dropped > 0;
+        if let Some(shift) = &mut self.history_shift {
+            *shift = shift.saturating_add(dropped);
+        }
     }
     fn line_wrap(&mut self) {
         if self.term.grid().cursor.point.line.0 as usize == self.region.end - 1 {
@@ -263,10 +274,13 @@ impl Handler for State {
                 })
                 .map_or(0, |y| y + 1);
             self.loses_history(0, lines);
+        } else if matches!(mode, ClearMode::Saved) && self.term.history_size() > 0 {
+            self.history_shift = None;
         }
         self.term.clear_screen(mode);
     }
     fn reset_state(&mut self) {
+        self.history_shift = None;
         self.term.reset_state();
         self.last_alternate = None;
         self.mouse = MouseTracking::None;

@@ -770,6 +770,7 @@ impl Surface {
 
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
+        crate::pointer_lock::unlock_surface(self);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.blurring_for_pause.set(false);
         self.paused_focus.borrow_mut().take();
@@ -939,8 +940,7 @@ impl Surface {
         });
     }
 
-    /// Shows fatal app errors with `f` (development and terminal hosts).
-    #[cfg(any(feature = "dev", feature = "terminal"))]
+    /// Shows fatal app errors with `f` (development, terminal, and `<PluginSurface>` hosts).
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
@@ -958,6 +958,7 @@ impl Surface {
         self.set_raster_scale(f64::from(environment.pixel_ratio));
         if self.environment.replace(environment) != environment {
             self.control(|c| c.set_environment(environment));
+            crate::native::sync_plugin_environment(self, environment);
             crate::system::environment_applied(self);
         }
     }
@@ -2079,6 +2080,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         let key = self.key;
+        crate::pointer_lock::unlock_surface_key(key);
         if let Some(link) = self.link.borrow_mut().take() {
             link.link.invalidate();
         }

@@ -94,6 +94,7 @@ import {
   controlDisabledStyle,
   controlFocusStyle,
   controlHoverStyle,
+  dropdownMotionProps,
   controlStyle,
   floatingStyle,
   layered,
@@ -1793,6 +1794,7 @@ function SourceEditorView(props: {
           align="end"
           offset={4}
           margin={8}
+          {...dropdownMotionProps('bottom', 'end')}
           open={fileMenu()}
           onOpenChange={({ open }) => fileMenu.set(open)}
           popupStyle={{ ...floatingStyle(), minWidth: 166 }}
@@ -2104,6 +2106,7 @@ function SourceEditorView(props: {
         <ContextMenu
           offset={4}
           margin={8}
+          {...dropdownMotionProps()}
           style={{ flex: 1, minHeight: 0 }}
           popupStyle={{ ...floatingStyle(), minWidth: 188 }}
           trigger={
