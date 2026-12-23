@@ -56,6 +56,13 @@ struct Source {
 }
 
 impl Source {
+    fn same_config(&self, fingerprint: Option<&probe_cache::ProbeFingerprint>) -> bool {
+        self.fingerprint
+            .as_ref()
+            .zip(fingerprint)
+            .is_some_and(|(old, new)| old.same_config(new))
+    }
+
     fn ttl(&self) -> Duration {
         if self.last_failed {
             CATALOG_FAILURE_TTL
@@ -134,7 +141,7 @@ impl Catalog {
             return true;
         };
         if source.fingerprint.as_ref() != fingerprint {
-            return true;
+            return source.value.is_none() || !source.same_config(fingerprint);
         }
         source.value.is_none() && source.checked.is_none() && !source.refreshing
     }
@@ -164,12 +171,14 @@ impl Catalog {
             (None, None) => false,
         };
         if changed {
+            if !source.same_config(fingerprint) {
+                source.value = None;
+            }
             source.fingerprint = fingerprint.cloned();
             source.probe_epoch = source.probe_epoch.saturating_add(1);
             source.refreshing = false;
             source.checked = None;
             source.last_failed = false;
-            source.value = None;
             source.latest = None;
         }
     }
@@ -431,7 +440,7 @@ mod tests {
             t0,
         ));
         let (vals, refreshing, _) = catalog.snapshot(Some(&runtime));
-        assert!(vals.is_empty());
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "v1");
         assert!(refreshing);
 
         assert!(catalog.publish(

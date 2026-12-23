@@ -53,7 +53,7 @@ crypto = ["js", "nsh-engine/crypto"]
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
 websocket = ["nsh-engine/websocket"]
 # App self-updates (`nsh/updater`). Without it a check finds no update.
-updater = ["nsh-core/updater"]
+updater = ["nsh-core/updater", "nsh-engine/updater"]
 
 # SVG images (resvg). Without it an SVG is recognized and shows nothing,
 # its load failing with a message naming the feature.

@@ -47,6 +47,12 @@ pub enum ProviderFailureReason {
     Withheld,
 }
 
+impl ProviderFailureReason {
+    pub fn is_immediate_transport_failure(self) -> bool {
+        matches!(self, Self::Network | Self::TimedOut | Self::StreamTruncated)
+    }
+}
+
 impl ProviderFailure {
     pub fn new(
         reason: ProviderFailureReason,
@@ -139,6 +145,18 @@ impl ProviderFailure {
                 | ProviderFailureReason::ProviderUnavailable
                 | ProviderFailureReason::StreamTruncated
         )
+    }
+
+    pub fn supports_transport_fallback(&self, recovery: &crate::durable::AttemptRecovery) -> bool {
+        self.retryable()
+            && match recovery {
+                crate::durable::AttemptRecovery::FrozenRetrySafe { .. } => self.replay_safe,
+                crate::durable::AttemptRecovery::ProjectPrefixSafe { .. } => {
+                    self.retained_output_safe
+                }
+                crate::durable::AttemptRecovery::ContinueFromHistory { .. } => true,
+                _ => false,
+            }
     }
 
     pub fn restrict_replay(mut self, safe: bool) -> Self {

@@ -63,7 +63,13 @@ fn flush_sealed_block(
     let ns_id = rows[0].ns_id;
     let run = rows[0].run.clone();
     let slots: Vec<BlockSlot> = rows.iter().map(|r| r.slot.clone()).collect();
-    let block_id = blocks::insert_block(c, ns_id, &run, &slots, true)?;
+    let block_id = blocks::insert_block(c, ns_id, &run, &slots)?;
+    let folded: Vec<_> = slots.iter().map(|s| fold(&s.body)).collect();
+    let grams = terms::grams_multi(folded.iter().map(String::as_str));
+    if !grams.is_empty() {
+        c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
+            .execute(params![block_id, grams])?;
+    }
     for (slot_idx, row) in rows.drain(..).enumerate() {
         insert_msg.execute(params![
             row.id,

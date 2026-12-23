@@ -246,6 +246,10 @@ impl TabController {
     }
 }
 
+pub(crate) fn is_ours(tabs: &UITabBarController) -> bool {
+    tabs.downcast_ref::<TabController>().is_some()
+}
+
 pub(crate) fn update_navigation(
     tabs: Retained<UITabBarController>,
     nav: &UINavigationController,

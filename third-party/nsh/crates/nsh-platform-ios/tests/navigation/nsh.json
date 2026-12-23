@@ -1,4 +1,7 @@
 {
   "name": "iOS navigation swipe regression",
-  "id": "com.longbridge.nsh.tests.navigation"
+  "id": "com.longbridge.nsh.tests.navigation",
+  "capabilities": {
+    "host": ["nsh.ios.*"]
+  }
 }

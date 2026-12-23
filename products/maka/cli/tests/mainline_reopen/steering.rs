@@ -264,6 +264,7 @@ async fn steering(prefix: bool) {
             loop {
                 if let Ok(output) =
                     tokio::fs::read_to_string(sandbox.workspace.join("steering-effects.log")).await
+                    && !output.is_empty()
                 {
                     assert_eq!(output, "once\n");
                     break;

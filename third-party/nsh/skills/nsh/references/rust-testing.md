@@ -160,7 +160,8 @@ fn adds_and_deletes_a_todo() -> Result<(), String> {
 
 `app.screen()` is the driver's model of what is shown. Read from it instead of keeping state in the test:
 
-- `texts()`: every text on screen, in order. Print it when a test fails.
+- `texts()`: every text on screen, in order. Print it when a test fails. `match_texts(sel)`: the text each match
+  shows, one string per match (JS `app.texts(sel)`).
 - `shows(text)`, `matches(sel)`, `count(sel)`, `enabled(sel)`, `selected(sel)`, `input_text(sel)`,
   `accessibility_state(sel)`.
 - `dialogs()`, `clipboard()`, `opened_urls()`, `picks()`, `file_requests()`: what the app asked the platform for.
@@ -225,7 +226,7 @@ name. `nsh test --target` skips the Rust tests and says so, so a flow that must 
 
 ```sh
 nsh test --target macos      # also linux (xvfb-run -a on a machine without a display), windows, gpui
-nsh test --target ios        # an iOS simulator
+nsh test --target ios        # an iOS simulator; or a paired iPhone/iPad (below)
 nsh test --target android    # --device <serial> or ANDROID_SERIAL, else the first adb lists
 nsh test --target web        # headless Chrome, Edge or Chromium
 nsh test --target tui        # an in-memory terminal, suited to CI

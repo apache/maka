@@ -26,6 +26,7 @@ import {
   radius,
   stateLayer,
   textTooltip,
+  tooltipMotionProps,
 } from './ui';
 import { Tooltip } from 'nsh/base';
 import { createText } from './text';
@@ -152,6 +153,7 @@ export function ImageThumbnail(props: {
           props.mini ? (
             <Tooltip
               disabled={!size() && !error()}
+              {...tooltipMotionProps()}
               style={{
                 ...richTooltipStyle(),
                 padding: 4,

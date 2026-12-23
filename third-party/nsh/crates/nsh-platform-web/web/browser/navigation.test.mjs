@@ -39,6 +39,27 @@ function fakeNavigation() {
   return { nav: createNavigation(reactive, dom, environment, {}), listeners };
 }
 
+test("only removing an existing page publishes a new stack", () => {
+  const { nav } = fakeNavigation();
+  const state = nav.createNavStack(["home"]);
+  const initial = state.__nshEntries();
+  state.pop();
+  state.popToRoot();
+  state.remove("missing");
+  assert.equal(state.__nshEntries(), initial);
+
+  state.push("item");
+  state.push("detail");
+  state.push("item");
+  state.remove("item");
+  assert.deepEqual(state.routes(), ["home", "item", "detail"]);
+  const remaining = state.__nshEntries();
+  state.pop(0);
+  assert.equal(state.__nshEntries(), remaining);
+  state.popToRoot();
+  assert.deepEqual(state.routes(), ["home"]);
+});
+
 test("a dialog's backdrop takes the pointer's presses but is no stop of Tab and nothing for assistive technologies", () => {
   const { nav } = fakeNavigation();
   const reasons = [];
@@ -55,6 +76,16 @@ test("a dialog's backdrop takes the pointer's presses but is no stop of Tab and 
   other.nav.Dialog({ open: true, backdropClass: "bg-black/50", onOpenChange: (e) => escaped.push(e.reason), children: null })();
   other.listeners.get("modal:onRequestClose")({ reason: "cancel" });
   assert.deepEqual(escaped, ["cancel"]);
+});
+
+test("a controlled dialog receives the swipe reason even when native dismissal is disabled", () => {
+  const { nav, listeners } = fakeNavigation();
+  const attempts = [];
+  const dialog = nav.Dialog({ closeOnSwipe: false, onCancel: event => attempts.push(event.reason) });
+  dialog();
+  listeners.get("modal:onRequestClose")({ reason: "swipe" });
+  assert.deepEqual(attempts, ["swipe"]);
+  assert.ok(dialog());
 });
 
 test("a dialog is a dialog for assistive technologies unless the app gives it another role", () => {

@@ -310,20 +310,37 @@ impl StreamTurn {
 
 fn result_usage(row: &Value) -> Option<maka_agent_facts::executor::TurnUsage> {
     let usage = row.get("usage")?.as_object()?;
-    let counter = |key| usage.get(key).and_then(Value::as_u64);
     Some(maka_agent_facts::executor::TurnUsage {
-        tokens: maka_agent_facts::model::ModelUsage {
-            input_tokens: counter("input_tokens"),
-            output_tokens: counter("output_tokens"),
-            reasoning_tokens: usage
-                .get("output_tokens_details")
-                .and_then(|details| details["thinking_tokens"].as_u64()),
-            cache_read_tokens: counter("cache_read_input_tokens"),
-            cache_write_tokens: counter("cache_creation_input_tokens"),
-        },
+        tokens: model_usage(usage),
         total_tokens: None,
         duration_ms: row["duration_ms"].as_u64(),
     })
+}
+
+fn model_usage(usage: &serde_json::Map<String, Value>) -> maka_agent_facts::model::ModelUsage {
+    let counter = |key| usage.get(key).and_then(Value::as_u64);
+    let cache_read_tokens = counter("cache_read_input_tokens");
+    let cache_write_tokens = counter("cache_creation_input_tokens");
+    maka_agent_facts::model::ModelUsage {
+        input_tokens: counter("input_tokens").map(|uncached| {
+            uncached
+                .saturating_add(cache_read_tokens.unwrap_or(0))
+                .saturating_add(cache_write_tokens.unwrap_or(0))
+        }),
+        output_tokens: counter("output_tokens"),
+        reasoning_tokens: usage
+            .get("output_tokens_details")
+            .and_then(|details| details["thinking_tokens"].as_u64()),
+        cache_read_tokens,
+        cache_write_tokens,
+    }
+}
+
+#[test]
+fn claude_usage_counts_uncached_and_cached_input_once() {
+    let row = serde_json::json!({"usage":{"input_tokens":10,"cache_read_input_tokens":50,
+        "cache_creation_input_tokens":20,"output_tokens":30,"output_tokens_details":{"thinking_tokens":12}}});
+    assert_eq!(result_usage(&row).unwrap().tokens.total_tokens(), 110);
 }
 
 fn content_text(content: &Value) -> String {

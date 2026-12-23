@@ -1,11 +1,11 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { Details, RichEditor, StarterKit, createRichEditor } from "nsh/base";
+import { Details, RichEditor, StarterKit, createRichEditor, type RichNodeJSON } from "nsh/base";
 
 // An editor with `details` blocks: the last one open, one closed in an open
 // one. The app shows the selection, to check where folding moves it.
-const p = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
-const details = (summary: string, open: boolean, ...content: object[]) => ({
+const p = (text: string): RichNodeJSON => ({ type: "paragraph", content: [{ type: "text", text }] });
+const details = (summary: string, open: boolean, ...content: RichNodeJSON[]): RichNodeJSON => ({
   type: "details",
   attrs: { open },
   content: [

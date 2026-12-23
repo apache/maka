@@ -566,8 +566,8 @@ fn toplevel_state(native: &gtk::Native) -> Option<gdk::ToplevelState> {
     Some(surface.downcast_ref::<gdk::Toplevel>()?.state())
 }
 
-/// The embedding app set its locale or text size
-/// ([`crate::AppView::set_locale`]): the system's settings are read again,
+/// The embedding app set its appearance, locale or text size
+/// ([`crate::AppView::set_appearance`], [`crate::AppView::set_locale`]): the system's settings are read again,
 /// with the host's over them.
 pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface, appearance());
@@ -577,7 +577,8 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
 /// current system state (before host overrides).
 fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {
     let mut env: Environment = surface.environment.get();
-    let system = if appearance.dark {
+    // An embedding app's appearance stands in for the system's.
+    let system = if surface.host_dark.get().unwrap_or(appearance.dark) {
         ColorScheme::Dark
     } else {
         ColorScheme::Light
@@ -672,8 +673,15 @@ pub(crate) fn environment_applied(surface: &Surface) {
     }
     // GTK 4.20+ themes follow this one rather than the above. Setting it
     // makes GTK stop following the portal, which this module does itself.
+    // With no settings portal GTK starts at `unsupported`, never leaves it,
+    // and draws the light theme unless it prefers dark: writing `light` there
+    // only reloads the same theme CSS (~7 ms on the main thread before an
+    // app's first frame). `default` is still written over: GTK would follow
+    // a portal's later answer, which an app that fixes its scheme does not.
     let want = if dark { "dark" } else { "light" };
-    if interface_scheme(&settings).is_some_and(|scheme| scheme != want)
+    let light_already = !dark && !settings.is_gtk_application_prefer_dark_theme();
+    if interface_scheme(&settings)
+        .is_some_and(|scheme| scheme != want && !(light_already && scheme == "unsupported"))
         && let Some(pspec) = settings.find_property(INTERFACE_SCHEME)
         && let Some(class) = glib::EnumClass::with_type(pspec.value_type())
         && let Some(value) = class.to_value_by_nick(want)
@@ -1174,8 +1182,17 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             let base = surface.asset_base.borrow().clone();
             crate::notifications::command(c, surface, command, base.as_ref());
         }),
+        Command::MediaSession(command) => {
+            surface.control(|c| crate::media_session::command(c, surface, command));
+        }
         Command::Back => crate::navigation::default_back(surface),
-        Command::Tokens(tokens) => set_menu_tokens(tokens),
+        Command::Tokens(tokens) => {
+            set_menu_tokens(tokens);
+            surface
+                .nav
+                .borrow_mut()
+                .set_background(surface, tokens.color("background").unwrap_or_default());
+        }
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
             // not while the surface is applying this batch.
@@ -1455,6 +1472,20 @@ fn dialog_label(text: &str, class: &str, sheet: bool) -> gtk::Label {
         label.set_margin_end(12);
     }
     label
+}
+
+/// The alerts and action sheets shown over `root`, oldest first: they stay
+/// over the app's modals ([`crate::navigation`] raises them with those).
+pub(crate) fn overlays_on(root: &NshView) -> Vec<gtk::Widget> {
+    SYSTEM.with(|system| {
+        system
+            .borrow()
+            .overlays
+            .iter()
+            .filter(|o| &o.root == root)
+            .map(|o| o.widget.clone())
+            .collect()
+    })
 }
 
 /// Native dialog controls own input over this NSH subtree until dismissal.
@@ -1935,8 +1966,8 @@ fn prefer_file_url(path: &std::path::Path) -> bool {
     }
 }
 
-/// The clipboard's `text/html`: UTF-8, or UTF-16 with a byte order mark as
-/// Firefox writes it.
+/// The clipboard's `text/html`: UTF-8 (with or without a byte order mark), or
+/// UTF-16 with a byte order mark as Firefox writes it.
 async fn read_html(board: &gdk::Clipboard) -> Option<String> {
     let (stream, _) = board
         .read_future(&["text/html"], glib::Priority::DEFAULT)
@@ -1959,6 +1990,7 @@ fn decode_html(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
         _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
@@ -2200,6 +2232,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Clipboard HTML is the markup, whichever encoding the app that copied
+    /// it wrote: a byte order mark names the encoding and is not content.
+    #[test]
+    fn clipboard_html_is_decoded_without_its_byte_order_mark() {
+        let utf16le =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let utf16be =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let html = "<p>é中😀</p>";
+
+        assert_eq!(decode_html(html.as_bytes()), html);
+        assert_eq!(decode_html(b""), "");
+        assert_eq!(
+            decode_html(&[&[0xEF, 0xBB, 0xBF], html.as_bytes()].concat()),
+            html
+        );
+        assert_eq!(
+            decode_html(&[&[0xFF, 0xFE], &utf16le(html)[..]].concat()),
+            html
+        );
+        assert_eq!(
+            decode_html(&[&[0xFE, 0xFF], &utf16be(html)[..]].concat()),
+            html
+        );
+    }
+
     #[test]
     fn kernel_versions() {
         assert_eq!(parse_version("7.2.5-3-omarchy\n"), (7, 2));
@@ -2339,6 +2397,7 @@ mod tests {
             locale: Locale::parse("ja-JP"),
             font_scale: Some(1.25),
             font_weight_offset: None,
+            ui_scale: None,
         };
         let mut current = base;
         host_override.apply(&mut current);

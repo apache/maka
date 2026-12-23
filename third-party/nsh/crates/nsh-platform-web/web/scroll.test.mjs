@@ -366,6 +366,134 @@ test('tracks stay with the cells in a content layer', () => {
   assert.equal(after.cell(1).parentNode.parentNode, after.el._layer);
 });
 
+// Fading edges (`fadingEdgeLength`): the shared math, then the mask.
+const { fadingEdges } = await import('data:text/javascript;base64,' + Buffer.from(source + '\nexport { fadingEdges };').toString('base64'));
+
+test('fading edges grow in with the content beyond them, as the core fades them', () => {
+  const fade = [12, 20];
+  // At the top: nothing above, the whole length below.
+  assert.deepEqual(fadingEdges(fade, 100, 300, 0), [[12, 0], [20, 1]]);
+  // Six points down: the top fade is half grown in.
+  assert.deepEqual(fadingEdges(fade, 100, 300, 6)[0], [12, 0.5]);
+  // At the end, and overscrolled past it: nothing below.
+  assert.equal(fadingEdges(fade, 100, 300, 200)[1][1], 0);
+  assert.equal(fadingEdges(fade, 100, 300, 230)[1][1], 0);
+  // Content that fits does not fade.
+  assert.deepEqual(fadingEdges([12, 12], 100, 80, 0).map(([, s]) => s), [0, 0]);
+  // A length is held to half the viewport.
+  assert.deepEqual(fadingEdges([80, 80], 100, 400, 150).map(([l]) => l), [50, 50]);
+});
+
+/** A list as `list()` makes it, 300 × 200 over content 1000 tall (or wide),
+ * whose browser can draw fading edges. */
+function faded(horizontal = false) {
+  const made = list(horizontal);
+  made.p.fadeMask = 'mask';
+  made.p.op_f(['f', 0, 0, 0, 300, 200]);
+  made.p.op_scs(['scs', 0, ...(horizontal ? [1000, 200] : [300, 1000])]);
+  return made;
+}
+const behavior = (fade) => ({ enabled: true, snapOffsets: [], minZoom: 1, maxZoom: 1, fade });
+
+test('fading edges mask the content layer, never the scroll bars', () => {
+  const { p, el, cell } = faded();
+  // nsh's own bar (desktop) and a built-in bar of the app's stay out of the layer.
+  const bar = new Node({ className: 'nsh-bar' });
+  el.insertBefore(bar, el.children[0]);
+  p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
+  p.op_sbh(['sbh', 0, behavior([12, 20])]);
+  const layer = el._layer;
+  assert.equal(layer.parentNode, el);
+  assert.equal(cell(3).parentNode, layer);
+  assert.equal(bar.parentNode, el);
+  assert.equal(cell(1).parentNode.parentNode.parentNode, el);
+  // A fade-only layer leaves the wheel the browser's.
+  assert.equal(el._layerMoves, undefined);
+  assert.equal(el.style.maskImage, undefined);
+  // At the top only the bottom fades; the image reaches a content's length
+  // (1000 + 200) past the viewport both ways, and across all of it.
+  const pad = 1200;
+  assert.equal(layer.style.maskImage,
+    `linear-gradient(to bottom, rgba(0,0,0,1) ${pad}px, #000 ${pad + 12}px, #000 ${pad + 180}px, rgba(0,0,0,0) ${pad + 200}px)`);
+  assert.equal(layer.style.maskSize, `1200px ${200 + 2 * pad}px`);
+  assert.equal(layer.style.maskPosition, `-600px ${-pad}px`);
+  assert.equal(layer.style.maskRepeat, 'no-repeat');
+  // The layer's box takes in the content, its views where they were: back
+  // a viewport past its origin (a transparent border), to the content's end.
+  assert.deepEqual(['left', 'top', 'borderLeft', 'borderTop', 'width', 'height', 'transformOrigin'].map((k) => layer.style[k]),
+    ['-300px', '-200px', '300px solid transparent', '200px solid transparent', '600px', '1200px', '300px 200px']);
+  assert.deepEqual([layer.style.maskOrigin, layer.style.maskClip], ['padding-box', 'border-box']);
+  // Six down, the top is half grown in, and the mask moves with the viewport.
+  p.wasm = { nsh_scroll: () => undefined };
+  el.scrollLeft = 0;
+  el.scrollTop = 6;
+  p.scrolled(el);
+  assert.match(layer.style.maskImage, /^linear-gradient\(to bottom, rgba\(0,0,0,0\.5\) 1200px, #000 1212px,/);
+  assert.equal(layer.style.maskPosition, `-600px ${6 - pad}px`);
+  // Mid-way only the position changes.
+  el.scrollTop = 400;
+  p.scrolled(el);
+  const image = layer.style.maskImage;
+  el.scrollTop = 500;
+  p.scrolled(el);
+  assert.equal(layer.style.maskImage, image);
+  assert.equal(layer.style.maskPosition, `-600px ${500 - pad}px`);
+  // At the end only the top fades.
+  el.scrollTop = 800;
+  p.scrolled(el);
+  assert.match(layer.style.maskImage, /rgba\(0,0,0,0\) 1200px, .* rgba\(0,0,0,1\) 1400px\)$/);
+  // Content that fits: no mask.
+  p.op_scs(['scs', 0, 300, 150]);
+  assert.equal(layer.style.maskImage, '');
+  p.op_scs(['scs', 0, 300, 1000]);
+  assert.notEqual(layer.style.maskImage, '');
+  // Zero lengths: no mask at all.
+  p.op_sbh(['sbh', 0, behavior([0, 0])]);
+  for (const k of ['Image', 'Size', 'Position', 'Repeat', 'Origin', 'Clip']) assert.equal(layer.style[`mask${k}`], '');
+  for (const k of ['left', 'top', 'width', 'height', 'borderLeft', 'borderTop']) assert.equal(layer.style[k], '');
+});
+
+test('fading edges follow a resize, a pull and the browser', () => {
+  const { p, el } = faded();
+  p.op_sbh(['sbh', 0, behavior([12, 20])]);
+  const layer = el._layer;
+  // Taller: the viewport and the image grow with it.
+  p.op_f(['f', 0, 0, 0, 300, 400]);
+  assert.match(layer.style.maskImage, /#000 1780px, rgba\(0,0,0,0\) 1800px\)$/);
+  // Pulled to refresh: the layer moves down, the mask in it up.
+  el._pull = 30;
+  p.placeLayer(el);
+  assert.equal(layer.style.maskPosition, `-600px ${-30 - 1400}px`);
+  // A browser that cannot draw them shows the content unfaded.
+  const plain = faded();
+  plain.p.fadeMask = '';
+  plain.p.op_sbh(['sbh', 0, behavior([12, 20])]);
+  assert.equal(plain.el._layer, undefined);
+});
+
+test('a horizontal view fades its left and right, right to left too', () => {
+  const { p, el } = faded(true);
+  p.root = { dir: 'ltr' };
+  p.op_sbh(['sbh', 0, behavior([10, 10])]);
+  const layer = el._layer;
+  // Left to right: at 0, the right fades.
+  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
+  assert.equal(layer.style.maskPosition, `-1300px -400px`);
+  // Right to left the content runs left from 0: at 0 it is at its right
+  // end, and the left fades.
+  p.root.dir = 'rtl';
+  p.op_sbh(['sbh', 0, behavior([10, 10])]);
+  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,0\) 1300px, .* rgba\(0,0,0,1\) 1600px\)$/);
+  p.wasm = { nsh_scroll: () => undefined };
+  el.scrollLeft = -700;
+  el.scrollTop = 0;
+  p.scrolled(el);
+  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
+  assert.equal(layer.style.maskPosition, `${-700 - 1300}px -400px`);
+  // Its box reaches back only to the content's start, which scrolls.
+  assert.deepEqual([layer.style.left, layer.style.width], ['-700px', '1300px']);
+});
+
 // Wheel and key glides (`scrollSmoothly`): their animation frames run one
 // at a time, a frame apart on the tests' clock (`performance.now`).
 const frames = new Map();
@@ -844,11 +972,19 @@ test('nsh scrolls the wheels the browser would not scroll the same way', (t) => 
   assert.equal(stepped, 1);
   // A content layer (zoom, pull to refresh): its offsets are nsh's.
   const layered = scroller();
-  layered.el._layer = {};
+  layered.el.append(layered.el._spacer = new Node());
+  layered.p.ensureLayer(layered.el);
   const l = tracked(layered.el, 40);
   layered.p.wheel(l);
   assert.ok(l.prevented);
   assert.equal(layered.el.scrollTop, 40);
+  // A layer that only fades the edges leaves the offsets the browser's.
+  const faded = scroller();
+  faded.el.append(faded.el._spacer = new Node());
+  faded.p.ensureLayer(faded.el, false);
+  const f = tracked(faded.el, 40);
+  faded.p.wheel(f);
+  assert.equal(f.prevented, false);
   // A vertical wheel on a horizontal view no vertical one takes.
   const sideways = scroller();
   Object.assign(sideways.el, { _horizontal: true, scrollWidth: 5000, scrollHeight: 200 });
@@ -1180,4 +1316,28 @@ test('a field\'s smooth scroll moves until its scrollend, a second one taking th
   p.op_cmd(['cmd', 5, 'scrollTo', 0, 120, true]);
   clock += 600;
   assert.equal(animating(), false, 'no scrollend: its time');
+});
+
+test('scrollTakes checks whether an inner scroll view can move along a touch drag', () => {
+  const { p } = scroller();
+  const h = scroll(true);
+  h.scrollLeft = 0;
+  assert.equal(p.scrollTakes([h], -20, 0), true, 'horizontal scroll can scroll right from start');
+  assert.equal(p.scrollTakes([h], 20, 0), false, 'horizontal scroll at left edge yields right drag');
+  assert.equal(p.scrollTakes([h], 0, 20), false, 'horizontal scroll ignores vertical drag');
+  h.scrollLeft = 100;
+  assert.equal(p.scrollTakes([h], 20, 0), true, 'scrolled horizontal view takes right drag back left');
+  h.scrollLeft = 900;
+  assert.equal(p.scrollTakes([h], -20, 0), false, 'horizontal scroll at right edge yields left drag');
+  h._behavior = { enabled: false };
+  h.scrollLeft = 100;
+  assert.equal(p.scrollTakes([h], 20, 0), false, 'disabled scroll view yields');
+
+  const v = scroll(false);
+  v.scrollTop = 0;
+  assert.equal(p.scrollTakes([v], 0, -20), true, 'vertical scroll can scroll down from top');
+  assert.equal(p.scrollTakes([v], 0, 20), false, 'vertical scroll at top yields downward drag');
+  v.scrollTop = 80;
+  assert.equal(p.scrollTakes([v], 0, 20), true, 'scrolled vertical view takes downward drag');
+  assert.equal(p.scrollTakes([v], 20, 0), false, 'vertical scroll ignores horizontal drag');
 });

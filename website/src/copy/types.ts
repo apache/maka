@@ -27,48 +27,155 @@ export interface Copy {
   siteName: string;
   positioning: string;
   theme: { toDark: string; toLight: string };
-  // The social preview's alt text, which describes the same scene the social
-  // preview shows; the site test holds it to README.md's `<img alt>`.
+  // The social preview's alt text, describing the hero product showcase.
   sceneAlt: string;
   nav: {
-    docs: string;
+    features: string;
     downloads: string;
     community: string;
     security: string;
     asf: string;
     getMaka: string;
-    // The narrow-screen menu that holds the links above.
     menu: string;
   };
   hero: {
-    headline: [string, string, string];
+    eyebrow: string;
+    headline: [string, string];
     lede: string;
-    nightly: string;
-    source: string;
+    download: string;
+    github: string;
     fine: string;
-    architecture: string;
-  };
-  scene: {
-    events: Array<{
-      tone: '' | 'mut' | 'warn' | 'ok' | 'dim' | 'dim ok';
-      // The RuntimeEvent type, shown where the log tile explains the term.
-      name: string;
-      // What the hero card says instead of the type name.
+    platforms: string[];
+    stageCaption: string;
+    demoTabsLabel: string;
+    demoLiveBadge: string;
+    demoPrevLabel: string;
+    demoNextLabel: string;
+    demos: Array<{
+      id:
+        | 'baka'
+        | 'terminal'
+        | 'theme'
+        | 'stage'
+        | 'genui'
+        | 'notes'
+        | 'automation'
+        | 'compaction'
+        | 'detach';
+      number: string;
       label: string;
-      detail: string;
+      tagline: string;
+      caption: string;
+      duration: string;
+      video: string;
+      poster: string;
+      ariaLabel: string;
     }>;
-    highWater: string;
-    caption: string;
-    formula: string;
   };
-  features: { h2: string; p: string };
-  host: { h3: string; p: string; more: string; clients: string[]; core: string; coreSmall: string };
-  log: { h3: string; p: string; more: string };
+  workspace: {
+    eyebrow: string;
+    h2: string;
+    lede: string;
+    baka: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      highlights: Array<{ title: string; detail: string }>;
+      cardHeader: string;
+      cardBadge: string;
+      cardTitle: string;
+      cardBody: string;
+      cardActions: [string, string];
+      channelsLabel: string;
+      channels: string[];
+      watchDemo: string;
+    };
+    stage: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      formats: Array<{ name: string; detail: string }>;
+      quoteCalloutLabel: string;
+      quotes: string[];
+      quoteAction: string;
+      watchDemo: string;
+    };
+    daily: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      notesTitle: string;
+      notesBody: string;
+      notesTags: string[];
+      launcherTitle: string;
+      launcherBody: string;
+      launcherTags: string[];
+      watchNotesDemo: string;
+    };
+  };
+  beyond: {
+    eyebrow: string;
+    h2: string;
+    lede: string;
+    nativeUi: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      themePrompt: string;
+      themeBadge: string;
+      applyLabel: string;
+      presets: Array<{ name: string; bg: string; fg: string; accent: string }>;
+      diffStatus: string;
+      tags: string[];
+      watchThemeDemo: string;
+      watchGenUiDemo: string;
+      watchSettingsDemo: string;
+    };
+    longRun: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      handoffLabel: string;
+      handoffSteps: Array<{ title: string; detail: string }>;
+      autoLabel: string;
+      autoFlow: string[];
+      status: string;
+      watchCompactionDemo: string;
+      watchAutomationDemo: string;
+    };
+    openCollab: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      highlights: Array<{ title: string; detail: string }>;
+      imageAlt: string;
+      importStripLabel: string;
+      importSources: string[];
+    };
+    infra: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      surfaces: {
+        title: string;
+        body: string;
+        items: string[];
+      };
+      security: {
+        title: string;
+        body: string;
+        items: string[];
+      };
+      strip: string[];
+      watchTerminalDemo: string;
+      watchDetachDemo: string;
+    };
+  };
   get: {
-    h3: string;
+    h2: string;
     p: string;
-    nightly: { title: string; body: string; note: string };
-    source: { title: string; body: string; note: string };
+    installers: { title: string; body: string; note: string };
+    cli: { title: string; body: string; note: string };
     releases: { title: string; body: string; note: string };
   };
   footer: {
@@ -93,13 +200,28 @@ export interface Copy {
     status: {
       h3: string;
       release: { label: string };
+      installers: { label: string; value: string; note: string };
       nightly: { label: string; value: string; note: string };
-      source: { label: string; value: string; note: string };
     };
-    releases: { h2: string; p: string; checksum: string; signature: string; archiveNote: string };
+    releases: {
+      h2: string;
+      badge: string;
+      p: string;
+      checksum: string;
+      signature: string;
+      archiveNote: string;
+    };
     verify: { h2: string; p: string; keys: string; signature: string; checksum: string };
-    nightly: { h2: string; note: string; p: string; windows: string };
-    source: { h2: string; prerequisites: string[]; clone: string; build: string; after: string };
+    convenience: {
+      h2: string;
+      note: string;
+      p: string;
+      macos: { title: string; detail: string; action: string };
+      windows: { title: string; detail: string; action: string };
+      linux: { title: string; detail: string; x64: string; arm64: string };
+      cli: { title: string; detail: string; commandLabel: string };
+      nightly: { title: string; detail: string; action: string };
+    };
   };
   browserConnectorPrivacy: {
     title: string;

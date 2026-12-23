@@ -1,0 +1,16 @@
+[package]
+name = "compat-tagged-enum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nsh-core.workspace = true
+
+[dev-dependencies]
+nsh-core = { workspace = true, features = ["declarations"] }
+serde_json.workspace = true

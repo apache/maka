@@ -612,23 +612,17 @@ pub fn Bar(props: BarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         dot: None,
     });
     let bases = series::values(move || plot.rows.get(), move || base.with(BarBase::row));
-    let bars = plot.bars;
-    bars.update(|all| {
-        all.push(BarEntry {
+    plot.add_bar(
+        BarEntry {
             key,
             stack,
             scale,
             base,
             values,
             bases,
-        })
-    });
-    cleanup(move || {
-        if let Some(mut all) = bars.try_get() {
-            all.retain(|b| b.key != key);
-            bars.try_set(all);
-        }
-    });
+        },
+        move |b| b.key == key,
+    );
 
     // Where its bars go.
     let warned = stored(false);

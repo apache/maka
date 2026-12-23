@@ -573,6 +573,20 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
             let sound: Retained<AnyObject> = msg_send![sound, defaultSound];
             let () = msg_send![&*content, setSound: &*sound];
         }
+        #[cfg(target_os = "macos")]
+        if crate::headless::is_enabled() {
+            // Into the notification list, without a banner or a sound.
+            const PASSIVE: usize = 0;
+            // macOS 12's.
+            let levels: bool = msg_send![
+                &*content,
+                respondsToSelector: objc2::sel!(setInterruptionLevel:)
+            ];
+            if levels {
+                let () = msg_send![&*content, setInterruptionLevel: PASSIVE];
+            }
+            let () = msg_send![&*content, setSound: None::<&AnyObject>];
+        }
         let trigger: Option<&AnyObject> = None;
         let request: Retained<AnyObject> = msg_send![
             request,

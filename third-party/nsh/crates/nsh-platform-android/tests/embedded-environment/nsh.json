@@ -1,0 +1,5 @@
+{
+  "name": "Embedded environment",
+  "id": "com.longbridge.nsh.environmentchecks",
+  "capabilities": { "host": ["platform"] }
+}

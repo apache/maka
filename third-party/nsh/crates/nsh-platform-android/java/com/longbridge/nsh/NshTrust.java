@@ -24,6 +24,20 @@ public final class NshTrust implements AutoCloseable {
     }
 
     /**
+     * What this build of the runtime offers signed packages, as JSON: its
+     * runtime version, the Rust nshm it links and its runtime parts, the
+     * profile {@link #openPackage} checks a package's needs against. Send it
+     * to the service the app gets packages from, so it offers only packages
+     * this build runs (the service checks it as `nsh` tooling does).
+     * Usable from any thread.
+     *
+     * @return the profile
+     */
+    public static String getHostProfile() {
+        return Native.hostProfile();
+    }
+
+    /**
      * Trusts a root public key (base64, as `nsh keygen` writes it in a
      * {@code .pub} file): packages whose release key it certified load.
      *

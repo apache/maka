@@ -36,7 +36,14 @@ export { filterNotificationSessions, isBotFamilySession, runWithConcurrency };
 
 export type BotHead = Pick<
   Output<'agent', 'watchBotOutbox'>,
-  'sessionId' | 'through' | 'readThrough' | 'preview' | 'enabled' | 'isBot'
+  | 'sessionId'
+  | 'activeSessionId'
+  | 'through'
+  | 'readThrough'
+  | 'preview'
+  | 'enabled'
+  | 'isBot'
+  | 'openChoices'
 >;
 export type UnreadSummary = GenericUnreadSummary<BrowserSession>;
 export const collectUnread = collectUnreadCore;
@@ -352,7 +359,7 @@ export function watchNotifications(props: {
         if (connected && head.through > (prior?.through ?? 0)) {
           pending.set(head.sessionId, {
             kind: 'ready',
-            title: tr('Maka Bot'),
+            title: tr('Baka'),
             body: head.preview,
           });
         } else if (queued.has(head.sessionId)) {

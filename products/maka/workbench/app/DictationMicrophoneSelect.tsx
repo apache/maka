@@ -47,7 +47,7 @@ export function DictationMicrophoneSelect() {
         choices={choices()}
         disabled={dictationPreferences.busy()}
         onOpen={() => devices.set(microphones())}
-        change={(value) => void dictationPreferences.save('microphone', value)}
+        change={(value) => void dictationPreferences.saveLocal('microphone', value)}
       />
     </SettingsAnchor>
   );

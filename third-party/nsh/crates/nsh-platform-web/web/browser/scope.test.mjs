@@ -40,17 +40,26 @@ test("the window API: there are no windows, and <Window> renders its content", (
   assert.throws(() => desktop.Window.open(() => null, { id: "inspector" }), { code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" });
 });
 
-test("a GPU view shows its style and children as a View, without its renderer's props and events", () => {
+test("a GPU view is a gpuview with its renderer's name, props and events, and its children", () => {
   const nsh = {};
   const calls = [];
   const rt = {
     element: tag => ({ tag }),
+    prop: (node, name, value) => calls.push(["prop", node.tag, name, typeof value === "function" ? "fn" : value]),
+    bindProp: (node, name, get) => calls.push(["bind", node.tag, name, get()]),
     spread: (node, props) => calls.push(["spread", node.tag, Object.keys(props)]),
     insert: (node, children) => calls.push(["insert", node.tag, children()]),
   };
   configureAPIs(nsh, { exports: new Map() }, { rt }, () => true, { titleBar: () => ({ height: 0 }) });
   const Pulse = nsh.gpuView("app.pulse", { props: ["period"], events: ["cycle"] });
-  const node = Pulse({ period: 2, onCycle() {}, style: { height: 64 }, children: "Pulses: 0" });
-  assert.equal(node.tag, "view");
-  assert.deepEqual(calls, [["spread", "view", ["style"]], ["insert", "view", "Pulses: 0"]]);
+  const cycles = [];
+  const node = Pulse({ period: 2, onCycle: data => cycles.push(data), style: { height: 64 }, children: "Pulses: 0" });
+  assert.equal(node.tag, "gpuview");
+  assert.deepEqual(calls, [
+    ["prop", "gpuview", "component", "app.pulse"],
+    ["spread", "gpuview", ["style"]],
+    ["bind", "gpuview", "$period", 2],
+    ["prop", "gpuview", "onNativeEvent", "fn"],
+    ["insert", "gpuview", "Pulses: 0"],
+  ]);
 });

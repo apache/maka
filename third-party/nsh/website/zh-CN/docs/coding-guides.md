@@ -1,7 +1,7 @@
 ---
 title: 编码指南
 description: "构建可维护的 Native Shell 应用与组件库的架构、代码风格与命名规范，均附 TSX 与 Rust 示例。"
-order: 29.5
+order: 100
 group: ui
 ---
 
@@ -640,6 +640,9 @@ view()
 让文本容器随文本增高：给它们最小高度和内边距，而不是固定高度。自定义组件如果把缩放的文本与周围固定的几何尺寸混合，必须记录
 为什么该部分不应增长。
 
+宿主应用的界面缩放（`set_ui_scale`）会放大整个界面，长度和文字一起变化，应用里不需要为此写代码：长度仍是应用自己的点，
+`windowSize()` 是应用布局所在的窗口，放大时这个窗口变小。跟随 `windowSize()` 和尺寸类别的布局会像适应更小的窗口一样适应它。
+
 应用界面中每个任意的点数值和原始颜色构造都应视为评审问题。只有有文档说明的物理或平台边界、运行时测得的几何尺寸、图像或数据
 颜色，或主题定义本身可以例外。方便或“匹配截图”都不是有效理由。
 
@@ -923,6 +926,7 @@ list(move || posts.with(Vec::len), move |at| {
 | 阶段 | `<act>Start`、`<act>End` | `onPanStart`、`onLoadStart` |
 | 鼠标位于视图上方 | `Enter` / `Move` / `Leave`，与 DOM 相同 | `onMouseEnter`、`onMouseMove`、`onMouseLeave` |
 | 鼠标按键松开 | `Up`，与 DOM 相同 | `onMouseUp` |
+| 非主鼠标按键点击 | `AuxClick`，与 DOM 相同 | `onAuxClick` |
 | 开始监听 | `on(event, listener)`，返回 `() => void` | `host.on(name, l)`、`BackHandler.on("press", l)` |
 | 环境中的值 | 访问器，旁边是 `set<Value>` | `colorScheme()`、`setColorScheme` |
 | 只读的布尔值 | `is<Adjective>`、`has<Noun>` | `isAvailable` |

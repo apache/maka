@@ -26,7 +26,8 @@ The module can be imported on every platform:
 | Platform | `checkForUpdate` | `downloadUpdate`, `installAndRestart`, `installOnQuit` | Packages |
 | --- | --- | --- | --- |
 | macOS, Windows, Linux (packaged) | Checks the source | Download and replace the app | Check, download, `restartToPackage` restarts into it |
-| iOS, Android | Checks the source; `url` is the store link (`nsh update-manifest --link`) | Reject: send the user to `url` | Check and download; the package runs from the next start |
+| Android (packaged `.apk`) | Checks the source (`android-<arch>`, falling back to `android`) | `downloadUpdate` and `installAndRestart` download, verify and open the system APK installer (`installOnQuit` rejects) | Check and download; the package runs from the next start |
+| iOS, Android (`.aab` / `--link`) | Checks the source; `url` is the store link (`nsh update-manifest --link`) | Reject: send the user to `url` | Check and download; the package runs from the next start |
 | Web, development runs, apps without `"updater"` | Resolves `null` | Reject | `checkForPackage` resolves `null`, `runningPackage()` is `null`, `shellInfo()` has no `version` |
 
 It needs no capability: `capabilities.network` does not apply, since the app's code cannot choose where these requests
@@ -94,9 +95,9 @@ native shell) is behind.
 | Field | Meaning |
 | --- | --- |
 | `version` | The new version, semver |
-| `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or its base language, `zh` for `zh-TW`) when it has them, downloading only that file |
-| `url` | Where the user can get it by hand: the archive, or the store page on iOS and Android. Pass it to [`openUrl`](./nsh.md#openurl) when `canInstall` is false |
-| `canInstall` | Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work in this run: a packaged desktop app installed where the user can write. False on iOS and Android, and under a directory only the system writes (a system package) |
+| `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or the nearest shorter tag, `zh-Hant` then `zh` for `zh-Hant-TW`) when it has them, downloading only that file |
+| `url` | Where the user can get it by hand: the archive or APK, or the store page on iOS and Android store builds. Pass it to [`openUrl`](./nsh.md#openurl) when `canInstall` is false |
+| `canInstall` | Whether `downloadUpdate` and `installAndRestart` work in this run (`installOnQuit` is desktop only): a packaged desktop app installed where the user can write, or a direct Android `.apk` build with `REQUEST_INSTALL_PACKAGES` when the manifest offers a verified APK (`sha256`). False on iOS, in Android `.aab` store builds, for store links, and under a directory only the system writes (a system package) |
 | `shell` | Whether only the installed app is behind: this run's [package](#checkforpackage) is already this version or later, so the update brings a newer runtime and native shell, not newer code. Apps that update by package can offer it as a quieter, optional step |
 
 It rejects when the source cannot be reached or its manifest is not acceptable: a bad or missing signature when
@@ -112,9 +113,13 @@ use what the last check found, whichever source it read.
 pass the runtime URL at each check.
 
 `locale` is the language the app shows, a BCP 47 tag such as `zh-TW`, which may differ from the system's. When the
-manifest has notes in it (`nsh update-manifest --notes zh-TW=<file>`), or in its base language (`zh`), `notes` is
-those: only that file is downloaded and checked against the SHA-256 in the signed manifest. Otherwise, and when that
-file cannot be had, `notes` is the manifest's default notes. `checkForPackage` takes `locale` too.
+manifest has notes in it (`nsh update-manifest --notes zh-TW=<file>`), or in a shorter tag of it, tried one subtag
+at a time as the app's translations are (`zh-Hant` then `zh` for `zh-Hant-TW`; `_` reads as `-`), `notes` is those:
+only that file is downloaded and checked against the SHA-256 in the signed manifest. Otherwise, and when that file
+cannot be had, `notes` is the manifest's default notes. A tag only falls back to a shorter one, never to another
+region or script: `zh-TW` does not find `zh-Hant`, nor `zh-Hant-TW` `zh-TW`. To reach Traditional Chinese readers,
+ship notes under the tags apps report, `zh-Hant` and `zh-TW` say, or the reader falls back to `zh`.
+`checkForPackage` takes `locale` too.
 
 ### Channels
 
@@ -179,10 +184,23 @@ controller.abort();
 function installAndRestart(): Promise<void>;
 ```
 
-Unpacks the downloaded archive next to the app, checks the new app (one runnable app, and on macOS its code
-signature; its id and name may change), swaps it in and restarts the app as `Application.restart()` does: this run quits as when the user quits
-it, and the new version starts once it has exited. The promise settles only on failure, which leaves the installed app
-as it was: it rejects when nothing was downloaded or the app cannot be replaced.
+On the desktop, NSH unpacks the archive next to the app and checks that it contains one runnable app. On macOS it also
+checks the code signature. The app can change its ID and name. NSH replaces the app and restarts it as
+`Application.restart()` does. The new version starts after this process exits. The promise settles only on failure,
+leaving the installed app unchanged.
+
+On Android, NSH stages a digest-verified, read-only copy of the downloaded APK into its private cache directory, checks
+that the APK's package name matches the running app, serves it through the dedicated read-only `UpdateApkProvider`,
+prompts the user in system settings if "Install unknown apps" (`REQUEST_INSTALL_PACKAGES`) is not yet granted, and
+launches Android's system package installer. The promise resolves once the installer opens.
+
+Both `installAndRestart` and [`installOnQuit`](#installonquit) reject with these `error.code` values when an update cannot start.
+
+| Code | What to do |
+| --- | --- |
+| `ERR_NSH_UPDATE_NOT_DOWNLOADED` | Call `downloadUpdate()` before installing. A new check can select a different archive even for the same version. |
+| `ERR_NSH_UPDATE_PERMISSION_REQUIRED` | Android only: the user returned from Settings without granting "Install unknown apps". The downloaded APK is kept; call `installAndRestart()` again to retry. |
+| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Check that `checkForUpdate()` returned an update with `canInstall: true` (`installOnQuit` is desktop only). |
 
 On Linux and macOS the whole directory or `.app` is replaced, keeping the name the user gave it; on Windows the files
 are replaced one by one and put back if one fails.
@@ -193,11 +211,9 @@ are replaced one by one and put back if one fails.
 function installOnQuit(): Promise<void>;
 ```
 
-Replaces the app with the downloaded update when the app quits, without starting it again: the user's next start opens
-the new version. For an "Install on Quit" button beside "Install and Relaunch". The archive is unpacked next to the app
-and checked now, as `installAndRestart` checks it, and the promise resolves once the update waits; quitting then only
-moves it into place. It rejects when nothing was downloaded, with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when
-`canInstall` is false, and when the update is refused, which leaves the app as it was.
+Use this for an “Install on Quit” button. NSH unpacks and checks the update now. The promise resolves when the update
+is ready. NSH replaces the app when the user quits and opens the new version the next time the user starts it.
+A failed check leaves the installed app unchanged. The [same error codes](#installandrestart) apply if an update is missing.
 
 Calling it again replaces the update that waits (call it after downloading a newer one), and `installAndRestart`
 installs at once instead. An app that quits normally installs it, also when it quits to restart
@@ -235,8 +251,9 @@ interface PackageUpdate {
 ```
 
 Fetches the manifest as `checkForUpdate` does and resolves the package it offers when its build is newer than the
-running one (the running package's, else the build the app shipped with) and this runtime runs it. It resolves `null`
-when there is none, the app trusts no package roots, or it runs where apps do not update (the web, `nsh run`). It
+running one (the running package's, else the build the app shipped with) and the app can run it: its runtime, the
+Rust nshm it links and its runtime parts meet what the manifest's entry says the package needs. It resolves `null`
+when there is none (an entry the app cannot run logs why), the app trusts no package roots, or it runs where apps do not update (the web, `nsh run`). It
 rejects as `checkForUpdate` does.
 
 `url` checks that manifest instead, for an app built with `updater.source` or `updater.packages.source` set to `"runtime"`
@@ -266,9 +283,10 @@ leaves nothing behind).
 function restartToPackage(): Promise<void>;
 ```
 
-On macOS, Windows and Linux, restarts the app into the downloaded package as `Application.restart()` does; the promise
-settles only on failure. It rejects when nothing was downloaded, and on iOS and Android with
-`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`: there the package runs from the app's next start.
+On macOS, Windows and Linux, this restarts the app into the downloaded package as `Application.restart()` does.
+The promise settles only on failure. With the updater enabled, a missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`.
+Call `downloadPackage()` first. On iOS and Android, a downloaded package runs at the next start and this call rejects
+with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
 
 ### runningPackage
 
@@ -349,7 +367,7 @@ interface ExtensionUpdate {
 
 Fetches the extension's manifest (`url`, for an app whose `nsh.json` sets `"extensions": { "source": "runtime" }`) and
 resolves the package it offers when its build is newer than the installed one (any build when it is not installed)
-and this runtime runs it. The manifest is signed with the app's `publicKey` and must name the extension's `id`. It
+and the app can run it (as for `checkForPackage`). The manifest is signed with the app's `publicKey` and must name the extension's `id`. It
 resolves `null` when there is none, the app runs no extensions, or it runs where apps do not update (the web,
 `nsh run`), and rejects for an `id` that is no single path segment, without `url`, and as `checkForPackage` does.
 

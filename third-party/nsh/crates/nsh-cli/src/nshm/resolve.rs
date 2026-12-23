@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     NshOf,
     dep::{Dep, Origin, Ref},
-    fetch::{Candidate, Fetch},
+    fetch::{self, Candidate, Fetch},
     manifest::{Manifest, needs_later},
     relative,
 };
@@ -129,15 +129,52 @@ impl Locked {
         Origin::from_lock(self.source.as_deref(), self.path.as_deref())
     }
 
+    /// The version its `nsh.json` or its crate says.
+    fn version(&self) -> anyhow::Result<semver::Version> {
+        semver::Version::parse(&self.version)
+            .with_context(|| format!("{}: {}: version {:?}", super::LOCK, self.name, self.version))
+    }
+
+    /// The candidate the resolution took, as [`Fetch::candidates`] gives it,
+    /// so that it installs where it did: a commit of a repository has the
+    /// version of the tag it was taken by, and none when it was taken by
+    /// revision, by another tag or as the head of a repository without
+    /// version tags. Such a commit is installed by its hash, not by the
+    /// version its `nsh.json` says, which other commits say as well.
     fn candidate(&self) -> anyhow::Result<Candidate> {
-        Ok(Candidate {
-            version: Some(semver::Version::parse(&self.version).with_context(|| {
-                format!("{}: {}: version {:?}", super::LOCK, self.name, self.version)
-            })?),
+        let version = self.version()?;
+        let commit = Candidate {
+            version: None,
             commit: self.commit.clone(),
             checksum: self.checksum.clone(),
             yanked: false,
-        })
+        };
+        let origin = self.origin()?;
+        let version = match &origin {
+            Origin::Git {
+                reference: Ref::Rev(_),
+                ..
+            } => None,
+            Origin::Git {
+                reference: Ref::Tag(tag),
+                ..
+            } => fetch::tag_version(tag),
+            // The newest version tag of its default branch, or the head
+            // when there was none: the directory it was installed in says
+            // which.
+            Origin::Git {
+                reference: Ref::Default,
+                ..
+            } if self
+                .dir
+                .as_deref()
+                .is_some_and(|d| fetch::installs_at(&self.name, &origin, &commit, d)) =>
+            {
+                None
+            }
+            _ => Some(version),
+        };
+        Ok(Candidate { version, ..commit })
     }
 }
 
@@ -230,17 +267,14 @@ fn locked_downloads(
         let Some(locked) = lock.find(name) else {
             return Vec::new();
         };
-        let Ok(candidate) = locked.candidate() else {
+        let Ok(version) = locked.version() else {
             return Vec::new();
         };
         // The app asks for it elsewhere, or for another version: resolved
         // anew, with what it depends on.
         if let Some(dep) = deps.iter().find(|d| d.name == name)
             && (locked.origin().ok().as_ref() != Some(&dep.origin)
-                || !candidate
-                    .version
-                    .as_ref()
-                    .is_some_and(|v| dep.version_req().matches(v)))
+                || !dep.version_req().matches(&version))
             && !OWN_NSHM.contains(&name)
         {
             continue;
@@ -253,6 +287,9 @@ fn locked_downloads(
         {
             continue;
         }
+        let Ok(candidate) = locked.candidate() else {
+            return Vec::new();
+        };
         out.push((name.to_owned(), candidate));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -318,11 +355,20 @@ impl Search<'_> {
             && let Some(locked) = self.lock.find(name)
             && locked.origin().is_ok_and(|o| o == origin)
         {
-            let candidate = locked.candidate()?;
-            if candidate.version.as_ref().is_some_and(|v| accepts(reqs, v)) {
-                locked_version = candidate.version.clone();
+            let version = locked.version()?;
+            if accepts(reqs, &version) {
+                locked_version = Some(version);
+                let candidate = locked.candidate()?;
+                // Its directory as locked, while that is where it installs:
+                // an earlier nsh installed a locked commit by the version
+                // its `nsh.json` says, a directory another commit may hold.
                 let rel = match &locked.dir {
-                    Some(rel) if self.fetch.root().join(rel).is_dir() => rel.clone(),
+                    Some(rel)
+                        if fetch::installs_at(name, &origin, &candidate, rel)
+                            && self.fetch.root().join(rel).is_dir() =>
+                    {
+                        rel.clone()
+                    }
                     _ => self.fetch.install(name, &origin, &candidate)?,
                 };
                 let resolved = self.installed(name, &origin, candidate, rel)?;
@@ -981,6 +1027,113 @@ mod tests {
         fs::remove_dir_all(&f.root).unwrap();
     }
 
+    /// A Git nshm locked at a commit that no version tag names installs
+    /// again by that commit when its directory is gone (a lock from another
+    /// machine, a cleaned installation), as `fetch::Net` installs it: not by
+    /// the version its `nsh.json` says, which its other commits say too, so
+    /// that directory may hold one of them. A lock an earlier nsh pointed at
+    /// that directory goes back where a revision or a tag installs.
+    #[test]
+    fn a_locked_commit_installs_again_by_its_commit() {
+        use super::super::fetch::{Net, git, repo_dir};
+        if git(None, &["--version"]).is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("nsh-resolve-commit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("acme-ui");
+        let app = base.join("app");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        git(Some(&repo), &["init", "-q", "-b", "main"]).unwrap();
+        // Two commits that say one version, as an nshm between releases does.
+        let commit = |body: &str| {
+            fs::write(
+                repo.join("nsh.json"),
+                r#"{ "name": "acme-ui", "version": "0.1.0", "exports": { "acme-ui": "index.tsx" } }"#,
+            )
+            .unwrap();
+            fs::write(repo.join("index.tsx"), body).unwrap();
+            git(Some(&repo), &["add", "."]).unwrap();
+            git(
+                Some(&repo),
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    body,
+                ],
+            )
+            .unwrap();
+            git(Some(&repo), &["rev-parse", "HEAD"]).unwrap()
+        };
+        let old = commit("export const at = \"old\";\n");
+        let new = commit("export const at = \"new\";\n");
+        git(Some(&repo), &["tag", "latest"]).unwrap();
+        let url = format!("file://{}", repo.display());
+        let root = base.join("nshms");
+        let net = || Net::new(root.clone());
+        let at = |commit: &str| format!("{}/{}", repo_dir(&url), &commit[..12]);
+
+        // The version's directory holds the other commit.
+        let other = Candidate {
+            version: Some(semver::Version::new(0, 1, 0)),
+            commit: Some(old.clone()),
+            checksum: None,
+            yanked: false,
+        };
+        let by_old = Origin::Git {
+            url: url.clone(),
+            reference: Ref::Rev(old.clone()),
+        };
+        let stale = net().install("acme-ui", &by_old, &other).unwrap();
+        assert_eq!(stale, format!("{}/0.1.0", repo_dir(&url)));
+
+        for (reference, pointed_back) in [
+            (Ref::Rev(new.clone()), true),
+            (Ref::Tag("latest".into()), true),
+            // The head of a repository without version tags; its lock in a
+            // version's directory is one a version tag would have.
+            (Ref::Default, false),
+        ] {
+            let deps = [Dep {
+                name: "acme-ui".into(),
+                origin: Origin::Git {
+                    url: url.clone(),
+                    reference: reference.clone(),
+                },
+                req: None,
+                features: Vec::new(),
+                targets: Vec::new(),
+            }];
+            let resolve_with =
+                |lock: &Lock| resolve(&app, &deps, lock, &|_| false, &registry, &mut net());
+            let lock = Lock::of(&resolve_with(&Lock::default()).unwrap());
+            assert_eq!(lock.packages[0].dir, Some(at(&new)), "{reference:?}");
+
+            // Not installed here.
+            fs::remove_dir_all(root.join(at(&new))).unwrap();
+            let again = resolve_with(&lock).unwrap();
+            assert_eq!(Lock::of(&again), lock, "{reference:?}");
+            let body = fs::read_to_string(again[0].dir.join("index.tsx")).unwrap();
+            assert!(body.contains("new"), "{reference:?}: {body}");
+
+            if pointed_back {
+                let mut pointed = lock.clone();
+                pointed.packages[0].dir = Some(stale.clone());
+                assert_eq!(
+                    Lock::of(&resolve_with(&pointed).unwrap()),
+                    lock,
+                    "{reference:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn the_app_says_where_a_package_comes_from() {
         let mut f = fake("origin");
@@ -1070,6 +1223,7 @@ mod tests {
         root: PathBuf,
         registry: Vec<String>,
         listed: Vec<String>,
+        installed: Vec<String>,
     }
 
     impl Fetch for Nshs {
@@ -1110,6 +1264,7 @@ mod tests {
             c: &Candidate,
         ) -> anyhow::Result<String> {
             let base = super::super::fetch::installed_dir(name, origin, c)?;
+            self.installed.push(base.clone());
             Ok(match origin {
                 Origin::Git { .. } => {
                     nsh_checkout(&self.root.join(&base), VERSION);
@@ -1137,6 +1292,7 @@ mod tests {
             root,
             registry: vec![VERSION.to_owned(), newer.to_string()],
             listed: Vec::new(),
+            installed: Vec::new(),
         }
     }
 
@@ -1176,14 +1332,20 @@ mod tests {
         );
         assert!(r[0].own && r[0].dir.ends_with("crates/nsh-extra"));
         // Its lock, written and read back, is taken again with nothing
-        // listed; a release resolves it anew.
+        // listed or installed; a release resolves it anew.
         let lock = Lock::of(&r);
         let text = serde_json::to_string(&lock).unwrap();
         let lock: Lock = serde_json::from_str(&text).unwrap();
         f.listed.clear();
+        f.installed.clear();
         let again = resolve(&app, &deps, &lock, &|_| false, &nightly, &mut f).unwrap();
         assert_eq!(Lock::of(&again), lock);
         assert!(f.listed.is_empty(), "{:?}", f.listed);
+        assert!(f.installed.is_empty(), "{:?}", f.installed);
+        // Not installed (another machine): installed again at the commit.
+        fs::remove_dir_all(f.root.join("github.com/longbridge/nsh/f577c51901a2")).unwrap();
+        let again = resolve(&app, &deps, &lock, &|_| false, &nightly, &mut f).unwrap();
+        assert_eq!(Lock::of(&again), lock);
         let release = resolve(&app, &deps, &lock, &|_| false, &registry, &mut f).unwrap();
         assert_eq!(release[0].locked.source.as_deref(), Some("crates.io"));
 

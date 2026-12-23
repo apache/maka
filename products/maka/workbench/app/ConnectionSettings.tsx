@@ -19,7 +19,7 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
-import { computed, inputAction, signal } from 'nsh';
+import { computed, inputAction, platform, signal, View } from 'nsh';
 import type { DecisionModelSettingsOwner } from './decisionModelSettingsState';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import {
@@ -42,7 +42,10 @@ import { SettingsSkeleton } from './Loading';
 import { currentLocale, tr } from './locale';
 import { popularCatalogEntries, subscriptionRiskDetail } from './providerCatalog';
 import { UsageLimits } from './UsageLimits';
+import { ModelShareDialogs, SharedByMeSection, SharedSourceRow } from './ModelShareViews';
+import type { ModelShareSettingsOwner } from './modelShareState';
 import {
+  RowLine,
   SettingsBody,
   SettingsButton,
   SettingsConfirm,
@@ -62,6 +65,7 @@ export function ConnectionSettings(props: {
   externalAgents?: ExternalAgentSettingsOwner;
   decisionModel?: DecisionModelSettingsOwner;
   imageGeneration?: ImageGenerationSettingsOwner;
+  modelShares?: ModelShareSettingsOwner;
 }) {
   const owner = props.owner;
   const editingDecision = () => !!props.decisionModel?.editing();
@@ -81,10 +85,15 @@ export function ConnectionSettings(props: {
           externalAgents={props.externalAgents}
           decisionModel={props.decisionModel}
           imageGeneration={props.imageGeneration}
+          modelShares={props.modelShares}
         />
       </If>
       <If when={!subEditor() && owner.page() === 'providers'}>
-        <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
+        <ProviderPicker
+          owner={owner}
+          externalAgents={props.externalAgents}
+          modelShares={props.modelShares}
+        />
       </If>
       <If when={!subEditor() && owner.page() === 'connection' && owner.editor()}>
         <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
@@ -110,6 +119,13 @@ export function ConnectionSettings(props: {
       <If when={owner.discardTarget()}>
         <Discard owner={owner} />
       </If>
+      <If when={props.modelShares}>
+        <ModelShareDialogs
+          owner={owner}
+          shares={props.modelShares!}
+          externalAgents={props.externalAgents}
+        />
+      </If>
     </>
   );
 }
@@ -119,6 +135,7 @@ function ConnectionList(props: {
   externalAgents?: ExternalAgentSettingsOwner;
   decisionModel?: DecisionModelSettingsOwner;
   imageGeneration?: ImageGenerationSettingsOwner;
+  modelShares?: ModelShareSettingsOwner;
 }) {
   const owner = props.owner;
   const unavailable = () =>
@@ -155,10 +172,23 @@ function ConnectionList(props: {
       <BrandIcon id={providerByModel().get(value) ?? ''} size={16} />
     </If>
   );
+  const terminal = platform.idiom === 'terminal';
+  const filteredSources = computed(() => {
+    const sources = props.modelShares?.sources() ?? [];
+    const query = owner.connectionQuery().trim().toLowerCase();
+    if (!query) return sources;
+    return sources.filter(
+      (source) =>
+        source.providerName.toLowerCase().includes(query) ||
+        source.note.toLowerCase().includes(query),
+    );
+  });
+  const hasAnyConnections = () =>
+    owner.connections().length > 0 || (props.modelShares?.sources().length ?? 0) > 0;
   const empty = () =>
     !owner.loading() &&
     !owner.connectionsFailed() &&
-    !owner.connections().length &&
+    !hasAnyConnections() &&
     !owner.connectionQuery().trim() &&
     !props.externalAgents?.loading() &&
     !props.externalAgents?.runtimes().some((r) => r.enabled || r.kind === 'acp');
@@ -261,43 +291,120 @@ function ConnectionList(props: {
           change={owner.searchConnections}
         />
       </If>
-      <If when={owner.connections().length > 0}>
+      <If when={hasAnyConnections()}>
         <SettingsAnchor id="connections">
           <SettingsSection title={tr('Connections')}>
             <Each of={owner.filteredConnections()} key={(item) => item.basis.connectionId}>
               {(item) => (
-                <SettingsRow
-                  label={item().name}
-                  accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
-                  tone={item().enabled ? undefined : 'muted'}
-                  description={
-                    item().enabled
-                      ? tr('{count} models', { count: item().enabledModelCount })
-                      : tr('Disabled')
+                <If
+                  when={props.modelShares}
+                  else={
+                    <SettingsRow
+                      label={item().name}
+                      accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
+                      tone={item().enabled ? undefined : 'muted'}
+                      description={
+                        item().enabled
+                          ? tr('{count} models', { count: item().enabledModelCount })
+                          : tr('Disabled')
+                      }
+                      status={
+                        item().enabled && item().enabledModelCount === 0
+                          ? tr('No models')
+                          : undefined
+                      }
+                      leading={<BrandIcon id={item().provider.name} muted={!item().enabled} />}
+                      below={
+                        <If when={item().enabled && item().usageLimits}>
+                          <UsageLimits
+                            target={() => ({
+                              kind: 'connection',
+                              connectionId: item().basis.connectionId,
+                              basis: item().basis,
+                              sourceName: item().name,
+                            })}
+                          />
+                        </If>
+                      }
+                      opens
+                      disabled={unavailable() || !item().editable}
+                      onPress={inputAction(owner.openConnection, item().basis)}
+                    />
                   }
-                  status={
-                    item().enabled && item().enabledModelCount === 0 ? tr('No models') : undefined
+                >
+                  <View style={{ position: 'relative' }}>
+                    <RowLine />
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <SettingsRow
+                          line={false}
+                          label={item().name}
+                          accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
+                          tone={item().enabled ? undefined : 'muted'}
+                          description={
+                            item().enabled
+                              ? tr('{count} models', { count: item().enabledModelCount })
+                              : tr('Disabled')
+                          }
+                          status={
+                            item().enabled && item().enabledModelCount === 0
+                              ? tr('No models')
+                              : undefined
+                          }
+                          leading={<BrandIcon id={item().provider.name} muted={!item().enabled} />}
+                          below={
+                            <If when={item().enabled && item().usageLimits}>
+                              <UsageLimits
+                                target={() => ({
+                                  kind: 'connection',
+                                  connectionId: item().basis.connectionId,
+                                  basis: item().basis,
+                                  sourceName: item().name,
+                                })}
+                              />
+                            </If>
+                          }
+                          opens
+                          disabled={unavailable() || !item().editable}
+                          onPress={inputAction(owner.openConnection, item().basis)}
+                        />
+                      </View>
+                      <View style={{ paddingRight: terminal ? 0 : 12, flexShrink: 0 }}>
+                        <SettingsButton
+                          label={tr('Share')}
+                          accessibilityLabel={tr('Share {name}', { name: item().name })}
+                          tone="quiet"
+                          disabled={unavailable()}
+                          onPress={() =>
+                            props.modelShares!.openCreate(
+                              item().basis.connectionId,
+                              owner.connections().length > 0,
+                            )
+                          }
+                        />
+                      </View>
+                    </View>
+                  </View>
+                </If>
+              )}
+            </Each>
+            <Each of={filteredSources()} key={(source) => source.sourceId}>
+              {(source) => (
+                <SharedSourceRow
+                  source={source()}
+                  disabled={unavailable()}
+                  onUpdateLink={() => props.modelShares!.openConnect(source())}
+                  onDisconnect={() =>
+                    props.modelShares!.confirmRemove({ kind: 'remove-source', source: source() })
                   }
-                  leading={<BrandIcon id={item().provider.name} muted={!item().enabled} />}
-                  below={
-                    <If when={item().enabled && item().usageLimits}>
-                      <UsageLimits
-                        target={() => ({
-                          kind: 'connection',
-                          connectionId: item().basis.connectionId,
-                          basis: item().basis,
-                          sourceName: item().name,
-                        })}
-                      />
-                    </If>
-                  }
-                  opens
-                  disabled={unavailable() || !item().editable}
-                  onPress={inputAction(owner.openConnection, item().basis)}
                 />
               )}
             </Each>
-            <If when={!owner.filteredConnections().length && !owner.loading()}>
+            <If
+              when={
+                !owner.filteredConnections().length && !filteredSources().length && !owner.loading()
+              }
+            >
               <SettingsRow label={tr('No matching connections.')} tone="muted" />
             </If>
             <If when={owner.next() !== null && !owner.connectionsFailed()}>
@@ -310,6 +417,9 @@ function ConnectionList(props: {
             </If>
           </SettingsSection>
         </SettingsAnchor>
+      </If>
+      <If when={props.modelShares && !owner.connectionQuery().trim()}>
+        <SharedByMeSection shares={props.modelShares!} disabled={unavailable()} />
       </If>
       <If when={props.decisionModel && !owner.connectionQuery().trim()}>
         <DecisionModelSection owner={props.decisionModel!} />

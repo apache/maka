@@ -17,14 +17,14 @@
 // gives its trigger element kept beside the select's. Its script checks
 // each.
 import { Text, View, signal } from "nsh";
-import { Select } from "nsh/base";
+import { Select, type SelectItem } from "nsh/base";
 
-const FOOD = [
+const FOOD: SelectItem[] = [
   { value: "apple", title: "Apple", group: "Fruits" },
   { value: "banana", title: "Banana", group: "Fruits", disabled: true },
-  { value: "cherry", title: "Cherry", group: "Fruits" },
-  { value: "carrot", title: "Carrot", group: "Vegetables" },
-  { value: "rice", title: "Rice" },
+  { value: "cherry", title: "Cherry", group: "Fruits", keywords: ["stone", "tart"] },
+  { value: "carrot", title: "Carrot", group: "Vegetables", keywords: ["root"] },
+  { value: "rice", title: "Rice", keywords: ["grain"] },
 ];
 
 const titleOf = (value: string | null) => FOOD.find((f) => f.value === value)?.title ?? "none";

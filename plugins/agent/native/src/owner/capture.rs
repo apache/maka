@@ -252,9 +252,8 @@ impl Owner {
             .executor
             .as_ref()
             .is_some_and(|executor| is_external_selection(&executor.selection))
-            && let Some(native_access) = configuration.native_access_before_external
         {
-            configuration.permissions.access = native_access;
+            Owner::apply_native_access(&mut configuration);
         }
         let host_capabilities = if configuration.host_capabilities.is_empty()
             || configuration.permissions.access == WorkspaceAccess::ReadOnly

@@ -92,7 +92,7 @@ pub(super) async fn show(sheet: ShareSheet, reply: Reply) {
     reply.send(Err(ShareError::failed("share: the surface has no view")));
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Each engine's open share, which its next share replaces (main
     /// thread). A share's entry goes when the share ends on the screen
     /// (its sheet answers, or it is refused) or a newer one takes its

@@ -311,10 +311,22 @@ pub(crate) fn resized(view: &NshView) {
 /// A shader transition starts ([`nsh_core::MountItem::ShaderTransition`],
 /// before the rest of its batch): what shows now becomes its `sample_from`,
 /// and `nsh.progress` goes from 0 to 1 over `duration`.
-pub(crate) fn start_transition(view: &NshView, duration: Duration) {
+pub(crate) fn start_transition(view: &NshView, duration: Duration, reverse: bool) {
     let Some(view) = target(view) else {
         return;
     };
+    // Back to the value the run left: it turns around from where it is.
+    if reverse
+        && view
+            .state_mut()
+            .shader
+            .as_mut()
+            .is_some_and(|s| s.view.reverse_transition(Instant::now()))
+    {
+        view.redraw();
+        tick(&view);
+        return;
+    }
     let scale = scale_of(&view);
     let mut collapsed_redraw = false;
     let Some((running, overflow, frame)) = ({

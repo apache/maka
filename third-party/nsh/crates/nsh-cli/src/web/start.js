@@ -126,7 +126,6 @@ try {
     host = await hostModule.createHost(player);
     if (typeof host?.call !== "function") throw new Error("nsh.json web.host: createHost(player) returned no call(name, args)");
   }
-  status.hidden = true;
   // What the page was served with for the app (`#nsh-params`, JSON: data
   // the server already had, so the app need not ask for it again): its
   // `host.params`.
@@ -135,6 +134,7 @@ try {
   await entrySides;
   if (app.rust) player.runRust();
   else await player.runModule(app.code, { capabilities: app.capabilities ?? "", appId: app.id ?? "", chunks: app.chunks, nativeExports: app.nativeExports, linked: app.linked, params });
+  if (status.className !== "failed") status.hidden = true;
   player.preloadSides(app.sides);
 } catch (err) {
   fail("This app could not be loaded.", String(err?.message ?? err));
