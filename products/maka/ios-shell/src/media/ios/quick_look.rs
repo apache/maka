@@ -115,10 +115,6 @@ struct Presentation {
 
 impl Presentation {
     fn dismiss(&self) {
-        if self.controller.isBeingPresented() {
-            // The presentation completion will dismiss it.
-            return;
-        }
         if self.controller.isBeingDismissed()
             && let Some(coordinator) = self.controller.transitionCoordinator()
         {
@@ -171,8 +167,7 @@ fn present(
     path: &Path,
     editable: bool,
     closed: oneshot::Sender<EditedCopy>,
-    cancel: CancellationToken,
-) -> Result<MainThreadBound<Presentation>, JsError> {
+) -> Result<(MainThreadBound<Presentation>, oneshot::Receiver<()>), JsError> {
     let top = presenter(mtm)?;
     let url = file_url(path);
     let class = class!(QLPreviewController);
@@ -200,26 +195,17 @@ fn present(
         }
         source
     };
-    let weak = Weak::from_retained(&controller);
-    let shown_source = source.clone();
+    let (shown_tx, shown_rx) = oneshot::channel();
+    let shown_tx = Cell::new(Some(shown_tx));
     let shown = RcBlock::new(move || {
-        if cancel.is_cancelled()
-            && let Some(controller) = weak.load()
-        {
-            Presentation {
-                controller,
-                source: shown_source.clone(),
-            }
-            .dismiss();
+        if let Some(tx) = shown_tx.take() {
+            let _ = tx.send(());
         }
     });
     top.presentViewController_animated_completion(&controller, true, Some(&shown));
-    if controller.presentingViewController().is_none() {
-        return Err(error("Could not present Quick Look"));
-    }
-    Ok(MainThreadBound::new(
-        Presentation { controller, source },
-        mtm,
+    Ok((
+        MainThreadBound::new(Presentation { controller, source }, mtm),
+        shown_rx,
     ))
 }
 
@@ -240,26 +226,30 @@ pub(in crate::media) async fn show(
             let _ = tx.send(Ok(None));
         } else {
             let mtm = MainThreadMarker::new().expect("main queue");
-            let _ = tx.send(present(mtm, &path, editable, closed, pending).map(Some));
+            let _ = tx.send(present(mtm, &path, editable, closed).map(Some));
         }
     });
-    let Some(presentation) = rx.await.map_err(error)?? else {
+    let Some((presentation, shown)) = rx.await.map_err(error)?? else {
         return Ok(None);
     };
     // Keep the weak UIKit data source and the staged file alive until either
     // UIKit's delegate or our programmatic dismissal signals completion.
     let presentation = std::sync::Arc::new(presentation);
-    let result = match cancel.run_until_cancelled(&mut dismissed).await {
-        Some(result) => result,
-        None => {
-            let pending = presentation.clone();
-            DispatchQueue::main().exec_async(move || {
-                pending
-                    .get(MainThreadMarker::new().expect("main queue"))
-                    .dismiss();
-            });
-            dismissed.await
-        }
+    let result = match shown.await {
+        Ok(()) => match cancel.run_until_cancelled(&mut dismissed).await {
+            Some(result) => result.map_err(error).and_then(|result| result),
+            None => {
+                let pending = presentation.clone();
+                DispatchQueue::main().exec_async(move || {
+                    pending
+                        .get(MainThreadMarker::new().expect("main queue"))
+                        .dismiss();
+                });
+                dismissed.await.map_err(error).and_then(|result| result)
+            }
+        },
+        Err(_) if cancel.is_cancelled() => Ok(None),
+        Err(_) => Err(error("Could not present Quick Look")),
     };
     let (released, release) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
@@ -267,5 +257,5 @@ pub(in crate::media) async fn show(
         let _ = released.send(());
     });
     release.await.map_err(error)?;
-    result.map_err(error)?
+    result
 }
