@@ -6246,7 +6246,10 @@ fn run_went_through_skill_preparation(
     source_messages.iter().any(|source| {
         matches!(
             &source.message.origin,
-            None | Some(maka_agent_facts::message::MessageOrigin::Room { .. })
+            None | Some(
+                maka_agent_facts::message::MessageOrigin::Room { .. }
+                    | maka_agent_facts::message::MessageOrigin::RoomSpace { .. }
+            )
         ) || matches!(
             &source.message.origin,
             Some(maka_agent_facts::message::MessageOrigin::Session { execution, .. })

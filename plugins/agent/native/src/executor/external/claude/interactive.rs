@@ -1041,14 +1041,8 @@ impl LiveTurn<'_> {
             }
             self.assistant = true;
             let id = runtime::string(&row, "/message/id")?;
-            if let Some(usage) = row.pointer("/message/usage") {
-                let tokens = maka_agent_facts::model::ModelUsage {
-                    input_tokens: usage["input_tokens"].as_u64(),
-                    output_tokens: usage["output_tokens"].as_u64(),
-                    cache_read_tokens: usage["cache_read_input_tokens"].as_u64(),
-                    cache_write_tokens: usage["cache_creation_input_tokens"].as_u64(),
-                    ..Default::default()
-                };
+            if let Some(usage) = row.pointer("/message/usage").and_then(Value::as_object) {
+                let tokens = super::model_usage(usage);
                 if tokens != Default::default() {
                     self.usage.insert(id.into(), tokens);
                 }
@@ -1217,7 +1211,7 @@ impl LiveTurn<'_> {
                                 output_tokens: sum(|usage| usage.output_tokens),
                                 cache_read_tokens: sum(|usage| usage.cache_read_tokens),
                                 cache_write_tokens: sum(|usage| usage.cache_write_tokens),
-                                ..Default::default()
+                                reasoning_tokens: sum(|usage| usage.reasoning_tokens),
                             },
                             total_tokens: None,
                             duration_ms: (self.duration_ms != 0).then_some(self.duration_ms),

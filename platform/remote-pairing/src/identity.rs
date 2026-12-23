@@ -44,6 +44,8 @@ pub fn parse_peer_id(id: &str) -> Result<DevicePublicKey, PairingError> {
     DevicePublicKey::from_bytes(&bytes)
 }
 
+const ROOM_AUDIENCE_DOMAIN: &[u8] = b"maka.room.audience.v1\0";
+const ROOM_LANE_DOMAIN: &[u8] = b"maka.room.lane.v1\0";
 const ENROLLMENT_DOMAIN: &[u8] = b"maka.server.enrollment.v1\0";
 
 impl DevicePublicKey {
@@ -53,6 +55,22 @@ impl DevicePublicKey {
             return Err(PairingError::PeerId);
         }
         Ok(Self(key))
+    }
+
+    pub fn verify_room_audience(
+        &self,
+        payload: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), PairingError> {
+        self.verify(ROOM_AUDIENCE_DOMAIN, payload, signature)
+    }
+
+    pub fn verify_room_lane(
+        &self,
+        payload: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), PairingError> {
+        self.verify(ROOM_LANE_DOMAIN, payload, signature)
     }
 
     /// Verify a Maka Server enrollment proof against this transport identity.
@@ -106,6 +124,14 @@ impl DeviceIdentity {
         DevicePublicKey(SigningKey::from_bytes(&self.0).verifying_key())
     }
 
+    pub fn sign_room_audience(&self, payload: &[u8]) -> [u8; 64] {
+        self.sign(ROOM_AUDIENCE_DOMAIN, payload)
+    }
+
+    pub fn sign_room_lane(&self, payload: &[u8]) -> [u8; 64] {
+        self.sign(ROOM_LANE_DOMAIN, payload)
+    }
+
     /// Prove ownership of this transport identity to a Maka Server.
     pub fn sign_enrollment(&self, payload: &[u8]) -> [u8; 64] {
         self.sign(ENROLLMENT_DOMAIN, payload)
@@ -149,7 +175,7 @@ impl DeviceIdentity {
         }
     }
 
-    fn load(path: &Path) -> Result<Self, PairingError> {
+    pub fn load(path: &Path) -> Result<Self, PairingError> {
         let mut file = fs::File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() != 32 {

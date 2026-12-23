@@ -22,7 +22,16 @@ import { Window } from 'nsh/desktop';
 import { WINDOW_CONTROLS_OFFSET, WINDOW_MIN_SIZE, windowTitleBarHeight } from './chrome';
 import { tr } from './locale';
 import { installWorkbenchLocaleCatalog } from './localeCatalog';
-import { Button, C, controlStyle, fontSizes, fontWeights, lineWidth, quietFocusStyle } from './ui';
+import {
+  Button,
+  C,
+  controlStyle,
+  fontSizes,
+  fontWeights,
+  lineWidth,
+  motion,
+  quietFocusStyle,
+} from './ui';
 
 interface StartupProgressPayload {
   upgrading: boolean;
@@ -73,7 +82,7 @@ function BrandMark(props: { pulsing: boolean }) {
         alignItems: 'center',
         justifyContent: 'center',
         animationName: props.pulsing && !reduceMotion() ? 'pulse' : 'none',
-        animationDuration: 2000,
+        animationDuration: motion.pulse,
         animationTimingFunction: 'ease-in-out',
         animationIterationCount: 'infinite',
         animationFrameRate: 24,

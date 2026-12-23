@@ -949,6 +949,7 @@ impl Nav {
                 pointer_events,
                 ..
             } => {
+                crate::native::detach_plugins_in_subtree(surface, &view);
                 view.unparent();
                 view.state_mut().props_mut().pointer_events = pointer_events;
                 view.state_mut().modal_exiting = false;
@@ -1347,6 +1348,7 @@ impl Nav {
         set_fade(&view, 1.0);
         if live_fade {
             view.state_mut().modal_exiting = true;
+            crate::native::detach_plugins_in_subtree(surface, &view);
             // It has left the input scope, even while AppKit composites
             // its glass and backdrop. Restore this prop if it is reused.
             let pointer_events = std::mem::replace(

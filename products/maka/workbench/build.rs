@@ -121,6 +121,23 @@ fn main() {
         )
         .expect("write shared UI surface");
     }
+    let sdk_gpu_entry = repo.join("packages/plugin-sdk/src/gpu.ts");
+    println!("cargo:rerun-if-changed={}", sdk_gpu_entry.display());
+    let sdk_gpu = maka_ui_build::compile_cached_with_locales(
+        &sdk_gpu_entry,
+        &output.join("sdk-gpu"),
+        Some(repo),
+        &compiler,
+        false,
+    )
+    .expect("compile plugin-sdk gpu.ts for e2e test");
+    for input in &sdk_gpu.inputs {
+        println!("cargo:rerun-if-changed={}", input.display());
+    }
+    let sdk_gpu_bytes = std::fs::read(&sdk_gpu.module).expect("read compiled sdk-gpu module");
+    maka_ui_build::write_if_changed(&output.join("sdk-gpu.js"), &sdk_gpu_bytes)
+        .expect("write sdk-gpu.js");
+
     if std::env::var_os("CARGO_FEATURE_PDF_VIEWER_ASSETS").is_some() {
         build_pdf_viewer_assets(&crate_dir, &output);
     }

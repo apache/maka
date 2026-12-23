@@ -113,7 +113,12 @@ import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
-import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
+import {
+  ConversationSkeleton,
+  LoadingReveal,
+  SettingsSkeleton,
+  SidebarListSkeleton,
+} from './Loading';
 import { Icon } from './Icon';
 import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
@@ -138,19 +143,24 @@ import {
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
-import { InteractionAction } from './InteractionComposer';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
+import { RecallSearch, type RecallAnchor } from './RecallSearch';
 import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
-import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import {
+  ComputerSwitcher,
+  SettingsComputerSwitcher,
+  type WorkspaceBrowserFleet,
+} from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
 import {
   resolveMultiComputerTargetRoot,
+  resolveSidebarSearch,
   selectBotOnRoot,
   type FleetMarkReadTarget,
 } from './sidebarMultiComputer';
@@ -1034,14 +1044,18 @@ function App(
         : Storage.setItem(routeKey, JSON.stringify(next));
     void write.catch(reportRoots);
   };
-  const setSelection = (next: Selection) => {
+  const shellSearch = signal<string | null>(null);
+  const pendingRecall = signal<RecallAnchor | undefined>(undefined);
+  const setSelection = (next: Selection, anchor?: RecallAnchor) => {
     const current = untracked(selection);
+    pendingRecall.set(anchor);
     if (
       current.rootId === next.rootId &&
       current.kind === next.kind &&
       current.sessionId === next.sessionId
     )
       return;
+    shellSearch.set(null);
     selection.set(next);
     persistSelection(next);
   };
@@ -1461,10 +1475,12 @@ function App(
     }
   };
   const pendingAutomations = signal<{ rootId: string; sessionId: string | null } | null>(null);
-  const activatingBotWsl = signal<string | null>(null);
-  const activatingAutomationsWsl = signal<string | null>(null);
-  let botWslGen = 0;
-  let automationsWslGen = 0;
+  type WslDestination = 'bot' | 'automations' | 'rooms';
+  const pendingWsl = signal<{ destination: WslDestination; distro: string } | null>(null);
+  const activatingFor = (destination: WslDestination) => {
+    const pending = pendingWsl();
+    return pending?.destination === destination ? pending.distro : null;
+  };
   const pendingOpenBot = new Map<string, Promise<string | null>>();
 
   const ensureBotSession = (targetRootId: string): Promise<string | null> => {
@@ -1516,6 +1532,7 @@ function App(
     isLatest: () => boolean,
     options?: {
       preserveStageOpen?: boolean;
+      anchor?: RecallAnchor;
       automations?: { rootId: string; sessionId: string | null } | null;
     },
   ) => {
@@ -1614,11 +1631,10 @@ function App(
         activatingWsl.set(null);
         wslError.set(null);
         pendingAutomations.set(options?.automations ?? null);
-        activatingAutomationsWsl.set(null);
-        activatingBotWsl.set(null);
+        pendingWsl.set(null);
         if (next.kind === 'agent' && preferredSide() >= 0)
           preview()?.selectionConversation?.()?.dismiss();
-        setSelection(next);
+        setSelection(next, options?.anchor);
         if (changesRoot) {
           if (nextRoot?.kind === 'wsl') {
             const distro = nextRoot.wslDistro ?? null;
@@ -1683,21 +1699,21 @@ function App(
       });
     });
   }
-  const openScoped = async (ref: ScopedSessionRef) => {
+  const openScoped = async (ref: Selection, anchor?: RecallAnchor) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
-    const opened = await switchSelection(ref, current);
+    const opened = await switchSelection(ref, current, { anchor });
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
   };
+  const computerTarget = () => ({
+    computerFilter: computerFilter(),
+    activeRootId: rootId(),
+    localRootId: platform.os === 'web' ? null : localRootId,
+    roots: roots(),
+  });
   const resolveFeatureTargetRoot = (explicitRootId?: string | null): string | null =>
-    explicitRootId ??
-    resolveMultiComputerTargetRoot({
-      computerFilter: computerFilter(),
-      activeRootId: rootId(),
-      localRootId: platform.os === 'web' ? null : localRootId,
-      roots: roots(),
-    });
+    explicitRootId ?? resolveMultiComputerTargetRoot(computerTarget());
   const openBotOn = (explicitRootId?: string | null) => {
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
@@ -1731,38 +1747,6 @@ function App(
       }
     })();
   };
-  const activateWslForBot = (distro: string) => {
-    if (!alive || blocked()) return;
-    const gen = ++botWslGen;
-    const navGen = ++navigationGeneration;
-    activatingBotWsl.set(distro);
-    const syncWsl = () =>
-      void listWslEnvironments()
-        .then((latest) => {
-          if (alive) wslEnvs.set(latest);
-        })
-        .catch(() => {});
-    void activateWsl(distro)
-      .then((confirmed) => {
-        if (!alive) return;
-        replaceDistroRoot(distro, confirmed);
-        void refreshRoots().catch(reportRoots);
-        syncWsl();
-        if (botWslGen === gen) activatingBotWsl.set(null);
-        if (botWslGen !== gen || navigationGeneration !== navGen) return;
-        openBotOn(confirmed.rootId);
-      })
-      .catch((reason) => {
-        if (!alive) return;
-        syncWsl();
-        if (botWslGen === gen) activatingBotWsl.set(null);
-        if (botWslGen !== gen || navigationGeneration !== navGen) return;
-        toast.show({
-          tone: 'danger',
-          message: renderText(errorText(reason, 'Could not connect to WSL.')),
-        });
-      });
-  };
   const openAutomationsOn = (
     explicitRootId?: string | null,
     sessionFilter: string | null = null,
@@ -1781,8 +1765,7 @@ function App(
     ) {
       ++navigationGeneration;
       pendingAutomations.set(null);
-      activatingBotWsl.set(null);
-      activatingAutomationsWsl.set(null);
+      pendingWsl.set(null);
       mountedSession.openAutomations?.(sessionFilter);
       return;
     }
@@ -1800,37 +1783,41 @@ function App(
       if (target()?.rootId !== targetRootId) chooseTarget(targetRootId);
     })();
   };
-  const activateWslForAutomations = (distro: string) => {
+  const activateWslFor = async (destination: WslDestination, distro: string) => {
     if (!alive || blocked()) return;
-    const gen = ++automationsWslGen;
-    const navGen = ++navigationGeneration;
-    activatingAutomationsWsl.set(distro);
-    const syncWsl = () =>
-      void listWslEnvironments()
-        .then((latest) => {
-          if (alive) wslEnvs.set(latest);
-        })
-        .catch(() => {});
-    void activateWsl(distro)
-      .then((confirmed) => {
-        if (!alive) return;
-        replaceDistroRoot(distro, confirmed);
-        void refreshRoots().catch(reportRoots);
-        syncWsl();
-        if (automationsWslGen === gen) activatingAutomationsWsl.set(null);
-        if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
-        openAutomationsOn(confirmed.rootId, null);
-      })
-      .catch((reason) => {
-        if (!alive) return;
-        syncWsl();
-        if (automationsWslGen === gen) activatingAutomationsWsl.set(null);
-        if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
+    const generation = ++navigationGeneration;
+    const request = { destination, distro };
+    pendingWsl.set(request);
+    try {
+      const confirmed = await activateWsl(distro);
+      if (!alive) return;
+      replaceDistroRoot(distro, confirmed);
+      void refreshRoots().catch(reportRoots);
+      if (generation !== navigationGeneration) return;
+      switch (destination) {
+        case 'bot':
+          return openBotOn(confirmed.rootId);
+        case 'automations':
+          return openAutomationsOn(confirmed.rootId, null);
+        case 'rooms':
+          return openRoomsOn(confirmed.rootId);
+      }
+    } catch (reason) {
+      if (alive && generation === navigationGeneration)
         toast.show({
           tone: 'danger',
           message: renderText(errorText(reason, 'Could not connect to WSL.')),
         });
-      });
+    } finally {
+      if (alive) {
+        if (pendingWsl() === request) pendingWsl.set(null);
+        void listWslEnvironments()
+          .then((latest) => {
+            if (alive) wslEnvs.set(latest);
+          })
+          .catch(reportRoots);
+      }
+    }
   };
   const showLocal = async (options?: { preserveStageOpen?: boolean }) => {
     const generation = ++navigationGeneration;
@@ -2257,8 +2244,7 @@ function App(
       settingsWslGen++;
       batch(() => {
         settingsActivatingWsl.set(null);
-        activatingBotWsl.set(null);
-        activatingAutomationsWsl.set(null);
+        pendingWsl.set(null);
         settingsRootId.set(resolvedTarget);
         settingsModel.set(model);
         settingsPage.set(page);
@@ -2673,14 +2659,30 @@ function App(
     const id = assistant()?.id();
     if (id !== undefined && (await closeLauncher())) await showSession(id);
   };
-  const openRemoteRooms = (root: RootInfo) => {
-    chooseTarget(root.rootId);
-    const generation = ++navigationGeneration;
-    void switchSelection(
-      { rootId: root.rootId, sessionId: null, kind: 'room' },
-      () => alive && !blocked() && navigationGeneration === generation,
-    );
+  const openRoomsOn = (rootId: string) => {
+    if (!alive || blocked()) return;
+    void openScoped({ rootId, sessionId: lastRoomId(rootId), kind: 'room' });
   };
+  const openRemoteRooms = (root: RootInfo) => openRoomsOn(root.rootId);
+  const roomsModeSwitch = () => (
+    <View style={{ gap: 8 }}>
+      {modeSwitch()}
+      <If when={hasMultiComputer()}>
+        <ComputerSwitcher
+          title={tr('Rooms')}
+          testID="rooms-computer-switcher"
+          roots={() =>
+            roots().filter((root) => !root.connected || root.endpoints.includes('agent'))
+          }
+          wslEnvs={wslEnvs}
+          activeRootId={rootId}
+          activatingDistro={() => activatingFor('rooms')}
+          onSelectRoot={openRoomsOn}
+          onActivateWsl={(distro) => void activateWslFor('rooms', distro)}
+        />
+      </If>
+    </View>
+  );
   const targetCreating = () => {
     const root = target();
     return creating() || (root !== undefined && !canWrite(root));
@@ -2742,6 +2744,25 @@ function App(
       (target() ?? currentRoot())?.name,
     );
   const fleetMarkingRead = signal(false);
+  const resolveHost = async (targetRootId: string) => {
+    if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
+    const scoped = await scopeRoot(targetRootId);
+    return createHost(scoped as unknown as typeof uiHost);
+  };
+  const searchConversations = () => {
+    const active = session();
+    const route = resolveSidebarSearch(computerTarget(), Boolean(active?.searchConversations));
+    switch (route.kind) {
+      case 'session':
+        return active!.searchConversations!();
+      case 'shell':
+        return shellSearch.set(route.rootId);
+      case 'mirror':
+        return serverSearch.set(true);
+      case 'unavailable':
+        return reportRoots(new UiError('The computer is unavailable.'));
+    }
+  };
   const fleet: WorkspaceBrowserFleet = {
     localRootId: platform.os === 'web' ? null : localRootId,
     activeRootId: rootId,
@@ -2785,11 +2806,11 @@ function App(
     },
     openRoomsOn: openRemoteRooms,
     openBotOn,
-    activateWslForBot,
-    activatingBotWsl,
+    activateWslForBot: (distro) => void activateWslFor('bot', distro),
+    activatingBotWsl: () => activatingFor('bot'),
     openAutomationsOn,
-    activateWslForAutomations,
-    activatingAutomationsWsl,
+    activateWslForAutomations: (distro) => void activateWslFor('automations', distro),
+    activatingAutomationsWsl: () => activatingFor('automations'),
     automationsActive: () =>
       workspaceMode() === 'conversations' &&
       !settingsOpened() &&
@@ -2801,6 +2822,17 @@ function App(
         { rootId: root.rootId, sessionId: null, kind: 'agent' },
         () => alive && !blocked() && navigationGeneration === generation,
       );
+    },
+    recall: {
+      search: searchConversations,
+      resolveHost,
+      open: openScoped,
+      takeAnchor(root, id) {
+        const anchor = pendingRecall();
+        if (!anchor || rootId() !== root || selected() !== id) return;
+        pendingRecall.set(undefined);
+        return anchor;
+      },
     },
     searchAcrossComputers: () => serverSearch.set(true),
     async confirmRemoteSessionRemoval(ref, current) {
@@ -3030,7 +3062,7 @@ function App(
         create={async () => {}}
         newConversation={() => newConversationMulti()}
         settings={() => fleet.openRemoteSettings()}
-        search={() => serverSearch.set(true)}
+        search={searchConversations}
         changeSession={async () => {}}
         fleet={fleet}
       />
@@ -3167,7 +3199,10 @@ function App(
               <If
                 when={platform.os === 'web'}
                 else={
-                  <If when={runtime.ready()} else={<SidebarListSkeleton />}>
+                  <LoadingReveal
+                    loading={!runtime.ready()}
+                    fallback={<SidebarListSkeleton delay={0} />}
+                  >
                     {runtime.renderView(
                       configuration.navigation,
                       conversationNavigationView,
@@ -3180,7 +3215,7 @@ function App(
                       },
                       { loading: () => <SidebarListSkeleton /> },
                     )}
-                  </If>
+                  </LoadingReveal>
                 }
               >
                 <If when={activeViewOwner() !== null} else={renderWebFallbackSidebar()}>
@@ -3396,7 +3431,7 @@ function App(
                         setSidebarWidth: sidebarWidth.set,
                         openSession: (id) => void openSession(id),
                         openSettings: (model, page) => shell.openSettings(model, page),
-                        modeSwitch,
+                        modeSwitch: roomsModeSwitch,
                         flushSessionDraft,
                         sessionRemoved,
                         sessionChanged,
@@ -3412,7 +3447,7 @@ function App(
               </If>
             }
           >
-            {modeSwitch()}
+            {roomsModeSwitch()}
             <MirrorBrowser
               root={currentRoot()}
               selection={scopedSelection}
@@ -3741,30 +3776,38 @@ function App(
         />
       </If>
 
-      <If when={serverSearch()}>
-        <ModalDialog
-          size="form"
-          height={600}
-          dismissOnBackdrop
-          onCancel={() => serverSearch.set(false)}
-        >
-          <DialogHeader title={tr('Search across computers')} />
-          <MirrorBrowser
-            search
-            embedded
-            selection={() => null}
-            name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
-            open={(ref) => {
-              serverSearch.set(false);
-              void openScoped(ref);
-            }}
-          />
-          <DialogFooter>
-            <InteractionAction label={tr('Close')} onPress={() => serverSearch.set(false)} />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+      <ModalDialog
+        open={serverSearch()}
+        size="form"
+        height={600}
+        dismissOnBackdrop
+        onCancel={() => serverSearch.set(false)}
+      >
+        <DialogHeader
+          title={tr('Search across computers')}
+          trailing={<DialogClose onPress={() => serverSearch.set(false)} />}
+        />
+        <MirrorBrowser
+          search
+          embedded
+          selection={() => null}
+          name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
+          open={(ref) => {
+            serverSearch.set(false);
+            void openScoped(ref);
+          }}
+        />
+      </ModalDialog>
       <HostProvider value={appHost}>
+        <If when={shellSearch() !== null}>
+          <RecallSearch
+            fleet={fleet}
+            initialRootId={shellSearch()!}
+            origin={null}
+            open={(_, target) => openScoped(target.ref, target.anchor)}
+            close={() => shellSearch.set(null)}
+          />
+        </If>
         <RoomJoin
           roots={roots}
           activeRootId={rootId}
@@ -3773,11 +3816,7 @@ function App(
             const current = checkout();
             return current?.rootId === targetRootId ? current.path : undefined;
           }}
-          resolveHost={async (targetRootId) => {
-            if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
-            const scoped = await scopeRoot(targetRootId);
-            return createHost(scoped as unknown as typeof uiHost);
-          }}
+          resolveHost={resolveHost}
           open={(targetRootId, id) => openSessionOn(targetRootId, id, { kind: 'room' })}
         />
         <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>

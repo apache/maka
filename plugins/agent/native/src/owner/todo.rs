@@ -168,6 +168,7 @@ impl Todo {
             }
             let todo = replacement
                 .as_ref()
+                .filter(|_| !context.execution.is_automation())
                 .map(|document| -> Result<Replacement, ToolRejection> {
                     let access =
                         access
@@ -246,7 +247,17 @@ impl Todo {
                             .map_err(failed)?;
                         let session = &context.execution.session_id;
                         let document = match replacement {
-                            Some(document) => document,
+                            Some(document) => {
+                                if context.execution.is_automation() {
+                                    captured
+                                        .todo
+                                        .repository
+                                        .replace(session, expected, &document)
+                                        .await
+                                        .map_err(storage_error)?;
+                                }
+                                document
+                            }
                             None => {
                                 captured
                                     .todo
@@ -422,6 +433,9 @@ impl Owner {
         }
         self.tool_store(context)?;
         let execution = &context.execution;
+        if execution.is_automation() {
+            return Ok(());
+        }
         let view = self
             .durable
             .frontier(execution.run_id)
