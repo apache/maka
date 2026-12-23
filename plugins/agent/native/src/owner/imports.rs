@@ -48,6 +48,7 @@ impl From<maka_session_import::Error> for Failure {
         use maka_session_import::Error;
         tracing::warn!(stage = "session_import_source", error = ?error, "Source import read failed");
         match error {
+            Error::AttachmentChanged => Self::Changed,
             Error::Invalid(_)
             | Error::Decode { .. }
             | Error::Json(_)
@@ -84,6 +85,7 @@ pub(super) fn adapter_name(location: &ImportLocation) -> &'static str {
         ImportLocation::ClaudeCode { .. } => "claude-code",
         ImportLocation::OpenCode { .. } => "opencode",
         ImportLocation::Antigravity { .. } => "antigravity",
+        ImportLocation::DeepseekHarness { .. } => "deepseek-harness",
     }
 }
 fn namespace() -> Namespace {
@@ -175,7 +177,7 @@ impl Owner {
                 let reader = self.import_source(&source, scope).await?;
                 let page = reader
                     .adapter
-                    .catalog(
+                    .catalog_with_cache(
                         &reader,
                         catalog::Query {
                             text: query.text,
@@ -184,6 +186,7 @@ impl Owner {
                             limit: 16,
                             cursor: query.cursor,
                         },
+                        Some(self.import_summaries.clone()),
                     )
                     .await?;
                 reader.validate(self).await?;
@@ -217,6 +220,7 @@ impl Owner {
                     .collect();
                 return Ok(ImportsPage::Catalog {
                     source,
+                    archive_status_unknown: page.archive_status_unknown,
                     entries,
                     next: page.next,
                 });
@@ -264,6 +268,7 @@ impl Owner {
                         records: page.count,
                         bytes: transcript.fingerprint.bytes,
                         incomplete_tail: transcript.fingerprint.incomplete_tail,
+                        attachments_unavailable: page.attachments_unavailable,
                         items: page.items,
                         next,
                     },

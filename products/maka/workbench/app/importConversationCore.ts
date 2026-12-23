@@ -78,6 +78,11 @@ export const IMPORT_TOOLS: readonly ImportToolSpec[] = [
     label: 'Antigravity',
     defaultSegments: ['.gemini', 'antigravity'],
   },
+  {
+    kind: 'deepseek_harness',
+    label: 'DeepSeek Harness',
+    defaultSegments: ['.dsh'],
+  },
 ];
 
 export const IMPORT_DEFAULT_PROBES: readonly ImportDefaultProbe[] = [
@@ -144,6 +149,15 @@ export const IMPORT_DEFAULT_PROBES: readonly ImportDefaultProbe[] = [
     candidates: {
       windows: [['.gemini', 'antigravity']],
       posix: [['.gemini', 'antigravity']],
+    },
+  },
+  {
+    id: 'deepseek_harness',
+    kind: 'deepseek_harness',
+    label: 'DeepSeek Harness',
+    candidates: {
+      windows: [['.dsh']],
+      posix: [['.dsh']],
     },
   },
 ];

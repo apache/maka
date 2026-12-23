@@ -98,6 +98,12 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
         .unwrap();
     app.press("role:button[Clear folder filter]").unwrap();
     app.wait_for("text:Old archived chat").unwrap();
+    app.press("id:import-entry-sess_archived").unwrap();
+    app.wait_for("text:An attachment is missing or damaged. Restore it in the source folder and reopen this preview to import.").unwrap();
+    app.wait_for("text:copy:blocked").unwrap();
+    app.wait_for("text:Settings view ready.").unwrap();
+    app.press("id:import-entry-sess_active").unwrap();
+    app.wait_for("text:copy:ready").unwrap();
 
     // Deep-link targeting sets cwd + workspacePath; clearing the folder filter releases
     // manualWorkspacePath so selecting another conversation follows its own preview cwd.
@@ -123,6 +129,8 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
     app.wait_for("text:Conversation sources").unwrap();
     app.wait_for("text:Default folder: ~/.gemini/antigravity")
         .unwrap();
+    app.wait_for("text:DeepSeek Harness").unwrap();
+    app.wait_for("text:Default folder: ~/.dsh").unwrap();
     app.wait_for("text:OpenCode database").unwrap();
     app.press("role:button[Remove source Antigravity]").unwrap();
     app.wait_for_gone(

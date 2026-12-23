@@ -19,7 +19,7 @@
 
 use super::{Entry, Format};
 use crate::{
-    Error, jsonl,
+    Error, deepseek_harness, jsonl,
     transcript::{source_cwd, title},
 };
 use maka_capabilities::filesystem::FileInfo;
@@ -38,58 +38,75 @@ pub(super) fn read(
     info: FileInfo,
 ) -> Result<Option<Entry>, Error> {
     let budget = match format {
-        Format::Codex => 512 * 1024,
+        Format::Codex | Format::DeepseekHarness => 512 * 1024,
         Format::ClaudeCode | Format::Antigravity => 256 * 1024,
     };
-    let (raw, raw_complete) = window(reader, &path, 0, budget)?;
-    let (head, complete) = if format == Format::Codex && path.ends_with(".jsonl.zst") {
-        let Some(decompressed) = decompress_head(&raw, budget, raw_complete) else {
-            return Ok(None);
-        };
-        decompressed
-    } else {
-        (raw, raw_complete)
-    };
     let mut scan = Scan::default();
-    observe(&head, complete, format, &mut scan);
-    if format == Format::ClaudeCode {
-        if scan.cwd.is_none() {
-            scan.cwd = top_string(&head, "cwd");
+    if format == Format::DeepseekHarness {
+        let mut pending = Vec::new();
+        let result = jsonl::stream_chunks(
+            jsonl::Input::Catalog(reader, &path, info.length),
+            jsonl::Framing::Harness,
+            |chunk| scan.harness_chunk(&path, &mut pending, chunk),
+        );
+        match result {
+            Err(Error::Invalid(_) | Error::Unsupported(_)) => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(_) => {}
         }
-        if scan.id.is_none() {
-            scan.id = top_string(&head, "sessionId");
-        }
-        if info.length > head.len() as u64 {
-            let offset = (info.length.saturating_sub(budget as u64)).max(head.len() as u64);
-            let (tail, _) = window(reader, &path, offset, budget)?;
-            // Discard the first partial row unless the two windows touch at a newline.
-            let start = if offset == head.len() as u64 && head.last() == Some(&b'\n') {
-                0
-            } else {
-                tail.iter()
-                    .position(|byte| *byte == b'\n')
-                    .map_or(tail.len(), |at| at + 1)
+        scan.title = scan.harness.title.take();
+        scan.cwd = scan.harness.cwd.take().or(scan.cwd);
+        scan.has_user_input = scan.harness.has_user;
+    } else {
+        let (raw, raw_complete) = window(reader, &path, 0, budget)?;
+        let (head, complete) = if format == Format::Codex && path.ends_with(".jsonl.zst") {
+            let Some(decompressed) = decompress_head(&raw, budget, raw_complete) else {
+                return Ok(None);
             };
-            observe(&tail[start..], true, format, &mut scan);
+            decompressed
+        } else {
+            (raw, raw_complete)
+        };
+        observe(&head, complete, format, &mut scan);
+        if format == Format::ClaudeCode {
+            if scan.cwd.is_none() {
+                scan.cwd = top_string(&head, "cwd");
+            }
+            if scan.id.is_none() {
+                scan.id = top_string(&head, "sessionId");
+            }
+            if info.length > head.len() as u64 {
+                let offset = (info.length.saturating_sub(budget as u64)).max(head.len() as u64);
+                let (tail, _) = window(reader, &path, offset, budget)?;
+                // Discard the first partial row unless the two windows touch at a newline.
+                let start = if offset == head.len() as u64 && head.last() == Some(&b'\n') {
+                    0
+                } else {
+                    tail.iter()
+                        .position(|byte| *byte == b'\n')
+                        .map_or(tail.len(), |at| at + 1)
+                };
+                observe(&tail[start..], true, format, &mut scan);
+            }
         }
-    }
-    if format == Format::Antigravity {
-        if !scan.has_user_input && antigravity_has_user_input(&head, complete) {
-            scan.has_user_input = true;
-        }
-        if !scan.has_user_input && info.length > head.len() as u64 {
-            let offset = (info.length.saturating_sub(budget as u64)).max(head.len() as u64);
-            let (tail, _) = window(reader, &path, offset, budget)?;
-            let start = if offset == head.len() as u64 && head.last() == Some(&b'\n') {
-                0
-            } else {
-                tail.iter()
-                    .position(|byte| *byte == b'\n')
-                    .map_or(tail.len(), |at| at + 1)
-            };
-            observe(&tail[start..], true, format, &mut scan);
-            if !scan.has_user_input && antigravity_has_user_input(&tail[start..], true) {
+        if format == Format::Antigravity {
+            if !scan.has_user_input && antigravity_has_user_input(&head, complete) {
                 scan.has_user_input = true;
+            }
+            if !scan.has_user_input && info.length > head.len() as u64 {
+                let offset = (info.length.saturating_sub(budget as u64)).max(head.len() as u64);
+                let (tail, _) = window(reader, &path, offset, budget)?;
+                let start = if offset == head.len() as u64 && head.last() == Some(&b'\n') {
+                    0
+                } else {
+                    tail.iter()
+                        .position(|byte| *byte == b'\n')
+                        .map_or(tail.len(), |at| at + 1)
+                };
+                observe(&tail[start..], true, format, &mut scan);
+                if !scan.has_user_input && antigravity_has_user_input(&tail[start..], true) {
+                    scan.has_user_input = true;
+                }
             }
         }
     }
@@ -98,6 +115,12 @@ pub(super) fn read(
     }
     let filename = path.rsplit('/').next().unwrap_or(&path);
     let id = match format {
+        Format::DeepseekHarness => {
+            let Some(id) = scan.id.filter(|_| scan.has_user_input) else {
+                return Ok(None);
+            };
+            id
+        }
         Format::Codex => {
             let stem = filename
                 .strip_suffix(".jsonl.zst")
@@ -205,6 +228,8 @@ fn antigravity_conversation_id(path: &str) -> Option<&str> {
 
 #[derive(Default)]
 struct Scan {
+    harness: deepseek_harness::Summary,
+    generation: Option<u64>,
     id: Option<String>,
     cwd: Option<String>,
     title: Option<String>,
@@ -215,6 +240,41 @@ struct Scan {
     records: usize,
 }
 impl Scan {
+    fn harness_chunk(
+        &mut self,
+        path: &str,
+        pending: &mut Vec<u8>,
+        chunk: &[u8],
+    ) -> Result<(), Error> {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            if !part.ends_with(b"\n") {
+                pending.extend_from_slice(part);
+                continue;
+            }
+            if pending.is_empty() {
+                observe(part, true, Format::DeepseekHarness, self);
+            } else {
+                pending.extend_from_slice(part);
+                observe(pending, true, Format::DeepseekHarness, self);
+                pending.clear();
+            }
+            if self.sidechain
+                || (self.records != 0 && self.generation.is_none())
+                || (self.records == 1
+                    && self
+                        .id
+                        .as_deref()
+                        .and_then(|id| deepseek_harness::log_version(path, id))
+                        != self.generation)
+            {
+                return Err(Error::Unsupported(
+                    "not a supported top-level DeepSeek Harness session".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn title(&mut self, priority: u8, text: Option<String>) {
         if priority >= self.title_priority
             && let Some(text) =
@@ -235,6 +295,28 @@ fn observe(bytes: &[u8], last_complete: bool, format: Format, scan: &mut Scan) {
         };
         scan.records += 1;
         match format {
+            Format::DeepseekHarness => match head.kind {
+                Kind::DeepseekSession => {
+                    let Ok(header) = serde_json::from_slice::<deepseek_harness::Header>(row) else {
+                        scan.sidechain = true;
+                        continue;
+                    };
+                    scan.sidechain |= scan.records != 1 || header.is_subagent();
+                    scan.id = Some(header.id);
+                    scan.cwd = header.cwd;
+                    scan.generation = Some(header.version);
+                }
+                Kind::DeepseekMeta | Kind::DeepseekUser
+                    if head.kind == Kind::DeepseekMeta || !scan.harness.has_user =>
+                {
+                    if let Ok(event) = serde_json::from_slice::<serde_json::Value>(row)
+                        && let Some(version) = scan.generation
+                    {
+                        scan.harness.observe(&event, version);
+                    }
+                }
+                _ => {}
+            },
             Format::Codex => {
                 let Some(payload) = head.payload else {
                     continue;
@@ -327,6 +409,12 @@ fn observe(bytes: &[u8], last_complete: bool, format: Format, scan: &mut Scan) {
 }
 #[derive(Deserialize, PartialEq, Eq)]
 enum Kind {
+    #[serde(rename = "session")]
+    DeepseekSession,
+    #[serde(rename = "user/message", alias = "steering/message")]
+    DeepseekUser,
+    #[serde(rename = "session/title", alias = "workspace-root/change")]
+    DeepseekMeta,
     #[serde(rename = "session_meta")]
     Meta,
     #[serde(rename = "event_msg")]
@@ -622,4 +710,27 @@ fn antigravity_has_user_input(bytes: &[u8], last_complete: bool) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_stops_at_an_excluded_header_even_when_split_between_chunks() {
+        for (version, depth, keep) in [(4, 0, true), (4, 1, false), (5, 0, false)] {
+            let header = serde_json::json!({"type":"session","id":"test","version":version,"delegationDepth":depth}).to_string();
+            let path = format!("sessions/project/test/session.v{version}.jsonl.zstd");
+            let mut scan = Scan::default();
+            let mut pending = Vec::new();
+            scan.harness_chunk(&path, &mut pending, header.as_bytes())
+                .unwrap();
+            let result = scan.harness_chunk(&path, &mut pending, b"\n");
+            if keep {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::Unsupported(_))));
+            }
+        }
+    }
 }

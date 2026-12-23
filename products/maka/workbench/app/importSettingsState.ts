@@ -164,6 +164,10 @@ export function createImportSettings(
   const importing = signal(false);
   const openingSession = signal(false);
   const actionBusy = () => importing() || openingSession();
+  const canImportCopy = () =>
+    !actionBusy() &&
+    !loadingPreview() &&
+    Boolean(preview() && !preview()?.attachmentsUnavailable && targetWorkspacePath());
   const changedNotice = signal(false);
   const actionError = signal('');
 
@@ -598,6 +602,11 @@ export function createImportSettings(
             },
           });
           if (page.kind === 'catalog') {
+            if (reset && page.archiveStatusUnknown && !firstError) {
+              firstError = tr(
+                'DeepSeek Harness archive status is unknown. Select the .dsh folder with a valid workspace.json or enable Include archived to browse all conversations.',
+              );
+            }
             nextCursors.set(source.id, page.next);
             for (const entry of page.entries) {
               fetched.push({
@@ -977,7 +986,7 @@ export function createImportSettings(
     const currentPreview = preview();
     const item = selectedItem();
     const workspacePath = targetWorkspacePath();
-    if (!currentPreview || !item || !workspacePath || actionBusy()) return;
+    if (!currentPreview || !item || !workspacePath || !canImportCopy()) return;
 
     const myLoadGen = loadGeneration;
     const title =
@@ -1324,6 +1333,7 @@ export function createImportSettings(
     importing,
     openingSession,
     actionBusy,
+    canImportCopy,
     changedNotice,
     actionError,
     pickerOverlay,

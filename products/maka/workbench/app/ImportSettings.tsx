@@ -1021,7 +1021,15 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     )}
                   />
                 </If>
-                <If when={owner.changedNotice()}>
+                <If when={currentPreview()!.attachmentsUnavailable}>
+                  <InlineCallout
+                    tone="warning"
+                    message={tr(
+                      'An attachment is missing or damaged. Restore it in the source folder and reopen this preview to import.',
+                    )}
+                  />
+                </If>
+                <If when={owner.changedNotice() && !currentPreview()!.attachmentsUnavailable}>
                   <InlineCallout
                     tone="warning"
                     message={tr(
@@ -1152,12 +1160,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       <ActionButton
                         label={owner.importing() ? tr('Importing…') : tr('Import & Open')}
                         tone="primary"
-                        disabled={
-                          owner.actionBusy() ||
-                          owner.loadingPreview() ||
-                          !currentPreview() ||
-                          !owner.targetWorkspacePath()
-                        }
+                        disabled={!owner.canImportCopy()}
                         onPress={() => void owner.runImportCopy()}
                         style={{ height: 32, paddingHorizontal: 14 }}
                       />
@@ -1166,12 +1169,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                     <ActionButton
                       label={owner.importing() ? tr('Importing…') : tr('Import new copy')}
                       tone="quiet"
-                      disabled={
-                        owner.actionBusy() ||
-                        owner.loadingPreview() ||
-                        !currentPreview() ||
-                        !owner.targetWorkspacePath()
-                      }
+                      disabled={!owner.canImportCopy()}
                       onPress={() => void owner.runImportCopy()}
                       style={{ height: 32, paddingHorizontal: 10 }}
                     />
@@ -1427,7 +1425,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       }}
                     >
                       {tr(
-                        'Choose a Claude Code, Codex, OpenCode, or Antigravity folder to browse and import conversations.',
+                        'Choose a Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity folder to browse and import conversations.',
                       )}
                     </Text>
                     {renderAddToolButtons()}

@@ -164,6 +164,7 @@ function Fixture() {
               records: 2,
               bytes: 512,
               incompleteTail: false,
+              attachmentsUnavailable: id === 'sess_archived',
               items: [
                 { index: 0, kind: 'user', text: 'Check import settings', truncated: false },
                 { index: 1, kind: 'assistant', text: 'Settings view ready.', truncated: false },
@@ -284,6 +285,7 @@ function Fixture() {
             <Text>{'opened:' + openedSession()}</Text>
             <Text>{'closed:' + closedCount()}</Text>
             <Text>{copyOpSummary()}</Text>
+            <Text>{owner.canImportCopy() ? 'copy:ready' : 'copy:blocked'}</Text>
             <Text>{'ws:' + (owner.targetWorkspacePath() ?? 'none')}</Text>
             <If when={owner.headerAction()}>
               <SettingsButton

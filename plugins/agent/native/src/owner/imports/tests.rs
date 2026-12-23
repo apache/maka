@@ -80,6 +80,7 @@ fn returned(reply: &maka_plugin_core::operation::OperationReply) -> Value {
 struct ImportFixture {
     services: NativeServices,
     host: Arc<Host>,
+    state: AgentStore,
     data: maka_event_log::root_store::DataWriter,
     source_root: PathBuf,
     workspace_dir: PathBuf,
@@ -127,7 +128,7 @@ impl ImportFixture {
             Arc::new(maka_providers::catalog::Catalog::new(
                 maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
             )),
-            state,
+            state.clone(),
             std::env::current_exe().expect("current exe"),
         )
         .expect("provide agent");
@@ -264,6 +265,7 @@ impl ImportFixture {
         Self {
             services,
             host,
+            state,
             data,
             source_root,
             workspace_dir,
@@ -824,5 +826,209 @@ async fn antigravity_source_catalog_preview_and_copy_imports_media_end_to_end() 
         session_id
     );
 
+    fixture.shutdown().await;
+}
+
+struct AdoptedImport(String);
+impl maka_event_log::connection::Query for AdoptedImport {
+    type Output = (
+        maka_agent_facts::durable::RunOwner,
+        maka_agent_state::session_history::snapshot::ImportedCaptureRequest,
+    );
+    fn execute(self, c: &rusqlite::Connection) -> Result<Self::Output, maka_event_log::StoreError> {
+        let (owner,request):(String,String) = c.query_row(
+            "SELECT s.owner, s.request_json FROM agent_history_snapshots s JOIN agent_history_snapshot_adoptions a ON a.snapshot=s.snapshot WHERE s.session=?1",
+            [self.0], |row| Ok((row.get(0)?,row.get(1)?)))?;
+        Ok((
+            serde_json::from_str(&owner)?,
+            serde_json::from_str(&request)?,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn deepseek_harness_previews_and_copies_the_visible_conversation() {
+    let fixture = ImportFixture::open().await;
+    let root = fixture.source_root.join(".dsh");
+    let session = root.join("sessions/project/example");
+    std::fs::create_dir_all(&session).unwrap();
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let files = root.join("attachments/v1/file-objects/ba");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join(digest), b"abc").unwrap();
+    let mut content = vec![json!({"type":"text","text":"Read file"})];
+    content.extend((1..=32).map(|i| {
+        json!({"type":"file","attachment":{
+            "attachmentId":format!("sha256:{digest}"),"name":format!("input{i}.txt"),"bytes":3
+        }})
+    }));
+    let log = [
+        json!({"type": "session", "version": 4, "id": "example", "cwd": "/repo", "delegationDepth": 0}),
+        json!({"type": "turn/start", "data": {"turn": 1}}),
+        json!({"type": "user/message", "data": {
+            "source": {"kind": "skill-catalog"},
+            "content": [{"type": "text", "text": "hidden"}]
+        }}),
+        json!({"type": "user/message", "data": {
+            "source": {"kind": "user"},
+            "content": content
+        }}),
+        json!({"type": "assistant/message", "data": {"message": {
+            "content": [
+                {"type":"text","text":"Checking"},
+                {"type": "tool-call", "name": "Read", "id": "c", "arguments": "{}"},
+                {"type": "tool-call", "name": "List", "id": "d", "arguments": "{}"}
+            ]
+        }}}),
+        json!({"type": "tool/result", "data": {"message": {
+            "toolCallId": "c", "content": [{"type": "text", "text": "abc"}]
+        }}}),
+        json!({"type":"tool/result","data":{"message":{"toolCallId":"d","content":[{"type":"text","text":"files"}]}}}),
+        json!({"type":"tool/result","surfaceOp":{"op":"replace","startSeq":4,"endSeq":4},"data":{"message":{"toolCallId":"c","content":[{"type":"text","text":"pruned"}]}}}),
+        json!({"type": "assistant/message", "data": {"message": {
+            "content": [{"type": "text", "text": "Done."}]
+        }}}),
+        json!({"type":"turn/end","data":{"turn":1}}),
+        json!({"type":"turn/start","data":{"turn":2}}),
+        json!({"type":"user/message","data":{"source":{"kind":"user"},"content":[{"type":"text","text":"Check again"}]}}),
+        json!({"type":"assistant/message","data":{"message":{"content":[{"type":"tool-call","name":"Read","id":"c","arguments":"{}"}]}}}),
+        json!({"type":"tool/call","data":{"callId":"c"}}),
+    ]
+    .into_iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+    std::fs::write(session.join("session.v4.jsonl"), log).unwrap();
+    let saved = fixture
+        .mutate(
+            "import",
+            json!({
+                "kind": "save_source", "revision": 0, "id": null, "name": "DeepSeek Harness",
+                "location": {"kind": "deepseek_harness", "path": root.to_string_lossy()}
+            }),
+        )
+        .await;
+    assert_eq!(saved["kind"], "sources");
+    let revision = saved["revision"].as_u64().unwrap();
+    let id = saved["sources"][0]["id"].as_str().unwrap();
+    let source = json!({"id": id, "revision": revision});
+    let query = json!({
+        "kind": "catalog", "source": source,
+        "query": {"text": "", "cwd": null, "includeArchived": false, "cursor": null}
+    });
+    let catalog = fixture.query(query.clone()).await;
+    let entry = entry_by_id(&catalog, "example");
+    assert_eq!(entry["title"], "Read file");
+    let storage = root.join("storages");
+    std::fs::create_dir_all(&storage).unwrap();
+    let registry = storage.join("workspace.json");
+    std::fs::write(&registry, b"{").unwrap();
+    let unknown = fixture.query(query.clone()).await;
+    assert_eq!(unknown["archiveStatusUnknown"], true);
+    assert_eq!(unknown["entries"], json!([]));
+    let mut include_all = query.clone();
+    include_all["query"]["includeArchived"] = json!(true);
+    assert_eq!(
+        entry_by_id(&fixture.query(include_all).await, "example")["title"],
+        "Read file"
+    );
+    std::fs::write(registry, br#"{"global":{"archivedSessionIds":[]}}"#).unwrap();
+    let path = entry["path"].as_str().unwrap();
+    let request = json!({
+        "kind": "preview", "source": source, "entry": {"sessionId": "example", "path": path},
+        "digest": null, "after": 0
+    });
+    let preview = fixture.query(request.clone()).await;
+    assert_ne!(preview["preview"]["attachmentsUnavailable"], true);
+    let items = preview["preview"]["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|v| v["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "user",
+            "assistant",
+            "tool_call",
+            "tool_call",
+            "tool_result",
+            "tool_result",
+            "assistant",
+            "user"
+        ]
+    );
+    assert!(
+        items[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("input32.txt; application/octet-stream")
+    );
+    assert_eq!(items[6]["text"], "Done.");
+    let mut next = request.clone();
+    next["after"] = preview["preview"]["next"].clone();
+    next["digest"] = preview["preview"]["selection"]["digest"].clone();
+    let tail = fixture.query(next).await;
+    let tail_items = &tail["preview"]["items"];
+    assert_eq!(tail_items[0]["kind"], "tool_call");
+    assert_eq!(tail_items[1]["kind"], "tool_result");
+    assert!(
+        tail_items[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_OUTCOME_UNKNOWN")
+    );
+    let copy = json!({
+        "kind":"copy","selection":preview["preview"]["selection"],
+        "path":fixture.workspace_dir.to_string_lossy(),"title":"Changed DSH"
+    });
+    std::fs::write(files.join(digest), b"xyz").unwrap();
+    assert_eq!(
+        fixture.mutate("import", copy.clone()).await["kind"],
+        "changed"
+    );
+    let corrupt = fixture.query(request.clone()).await;
+    assert_eq!(corrupt["preview"]["attachmentsUnavailable"], true);
+    assert_eq!(corrupt["preview"]["items"], preview["preview"]["items"]);
+    std::fs::remove_file(files.join(digest)).unwrap();
+    assert_eq!(fixture.mutate("import", copy).await["kind"], "changed");
+    let missing = fixture.query(request.clone()).await;
+    assert_eq!(missing["preview"]["attachmentsUnavailable"], true);
+    assert_eq!(missing["preview"]["items"], preview["preview"]["items"]);
+    assert!(
+        entry_by_id(&fixture.query(query.clone()).await, "example")["importedSessionId"].is_null()
+    );
+    std::fs::write(files.join(digest), b"abc").unwrap();
+    assert_eq!(fixture.query(request).await, preview);
+    let (copied, _) = fixture
+        .copy_entry(id, revision, "example", path, "Imported DSH")
+        .await;
+    assert_eq!(
+        entry_by_id(&fixture.query(query).await, "example")["importedSessionId"],
+        copied
+    );
+    let (owner, request) = fixture
+        .data
+        .query(AdoptedImport(copied.clone()))
+        .await
+        .unwrap();
+    let (_, snapshot) = fixture
+        .state
+        .session_history(owner, copied)
+        .captured_imported(request.id, CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let model = snapshot.model_messages(None, 20).await.unwrap();
+    assert_eq!(model.items.len(), 8);
+    assert_eq!(model.items[0].1.media.len(), 32);
+    assert_eq!(model.items[1].1.parts.len(), 3);
+    assert_eq!(
+        model.items.iter().map(|(_, m)| m.role).collect::<Vec<_>>(),
+        {
+            use maka_agent_facts::history_snapshot::HistoricalRole::*;
+            [
+                User, Assistant, Tool, Tool, Assistant, User, Assistant, Tool,
+            ]
+        }
+    );
     fixture.shutdown().await;
 }

@@ -346,6 +346,7 @@ pub(crate) struct Owner {
     role_write_lock: tokio::sync::Mutex<()>,
     legacy_presets_migrated: tokio::sync::OnceCell<()>,
     pub import_roots: Vec<workspace::Root>,
+    import_summaries: Arc<maka_session_import::catalog::SummaryCache>,
     pub(crate) managed_worktrees: std::path::PathBuf,
     /// The user's home directory, which a leading `~` in a caller's path
     /// stands for.
@@ -865,6 +866,7 @@ impl Owner {
             prefix,
             data_source,
             import_roots,
+            import_summaries: Default::default(),
             managed_worktrees,
             home,
             revision,

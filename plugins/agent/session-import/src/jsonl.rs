@@ -18,7 +18,10 @@
  */
 
 use crate::{Error, Fingerprint};
-use maka_capabilities::filesystem::{PinnedReader, ReadError, ReadRange};
+use maka_capabilities::filesystem::{
+    PinnedReader, ReadError, ReadRange, ReadViewInput, Reader, Symlinks,
+    entries::{FilePage, ReadFile},
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -47,8 +50,55 @@ impl Line<'_> {
     }
 }
 
-struct PinnedDigestReader<'a, 'b> {
-    reader: &'a mut PinnedReader<'b>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Framing {
+    Plain,
+    AutoZstd,
+    Harness,
+}
+
+pub(crate) enum Input<'a, 'b> {
+    Pinned(&'a mut PinnedReader<'b>),
+    Catalog(&'a Reader<'b>, &'a str, u64),
+}
+impl Input<'_, '_> {
+    fn read(&mut self, range: ReadRange) -> Result<FilePage, ReadError> {
+        match self {
+            Self::Pinned(reader) => reader.read(range),
+            Self::Catalog(reader, path, length) => {
+                let limit = length.saturating_sub(range.offset).min(range.limit as u64) as usize;
+                if limit == 0 {
+                    return Ok(FilePage {
+                        bytes: Vec::new(),
+                        next_offset: None,
+                    });
+                }
+                let mut page = reader.read(ReadViewInput {
+                    file: ReadFile {
+                        path: (*path).into(),
+                        offset: range.offset,
+                        limit,
+                    },
+                    symlinks: Symlinks::Reject,
+                })?;
+                if page.bytes.len() != limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "source changed while listing",
+                    )
+                    .into());
+                }
+                if page.next_offset == Some(*length) {
+                    page.next_offset = None;
+                }
+                Ok(page)
+            }
+        }
+    }
+}
+
+struct DigestReader<'a, 'b> {
+    reader: Input<'a, 'b>,
     offset: u64,
     eof: bool,
     compressed_bytes: u64,
@@ -58,8 +108,8 @@ struct PinnedDigestReader<'a, 'b> {
     error: Option<ReadError>,
 }
 
-impl<'a, 'b> PinnedDigestReader<'a, 'b> {
-    fn new(reader: &'a mut PinnedReader<'b>, first: Vec<u8>, next_offset: Option<u64>) -> Self {
+impl<'a, 'b> DigestReader<'a, 'b> {
+    fn new(reader: Input<'a, 'b>, first: Vec<u8>, next_offset: Option<u64>) -> Self {
         let mut digest = Sha256::new();
         digest.update(&first);
         let compressed_bytes = first.len() as u64;
@@ -76,7 +126,10 @@ impl<'a, 'b> PinnedDigestReader<'a, 'b> {
     }
 
     fn check(&self) -> Result<(), ReadError> {
-        self.reader.check()
+        match &self.reader {
+            Input::Pinned(reader) => reader.check(),
+            Input::Catalog(..) => Ok(()),
+        }
     }
 
     fn compressed_bytes(&self) -> u64 {
@@ -105,7 +158,7 @@ impl<'a, 'b> PinnedDigestReader<'a, 'b> {
     }
 }
 
-impl Read for PinnedDigestReader<'_, '_> {
+impl Read for DigestReader<'_, '_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let available = self.fill_buf()?;
         let n = available.len().min(out.len());
@@ -115,7 +168,7 @@ impl Read for PinnedDigestReader<'_, '_> {
     }
 }
 
-impl BufRead for PinnedDigestReader<'_, '_> {
+impl BufRead for DigestReader<'_, '_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while self.pos >= self.buf.len() {
             if self.eof {
@@ -154,21 +207,18 @@ impl BufRead for PinnedDigestReader<'_, '_> {
     }
 }
 
-/// Streams chunks from `reader` while hashing the exact on-disk bytes into a
-/// SHA-256 digest. When `allow_zstd` is true and the stream begins with a
-/// Zstandard frame header, chunks are streamed through a bounded zstd decoder.
 pub(crate) fn stream_chunks(
-    reader: &mut PinnedReader<'_>,
-    allow_zstd: bool,
+    mut reader: Input<'_, '_>,
+    framing: Framing,
     mut on_chunk: impl FnMut(&[u8]) -> Result<(), Error>,
-) -> Result<Sha256, Error> {
+) -> Result<(Sha256, bool), Error> {
     let first = reader.read(ReadRange {
         offset: 0,
         limit: 64 * 1024,
     })?;
-    if allow_zstd && first.bytes.starts_with(&ZSTD_MAGIC) {
-        let mut pinned = PinnedDigestReader::new(reader, first.bytes, first.next_offset);
-        let decode_result = (|| -> Result<(), Error> {
+    if framing != Framing::Plain && first.bytes.starts_with(&ZSTD_MAGIC) {
+        let mut pinned = DigestReader::new(reader, first.bytes, first.next_offset);
+        let decode_result = (|| -> Result<bool, Error> {
             let mut decoder = zstd::stream::read::Decoder::with_buffer(&mut pinned)
                 .map_err(|_| Error::Invalid("corrupt compressed JSONL stream"))?;
             decoder
@@ -176,6 +226,7 @@ pub(crate) fn stream_chunks(
                 .map_err(|_| Error::Invalid("corrupt compressed JSONL stream"))?;
             let mut buf = vec![0u8; 64 * 1024];
             let mut decompressed = 0u64;
+            let mut at_record_boundary = true;
             loop {
                 decoder.get_ref().check()?;
                 match decoder.read(&mut buf) {
@@ -194,22 +245,34 @@ pub(crate) fn stream_chunks(
                                 "compressed JSONL stream exceeds size limit",
                             ));
                         }
+                        at_record_boundary = buf[n - 1] == b'\n';
                         on_chunk(&buf[..n])?;
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if framing == Framing::Harness
+                            && error.kind() == io::ErrorKind::UnexpectedEof =>
+                    {
+                        return Ok(true);
+                    }
                     Err(_) => {
                         return Err(Error::Invalid("corrupt compressed JSONL stream"));
                     }
                 }
             }
-            Ok(())
+            if framing == Framing::Harness && !at_record_boundary {
+                return Err(Error::Invalid(
+                    "complete DeepSeek Harness Zstd stream ends within a record",
+                ));
+            }
+            Ok(false)
         })();
         if let Some(read_error) = pinned.error.take() {
             return Err(read_error.into());
         }
-        decode_result?;
+        let torn = decode_result?;
         pinned.drain_remaining()?;
-        return Ok(pinned.digest);
+        return Ok((pinned.digest, torn));
     }
 
     let mut digest = Sha256::new();
@@ -227,7 +290,7 @@ pub(crate) fn stream_chunks(
             None => break,
         }
     }
-    Ok(digest)
+    Ok((digest, false))
 }
 
 /// All formats get strict interior parsing, chunked reads and a source digest.
@@ -237,7 +300,7 @@ pub(crate) fn scan(
     length: u64,
     accept: impl FnMut(Line<'_>) -> Result<(), Error>,
 ) -> Result<Fingerprint, Error> {
-    scan_with_options(reader, length, false, accept)
+    scan_with_options(reader, length, Framing::Plain, accept)
 }
 
 pub(crate) fn scan_zstd(
@@ -245,18 +308,18 @@ pub(crate) fn scan_zstd(
     length: u64,
     accept: impl FnMut(Line<'_>) -> Result<(), Error>,
 ) -> Result<Fingerprint, Error> {
-    scan_with_options(reader, length, true, accept)
+    scan_with_options(reader, length, Framing::AutoZstd, accept)
 }
 
 fn scan_with_options(
     reader: &mut PinnedReader<'_>,
     length: u64,
-    allow_zstd: bool,
+    framing: Framing,
     mut accept: impl FnMut(Line<'_>) -> Result<(), Error>,
 ) -> Result<Fingerprint, Error> {
     let mut pending = Vec::new();
     let mut number = 0;
-    let digest = stream_chunks(reader, allow_zstd, |bytes| {
+    let (digest, _) = stream_chunks(Input::Pinned(reader), framing, |bytes| {
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
             pending.extend_from_slice(segment);
             if segment.last() == Some(&b'\n') {

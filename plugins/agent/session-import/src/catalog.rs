@@ -27,6 +27,7 @@ use crate::{Error, transcript::source_cwd};
 pub(crate) use claude_desktop::apply_metadata as apply_claude_desktop_metadata;
 pub use codex::list as codex;
 pub use database::opencode;
+use maka_capabilities::filesystem::FileRevision;
 use maka_capabilities::filesystem::OpenFile;
 use maka_capabilities::filesystem::ReadDirectory;
 use maka_capabilities::filesystem::ReadError;
@@ -35,7 +36,13 @@ use maka_capabilities::filesystem::Symlinks;
 use maka_capabilities::filesystem::entries::Kind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{cmp::Ordering, collections::BTreeMap, io};
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 const PAGE_BYTES: usize = 48 * 1024;
 
@@ -46,6 +53,7 @@ pub enum Format {
     Codex,
     ClaudeCode,
     Antigravity,
+    DeepseekHarness,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -81,6 +89,8 @@ pub struct Entry {
 pub struct Page {
     pub entries: Vec<Entry>,
     pub next: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_status_unknown: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +133,71 @@ fn prepare(mut query: Query) -> Result<Query, Error> {
     Ok(query)
 }
 
+#[derive(Default)]
+pub struct SummaryCache {
+    entries: Mutex<BTreeMap<(u64, PathBuf), CachedSummary>>,
+}
+
+struct CachedSummary {
+    revision: FileRevision,
+    length: u64,
+    entry: Option<Entry>,
+}
+
+impl SummaryCache {
+    fn harness_entry(
+        &self,
+        root: &std::path::Path,
+        reader: &Reader<'_>,
+        path: String,
+        info: maka_capabilities::filesystem::FileInfo,
+        revision: FileRevision,
+    ) -> Result<Option<Entry>, Error> {
+        let Some(mtime) = info.modified_at else {
+            return summary::read(reader, Format::DeepseekHarness, path, false, info);
+        };
+        let key = (mtime, root.join(&path));
+        let length = info.length;
+        if let Some(cached) = self.entries.lock().unwrap().get(&key)
+            && cached.revision == revision
+            && cached.length == length
+            && cached.entry.as_ref().is_none_or(|entry| entry.path == path)
+        {
+            return Ok(cached.entry.clone());
+        }
+        let result = summary::read(reader, Format::DeepseekHarness, path, false, info)?;
+        if result
+            .as_ref()
+            .and_then(|entry| entry.cwd.as_ref())
+            .is_none_or(|path| path.len() <= 4096)
+        {
+            let mut entries = self.entries.lock().unwrap();
+            entries.insert(
+                key,
+                CachedSummary {
+                    revision,
+                    length,
+                    entry: result.clone(),
+                },
+            );
+            if entries.len() > 512 {
+                entries.pop_first();
+            }
+        }
+        Ok(result)
+    }
+}
+
 pub async fn list(view: &ReadDirectory, format: Format, query: Query) -> Result<Page, Error> {
+    list_with_cache(view, format, query, None).await
+}
+
+pub(crate) async fn list_with_cache(
+    view: &ReadDirectory,
+    format: Format,
+    query: Query,
+    cache: Option<Arc<SummaryCache>>,
+) -> Result<Page, Error> {
     let query = prepare(query)?;
     let hash = query_hash(view, format, &query)?;
     let after = query
@@ -138,7 +212,14 @@ pub async fn list(view: &ReadDirectory, format: Format, query: Query) -> Result<
             Ok(cursor.key)
         })
         .transpose()?;
-    view.with_reader(move |reader| scan(reader, format, query, hash, after))
+    let base = match format {
+        Format::DeepseekHarness if view.location().ends_with("sessions") => "",
+        Format::Codex | Format::DeepseekHarness => "sessions",
+        Format::ClaudeCode => "projects",
+        Format::Antigravity => "brain",
+    };
+    let cache = cache.map(|cache| (cache, view.location()));
+    view.with_reader(move |reader| scan(reader, format, base, query, hash, after, cache))
         .await?
 }
 
@@ -157,19 +238,36 @@ fn query_hash(view: &ReadDirectory, format: Format, query: &Query) -> Result<Str
 fn scan(
     reader: Reader<'_>,
     format: Format,
+    base: &str,
     query: Query,
     hash: String,
     after: Option<Key>,
+    cache: Option<(Arc<SummaryCache>, PathBuf)>,
 ) -> Result<Page, Error> {
     let mut candidates = BTreeMap::new();
+    let mut archive_status_unknown = false;
     if format == Format::Antigravity {
-        scan_antigravity(&reader, &query, after.as_ref(), &mut candidates)?;
+        scan_antigravity(&reader, base, &query, after.as_ref(), &mut candidates)?;
     } else {
-        let mut roots = match format {
-            Format::Codex => vec![("sessions".to_owned(), false)],
-            Format::ClaudeCode => vec![("projects".to_owned(), false)],
-            Format::Antigravity => unreachable!(),
+        let archived_ids = if format == Format::DeepseekHarness {
+            let ids = if base.is_empty() {
+                None
+            } else {
+                crate::deepseek_harness::archived_ids(&reader)?
+            };
+            archive_status_unknown = ids.is_none();
+            if archive_status_unknown && !query.include_archived {
+                return Ok(Page {
+                    entries: Vec::new(),
+                    next: None,
+                    archive_status_unknown,
+                });
+            }
+            ids.unwrap_or_default()
+        } else {
+            Default::default()
         };
+        let mut roots = vec![(base.to_owned(), false)];
         if format == Format::Codex && query.include_archived {
             roots.push(("archived_sessions".into(), true));
         }
@@ -178,67 +276,98 @@ fn scan(
             let mut directories = vec![(root, 0)];
             while let Some((directory, depth)) = directories.pop() {
                 let result = reader.visit_directory(&directory, Symlinks::Reject, |item| {
-                    let path = format!("{directory}/{}", item.name);
-                    match item.kind {
+                    let path = if directory.is_empty() {
+                        item.name.clone()
+                    } else {
+                        format!("{directory}/{}", item.name)
+                    };
+                    let selected = match item.kind {
                         Kind::Directory
-                            if format == Format::ClaudeCode && depth == 0
+                            if matches!(format, Format::ClaudeCode | Format::DeepseekHarness)
+                                && depth == 0
                                 || format == Format::Codex =>
                         {
-                            directories.push((path, depth + 1))
+                            directories.push((path, depth + 1));
+                            None
+                        }
+                        Kind::Directory if format == Format::DeepseekHarness && depth == 1 => {
+                            crate::deepseek_harness::latest(&reader, &path)?
                         }
                         Kind::File
-                            if item.name.ends_with(".jsonl")
-                                || (format == Format::Codex
-                                    && item.name.ends_with(".jsonl.zst")) =>
+                            if format != Format::DeepseekHarness
+                                && (item.name.ends_with(".jsonl")
+                                    || (format == Format::Codex
+                                        && item.name.ends_with(".jsonl.zst"))) =>
                         {
-                            let info = match reader.file_info(OpenFile {
-                                path: path.clone(),
-                                symlinks: Symlinks::Reject,
-                            }) {
-                                Ok(info) => info,
-                                Err(maka_capabilities::filesystem::ReadError::Io(error))
-                                    if matches!(
-                                        error.kind(),
-                                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                                    ) =>
-                                {
-                                    return Ok(());
-                                }
-                                Err(error) => return Err(error.into()),
-                            };
-                            let key = Key {
-                                mtime: info.modified_at.unwrap_or(0),
-                                path: path.clone(),
-                            };
-                            if after.as_ref().is_some_and(|after| &key <= after)
-                                || (candidates.len() > query.limit
-                                    && candidates
-                                        .last_key_value()
-                                        .is_some_and(|(last, _)| &key >= last))
+                            Some(path)
+                        }
+                        _ => None,
+                    };
+                    if let Some(path) = selected {
+                        let input = OpenFile {
+                            path: path.clone(),
+                            symlinks: Symlinks::Reject,
+                        };
+                        let metadata = if format == Format::DeepseekHarness && cache.is_some() {
+                            reader.file_info_with_revision(input)
+                        } else {
+                            reader.file_info(input).map(|info| (info, None))
+                        };
+                        let (info, revision) = match metadata {
+                            Ok(pair) => pair,
+                            Err(maka_capabilities::filesystem::ReadError::Io(error))
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                                ) =>
                             {
                                 return Ok(());
                             }
-                            let entry = match summary::read(&reader, format, path, archived, info) {
-                                Ok(Some(entry)) => entry,
-                                Ok(None) => return Ok(()),
-                                Err(Error::Read(ReadError::Io(error)))
-                                    if matches!(
-                                        error.kind(),
-                                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                                    ) =>
-                                {
-                                    return Ok(());
-                                }
-                                Err(error) => return Err(error),
-                            };
-                            if matches_query(&entry, &query) {
-                                candidates.insert(key, entry);
-                                if candidates.len() > query.limit + 1 {
-                                    candidates.pop_last();
-                                }
+                            Err(error) => return Err(error.into()),
+                        };
+                        let key = Key {
+                            mtime: info.modified_at.unwrap_or(0),
+                            path: path.clone(),
+                        };
+                        if after.as_ref().is_some_and(|after| &key <= after)
+                            || (candidates.len() > query.limit
+                                && candidates
+                                    .last_key_value()
+                                    .is_some_and(|(last, _)| &key >= last))
+                        {
+                            return Ok(());
+                        }
+                        let summary = match (&cache, revision) {
+                            (Some((cache, root)), Some(revision)) => {
+                                cache.harness_entry(root, &reader, path, info, revision)
+                            }
+                            _ => summary::read(&reader, format, path, archived, info),
+                        };
+                        let mut entry = match summary {
+                            Ok(Some(entry)) => entry,
+                            Ok(None) => return Ok(()),
+                            Err(Error::Read(ReadError::Io(error)))
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                                ) =>
+                            {
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        if archived_ids.contains(&entry.id) {
+                            if !query.include_archived {
+                                return Ok(());
+                            }
+                            entry.archived = true;
+                        }
+                        if matches_query(&entry, &query) {
+                            candidates.insert(key, entry);
+                            if candidates.len() > query.limit + 1 {
+                                candidates.pop_last();
                             }
                         }
-                        _ => {}
                     }
                     Ok::<_, Error>(())
                 });
@@ -264,7 +393,7 @@ fn scan(
             )?;
         }
     }
-    page(
+    let mut result = page(
         query.limit,
         candidates.into_iter().map(|(key, entry)| {
             let cursor = serde_json::to_string(&Cursor {
@@ -274,7 +403,9 @@ fn scan(
             .map_err(|_| Error::Invalid("invalid catalog cursor"))?;
             Ok((cursor, entry))
         }),
-    )
+    )?;
+    result.archive_status_unknown = archive_status_unknown;
+    Ok(result)
 }
 
 pub(crate) fn valid_antigravity_path(path: &str, session_id: &str) -> bool {
@@ -295,6 +426,7 @@ pub(crate) fn valid_antigravity_path(path: &str, session_id: &str) -> bool {
 
 fn scan_antigravity(
     reader: &Reader<'_>,
+    base: &str,
     query: &Query,
     after: Option<&Key>,
     candidates: &mut BTreeMap<Key, Entry>,
@@ -383,7 +515,7 @@ fn scan_antigravity(
             Err(error) => Err(error),
         }
     };
-    if !scan_root("brain")? {
+    if !scan_root(base)? {
         let _ = scan_root("")?;
     }
     Ok(())
@@ -419,7 +551,11 @@ fn page(
     } else {
         None
     };
-    Ok(Page { entries, next })
+    Ok(Page {
+        entries,
+        next,
+        archive_status_unknown: false,
+    })
 }
 fn matches_query(entry: &Entry, query: &Query) -> bool {
     if query.cwd.as_ref().is_some_and(|cwd| {

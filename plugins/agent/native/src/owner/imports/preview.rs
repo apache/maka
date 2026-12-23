@@ -29,6 +29,8 @@ pub(super) struct Preview {
     after: u64,
     pub count: u64,
     pub items: Vec<ImportPreviewItem>,
+    pub attachments_unavailable: bool,
+    verified: std::collections::HashSet<(String, Option<u64>)>,
 }
 impl Preview {
     pub fn new(after: u64) -> Self {
@@ -36,6 +38,8 @@ impl Preview {
             after,
             count: 0,
             items: Vec::with_capacity(8),
+            attachments_unavailable: false,
+            verified: Default::default(),
         }
     }
 }
@@ -47,7 +51,7 @@ impl ExactSink for Preview {
                     if self.count >= self.after && self.items.len() < 8 {
                         self.items.push(item(self.count, message.role, &part)?);
                     }
-                    close(part).await?;
+                    self.check_media(part).await?;
                     self.count = self
                         .count
                         .checked_add(1)
@@ -59,24 +63,43 @@ impl ExactSink for Preview {
         })
     }
 }
-async fn close(part: ExactPart) -> Result<(), Error> {
-    let media = match part {
-        ExactPart::Input { media, .. } => media,
-        ExactPart::ToolReturn { projection, .. } => projection
-            .into_iter()
-            .filter_map(|part| match part {
-                ExactContent::Media(media) => Some(media),
-                ExactContent::Text(_) => None,
-            })
-            .collect(),
-        ExactPart::Model { .. } => vec![],
-    };
-    for media in media {
-        if let MediaBody::File(file) = media.body {
-            file.close().await?;
+impl Preview {
+    async fn check_media(&mut self, part: ExactPart) -> Result<(), Error> {
+        let media = match part {
+            ExactPart::Input { media, .. } => media,
+            ExactPart::ToolReturn { projection, .. } => projection
+                .into_iter()
+                .filter_map(|part| match part {
+                    ExactContent::Media(media) => Some(media),
+                    ExactContent::Text(_) => None,
+                })
+                .collect(),
+            ExactPart::Model { .. } => vec![],
+        };
+        for media in media {
+            match media.body {
+                MediaBody::File(file) => file.close().await?,
+                MediaBody::ContentAddressed(file) => {
+                    let (path, bytes) = file.reference();
+                    let key = (path.to_owned(), bytes);
+                    if self.attachments_unavailable || self.verified.contains(&key) {
+                        continue;
+                    }
+                    match file.copy(capture::verify_file).await {
+                        Ok(_) => {
+                            if self.verified.len() < 256 {
+                                self.verified.insert(key);
+                            }
+                        }
+                        Err(Error::AttachmentChanged) => self.attachments_unavailable = true,
+                        Err(error) => return Err(error),
+                    }
+                }
+                MediaBody::Inline(_) => {}
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 fn item(index: u64, role: HistoricalRole, part: &ExactPart) -> Result<ImportPreviewItem, Error> {
     let mut output = PreviewText::default();

@@ -675,7 +675,9 @@ export function RecallSearch(props: {
           <Button
             testID="recall-import-conversation"
             surface="subtle"
-            accessibilityLabel={tr('Import from Claude Code, Codex, OpenCode, or Antigravity…')}
+            accessibilityLabel={tr(
+              'Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…',
+            )}
             disabled={opening()}
             onPress={() => props.onImport?.()}
             style={{
@@ -689,7 +691,7 @@ export function RecallSearch(props: {
           >
             <Icon name="download" size={14} color={C.muted} />
             <Text style={{ ...captionTextStyle, color: C.secondary }}>
-              {tr('Import from Claude Code, Codex, OpenCode, or Antigravity…')}
+              {tr('Import from Claude Code, Codex, DeepSeek Harness, OpenCode, or Antigravity…')}
             </Text>
           </Button>
         </View>

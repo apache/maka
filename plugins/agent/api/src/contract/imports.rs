@@ -44,6 +44,10 @@ pub enum ImportLocation {
         #[schemars(length(min = 1))]
         path: String,
     },
+    DeepseekHarness {
+        #[schemars(length(min = 1))]
+        path: String,
+    },
 }
 impl ImportLocation {
     /// The directory the source is read from, as the caller named it.
@@ -52,7 +56,8 @@ impl ImportLocation {
             Self::Codex { path }
             | Self::ClaudeCode { path }
             | Self::OpenCode { path, .. }
-            | Self::Antigravity { path } => path,
+            | Self::Antigravity { path }
+            | Self::DeepseekHarness { path } => path,
         }
     }
 }
@@ -150,6 +155,8 @@ pub struct ImportPreview {
     pub records: u64,
     pub bytes: u64,
     pub incomplete_tail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attachments_unavailable: bool,
     #[schemars(length(max = 8))]
     pub items: Vec<ImportPreviewItem>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
@@ -197,6 +204,8 @@ pub enum ImportsPage {
     },
     Catalog {
         source: ImportSourceRef,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        archive_status_unknown: bool,
         #[schemars(length(max = 16))]
         entries: Vec<ImportEntry>,
         #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]

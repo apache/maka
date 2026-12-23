@@ -116,11 +116,15 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['system-cache', 'System & cache', '系统 缓存 数据库 compact vacuum 更新'],
   ],
   imports: [
-    ['imports', 'Import', '导入 会话 历史 迁移 claude codex opencode antigravity import'],
+    [
+      'imports',
+      'Import',
+      '导入 会话 历史 迁移 claude codex opencode antigravity deepseek harness dsh import',
+    ],
     [
       'sources',
       'Conversation sources',
-      '来源 目录 文件夹 claude codex opencode antigravity sources',
+      '来源 目录 文件夹 claude codex opencode antigravity deepseek harness dsh sources',
     ],
   ],
   'remote-access': [
