@@ -52,7 +52,7 @@ import {
 import { useHost } from './host';
 import { NativeFileTree } from './NativeFileTree';
 import { pathTree } from './fileTreePaths';
-import { unquoteGitPath } from './gitPatchPath';
+import { unquoteGitPath, workspacePatchPath } from './gitPatchPath';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { LoadingState } from './Loading';
@@ -483,7 +483,8 @@ export function ChangesStudio(props: {
       const out: FileRowItem[] = [];
       for (const entry of entries) {
         const pathStr = host.pathLabel(entry.path);
-        const sec = secMap.get(pathStr);
+        const diffPath = workspacePatchPath(entry.path, pathStr);
+        const sec = secMap.get(diffPath);
         const target: CurrentDiffTarget = {
           sessionId: sid,
           ...(wt ? { worktreePath: wt } : {}),
@@ -494,7 +495,7 @@ export function ChangesStudio(props: {
           title: pathStr,
         };
         out.push({
-          diffPath: pathStr,
+          diffPath,
           displayPath: pathStr,
           status: entry.kind,
           added: sec?.added ?? 0,
@@ -527,7 +528,8 @@ export function ChangesStudio(props: {
 
     return cmp.entries.map((entry) => {
       const pathStr = host.pathLabel(entry.path);
-      const sec = secMap.get(pathStr);
+      const diffPath = workspacePatchPath(entry.path, pathStr);
+      const sec = secMap.get(diffPath);
       const target: CurrentDiffTarget = {
         sessionId: sid,
         ...(wt ? { worktreePath: wt } : {}),
@@ -537,7 +539,7 @@ export function ChangesStudio(props: {
         title: pathStr,
       };
       return {
-        diffPath: pathStr,
+        diffPath,
         displayPath: pathStr,
         status: entry.kind,
         added: sec?.added ?? 0,
@@ -1115,9 +1117,9 @@ export function ChangesStudio(props: {
 
   const renderFileHeader = (file: DiffFile) => {
     const row = allFileRows().find((r) => r.diffPath === file.path);
-    const base = basenameLabel(file.path);
-    const dir =
-      file.path.length > base.length ? file.path.slice(0, file.path.length - base.length) : '';
+    const label = row && !isPrMode() ? row.displayPath : file.path;
+    const base = basenameLabel(label);
+    const dir = label.slice(0, label.length - base.length);
     const isViewed = () =>
       row
         ? props.reviewStore.isViewed(props.sessionId, row.sourceKey, row.pathKey, row.digest)
@@ -1138,8 +1140,8 @@ export function ChangesStudio(props: {
         }}
       >
         <Button
-          accessibilityLabel={file.path}
-          tooltip={textTooltip(() => (file.oldPath ? `${file.oldPath} → ${file.path}` : file.path))}
+          accessibilityLabel={label}
+          tooltip={textTooltip(() => (file.oldPath ? `${file.oldPath} → ${label}` : label))}
           onPress={() => {
             diffRef?.toggleFile(file.path);
           }}
@@ -1269,7 +1271,7 @@ export function ChangesStudio(props: {
                   sessionId: props.sessionId,
                   path: row.wsPath,
                   parent: parentPathOf(row.wsPath),
-                  title: row.diffPath,
+                  title: label,
                 });
               }}
               style={{

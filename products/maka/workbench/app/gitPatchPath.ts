@@ -17,6 +17,14 @@
  * under the License.
  */
 import { Buffer } from 'buffer';
+import type { WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+
+// Display labels replace control characters, but DiffView uses the decoded path.
+export function workspacePatchPath(path: WorkspacePath, label: string): string {
+  return label.includes('\uFFFD')
+    ? Buffer.from(path.bytesBase64, 'base64').toString('utf8')
+    : label;
+}
 
 export function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim();

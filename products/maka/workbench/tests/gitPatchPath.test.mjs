@@ -18,7 +18,15 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { unquoteGitPath } from '../app/gitPatchPath.ts';
+import { unquoteGitPath, workspacePatchPath } from '../app/gitPatchPath.ts';
+
+test('a workspace key matches the patch before display substitutions', () => {
+  const path = { bytesBase64: Buffer.from('中\u0085.txt').toString('base64') };
+  assert.equal(
+    workspacePatchPath(path, '中\uFFFD.txt'),
+    unquoteGitPath('"b/\\344\\270\\255\\302\\205.txt"'),
+  );
+});
 
 test('quoted gitWorkspaceDiff names decode to the status path label', () => {
   assert.equal(unquoteGitPath('"b/\\344\\270\\255.txt"'), '中.txt');
