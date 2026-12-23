@@ -43,6 +43,7 @@ import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
+import { PreviewSession } from '../../state/previewSession';
 import { sizeLabel } from './AttachmentStrip';
 
 function previewGlass(interactive = false) {
@@ -93,40 +94,39 @@ export function AttachmentPreviewModal(props: PreviewProps) {
   );
 }
 
-export function createPreviewActions(
+function createPreviewActions(
   url: () => string | null,
   openDocument: () => ReturnType<typeof iosAttachments.documentPreview>,
   markup: () => PreviewProps['markup'],
 ) {
-  const document = signal<ReturnType<typeof iosAttachments.documentPreview>>(null);
+  const document = signal<PreviewSession<
+    NonNullable<ReturnType<typeof iosAttachments.documentPreview>>
+  > | null>(null);
   const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
   const sharing = () => action() === 'share' || action() === 'preview';
   const quickLook = async (source: string) => {
-    const handle = document();
-    if (!handle || source !== url() || sharing()) return;
+    const opening = document();
+    if (!opening || source !== url() || sharing()) return;
     const addCopy = markup();
     action.set('preview');
     try {
-      const copy = await handle.present(source);
-      if (document() !== handle || source !== url()) return;
-      if (copy && !addCopy?.(copy)) {
-        action.set('previewFailed');
-      } else if (document() === handle) {
-        action.set(null);
-      }
+      const result = await opening.present(source, url, opening.handle.present(source), addCopy);
+      if (document() !== opening || result === undefined) return;
+      action.set(result);
     } catch (cause) {
-      if (document() !== handle) return;
+      if (document() !== opening) return;
       console.warn('Could not preview document', cause);
       action.set('previewFailed');
     }
   };
   effect(() => {
     const handle = openDocument();
-    document.set(handle);
+    const session = handle ? new PreviewSession(handle) : null;
+    document.set(session);
     action.update((current) => (current === 'share' ? current : null));
     cleanup(() => {
       document.set(null);
-      handle?.dispose();
+      session?.dispose();
     });
   });
   return { document, action, sharing, quickLook };
