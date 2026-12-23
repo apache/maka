@@ -1010,7 +1010,7 @@ export function RoomComposer(props: {
   };
 
   const hasBusyTarget = () => {
-    const memberMap = new Map(props.members().map((m) => [m.sessionId, m.activity]));
+    const memberMap = new Map(props.members().map((m) => [roomMemberId(m), m.activity]));
     return effectiveMentions().some((id) => memberMap.get(id) === 'working');
   };
 
