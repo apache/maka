@@ -136,6 +136,7 @@ import {
   menuDetailTextStyle,
   controlDisabledStyle,
   fontWeights,
+  isTouchIdiom,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
@@ -2581,7 +2582,7 @@ function App(
             onPress={() => void switchWorkspace(mode())}
             style={{
               flex: 1,
-              height: 28,
+              height: isTouchIdiom() ? 32 : 24,
               alignItems: 'center',
               justifyContent: 'center',
               ...(workspaceMode() === mode()
@@ -2595,8 +2596,9 @@ function App(
           >
             <Text
               style={{
-                ...menuDetailTextStyle,
-                fontWeight: fontWeights.medium,
+                fontSize: 12,
+                lineHeight: 16,
+                fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
                 color: workspaceMode() === mode() ? C.text : C.secondary,
               }}
             >

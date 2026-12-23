@@ -29,7 +29,20 @@ import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 export const sidebarShortcut = platform.os === 'macos' ? 'ctrl+cmd+s' : 'ctrl+alt+s';
 export const usableWidth = () => windowSize().width - safeArea().left - safeArea().right;
 export const isCompactViewport = () => usableWidth() < MOBILE_BREAKPOINT;
-export const sidebarRowHeight = () => (windowSize().width < MOBILE_BREAKPOINT ? 44 : 36);
+export const sidebarRowHeight = () =>
+  windowSize().width < MOBILE_BREAKPOINT
+    ? 44
+    : platform.idiom === 'phone' || platform.idiom === 'pad'
+      ? 36
+      : 30;
+export const sidebarIconSize = () =>
+  platform.idiom === 'terminal'
+    ? 16
+    : windowSize().width < MOBILE_BREAKPOINT ||
+        platform.idiom === 'phone' ||
+        platform.idiom === 'pad'
+      ? 18
+      : 15;
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
 /** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
@@ -55,6 +68,15 @@ export function windowTitleBarHeight() {
   if (isCompactViewport()) return 44;
   return topChromeBar ? TOP_CHROME_HEIGHT : WEB_CHROME_HEIGHT;
 }
+/** Square hit-target size for `SidebarToggle`, decoupled from `sidebarRowHeight()`. */
+export const sidebarToggleSize = () =>
+  platform.idiom === 'terminal'
+    ? 32
+    : windowSize().width < MOBILE_BREAKPOINT
+      ? 44
+      : topChromeBar
+        ? windowTitleBarHeight()
+        : 36;
 export const mainWindowTitleBar = () => ({
   style: 'hidden' as const,
   height: windowTitleBarHeight(),
@@ -105,7 +127,7 @@ export const inlineToggleStart = () =>
 export function headerInsets(atStart: boolean, atEnd: boolean, left = 16, right = 8) {
   if (!inlineTitleBar || windowSize().width < MOBILE_BREAKPOINT) return {};
   // NSH's layout transition interpolates the header frame, not its padding.
-  const toggle = inlineToggleStart() + 36 + 8 - PANEL_INSET;
+  const toggle = inlineToggleStart() + sidebarToggleSize() + 8 - PANEL_INSET;
   if (isRtlLayout()) {
     return {
       marginRight: atStart ? toggle - right : 0,

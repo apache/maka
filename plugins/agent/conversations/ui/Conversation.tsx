@@ -8822,7 +8822,7 @@ export function Conversation(props: ConversationProps) {
                     )
                   : undefined
               }
-              finalActions={(row, ownerKey, menu, selection, exporter) => (
+              finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
                 <FinalActions
                   compact={props.compact}
                   exporter={exporter}
@@ -8837,6 +8837,7 @@ export function Conversation(props: ConversationProps) {
                   quote={quoteDraft}
                   comment={commentDraft}
                   side={sideActions}
+                  trailingIcons={trailingIcons}
                   extra={
                     platform.idiom !== 'terminal' && props.regenerate ? (
                       <RegenerateInFork
