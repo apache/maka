@@ -130,18 +130,12 @@ pub fn run() {
 }
 
 #[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
-    use nsh_testing::DialogAnswer;
-    use serde_json::json;
-    use std::{
-        path::Path,
-        time::{Duration, Instant},
-    };
+fn headless_fixture(entry: &str) -> EngineConfig {
+    use std::path::Path;
 
     let out = tempfile::tempdir().unwrap();
     let fixture = maka_ui_build::compile_cached_with_modules(
-        Path::new("tests/shareReply.tsx"),
+        Path::new(entry),
         out.path(),
         Some(Path::new("../../..")),
         "fixture",
@@ -156,11 +150,39 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     assert!(caps.fs.read.is_empty());
     assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    let mut app = nsh_testing::Headless::start(EngineConfig {
+    EngineConfig {
         ui_sets: ui_sets(None),
         ..EngineConfig::new(bundle)
-    })
-    .unwrap();
+    }
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn quoting_an_excerpt_preserves_the_draft_without_submitting() {
+    let config = headless_fixture("tests/quoteExcerpt.tsx");
+    let (sent, received) = std::sync::mpsc::channel();
+    config.host.handle("ios.hostMutate", move |mut call| {
+        sent.send(call.take_data()).unwrap();
+    });
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("text:unfinished | ell | original").unwrap();
+    assert_eq!(
+        received.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
+    use nsh_testing::DialogAnswer;
+    use serde_json::json;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    let mut app = nsh_testing::Headless::start(headless_fixture("tests/shareReply.tsx")).unwrap();
     app.wait_for("text:ready").unwrap();
     app.set_clipboard(Some("sentinel".into()));
     let fake = "nsh-extra/share";
