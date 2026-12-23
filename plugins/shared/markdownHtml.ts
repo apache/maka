@@ -232,6 +232,40 @@ function collectListContinuation(
   return { cont, nextIdx: idx };
 }
 
+function splitMarkdownTableRow(row: string): string[] {
+  const line = row.trim();
+  const cells: string[] = [];
+  let start = line.startsWith('|') ? 1 : 0;
+  for (let i = start; i < line.length; i += 1) {
+    if (line[i] === '\\') {
+      i += 1;
+    } else if (line[i] === '|') {
+      cells.push(line.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < line.length || cells.length === 0) cells.push(line.slice(start));
+  return cells.map((cell) => cell.trim().replace(/\\\|/g, '|'));
+}
+
+export const MARKDOWN_TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+const TABLE_BLOCK_START_RE = /^ {0,3}(?:>|`{3,}[^`]*$|~{3,}|(?:#{1,6}|[-*+]|\d{1,9}[.)])[ \t])/;
+
+export function readMarkdownTable(lines: readonly string[], start: number) {
+  const line = lines[start]!;
+  if (!line.includes('|') || !MARKDOWN_TABLE_SEPARATOR_RE.test(lines[start + 1] ?? '')) return null;
+  const headers = splitMarkdownTableRow(line);
+  const bodyRows: string[][] = [];
+  let nextIdx = start + 2;
+  while (nextIdx < lines.length) {
+    const row = lines[nextIdx]!;
+    if (!row.includes('|') || TABLE_BLOCK_START_RE.test(row)) break;
+    bodyRows.push(splitMarkdownTableRow(row));
+    nextIdx += 1;
+  }
+  return { headers, bodyRows, nextIdx };
+}
+
 export function renderMarkdownToHtml(markdown: string, options: MarkdownHtmlOptions = {}): string {
   const rootLines = markdown.replace(/\r\n/g, '\n').split('\n');
   const formatCode = options.renderCodeBlock ?? defaultCodeBlock;
@@ -341,25 +375,10 @@ export function renderMarkdownToHtml(markdown: string, options: MarkdownHtmlOpti
         continue;
       }
 
-      if (
-        line.includes('|') &&
-        i + 1 < lines.length &&
-        /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1]!)
-      ) {
-        const splitRow = (r: string) =>
-          r
-            .trim()
-            .replace(/^\|/, '')
-            .replace(/\|$/, '')
-            .split(/(?<!\\)\|/)
-            .map((c) => c.trim().replace(/\\\|/g, '|'));
-        const headers = splitRow(line);
-        i += 2;
-        const bodyRows: string[][] = [];
-        while (i < lines.length && lines[i]!.includes('|') && lines[i]!.trim().length > 0) {
-          bodyRows.push(splitRow(lines[i]!));
-          i += 1;
-        }
+      const table = readMarkdownTable(lines, i);
+      if (table) {
+        const { headers, bodyRows, nextIdx } = table;
+        i = nextIdx;
         const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h, options)}</th>`).join('')}</tr></thead>`;
         const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c, options)}</td>`).join('')}</tr>`).join('')}</tbody>`;
         htmlParts.push(`<table>${thead}${tbody}</table>`);

@@ -208,6 +208,32 @@ test('exports preserve spaced asterisks alongside emphasis', () => {
   assert.ok(buildMessageExportHtml(messages).includes('Volume: 2 * 3 * 4 = <em>24</em>'));
 });
 
+test('table exports distinguish escaped pipes from optional row borders', () => {
+  const text = [
+    'Name | Symbol\\|',
+    '--- | ---',
+    'Pipe | \\|',
+    '| Or | a\\|b |',
+    'Path | C:\\\\|',
+  ].join('\n');
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  assert.equal(markdownToPlainText(text), 'Name\tSymbol|\nPipe\t|\nOr\ta|b\nPath\tC:\\');
+  const html = buildMessageExportHtml(messages);
+  assert.ok(html.includes('<tr><th>Name</th><th>Symbol|</th></tr>'));
+  assert.ok(html.includes('<tr><td>Pipe</td><td>|</td></tr>'));
+  assert.ok(html.includes('<tr><td>Or</td><td>a|b</td></tr>'));
+});
+
+test('table exports keep pipes in the following heading out of the last row', () => {
+  const table = ['Path | Count', '--- | ---', '| - item | 2 |', 'C:\\\\| 1'].join('\n');
+  const text = table + '\n## Run `pwd | cat`';
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  assert.equal(markdownToPlainText(text), 'Path\tCount\n- item\t2\nC:\\\t1\nRun pwd | cat');
+  assert.ok(
+    buildMessageExportHtml(messages).includes('</table>\n<h2>Run <code>pwd | cat</code></h2>'),
+  );
+});
+
 test('markdownToPlainText strips syntax while preserving code blocks and readable structure', () => {
   const input = [
     '# Heading',

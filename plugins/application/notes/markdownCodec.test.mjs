@@ -407,6 +407,21 @@ test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
   assert.ok(!md.includes('\\\\|'), md);
 });
 
+test('table export keeps a pipe after paired backslashes inside inline code', () => {
+  const code = String.raw`a\\|b`;
+  const header = (text, marks = []) => ({
+    type: 'tableHeader',
+    content: [{ type: 'paragraph', content: [{ type: 'text', text, marks }] }],
+  });
+  const row = { type: 'tableRow', content: [header(code, [{ type: 'code' }]), header('Next')] };
+  const markdown = serializeDocToMarkdown({
+    type: 'doc',
+    content: [{ type: 'table', content: [row] }],
+  });
+  const html = buildNoteExportHtml({ markdown });
+  assert.ok(html.includes(`<tr><th><code>${code}</code></th><th>Next</th></tr>`));
+});
+
 test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code and list schema', () => {
   const raw = [
     '`$$inline_code$$`',
