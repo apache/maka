@@ -48,7 +48,15 @@ import {
   untracked,
 } from 'nsh';
 import { iosAttachments } from 'maka/host';
-import { Input, MenuButton, NavPage, Presence, TextView, type MenuButtonItem } from 'nsh/base';
+import {
+  Input,
+  MenuButton,
+  NavPage,
+  Presence,
+  TextView,
+  type TextViewProps,
+  type MenuButtonItem,
+} from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen, ChatMarkdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
@@ -139,6 +147,7 @@ import {
   StatusDot,
 } from '../../ui';
 
+import { attachmentReports, replyAttachment } from '../../state/replyAttachment';
 import { conversationImage, createAttachmentPreview } from '../../state/attachmentPreview';
 import {
   createAttachmentComposer,
@@ -222,6 +231,7 @@ import {
   HistoryQuotes,
   QuoteReturnButton,
   MessageBody,
+  renderReplyImage,
   createReplyActions,
   ReplyActions,
   type ReplyOutline,
@@ -878,7 +888,8 @@ export function ChatScreen(
       },
     });
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
-  const turns = computed(() => groupHistoryTurns(assembleHistoryRows(ctrl.chunks())));
+  const historyRows = computed(() => assembleHistoryRows(ctrl.chunks()));
+  const turns = computed(() => groupHistoryTurns(historyRows()));
   const hasMoreBefore = ctrl.hasMoreBefore;
   const transcript = computed<readonly (DisplayTurn | RoomTranscriptRow)[]>(() =>
     ctrl.isRoom()
@@ -2278,6 +2289,35 @@ export function ChatScreen(
       )}
     </If>
   );
+  const reports = computed(() => attachmentReports(historyRows()));
+  const openReplyLink = (chunk: AgentHistoryChunk | undefined, url: string) => {
+    const source = replyAttachment(url, sessionId, chunk, reports);
+    if (source) openPreview({ location: { kind: 'remote', source } });
+    else onLink(url);
+  };
+  const replyImages = {
+    inlineImage: attachmentPreview.inlineImage,
+    onPreviewImage: openPreview,
+    imageActions(id: string, url: string) {
+      const image = attachmentPreview.cachedReplyImage(id, url);
+      if (image) return { name: image.name, draft: imageDraftAction(image) };
+    },
+  };
+  const imagesFor = (
+    chunk: AgentHistoryChunk | undefined,
+    text: string,
+  ): TextViewProps['renderImage'] =>
+    text.includes('attachment:') ||
+    text.includes('maka://runtime/attachments/') ||
+    text.includes('maka://session/')
+      ? (image, context) =>
+          renderReplyImage(
+            image,
+            context,
+            () => replyAttachment(image.src, sessionId, chunk, reports),
+            replyImages,
+          )
+      : undefined;
   const AssistantBody = (props: {
     turn: DisplayTurn;
     row: HistoryRow;
@@ -2304,20 +2344,15 @@ export function ChatScreen(
             ? props.publishOutline
             : undefined
         }
-        onLink={onLink}
+        onLink={(url) => openReplyLink(props.row.first, url)}
         onShareFile={shareWorkspaceFile}
         row={props.row}
-        imageActions={(id, url) => {
-          const image = attachmentPreview.cachedReplyImage(id, url);
-          if (image) return { name: image.name, draft: imageDraftAction(image) };
-        }}
+        renderImage={imagesFor(props.row.first, props.row.text)}
         details={
           props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
             ? undefined
             : detailsAction(detailsKey(props.turn, props.row))
         }
-        inlineImage={attachmentPreview.inlineImage}
-        onPreviewImage={openPreview}
         share={props.share}
         onSelectMessages={isFinalBody(props.row) ? props.onSelectMessages : undefined}
         selecting={selection.active()}
@@ -4184,7 +4219,8 @@ export function ChatScreen(
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
                       }}
                       onShareFile={shareWorkspaceFile}
-                      onLinkPress={({ url }) => onLink(url)}
+                      renderImage={imagesFor(undefined, ctrl.livePreview().body)}
+                      onLinkPress={({ url }) => openReplyLink(undefined, url)}
                     />
                   </If>
                 </View>

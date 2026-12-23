@@ -38,6 +38,7 @@ import {
   type MenuButtonItem,
   TextView,
   type TextViewHeading,
+  type TextViewProps,
   type TextViewRef,
   type TextViewImage,
   type TextViewImageContext,
@@ -45,6 +46,7 @@ import {
 import { hasLiquidGlass } from 'nsh/mobile';
 import { ChatMarkdown } from '../../CodeBlockModal';
 import type { AgentHistoryChunk } from '../../bridge';
+import type { ReplyArtifact } from '../../state/replyAttachment';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { formatCount, tr } from '../../locale';
 import {
@@ -80,9 +82,9 @@ type ReplyImages = {
 let nextReplyImage = 0;
 
 function ReplyImage(
-  props: ReplyImages & { id: string; name: string; context: TextViewImageContext },
+  props: ReplyImages & { source: ReplyArtifact; name: string; context: TextViewImageContext },
 ) {
-  const loaded = props.inlineImage(() => props.id);
+  const loaded = props.inlineImage(() => props.source);
   const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
   const linked = () => props.context.link != null;
@@ -104,17 +106,17 @@ function ReplyImage(
   const failed = signal<string | undefined>(undefined);
   const zoomSource = () =>
     loaded()?.url && loaded()?.url !== failed() && !linked()
-      ? 'reply-image-' + instance + ':' + props.id
+      ? 'reply-image-' + instance + ':' + props.source.id
       : undefined;
   const open = () =>
     props.onPreviewImage({
       zoomSource: zoomSource(),
-      location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
+      location: { kind: 'remote', source: props.source },
     });
   const file = () => {
     const url = loaded()?.url;
     if (!url || failed() === url) return;
-    const actions = props.imageActions?.(props.id, url);
+    const actions = props.imageActions?.(props.source.id, url);
     if (actions) return { url, ...actions };
   };
   const content = () => (
@@ -179,15 +181,16 @@ function ReplyImage(
   );
 }
 
-function replyImage(
+export function renderReplyImage(
   image: TextViewImage,
   context: TextViewImageContext,
-  props: Partial<ReplyImages>,
+  resolve: () => ReplyArtifact | undefined,
+  props: ReplyImages,
 ) {
-  const id = /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/.exec(
-    image.src,
-  )?.[1];
-  if (!id || !props.inlineImage || !props.onPreviewImage) {
+  const source = computed(resolve, {
+    equals: (a, b) => a?.id === b?.id && a?.sessionId === b?.sessionId,
+  });
+  if (!source()) {
     return (
       <TextView
         style={{ pointerEvents: 'none' }}
@@ -197,7 +200,7 @@ function replyImage(
   }
   return (
     <ReplyImage
-      id={id}
+      source={source()!}
       name={image.alt?.trim() || tr('Original image')}
       context={context}
       imageActions={props.imageActions}
@@ -220,9 +223,7 @@ export function MessageBody(props: {
   onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
-  imageActions?: ReplyImages['imageActions'];
-  inlineImage?: ReplyImages['inlineImage'];
-  onPreviewImage?: ReplyImages['onPreviewImage'];
+  renderImage?: TextViewProps['renderImage'];
   share?: ReplyShare;
   selecting?: boolean;
   details?: MessageDetailsAction;
@@ -329,13 +330,7 @@ export function MessageBody(props: {
                 outline.set(headings.length >= 2 ? headings : undefined)
               }
               markdown={props.row.text}
-              renderImage={
-                props.inlineImage &&
-                (props.row.text.includes('attachment:') ||
-                  props.row.text.includes('maka://runtime/attachments/'))
-                  ? (image, context) => replyImage(image, context, props)
-                  : undefined
-              }
+              renderImage={props.renderImage}
               sourceId={sourceId()}
               sourceOffset={props.row.first.offset}
               styles={{
