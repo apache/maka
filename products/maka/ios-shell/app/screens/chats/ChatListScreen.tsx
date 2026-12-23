@@ -618,7 +618,7 @@ function SessionRow(props: {
 
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
-    if (unread(props.item)) return 'working' as const;
+    if (unread(props.item)) return 'unread' as const;
     return null;
   };
 
@@ -1126,7 +1126,7 @@ function SessionSection(props: {
               {props.title}
             </Text>
             <If when={hiddenUnread()}>
-              <StatusDot kind="working" size={7} />
+              <StatusDot kind="unread" size={7} />
             </If>
             <Icon
               name={closed() ? 'chevronRight' : 'chevronDown'}
@@ -1873,7 +1873,7 @@ export function ChatListScreen(props: {
                               />
                             ) : (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
                               bot().session?.session.hasUnread ? (
-                              <StatusDot kind="working" size={7} />
+                              <StatusDot kind="unread" size={7} />
                             ) : undefined
                           }
                           onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
@@ -1919,7 +1919,7 @@ export function ChatListScreen(props: {
                             else={
                               (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
                               bot().session?.session.hasUnread ? (
-                                <StatusDot kind="working" size={7} />
+                                <StatusDot kind="unread" size={7} />
                               ) : (
                                 <Icon name="baka" color={token('muted-foreground')} size={14} />
                               )

@@ -50,6 +50,8 @@ import { spacing, type } from '../../theme/tokens';
 import {
   BannerNotice,
   Button,
+  glassSurfaceStyle,
+  useLiquidGlass,
   GroupDivider,
   GroupRow,
   Icon,
@@ -352,12 +354,14 @@ function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
         <Button
           bare
           accessibilityLabel={tr('Close')}
+          activeStyle={
+            useLiquidGlass() ? undefined : { backgroundColor: token('glass-pressed-bg') }
+          }
           onPress={props.onClose}
           style={{
             width: 44,
             height: 44,
-            borderRadius: 22,
-            glassEffect: 'regular interactive',
+            ...glassSurfaceStyle(22, { interactive: true }),
             alignItems: 'center',
             justifyContent: 'center',
           }}
