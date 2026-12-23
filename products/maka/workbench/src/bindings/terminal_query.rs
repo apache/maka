@@ -75,12 +75,7 @@ impl GridSelection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SearchMatch {
-    pub line: usize,
-    pub start_col: u16,
-    pub end_col: u16,
-}
+pub(super) type SearchMatch = std::ops::Range<GridPos>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PropEnum)]
 pub(super) enum TerminalLinkKind {
@@ -127,6 +122,7 @@ fn read_line(view: View<'_>, line: usize) -> LineText {
     LineText { text, cells }
 }
 
+#[cfg(test)]
 fn byte_to_col(cells: &[CellEntry], byte: usize, is_end: bool) -> u16 {
     for cell in cells {
         if is_end {
@@ -271,80 +267,46 @@ fn search_lowercase(ch: char) -> std::char::ToLowercase {
 }
 
 pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
-    if query.is_empty() {
-        return Vec::new();
-    }
     let needle = if case_sensitive {
         query.to_owned()
     } else {
         query.chars().flat_map(search_lowercase).collect()
     };
-    if needle.is_empty() {
+    let Some(first_char) = needle.chars().next() else {
         return Vec::new();
-    }
-    let line_count = view.line_count();
+    };
     let mut matches = Vec::new();
+    let mut text = String::new();
+    let mut cells = Vec::new();
+    let mut scratch = String::new();
+    let line_count = view.line_count();
     for line in 0..line_count {
-        let lt = read_line(view, line);
-        if lt.text.trim().is_empty() {
+        view.visit_line_cells(line, &mut scratch, |col, width, grapheme, _| {
+            if case_sensitive {
+                text.push_str(grapheme);
+            } else {
+                text.extend(grapheme.chars().flat_map(search_lowercase));
+            }
+            cells.push((text.len(), GridPos { line, col }, width));
+        });
+        if line + 1 < line_count && view.line_wrapped(line) {
             continue;
         }
-        if case_sensitive {
-            let mut from = 0usize;
-            while let Some(pos) = lt.text[from..].find(&needle) {
-                let start_b = from + pos;
-                let end_b = start_b + needle.len();
-                let sc = byte_to_col(&lt.cells, start_b, false);
-                let ec = byte_to_col(&lt.cells, end_b, true);
-                if ec > sc {
-                    matches.push(SearchMatch {
-                        line,
-                        start_col: sc,
-                        end_col: ec,
-                    });
-                }
-                from = start_b + lt.text[start_b..].chars().next().map_or(1, char::len_utf8);
-                if from >= lt.text.len() {
-                    break;
-                }
-            }
-        } else {
-            let mut lowered = String::with_capacity(lt.text.len());
-            let mut lower_cells: Vec<CellEntry> = Vec::with_capacity(lt.cells.len());
-            for c in &lt.cells {
-                let b0 = lowered.len();
-                for ch in lt.text[c.byte_start..c.byte_end].chars() {
-                    for lc in search_lowercase(ch) {
-                        lowered.push(lc);
-                    }
-                }
-                let b1 = lowered.len();
-                lower_cells.push(CellEntry {
-                    col: c.col,
-                    width: c.width,
-                    byte_start: b0,
-                    byte_end: b1,
-                });
-            }
-            let mut from = 0usize;
-            while let Some(pos) = lowered[from..].find(&needle) {
-                let start_b = from + pos;
-                let end_b = start_b + needle.len();
-                let sc = byte_to_col(&lower_cells, start_b, false);
-                let ec = byte_to_col(&lower_cells, end_b, true);
-                if ec > sc {
-                    matches.push(SearchMatch {
-                        line,
-                        start_col: sc,
-                        end_col: ec,
-                    });
-                }
-                from = start_b + lowered[start_b..].chars().next().map_or(1, char::len_utf8);
-                if from >= lowered.len() {
-                    break;
-                }
+        if !text.trim().is_empty() {
+            let mut from = 0;
+            while let Some(pos) = text[from..].find(&needle) {
+                let start = from + pos;
+                let end = start + needle.len();
+                let first = cells.partition_point(|&(byte_end, ..)| byte_end <= start);
+                let last = cells.partition_point(|&(byte_end, ..)| byte_end < end);
+                let (_, mut limit, width) = cells[last];
+                limit.col += width;
+                matches.push(cells[first].1..limit);
+                from = start + first_char.len_utf8();
             }
         }
+        text.clear();
+        cells.clear();
     }
     matches
 }
@@ -782,28 +744,21 @@ mod tests {
         assert_eq!(matches.len(), 2);
         assert_eq!(
             matches[0],
-            SearchMatch {
-                line: 0,
-                start_col: 11,
-                end_col: 16
-            }
+            GridPos { line: 0, col: 11 }..GridPos { line: 0, col: 16 }
         );
         assert_eq!(
             matches[1],
-            SearchMatch {
-                line: 1,
-                start_col: 0,
-                end_col: 5
-            }
+            GridPos { line: 1, col: 0 }..GridPos { line: 1, col: 5 }
         );
     }
     #[test]
     fn case_insensitive_search_finds_copied_greek_capitals() {
         let s = screen_with("ΟΣ 世界 ος\r\nCARGO", 40, 4);
-        let at = |line, start_col, end_col| SearchMatch {
-            line,
-            start_col,
-            end_col,
+        let at = |line, start_col, end_col| {
+            GridPos {
+                line,
+                col: start_col,
+            }..GridPos { line, col: end_col }
         };
         let greek = vec![at(0, 0, 2), at(0, 8, 10)];
         assert_eq!(search_grid(View::Live(&s), "ΟΣ", false), greek);
