@@ -806,8 +806,8 @@ where `dark` leaves them out). Values are CSS: colors (hex, `rgb()`, `hsl()`, `o
 `color-mix()`, `var(--x[, fallback])` of the same appearance's tokens, the file's or the default's), numbers and
 lengths (`rem` is 16 pt, `px`, `var(--x[, fallback])`, and `calc()` with `+`, `-`, `*`, `/`, `min()`, `max()` and
 `clamp()` over `px`, `rem`, unitless numbers and `var()`, which `min()`, `max()` and `clamp()` also are standalone)
-and font family lists for `font-*` names (the first family that is not generic, `system-ui` /
-`sans-serif` / ... meaning the system's), but for `font-weight-*`, numbers as in Tailwind 4; values of no kind a token has (shadows, letter spacing) are left out. A
+and font family lists for `font-*` names (preserved as CSS fallback stacks; lists that are empty or name only generic
+sans/serif families such as `system-ui` / `sans-serif` / `serif` leave the font to the system), but for `font-weight-*`, numbers as in Tailwind 4; values of no kind a token has (shadows, letter spacing) are left out. A
 value written as a color, `var()`, or `calc()` that cannot be read (`#zz`, `lab()`, a `var()` that names no color or
 number, an unsupported or malformed `calc()`) is left out and reported, and so
 is one that is no color in one appearance where the other's is a color (that color is both's): `nsh build` warns of
@@ -929,7 +929,12 @@ what changed.
   keyed elements (an `Each`'s rows) match by key and stay. Each element of a region is made under an owner of its
   own (the run of a `dynamic`, `when` or `catch_error`, the row of an `each`), disposed with what it made when the
   element leaves: a region that runs again disposes its last run's; a region in a nested component's content joins
-  that component's children in place (`join_nested_at`).
+  that component's children in place (`join_nested_at`). A run's elements take over the nodes of the same kind the
+  last run applied, which keeps their state; across a `when`'s flip (and a `catch_error` going between its view and
+  its fallback), views with a shared element key, in either branch, are the exception: they take part in no matching
+  (the old one leaves, the new one is made anew), so the two are the ends of a shared element's move, as JS makes each
+  branch anew. A `dynamic`'s runs, and a `when` or `catch_error` run on the branch it shows, match them all in place
+  by kind, with a shared element key or not.
 - **Failures**: Rust code of the view (its body, a binding, a listener, an effect, a task) runs shielded. A panic
   disposes the owner it happened under and goes to the nearest `catch_error` above it (`boundary_of`), else it is
   logged (`js` target). A panic never unwinds through the graph.
@@ -1190,7 +1195,7 @@ Their callbacks are one set, as `Dialog`'s (`popup.rs`: `OpenState`, `lifecycle`
   the one that made the content, so the app's refs inside it name their views and `focus()` there moves the
   keyboard focus in; a popup gone before then reports neither. `Tooltip` has these two and
   `onOpenChange`; `HoverCard` these three and `onPosition`.
-- **`onPosition({ placement, bounds, available })`** (`Popover`, `HoverCard`, and `Menu` / `ContextMenu` as popups): the
+- **`onPosition({ placement, bounds, available })`** (`Popover`, `HoverCard`, and `Menu` / `ContextMenu` / `Select` / `Combobox` as popups): the
   popup's overlay was placed (the core's `onPosition`, `elements.md` "Overlays"): the side it went on (the other side
   of `placement` when only that one had room), its frame in the root view, the room on that side, so an app points
   an arrow or an entrance at its trigger.
@@ -1228,6 +1233,15 @@ made yet is scrolled to and focused once the list has made it, and a disabled ro
 `list` of the app's own in a menu is no such list: its rows are made under the app's view, out of the menu's
 reach (`crates/nsh-base/tests/base/menu_list.rs`).
 
+**Platform material.** `popupMacos` / `popupWindows` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`,
+`Combobox`, `DatePicker`) are a view's `macos={{…}}` / `windows={{…}}` for the popup view the base builds
+(`MacOsViewProps` / `WindowsViewProps`, typed `MacOSProps` / `WindowsProps`; `backdrop` is the one key those take
+today). `popup.rs`' `PopupPlatform` binds them on the popup part (`PopupPresence::part`, so a menu's `Submenu`s take its
+menu's) and on a dropdown's or menu's sheet panel; a `popupStyle` cannot carry them, as backdrops are view props kept
+out of `Style`. They have no starting or ending versions: a material is not something a transition animates. A popup
+shown beyond its window is a window of its own (#5559), so `behindWindow` on macOS and the Windows 11 blur show what is
+behind it, under a translucent popup background (#6124).
+
 **Presence.** A popup's entrance and exit are the app's transitions between its look and its states' looks, as a
 toast's `transitionStatus` and Base UI's `data-starting-style` / `data-ending-style` (gpui-kit's popups have no exit):
 `Popover`'s, `HoverCard`'s, `Menu`'s and `ContextMenu`'s `popupStartingClass` / `popupStartingStyle` and `popupEndingClass` /
@@ -1262,14 +1276,19 @@ or sheet is gone, and each opening starts from the default query again. A panel 
 (`popup::keyboard_lift`: the keyboard's height past the bottom safe area, which the app's panel pads as without a
 keyboard), a reactive style the core animates with the keyboard.
 
-How a popup presents itself follows the device (`is_desktop()`, and for a menu a tablet's horizontal size class; one presentation, `auto`, for now), by what the popup
-is for, never by replacing one popup with another everywhere:
+How a popup presents itself follows the device by default (`is_desktop()`, and for a menu a tablet's horizontal size class), by what the popup
+is for, never by replacing one popup with another everywhere. A `Menu`, `ContextMenu`, `Select`, `Combobox` or `DatePicker` takes the app's
+`presentation` over that (`MenuPresentation`: `"auto"`, the table below; `"popover"` and `"sheet"`, one of its two columns on any device), as a
+host's conventions may want either on the same device. A change makes a menu again the other way, an open one staying open (`menu.rs`'s
+`presented`); a dropdown takes it at its next opening (`popup::dropdown` makes it again only while it is closed and gone, so its `onOpen` and
+`onClose` come once each). In a sheet a dropdown acts as on a touch screen (`DatePicker`'s tap on a day closes it) whatever the device; on the desktops
+its sheet gives the keyboard focus back to the trigger as it closes, as its popup does:
 
 | | Desktops (and desktop browsers) | Phones and tablets |
 |---|---|---|
 | `Popover` | anchored to its trigger; a press outside closes it and goes on to what is under the pointer | anchored to its trigger (what it shows belongs next to it); a press outside only closes it (a transparent backdrop overlay takes it) |
-| `Menu` | a popup at its trigger (`placement`, `align`, `offset`, `margin`), never taller than the room on its side (`onPosition`'s `available`), its items scrolling inside it; `Submenu`s cascade beside their item, on hover or press, or Right / Return on it (Left / Escape go back to it), each held to its own room, and close once the menu scrolls their item out of view; opened by a press (or the secondary button, a `ContextMenu`) with no item focused, Down / Home focus its first enabled item and Up / End its last; the keys bring the item they reach into view and page by the viewport; letters and digits move by `Select`'s typeahead among the items of the level the focus is in (an item's `accessibilityLabel`, else its text, `ElementRef::text_content`; a `MenuList`'s rows made) | a sheet at the bottom over a backdrop, below the status bar at most, its items scrolling; a `Submenu` shows its items in place of its menu's, with its `back` row (the app's: no built-in strings); Escape / back return a level. On a tablet whose horizontal size class is regular (an iPad's UIKit trait, as its own menus and popovers adapt, Mac Catalyst keeping the sheet; an Android tablet's or a touch tablet browser's window width, 600 points) the desktops' popup, its press outside taken by a transparent backdrop overlay as a `Popover`'s on touch screens: `menu.rs`'s `as_sheet`, read in the `when` that makes the surface, so a window resized across the size class makes it again the other way, an open menu staying open |
-| `ContextMenu` | the secondary button opens it at the pointer (`onContextMenu`'s `page`) with no item focused; Shift+F10 and the Menu key on the focused trigger (the web) and a screen reader's "show menu" action (macOS VoiceOver's VO-Shift-M, Windows UI Automation) open it below the trigger (`pointerType: null`, the trigger's bottom-start corner) with the keyboard focus on its first enabled item, as WAI-ARIA has it; so does the app setting `open` itself (no request from the trigger: the popup goes against the trigger's box, and back to a point if the secondary button asks again) | a finger held 400 ms on the trigger opens it as the menu's sheet, or its popup at the finger on a tablet in a regular width (observed touches: the trigger's own presses and the scroll views around it go on; 10 points of movement cancel) |
+| `Menu` | a popup at its trigger (`placement`, `align`, `offset`, `margin`), never taller than the room on its side (`onPosition`'s `available`), its items scrolling inside it; `Submenu`s cascade beside their item, on hover or press, or Right / Return on it (Left / Escape go back to it), each held to its own room, and close once the menu scrolls their item out of view; opened by a press (or the secondary button, a `ContextMenu`) with no item focused, Down / Home focus its first enabled item and Up / End its last; the keys bring the item they reach into view and page by the viewport; letters and digits move by `Select`'s typeahead among the items of the level the focus is in (an item's `accessibilityLabel`, else its text, `ElementRef::text_content`; a `MenuList`'s rows made) | a sheet at the bottom over a backdrop, below the status bar at most, its items scrolling; a `Submenu` shows its items in place of its menu's, with its `back` row (the app's: no built-in strings); Escape / back return a level. On a tablet whose horizontal size class is regular (an iPad's UIKit trait, as its own menus and popovers adapt, Mac Catalyst keeping the sheet; an Android tablet's or a touch tablet browser's window width, 600 points) and on an iPhone regular in both classes (a foldable's inner screen; a large iPhone in landscape, compact in height, keeps the sheet) the desktops' popup, its press outside taken by a transparent backdrop overlay as a `Popover`'s on touch screens: `menu.rs`'s `as_sheet`, read in the `when` that makes the surface, so a window resized across the size class makes it again the other way, an open menu staying open |
+| `ContextMenu` | the secondary button opens it at the pointer (`onContextMenu`'s `page`) with no item focused; Shift+F10 and the Menu key on the focused trigger (the web) and a screen reader's "show menu" action (macOS VoiceOver's VO-Shift-M, Windows UI Automation) open it below the trigger (`pointerType: null`, the trigger's bottom-start corner) with the keyboard focus on its first enabled item, as WAI-ARIA has it; so does the app setting `open` itself (no request from the trigger: the popup goes against the trigger's box, and back to a point if the secondary button asks again). With `closeOnPressOutside={false}` (`Menu`'s switch) a secondary click outside goes on: on its own trigger it moves the menu to the pointer and starts it over, and the user opening another `ContextMenu` of the surface closes it (`menu.rs`'s `LeftOpen`), so one is up at a time | a finger held 400 ms on the trigger opens it as the menu's sheet, or its popup at the finger on a tablet in a regular width or a foldable iPhone's inner screen (observed touches: the trigger's own presses and the scroll views around it go on; 10 points of movement cancel) |
 | `Tooltip` | after the pointer rests on the trigger for `delay` (500 ms); at once when the pointer comes to it within 300 ms after leaving a trigger whose tooltip it showed, or while that one is still up, so a toolbar's tools read in turn (a press on a trigger ends the period); and, except on macOS outside a terminal (AppKit's tooltips follow only the pointer), at once when the keyboard moves the focus to it (Tab, an arrow, a shortcut, the app's `focus()` after a key; a click that focuses it, or a focus before any input such as `autoFocus` at launch, leaves it to the pointer); leaving or pressing hides it, and so does the focus leaving (resting on it again while it goes takes it back); it takes no key, so Escape does what it does without it | while the focus a hardware keyboard moved is on the trigger (not on iOS, whose tooltips follow only the pointer), else only when the app opens it (`open`, `defaultOpen`): no pointer to rest |
 | `HoverCard` | anchored to its trigger; opens after the pointer rests on the trigger for `openDelay` (600 ms) (the keyboard focus opens and holds nothing), stays while the pointer moves between the trigger and the card, closes `closeDelay` (300 ms) after the pointer left both; Escape and a press outside close it at once | anchored to its trigger; a press on the trigger opens and closes it (`gpui-base`'s), a press outside closes it and goes on |
 | `Sheet` | an edge panel (`side`) over a backdrop | the same |
@@ -1586,7 +1605,8 @@ springs whose response is the motion's `duration` (`spring_of`). Distances from 
 
 In a terminal the stack is the status line's (`terminal_stack`, docs/dev/tui.md "Interaction"): its children stay
 mounted in the line's row (`status_line::row`, at the viewport's bottom), each hidden but the newest, so a newer
-toast replaces the one there; it claims the line (`Claim::Toast`, over a tooltip's hint) while it holds a child, takes
+toast replaces the one there. The stack keeps the root's bottom safe area at one Cell even when empty
+(`docs/dev/tui.md`). It claims the line (`Claim::Toast`) while it holds a child, takes
 no Cell where the app places it, hears Escape (not the back button), and neither expands nor moves. A `Toast` there
 applies no state classes, so it shows and goes in one frame.
 

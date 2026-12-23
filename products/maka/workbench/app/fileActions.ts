@@ -19,6 +19,7 @@
 
 import type { TreeEntry } from 'nsh/base';
 import type { Host } from './host';
+import { pathBasename } from './pathUtils.ts';
 import type { FileReadPath } from './workspaceFileState';
 
 export type FileActions = {
@@ -40,10 +41,7 @@ export function isMacOsAppBundlePath(path: string, os = currentOs()): boolean {
 }
 
 export function externalBasename(absolute: string): string {
-  const trimmed = absolute.replace(/[\\/]+$/, '');
-  if (!trimmed) return absolute;
-  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
+  return pathBasename(absolute);
 }
 
 export function localDesktop(host: Host, idiom: string) {

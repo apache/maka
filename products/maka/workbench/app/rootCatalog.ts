@@ -34,6 +34,7 @@ import {
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
 import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
+import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type { Output } from './host';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
 import {
@@ -54,9 +55,16 @@ const PAGE_SIZE = 32;
 
 type RootBotOpenChoice = NonNullable<Output<'agent', 'watchBotOutbox'>['openChoices']>[number];
 
+export type RootSessionGroupsState = {
+  readonly groups: readonly SessionGroup[];
+  readonly loaded: boolean;
+  readonly error?: unknown;
+};
+
 export type RootBotState = {
   readonly ready: boolean;
   readonly sessionId: string | null;
+  readonly activeSessionId: string | null;
   readonly unread: boolean;
   readonly unreadThrough: number | null;
   readonly hasUnreadSessionRow: boolean;
@@ -82,6 +90,7 @@ type RootRead = {
   botReady?: boolean;
   botError?: boolean;
   botSessionId?: string | null;
+  activeBotSessionId?: string | null;
   botUnread?: boolean;
   botUnreadThrough?: number | null;
   botOpenChoices?: readonly RootBotOpenChoice[];
@@ -98,6 +107,17 @@ type RootRead = {
   catalogError?: unknown;
   projectError?: unknown;
   projects?: CatalogProject[];
+  sessionGroupsToken?: object;
+  sessionGroupsStream?: RootSubscription<SessionGroupsView>;
+  sessionGroupsTimer?: ReturnType<typeof setTimeout>;
+  sessionGroups?: readonly SessionGroup[];
+  sessionGroupsLoaded?: boolean;
+  sessionGroupsError?: unknown;
+  groupedToken?: object;
+  groupedStream?: RootSubscription<AgentSessionPage>;
+  groupedTimer?: ReturnType<typeof setTimeout>;
+  groupedSessions?: Map<string, CatalogSession>;
+  groupedError?: unknown;
 };
 
 const listInput = (
@@ -131,6 +151,8 @@ export function createRootCatalog(
   let selectedWorkerToken = 0;
   const localSessions = signal<readonly CatalogSession[]>([]);
   const filter = signal<AgentSessionFilter>('all');
+  const groupedConsumers = new Set<symbol>();
+  const groupedSessionsActive = signal(false);
   const computerFilter = signal<string | null>(null);
   const extent = signal(PAGE_SIZE);
   const change = signal(0);
@@ -159,11 +181,30 @@ export function createRootCatalog(
     void close(botStream);
     stopBotWorkers(read);
   };
+  const stopGroupedSessions = (read: RootRead) => {
+    read.groupedToken = undefined;
+    clearTimeout(read.groupedTimer);
+    read.groupedTimer = undefined;
+    const groupedStream = read.groupedStream;
+    read.groupedStream = undefined;
+    void close(groupedStream);
+  };
+  const stopSessionGroups = (read: RootRead) => {
+    read.sessionGroupsToken = undefined;
+    clearTimeout(read.sessionGroupsTimer);
+    read.sessionGroupsTimer = undefined;
+    const groupsStream = read.sessionGroupsStream;
+    read.sessionGroupsStream = undefined;
+    void close(groupsStream);
+    stopGroupedSessions(read);
+  };
   cleanup(() => {
     alive = false;
+    groupedConsumers.clear();
     for (const read of sources.values()) {
       void close(read.stream);
       stopBot(read);
+      stopSessionGroups(read);
     }
     sources.clear();
   });
@@ -489,11 +530,14 @@ export function createRootCatalog(
             );
           const readyChanged = !read.botReady || Boolean(read.botError);
           const idChanged = read.botSessionId !== nextBotId;
+          const activeId = frame.activeSessionId ?? null;
+          const activeChanged = read.activeBotSessionId !== activeId;
           const unreadChanged = read.botUnread !== nextUnread;
           const throughChanged = read.botUnreadThrough !== nextUnreadThrough;
           read.botReady = true;
           read.botError = false;
           read.botSessionId = nextBotId;
+          read.activeBotSessionId = activeId;
           read.botUnread = nextUnread;
           read.botUnreadThrough = nextUnreadThrough;
           read.botOpenChoices = nextOpenChoices;
@@ -505,7 +549,14 @@ export function createRootCatalog(
               read.botWorkers = [];
             }
           }
-          if (readyChanged || idChanged || unreadChanged || throughChanged || openChoicesChanged) {
+          if (
+            readyChanged ||
+            idChanged ||
+            activeChanged ||
+            unreadChanged ||
+            throughChanged ||
+            openChoicesChanged
+          ) {
             publish();
           }
         }
@@ -517,10 +568,161 @@ export function createRootCatalog(
       } finally {
         if (stream && read.botStream === stream) {
           read.botStream = undefined;
+          if (owns(read) && read.activeBotSessionId) {
+            read.activeBotSessionId = null;
+            publish();
+          }
         }
         await close(stream);
         if (owns(read)) {
           read.botTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
+      }
+    };
+    void connect();
+  };
+
+  const syncGroupedSessions = (read: RootRead) => {
+    const shouldRun =
+      owns(read) &&
+      !read.mirrored &&
+      read.root.rootId !== excludedCatalogRootId() &&
+      read.filter === 'all' &&
+      groupedSessionsActive() &&
+      (read.sessionGroups?.length ?? 0) > 0;
+    if (!shouldRun) {
+      const hadData = Boolean(read.groupedSessions?.size || read.groupedError !== undefined);
+      stopGroupedSessions(read);
+      read.groupedSessions = undefined;
+      read.groupedError = undefined;
+      if (hadData && owns(read)) publish();
+      return;
+    }
+    if (read.groupedToken !== undefined) return;
+    const token = {};
+    read.groupedToken = token;
+    let delay = 250;
+    const client = rootClient(read.root.rootId);
+    const stillNeeded = () =>
+      owns(read) &&
+      read.groupedToken === token &&
+      !read.mirrored &&
+      read.root.rootId !== excludedCatalogRootId() &&
+      read.filter === 'all' &&
+      groupedSessionsActive() &&
+      (read.sessionGroups?.length ?? 0) > 0;
+    const groupedQuery = (position: AgentSessionPosition = { kind: 'start' }) => ({
+      kind: 'agent' as const,
+      filter: 'all' as const,
+      rootsOnly: false,
+      scope: { kind: 'grouped' as const },
+      position,
+    });
+    const connect = async () => {
+      read.groupedTimer = undefined;
+      if (!stillNeeded()) return;
+      let stream: RootSubscription<AgentSessionPage> | undefined;
+      try {
+        stream = await client.subscribe('catalog', groupedQuery());
+        if (!stillNeeded()) {
+          await close(stream);
+          return;
+        }
+        read.groupedStream = stream;
+        let lastRevision: string | null = null;
+        while (stillNeeded() && read.groupedStream === stream) {
+          const page = await stream.next();
+          if (!stillNeeded() || read.groupedStream !== stream) return;
+          if (page === null) break;
+          delay = 250;
+          if (lastRevision === page.revision) continue;
+          let tail = page;
+          const rows = new Map<string, CatalogSession>(
+            page.sessions.map((session) => [session.id, session]),
+          );
+          const seenCursors = new Set<string>();
+          while (tail.after && !seenCursors.has(tail.after)) {
+            seenCursors.add(tail.after);
+            const next = await client.query(
+              'agent',
+              'list',
+              groupedQuery({ kind: 'after', cursor: tail.after }),
+            );
+            if (!stillNeeded() || read.groupedStream !== stream) return;
+            if (next.sessions.length === 0 || next.after === tail.after) break;
+            let added = 0;
+            for (const session of next.sessions) {
+              if (!rows.has(session.id)) added += 1;
+              rows.set(session.id, session);
+            }
+            if (added === 0) break;
+            tail = next;
+          }
+          lastRevision = page.revision;
+          read.groupedSessions = rows;
+          read.groupedError = undefined;
+          publish();
+        }
+      } catch (reason) {
+        if (stillNeeded()) {
+          read.groupedError = reason;
+          publish();
+        }
+      } finally {
+        if (stream && read.groupedStream === stream) read.groupedStream = undefined;
+        await close(stream);
+        if (stillNeeded() && !read.groupedStream && !read.groupedTimer) {
+          read.groupedTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
+      }
+    };
+    void connect();
+  };
+
+  const watchSessionGroups = (read: RootRead) => {
+    stopSessionGroups(read);
+    const token = {};
+    read.sessionGroupsToken = token;
+    const ownsWatch = () => owns(read) && read.sessionGroupsToken === token && !read.mirrored;
+    let delay = 250;
+    const client = rootClient(read.root.rootId);
+    const connect = async () => {
+      read.sessionGroupsTimer = undefined;
+      if (!ownsWatch()) return;
+      let stream: RootSubscription<SessionGroupsView> | undefined;
+      try {
+        stream = await client.subscribe('watchSessionGroups', {});
+        if (!ownsWatch()) {
+          await close(stream);
+          return;
+        }
+        read.sessionGroupsStream = stream;
+        let lastRevision: string | null = null;
+        while (ownsWatch() && read.sessionGroupsStream === stream) {
+          const next = await stream.next();
+          if (!ownsWatch() || read.sessionGroupsStream !== stream) return;
+          if (next === null) break;
+          delay = 250;
+          if (lastRevision === next.revision && read.sessionGroupsLoaded) continue;
+          lastRevision = next.revision;
+          read.sessionGroups = next.groups;
+          read.sessionGroupsLoaded = true;
+          read.sessionGroupsError = undefined;
+          syncGroupedSessions(read);
+          publish();
+        }
+      } catch (reason) {
+        if (ownsWatch()) {
+          read.sessionGroupsError = reason;
+          publish();
+        }
+      } finally {
+        if (stream && read.sessionGroupsStream === stream) read.sessionGroupsStream = undefined;
+        await close(stream);
+        if (ownsWatch() && !read.sessionGroupsStream && !read.sessionGroupsTimer) {
+          read.sessionGroupsTimer = setTimeout(() => void connect(), delay);
           delay = Math.min(delay * 2, 10_000);
         }
       }
@@ -533,6 +735,7 @@ export function createRootCatalog(
     read.stream = undefined;
     void close(stream);
     stopBot(read);
+    stopSessionGroups(read);
   };
 
   effect(() => {
@@ -601,6 +804,7 @@ export function createRootCatalog(
       } else {
         void watch(read);
         watchBot(read);
+        watchSessionGroups(read);
         if (currentFilter === 'all') void loadProjects(read);
       }
       changed = true;
@@ -862,6 +1066,7 @@ export function createRootCatalog(
       map.set(rootId, {
         ready: Boolean(read.botReady),
         sessionId: botId,
+        activeSessionId: read.activeBotSessionId ?? null,
         unread: Boolean(read.botUnread),
         unreadThrough: read.botUnread ? (read.botUnreadThrough ?? null) : null,
         hasUnreadSessionRow,
@@ -911,12 +1116,58 @@ export function createRootCatalog(
     return rows;
   });
 
+  const groupedRows = computed<readonly ScopedCatalogRow[]>(() => {
+    change();
+    if (filter() !== 'all' || !groupedSessionsActive()) return [];
+    const scopedRoot = computerFilter();
+    const excluded = excludedCatalogRootId();
+    const rows: ScopedCatalogRow[] = [];
+    for (const [rootId, read] of sources) {
+      if (read.mirrored || rootId === excluded || !read.groupedSessions?.size) continue;
+      if (scopedRoot !== null && rootId !== scopedRoot) continue;
+      const botSessionId = read.botSessionId;
+      for (const session of read.groupedSessions.values()) {
+        if (
+          botSessionId &&
+          (session.id === botSessionId ||
+            session.parentSessionId === botSessionId ||
+            session.ancestorIds?.includes(botSessionId))
+        ) {
+          continue;
+        }
+        rows.push({
+          ref: { rootId, sessionId: session.id, kind: session.kind },
+          session,
+        });
+      }
+    }
+    return rows;
+  });
+
+  const sessionGroups = computed<ReadonlyMap<string, RootSessionGroupsState>>(() => {
+    change();
+    const excluded = excludedCatalogRootId();
+    const map = new Map<string, RootSessionGroupsState>();
+    for (const [rootId, read] of sources) {
+      if (read.mirrored || rootId === excluded) continue;
+      if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
+      map.set(rootId, {
+        groups: read.sessionGroups ?? [],
+        loaded: Boolean(read.sessionGroupsLoaded),
+        error: read.sessionGroupsError ?? read.groupedError,
+      });
+    }
+    return map;
+  });
+
   return {
     filter,
     merged,
     unreadReady,
     unreadSessions,
     botStates,
+    groupedRows,
+    sessionGroups,
     groups: computed(() => {
       change();
       if (filter() !== 'all') return [];
@@ -944,6 +1195,30 @@ export function createRootCatalog(
         extent.set(PAGE_SIZE);
         computerFilter.set(next);
       }
+    },
+    acquireGroupedSessions(): () => void {
+      const lease = Symbol('root-grouped-sessions');
+      if (alive) {
+        const wasEmpty = groupedConsumers.size === 0;
+        groupedConsumers.add(lease);
+        if (wasEmpty) {
+          groupedSessionsActive.set(true);
+          for (const read of sources.values()) {
+            syncGroupedSessions(read);
+          }
+        }
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        if (groupedConsumers.delete(lease) && groupedConsumers.size === 0) {
+          groupedSessionsActive.set(false);
+          for (const read of sources.values()) {
+            syncGroupedSessions(read);
+          }
+        }
+      };
     },
     more() {
       if (merged().hasMore && merged().waitingFor === null) extent.set(extent() + PAGE_SIZE);

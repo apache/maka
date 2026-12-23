@@ -53,4 +53,21 @@ public final class NshComponentContext {
     public void setSize(float width, float height) {
         view.componentSize(id, width, height);
     }
+
+    /**
+     * Moves NSH's keyboard focus to the Tab stop after the component, as
+     * Tab from it would: a component whose own controls end hands the focus
+     * back. Any thread; it moves on the UI thread.
+     */
+    public void focusNext() {
+        view.componentFocusMove(id, true);
+    }
+
+    /**
+     * Moves NSH's keyboard focus to the Tab stop before the component, as
+     * Shift+Tab from it would. Any thread; it moves on the UI thread.
+     */
+    public void focusPrevious() {
+        view.componentFocusMove(id, false);
+    }
 }

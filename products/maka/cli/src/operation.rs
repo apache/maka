@@ -22,11 +22,18 @@
 
 use maka_host_runtime::HostError;
 use serde::Serialize;
-use std::{future::Future, io::Write, process::Stdio, time::Duration};
+use std::{
+    future::Future,
+    io::{IsTerminal, Write},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::Instant,
 };
+
+pub(crate) const UPDATE_TIMEOUT_MS: u64 = 600_000;
 
 tokio::task_local! {
     static DEADLINE: Instant;
@@ -131,8 +138,11 @@ pub(super) async fn observe(timeout: Duration, input: Input) -> Result<(), HostE
             Input::JoinToken => Some(crate::server::read_join_token().await?.into_bytes()),
         };
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
+        command.arg("--operation-worker");
+        if std::io::stdout().is_terminal() {
+            command.arg("--operation-stdout-tty");
+        }
         command
-            .arg("--operation-worker")
             .args(std::env::args_os().skip(1))
             .stdin(if input.is_some() {
                 Stdio::piped()

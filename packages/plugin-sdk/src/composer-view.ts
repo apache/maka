@@ -23,6 +23,7 @@ import type {
   AgentFileCandidates,
   AgentQueue,
   AgentExecution,
+  AgentGoalDetail,
   AgentGoalView,
   GoalControl,
   RunId,
@@ -120,11 +121,13 @@ export interface ComposerAttachmentTarget {
   id: string;
 }
 
-/** Native paste payload matching `RichEditorPastedFiles` (`RichEditorFile` entries). */
+/** Native paste payload matching `ComposerPastedFiles` (`RichEditorFile` entries). */
 export interface ComposerPaste {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
   tooLarge?: { name: string }[];
+  /** Original pasted text for terminal path-list guesses, inserted as text if paths do not exist. */
+  fallbackText?: string | null;
 }
 
 /**
@@ -197,6 +200,7 @@ export interface ComposerGoal {
   pending(): boolean;
   error(): string;
   create(objective: string, tokenBudget: number | null): Promise<boolean>;
+  edit(expected: AgentGoalDetail, objective: string): Promise<boolean>;
   change(action: GoalControl, budget?: { tokenBudget: number | null }): Promise<boolean>;
 }
 

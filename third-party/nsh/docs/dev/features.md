@@ -63,6 +63,12 @@ development host is built on this machine: it builds WebKitGTK only when the bun
 code spells `WebView` or `web_view`, or `nsh.json` keeps it (`rust_app.rs` `dev_host_web_view`). A `WebView` added
 while `nsh run` is running shows a placeholder, with a warning, until `nsh run` starts again. The web links per app by what it imports (`docs/dev/browser-js-size.md`).
 
+A host reports the parts whose absence makes a package fail to load (`nsh/base`'s `editor`, `diff`, `rich-editor`,
+`plot`, `term`, `emoji-picker`; the `zlib` and `crypto` modules; `nsh-extra`'s modules as `extra-<module>`) in its
+profile (`nsh_engine::host_profile`, [signed-packages.md](signed-packages.md)). A part is named after the gate a bundle
+links it by (`nsh_part_rich_editor`: `rich-editor`), not after a Cargo feature: the `editor` feature has two parts. A
+new such part goes in `nsh_engine::HOST_PARTS`, and the part's registration records it with `Registry::provides`.
+
 A part that is off leaves `nsh_base` altogether, so Rust using it does not compile. JS fails at load: `Could not find
 export 'Editor' in module 'nsh/base'`. Nothing checks at build time that an app's imports match its runtime's features,
 because `nsh` bundles against every part.

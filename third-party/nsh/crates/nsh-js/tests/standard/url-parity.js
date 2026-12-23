@@ -16,9 +16,10 @@ globalThis.urlParityFixture = function (url) {
       url.format(value, { unicode: true })];
   });
   const options = sources.map(source => url.urlToHttpOptions(new url.URL(source)));
+  const toPath = value => { try { return url.fileURLToPath(value); } catch (error) { return error.name; } };
   const paths = ['file:///a%20b.txt', 'file:///a%2Fb', 'file://server/share/a',
-    'file:///C:/hello%20world', 'https://example.com/not-file'].map(source =>
-      [url.fileURLToPath(source), url.fileURLToPath(new url.URL(source))]);
+    'file:///C:/hello%20world', 'file:///%E4%BD%A0%E5%A5%BD.txt', 'https://example.com/not-file'].map(source =>
+      [toPath(source), toPath(new url.URL(source))]);
   const files = ['/a b#%.txt', '/你好/file.txt'].map(path => {
     const file = url.pathToFileURL(path);
     return [file.href, file instanceof url.URL, url.fileURLToPath(file)];

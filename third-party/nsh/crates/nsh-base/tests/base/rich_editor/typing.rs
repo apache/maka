@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use nsh_base::rich_editor::state::TextSelection;
+use nsh_base::rich_editor::state::{TextSelection, TransactionOrigin};
 
 use super::*;
 
@@ -706,6 +706,91 @@ fn on_ios_an_app_answering_a_followed_caret_refills_the_sink() {
     assert_eq!(sink(&app).as_deref(), Some("a/"));
 }
 
+/// A session whose listener puts a space before an "@" typed right after a
+/// word, its caret at the end of "ab".
+fn spacing_session(os: Os) -> Headless {
+    let made = session(paragraphs(&["ab"]));
+    let answer = made.clone();
+    made.subscribe(Arc::new(move |state| {
+        if doc_text(state.doc()).starts_with("ab@") {
+            let mut tr = state.tr();
+            tr.insert_text(" ", Some(3), None);
+            answer.dispatch(tr).unwrap();
+        }
+    }));
+    let mut app = start_session(move || made.clone(), os, true, Idiom::Desktop);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 3-3");
+    app
+}
+
+/// The orders the platforms report an edit of the sink in, whether the
+/// edit's caret comes before its text: UIKit and AppKit report it first,
+/// Android and GPUI after.
+const EDIT_ORDERS: [(Os, bool); 4] = [
+    (Os::Ios, true),
+    (Os::MacOs, true),
+    (Os::Android, false),
+    (Os::MacOs, false),
+];
+
+/// An edit of the sink to `text` with its caret at the end, as a platform
+/// that reports the caret first (`caret_first`) or after the text does.
+fn sink_edit(app: &mut Headless, text: &str, caret_first: bool) {
+    let at = u32::try_from(text.encode_utf16().count()).unwrap();
+    if caret_first {
+        sink_caret_then_text(app, at, text);
+    } else {
+        sink_text(app, text);
+        sink_caret(app, at);
+    }
+    app.wait(Duration::from_millis(100)).unwrap();
+}
+
+/// An app that answers typing with a transaction (a listener that puts a
+/// space before an "@") sets the sink to a longer text while the platform
+/// still edits the one it held. The caret the platform reports after such
+/// an edit is that edit's: read in the text the sink was set to since, it
+/// would be a move back, and the editor's caret would step back before the
+/// letter just typed.
+#[test]
+fn typing_an_app_answers_leaves_the_caret_after_it() {
+    for (os, caret_first) in EDIT_ORDERS {
+        let mut app = spacing_session(os);
+        sink_edit(&mut app, "ab@", caret_first);
+        see(&mut app, &doc("ab @"));
+        see(&mut app, "Sel 5-5");
+        // Typed before "ab @" reached the platform.
+        sink_edit(&mut app, "ab@c", caret_first);
+        see(&mut app, &doc("ab @c"));
+        see(&mut app, "Sel 6-6");
+        assert_eq!(sink(&app).as_deref(), Some("ab @c"));
+    }
+}
+
+/// The caret the user then moves to where that edit left it, in the text the
+/// app set, is followed, whether the edit's caret came before its text or
+/// after it, and whether the platform reports the caret of the text set
+/// (UIKit, AppKit, Android) or not (GPUI).
+#[test]
+fn a_caret_moved_to_where_an_answered_edit_left_it_is_followed() {
+    for (os, caret_first) in EDIT_ORDERS {
+        for reports_set_text in [true, false] {
+            let mut app = spacing_session(os);
+            sink_edit(&mut app, "ab@", caret_first);
+            see(&mut app, &doc("ab @"));
+            if reports_set_text {
+                sink_caret(&mut app, 4);
+            }
+            see(&mut app, "Sel 5-5");
+            sink_caret(&mut app, 3);
+            app.wait(Duration::from_millis(100)).unwrap();
+            see(&mut app, "Sel 4-4");
+        }
+    }
+}
+
 /// A deletion the platform makes in the sink is replayed as one Backspace
 /// per grapheme it took, as each deletes one: on iOS the sink holds the
 /// text before the caret, where UIKit deletes a skin-toned emoji or a
@@ -862,6 +947,38 @@ fn on_macos_typing_after_a_caret_the_app_placed_follows_the_caret() {
     see(&mut app, "Sel 8-8");
     app.type_text("id:editor", "Z").unwrap();
     see(&mut app, &doc("Cloud协作Z"));
+    see(&mut app, "Sel 9-9");
+}
+
+/// On macOS a collaborator's edit before the caret sets the sink to the new
+/// text before it ("one "), and AppKit may type the next keys into the text
+/// it held before ("") without taking that value. Each key's caret comes a
+/// turn before its text and reads as a move back in the value set ("t|" is
+/// offset 1, inside "one "): it waits for the text, which types the key at
+/// the editor's caret. Followed at once, the caret would step back into
+/// "one" and the rest of the keys would land there ("onwo e tThe", #6450).
+#[test]
+fn on_macos_typing_after_a_remote_edit_before_the_caret_stays_at_the_caret() {
+    let made = session(paragraphs(&["The"]));
+    let app_session = made.clone();
+    let mut app = start_session(move || made.clone(), Os::MacOs, true, Idiom::Desktop);
+    focus(&mut app);
+    see(&mut app, "Sel 1-1");
+    assert_eq!(sink(&app).as_deref(), Some(""));
+    // A collaborator inserts "one " at the caret.
+    let state = app_session.state();
+    let mut tr = state.tr();
+    tr.insert_text("one ", None, None);
+    tr.set_origin(TransactionOrigin::Remote("peer".into()));
+    app_session.dispatch(tr).unwrap();
+    see(&mut app, &doc("one The"));
+    see(&mut app, "Sel 5-5");
+    // AppKit keeps typing into the text it held, reporting each key's caret
+    // a turn before its text.
+    for (i, typed) in ["t", "tw", "two", "two "].iter().enumerate() {
+        sink_caret_then_later_text(&mut app, i as u32 + 1, typed);
+    }
+    see(&mut app, &doc("one two The"));
     see(&mut app, "Sel 9-9");
 }
 

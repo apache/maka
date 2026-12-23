@@ -1,8 +1,8 @@
 ---
 title: nshm
 description: "nshm (NSH modules): packages of components, modules and classes that any Native Shell app installs with nsh add, as Rust crates or pure TSX; versions, the lock file, the shared installation, platform nshm, and how to write and publish one."
-order: 5.7
-group: start
+order: 20
+group: rust
 ---
 
 # nshm
@@ -126,7 +126,7 @@ A Rust nshm is also added to the `[dependencies]` of the app's own crate when it
 
 The hosts of an app whose Rust comes from nshm only are built with the nsh that runs the app: a release with its crates from crates.io, a nightly with those of its own commit, an `nsh` built in a checkout with the checkout's. `nsh-extra` is released together with nsh, so an app that asks for it by version gets the `nsh-extra` of that same nsh (an app with a crate of its own, the one of the nsh its crate uses), and `nsh.lock` records which. A requirement written for an earlier nsh (`"^0.7"` under nsh 0.8) takes this nsh's, and `nsh update` moves the requirement to that version; one for a later nsh is an error that names both and asks to upgrade nsh with `nsh upgrade`, as `bun upgrade` upgrades Bun. A `"path"`, `"github"` or `"git"` entry for it is used as written.
 
-An app with a crate of its own can also depend on a Rust nshm in its `Cargo.toml` alone, as on any other crate, from crates.io, Git (a crate in a subdirectory of the repository too) or a path. `nsh` finds the Rust nshm among the crate's dependencies, direct or not, and links them as it links those of `"dependencies"`: their `#[native_module]` entries run when the app starts, with the features the crate turns on, in `nsh run`, `nsh test` and the packages alike, and TSX imports them by their specifiers. One listed in `"dependencies"` too is linked once.
+An app with a crate of its own can also depend on a Rust nshm in its `Cargo.toml` alone, as on any other crate, from crates.io, Git (a crate in a subdirectory of the repository too) or a path. `nsh` finds the Rust nshm among the crate's dependencies, direct or not, and links them as it links those of `"dependencies"`: their `#[native_module]` entries run when the app starts, with the features the crate turns on, in `nsh run`, `nsh test` and the packages alike, and TSX imports them by their specifiers. A signed package lists those its bundle imports among the nshm it needs, as it lists those of `nsh.lock` ([Signed packages](./signed-packages.md)). One listed in `"dependencies"` too is linked once.
 
 A crate that holds several modules keeps each behind a Cargo feature, so an app turns on only those it uses and pays
 only their size, permissions and store declarations. `--features` turns them on, and the entry takes the object form:
@@ -654,7 +654,7 @@ function toggle() {
 - `start` returns the session at once. It reports, in this order: `start` when the microphone is on and the recognizer
   listens, `result` each time the transcript changes (`text` is always the whole transcript so far, so the app shows
   it as it is), and one `end`, after which nothing comes. `stop()` stops listening and lets the recognizer finish
-  what it heard: a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
+  what it heard: on success, a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
   error. One session runs at a time, as there is one microphone: starting another ends the one running. A new
   session of the same app in the same view ends it as `abort()` does, without an error; one that another app or
   view of the process starts (an embedding app's other `AppView`) ends it with `"audio-capture"`, as the microphone
@@ -669,6 +669,9 @@ function toggle() {
   dictation language and a microphone, in browsers with the Web Speech API (Chromium-based browsers such as Chrome
   and Edge, and Safari), and wherever the app gave the module a recognizer of its own. It is `false` on Linux and in
   terminal apps.
+- On iOS, an interruption or a change of audio device ends capture with `"audio-capture"`.
+  If recognition fails or `stop()` times out, check `end.error`: `end.text` can still contain interim text.
+  Only a `result` with `isFinal: true` confirms the transcript.
 - On the web the page needs a secure context (HTTPS, or `localhost` while developing) for the microphone, and a page
   that embeds the app in an iframe allows it (`allow="microphone"`). Chrome recognizes with its online service, so
   `"network"` reports a lost connection.
@@ -695,7 +698,7 @@ async fn dictate() -> String {
     let mut text = String::new();
     while let Some(event) = recognition.next().await {
         match event {
-            SpeechEvent::Result { text: heard, .. } => text = heard,
+            SpeechEvent::Result { text: heard, is_final: true } => text = heard,
             SpeechEvent::End { .. } => break,
             _ => {}
         }
@@ -843,6 +846,68 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh add` checks against the running `nsh` before anything compiles. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
 
 [nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
+
+An app reports the Rust nshm it links by the crate each `#[native_module]` set comes from: its package name and
+version. Together with the runtime's version and the optional parts it serves (`plot`,
+`rich-editor`, the `zlib` module, `nsh-extra`'s `extra-camera`…), this is the app's host profile (`nsh_engine::host_profile`), which a package's needs
+are checked against before it runs ([Signed packages](./signed-packages.md)). Publish an nshm with a version that says
+what changed, as for any crate: an app linking `0.3.4` runs packages built against `0.3.0` up to `0.3.4`; publish
+`0.4.0` for a breaking change.
+`nsh-extra` and NSH's other own nshm go with the runtime's version, so a package's `minRuntime` covers them.
+
+### Recording its API
+
+A host links one version of an nshm and runs packages built against others, so each version of a Rust nshm says what it offers. `nsh compat record`, run in the nshm's crate, writes its API record:
+
+```text
+nsh-api/
+  types/my-gauge.d.ts   the declarations apps build against
+  since.txt             the version that first offered each declaration and member
+```
+
+```text
+my-gauge.d.ts: Gauge 0.1.0
+my-gauge.d.ts: GaugeProps 0.1.0
+my-gauge.d.ts: GaugeProps.size 0.2.0
+my-gauge.d.ts: GaugeProps.value 0.1.0
+```
+
+Record it after setting the version of a release, and commit it with the crate: a declaration keeps the version it was first recorded with, and a new one takes the crate's version. The record is part of the published crate, so a `Cargo.toml` `include` list names `nsh-api/`. The record describes the crate with all of its features, the API any app can link; `--features` names the ones to describe instead. The program that describes the crate is generated in its `.nsh/`, which stays out of version control as in an app.
+
+Apps read the record of the version they lock. `nsh publish` refuses a package that requires an older version than the
+one that first offered what the package uses (its components and their props, the members of its modules, its classes,
+and the types of what it passes and gets back), and `nsh check` warns when the app's `nsh.json` accepts such a version
+([Signed packages](./signed-packages.md#native-code-a-package-needs)). What the bundle cannot tell, such as props passed
+by a spread, counts as everything, and so do a class and an object a function returns, since the package may use any of
+their members. The record has no version of its own for a member declared inline (it counts as its export's) or for a
+value added to the type of an existing prop or parameter, and it does not describe behavior: the check cannot see
+changes there. An nshm from Git is told apart by its version alone: tag every version (`v0.3.0`) and bump the version
+after a tag, since `nsh publish` and `nsh check` warn when the locked commit is not the tag of its version.
+
+### Checking it in CI
+
+`nsh compat check`, run in the nshm's crate, fails when a release would break the packages built against the last one:
+
+1. **Fresh.** The committed `nsh-api/` is what `nsh compat record` writes from the sources now.
+2. **Shipped.** `cargo package` puts the record in the crate.
+3. **Compatible.** It compares the record with the one of the highest published version at or below the crate's. That version comes from crates.io, or from the version tags (`v0.3.1`) of the `repository` of a crate with `publish = false`, and is installed as `nsh add` installs nshm. Within a compatible version line, the one hosts accept (`0.3.0` to `0.3.4`), what shipped stays: nothing is removed, a declaration only widens (a union gains values, a parameter becomes optional), what apps pass in gains optional members only, and every name keeps its version. A new name has a version after the last release. A breaking version (`0.4.0`) lists what changed and does not fail. A removal made for security is listed in `nsh-api/closed.txt`, one `<name> -- <reason>` a line, with the name as the check reports it.
+
+It exits with 0 when the nshm is compatible or nothing is published to compare with, 1 when it breaks or the record is stale or left out, and 2 when no published version could be read (the registry or the network failed), so CI tells "unknown" from "broken". `--baseline 0.3.1` compares with that version, `--baseline <DIR>` with the crate in a directory, and `--format json` prints the result as JSON with stable codes.
+
+```yaml
+# .github/workflows/api.yml
+name: API
+on: [push, pull_request]
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: native-shell/setup-nsh@v1
+      - run: nsh compat check
+```
+
+A published version keeps the record it shipped, and a new name is dated with the crate's version when it is recorded. So set the version of the next release in `Cargo.toml` with its first API change, run `nsh compat record` and commit with each change, and publish.
 
 ### What the packaged app needs
 
@@ -993,6 +1058,47 @@ A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` bes
 ### Dependencies
 
 An nshm lists the nshm it needs in its `nsh.json` `"dependencies"`, in the app's form: from crates.io or Git, with a version requirement as wide as it works with, so that apps and the other nshm they use can agree on one version. A published nshm cannot depend on a directory, nor name `"targets"`: the app chooses where what it links goes ([Using an nshm](#using-an-nshm)). The app's own entry for a package decides where it comes from: an app can take an nshm its nshm depend on from a fork or a local directory while their version requirements still apply.
+
+### Build scripts
+
+When an app's crate, or an nshm it uses, asks for another NSH version than the `nsh` building it, nsh builds it
+*retargeted*: from a generated copy of its manifest in the build's own workspace, with the same sources, build script
+and features, and its NSH dependencies at this version. Cargo then gives the build script that generated folder as
+`CARGO_MANIFEST_DIR`, not the crate's, and no setting of Cargo's can change that. A build script that reads files
+relative to its crate (a file next to its `Cargo.toml`, the workspace's root manifest for the version) finds its folder
+in the file `nsh-source-dir` next to the generated manifest: its absolute path, as UTF-8. The file is there only in a
+retargeted build, so the script falls back to `CARGO_MANIFEST_DIR`:
+
+```rust
+// build.rs
+use std::path::PathBuf;
+
+/// The crate's own folder, also when nsh builds it retargeted.
+fn crate_dir() -> PathBuf {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
+        Err(_) => PathBuf::from(manifest),
+    }
+}
+
+fn main() {
+    let root = crate_dir().join("../../Cargo.toml");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let version = std::fs::read_to_string(&root).unwrap();
+    // …
+}
+```
+
+The script watches `nsh-source-dir` only when it is there: Cargo counts a watched file that does not exist as changed,
+and would run the script and rebuild the crate on every build. Once a build script prints any `cargo:rerun-if-changed`,
+Cargo no longer runs it again whenever a file in the package changes, only when a listed file does: list every file the
+script reads. Paths given to `cargo:rerun-if-changed` relative to the crate resolve against `CARGO_MANIFEST_DIR` too:
+give them as absolute paths, from `crate_dir()`. `include_str!` and `include_bytes!` in the crate's sources are
+relative to the source file and need nothing.
 
 ## Platform nshm
 

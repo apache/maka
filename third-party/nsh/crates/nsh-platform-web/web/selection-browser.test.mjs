@@ -470,3 +470,46 @@ test('a press in a selectable view puts its lists\' cells in order, but for a se
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+// A field's selectionColor is its selection's background (#6037's rule,
+// the core computes the color into `--nsh-selection`); a field without one
+// keeps the browser's highlight.
+test('an input\'s selectionColor is its selection\'s background', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <style>body { margin:0; font:16px/20px sans-serif; } #app { width:300px; height:200px; }</style>
+    <div id="app"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      try {
+        const p = new Player(document.querySelector('#app'), { history: false });
+        p.size = [300, 200];
+        p.wasm = new Proxy({}, { get: () => () => -1 });
+        p.call = (f) => f(p.wasm);
+        p.event = () => {};
+        Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} }); p.views.set(1, p.root);
+        p.apply([['c', 2, 'view'], ['c', 4, 'view'], ['i', 1, 2, null], ['i', 1, 4, null],
+          ['f', 2, 0, 0, 300, 40], ['f', 4, 0, 60, 300, 40],
+          ['css', 'nsh-sel1', 'color:#000000;--nsh-selection:rgba(37,99,235,0.200);'],
+          ['in', 2, { multiline: false, selectionColor: true }, 'nsh-sel1'],
+          ['in', 4, { multiline: false }, null]]);
+        const background = (id) => getComputedStyle(p.view(id)._field, '::selection').backgroundColor;
+        check(background(2) === 'rgba(37, 99, 235, 0.2)', 'the field with a color: ' + background(2));
+        check(background(4) !== background(2), 'the field without one: ' + background(4));
+        // Set off again: the browser's.
+        p.apply([['in', 2, { multiline: false }, null]]);
+        check(background(2) === background(4), 'the field set off: ' + background(2));
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

@@ -457,6 +457,15 @@ impl Geometry {
         out
     }
 
+    /// Whether `at` lies inside the drawn boxes of `from..to`.
+    pub(crate) fn range_contains_point(&self, from: usize, to: usize, at: Point<Points>) -> bool {
+        from < to
+            && self
+                .range_rects(from, to)
+                .iter()
+                .any(|bounds| bounds.contains(&at))
+    }
+
     /// What [`Self::text_range_rects`] of `from..to` in textblock `id`
     /// depends on besides the block's layout: its range and the
     /// selection's part of it. `None` without the block.

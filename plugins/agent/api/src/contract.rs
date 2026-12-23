@@ -75,6 +75,8 @@ mod compaction;
 pub use compaction::*;
 mod system_prompt;
 pub use system_prompt::*;
+mod room_invites;
+pub use room_invites::*;
 mod session_tools;
 pub use session_tools::*;
 
@@ -370,9 +372,10 @@ pub struct Create {
     /// Immutable memory privacy boundary; descendants inherit it.
     #[serde(default)]
     pub incognito: bool,
-    /// Rooms receive messages without running a model. Their mentions address Agent sessions.
     #[serde(default)]
     pub kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
     /// Apply a file-driven Agent Role by slug at creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<crate::role::RoleSlug>,
@@ -1763,6 +1766,8 @@ pub struct HistoryLandmarks {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentHistoryLandmark")]
 pub struct HistoryLandmark {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_reply: Option<RoomReply>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
     pub imported_turn: Option<maka_agent_facts::history_snapshot::ImportedTurnOrdinal>,
     pub order: HistoryOrder,
@@ -2066,6 +2071,10 @@ pub struct RoomStateRead {
 pub struct RoomStateView {
     pub session_id: String,
     pub topic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_avatar_id: Option<String>,
     pub members: Vec<maka_agent_facts::room::RoomMember>,
     pub pinned: Vec<RoomMessage>,
 }
@@ -2075,6 +2084,8 @@ impl From<maka_agent_facts::room::RoomState> for RoomStateView {
         Self {
             session_id: state.session_id,
             topic: state.topic,
+            owner_display_name: state.owner_display_name,
+            owner_avatar_id: state.owner_avatar_id,
             members: state.members,
             pinned: state.pinned.into_iter().map(RoomMessage::from).collect(),
         }
@@ -2118,6 +2129,17 @@ pub struct RoomSearchResult {
 )]
 #[schemars(rename = "AgentRoomManageAction")]
 pub enum RoomManageAction {
+    ReadCore,
+    SetLayout {
+        layout: maka_room_runtime::RoomLayout,
+    },
+    AttachGuestAgent {
+        local_session_id: String,
+        agent_title: Option<String>,
+    },
+    DetachGuestAgent {
+        local_session_id: String,
+    },
     SetTopic {
         topic: String,
     },
@@ -2160,6 +2182,64 @@ pub enum RoomManageAction {
     DeleteMessage {
         message_id: String,
     },
+    RenameGuestMember {
+        membership_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+    },
+    RenameMember {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
+        #[schemars(length(min = 1))]
+        session_id: String,
+        display_name: String,
+    },
+    SetMemberAvatar {
+        target: RoomAvatarTarget,
+        #[schemars(length(min = 1))]
+        data_base64: String,
+    },
+    ClearMemberAvatar {
+        target: RoomAvatarTarget,
+    },
+    SetGuestAgent {
+        #[serde(default)]
+        local_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentRoomAvatarTarget")]
+pub enum RoomAvatarTarget {
+    Owner,
+    Member {
+        #[schemars(length(min = 1))]
+        session_id: String,
+    },
+    RemoteMember {
+        #[schemars(length(min = 1))]
+        root_id: String,
+        #[schemars(length(min = 1))]
+        session_id: String,
+    },
+    GuestHuman {
+        #[schemars(length(min = 1))]
+        membership_id: String,
+    },
+    GuestAgent {
+        #[schemars(length(min = 1))]
+        membership_id: String,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2180,6 +2260,12 @@ pub struct RoomManage {
 )]
 #[schemars(rename = "AgentRoomManageResult")]
 pub enum RoomManageResult {
+    Core {
+        core: maka_agent_facts::room::RoomCore,
+    },
+    LayoutUpdated {
+        layout: maka_room_runtime::RoomLayout,
+    },
     TopicUpdated {
         topic: String,
     },
@@ -2200,6 +2286,32 @@ pub enum RoomManageResult {
     },
     MessageUpdated {
         message: Box<RoomMessage>,
+    },
+    GuestMemberRenamed {
+        membership_id: String,
+        human_display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+    },
+    MemberRenamed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        title: String,
+    },
+    MemberAvatarUpdated {
+        target: RoomAvatarTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avatar_id: Option<String>,
+    },
+    GuestAgentUpdated {
+        membership_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
     },
 }
 
@@ -2433,6 +2545,10 @@ pub enum AttachmentImageSource {
         message_id: String,
         attachment_index: u32,
     },
+    RoomAvatar {
+        #[schemars(length(min = 1))]
+        avatar_id: String,
+    },
     Uploaded {
         #[schemars(length(min = 1))]
         id: String,
@@ -2644,6 +2760,22 @@ pub fn contract() -> Contract {
                     method::<SessionMetadataRead, SessionMetadataPage>(MethodMode::Subscription),
                 ),
                 (
+                    "roomSpaceObserve".into(),
+                    method::<RoomSpaceObserveInput, RoomSpaceObserveOutput>(MethodMode::Query),
+                ),
+                (
+                    "roomSpaceAct".into(),
+                    method::<RoomSpaceActInput, RoomSpaceActOutput>(MethodMode::Mutation),
+                ),
+                (
+                    "roomSpaceConnect".into(),
+                    method::<RoomSpaceConnectInput, RoomSpaceConnectFrame>(MethodMode::Subscription),
+                ),
+                (
+                    "roomSpaceSend".into(),
+                    method::<RoomSpaceSendInput, RoomSpaceSendOutput>(MethodMode::Query),
+                ),
+                (
                     "recall".into(),
                     method::<RecallQuery, RecallPage>(MethodMode::Subscription),
                 ),
@@ -2706,6 +2838,15 @@ pub fn contract() -> Contract {
                     "history".into(),
                     method::<History, HistoryPage>(MethodMode::Query),
                 ),
+                ("roomInvites".into(), method::<RoomStateRead, RoomInvites>(MethodMode::Query)),
+                ("createRoomInvite".into(), method::<CreateRoomInvite, RoomInviteCreated>(MethodMode::Mutation)),
+                ("revokeRoomInvite".into(), method::<RevokeRoomInvite, bool>(MethodMode::Mutation)),
+                ("previewRoomInvite".into(), method::<PreviewRoomInvite, RoomInvitePreview>(MethodMode::Query)),
+                ("joinRoom".into(), method::<JoinRoom, RoomJoined>(MethodMode::Mutation)),
+                ("leaveRoom".into(), method::<RoomStateRead, bool>(MethodMode::Mutation)),
+                ("joinedRooms".into(), method::<JoinedRoomsRead, JoinedRooms>(MethodMode::Query)),
+                ("roomPost".into(), method::<PostToRoom, SendResult>(MethodMode::Mutation)),
+                ("watchRoom".into(), method::<RoomStateRead, RoomWatermark>(MethodMode::Subscription)),
                 (
                     "roomState".into(),
                     method::<RoomStateRead, RoomStateView>(MethodMode::Query),
@@ -3198,4 +3339,12 @@ mod compatibility_tests {
             .check_accepts(&current)
             .expect("older full Agent@1 import snapshot must accept additive output field");
     }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentRoomReply")]
+pub struct RoomReply {
+    pub session_id: String,
+    pub message_id: String,
 }

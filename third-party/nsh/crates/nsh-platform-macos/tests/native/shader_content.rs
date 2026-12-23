@@ -208,7 +208,14 @@ fn check_transition_collapse(app: &platform::AppView) {
         TRANSITION_ON.store(true, Ordering::SeqCst);
         until("running transition must show and mask children", || {
             host().is_some_and(|h| {
-                masked(&h) && output(&h).is_some_and(|l| unsafe { l.contents() }.is_some())
+                let shows = output(&h).is_some_and(|l| unsafe { l.contents() }.is_some());
+                // #6654: from the run's start to its first GPU frame, the
+                // layer shows the `from` picture over the masked children.
+                assert!(
+                    !masked(&h) || shows,
+                    "a starting transition must not mask its children over an empty layer, screen={screen}"
+                );
+                masked(&h) && shows
             })
         });
         let h = host().unwrap();

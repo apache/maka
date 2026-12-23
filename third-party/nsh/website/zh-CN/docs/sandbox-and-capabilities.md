@@ -1,7 +1,7 @@
 ---
 title: 沙箱与能力
 description: 每个 NSH 应用运行时受到的限制（内存、时间、节点），release 构建的语言加固，以及在 nsh.json 中声明、由宿主应用授予的能力。
-order: 21
+order: 60
 group: delivery
 ---
 
@@ -128,6 +128,7 @@ release 构建（所有并非从开发服务器加载的代码）在加载时会
     "share": true,
     "speech": true,
     "notifications": true,
+    "mediaSession": true,
     "audio": true,
     "application": true,
     "homeDir": true,
@@ -266,6 +267,10 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 开启了 `nsh-extra` 的 [`Push`](./nshm.md#push) 的应用，也由它授予远程通知：注册设备并读取 token、监听投递和点按、决定通知在前台怎么显示、移除某个 thread 里已送达的通知。注册和后台投递从不询问用户，用户允许的权限又属于整个应用，所以由这项能力决定哪些代码能用到它们。
 
+### `mediaSession`
+
+`"mediaSession": true` 允许应用通过 [`MediaSession`](../modules/nsh.md#mediasession) 向系统媒体控件发布曲目元数据与播放状态，并处理媒体传输动作（`play`、`pause`、`stop`）。即使应用声明了 `"mediaSession": true`，嵌入视图也不会占用宿主应用的媒体会话。
+
 ### `application`
 
 `"application": true` 允许应用作用于整个应用：在桌面上（[`nsh/desktop`](../modules/nsh-desktop.md)）是应用菜单（`Menu.setApplicationMenu`）、托盘、全局快捷键、`Application.quit()`、`Application.setQuitMode()`、`Application.restart()` 和 `Application.setLaunchAtLogin()`，在 iOS 和 Android 上是系统设置中本应用的页面（`nsh/mobile` 的 [`AppSettings.open()`](../modules/nsh-mobile.md#appsettings)；嵌入的视图打开宿主应用的页面）。没有这项能力时它们什么也不做，`Application.launchAtLogin()` 和 `AppSettings.available()` 返回 `false`，`setLaunchAtLogin` 和 `AppSettings.open()` 以 `ERR_ACCESS_DENIED`（`permission` 为 `"application"`）拒绝。右键菜单（`Menu.popup`）显示在应用自己的视图中，应用打开的窗口由 [`windows`](#windows) 授权，两者都不需要这项能力。nsh.json 的 [`window`](./project-structure.md) 启动设置属于读取它的宿主，在应用运行前应用，同样不需要这项能力。平台的标准菜单和编辑菜单按应用显示的语言显示，也不需要这项能力。
@@ -328,11 +333,12 @@ if (host.available()) {
 | 远程图片、视频源、web view 源或 `html` | 不显示任何内容，元素的 `onError` 以 `code` `"ERR_ACCESS_DENIED"` 报告。web view 跳到未授权主机的导航会被取消，并以同样方式报告。 |
 | 状态栏修改、画布图片 | 不修改也不绘制任何东西；拒绝会记录在日志中。 |
 | 剪贴板 | `Clipboard` 的每个函数都以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"clipboard"`，`resource` 为 `""`；不会访问系统剪贴板。 |
-| 选择器 | `pickImages` 和 `pickFiles` 不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"picker"`，`resource` 为 `""`。 |
+| 选择器与文件对话框 | `Picker.pickImages`、`Picker.pickFiles` 以及 `nsh/desktop` 的 `FileDialog` 方法不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"picker"`，`resource` 为 `""`。 |
 | 分享 | `Share.available()` resolve 为 `false`，`Share.show` 不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"share"`，`resource` 为 `""`。 |
 | 声音 | `Sound.load` reject、`new AudioPlayer` 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"audio"`，`resource` 为音源；不读取也不播放任何内容。 |
 | 语音 | `Speech.start` 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"speech"`，`resource` 为 `""`；麦克风不会打开。 |
 | 通知 | `Notifications` 的函数 reject 或抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"notifications"`，`resource` 为 `""`；不会显示任何东西。 |
+| 媒体会话 | 写入 `MediaSession.metadata`、`MediaSession.playbackState` 或调用 `MediaSession.setActionHandler` 会抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"mediaSession"`，`resource` 为 `""`；读取 `metadata` 和 `playbackState` 仍返回 `null` / `"none"`，且不会向系统发布任何内容。 |
 | 相册 | `nsh-extra` 的 `Photos` 除 `access()` 外的函数 reject 或抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"picker"`，`resource` 为 `""`；不读取相册，也不询问用户。 |
 | 推送 | `nsh-extra` 的 `Push` 除 `available()` 外的函数 reject 或抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"notifications"`，`resource` 为 `""`；设备不会注册，token 和投递都不会到达应用。 |
 | `openUrl` | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"openUrl"`，`resource` 为该 URL；不会打开任何东西。 |

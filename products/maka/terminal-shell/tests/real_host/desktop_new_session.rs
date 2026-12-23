@@ -131,7 +131,8 @@ impl Desktop {
         config.context = config
             .context
             .with(bindings.reload())
-            .with(maka_workbench::Foreground(receiver));
+            .with(maka_workbench::Foreground(receiver))
+            .with(maka_workbench::TerminalPastePaths);
         let wake = Arc::new(Notify::new());
         let notification = wake.clone();
         let frame = Arc::new(Mutex::new(None));
@@ -225,6 +226,15 @@ impl Desktop {
         assert!(error.is_none(), "native UI failed: {error:?}");
     }
 
+    async fn next_event(&self) {
+        let wake = self.wake.notified();
+        if let Some(deadline) = self.platform.next_deadline() {
+            let _ = tokio::time::timeout_at(deadline.into(), wake).await;
+        } else {
+            wake.await;
+        }
+    }
+
     async fn until<T>(&self, stage: &str, mut read: impl FnMut() -> Option<T>) -> T {
         tokio::time::timeout(super::support::WAIT_TIMEOUT, async {
             loop {
@@ -233,13 +243,11 @@ impl Desktop {
                     return value;
                 }
                 tokio::task::yield_now().await;
-                // A key sent before focus lands is lost and produces no wake, so
-                // a read that sends keys has to run again on its own.
-                let _ = tokio::time::timeout(Duration::from_millis(50), self.wake.notified()).await;
+                self.next_event().await;
             }
         })
         .await
-        .unwrap_or_else(|_| self.timed_out(stage))
+        .unwrap_or_else(|_| self.failure(stage))
     }
 
     /// Acts until `done`, slowly enough that a repeat does not undo what the
@@ -266,15 +274,15 @@ impl Desktop {
                 self.pump();
                 tokio::select! {
                     value = &mut future => return value,
-                    () = self.wake.notified() => {}
+                    () = self.next_event() => {}
                 }
             }
         })
         .await
-        .unwrap_or_else(|_| self.timed_out(stage))
+        .unwrap_or_else(|_| self.failure(stage))
     }
 
-    fn timed_out(&self, stage: &str) -> ! {
+    fn failure(&self, stage: &str) -> ! {
         self.artifact("failure");
         let mut rendered: Vec<(&str, Vec<Bounds<nsh_terminal::Pixels>>)> = [
             "Focus message composer",
@@ -285,6 +293,9 @@ impl Desktop {
             "Retry message",
             "Continue response",
             "Messages",
+            "Return to latest",
+            "Resume following",
+            "Copy user message",
         ]
         .into_iter()
         .map(|label| (label, self.controls(label)))
@@ -460,6 +471,14 @@ impl Desktop {
         self.pump();
     }
 
+    async fn tab_out_of_composer(&self) {
+        self.key("tab", false);
+        self.until("Tab did not leave the composer input", || {
+            self.platform.text_input_target().is_none().then_some(())
+        })
+        .await;
+    }
+
     async fn new_draft(&self) {
         let previous = self.platform.text_input_target();
         self.key("n", true);
@@ -475,6 +494,11 @@ impl Desktop {
         let picker = self.platform.text_input_target();
         self.key("enter", false);
         self.target_after(picker).await;
+        self.control(&format!(
+            "Remove attachment {}",
+            path.file_name().unwrap().to_str().unwrap()
+        ))
+        .await;
     }
 
     /// Where the window shows controls labelled `label`.
@@ -506,6 +530,15 @@ impl Desktop {
         .await
     }
 
+    async fn return_to_latest(&self, marker: &str) {
+        self.press("Return to latest").await;
+        self.until(&format!("history did not reach {marker}"), || {
+            (self.controls("Return to latest").is_empty() && !self.controls(marker).is_empty())
+                .then_some(())
+        })
+        .await;
+    }
+
     async fn wait_for_toc_landing(&self, marker: &str) {
         // Cross-row jumps mount the row before its TextView aligns the heading.
         self.until(
@@ -526,7 +559,6 @@ impl Desktop {
         self.control(step).await
     }
 
-    /// Presses `label` until `shown` appears. The Room test may press while its work summary is settling.
     async fn press_until(&self, label: &str, shown: &str) {
         self.retry(
             &format!("pressing {label} did not show {shown}"),
@@ -594,8 +626,8 @@ impl Desktop {
             })),
         ] {
             self.platform.dispatch_input(input).unwrap();
-            self.pump();
         }
+        self.pump();
     }
 
     async fn held(&self, gate: &ReplyGate) {
@@ -675,7 +707,8 @@ impl Desktop {
         config.context = config
             .context
             .with(self.bindings.reload())
-            .with(maka_workbench::Foreground(receiver));
+            .with(maka_workbench::Foreground(receiver))
+            .with(maka_workbench::TerminalPastePaths);
         config.environment.color_scheme = appearance.resolve(config.environment.color_scheme);
         self.host = config.host.clone();
         self.platform.load_with_config(config);
@@ -704,12 +737,16 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     std::fs::create_dir_all(&nested_workspace).unwrap();
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.new_draft().await;
-    desktop.attach(&path).await;
     desktop.type_text("UNSENT_LOCAL_ONLY").await;
+    desktop.key("right", false);
+    desktop.control("Send message").await;
+    desktop.attach(&path).await;
+    desktop.control("Send message").await;
     let (folders, mut requests) = tokio::sync::mpsc::channel(1);
     desktop.host.handle("workspace.chooseFolder", move |call| {
         folders.try_send(call).unwrap();
     });
+    desktop.tab_out_of_composer().await;
     desktop.press("Choose composer workspace").await;
     desktop.press("Choose another folder…").await;
     let request = desktop
@@ -719,8 +756,10 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     assert_eq!(request.data(), &json!({}));
     assert!(desktop.controls("Close workspace picker").is_empty());
     request.resolve(json!(nested_workspace));
-    desktop.press("Focus message composer").await;
-    desktop.expect_text("UNSENT_LOCAL_ONLY").await;
+    desktop.target_after(None).await;
+    assert_eq!(desktop.copy_input().await, "UNSENT_LOCAL_ONLY");
+    desktop.key("right", false);
+    desktop.tab_out_of_composer().await;
     desktop.press("Choose composer workspace").await;
     desktop
         .control(&format!("Use folder {}", nested_workspace.display()))
@@ -739,8 +778,8 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
                 .then_some(())
         })
         .await;
-    desktop.press("Focus message composer").await;
-    desktop.expect_text("UNSENT_LOCAL_ONLY").await;
+    desktop.target_after(None).await;
+    assert_eq!(desktop.copy_input().await, "UNSENT_LOCAL_ONLY");
     let recent = desktop
         .wait("selected folder was not saved", async {
             loop {
@@ -876,7 +915,13 @@ async fn desktop_composer_click_and_ime_follow_the_text_after_a_mention() {
     desktop.paste("@删过度").await;
     desktop.press("删过度设计").await;
     let mention = format!("[@删过度设计](maka://session/{referenced}) ");
-    desktop.expect_text(&mention).await;
+    desktop
+        .wait(
+            "the selected mention was not inserted",
+            super::support::wait_draft(&desktop.client, &fixture.session, &mention),
+        )
+        .await;
+    assert_eq!(desktop.copy_input().await, mention);
     desktop.key("right", false);
     let before_ah = "**它刚刚提了个 PR**，你来 review 一下，你可以用";
     let prefix = format!("{mention}{before_ah}");
@@ -1244,33 +1289,44 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
         desktop.submit().await;
         let mut reply = desktop.request(&mut fixture).await;
         reply
-            .delta(&format!("History reply {turn}\n\n{body}"))
+            .delta(&format!(
+                "<details><summary>History reply {turn}</summary>Details</details>\n\n{body}"
+            ))
             .await;
-        desktop
-            .wait("the reply did not finish", reply.finish())
-            .await;
-        desktop
-            .until(
-                "the active response did not finish in the workbench",
-                || desktop.controls("Stop response").is_empty().then_some(()),
-            )
-            .await;
+        desktop.finish_turn(reply).await;
     }
+    desktop.control("Copy message").await;
     desktop.control("Jump to turn: History prompt 6").await;
     desktop.press("Jump to turn: History prompt 2").await;
+    let prompt_copy = || {
+        let [reply] = desktop.controls("▸ History reply 2")[..] else {
+            return None;
+        };
+        desktop
+            .controls("Copy user message")
+            .into_iter()
+            .filter(|bounds| bounds.bottom() <= reply.top())
+            .max_by(|a, b| a.bottom().partial_cmp(&b.bottom()).unwrap())
+    };
     desktop.control("Return to latest").await;
-    let copy = desktop.control("Copy user message").await;
+    let copy = desktop
+        .until("History prompt 2 did not land above its reply", prompt_copy)
+        .await;
     desktop.hover_at(copy.center());
-    desktop
-        .until("the copy action did not appear on hover", || {
-            desktop.draws_in(copy).then_some(())
+    let copy = desktop
+        .until("the copy action did not appear on History prompt 2", || {
+            prompt_copy().filter(|bounds| desktop.draws_in(*bounds))
         })
         .await;
-    let copy = desktop.control("Copy user message").await;
     let copied = desktop
         .copy_at("the selected user message was not copied", copy.center())
         .await;
-    assert_eq!(copied, "History prompt 2");
+    if copied != "History prompt 2" {
+        desktop.failure(&format!(
+            "expected History prompt 2, copied {copied:?} at {copy:?}; reply bounds: {:?}",
+            desktop.controls("▸ History reply 2")
+        ));
+    }
     desktop.artifact("history-anchor");
     desktop.press("Return to latest").await;
     desktop
@@ -1321,7 +1377,8 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
                 desktop
                     .platform
                     .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
-                        position: latest.center(),
+                        // The floating Latest button covers the bottom row's center after scrolling.
+                        position: point(latest.left() + latest.size.width / 4., latest.center().y),
                         delta: nsh_terminal::ScrollDelta::Lines(point(0., 24.))
                     })))
                     .unwrap();
@@ -1329,59 +1386,36 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
         )
         .await;
     desktop.press("Return to latest").await;
-    let thumb = desktop.control("Thinking · Activity line 134").await;
+    let latest = desktop.control("Thinking · Activity line 134").await;
     assert!(desktop.controls("Return to latest").is_empty());
-    let at = point(thumb.right() - px(5.), thumb.center().y);
-    desktop.hover_at(at);
-    let scroll = |from, to| {
-        for input in [
-            PlatformInput::MouseMove(native!(MouseMoveEvent { position: from })),
-            PlatformInput::MouseDown(native!(MouseDownEvent {
-                button: MouseButton::Left,
-                position: from,
-                click_count: 1,
-            })),
-            PlatformInput::MouseMove(native!(MouseMoveEvent {
-                position: to,
-                pressed_button: Some(MouseButton::Left),
-            })),
-            PlatformInput::MouseUp(native!(MouseUpEvent {
-                button: MouseButton::Left,
-                position: to,
-                click_count: 1,
-            })),
-        ] {
-            desktop.platform.dispatch_input(input).unwrap();
+    let scroll = |position, distance| {
+        use nsh_terminal::{ScrollDelta, TouchPhase};
+        for (phase, dy) in [(TouchPhase::Started, distance), (TouchPhase::Ended, 0.)] {
+            desktop
+                .platform
+                .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
+                    position: position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    touch_phase: phase,
+                })))
+                .unwrap();
             desktop.pump();
         }
     };
-    desktop
-        .retry(
-            "scroll up to pause activity following",
-            || !desktop.controls("Return to latest").is_empty(),
-            || scroll(at, point(at.x, at.y - px(80.))),
-        )
-        .await;
-    let outer = point(at.x + px(16.), at.y);
-    scroll(outer, point(outer.x, outer.y - px(120.)));
+    scroll(latest.center(), 240.);
+    desktop.control("Return to latest").await;
+    let header = desktop.control("Process group").await;
+    scroll(header.center(), 240.);
     let user = desktop.control("Copy user message").await;
     assert!(desktop.controls("Thinking · Activity line 134").is_empty());
-    // The outer thumb now rests at the top of its track, level with the prompt.
-    let outer = point(outer.x, user.top() + px(32.));
+    scroll(user.center(), -240.);
     desktop
-        .retry(
-            "scroll down to resume without clicking Latest",
-            || {
-                desktop.controls("Return to latest").is_empty()
-                    && desktop.controls("Resume following").is_empty()
-            },
-            || {
-                scroll(
-                    point(outer.x, outer.y - px(32.)),
-                    point(outer.x, outer.y + px(36.)),
-                )
-            },
-        )
+        .until("scroll down to resume without clicking Latest", || {
+            (!desktop.controls("Thinking · Activity line 134").is_empty()
+                && desktop.controls("Return to latest").is_empty()
+                && desktop.controls("Resume following").is_empty())
+            .then_some(())
+        })
         .await;
     reply
         .packet(json!({"type":"response.output_item.done","item":{
@@ -1458,7 +1492,7 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
     fixture.finish().await;
 }
 
-async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
+async fn desktop_sends_a_quoted_correction_in_the_same_conversation() {
     let mut fixture = Fixture::open().await;
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.new_draft().await;
@@ -1480,9 +1514,8 @@ async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
         .to_owned();
     fixture.idle(&desktop.client, &session).await;
 
-    // Editing stays in this conversation until the user sends the fork.
     let composer = desktop.platform.text_input_target();
-    desktop.press("Edit and resend in a fork").await;
+    desktop.press("Edit message").await;
     // Don't let copy_input refocus the composer while the inline editor loads.
     desktop.target_after(composer).await;
     desktop.expect_text("ORIGINAL_EDIT_MESSAGE").await;
@@ -1490,22 +1523,29 @@ async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
     assert_eq!(desktop.sessions().await.len(), 2);
     desktop.type_text("EDITED_IN_PLACE_MESSAGE").await;
     assert_eq!(desktop.sessions().await.len(), 2);
-    desktop.press("Send edited message in a fork").await;
+    desktop.press("Send correction").await;
     let edited = desktop.request(&mut fixture).await;
-    let body = edited.body.to_string();
-    assert!(body.contains("EDITED_IN_PLACE_MESSAGE"), "{body}");
-    assert!(!body.contains("ORIGINAL_EDIT_MESSAGE"), "{body}");
+    let messages = edited.body["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let content = last["content"].as_str().unwrap();
+    assert!(content.contains("EDITED_IN_PLACE_MESSAGE"), "{content}");
+    assert!(
+        content.contains("<quoted_excerpt label=\"Correction to my earlier message\">\nORIGINAL_EDIT_MESSAGE\n</quoted_excerpt>"),
+        "{content}"
+    );
+    assert!(messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("ORIGINAL_EDIT_REPLY"))
+    }));
     edited.finish().await;
+    fixture.idle(&desktop.client, &session).await;
     let sessions = desktop.sessions().await;
-    assert_eq!(sessions.len(), 3);
-    let fork = sessions
-        .iter()
-        .find(|item| item["id"] != fixture.session && item["id"] != session.as_str())
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    fixture.idle(&desktop.client, &fork).await;
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|item| item["id"] == session.as_str()));
+    desktop.artifact("message-correction");
     assert_eq!(fixture.request_count(), 2);
     desktop.close().await;
     fixture.finish().await;
@@ -1976,7 +2016,9 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             desktop.controls("Remove quote").is_empty().then_some(())
         })
         .await;
-    follow_up.delta("Here is a concrete example.").await;
+    follow_up
+        .delta("<details><summary>Concrete example</summary>Here is a concrete example.</details>")
+        .await;
     desktop.finish_turn(follow_up).await;
 
     // A single-line user message with a session-reference token renders via read-only
@@ -1986,20 +2028,21 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     desktop.type_text(token_msg).await;
     desktop.press("Send message").await;
     let mut token_reply = desktop.request(&mut fixture).await;
-    token_reply.delta("Checked.").await;
+    token_reply
+        .delta("<details><summary>Token checked</summary>Checked.</details>")
+        .await;
     desktop.finish_turn(token_reply).await;
-    // Native traversal order need not match transcript order. Re-locate the
-    // token row between the last two replies after the draft changes height.
     let token_action = |label: &str| {
-        let mut replies = desktop.controls("Copy message");
-        replies.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
-        let [.., _, previous, last] = replies.as_slice() else {
+        let [previous] = desktop.controls("▸ Concrete example")[..] else {
+            return None;
+        };
+        let [last] = desktop.controls("▸ Token checked")[..] else {
             return None;
         };
         desktop
             .controls(label)
             .into_iter()
-            .find(|bounds| bounds.top() > previous.bottom() && bounds.bottom() < last.top())
+            .find(|bounds| bounds.top() >= previous.bottom() && bounds.bottom() <= last.top())
     };
     desktop
         .until("the token user message action row did not appear", || {
@@ -2386,11 +2429,6 @@ async fn desktop_file_gestures_preserve_drafts_and_stage_an_image() {
         };
         let original = "前😀待替换 后";
         desktop.type_text(original).await;
-        let before = desktop
-            .composer_height("the short draft did not lay out", |height| {
-                pending_height.is_none_or(|pending| height < pending)
-            })
-            .await;
         desktop.key("home", false);
         for _ in 0..2 {
             desktop.key("right", false);
@@ -2416,13 +2454,14 @@ async fn desktop_file_gestures_preserve_drafts_and_stage_an_image() {
                 None
             })
             .await;
+        let before = desktop
+            .composer_height("the short draft did not lay out", |height| {
+                pending_height.is_none_or(|pending| height < pending)
+            })
+            .await;
+        let line = desktop.platform.input_caret_bounds().unwrap().size.height;
         if blur {
-            desktop.key("tab", false);
-            desktop
-                .until("Tab did not leave the composer input", || {
-                    desktop.platform.text_input_target().is_none().then_some(())
-                })
-                .await;
+            desktop.tab_out_of_composer().await;
         }
         let composer = desktop.control("Focus message composer").await;
         let position = if blur {
@@ -2441,8 +2480,8 @@ async fn desktop_file_gestures_preserve_drafts_and_stage_an_image() {
             .await;
         desktop.drop_paths(vec![directory.clone()], position);
         let expanded = desktop
-            .composer_height(&format!("the dropped directory did not wrap; pending={}, blur={blur}, before={before:?}", pending_height.is_some()), |height| {
-                height > before
+            .composer_height(&format!("the dropped directory did not wrap; pending={pending}, blur={blur}, before={before:?}"), |height| {
+                height >= before + line
             })
             .await;
         let expected = format!("前😀{} 后", directory.display());
@@ -2636,6 +2675,11 @@ async fn desktop_system_permission_guidance_uses_native_actions_without_paths() 
     )
     .await;
     desktop.control("Ready local").await;
+    desktop.press("Enable Accessibility…").await;
+    desktop.control("Permission request failed").await;
+    desktop.control("Enable Accessibility…").await;
+    assert!(desktop.controls("Open Accessibility settings…").is_empty());
+    desktop.artifact("system-permission-retry");
     desktop.press("Enable Accessibility…").await;
     desktop.control("Requested accessibility").await;
     desktop.press("Permission still not enabled?").await;
@@ -3531,14 +3575,7 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
             long_block("deep", 10),
         ))
         .await;
-    desktop
-        .wait("turn 1 reply did not finish", reply1.finish())
-        .await;
-    desktop
-        .until("turn 1 did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
+    desktop.finish_turn(reply1).await;
 
     // Wait for all three streamed headings before reading settled TOC bounds.
     let deep_toc = desktop.control("Jump to section: Deep Dive").await;
@@ -3570,8 +3607,7 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     desktop.artifact("toc-turn1-deep-dive");
 
     // Turn 2: short Markdown reply with a heading that fits inside the viewport -> TOC hides.
-    desktop.press("Return to latest").await;
-    desktop.control("▸ Turn One End").await;
+    desktop.return_to_latest("▸ Turn One End").await;
     desktop.type_text("Turn two short markdown").await;
     desktop.submit().await;
     let mut reply2 = desktop.request(&mut fixture).await;
@@ -3579,17 +3615,11 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     // becomes the viewed turn instead of Turn 1's tail above it.
     reply2
         .delta(
-            "# Short Note\n\n- First concise point.\n- Second concise point.\n- Third concise point.\n\nThis short answer fills most of the screen without overflowing.",
+            "# Short Note\n\n- First concise point.\n- Second concise point.\n- Third concise point.\n\n<details><summary>Short Note End</summary>Short note details.</details>",
         )
         .await;
-    desktop
-        .wait("turn 2 reply did not finish", reply2.finish())
-        .await;
-    desktop
-        .until("turn 2 did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
+    desktop.finish_turn(reply2).await;
+    desktop.control("▸ Short Note End").await;
     desktop
         .until("TOC should hide when viewing a short turn", || {
             (desktop.controls("Jump to section: Short Note").is_empty()
@@ -3605,20 +3635,17 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     desktop.submit().await;
     let mut reply3 = desktop.request(&mut fixture).await;
     reply3
+        .delta("# Rollout Plan\n\n<details><summary>Rollout Marker</summary>Rollout details.</details>\n\n")
+        .await;
+    desktop.control("▸ Rollout Marker").await;
+    reply3
         .delta(&format!(
-            "# Rollout Plan\n\n<details><summary>Rollout Marker</summary>Rollout details.</details>\n\n{}\n\n## Verification\n\n{}\n\n<details><summary>Verify Marker</summary>Verify details.</details>",
+            "{}\n\n## Verification\n\n{}\n\n<details><summary>Verify Marker</summary>Verify details.</details>",
             long_block("rollout", 10),
             long_block("verify", 10),
         ))
         .await;
-    desktop
-        .wait("turn 3 reply did not finish", reply3.finish())
-        .await;
-    desktop
-        .until("turn 3 did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
+    desktop.finish_turn(reply3).await;
     desktop.control("Jump to section: Verification").await;
     desktop.control("Jump to section: Rollout Plan").await;
     assert!(
@@ -3631,8 +3658,7 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     // Jump to top of Turn 3, then Return to latest restores bottom section visibility.
     desktop.press("Jump to section: Rollout Plan").await;
     desktop.wait_for_toc_landing("▸ Rollout Marker").await;
-    desktop.press("Return to latest").await;
-    desktop.control("▸ Verify Marker").await;
+    desktop.return_to_latest("▸ Verify Marker").await;
 
     // Three prompts have no turn rail. A compact or hidden gutter still leaves the
     // chapter action in the answer itself. Scroll its first row into reach.
@@ -3911,6 +3937,101 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
         ..Options::default()
     })
     .await;
+    let client = fixture.client().await;
+    let mut chapters = Vec::new();
+    for chapter in 1..=7 {
+        let paragraphs = (1..=26)
+            .map(|p| {
+                format!(
+                    "Chapter {chapter:02} paragraph {p:02}: sustained multi-line narrative ensuring each outer row spans multiple viewport heights."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let repeated = if chapter == 2 || chapter == 6 {
+            "## Summary\n\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            "# Chapter {chapter:02}\n\n<details><summary>Start {chapter:02}</summary>Chapter start.</details>\n\n{paragraphs}\n\n{repeated}<details><summary>End {chapter:02}</summary>Chapter end.</details>"
+        );
+        chapters.push(json!({"type":"output_text", "text":text}));
+    }
+    let outline = |name: &str| {
+        let mut text = format!(
+            "## {name} 01\n\n<details><summary>{name} 01 Start</summary>Top marker.</details>\n\n"
+        );
+        for section in 2..=48 {
+            text.push_str(&format!(
+                "## {name} {section:02}\n\n{name} {section:02} body paragraph one explaining the architecture.\n\n{name} {section:02} body paragraph two with concrete details.\n\n"
+            ));
+        }
+        text.push_str(&format!(
+            "<details><summary>{name} 48 End</summary>Bottom marker.</details>"
+        ));
+        vec![json!({"type":"output_text", "text":text})]
+    };
+    let cite_marker = "\u{E200}cite\u{E202}turn4search0\u{E201}";
+    let cited_prefix = "# Quick Answer\n\nThe result is 42. ";
+    let cited_text = format!(
+        "{cited_prefix}{cite_marker}\n\nShort line two.\n\nShort line three.\n\nShort line four.\n\nShort line five."
+    );
+    let cite_start = cited_prefix.chars().count() as u64;
+    let cite_end = cite_start + cite_marker.chars().count() as u64;
+    let cited = json!({
+        "type":"output_text", "text":cited_text,
+        "annotations":[{
+            "type":"url_citation","url":"https://example.com/answer","title":"Example Reference",
+            "start_index":cite_start,"end_index":cite_end
+        }]
+    });
+    let backend = json!({
+        "kind": "model",
+        "connectionId": fixture.selection["connectionId"],
+        "modelId": fixture.selection["modelId"],
+    });
+    for (turn, (prompt, outputs)) in [
+        ("Multi-row seven chapters", chapters),
+        ("Second forty eight sections", outline("Second")),
+        ("Short cited answer", vec![cited]),
+        ("Forty eight sections", outline("Section")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mutate(
+            &client,
+            "send",
+            json!({"sessionId": fixture.session, "backend": backend, "message": prompt}),
+        )
+        .await;
+        let mut reply = fixture.next_request().await;
+        for (row, output) in outputs.into_iter().enumerate() {
+            reply
+                .packet(json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type":"message", "id":format!("message-{turn}-{row}"),
+                        "role":"assistant", "phase":"final_answer", "content":[output]
+                    }
+                }))
+                .await;
+        }
+        reply
+            .packet(json!({
+                "type": "response.completed",
+                "response": {
+                    "id": format!("response-{turn}"),
+                    "usage": {"input_tokens": 10, "output_tokens": 200}
+                }
+            }))
+            .await;
+        reply.finish_stream().await;
+        fixture.idle(&client, &fixture.session).await;
+    }
+    client.close().await.unwrap();
+
     let desktop = Desktop::open_at(
         &fixture,
         &fixture.address,
@@ -3938,391 +4059,73 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
             .unwrap_or(0)
     };
 
-    let client = fixture.client().await;
-    let session_id = fixture.session.clone();
-    let connection_id = fixture.selection["connectionId"].clone();
-    let model_id = fixture.selection["modelId"].clone();
-    let send_turn = |message: &str| {
-        let client = &client;
-        let session = session_id.clone();
-        let connection_id = connection_id.clone();
-        let model_id = model_id.clone();
-        let message = message.to_string();
-        async move {
-            mutate(
-                client,
-                "send",
-                json!({
-                    "sessionId": session,
-                    "backend": {
-                        "kind": "model",
-                        "connectionId": connection_id,
-                        "modelId": model_id,
-                    },
-                    "message": message,
-                }),
-            )
-            .await;
-        }
-    };
-
-    // Turn 1: one turn split across 7 separate assistant/body final_answer rows so the
-    // outer List virtualizes distant rows of the same turn.
-    send_turn("Multi-row seven chapters").await;
-    let mut reply1 = desktop.request(&mut fixture).await;
-    for chapter in 1..=7 {
-        let paragraphs = (1..=26)
-            .map(|p| {
-                format!(
-                    "Chapter {chapter:02} paragraph {p:02}: sustained multi-line narrative ensuring each outer row spans multiple viewport heights."
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let repeated = if chapter == 2 || chapter == 6 {
-            "## Summary\n\n"
-        } else {
-            ""
-        };
-        let text = format!(
-            "# Chapter {chapter:02}\n\n<details><summary>Start {chapter:02}</summary>Chapter start.</details>\n\n{paragraphs}\n\n{repeated}<details><summary>End {chapter:02}</summary>Chapter end.</details>"
-        );
-        reply1
-            .packet(json!({
-                "type": "response.output_item.done",
-                "item": {
-                    "type": "message",
-                    "id": format!("chapter-{chapter}"),
-                    "role": "assistant",
-                    "phase": "final_answer",
-                    "content": [{ "type": "output_text", "text": text }]
-                }
-            }))
-            .await;
-    }
-    reply1
-        .packet(json!({
-            "type": "response.completed",
-            "response": { "id": "response-multi-row", "usage": { "input_tokens": 10, "output_tokens": 200 } }
-        }))
-        .await;
-    reply1.finish_stream().await;
-    desktop
-        .until("turn 1 multi-row did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
-    // End 07 is already visible in the streaming overlay. Wait for its persisted
-    // row (with message actions) before navigating across the finalized rows.
-    let end07 = desktop.control("▸ End 07").await;
-    desktop.hover_at(end07.center());
-    desktop.control("Show message source").await;
-
-    // All 7 chapters appear in the TOC even though Chapters 01..03 are virtualized off-screen.
-    for chapter in 1..=7 {
+    let active = async |heading: &str, other: &str| {
+        let label = format!("Jump to section: {heading}");
+        let other = format!("Jump to section: {other}");
         desktop
-            .control(&format!("Jump to section: Chapter {chapter:02}"))
-            .await;
-    }
-    // Chapter 07 (the visible row at the bottom) is highlighted, not an off-screen row like Chapter 05.
-    desktop
-        .until(
-            "Chapter 07 should be active over off-screen Chapter 05",
-            || {
-                let [ch5] = desktop.controls("Jump to section: Chapter 05")[..] else {
+            .until(&format!("{heading} should be active"), || {
+                let [selected] = desktop.controls(&label)[..] else {
                     return None;
                 };
-                let [ch7] = desktop.controls("Jump to section: Chapter 07")[..] else {
+                let [inactive] = desktop.controls(&other)[..] else {
                     return None;
                 };
-                (toc_bar_peak_luma(ch7) > toc_bar_peak_luma(ch5).saturating_add(40)).then_some(())
-            },
-        )
-        .await;
-    desktop.artifact("toc-multirow-ch7");
-
-    // The same title on two virtualized rows must land in the chosen row.
-    for (index, marker) in [(0, "▸ End 02"), (1, "▸ End 06")] {
-        let mut rows = desktop.controls("Jump to section: Summary");
-        rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
-        assert_eq!(rows.len(), 2);
-        desktop.press_at(rows[index].center());
-        desktop.control(marker).await;
-    }
-
-    // Clicking unmounted Chapter 01 jumps across outer rows to Start 01 and activates Chapter 01.
-    desktop.press("Jump to section: Chapter 01").await;
-    desktop.wait_for_toc_landing("▸ Start 01").await;
-    desktop
-        .until(
-            "Chapter 01 should become active after cross-row jump",
-            || {
-                let [ch1] = desktop.controls("Jump to section: Chapter 01")[..] else {
-                    return None;
-                };
-                let [ch7] = desktop.controls("Jump to section: Chapter 07")[..] else {
-                    return None;
-                };
-                (toc_bar_peak_luma(ch1) > toc_bar_peak_luma(ch7).saturating_add(40)).then_some(())
-            },
-        )
-        .await;
-    desktop.artifact("toc-multirow-ch1");
-
-    // Clicking now-unmounted Chapter 07 jumps back across outer rows to Start 07 and activates Chapter 07.
-    desktop.press("Jump to section: Chapter 07").await;
-    desktop.wait_for_toc_landing("▸ Start 07").await;
-    desktop
-        .until("Chapter 07 should become active after return jump", || {
-            let [ch1] = desktop.controls("Jump to section: Chapter 01")[..] else {
-                return None;
-            };
-            let [ch7] = desktop.controls("Jump to section: Chapter 07")[..] else {
-                return None;
-            };
-            (toc_bar_peak_luma(ch7) > toc_bar_peak_luma(ch1).saturating_add(40)).then_some(())
-        })
-        .await;
-
-    // Toggling "Show message source" on Chapter 07 removes its un-jumpable headings from the TOC,
-    // and toggling "Show formatted message" restores them.
-    desktop.press("Return to latest").await;
-    let end07 = desktop.control("▸ End 07").await;
-    desktop.hover_at(end07.center());
-    desktop.press("Show message source").await;
-    desktop
-        .until("source-mode row should be excluded from TOC", || {
-            desktop
-                .controls("Jump to section: Chapter 07")
-                .is_empty()
-                .then_some(())
-        })
-        .await;
-    desktop.press("Show formatted message").await;
-    desktop.control("Jump to section: Chapter 07").await;
-    desktop.control("▸ End 07").await;
-
-    // Turn 2: 48-heading reply where the TOC itself overflows and scrolls.
-    // Keep pointer over prose (never hovering TOC) and verify initial positioning reaches Section 48.
-    desktop.hover_at(point(px(900.), px(260.)));
-    send_turn("Forty eight sections").await;
-    let mut reply2 = desktop.request(&mut fixture).await;
-    let mut body48 = String::from(
-        "## Section 01\n\n<details><summary>Section 01 Start</summary>Top of first long turn.</details>\n\n",
-    );
-    for section in 2..=48 {
-        body48.push_str(&format!(
-            "## Section {section:02}\n\nSection {section:02} body paragraph one explaining the architecture.\n\nSection {section:02} body paragraph two with concrete details.\n\n"
-        ));
-    }
-    body48.push_str("<details><summary>Section 48 End</summary>Bottom marker.</details>");
-    reply2
-        .packet(json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "message",
-                "id": "long-48",
-                "role": "assistant",
-                "phase": "final_answer",
-                "content": [{ "type": "output_text", "text": body48 }]
-            }
-        }))
-        .await;
-    reply2
-        .packet(json!({
-            "type": "response.completed",
-            "response": { "id": "response-long-48", "usage": { "input_tokens": 10, "output_tokens": 200 } }
-        }))
-        .await;
-    reply2.finish_stream().await;
-    desktop
-        .until("turn 2 did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
-
-    // Without hovering the TOC, Section 48 is immediately scrolled into view and highlighted.
-    let sec48 = desktop.control("Jump to section: Section 48").await;
-    desktop
-        .until(
-            "Section 48 should be active on initial render of long TOC",
-            || {
-                let [s48] = desktop.controls("Jump to section: Section 48")[..] else {
-                    return None;
-                };
-                let [s47] = desktop.controls("Jump to section: Section 47")[..] else {
-                    return None;
-                };
-                (toc_bar_peak_luma(s48) > toc_bar_peak_luma(s47).saturating_add(40)).then_some(())
-            },
-        )
-        .await;
+                (toc_bar_peak_luma(selected) > toc_bar_peak_luma(inactive).saturating_add(40))
+                    .then_some(selected)
+            })
+            .await
+    };
+    desktop.control("▸ Section 48 End").await;
+    let sec48 = active("Section 48", "Section 47").await;
     desktop.artifact("toc-long48-initial");
 
-    // Manually scroll the TOC list up to Section 01, then move the pointer out over prose:
-    // the TOC must stay at Section 01 instead of snapping back to Section 48.
     desktop.hover_at(sec48.center());
-    desktop
-        .retry(
-            "manual TOC scroll should reach Section 01",
-            || !desktop.controls("Jump to section: Section 01").is_empty(),
-            || {
-                desktop
-                    .platform
-                    .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
-                        position: sec48.center(),
-                        delta: nsh_terminal::ScrollDelta::Lines(point(0., 24.)),
-                    })))
-                    .unwrap();
-            },
-        )
-        .await;
-    desktop.hover_at(point(px(900.), px(260.)));
-    for _ in 0..8 {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        desktop.pump();
-    }
-    assert!(
-        !desktop.controls("Jump to section: Section 01").is_empty(),
-        "moving pointer out of TOC must not snap manual TOC scroll back to Section 48"
-    );
-
-    // Re-sync Turn 2 back to Section 48 so the native TOC List sits at the bottom offset,
-    // pause follow while viewing Section 48, add a second 48-section turn, then scroll into
-    // Second 01: the new turn's TOC must show Second 01 instead of inheriting the bottom offset.
-    desktop.press("Jump to section: Section 01").await;
-    desktop.control("▸ Section 01 Start").await;
-    desktop.hover_at(point(px(900.), px(260.)));
-    desktop.press("Return to latest").await;
-    desktop.control("▸ Section 48 End").await;
-    desktop.control("Jump to section: Section 48").await;
     desktop
         .platform
         .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
-            position: point(px(900.), px(260.)),
-            delta: nsh_terminal::ScrollDelta::Lines(point(0., 3.)),
+            position: sec48.center(),
+            delta: nsh_terminal::ScrollDelta::Pixels(point(px(0.), sec48.size.height * 48.)),
         })))
         .unwrap();
-    desktop.pump();
+    desktop.control("Jump to section: Section 01").await;
+    desktop.hover_at(point(px(900.), px(260.)));
+    desktop.press("Jump to section: Section 01").await;
+    desktop.control("▸ Section 01 Start").await;
+    desktop.hover_at(point(px(900.), px(260.)));
+    desktop.return_to_latest("▸ Section 48 End").await;
+    desktop.control("Jump to section: Section 48").await;
 
-    let mut body48_second = String::from(
-        "## Second 01\n\n<details><summary>Second 01 Start</summary>Top of second long turn.</details>\n\nSecond 01 body paragraph one.\n\nSecond 01 body paragraph two.\n\n",
-    );
-    for section in 2..=48 {
-        body48_second.push_str(&format!(
-            "## Second {section:02}\n\nSecond {section:02} body paragraph one explaining rollout.\n\nSecond {section:02} body paragraph two with verification details.\n\n"
-        ));
-    }
-    body48_second.push_str("<details><summary>Second 48 End</summary>Bottom marker.</details>");
-    send_turn("Second forty eight sections").await;
-    let mut reply3 = desktop.request(&mut fixture).await;
-    reply3
-        .packet(json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "message",
-                "id": "long-48-second",
-                "role": "assistant",
-                "phase": "final_answer",
-                "content": [{ "type": "output_text", "text": body48_second }]
-            }
-        }))
-        .await;
-    reply3
-        .packet(json!({
-            "type": "response.completed",
-            "response": { "id": "response-long-48-second", "usage": { "input_tokens": 10, "output_tokens": 200 } }
-        }))
-        .await;
-    reply3.finish_stream().await;
-    desktop
-        .until("turn 3 did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
-    // Scroll down from Turn 2's bottom into Turn 3's top (Second 01).
-    desktop
-        .retry(
-            "scrolling down into Turn 3 did not reveal Second 01 Start",
-            || !desktop.controls("▸ Second 01 Start").is_empty(),
-            || {
-                desktop
-                    .platform
-                    .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
-                        position: point(px(900.), px(260.)),
-                        delta: nsh_terminal::ScrollDelta::Lines(point(0., -8.)),
-                    })))
-                    .unwrap();
-            },
-        )
-        .await;
-    desktop.control("Jump to section: Second 01").await;
-
-    // Turn 4: short non-overflowing reply with a heading and a URL citation must NOT show TOC
-    // (folded sourceCitation rows are not standalone unmounted output rows).
-    desktop.press("Return to latest").await;
-    desktop.control("▸ Second 48 End").await;
-    desktop.type_text("Short cited answer").await;
-    desktop.submit().await;
-    let mut reply4 = desktop.request(&mut fixture).await;
-    let cite_marker = "\u{E200}cite\u{E202}turn4search0\u{E201}";
-    let cited_prefix = "# Quick Answer\n\nThe result is 42. ";
-    let cited_text = format!(
-        "{cited_prefix}{cite_marker}\n\nShort line two.\n\nShort line three.\n\nShort line four.\n\nShort line five."
-    );
-    let cite_start = cited_prefix.chars().count() as u64;
-    let cite_end = cite_start + cite_marker.chars().count() as u64;
-    reply4
-        .packet(json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "message",
-                "id": "short-cited",
-                "role": "assistant",
-                "phase": "final_answer",
-                "content": [{
-                    "type": "output_text",
-                    "text": cited_text,
-                    "annotations": [{
-                        "type": "url_citation",
-                        "url": "https://example.com/answer",
-                        "title": "Example Reference",
-                        "start_index": cite_start,
-                        "end_index": cite_end
-                    }]
-                }]
-            }
-        }))
-        .await;
-    reply4
-        .packet(json!({
-            "type": "response.completed",
-            "response": { "id": "response-short-cited", "usage": { "input_tokens": 10, "output_tokens": 20 } }
-        }))
-        .await;
-    reply4.finish_stream().await;
-    desktop
-        .until("turn 4 short cited reply did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
+    desktop.press("Jump to turn: Short cited answer").await;
+    desktop.hover_at(point(px(900.), px(260.)));
     desktop.control("example.com").await;
     desktop
         .until("short cited reply must keep TOC hidden", || {
             (desktop.controls("Table of contents").is_empty()
                 && desktop.controls("Jump to section: Quick Answer").is_empty()
+                && desktop.controls("Jump to section: Section 48").is_empty()
                 && desktop.controls("Jump to section: Second 48").is_empty())
             .then_some(())
         })
         .await;
 
-    // Wide viewport with >= 4 turns shows both the left turn rail and the docked TOC.
-    // Jumping to Turn 3 displays Turn 3 in the docked TOC; hovering Turn 1 on the left rail
-    // must still expose Turn 1's chapters above the docked TOC and jump cleanly on click.
-    let turn3_mark = desktop
-        .control("Jump to turn: Second forty eight sections")
+    desktop.press("Jump to turn: Forty eight sections").await;
+    desktop.hover_at(point(px(900.), px(260.)));
+    desktop.wait_for_toc_landing("▸ Section 01 Start").await;
+    let section01 = desktop.control("Jump to section: Section 01").await;
+    desktop.hover_at(section01.center());
+    desktop
+        .platform
+        .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
+            position: section01.center(),
+            delta: nsh_terminal::ScrollDelta::Pixels(point(px(0.), section01.size.height * -48.)),
+        })))
+        .unwrap();
+    desktop.control("Jump to section: Section 48").await;
+    assert!(desktop.controls("Jump to section: Section 01").is_empty());
+
+    desktop
+        .press("Jump to turn: Second forty eight sections")
         .await;
-    desktop.press_at(turn3_mark.center());
     desktop.hover_at(point(px(900.), px(260.)));
     desktop.wait_for_toc_landing("▸ Second 01 Start").await;
     let docked_second01 = desktop.control("Jump to section: Second 01").await;
@@ -4344,40 +4147,46 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
     desktop.press_at(rail_chapter01.center());
     desktop.wait_for_toc_landing("▸ Start 01").await;
     desktop.hover_at(point(px(900.), px(260.)));
-    desktop
-        .until(
-            "docked TOC should switch to Turn 1 with Chapter 01 active after rail chapter jump",
-            || {
-                if !desktop.controls("Jump to section: Second 01").is_empty() {
-                    return None;
-                }
-                let [ch1] = desktop.controls("Jump to section: Chapter 01")[..] else {
-                    return None;
-                };
-                let [ch2] = desktop.controls("Jump to section: Chapter 02")[..] else {
-                    return None;
-                };
-                (toc_bar_peak_luma(ch1) > toc_bar_peak_luma(ch2).saturating_add(40)).then_some(())
-            },
-        )
-        .await;
+    active("Chapter 01", "Chapter 02").await;
+    assert!(desktop.controls("Jump to section: Second 01").is_empty());
+    desktop.artifact("toc-multirow-ch1");
+    for chapter in 1..=7 {
+        desktop
+            .control(&format!("Jump to section: Chapter {chapter:02}"))
+            .await;
+    }
     desktop.press("Jump to section: Chapter 02").await;
     desktop.wait_for_toc_landing("▸ Start 02").await;
-    desktop
-        .until(
-            "docked TOC should still jump to Chapter 02 after wide turn-rail chapter navigation",
-            || {
-                let [ch1] = desktop.controls("Jump to section: Chapter 01")[..] else {
-                    return None;
-                };
-                let [ch2] = desktop.controls("Jump to section: Chapter 02")[..] else {
-                    return None;
-                };
-                (toc_bar_peak_luma(ch2) > toc_bar_peak_luma(ch1).saturating_add(40)).then_some(())
-            },
-        )
-        .await;
+    active("Chapter 02", "Chapter 01").await;
 
+    desktop.press("Jump to section: Chapter 01").await;
+    desktop.wait_for_toc_landing("▸ Start 01").await;
+    active("Chapter 01", "Chapter 07").await;
+    desktop.press("Jump to section: Chapter 07").await;
+    desktop.wait_for_toc_landing("▸ Start 07").await;
+    active("Chapter 07", "Chapter 01").await;
+    active("Chapter 07", "Chapter 05").await;
+    desktop.artifact("toc-multirow-ch7");
+
+    for (index, marker) in ["▸ End 02", "▸ End 06"].into_iter().enumerate() {
+        let mut rows = desktop.controls("Jump to section: Summary");
+        rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+        assert_eq!(rows.len(), 2);
+        desktop.press_at(rows[index].center());
+        let end = desktop.control(marker).await;
+        desktop.hover_at(end.center());
+    }
+    desktop.press("Show message source").await;
+    desktop
+        .until("source-mode row should be excluded from TOC", || {
+            (desktop.controls("Jump to section: Chapter 06").is_empty()
+                && !desktop.controls("Jump to section: Chapter 07").is_empty())
+            .then_some(())
+        })
+        .await;
+    desktop.press("Show formatted message").await;
+    desktop.control("Jump to section: Chapter 06").await;
+    desktop.control("▸ End 06").await;
     desktop.close().await;
     fixture.finish().await;
 }
@@ -4559,7 +4368,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_resumes_live_activity_when_scrolling_back_to_latest",
     #[cfg(target_os = "macos")]
     "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom",
-    "desktop_edits_a_message_in_place_and_forks_only_when_sent",
+    "desktop_sends_a_quoted_correction_in_the_same_conversation",
     "desktop_asks_a_side_question_beside_a_reply",
     "desktop_asks_a_side_question_beside_a_bot_reply",
     "desktop_quotes_a_message_into_the_current_session",
@@ -4624,8 +4433,8 @@ pub(crate) fn run(name: &str) {
         #[cfg(target_os = "macos")]
         "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom" => runtime
             .block_on(desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()),
-        "desktop_edits_a_message_in_place_and_forks_only_when_sent" => {
-            runtime.block_on(desktop_edits_a_message_in_place_and_forks_only_when_sent())
+        "desktop_sends_a_quoted_correction_in_the_same_conversation" => {
+            runtime.block_on(desktop_sends_a_quoted_correction_in_the_same_conversation())
         }
         "desktop_asks_a_side_question_beside_a_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_reply())

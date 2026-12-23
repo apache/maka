@@ -459,6 +459,9 @@ impl Owner {
             .identity
             .agent()
             .ok_or("agent_completion_requires_agent_caller")?;
+        if source.is_automation() {
+            return Err("Completion notifications require an active caller turn".into());
+        }
         if source.session_id == target {
             return Err("agent_completion_requires_other_session".into());
         }

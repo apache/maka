@@ -534,6 +534,11 @@ export type UiContribution =
 export type SettingsSection = 'channels';
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
 /**
+ * UI runtime hosting a Room Space's client surface.
+ */
+export type RoomSpaceUiRuntime = 'nsh' | 'webview';
+export type RoomSpaceCapability = 'reliable' | 'datagram' | 'bulk' | 'media';
+/**
  * A fixed committed source for continuation; no runtime or permission claim.
  */
 export type DeploymentInstances =
@@ -1859,6 +1864,7 @@ export type UsageToolStatus = 'success' | 'error' | 'unknown';
  * Breakdown selected for a bounded summary page.
  */
 export type UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+export type UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
 export type SettingsPricingResult =
   | {
       kind: 'updated';
@@ -1947,6 +1953,13 @@ export type ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
+export type DictationTarget = {
+  kind: 'connection';
+  connectionId: string;
+  protocol: DictationProtocol;
+  model?: string | null;
+};
+export type DictationProtocol = 'deepseek_tools_asr' | 'openai_audio_transcriptions';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -2043,6 +2056,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'remote_model_sharing';
       value: RemoteModelSharingPolicy;
+    }
+  | {
+      kind: 'dictation';
+      value: DictationPolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -2785,6 +2802,14 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type SpaceId = string;
+export type PackageRef2 = string;
+export type AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: ProviderRef;
+    };
+export type ProviderRef = string;
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -2828,6 +2853,13 @@ export type AgentGoalChange =
       tokenBudget?: number | null;
       start: boolean;
       approval: AgentGoalApproval;
+    }
+  | {
+      kind: 'edit';
+      sessionId: string;
+      goalId: string;
+      revision: number;
+      objective: string;
     }
   | {
       kind: 'control';
@@ -3604,6 +3636,10 @@ export type AgentImportLocation =
       kind: 'open_code';
       path: string;
       database: string;
+    }
+  | {
+      kind: 'antigravity';
+      path: string;
     };
 export type AgentImportRecordKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'note';
 export type AgentImportChange =
@@ -4988,6 +5024,12 @@ export type MessageOrigin =
       hopCount?: number | null;
     }
   | {
+      kind: 'room_space';
+      roomId: string;
+      spaceId: string;
+      seatId: string;
+    }
+  | {
       kind: 'automation';
       automationId: string;
       title: string;
@@ -5017,6 +5059,21 @@ export type AgentRoomAuthor =
       kind: 'remote';
       rootId: string;
       sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
+      ownerName?: string | null;
     };
 export type AgentDeliveryPage =
   | {
@@ -5248,6 +5305,14 @@ export type AgentRoomActor =
   | {
       kind: 'session';
       sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 /**
  * Derived execution outcome for a Room mention delivery.
@@ -5568,6 +5633,10 @@ export type AgentAttachmentImageSource =
       kind: 'room';
       messageId: string;
       attachmentIndex: number;
+    }
+  | {
+      kind: 'room_avatar';
+      avatarId: string;
     }
   | {
       kind: 'uploaded';
@@ -6145,6 +6214,18 @@ export interface PackageEntries {
   hosts?: string[];
   ui?: boolean;
   composition?: boolean;
+  roomSpaces?: RoomSpaceSummary[];
+}
+/**
+ * Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+ */
+export interface RoomSpaceSummary {
+  id: string;
+  displayName: string;
+  description?: string;
+  uiRuntime?: RoomSpaceUiRuntime;
+  defaultCompanionSpaces?: string[];
+  capabilities?: RoomSpaceCapability[];
 }
 export interface DeploymentReplace {
   expectedRevision: number;
@@ -7342,6 +7423,7 @@ export interface SettingsUsagePage {
 }
 export interface UsageModelAttempt {
   requestId: string;
+  admissionSequence: number;
   origin: UsageOrigin;
   sessionId?: string | null;
   binding?: ModelBinding | null;
@@ -7499,11 +7581,13 @@ export interface UsageToolSummary {
 }
 export interface UsageGroupCursor {
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   key?: string | null;
 }
 export interface SettingsUsageSummaryRead {
   range: SettingsUsageRange;
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   cursor: UsageGroupCursor | null;
 }
 export interface PricingUpdate {
@@ -7531,6 +7615,7 @@ export interface SettingsAssistantPreferences {
   imageGenerationResolved?: SettingsImageGenerationChoice | null;
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
+  dictation: DictationPolicy;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7578,6 +7663,12 @@ export interface RemoteModelSharingPolicy {
   enabled?: boolean;
   allowCoLocated?: boolean;
   shareExternalAgents?: boolean;
+}
+export interface DictationPolicy {
+  target?: DictationTarget | null;
+  allowLoopback?: boolean;
+  language?: string | null;
+  prompt?: string | null;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -8271,10 +8362,8 @@ export interface AgentCreate {
    * Immutable memory privacy boundary; descendants inherit it.
    */
   incognito?: boolean;
-  /**
-   * Rooms receive messages without running a model. Their mentions address Agent sessions.
-   */
   kind?: AgentSessionKind;
+  layout?: RoomLayout | null;
   /**
    * Apply a file-driven Agent Role by slug at creation.
    */
@@ -8306,6 +8395,26 @@ export interface AgentCreate {
   title: string;
   labels: string[];
   workspace: AgentWorkspaceSelection;
+}
+export interface RoomLayout {
+  primary: SpaceId;
+  spaces: SpaceBinding[];
+  bindings: ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface SpaceBinding {
+  id: SpaceId;
+  package: PackageRef2;
+  entry: string;
+  config: unknown;
+  authority: AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface ServiceBinding {
+  consumer: SpaceId;
+  service: string;
+  provider: SpaceId;
+  [k: string]: unknown | undefined;
 }
 export interface AgentGoalRead {
   sessionId: string;
@@ -8509,6 +8618,10 @@ export interface RecallQuery {
    */
   facts_after?: number | null;
   /**
+   * Continue the older tool-message scan at the returned exclusive row boundary.
+   */
+  tool_before?: number | null;
+  /**
    * An explicit caller-selected result budget; omission retains all matching results.
    */
   limit?: number | null;
@@ -8519,6 +8632,7 @@ export interface RecallQuery {
 export interface AgentRecallPage {
   facts: RecallFact[];
   nextFactsAfter?: number | null;
+  nextToolBefore?: number | null;
   titles: AgentSession[];
   passages: AgentRecallPassage[];
   complete: boolean;
@@ -8651,6 +8765,7 @@ export interface AgentImportSourceRef {
 }
 export interface AgentImportQuery {
   text: string;
+  cwd?: string | null;
   includeArchived: boolean;
   cursor: string | null;
 }
@@ -8671,6 +8786,7 @@ export interface AgentImportEntry {
   cwd: string | null;
   updatedAt: number | null;
   archived: boolean;
+  importedSessionId: string | null;
 }
 export interface AgentImportPreview {
   selection: AgentImportSelection;
@@ -9371,6 +9487,7 @@ export interface TerminalStart {
    */
   command?: string | null;
   size?: TerminalSize | null;
+  cwd?: string | null;
 }
 export interface TerminalController {
   target: TerminalTarget;
@@ -9593,6 +9710,7 @@ export interface AgentHistoryLandmarks {
   landmarks: AgentHistoryLandmark[];
 }
 export interface AgentHistoryLandmark {
+  roomReply?: AgentRoomReply | null;
   importedTurn: number | null;
   order: HistoryOrder;
   lastOrder: HistoryOrder;
@@ -9604,6 +9722,11 @@ export interface AgentHistoryLandmark {
    * The Host's attribution of the Turn's opening message, when it generated it.
    */
   origin?: MessageOrigin | null;
+}
+export interface AgentRoomReply {
+  sessionId: string;
+  messageId: string;
+  [k: string]: unknown | undefined;
 }
 /**
  * Lexicographic tree order: original marker sequences followed by the leaf
@@ -9794,10 +9917,17 @@ export interface HistoryFoldedWork {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryWorkImage {
   position: HistoryRowAddress;
   image?: number | null;
+}
+export interface HistoryReportedAttachment {
+  attachmentId: string;
+  sessionId: string;
 }
 export interface HistoryWorkGroup {
   end: Cursor;
@@ -9828,6 +9958,9 @@ export interface HistoryWorkGroup {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryToolCall {
   /**
@@ -9926,6 +10059,7 @@ export interface AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
+  ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
   workspacePath: string;
@@ -9934,6 +10068,7 @@ export interface AgentRoomMember {
   archived?: boolean;
   unavailable?: boolean;
   addedAt?: number | null;
+  avatarId?: string | null;
 }
 export interface AgentHistorySearch {
   sessionId: string;

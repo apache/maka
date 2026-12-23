@@ -23,7 +23,8 @@
 //! The platforms draw it at most once per display frame and only while the
 //! view is in sight, and only while something it reads changes: a shader
 //! reading `nsh.time` is [`Shader::animated`] and draws every frame unless
-//! paused, others draw when their size or uniforms change.
+//! paused or limited by [`ShaderLayer::frame_rate`]. A size or uniform
+//! change always requests a frame.
 //!
 //! The native backends render the module with wgpu (`nsh_engine::shader`), the web
 //! backend with WebGL 2 from the GLSL ES this module translates it into
@@ -619,7 +620,7 @@ pub fn source_hash(source: &str) -> u64 {
 pub type Compile = fn(&str) -> Result<Shader, ShaderError>;
 
 #[cfg(target_arch = "wasm32")]
-thread_local! {
+crate::pooled_thread_local! {
     /// The compiler a web runtime linked: one built for an app that uses no
     /// shader leaves it out, naga with it ([`set_compile`]).
     static COMPILE: std::cell::Cell<Option<Compile>> = const { std::cell::Cell::new(None) };
@@ -746,8 +747,8 @@ impl Shader {
         self.0.uniform_size
     }
 
-    /// Whether it reads `nsh.time`: it then draws every frame while it is
-    /// in sight and not paused.
+    /// Whether it reads `nsh.time` and thus animates while in sight and
+    /// not paused.
     pub fn animated(&self) -> bool {
         self.0.animated
     }
@@ -1210,6 +1211,9 @@ pub struct ShaderLayer {
     /// platform stretches a smaller frame over the box; `nsh.scale`
     /// reports the pixels per point it renders at.
     pub render_scale: f32,
+    /// Limit in Hz on redraws driven only by `nsh.time` (`frameRate`).
+    /// `None` follows the display. Only a fill takes a limit.
+    pub frame_rate: Option<f32>,
 }
 
 impl PartialEq for ShaderLayer {
@@ -1223,6 +1227,7 @@ impl PartialEq for ShaderLayer {
             && self.overflow == other.overflow
             && self.progress == other.progress
             && self.render_scale == other.render_scale
+            && self.frame_rate == other.frame_rate
     }
 }
 
@@ -1270,6 +1275,7 @@ impl ShaderLayer {
             overflow: Points::ZERO,
             progress: Percentage(0.0),
             render_scale: 1.0,
+            frame_rate: None,
         }
     }
 
@@ -1293,6 +1299,13 @@ impl ShaderLayer {
         } else {
             scale.clamp(f32::MIN_POSITIVE, 1.0)
         };
+        self
+    }
+
+    /// Caps time-driven redraws at a positive finite rate in Hz. Any
+    /// other value restores the display rate.
+    pub fn with_frame_rate(mut self, hz: f32) -> Self {
+        self.frame_rate = crate::style::frame_rate(Some(hz));
         self
     }
 

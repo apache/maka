@@ -1143,6 +1143,46 @@ fn a_swatch_is_its_own_color_with_text_in_black_or_white() {
 }
 
 #[component]
+fn TintedButtons() -> impl IntoElement {
+    view().flex_1().children([0xdc2626, 0x16a34a].map(|color| {
+        let button = || {
+            view()
+                .bg(nsh_core::color::rgb(color))
+                .active(|s| s.opacity(0.8))
+                .on_press(|_: &()| {})
+                .child(text("Go"))
+        };
+        view()
+            .bg(nsh_core::color::rgb(0x27272a))
+            .child(button())
+            .child(button().project_focused(true))
+    }))
+}
+
+#[test]
+fn tinted_buttons_keep_their_hues_at_256_colors() {
+    use nsh_platform_tui::{MouseButton::Left, MouseKind};
+
+    let (mut view, rx) = surfaces_at(ColorDepth::Ansi256);
+    let mut terminal = Terminal::new(TestBackend::new(12, 6)).unwrap();
+    view.load(App::Rust(Root::new::<TintedButtons>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Go");
+    for (y, rest, lifted) in [(0, 52, 88), (2, 22, 28)] {
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, y)].bg, Color::Indexed(rest));
+        assert_eq!(buffer[(0, y + 1)].bg, Color::Indexed(lifted), "focus");
+        for kind in [MouseKind::Move, MouseKind::Down(Left)] {
+            view.handle(super::app::mouse(kind, 0, y));
+            view.draw_terminal(&mut terminal).unwrap();
+            let bg = terminal.backend().buffer()[(0, y)].bg;
+            assert_eq!(bg, Color::Indexed(lifted), "{kind:?}");
+        }
+        view.handle(super::app::mouse(MouseKind::Up(Left), 0, y));
+    }
+}
+
+#[component]
 fn Ramp() -> impl IntoElement {
     view()
         .flex_1()

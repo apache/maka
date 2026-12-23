@@ -88,10 +88,11 @@ While the user drags a handle, the group moves the room between the panels in th
 When a drag ends having changed the sizes, the group reports every visible panel's size, in the order they are laid
 out (`onResize` on the group), and each panel whose size changed reports its own (`onResize` on the panel). Double-click
 a handle to return the two panels beside it to their current `size` props. A panel without a `size` shares the remaining
-space again. If the app passes a reported size back as `size`, that becomes the new default. The app can save those
+space again. When the reset changes panel sizes, `onResize` reports the restored sizes on the group and each changed
+panel. If the app passes a reported size back as `size`, that becomes the new default. The app can save those
 sizes in [storage](../modules/nsh.md#storage) to restore the layout when it opens again.
 
-Drags, keyboard steps and screen reader steps report. A window resized or a panel shown or hidden
+Drags, double-click resets, keyboard steps and screen reader steps report when sizes change. A window resized or a panel shown or hidden
 reports nothing on its own (if a main-axis resize interrupts an active drag, the drag ends and reports its last
 applied sizes).
 
@@ -177,8 +178,8 @@ the whole drag, wherever the pointer goes.
 
 | Event | Rust | Description |
 |---|---|---|
-| `onResize` (`ResizablePanelGroup`) | `.on_resize(\|sizes: &Vec<Points>\| ..)` | A drag, key or screen reader action moved a handle. `sizes` gives every visible panel's size in layout order (left to right, top to bottom). |
-| `onResize` (`ResizablePanel`) | `.on_resize(\|size: &Points\| ..)` | A drag, key or screen reader action changed the panel's size. Pass `size` back as its `size` to keep it. |
+| `onResize` (`ResizablePanelGroup`) | `.on_resize(\|sizes: &Vec<Points>\| ..)` | A drag, double-click reset, key or screen reader action moved a handle. `sizes` gives every visible panel's size in layout order (left to right, top to bottom). |
+| `onResize` (`ResizablePanel`) | `.on_resize(\|size: &Points\| ..)` | A drag, double-click reset, key or screen reader action changed the panel's size. Pass `size` back as its `size` to keep it. |
 
 ## Parts
 

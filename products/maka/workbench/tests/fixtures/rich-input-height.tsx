@@ -22,7 +22,7 @@ import { Button } from 'nsh/base';
 import { RichInput } from '../../app/RichInput';
 
 const SINGLE_LINE =
-  'Follow [#Engineering Guidelines](maka://session/s_guide) and @AGENTS.md when landing changes';
+  'Follow [#Engineering Guidelines](maka://session/s_guide) and @AGENTS.md for this PR';
 const MULTI_LINE =
   'Line one with [#Engineering Guidelines](maka://session/s_guide)\nLine two with @AGENTS.md\nLine three';
 

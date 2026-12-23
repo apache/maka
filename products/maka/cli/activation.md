@@ -112,14 +112,18 @@ The existing prepare/activate management operations install historical context
 without restarting its old Run. Only this activation's explicit stimulus starts
 new work. Publication advances the same logical Session Head conditionally.
 
-The portable closure is currently an ordinary native Session plus Workspace.
-Unsupported dependent state is rejected by checkpoint eligibility checks. In particular,
-a Code Mode tool call can save tool-discovery preferences: its checkpoint remains
-a valid archive, but it is currently rejected for cross-Root continuation. Ordinary
-text-only completed Sessions can be continued; this command does not expand that
-PR3 eligibility boundary. Memory,
-Goal, WorkHub, arbitrary crash takeover, and external side-effect reconciliation
-are not added by this command. The explicit external-writer acknowledgment means
+An ordinary native Session can continue with its Workspace after completed
+Code Mode calls, including file edits and foreground Shell commands. The history
+snapshot carries accepted tool names in discovery order. Activation retains only
+names in the target's explicitly requested, available and authorized tools.
+A missing historical preference is dropped. Explicitly requesting an unavailable
+tool still fails. Historical calls and results remain in context without rerunning
+the calls. The target must supply its own runtimes and dependencies.
+
+Saved Code Mode values (such as `store("key", value)`), standalone Cells and
+unfinished work still prevent ordinary continuation. Memory, Goal, WorkHub,
+crash takeover and external side-effect reconciliation remain out of scope.
+The explicit external-writer acknowledgment means
 the caller keeps editors and other writers quiet throughout capture; hashing does
 not turn a changing directory into an OS snapshot.
 
@@ -133,7 +137,7 @@ provisional; `truncated` signals that the full answer remains in Session history
 No streamed answer or `runtime_completed` event claims a committed Head.
 
 Every returned checkpoint includes its source-certified `continuation`:
-`{"kind":"ordinary_native_v1"}` or `{"kind":"unavailable","reason":"loaded_tools"}`
+`{"kind":"ordinary_native_v1"}` or `{"kind":"unavailable","reason":"saved_cell_state"}`
 (and other source rejection reasons). `completed` means publication and cleanup
 succeeded; only the continuation certificate describes eligibility for a future
 cross-Root activation. Status and detached receipts preserve the same certificate,
@@ -198,5 +202,7 @@ Run it through the existing CLI integration suite. The storage execution suite
 also checks original receipts after Head movement and generation mismatch.
 The CLI cases cover worker death before commit, loss of the commit response,
 restricted permissions, timeout cleanup, pending interaction, and duplicate input.
-The upgrade capsule keeps a completed activation journal and re-queries its original
-commit with a later binary without calling the obsolete model endpoint.
+The four-worker test creates, edits and runs a script, then continues with only
+read access. Each predecessor's state and workspace are removed before resume.
+The upgrade capsule verifies the original receipt and resumes with a fresh model
+endpoint after upgrade.

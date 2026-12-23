@@ -1,8 +1,8 @@
 ---
 title: Native Components
 description: Use views of the host app (maps, players, any UIView or Android View) inside an NSH app, with props, events, commands and sizing.
-order: 18
-group: platforms
+order: 30
+group: rust
 ---
 
 # Native Components
@@ -20,7 +20,7 @@ there is no layering problem, it clips, scrolls and receives touches like a `<Vi
 > Native components are registered by the app that embeds NSH ([iOS](./ios.md), [Android](./android.md),
 > [macOS](./macos.md#embedding-in-a-mac-app), [Linux](./linux.md#embedding-in-a-gtk-app),
 > [Windows](./windows.md#embedding-in-a-win32-app), and web pages:
-> [Registering on the web](#registering-on-the-web-javascript)), or on Windows, macOS, Linux, iOS and Android by the app's own Rust crate,
+> [Registering on the web](#registering-on-the-web-javascript)), or on Windows, macOS, Linux, iOS, Android and in the terminal by the app's own Rust crate,
 > whose components the development host and the packaged app (`nsh package`) register
 > ([Registering from the app's crate](#registering-from-the-apps-crate)). A name nothing registered renders an empty
 > view (the name is logged once as unknown).
@@ -287,6 +287,37 @@ The container is laid out like a `<View>`:
 Report the size in points (iOS) or dp (Android) whenever the content changes. The badge above measures its label each
 time `text` changes and reports the label's size plus padding, so `alignSelf: "flex-start"` makes the badge exactly as
 wide as its text.
+
+## Keyboard focus
+
+A component is not a Tab stop by default. Set `focusable` on its element to put it in the Tab order:
+
+```tsx
+<DatePicker focusable value={date} />
+```
+
+When NSH's keyboard focus reaches the component, the Rust `NativeComponent::focus(direction)` is called (Java:
+`NshComponent.focus(int direction)`). `direction` is `FocusDirection::Forward` for Tab, `Backward` for Shift + Tab and
+`Programmatic` for `ref.focus()` or a press. A component with native controls of its own focuses its first, last or
+current control and returns `true`. `blur()` is called when the focus leaves it.
+
+While one of its own controls has the keys, the component hands the focus back when Tab leaves its last control:
+`ComponentContext::focus_next()` moves NSH's focus to the stop after the component, `focus_previous()` to the one before
+it (Java: `NshComponentContext.focusNext()` / `focusPrevious()`). Both work from any thread.
+
+```rust
+impl NativeComponent for DatePicker {
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        // Windows: SetFocus on the first or last field of the picker's window.
+        self.focus_field(direction == FocusDirection::Backward);
+        true
+    }
+}
+// In the picker's own Tab handling, past its last field:
+// self.context.focus_next();
+```
+
+On Android the Rust methods also take the `JNIEnv`, as the other methods of its trait do.
 
 ## Registering on iOS (Swift)
 
@@ -618,6 +649,17 @@ as on iOS. Register before `AppView::load`. A registry belongs to one `AppView` 
 
 ## Registering on Windows (Rust)
 
+For middle-button panning, implement `hit` over the viewport and check
+`Pointer::button` in `pointer`. Return `true` on middle-button down to keep
+receiving moves outside the viewport until release or cancellation. Return
+`false` on other non-primary presses to keep the view's usual handling.
+
+A component that returns a child window from `window()` can implement
+`window_placed(&mut self, at: Option<WindowPlacement>)`. NSH calls it when the placement
+changes. The full `bounds` and the clipped rectangle `visible` are in the parent window's
+client pixels. Divide by `scale` for points. The host rounds the corners by `radius` pixels.
+Pause the renderer on `None` and resume on `Some`. NSH moves and clips the window itself.
+
 On Windows NSH draws every view itself with Direct2D, so a component either draws into its container with Direct2D
 (`draw`) or brings a window of its own (`window`: a map control, a third-party view), registered on the
 [`AppView`](./windows.md#embedding-in-a-win32-app) of `nsh-platform-windows`:
@@ -792,6 +834,23 @@ nsh-platform-android = { version = "0.6", default-features = false }
 
 The host registers the crate's components when it makes each view, before the code holding the view registers its
 own: a name registered on the view after that (`AppView::register_component`) replaces the crate's.
+
+In the [terminal](./tui.md) (`nsh run --target tui`, `nsh test --target tui`, `nsh package --target tui`) the platform
+is `tui` and the components are those of `nsh_platform_tui`: a `NativeComponent` draws a ratatui widget into the Cells
+of its area. The terminal runs on Linux, macOS and Windows, so this function compiles on all three, beside the
+desktop's own: give it a name of its own, and depend on `nsh-platform-tui` there:
+
+```rust
+#[native_components(tui)]
+fn tui_components(components: &nsh_platform_tui::Components) {
+    components.register("embed.badge", Box::new(|| Box::new(TerminalBadge::default())));
+}
+```
+
+```toml
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nsh-platform-tui = { version = "0.6", default-features = false }
+```
 
 ## Rules and limits
 

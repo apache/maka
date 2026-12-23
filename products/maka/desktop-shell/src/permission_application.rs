@@ -28,11 +28,13 @@ use nsh_platform_macos::{
         runtime::{AnyObject, ProtocolObject},
     },
     objc2_app_kit::{
-        NSCompositingOperation, NSDragOperation, NSDraggingContext, NSDraggingItem,
+        NSCompositingOperation, NSCursor, NSDragOperation, NSDraggingContext, NSDraggingItem,
         NSDraggingSession, NSDraggingSource, NSEvent, NSImage, NSResponder, NSView, NSWorkspace,
+        NSWorkspaceDidActivateApplicationNotification,
     },
     objc2_foundation::{
-        NSArray, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+        NSArray, NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSOperationQueue,
+        NSPoint, NSRect, NSSize, NSString, NSURL,
     },
 };
 use std::{cell::Cell, path::Path, rc::Rc};
@@ -85,6 +87,7 @@ pub(crate) fn register(
     components: &Components,
     mtm: MainThreadMarker,
     application: &Path,
+    setup: bool,
     alive: Rc<dyn Fn() -> bool>,
 ) -> Result<(), String> {
     let path = application
@@ -97,14 +100,9 @@ pub(crate) fn register(
     components.register(
         "maka.permissionApplication",
         Rc::new(move |ctx| {
-            ctx.set_size(96.0, 96.0);
-            Box::new(ApplicationComponent(ApplicationIcon::new(
-                mtm,
-                icon.clone(),
-                url.clone(),
-                alive.clone(),
-                ctx,
-            )))
+            let icon = ApplicationIcon::new(mtm, icon.clone(), url.clone(), alive.clone(), ctx);
+            let activations = setup.then(|| observe_settings(&icon));
+            Box::new(ApplicationComponent { icon, activations })
         }),
     );
     Ok(())
@@ -185,10 +183,24 @@ define_class!(
         }
     }
     impl ApplicationIcon {
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: invoke the superclass hook on the attached AppKit view.
+            unsafe { let _: () = msg_send![super(self), viewDidMoveToWindow]; }
+            if let Some(window) = self.window()
+                && window.level() == objc2_app_kit::NSNormalWindowLevel
+            {
+                crate::permission_window::place_guide(&window, false);
+            }
+        }
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             self.ivars().icon.drawInRect_fromRect_operation_fraction(
                 self.icon_rect(), NSRect::ZERO, NSCompositingOperation::SourceOver, 1.0);
+        }
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            self.addCursorRect_cursor(self.bounds(), &NSCursor::openHandCursor());
         }
         #[unsafe(method(mouseDownCanMoveWindow))]
         fn mouse_down_can_move_window(&self) -> bool { false }
@@ -207,8 +219,10 @@ define_class!(
             if !(self.ivars().alive)() || !self.ivars().gesture.begin() { return; }
             let writer = ProtocolObject::from_ref(&*self.ivars().url);
             let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let preview = NSRect::new(NSPoint::new(point.x - 32., point.y - 32.), NSSize::new(64., 64.));
             // SAFETY: contents is an NSImage, one of AppKit's supported drag images.
-            unsafe { item.setDraggingFrame_contents(self.icon_rect(), Some(&self.ivars().icon)); }
+            unsafe { item.setDraggingFrame_contents(preview, Some(&self.ivars().icon)); }
             let items = NSArray::from_retained_slice(&[item]);
             let source: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(self);
             // SAFETY: NSView's selector with a live event and initialized items/source.
@@ -217,13 +231,14 @@ define_class!(
             let session: Option<Retained<NSDraggingSession>> = unsafe {
                 msg_send![self, beginDraggingSessionWithItems: &*items, event: event, source: source]
             };
-            if session.is_none() {
+            if let Some(session) = session {
+                session.setAnimatesToStartingPositionsOnCancelOrFail(true);
+                self.ivars().context.emit("dragStart", JsonValue::Null);
+            } else {
                 self.ivars().gesture.end();
                 let message = "AppKit did not begin the application-file drag (returned no NSDraggingSession)";
                 eprintln!("maka-desktop-shell: {message}");
                 self.ivars().context.emit("dragError", serde_json::json!({"message": message}));
-            } else {
-                self.ivars().context.emit("dragStart", JsonValue::Null);
             }
         }
     }
@@ -251,10 +266,10 @@ impl ApplicationIcon {
     }
     fn icon_rect(&self) -> NSRect {
         let bounds = self.bounds();
-        let side = bounds.size.width.min(bounds.size.height).min(96.0);
+        let side = bounds.size.width.min(bounds.size.height).min(48.0);
         NSRect::new(
             NSPoint::new(
-                (bounds.size.width - side) / 2.0,
+                bounds.origin.x + ((bounds.size.width - side) / 2.0).min(10.),
                 (bounds.size.height - side) / 2.0,
             ),
             NSSize::new(side, side),
@@ -262,11 +277,50 @@ impl ApplicationIcon {
     }
 }
 
-struct ApplicationComponent(Retained<ApplicationIcon>);
+struct ApplicationComponent {
+    icon: Retained<ApplicationIcon>,
+    activations: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+}
+
+fn observe_settings(
+    icon: &Retained<ApplicationIcon>,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    let icon = Retained::clone(icon);
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+        if let Some(window) = icon.window() {
+            crate::permission_window::place_guide(&window, false);
+        }
+    });
+    // SAFETY: view access is confined to the main queue. The component removes
+    // this observer before releasing its view.
+    unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidActivateApplicationNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &block,
+            )
+    }
+}
+
+impl Drop for ApplicationComponent {
+    fn drop(&mut self) {
+        if let Some(observer) = &self.activations {
+            // SAFETY: this token belongs to the shared workspace notification center.
+            unsafe {
+                NSWorkspace::sharedWorkspace()
+                    .notificationCenter()
+                    .removeObserver(observer.as_ref());
+            }
+        }
+    }
+}
 
 impl NativeComponent for ApplicationComponent {
     fn view(&self) -> Retained<NSView> {
-        Retained::into_super(self.0.clone())
+        Retained::into_super(self.icon.clone())
     }
     fn set_prop(&mut self, _name: &str, _value: Option<&JsonValue>) {}
 }

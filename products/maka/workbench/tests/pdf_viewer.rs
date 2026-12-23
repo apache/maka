@@ -18,13 +18,14 @@
  */
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use nsh_core::{
-    EventKind, EventPayload, NodeId, Size,
+    Command, EventKind, EventPayload, NodeId, Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::px,
+    time::Clock,
 };
 
 #[path = "fixtures/pdf_bridge.rs"]
@@ -42,7 +43,12 @@ impl PdfViewerTestHost {
     }
 }
 
-fn start_pdf_viewer_app(os: Os, idiom: Idiom, web_views: bool) -> nsh_testing::Headless {
+fn start_pdf_viewer_app(
+    os: Os,
+    idiom: Idiom,
+    web_views: bool,
+    clock: Clock,
+) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(PdfViewerTestHost));
@@ -73,6 +79,7 @@ fn start_pdf_viewer_app(os: Os, idiom: Idiom, web_views: bool) -> nsh_testing::H
             ..Environment::default()
         },
         ui_sets: sets,
+        clock,
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap()
@@ -80,7 +87,7 @@ fn start_pdf_viewer_app(os: Os, idiom: Idiom, web_views: bool) -> nsh_testing::H
 
 #[test]
 fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_desktop() {
-    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true);
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true, Clock::system());
     let gone_timeout = Duration::from_secs(5);
 
     app.wait_for("text:1.50 MiB").unwrap();
@@ -148,7 +155,7 @@ fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_deskt
 
 #[test]
 fn pdf_degrades_gracefully_when_webview_is_unavailable_on_desktop() {
-    let mut app = start_pdf_viewer_app(Os::Linux, Idiom::Desktop, false);
+    let mut app = start_pdf_viewer_app(Os::Linux, Idiom::Desktop, false, Clock::system());
 
     app.wait_for("text:report.pdf").unwrap();
     app.wait_for("text:Format: PDF 1.7").unwrap();
@@ -165,7 +172,7 @@ fn pdf_degrades_gracefully_when_webview_is_unavailable_on_desktop() {
 
 #[test]
 fn pdf_renders_graceful_summary_card_in_terminal_mode() {
-    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Terminal, false);
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Terminal, false, Clock::system());
 
     app.wait_for("text:report.pdf").unwrap();
     app.wait_for("text:Format: PDF 1.7").unwrap();
@@ -183,15 +190,26 @@ fn pdf_renders_graceful_summary_card_in_terminal_mode() {
 }
 
 fn open_pdf() -> nsh_testing::Headless {
-    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true);
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true, Clock::system());
     pdf_bridge::ready(&mut app);
     app
 }
 
-const ASK_PAGE_1: &str = "role:button[Ask about selection · report.pdf · Page 1]";
-const ASK_PAGE_2: &str = "role:button[Ask about selection · report.pdf · Page 2]";
-const ASK_PAGE_3: &str = "role:button[Ask about selection · report.pdf · Page 3]";
+const ASK_PAGE_1: &str = "role:button[Ask about selected text in report.pdf · Page 1]";
+const ASK_PAGE_2: &str = "role:button[Ask about selected text in report.pdf · Page 2]";
+const ASK_PAGE_3: &str = "role:button[Ask about selected text in report.pdf · Page 3]";
+const TOOLBAR_PAGE_1: &str = "role:button[Ask about selection · report.pdf · Page 1]";
+const TOOLBAR_PAGE_2: &str = "role:button[Ask about selection · report.pdf · Page 2]";
+const TOOLBAR_PAGE_3: &str = "role:button[Ask about selection · report.pdf · Page 3]";
+const ANY_SELECTION: &str = r"role:button[/^Ask about .*report\.pdf · Page \d+$/]";
 const INPUT: &str = "label:Ask about this text…";
+
+fn only_selection_action(app: &mut nsh_testing::Headless, button: &str) -> NodeId {
+    app.wait_for(button).unwrap();
+    let screen = app.screen();
+    assert_eq!(screen.count(ANY_SELECTION).unwrap(), 1);
+    screen.press_target(button).unwrap().unwrap()
+}
 
 fn press_step(app: &mut nsh_testing::Headless, id: NodeId, kind: EventKind) {
     app.engine()
@@ -203,16 +221,13 @@ fn press_step(app: &mut nsh_testing::Headless, id: NodeId, kind: EventKind) {
 #[test]
 fn pdf_ask_survives_separate_native_release_and_activation_turns() {
     let mut app = open_pdf();
-    for (seq, button) in [
-        (
-            1,
-            "role:button[Ask about selected text in report.pdf · Page 2]",
-        ),
-        (3, ASK_PAGE_2),
-    ] {
-        post(&mut app, selection(1, seq, 2));
-        app.wait_for(button).unwrap();
-        let id = app.screen().press_target(button).unwrap().unwrap();
+    for (seq, button) in [(1, ASK_PAGE_2), (3, TOOLBAR_PAGE_2)] {
+        let mut event = selection(1, seq, 2);
+        if button == TOOLBAR_PAGE_2 {
+            event["anchor"] = serde_json::Value::Null;
+        }
+        post(&mut app, event);
+        let id = only_selection_action(&mut app, button);
         press_step(&mut app, id, EventKind::PressDown);
         if seq == 1 {
             post(
@@ -237,15 +252,19 @@ fn pdf_ask_survives_separate_native_release_and_activation_turns() {
 #[test]
 fn pdf_docking_on_release_hides_the_float_but_preserves_a_later_native_press() {
     let mut app = open_pdf();
-    let floating = "role:button[Ask about selected text in report.pdf · Page 2]";
+    app.set_viewport(Size::new(px(1080.), px(540.))).unwrap();
     for (seq, button, activate) in [
-        (1, ASK_PAGE_2, false),
-        (2, floating, false),
-        (3, floating, true),
+        (1, TOOLBAR_PAGE_2, false),
+        (2, ASK_PAGE_2, false),
+        (3, ASK_PAGE_2, true),
     ] {
-        post(&mut app, selection(1, seq, 2));
-        app.wait_for(floating).unwrap();
-        let id = app.screen().press_target(button).unwrap().unwrap();
+        let mut event = selection(1, seq, 2);
+        if button == TOOLBAR_PAGE_2 {
+            event["anchor"]["top"] = 0.0.into();
+            event["anchor"]["bottom"] = 1.0.into();
+        }
+        post(&mut app, event);
+        let id = only_selection_action(&mut app, button);
         press_step(&mut app, id, EventKind::PressDown);
         post(
             &mut app,
@@ -258,12 +277,14 @@ fn pdf_docking_on_release_hides_the_float_but_preserves_a_later_native_press() {
             );
         }
         press_step(&mut app, id, EventKind::PressUp);
-        assert!(!app.screen().matches(floating).unwrap());
+        assert!(!app.screen().matches(ASK_PAGE_2).unwrap());
+        app.wait_for(TOOLBAR_PAGE_2).unwrap();
+        app.wait_for("text:Ask about selection").unwrap();
         assert!(!app.screen().matches(INPUT).unwrap());
         if activate {
             press_step(&mut app, id, EventKind::Press);
         } else {
-            app.press(ASK_PAGE_2).unwrap();
+            app.press(TOOLBAR_PAGE_2).unwrap();
         }
         app.wait_for(INPUT).unwrap();
         wait_command(
@@ -305,8 +326,7 @@ fn pdf_quotes_the_selected_page_and_only_releases_the_pinned_passage_after_accep
         &mut app,
         serde_json::json!({"type":"clear","docId":1,"seq":1}),
     );
-    app.press("role:button[Ask about selected text in report.pdf · Page 2]")
-        .unwrap();
+    app.press(ASK_PAGE_2).unwrap();
     wait_command(
         &mut app,
         serde_json::json!({"type":"pin","docId":1,"seq":2}),
@@ -329,16 +349,17 @@ fn pdf_quotes_the_selected_page_and_only_releases_the_pinned_passage_after_accep
     );
     app.wait_for("text:fullReads=0").unwrap();
     app.wait_for("text:rangeReads=2").unwrap();
-    app.wait_for(ASK_PAGE_3).unwrap();
-    assert!(!app.shows(INPUT));
-    app.press(ASK_PAGE_3).unwrap();
+    app.wait_for(TOOLBAR_PAGE_3).unwrap();
+    assert_eq!(app.screen().count(ANY_SELECTION).unwrap(), 1);
+    assert!(!app.screen().matches(INPUT).unwrap());
+    app.press(TOOLBAR_PAGE_3).unwrap();
     app.wait_for("text:Quoted · report.pdf · Page 3").unwrap();
     wait_command(
         &mut app,
         serde_json::json!({"type":"pin","docId":1,"seq":4}),
     );
     app.press("role:button[Cancel]").unwrap();
-    assert!(!app.shows(ASK_PAGE_3));
+    assert!(!app.screen().matches(ANY_SELECTION).unwrap());
 }
 
 #[test]
@@ -352,7 +373,7 @@ fn pdf_cancel_restores_only_a_still_selected_passage() {
         serde_json::json!({"type":"open_ask","docId":1,"seq":2}),
     );
     app.wait_for("text:Quoted · report.pdf · Page 2").unwrap();
-    assert!(!app.shows(ASK_PAGE_1));
+    assert!(!app.screen().matches(ANY_SELECTION).unwrap());
     app.press("role:button[Cancel]").unwrap();
     app.wait_for(ASK_PAGE_1).unwrap();
     post(
@@ -370,7 +391,7 @@ fn pdf_cancel_restores_only_a_still_selected_passage() {
         serde_json::json!({"type":"clear","docId":1,"seq":4}),
     );
     app.press("role:button[Cancel]").unwrap();
-    assert!(!app.shows(ASK_PAGE_3));
+    assert!(!app.screen().matches(ANY_SELECTION).unwrap());
     app.wait_for("text:Idle").unwrap();
 }
 
@@ -380,7 +401,7 @@ fn pdf_invalid_selections_and_late_messages_cannot_target_a_reloaded_file() {
     post(&mut app, selection(1, 1, 3));
     app.wait_for(ASK_PAGE_3).unwrap();
     post(&mut app, selection(1, 2, 4));
-    app.wait_for_gone(ASK_PAGE_3, Duration::from_secs(5))
+    app.wait_for_gone(ANY_SELECTION, Duration::from_secs(5))
         .unwrap();
     post(
         &mut app,
@@ -389,7 +410,7 @@ fn pdf_invalid_selections_and_late_messages_cannot_target_a_reloaded_file() {
     app.wait_for("text:Select text on a single PDF page.")
         .unwrap();
     post(&mut app, selection(1, 4, 1));
-    app.press(ASK_PAGE_1).unwrap();
+    app.press(TOOLBAR_PAGE_1).unwrap();
     app.type_text(INPUT, "Keep this").unwrap();
     post(&mut app, selection(1, 5, 2));
     app.press("text:Mark Stale").unwrap();
@@ -403,7 +424,7 @@ fn pdf_invalid_selections_and_late_messages_cannot_target_a_reloaded_file() {
     load_pdf(&mut app, 2);
     app.wait_for("text:rangeReads=3").unwrap();
     post(&mut app, selection(1, 6, 1));
-    assert!(!app.shows(ASK_PAGE_1));
+    assert!(!app.screen().matches(ANY_SELECTION).unwrap());
     app.press("text:Room").unwrap();
     post(&mut app, selection(2, 1, 3));
     app.wait_for(ASK_PAGE_3).unwrap();
@@ -412,7 +433,7 @@ fn pdf_invalid_selections_and_late_messages_cannot_target_a_reloaded_file() {
         serde_json::json!({"type":"open_ask","docId":2,"seq":1}),
     );
     app.wait_for(INPUT).unwrap();
-    assert!(!app.shows("role:button[Send]"));
+    assert!(!app.screen().matches("role:button[Send]").unwrap());
     app.press("role:button[Add to Room draft]").unwrap();
     app.wait_for("text:insert / Keep this / report.pdf · Page 3 / Notice within 30 days.")
         .unwrap();
@@ -439,4 +460,78 @@ fn pdf_rechecks_the_source_before_delivery_and_retains_an_unsent_question() {
         serde_json::json!({"type":"release","docId":1,"seq":1}),
     );
     app.wait_for("text:fullReads=0").unwrap();
+}
+
+fn find_commands(app: &mut nsh_testing::Headless) -> Vec<serde_json::Value> {
+    app.screen()
+        .commands()
+        .iter()
+        .filter_map(|(_, command)| match command {
+            Command::PostMessage(data) => serde_json::from_str(data).ok(),
+            _ => None,
+        })
+        .filter(|message: &serde_json::Value| {
+            message["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("search"))
+        })
+        .collect()
+}
+
+fn submit_find(app: &mut nsh_testing::Headless, expected: serde_json::Value) {
+    app.clear_commands();
+    app.submit("label:Find in PDF").unwrap();
+    assert_eq!(find_commands(app), [expected]);
+    app.clear_commands();
+    app.fast_forward(Duration::from_millis(200)).unwrap();
+    assert!(find_commands(app).is_empty());
+}
+
+#[test]
+fn pdf_find_enter_searches_an_edited_query_instead_of_stepping_through_old_matches() {
+    const FIND: &str = "label:Find in PDF";
+    let mut app = start_pdf_viewer_app(
+        Os::MacOs,
+        Idiom::Desktop,
+        true,
+        Clock::manual(SystemTime::UNIX_EPOCH),
+    );
+    pdf_bridge::ready(&mut app);
+    app.press("role:button[Find in PDF]").unwrap();
+    app.pause_clock().unwrap();
+    app.type_text(FIND, "alpha").unwrap();
+    app.fast_forward(Duration::from_millis(200)).unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"search","query":"alpha"}),
+    );
+    post(
+        &mut app,
+        serde_json::json!({"type":"search_state","docId":1,"query":"alpha","matchIndex":1,"matchCount":3,"searching":false}),
+    );
+    app.wait_for("text:1 / 3").unwrap();
+    submit_find(
+        &mut app,
+        serde_json::json!({"type":"search_navigate","direction":"next"}),
+    );
+
+    app.clear(FIND).unwrap();
+    app.type_text(FIND, "omega").unwrap();
+    submit_find(
+        &mut app,
+        serde_json::json!({"type":"search","query":"omega"}),
+    );
+
+    post(
+        &mut app,
+        serde_json::json!({"type":"search_state","docId":1,"query":"alpha","matchIndex":2,"matchCount":3,"searching":false}),
+    );
+    assert_eq!(app.screen().count("text:2 / 3").unwrap(), 0);
+    post(
+        &mut app,
+        serde_json::json!({"type":"search_state","docId":1,"query":"omega","matchIndex":1,"matchCount":1,"searching":false}),
+    );
+    app.wait_for("text:1 / 1").unwrap();
+    app.clear(FIND).unwrap();
+    submit_find(&mut app, serde_json::json!({"type":"search","query":""}));
 }

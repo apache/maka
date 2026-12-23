@@ -11,16 +11,20 @@
 //! A manifest may also offer a signed package (`.nshpkg`) of the app's TSX
 //! ([`PackageAsset`]): an app whose `nsh.json` trusts package roots
 //! ([`Packages`]) runs a newer build of its code without a new app
-//! ([`Config::check_package`]; verifying and running it is `nsh-engine`'s
-//! `updates`).
+//! ([`Config::check_package`]; verifying and running it is
+//! `nsh-engine`'s `updates`). Its entry states what it needs of the host as
+//! its header does (minimum runtime, nshm, runtime parts), so the client and
+//! any service distributing packages decide with the same
+//! [`HostProfile::check`] which hosts it runs on.
 //!
 //! No network here: the caller brings the bytes (the JS module `nsh/updater`
 //! over the platform's HTTP stack, or a Rust app over its own), and no UI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+pub use nsh_package::{HostProfile, LinkedNshm, NshmRequirement, Requirements, Unmet, Unsatisfied};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -30,6 +34,11 @@ use sha2::{Digest as _, Sha256};
     windows
 ))]
 pub mod install;
+
+/// Internal Android APK validation, digest-verified staging, and stale-file
+/// pruning used by `nsh-core`.
+#[doc(hidden)]
+pub mod apk;
 
 #[cfg(any(
     all(target_os = "linux", not(target_env = "ohos")),
@@ -464,11 +473,49 @@ impl Config {
     /// What the manifest offers this machine (`platform`: [`platform`]), if
     /// it is newer than the running version. Fails on a bad signature, a
     /// manifest for another app, or a URL that is not HTTPS.
+    ///
+    /// On Android, passing `"android"` (what [`platform`] returns) checks
+    /// `android-<arch>` first and falls back to `"android"`; passing an
+    /// explicit `android-<arch>` also falls back to `"android"`.
     pub fn check(
         &self,
         manifest: &[u8],
         signature: Option<&[u8]>,
         platform: &str,
+    ) -> Result<Option<Available>, Error> {
+        let android_arch = if cfg!(target_os = "android") && platform == "android" {
+            Some(std::env::consts::ARCH)
+        } else {
+            None
+        };
+        self.check_with_android_arch(manifest, signature, platform, android_arch)
+    }
+
+    /// Internal Android check used by `nsh-core`: direct-APK builds pass
+    /// `Some(arch)` (checking `android-<arch>` then `"android"`), whereas
+    /// Play Store / `.aab` builds pass `None` (checking only `"android"` and
+    /// accepting only store links without `sha256`).
+    #[doc(hidden)]
+    pub fn check_android(
+        &self,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        arch: Option<&str>,
+    ) -> Result<Option<Available>, Error> {
+        match arch {
+            Some(arch) => self.check_with_android_arch(manifest, signature, "android", Some(arch)),
+            None => Ok(self
+                .check_with_android_arch(manifest, signature, "android", None)?
+                .filter(|available| available.sha256.is_none())),
+        }
+    }
+
+    fn check_with_android_arch(
+        &self,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        platform: &str,
+        android_arch: Option<&str>,
     ) -> Result<Option<Available>, Error> {
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
@@ -483,7 +530,19 @@ impl Config {
         if version <= current {
             return Ok(None);
         }
-        let Some(asset) = parsed.platforms.get(platform) else {
+        let asset = if let Some(arch) = android_arch {
+            parsed
+                .platforms
+                .get(&format!("android-{arch}"))
+                .or_else(|| parsed.platforms.get("android"))
+        } else {
+            parsed.platforms.get(platform).or_else(|| {
+                platform
+                    .strip_prefix("android-")
+                    .and_then(|_| parsed.platforms.get("android"))
+            })
+        };
+        let Some(asset) = asset else {
             return Ok(None);
         };
         let url = resolve(&self.manifest_url(), &asset.url);
@@ -504,16 +563,21 @@ impl Config {
 
     /// The package the manifest offers, if the app takes packages, its
     /// build is newer than `running_build` (the running package's, or the
-    /// shipped bundle's) and `runtime` (this runtime's version) runs it.
-    /// Fails as [`Config::check`] does, and on a package entry without a
-    /// SHA-256. The package itself is not trusted from this: whoever
-    /// downloads it verifies its signature against [`Packages::roots`].
+    /// shipped bundle's) and `host` meets everything its entry needs
+    /// ([`PackageAsset::requirements`], compared by [`HostProfile::check`],
+    /// as the runtime compares the package's header before running it). An
+    /// entry the host cannot run is not offered, and the reason is logged.
+    /// A host that links no nshm and has no runtime parts passes
+    /// [`HostProfile::new`] with its runtime version. Fails as
+    /// [`Config::check`] does, and on a package entry without a SHA-256. The
+    /// package itself is not trusted from this: whoever downloads it
+    /// verifies its signature against [`Packages::roots`].
     pub fn check_package(
         &self,
         manifest: &[u8],
         signature: Option<&[u8]>,
         running_build: u64,
-        runtime: &str,
+        host: &HostProfile,
     ) -> Result<Option<AvailablePackage>, Error> {
         if self.package_roots().is_empty() {
             return Ok(None);
@@ -522,7 +586,7 @@ impl Config {
         let parsed = self.open(manifest, signature)?;
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package)
             || self.packages.as_ref().is_some_and(|p| p.allow_http);
-        self.offered_package(parsed, running_build, runtime, allow_http)
+        self.offered_package(parsed, running_build, host, allow_http)
     }
 
     /// This configuration with `url` as the feed of an extension's newer
@@ -546,18 +610,19 @@ impl Config {
 
     /// The build of extension `id` the manifest offers (its `package`), if
     /// the app runs extensions, the manifest is that extension's, its build
-    /// is newer than `installed_build` and `runtime` runs it. Fails as
+    /// is newer than `installed_build` and `host` meets its entry's needs,
+    /// compared as [`Config::check_package`] compares a package. Fails as
     /// [`Config::check_package`] does, and on a manifest of another id. The
     /// package itself is not trusted from this: whoever downloads it
-    /// verifies its signature against [`Extensions::roots`], and its host and
-    /// API against the app's.
+    /// verifies its signature against [`Extensions::roots`], and its host
+    /// and API against the app's.
     pub fn check_extension(
         &self,
         id: &str,
         manifest: &[u8],
         signature: Option<&[u8]>,
         installed_build: u64,
-        runtime: &str,
+        host: &HostProfile,
     ) -> Result<Option<AvailablePackage>, Error> {
         if self.extension_roots().is_empty() {
             return Ok(None);
@@ -571,22 +636,32 @@ impl Config {
             )));
         }
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package);
-        self.offered_package(parsed, installed_build, runtime, allow_http)
+        self.offered_package(parsed, installed_build, host, allow_http)
     }
 
     /// The package `parsed` offers, if it is newer than `running_build` and
-    /// `runtime` runs it, its URLs checked.
+    /// `host` runs it, its URLs checked.
     fn offered_package(
         &self,
         parsed: Manifest,
         running_build: u64,
-        runtime: &str,
+        host: &HostProfile,
         allow_http: bool,
     ) -> Result<Option<AvailablePackage>, Error> {
         let Some(package) = parsed.package else {
             return Ok(None);
         };
-        if package.build <= running_build || !version_at_least(runtime, &package.min_runtime) {
+        if package.build <= running_build {
+            return Ok(None);
+        }
+        if let Err(why) = host.check(&package.requirements()) {
+            // A feed offers one package: when this host cannot run it there
+            // is nothing to offer, and the reason is all a developer gets.
+            log::warn!(
+                "updates: not offering {} build {}: {why}",
+                parsed.id,
+                package.build
+            );
             return Ok(None);
         }
         if package.sha256.is_empty() {
@@ -702,9 +777,9 @@ pub struct Manifest {
     /// which ignore this.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub localized_notes: BTreeMap<String, NotesFile>,
-    /// By [`platform`]: `linux-x86_64`, `macos-aarch64`, `android`, `ios`.
-    /// Empty in a release that only has a package (still written: older
-    /// runtimes require it).
+    /// By [`platform`]: `linux-x86_64`, `macos-aarch64`, `android-aarch64`
+    /// (or universal/store `android`), `ios`. Empty in a release that only
+    /// has a package (still written: older runtimes require it).
     #[serde(default)]
     pub platforms: BTreeMap<String, Asset>,
     /// A signed package of the app's code, for every platform: apps that
@@ -733,6 +808,26 @@ pub struct PackageAsset {
     /// The lowest runtime that runs it (`MAJOR.MINOR.PATCH`), as its
     /// header says.
     pub min_runtime: String,
+    /// The Rust nshm it calls into, by crate name, as its header says.
+    /// Omitted when empty; an entry without it needs none (older feeds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, NshmRequirement>,
+    /// The optional runtime parts it does not load without, as its header
+    /// says. Omitted when empty; an entry without it needs none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub parts: BTreeSet<String>,
+}
+
+impl PackageAsset {
+    /// Its requirements of a host, for [`HostProfile::check`]: what a
+    /// client compares before offering it, and what a service distributing
+    /// packages compares with the profile a host sends it.
+    pub fn requirements(&self) -> Requirements {
+        let mut needs = Requirements::new(self.min_runtime.clone());
+        needs.requires = self.requires.clone();
+        needs.parts = self.parts.clone();
+        needs
+    }
 }
 
 /// A newer package of the app's code ([`Config::check_package`]).
@@ -767,20 +862,27 @@ pub struct NotesFile {
     pub sha256: String,
 }
 
-/// The notes of `locale` (a BCP 47 tag) among `notes`: its own tag, else
-/// its language's (`zh` for `zh-TW`), compared without case; `None`: show
-/// the manifest's `notes`.
+/// The notes of `locale` (a BCP 47 tag, `_` read as `-`) among `notes`:
+/// its own tag, else each shorter one in turn (`zh-Hant` then `zh` for
+/// `zh-Hant-TW`), as the app's translations fall back; compared without
+/// case. `None`: show the manifest's `notes`.
 pub fn notes_for<'a>(
     notes: &'a BTreeMap<String, NotesFile>,
     locale: &str,
 ) -> Option<&'a NotesFile> {
-    let find = |tag: &str| {
-        notes
+    let locale = locale.replace('_', "-");
+    let mut tag = Some(locale.as_str());
+    while let Some(have) = tag {
+        let found = notes
             .iter()
-            .find(|(have, _)| have.eq_ignore_ascii_case(tag))
-            .map(|(_, file)| file)
-    };
-    find(locale).or_else(|| find(locale.split(['-', '_']).next()?))
+            .find(|(name, _)| name.replace('_', "-").eq_ignore_ascii_case(have))
+            .map(|(_, file)| file);
+        if found.is_some() {
+            return found;
+        }
+        tag = have.rfind('-').map(|end| &have[..end]);
+    }
+    None
 }
 
 /// The notes in `bytes`, downloaded for `file`: its text when the hash
@@ -859,9 +961,11 @@ pub struct Available {
     pub delta: Option<Delta>,
 }
 
-/// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on the
-/// desktop; `android`, `ios` or `harmonyos`, which update through a store or
-/// a page (HarmonyOS's Rust target counts as Linux: `target_env = "ohos"`).
+/// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on desktop;
+/// `ios`, `android`, or `harmonyos` (HarmonyOS's Rust target counts as
+/// Linux: `target_env = "ohos"`). On Android, [`Config::check`] automatically
+/// tries `android-<arch>` (such as `android-aarch64`) before falling back to
+/// `"android"`.
 pub fn platform() -> String {
     let os = if cfg!(target_env = "ohos") {
         "harmonyos"
@@ -870,7 +974,7 @@ pub fn platform() -> String {
     };
     let arch = std::env::consts::ARCH;
     match os {
-        "android" | "ios" | "harmonyos" => os.to_owned(),
+        "ios" | "android" | "harmonyos" => os.to_owned(),
         _ => format!("{os}-{arch}"),
     }
 }
@@ -912,21 +1016,19 @@ fn decode32(text: &str, what: &str) -> Result<[u8; 32], Error> {
 
 /// HTTPS only, or plain HTTP to this machine (a local test).
 fn check_url(url: &str) -> Result<(), String> {
-    let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| {
-            url.strip_prefix(prefix).is_some_and(|rest| {
-                // A `:` is a port only when digits end the authority: in
-                // `http://localhost:80@evil.dev` it starts the user info.
-                rest.is_empty()
-                    || rest.starts_with('/')
-                    || rest.strip_prefix(':').is_some_and(|port| {
-                        let end = port.find(['/', '?', '#']).unwrap_or(port.len());
-                        port[..end].bytes().all(|b| b.is_ascii_digit())
-                    })
-            })
-        });
-    if url.starts_with("https://") || loopback {
+    let Some((scheme, authority)) = authority(url) else {
+        return Err(format!("{url:?} is not an https:// URL"));
+    };
+    if authority.contains('@') {
+        return Err(format!(
+            "{url:?} carries a user name or password (update requests carry no credentials)"
+        ));
+    }
+    let Some((host, _)) = host_port(&authority) else {
+        return Err(format!("{url:?} is not an https:// URL"));
+    };
+    let loopback = scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    if scheme == "https" || loopback {
         Ok(())
     } else {
         Err(format!("{url:?} is not an https:// URL"))
@@ -946,19 +1048,60 @@ fn authority(url: &str) -> Option<(String, String)> {
     Some((scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
 }
 
-/// The origin (`http://host:port`) of a plain-HTTP `url` without user
-/// info; `None` for any other URL.
-fn http_origin(url: &str) -> Option<String> {
-    match authority(url)? {
-        (scheme, authority) if scheme == "http" && !authority.contains('@') => {
-            Some(format!("http://{authority}"))
+/// Splits an authority without user info into `(host, port)`. An empty port
+/// (`host:`) counts as none; a non-numeric or out-of-range port is rejected.
+fn host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let inner = &authority[1..close];
+        if inner.is_empty() || inner.contains('[') {
+            return None;
         }
-        _ => None,
+        let host = &authority[..=close];
+        let tail = &authority[close + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else {
+            (host, Some(tail.strip_prefix(':')?))
+        }
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if host.is_empty() || host.contains(['[', ']']) {
+            return None;
+        }
+        (host, Some(port))
+    } else {
+        if authority.contains(['[', ']']) {
+            return None;
+        }
+        (authority, None)
+    };
+    let port = match port {
+        None | Some("") => None,
+        Some(digits) if digits.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(digits.parse::<u16>().ok()?)
+        }
+        Some(_) => return None,
+    };
+    Some((host, port))
+}
+
+/// The origin (`http://host` or `http://host:port`) of a plain-HTTP `url`
+/// without user info, with the default HTTP port (`:80`) and empty ports
+/// omitted; `None` for any other URL.
+fn http_origin(url: &str) -> Option<String> {
+    let (scheme, authority) = authority(url)?;
+    if scheme != "http" || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = host_port(&authority)?;
+    match port {
+        None | Some(80) => Some(format!("http://{host}")),
+        Some(port) => Some(format!("http://{host}:{port}")),
     }
 }
 
 /// `url` as an absolute URL, relative ones next to `base` (an absolute path
-/// on `base`'s origin).
+/// on `base`'s origin, or a protocol-relative `//…` URL with `base`'s scheme).
 fn resolve(base: &str, url: &str) -> String {
     // Only a scheme before `://` makes a URL absolute, not one in its query.
     if url.split_once("://").is_some_and(|(scheme, _)| {
@@ -971,13 +1114,18 @@ fn resolve(base: &str, url: &str) -> String {
     }
     let path_end = base.find(['?', '#']).unwrap_or(base.len());
     let base = &base[..path_end];
+    if url.starts_with("//")
+        && let Some((scheme, _)) = base.split_once("://")
+        && !scheme.is_empty()
+    {
+        return format!("{scheme}:{url}");
+    }
     if let Some((_, rest)) = base.split_once("://")
         && !rest.contains('/')
     {
         return format!("{base}/{}", url.trim_start_matches('/'));
     }
     if url.starts_with('/')
-        && !url.starts_with("//")
         && let Some((scheme, rest)) = base.split_once("://")
     {
         let origin_end = rest.find('/').unwrap_or(rest.len());
@@ -1091,6 +1239,44 @@ mod tests {
             "platforms": { "linux-x86_64": { "url": url, "sha256": "ab", "size": 2 } },
         }))
         .unwrap()
+    }
+
+    /// A locale falls back one subtag at a time, as the app's own
+    /// translations do (`zh-Hant-TW`, `zh-Hant`, `zh`), with `_` read as
+    /// `-`.
+    #[test]
+    fn notes_fall_back_one_subtag_at_a_time() {
+        let notes: BTreeMap<String, NotesFile> = ["zh-TW", "zh-Hant", "zh", "ja"]
+            .into_iter()
+            .map(|tag| {
+                let file = NotesFile {
+                    url: format!("notes.{tag}.md"),
+                    sha256: "ab".into(),
+                };
+                (tag.to_owned(), file)
+            })
+            .collect();
+        let pick = |locale| notes_for(&notes, locale).map(|file| file.url.as_str());
+        assert_eq!(pick("zh-TW"), Some("notes.zh-TW.md"));
+        assert_eq!(pick("zh_TW"), Some("notes.zh-TW.md"));
+        assert_eq!(pick("zh-Hant-TW"), Some("notes.zh-Hant.md"));
+        assert_eq!(pick("zh_Hant_HK"), Some("notes.zh-Hant.md"));
+        assert_eq!(pick("zh-Hans-CN"), Some("notes.zh.md"));
+        assert_eq!(pick("ja-JP"), Some("notes.ja.md"));
+        assert_eq!(pick("en-US"), None);
+        assert_eq!(pick(""), None);
+        // A hand-written manifest's `zh_HK` still matches.
+        let hk = BTreeMap::from([(
+            "zh_HK".to_owned(),
+            NotesFile {
+                url: "notes.zh_HK.md".into(),
+                sha256: "ab".into(),
+            },
+        )]);
+        assert_eq!(
+            notes_for(&hk, "zh-HK").map(|file| file.url.as_str()),
+            Some("notes.zh_HK.md")
+        );
     }
 
     #[test]
@@ -1216,6 +1402,14 @@ mod tests {
             "http://localhost:80@evil.dev/latest.json",
             "http://127.0.0.1:x@evil.dev/a.tar.gz",
             "http://[::1]:80@evil.dev/",
+            "HTTP://LOCALHOST:80@evil.dev/latest.json",
+            "http://user@localhost/a",
+            "https://user@host/a.tar.gz",
+            "HTTPS://user:pass@cdn.example.com/a",
+            "https:///a",
+            "http://[::1]evil.dev/a",
+            "http://localhost:bad/a",
+            "http://localhost:+80/a",
         ] {
             assert!(check_url(url).is_err(), "{url}");
         }
@@ -1224,6 +1418,20 @@ mod tests {
             "http://localhost:8080/latest.json",
             "http://127.0.0.1/a",
             "http://[::1]:3000/a",
+            "HTTPS://cdn.example.com/a",
+            "Https://CDN.Example.COM:8443/a?b=1#c",
+            "https://cdn.example.com/pkg@1.2.3/app.tar.gz",
+            "http://LOCALHOST:8080/a",
+            "HTTP://LocalHost/latest.json",
+            "HTTP://127.0.0.1:8080/a",
+            "HTTP://[::1]:3000/a",
+            "http://localhost?feed=1",
+            "http://localhost#top",
+            "http://127.0.0.1?feed=1",
+            "http://[::1]?feed=1",
+            "http://[::1]#frag",
+            "http://localhost:8080?feed=1",
+            "http://localhost:/a",
         ] {
             assert!(check_url(url).is_ok(), "{url}");
         }
@@ -1526,7 +1734,12 @@ mod tests {
     fn only_a_newer_package_this_runtime_runs_is_offered() {
         let check = |config: &Config, build, min: &str, running| {
             config
-                .check_package(&package_manifest(build, min), None, running, "0.5.0")
+                .check_package(
+                    &package_manifest(build, min),
+                    None,
+                    running,
+                    &runtime_only(),
+                )
                 .unwrap()
         };
         let available = check(&takes_packages(), 5, "0.5.0", 3).unwrap();
@@ -1546,7 +1759,7 @@ mod tests {
         let plain = manifest("1.3.0", "a.tar.gz");
         assert!(
             takes_packages()
-                .check_package(&plain, None, 3, "0.5.0")
+                .check_package(&plain, None, 3, &runtime_only())
                 .unwrap()
                 .is_none()
         );
@@ -1555,6 +1768,193 @@ mod tests {
                 .check(&package_manifest(5, "0.5.0"), None, "linux-x86_64")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// A package entry that needs `requires` and `parts` beside its
+    /// minimum runtime, as `nsh update-manifest` writes it.
+    fn needy_manifest(build: u64, requires: serde_json::Value, parts: &[&str]) -> Vec<u8> {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&package_manifest(build, "0.5.0")).unwrap();
+        manifest["package"]["requires"] = requires;
+        manifest["package"]["parts"] = serde_json::json!(parts);
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    /// A host on runtime 0.5.0 that links no nshm and has no parts.
+    fn runtime_only() -> HostProfile {
+        HostProfile::new("0.5.0")
+    }
+
+    /// A host on runtime 0.5.0 linking `acme-ui` 0.3.2 with part `plot`.
+    fn acme_host() -> HostProfile {
+        HostProfile::new("0.5.0")
+            .link(LinkedNshm::new("acme-ui", "0.3.2"))
+            .part("plot")
+    }
+
+    #[test]
+    fn only_a_package_the_host_runs_is_offered() {
+        let check = |manifest: &[u8], host: &HostProfile| {
+            takes_packages()
+                .check_package(manifest, None, 3, host)
+                .unwrap()
+        };
+        let host = acme_host();
+        // Met: an older compatible nshm version and a part the host has.
+        let fits = needy_manifest(
+            5,
+            serde_json::json!({ "acme-ui": { "version": "0.3.0" } }),
+            &["plot"],
+        );
+        assert_eq!(check(&fits, &host).unwrap().build, 5);
+        // An optional nshm the host does not link.
+        let optional = needy_manifest(
+            5,
+            serde_json::json!({ "acme-charts": { "version": "1.0.0", "optional": true } }),
+            &[],
+        );
+        assert!(check(&optional, &host).is_some());
+        // Not met: a newer nshm, another compatibility range, an nshm or a
+        // part the host lacks, a newer runtime.
+        for (requires, parts) in [
+            (
+                serde_json::json!({ "acme-ui": { "version": "0.3.5" } }),
+                &[][..],
+            ),
+            (
+                serde_json::json!({ "acme-ui": { "version": "0.4.0" } }),
+                &[],
+            ),
+            (
+                serde_json::json!({ "acme-charts": { "version": "1.0.0" } }),
+                &[],
+            ),
+            (serde_json::json!({}), &["rich-editor"]),
+        ] {
+            let manifest = needy_manifest(5, requires.clone(), parts);
+            assert!(check(&manifest, &host).is_none(), "{requires} {parts:?}");
+        }
+        assert!(check(&package_manifest(5, "0.6.0"), &host).is_none());
+        // Only a newer build is offered, as without needs.
+        assert!(
+            takes_packages()
+                .check_package(&fits, None, 5, &host)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn entries_without_needs_are_offered_as_before() {
+        // A feed written before entries carried needs: only the minimum
+        // runtime counts, whatever the host links.
+        let old = package_manifest(5, "0.5.0");
+        for host in [runtime_only(), acme_host()] {
+            assert_eq!(
+                takes_packages()
+                    .check_package(&old, None, 3, &host)
+                    .unwrap()
+                    .unwrap()
+                    .build,
+                5
+            );
+        }
+        assert!(
+            takes_packages()
+                .check_package(&package_manifest(5, "0.6.0"), None, 3, &acme_host())
+                .unwrap()
+                .is_none()
+        );
+        // A host that knows only its runtime links no nshm and has no parts:
+        // an entry needing either is not offered, an optional nshm still is.
+        let check = |requires: serde_json::Value, parts: &[&str]| {
+            takes_packages()
+                .check_package(
+                    &needy_manifest(5, requires, parts),
+                    None,
+                    3,
+                    &runtime_only(),
+                )
+                .unwrap()
+        };
+        assert!(
+            check(
+                serde_json::json!({ "acme-ui": { "version": "0.3.0" } }),
+                &[]
+            )
+            .is_none()
+        );
+        assert!(check(serde_json::json!({}), &["plot"]).is_none());
+        let optional = serde_json::json!({ "acme-ui": { "version": "0.3.0", "optional": true } });
+        assert!(check(optional, &[]).is_some());
+    }
+
+    #[test]
+    fn package_entries_carry_their_needs_only_when_there_are_some() {
+        let mut asset = PackageAsset {
+            version: "1.2.1".into(),
+            build: 5,
+            url: "app-5.nshpkg".into(),
+            sha256: "ab".into(),
+            min_runtime: "0.5.0".into(),
+            ..PackageAsset::default()
+        };
+        let json = serde_json::to_value(&asset).unwrap();
+        assert!(json.get("requires").is_none() && json.get("parts").is_none());
+        assert_eq!(asset.requirements(), Requirements::new("0.5.0"));
+
+        let needs = Requirements::new("0.5.0")
+            .require("acme-ui", NshmRequirement::new("0.3.0"))
+            .require("acme-charts", NshmRequirement::new("1.0.0").optional(true))
+            .part("plot");
+        asset.requires = needs.requires.clone();
+        asset.parts = needs.parts.clone();
+        let json = serde_json::to_value(&asset).unwrap();
+        // The same shape as the package header's fields.
+        let header = serde_json::to_value(&needs).unwrap();
+        for field in ["minRuntime", "requires", "parts"] {
+            assert_eq!(json[field], header[field], "{field}");
+        }
+        let back: PackageAsset = serde_json::from_value(json).unwrap();
+        assert_eq!(back.requirements(), needs);
+        assert!(acme_host().check(&back.requirements()).is_ok());
+    }
+
+    #[test]
+    fn an_extension_the_host_cannot_run_is_not_offered() {
+        let feed = takes_extensions(Some(PackageSource::Runtime))
+            .extension_feed("https://x.dev/tools/latest.json")
+            .unwrap();
+        let entry = |requires: serde_json::Value| {
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&extension_at("com.example.tools", 5, "tools-5.nshpkg"))
+                    .unwrap();
+            manifest["package"]["requires"] = requires;
+            serde_json::to_vec(&manifest).unwrap()
+        };
+        let check = |bytes: &[u8]| {
+            let signature = signed(bytes);
+            feed.check_extension(
+                "com.example.tools",
+                bytes,
+                Some(signature.as_bytes()),
+                3,
+                &acme_host(),
+            )
+            .unwrap()
+        };
+        assert!(
+            check(&entry(
+                serde_json::json!({ "acme-ui": { "version": "0.3.0" } })
+            ))
+            .is_some()
+        );
+        assert!(
+            check(&entry(
+                serde_json::json!({ "acme-ui": { "version": "0.4.0" } })
+            ))
+            .is_none()
         );
     }
 
@@ -1581,7 +1981,7 @@ mod tests {
         for min in UNREADABLE_VERSIONS {
             assert!(
                 takes_packages()
-                    .check_package(&package_manifest(5, min), None, 3, "0.5.0")
+                    .check_package(&package_manifest(5, min), None, 3, &runtime_only())
                     .unwrap()
                     .is_none(),
                 "{min:?}"
@@ -1604,7 +2004,7 @@ mod tests {
                 let min = format!("{base}{suffix}");
                 assert_eq!(
                     takes_packages()
-                        .check_package(&package_manifest(5, &min), None, 3, "0.5.0")
+                        .check_package(&package_manifest(5, &min), None, 3, &runtime_only())
                         .unwrap()
                         .is_some(),
                     offered,
@@ -1621,11 +2021,15 @@ mod tests {
             ..takes_packages()
         };
         let bytes = package_manifest(5, "0.1.0");
-        assert!(signed.check_package(&bytes, None, 3, "0.5.0").is_err());
+        assert!(
+            signed
+                .check_package(&bytes, None, 3, &runtime_only())
+                .is_err()
+        );
         let signature = sign(SECRET, &bytes).unwrap();
         assert!(
             signed
-                .check_package(&bytes, Some(signature.as_bytes()), 3, "0.5.0")
+                .check_package(&bytes, Some(signature.as_bytes()), 3, &runtime_only())
                 .unwrap()
                 .is_some()
         );
@@ -1637,7 +2041,7 @@ mod tests {
         .unwrap();
         assert!(
             takes_packages()
-                .check_package(&plain, None, 3, "0.5.0")
+                .check_package(&plain, None, 3, &runtime_only())
                 .is_err()
         );
     }
@@ -1705,7 +2109,7 @@ mod tests {
                 &manifest,
                 Some(signature.as_bytes()),
                 installed,
-                "0.5.0",
+                &runtime_only(),
             )
         };
         let found = check(extension_at("com.example.tools", 5, "tools-5.nshpkg"), 3)
@@ -1724,7 +2128,7 @@ mod tests {
         assert!(check(extension_at("com.example.other", 5, "t.nshpkg"), 3).is_err());
         let manifest = extension_at("com.example.tools", 5, "t.nshpkg");
         assert!(
-            feed.check_extension("com.example.tools", &manifest, None, 3, "0.5.0")
+            feed.check_extension("com.example.tools", &manifest, None, 3, &runtime_only())
                 .is_err()
         );
         assert!(
@@ -1745,7 +2149,7 @@ mod tests {
                 &manifest,
                 Some(signature.as_bytes()),
                 3,
-                "0.5.0"
+                &runtime_only()
             )
             .unwrap()
             .is_none()
@@ -1770,7 +2174,7 @@ mod tests {
                     &bytes,
                     Some(signature.as_bytes()),
                     3,
-                    "0.5.0",
+                    &runtime_only(),
                 )
                 .unwrap()
                 .is_none(),
@@ -1864,7 +2268,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            only.check_package(&package_manifest(5, "0.1.0"), None, 3, "0.5.0")
+            only.check_package(&package_manifest(5, "0.1.0"), None, 3, &runtime_only())
                 .is_err()
         );
     }
@@ -1910,7 +2314,7 @@ mod tests {
         let manifest = serde_json::to_vec(&bytes).unwrap();
         let signature = signed(&manifest);
         let available = package
-            .check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+            .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
             .unwrap()
             .unwrap();
         assert_eq!(available.url, "http://10.0.0.2:8080/updates/app.nshpkg");
@@ -1965,7 +2369,7 @@ mod tests {
             .unwrap();
         let check = |manifest: Vec<u8>| {
             let signature = signed(&manifest);
-            feed.check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+            feed.check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
         };
         let found = check(package_at(5, "app-5.nshpkg", Some("notes.ja.md")))
             .unwrap()
@@ -1977,16 +2381,91 @@ mod tests {
         );
         assert!(check(package_at(5, "HTTP://10.0.0.2:8080/p/app-5.nshpkg", None)).is_ok());
         assert!(check(package_at(5, "https://cdn.example/app-5.nshpkg", None)).is_ok());
+        let proto_rel = check(package_at(5, "//10.0.0.2:8080/p/app-5.nshpkg", None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proto_rel.url, "http://10.0.0.2:8080/p/app-5.nshpkg");
         for elsewhere in [
             "http://10.0.0.3:8080/app-5.nshpkg",
             "http://10.0.0.2/app-5.nshpkg",
             "http://10.0.0.2:8080@evil.dev/app-5.nshpkg",
+            "//evil.dev/app-5.nshpkg",
+            "//user@10.0.0.2:8080/app-5.nshpkg",
+            "//localhost:80@evil.dev/app-5.nshpkg",
         ] {
             assert!(
                 check(package_at(5, elsewhere, None)).is_err(),
                 "{elsewhere}"
             );
         }
+        // Pathless plain-HTTP feed also rejects cross-origin protocol-relative assets.
+        let pathless = runtime_feeds(true)
+            .package_feed("http://10.0.0.2:8080")
+            .unwrap();
+        let off_origin = package_at(5, "//evil.dev/app-5.nshpkg", None);
+        let signature = signed(&off_origin);
+        assert!(
+            pathless
+                .check_package(&off_origin, Some(signature.as_bytes()), 3, &runtime_only())
+                .is_err()
+        );
+        // Default HTTP port (:80) and empty port (:) normalize to the same origin.
+        let default_port_feed = runtime_feeds(true)
+            .package_feed("http://10.0.0.2/latest.json")
+            .unwrap();
+        for same_origin in [
+            "http://10.0.0.2:80/app-5.nshpkg",
+            "http://10.0.0.2:080/app-5.nshpkg",
+            "http://10.0.0.2:/app-5.nshpkg",
+            "HTTP://10.0.0.2:80/app-5.nshpkg",
+            "//10.0.0.2:80/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, same_origin, None);
+            let signature = signed(&manifest);
+            assert!(
+                default_port_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_ok(),
+                "{same_origin}"
+            );
+        }
+        for other_port in [
+            "http://10.0.0.2:8080/app-5.nshpkg",
+            "http://10.0.0.2:+80/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, other_port, None);
+            let signature = signed(&manifest);
+            assert!(
+                default_port_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_err(),
+                "{other_port}"
+            );
+        }
+        let explicit_80_feed = runtime_feeds(true)
+            .package_feed("http://10.0.0.2:80/latest.json")
+            .unwrap();
+        for same_origin in [
+            "http://10.0.0.2/app-5.nshpkg",
+            "http://10.0.0.2:/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, same_origin, None);
+            let signature = signed(&manifest);
+            assert!(
+                explicit_80_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_ok(),
+                "{same_origin}"
+            );
+        }
+        assert_eq!(
+            http_origin("http://[::1]:80/a"),
+            http_origin("http://[::1]/a")
+        );
+        assert_eq!(
+            http_origin("http://[::1]:/a"),
+            http_origin("http://[::1]/a")
+        );
         assert!(check(package_at(5, "a.nshpkg", Some("http://evil.dev/ja.md"))).is_err());
         // An HTTPS feed gets no plain-HTTP downloads from the opt-in.
         let secure = runtime_feeds(true)
@@ -1996,7 +2475,7 @@ mod tests {
         let signature = signed(&manifest);
         assert!(
             secure
-                .check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+                .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
                 .is_err()
         );
     }
@@ -2011,12 +2490,15 @@ mod tests {
             .unwrap();
         let newer = package_at(7, "app-7.nshpkg", None);
         let signature = signed(&newer);
-        assert!(feed.check_package(&newer, None, 5, "0.5.0").is_err());
+        assert!(
+            feed.check_package(&newer, None, 5, &runtime_only())
+                .is_err()
+        );
         let mut forged = newer.clone();
         let at = forged.len() - 2;
         forged[at] = b' ';
         assert!(
-            feed.check_package(&forged, Some(signature.as_bytes()), 5, "0.5.0")
+            feed.check_package(&forged, Some(signature.as_bytes()), 5, &runtime_only())
                 .is_err()
         );
         // A replay of the running build's manifest, or an older one.
@@ -2024,14 +2506,14 @@ mod tests {
             let old = package_at(build, "app.nshpkg", None);
             let signature = signed(&old);
             assert!(
-                feed.check_package(&old, Some(signature.as_bytes()), 5, "0.5.0")
+                feed.check_package(&old, Some(signature.as_bytes()), 5, &runtime_only())
                     .unwrap()
                     .is_none(),
                 "build {build}"
             );
         }
         assert!(
-            feed.check_package(&newer, Some(signature.as_bytes()), 5, "0.5.0")
+            feed.check_package(&newer, Some(signature.as_bytes()), 5, &runtime_only())
                 .unwrap()
                 .is_some()
         );
@@ -2059,6 +2541,47 @@ mod tests {
             resolve(base, "app.tar?from=https://mirror.example.com/a"),
             "https://example.com/app/app.tar?from=https://mirror.example.com/a"
         );
+        // Protocol-relative URLs inherit the manifest's scheme for both
+        // path-bearing and pathless bases.
+        assert_eq!(
+            resolve(base, "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("https://example.com", "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("https://example.com?feed=1", "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("http://10.0.0.2/app/latest.json", "//evil.dev/a.nshpkg"),
+            "http://evil.dev/a.nshpkg"
+        );
+        assert_eq!(
+            resolve("http://10.0.0.2", "//evil.dev/a.nshpkg"),
+            "http://evil.dev/a.nshpkg"
+        );
+        assert_eq!(
+            resolve(
+                base,
+                "//cdn.example.com/a.tar?from=https://mirror.example.com/a"
+            ),
+            "https://cdn.example.com/a.tar?from=https://mirror.example.com/a"
+        );
+        // Protocol-relative URLs with user info or empty host are still rejected.
+        assert!(check_url(&resolve(base, "//user@host/a.tar.gz")).is_err());
+        assert!(check_url(&resolve(base, "///evil.dev/a.tar.gz")).is_err());
+        assert!(
+            config()
+                .check(
+                    &manifest("2.0.0", "//user@host/a.tar.gz"),
+                    None,
+                    "linux-x86_64"
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -2078,5 +2601,98 @@ mod tests {
         let mut short = Download::new(&sha256(b"arc"), Some(7));
         short.update(b"arc").unwrap();
         assert!(short.finish().is_err());
+    }
+
+    #[test]
+    fn android_selects_abi_specific_entry_before_universal_or_store_fallback() {
+        let per_abi_and_universal = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+                "android": { "url": "app-2.0.0-android.apk", "sha256": "bb", "size": 20 },
+            },
+        }))
+        .unwrap();
+        let arm64 = config()
+            .check(&per_abi_and_universal, None, "android-aarch64")
+            .unwrap()
+            .unwrap();
+        assert!(arm64.url.ends_with("/app-2.0.0-android-aarch64.apk"));
+        assert_eq!(arm64.sha256.as_deref(), Some("aa"));
+
+        // An ABI without a dedicated entry falls back to universal `"android"`.
+        let arm32 = config()
+            .check(&per_abi_and_universal, None, "android-arm")
+            .unwrap()
+            .unwrap();
+        assert!(arm32.url.ends_with("/app-2.0.0-android.apk"));
+        assert_eq!(arm32.sha256.as_deref(), Some("bb"));
+
+        // Store-link manifests (`--link android=https://...`, no sha256) remain compatible.
+        let store_link = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android": { "url": "https://play.google.com/store/apps/details?id=com.example.app" },
+            },
+        }))
+        .unwrap();
+        let linked = config()
+            .check(&store_link, None, "android-aarch64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            linked.url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        assert!(linked.sha256.is_none());
+
+        // Without a universal `"android"` entry, a mismatched ABI is never offered.
+        let arm64_only = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+            },
+        }))
+        .unwrap();
+        assert!(
+            config()
+                .check(&arm64_only, None, "android-x86_64")
+                .unwrap()
+                .is_none()
+        );
+
+        // `check_android` mirrors Android runtime behavior: direct-APK builds
+        // pass `Some(arch)` and try `android-<arch>` before `"android"`, while
+        // store builds pass `None` and accept only store links under `"android"`.
+        let mixed = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+                "android": { "url": "https://play.google.com/store/apps/details?id=com.example.app" },
+            },
+        }))
+        .unwrap();
+        let direct = config()
+            .check_android(&mixed, None, Some("aarch64"))
+            .unwrap()
+            .unwrap();
+        assert!(direct.url.ends_with("/app-2.0.0-android-aarch64.apk"));
+        assert_eq!(direct.sha256.as_deref(), Some("aa"));
+        let store = config().check_android(&mixed, None, None).unwrap().unwrap();
+        assert_eq!(
+            store.url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        assert!(store.sha256.is_none());
+        assert!(
+            config()
+                .check_android(&per_abi_and_universal, None, None)
+                .unwrap()
+                .is_none()
+        );
     }
 }

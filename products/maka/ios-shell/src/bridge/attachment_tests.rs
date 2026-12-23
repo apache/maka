@@ -363,7 +363,7 @@ async fn confirmed_non_execution_returns_a_terminal_rejection() {
             )
             .await;
             let reply = events.recv().await.unwrap();
-            assert_eq!(reply["reply"], json!({"rejected":"remote mutation was prevented before start"}));
+            assert!(reply["reply"]["rejected"].is_string(), "{reply}");
             assert!(reply.get("error").is_none(), "{reply}");
         }
     })

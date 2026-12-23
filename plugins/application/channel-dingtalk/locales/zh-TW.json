@@ -18,7 +18,7 @@
   "account.empty": "尚未設定任何釘釘機器人。",
   "account.enableButton": "啟用",
   "account.labelInput": "帳號名稱",
-  "account.labelPlaceholder": "選填名稱（例如：研發助手）",
+  "account.labelPlaceholder": "選填名稱（例如：研發 Agent）",
   "account.noInstallation": "目前主機沒有可用的機器人執行個體。",
   "account.removeButton": "移除",
   "account.saveChangesButton": "儲存變更",

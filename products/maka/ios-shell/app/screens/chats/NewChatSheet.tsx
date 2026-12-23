@@ -223,7 +223,9 @@ export function NewChatSheet(props: {
       title: role.name,
       subtitle:
         [
-          role.backendDisplay?.label ?? tr('Follow default'),
+          role.backendDisplay
+            ? [role.backendDisplay.label, role.backendDisplay.hostName].filter(Boolean).join(' · ')
+            : tr('Follow default'),
           role.permissions === 'read_only'
             ? tr('Read-only')
             : role.permissions === 'workspace_write'
@@ -557,7 +559,11 @@ export function NewChatSheet(props: {
                     id: role.slug,
                     label: [
                       role.name,
-                      role.backendDisplay?.label,
+                      role.backendDisplay
+                        ? [role.backendDisplay.label, role.backendDisplay.hostName]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : null,
                       role.permissions === 'read_only'
                         ? tr('Read-only')
                         : role.permissions === 'workspace_write'

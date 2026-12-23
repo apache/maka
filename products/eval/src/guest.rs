@@ -19,9 +19,10 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::io::SeekFrom;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use maka_agent_api::contract::{
@@ -30,17 +31,20 @@ use maka_agent_api::contract::{
     WorkspaceSelection,
 };
 use maka_agent_facts::accounting::{
-    Activity, ActivityKind, ActivityStatus, Group, ModelTotals, Origin, Pending, Selection,
+    Activity, ActivityKind, Group, ModelAttempt, ModelTotals, Origin, Outcome, Pending, Selection,
+    ToolScope, ToolSummary, ToolTotals,
 };
 use maka_agent_facts::configuration::policy::ChatDefaults;
 use maka_agent_facts::configuration::validation::MAX_SAFE_INTEGER;
 use maka_agent_facts::durable::{RunId, StepId, Terminal};
 use maka_agent_facts::execution::ThinkingLevel;
 use maka_agent_ports::session::history::Role;
-use maka_agent_state::usage::{UsageActivityCursor, UsageFence};
+use maka_agent_state::usage::{UsageActivityCursor, UsageFence, UsageGroupCursor};
 use maka_app_client::{Client, Journal, Mutation, Subscription, SubscriptionEvent};
 use maka_capabilities::call::Attachments;
+use maka_event_log::root::RootNamespaces;
 use maka_host_runtime::application::host::Client as HostClient;
+use maka_host_runtime::logs::Source as HostLogSource;
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, OperationReply, Receipt};
 use maka_sandbox::Mode as SandboxMode;
 use maka_settings_native::contract::{DefaultModel, ModelsPage};
@@ -48,8 +52,10 @@ use maka_settings_native::usage::{Page as UsagePage, Report as UsageReport};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+#[cfg(not(unix))]
+use tokio::process::Child;
+use tokio::process::Command;
 use uuid::Uuid;
 
 const EVAL_CONNECTION_SLUG: &str = "eval-target";
@@ -73,12 +79,64 @@ struct GuestRunRequest {
     max_steps: Option<NonZeroU32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CellToolUsage {
+    pub totals: ToolTotals,
+    pub by_tool: Vec<ToolSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelCallRecord {
+    pub request_id: String,
+    pub origin: Origin,
+    pub session_id: Option<String>,
+    pub model_id: String,
+    pub outcome: Outcome,
+    pub started_at: f64,
+    pub completed_at: f64,
+    pub duration_ms: Option<f64>,
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+impl From<ModelAttempt> for ModelCallRecord {
+    fn from(attempt: ModelAttempt) -> Self {
+        let duration_ms = (attempt.outcome != Outcome::Unknown).then(|| attempt.latency_ms());
+        Self {
+            request_id: attempt.request_id,
+            origin: attempt.origin,
+            session_id: attempt.session_id,
+            model_id: attempt.model_id,
+            outcome: attempt.outcome,
+            started_at: attempt.started_at,
+            completed_at: attempt.completed_at,
+            duration_ms,
+            input_tokens: attempt.usage.input_tokens,
+            cache_read_tokens: attempt.usage.cache_read_tokens,
+            cache_write_tokens: attempt.usage.cache_write_tokens,
+            output_tokens: attempt.usage.output_tokens,
+            reasoning_tokens: attempt.usage.reasoning_tokens,
+            cost_usd: attempt.cost_usd,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GuestEvidence {
     pub steps_observed: u32,
     pub execution: Execution,
     pub host_usage: UsageReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_tools: Option<CellToolUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_calls: Option<Vec<ModelCallRecord>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -89,6 +147,22 @@ pub(crate) enum Metering {
         cost_usd: Option<f64>,
     },
     LowerBound,
+}
+
+impl Metering {
+    pub(crate) fn settle(models: &ModelTotals, incomplete: bool) -> Self {
+        if incomplete
+            || models.input.missing > 0
+            || models.output.missing > 0
+            || models.cost.unvalued > models.cost.unpriced
+        {
+            Self::LowerBound
+        } else {
+            Self::Complete {
+                cost_usd: (models.cost.unvalued == 0).then_some(models.cost.known_usd),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -255,21 +329,27 @@ fn merge_teardown(
     stage: &str,
     teardown: Result<(), String>,
 ) -> Result<GuestRunResult, String> {
-    match (inner, teardown) {
-        (res, Ok(())) => res,
-        (Err(err), Err(td_err)) => Err(format!("{err}; {stage} failed: {td_err}")),
-        (
-            Ok(GuestRunResult::InfraFailed {
-                infra_error,
-                evidence,
-            }),
-            Err(td_err),
-        ) => Ok(GuestRunResult::InfraFailed {
-            infra_error: format!("{infra_error}; {stage} failed: {td_err}"),
+    match teardown {
+        Ok(()) => inner,
+        Err(err) => merge_failure(inner, format!("{stage} failed: {err}")),
+    }
+}
+
+fn merge_failure(
+    inner: Result<GuestRunResult, String>,
+    detail: String,
+) -> Result<GuestRunResult, String> {
+    match inner {
+        Err(err) => Err(format!("{err}; {detail}")),
+        Ok(GuestRunResult::InfraFailed {
+            infra_error,
+            evidence,
+        }) => Ok(GuestRunResult::InfraFailed {
+            infra_error: format!("{infra_error}; {detail}"),
             evidence,
         }),
-        (Ok(res), Err(td_err)) => Ok(GuestRunResult::InfraFailed {
-            infra_error: format!("{stage} failed: {td_err}"),
+        Ok(res) => Ok(GuestRunResult::InfraFailed {
+            infra_error: detail,
             evidence: res.into_evidence(),
         }),
     }
@@ -361,30 +441,45 @@ async fn execute(
     let command_path = prepend_binary_dir_to_path(&maka_bin)?;
 
     let result = async {
-        init_host(&maka_bin, &command_path, &state_root, &req, budget).await?;
-        let mut host_proc = spawn_host_serve(
+        let log_source = init_host(&maka_bin, &command_path, &state_root, &req, budget).await?;
+        let (inner, include_excerpt) = match spawn_host_serve(
             &maka_bin,
             &command_path,
             &state_root,
             &req.artifacts_dir,
             budget,
         )
-        .await?;
-
-        let inner = run_session(
-            &req,
-            &canonical_workspace_str,
-            &journal_path,
-            &host_proc,
-            budget,
-        )
-        .await;
-        if matches!(inner, Ok(GuestRunResult::Completed { .. })) {
-            host_proc.detach();
-            return inner;
+        .await
+        {
+            Err(error) => (Err(error), true),
+            Ok(mut host_proc) => {
+                let inner = run_session(
+                    &req,
+                    &canonical_workspace_str,
+                    &journal_path,
+                    &host_proc,
+                    budget,
+                )
+                .await;
+                if matches!(inner, Ok(GuestRunResult::Completed { .. })) {
+                    host_proc.detach();
+                    return inner;
+                }
+                let shutdown = host_proc.shutdown().await;
+                let include_excerpt = shutdown.is_err();
+                (
+                    merge_teardown(inner, "host shutdown", shutdown),
+                    include_excerpt,
+                )
+            }
+        };
+        if matches!(inner, Err(_) | Ok(GuestRunResult::InfraFailed { .. }))
+            && let Some(detail) =
+                host_diagnostics(&log_source, &req.artifacts_dir, include_excerpt).await
+        {
+            return merge_failure(inner, detail);
         }
-        let shutdown = host_proc.shutdown().await;
-        merge_teardown(inner, "host shutdown", shutdown)
+        inner
     }
     .await;
 
@@ -572,12 +667,17 @@ async fn run_session_with_client(
             Duration::from_millis(250)
         };
         let host_usage = query_settled_usage_summary(client, settle_timeout).await?;
-        let missing_success_usage =
-            scan_success_usage_attempts(client, run_id, &host_usage.through, &mut step_ids).await?;
+        let cell_tools = query_cell_tool_usage(client, &host_usage.through).await?;
+        let (missing_success_usage, model_calls) =
+            collect_model_usage_attempts(client, run_id, &host_usage.through, &mut step_ids)
+                .await?;
+
         let evidence = Box::new(GuestEvidence {
             steps_observed: u32::try_from(step_ids.len()).unwrap_or(u32::MAX),
             execution,
             host_usage,
+            cell_tools: Some(cell_tools),
+            model_calls: Some(model_calls),
         });
         let outcome = match (terminal, observed) {
             (Terminal::Failed, _) => {
@@ -854,12 +954,10 @@ async fn resolve_backend(
             choice.selection.model_id, req.model_id
         ));
     }
-    Ok(BackendPreference::Model {
-        service_tier: None,
-        connection_id: choice.selection.connection_id,
-        model_id: choice.selection.model_id,
-        thinking_level: req.thinking_level,
-    })
+    Ok(BackendPreference::model(
+        choice.selection,
+        req.thinking_level,
+    ))
 }
 
 async fn query_execution(
@@ -902,41 +1000,122 @@ async fn query_settled_usage_summary(
     let deadline = tokio::time::Instant::now() + settle_timeout;
     let mut poll = tokio::time::interval(Duration::from_millis(50));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let report: UsageReport = query_typed(
-            client,
-            "settings",
-            "usageSummary",
-            json!({
-                "range": {
-                    "from": 0.0,
-                    "to": MAX_SAFE_INTEGER as f64,
-                    "sessionId": Value::Null,
-                    "through": Value::Null,
-                },
-                "group": Group::ByModel,
-                "cursor": Value::Null,
-            }),
-        )
-        .await?;
+    let mut report = loop {
+        let report =
+            query_usage_summary_page(client, Group::ByTool, ToolScope::Provider, None, None)
+                .await?;
         if (report.summary.pending.models == 0 && report.summary.pending.tools == 0)
             || tokio::time::Instant::now() >= deadline
         {
-            return Ok(report);
+            break report;
         }
         poll.tick().await;
+    };
+    drain_usage_by_tool_pages(client, &mut report, ToolScope::Provider).await?;
+    let mut cursor = None;
+    loop {
+        let page = query_usage_summary_page(
+            client,
+            Group::ByModel,
+            ToolScope::Provider,
+            Some(&report.through),
+            cursor,
+        )
+        .await?;
+        if page.summary.by_model.is_empty() && page.next_cursor.is_some() {
+            return Err(
+                "settings.usageSummary returned empty byModel page before terminal cursor".into(),
+            );
+        }
+        report.summary.by_model.extend(page.summary.by_model);
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
     }
+    Ok(report)
 }
 
-async fn scan_success_usage_attempts(
+async fn query_cell_tool_usage(
+    client: &Client,
+    through_fence: &UsageFence,
+) -> Result<CellToolUsage, String> {
+    let mut report = query_usage_summary_page(
+        client,
+        Group::ByTool,
+        ToolScope::Cell,
+        Some(through_fence),
+        None,
+    )
+    .await?;
+    drain_usage_by_tool_pages(client, &mut report, ToolScope::Cell).await?;
+    Ok(CellToolUsage {
+        totals: report.summary.tools,
+        by_tool: report.summary.by_tool,
+    })
+}
+
+async fn drain_usage_by_tool_pages(
+    client: &Client,
+    report: &mut UsageReport,
+    tool_scope: ToolScope,
+) -> Result<(), String> {
+    while let Some(cursor) = report.next_cursor.take() {
+        let next_page = query_usage_summary_page(
+            client,
+            Group::ByTool,
+            tool_scope,
+            Some(&report.through),
+            Some(cursor),
+        )
+        .await?;
+        if next_page.summary.by_tool.is_empty() {
+            return Err(
+                "settings.usageSummary returned empty byTool page before terminal cursor".into(),
+            );
+        }
+        report.summary.by_tool.extend(next_page.summary.by_tool);
+        report.next_cursor = next_page.next_cursor;
+    }
+    Ok(())
+}
+
+async fn query_usage_summary_page(
+    client: &Client,
+    group: Group,
+    tool_scope: ToolScope,
+    through: Option<&UsageFence>,
+    cursor: Option<UsageGroupCursor>,
+) -> Result<UsageReport, String> {
+    query_typed(
+        client,
+        "settings",
+        "usageSummary",
+        json!({
+            "range": {
+                "from": 0.0,
+                "to": MAX_SAFE_INTEGER as f64,
+                "sessionId": Value::Null,
+                "through": through,
+            },
+            "group": group,
+            "toolScope": tool_scope,
+            "cursor": cursor,
+        }),
+    )
+    .await
+}
+
+async fn collect_model_usage_attempts(
     client: &Client,
     run_id: RunId,
     through_fence: &UsageFence,
     step_ids: &mut BTreeSet<StepId>,
-) -> Result<(u64, u64), String> {
+) -> Result<((u64, u64), Vec<ModelCallRecord>), String> {
     let mut cursor: Option<UsageActivityCursor> = None;
     let mut input_missing = 0u64;
     let mut output_missing = 0u64;
+    let mut calls = Vec::new();
     loop {
         let page: UsagePage = query_typed(
             client,
@@ -951,15 +1130,21 @@ async fn scan_success_usage_attempts(
                 },
                 "selection": Selection {
                     kind: Some(ActivityKind::Model),
-                    status: Some(ActivityStatus::Success),
+                    status: None,
                     search: String::new(),
                 },
                 "cursor": cursor,
             }),
         )
         .await?;
-        for item in &page.attempts {
-            if let Activity::Model(attempt) = item {
+        if page.next_cursor.is_some() && page.attempts.is_empty() {
+            return Err("settings.usage returned empty page before terminal cursor".into());
+        }
+        for item in page.attempts {
+            let Activity::Model(attempt) = item else {
+                continue;
+            };
+            if attempt.outcome == Outcome::Success {
                 if attempt.usage.input_tokens.is_none() {
                     input_missing += 1;
                 }
@@ -974,12 +1159,26 @@ async fn scan_success_usage_attempts(
                     step_ids.insert(link.step);
                 }
             }
+            calls.push((attempt.admission_sequence, ModelCallRecord::from(attempt)));
         }
         if page.next_cursor.is_none() {
-            return Ok((input_missing, output_missing));
+            break;
         }
         cursor = page.next_cursor;
     }
+
+    let is_auxiliary = |call: &ModelCallRecord| matches!(call.origin, Origin::Auxiliary { .. });
+    calls.sort_by(|(sequence_a, a), (sequence_b, b)| {
+        a.started_at
+            .total_cmp(&b.started_at)
+            .then_with(|| is_auxiliary(a).cmp(&is_auxiliary(b)))
+            .then_with(|| sequence_a.cmp(sequence_b))
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    Ok((
+        (input_missing, output_missing),
+        calls.into_iter().map(|(_, call)| call).collect(),
+    ))
 }
 
 fn settle_usage(
@@ -1011,20 +1210,8 @@ fn settle_usage(
     }
 
     let settled_all = pending.models == 0 && models.aborted == 0 && models.unknown == 0;
-    let lower_bound = !settled_all
-        || models.input.missing > 0
-        || models.output.missing > 0
-        || models.cost.unvalued > models.cost.unpriced;
-    let metering = if lower_bound {
-        Metering::LowerBound
-    } else {
-        Metering::Complete {
-            cost_usd: (models.cost.unvalued == 0).then_some(models.cost.known_usd),
-        }
-    };
-
     Ok(UsageSettlement {
-        metering,
+        metering: Metering::settle(models, !settled_all),
         input_tokens: (settled_all && models.input.missing == 0).then_some(models.input.known),
         cache_tokens: (settled_all && models.cache_read.missing == 0)
             .then_some(models.cache_read.known),
@@ -1214,13 +1401,19 @@ fn build_init_settings(req: &GuestRunRequest) -> Value {
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostInitOutput {
+    root_id: String,
+}
+
 async fn init_host(
     maka_bin: &Path,
     command_path: &OsStr,
     state_root: &Path,
     req: &GuestRunRequest,
     budget: Budget,
-) -> Result<(), String> {
+) -> Result<HostLogSource, String> {
     let rem = budget.remaining("host init")?;
     // Bounded by `maka --timeout-ms` CLI range (1..=600_000).
     let init_timeout_ms = rem.map_or(UNBOUNDED_STARTUP_TIMEOUT.as_millis() as u64, |d| {
@@ -1269,11 +1462,21 @@ async fn init_host(
         if !output.status.success() {
             return Err(format!(
                 "maka host init failed ({}): {}",
-                output.status,
+                format_exit_status(output.status),
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
-        Ok(())
+        let parsed: HostInitOutput = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("maka host init returned invalid output: {e}"))?;
+        let root_id = parsed.root_id;
+        tokio::task::spawn_blocking(move || {
+            let namespaces = RootNamespaces::for_current_account()
+                .map_err(|e| format!("failed resolving Host Root namespaces: {e}"))?;
+            HostLogSource::for_root(&root_id, &namespaces)
+                .map_err(|e| format!("invalid rootId from maka host init: {e}"))
+        })
+        .await
+        .map_err(|e| format!("host log source resolution failed: {e}"))?
     };
 
     match (budget, rem) {
@@ -1286,41 +1489,309 @@ async fn init_host(
     }
 }
 
-struct HostServerProcess {
+fn format_exit_status(status: ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(sig) = status.signal() {
+            let name = match sig {
+                libc::SIGHUP => Some("SIGHUP"),
+                libc::SIGINT => Some("SIGINT"),
+                libc::SIGQUIT => Some("SIGQUIT"),
+                libc::SIGABRT => Some("SIGABRT"),
+                libc::SIGBUS => Some("SIGBUS"),
+                libc::SIGFPE => Some("SIGFPE"),
+                libc::SIGKILL => Some("SIGKILL"),
+                libc::SIGSEGV => Some("SIGSEGV"),
+                libc::SIGPIPE => Some("SIGPIPE"),
+                libc::SIGTERM => Some("SIGTERM"),
+                _ => None,
+            };
+            return match name {
+                Some(name) => format!("signal {sig} ({name})"),
+                None => format!("signal {sig}"),
+            };
+        }
+    }
+    status.to_string()
+}
+
+struct HostExit {
+    status: Option<ExitStatus>,
+    killed: bool,
+    error: Option<String>,
+}
+
+impl HostExit {
+    fn settled(status: ExitStatus, killed: bool) -> Self {
+        Self {
+            status: Some(status),
+            killed,
+            error: None,
+        }
+    }
+
+    fn failed(error: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            killed: false,
+            error: Some(error.into()),
+        }
+    }
+
+    fn settled_cleanly(&self) -> bool {
+        self.status.is_some_and(|s| s.success()) && !self.killed && self.error.is_none()
+    }
+
+    fn exited_before_signal(&self) -> bool {
+        self.status.is_some() && !self.killed
+    }
+}
+
+impl std::fmt::Display for HostExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(status) = self.status else {
+            return f.write_str(self.error.as_deref().unwrap_or("unknown exit status"));
+        };
+        f.write_str(&format_exit_status(status))?;
+        if self.killed {
+            #[cfg(unix)]
+            f.write_str("; sent SIGKILL to process group")?;
+            #[cfg(not(unix))]
+            f.write_str("; sent kill signal")?;
+        }
+        if let Some(error) = &self.error {
+            write!(f, "; group cleanup failed: {error}")?;
+        }
+        Ok(())
+    }
+}
+
+struct ManagedHost {
+    #[cfg(unix)]
+    group: maka_process::group::Group,
+    #[cfg(not(unix))]
     child: Child,
+}
+
+#[cfg(unix)]
+impl ManagedHost {
+    fn spawn(cmd: Command) -> Result<(Self, tokio::process::ChildStdout), String> {
+        let (group, streams) = maka_process::group::Group::spawn(cmd)
+            .map_err(|e| format!("failed to spawn maka host serve: {e}"))?;
+        let stdout = streams.stdout.expect("piped host stdout");
+        Ok((Self { group }, stdout))
+    }
+
+    fn detach(&mut self) {
+        self.group.detach_on_drop();
+    }
+
+    fn settle(&self, waited: std::io::Result<ExitStatus>, killed: bool) -> HostExit {
+        match waited {
+            Ok(status) => HostExit::settled(status, killed),
+            Err(err) => match self.group.status() {
+                Some(status) => HostExit {
+                    status: Some(status),
+                    killed,
+                    error: Some(err.to_string()),
+                },
+                None => HostExit::failed(format!("wait failed: {err}")),
+            },
+        }
+    }
+
+    async fn wait_for_retirement(&mut self) -> Option<HostExit> {
+        tokio::time::timeout(Duration::from_secs(5), self.group.wait())
+            .await
+            .ok()
+            .map(|waited| self.settle(waited, false))
+    }
+
+    async fn ensure_stopped(&mut self, saw_stdout_eof: bool) -> Result<bool, String> {
+        let observe = |e| format!("observe exit failed: {e}");
+        if self.group.try_root_exited().map_err(observe)? {
+            return Ok(false);
+        }
+        if saw_stdout_eof {
+            // Linux closes pipes in exit_files() before exit_notify() marks the child waitable.
+            match tokio::time::timeout(Duration::from_secs(2), self.group.root_exited()).await {
+                Ok(Ok(())) => return Ok(false),
+                Ok(Err(e)) => return Err(observe(e)),
+                Err(_) if self.group.try_root_exited().map_err(observe)? => return Ok(false),
+                Err(_) => {}
+            }
+        }
+        self.group
+            .terminate()
+            .map_err(|e| format!("terminate failed: {e}"))
+    }
+
+    async fn reap_after_failure(&mut self, saw_stdout_eof: bool) -> HostExit {
+        let killed = match self.ensure_stopped(saw_stdout_eof).await {
+            Ok(killed) => killed,
+            Err(err) => return HostExit::failed(err),
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), self.group.wait())
+            .await
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out waiting for Host exit after termination",
+                ))
+            });
+        self.settle(waited, killed)
+    }
+}
+
+#[cfg(not(unix))]
+impl ManagedHost {
+    fn spawn(mut cmd: Command) -> Result<(Self, tokio::process::ChildStdout), String> {
+        cmd.kill_on_drop(false);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn maka host serve: {e}"))?;
+        let stdout = child.stdout.take().expect("piped host stdout");
+        Ok((Self { child }, stdout))
+    }
+
+    fn detach(&mut self) {}
+
+    async fn wait_for_retirement(&mut self) -> Option<HostExit> {
+        let waited = tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+            .await
+            .ok()?;
+        Some(waited.map_or_else(
+            |e| HostExit::failed(format!("wait failed: {e}")),
+            |s| HostExit::settled(s, false),
+        ))
+    }
+
+    async fn reap_after_failure(&mut self, saw_stdout_eof: bool) -> HostExit {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return HostExit::settled(status, false);
+        }
+        if saw_stdout_eof
+            && let Ok(Ok(status)) =
+                tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await
+        {
+            return HostExit::settled(status, false);
+        }
+        let _ = self.child.start_kill();
+        match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
+            Ok(Ok(status)) => HostExit::settled(status, true),
+            Ok(Err(e)) => HostExit::failed(format!("wait failed: {e}")),
+            Err(_) => HostExit::failed("timed out waiting for Host exit after termination"),
+        }
+    }
+}
+
+const INLINE_DIAGNOSTIC_BYTES: usize = 4 * 1024;
+
+fn stderr_excerpt(bytes: &[u8]) -> String {
+    let mut start = bytes.len().saturating_sub(INLINE_DIAGNOSTIC_BYTES);
+    if start != 0 {
+        while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let text = text.trim();
+    let start = text.ceil_char_boundary(text.len().saturating_sub(INLINE_DIAGNOSTIC_BYTES));
+    text[start..].to_owned()
+}
+
+async fn read_bootstrap_stderr(path: &Path) -> std::io::Result<String> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    let offset = file
+        .metadata()
+        .await?
+        .len()
+        .saturating_sub(INLINE_DIAGNOSTIC_BYTES as u64);
+    file.seek(SeekFrom::Start(offset)).await?;
+    let mut tail = Vec::new();
+    file.take(INLINE_DIAGNOSTIC_BYTES as u64)
+        .read_to_end(&mut tail)
+        .await?;
+    Ok(stderr_excerpt(&tail))
+}
+
+async fn host_diagnostics(
+    log_source: &HostLogSource,
+    artifacts_dir: &Path,
+    include_excerpt: bool,
+) -> Option<String> {
+    let mut details = Vec::new();
+    match log_source.read_tail_bytes().await {
+        Ok(Some(bytes)) => {
+            if include_excerpt {
+                let excerpt = stderr_excerpt(&bytes);
+                if !excerpt.is_empty() {
+                    details.push(excerpt);
+                }
+            }
+            let dst = artifacts_dir.join("host.stderr.log");
+            if let Err(error) = tokio::fs::write(&dst, &bytes).await {
+                details.push(format!("failed writing {}: {error}", dst.display()));
+            }
+            return (!details.is_empty()).then(|| details.join("; "));
+        }
+        Ok(None) => {}
+        Err(error) => details.push(format!("host stderr capture failed: {error}")),
+    }
+    if include_excerpt {
+        match read_bootstrap_stderr(&artifacts_dir.join("host-serve.stderr.log")).await {
+            Ok(excerpt) if !excerpt.is_empty() => details.push(excerpt),
+            Ok(_) => {}
+            Err(error) => details.push(format!("host bootstrap stderr read failed: {error}")),
+        }
+    }
+    (!details.is_empty()).then(|| details.join("; "))
+}
+
+struct HostServerProcess {
+    host: ManagedHost,
     socket_path: String,
     host_epoch: Uuid,
     stdout_drain: tokio::task::JoinHandle<()>,
 }
 
 impl HostServerProcess {
-    fn detach(self) {
+    fn detach(mut self) {
+        self.host.detach();
         self.stdout_drain.abort();
     }
 
     async fn shutdown(&mut self) -> Result<(), String> {
-        let retire_res = HostClient::retire_with_options(
-            Path::new(&self.socket_path),
-            self.host_epoch,
-            true,
-            true,
+        let retire_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            HostClient::retire_with_options(
+                Path::new(&self.socket_path),
+                self.host_epoch,
+                true,
+                true,
+            ),
         )
-        .await;
-        let outcome = match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
-            Ok(Ok(_)) => match retire_res {
-                Ok(true) => Ok(()),
-                Ok(false) => Err("maka host serve declined retirement".into()),
-                Err(e) => Err(format!("maka host retire failed: {e}")),
-            },
-            Ok(Err(e)) => Err(format!("wait failed: {e}")),
-            Err(_) => {
-                let _ = self.child.kill().await;
-                let _ = self.child.wait().await;
-                match retire_res {
-                    Err(e) => Err(format!("maka host retire failed ({e}); process killed")),
-                    Ok(_) => Err("maka host serve ignored retire and was killed".into()),
-                }
-            }
+        .await
+        .map_err(|_| "timed out requesting retirement".to_owned())
+        .and_then(|result| result.map_err(|error| error.to_string()));
+
+        let term = match self.host.wait_for_retirement().await {
+            Some(term) => term,
+            None => self.host.reap_after_failure(false).await,
+        };
+        let outcome = match retire_res {
+            Ok(true) if term.settled_cleanly() => Ok(()),
+            Ok(true) => Err(format!("maka host serve failed after retirement ({term})")),
+            Ok(false) => Err(format!("maka host serve declined retirement ({term})")),
+            Err(error) => Err(format!("maka host retire failed ({term}): {error}")),
         };
         self.stdout_drain.abort();
         outcome
@@ -1336,8 +1807,11 @@ async fn spawn_host_serve(
 ) -> Result<HostServerProcess, String> {
     budget.check("host startup")?;
     let stderr_path = artifacts_dir.join("host-serve.stderr.log");
-    let stderr_file = std::fs::File::create(&stderr_path)
-        .map_err(|e| format!("failed creating {}: {e}", stderr_path.display()))?;
+    let stderr_file = tokio::fs::File::create(&stderr_path)
+        .await
+        .map_err(|e| format!("failed creating {}: {e}", stderr_path.display()))?
+        .into_std()
+        .await;
 
     let mut cmd = Command::new(maka_bin);
     cmd.args(["host", "serve", "--root"])
@@ -1347,17 +1821,10 @@ async fn spawn_host_serve(
         .env("no_proxy", "localhost,127.0.0.1,::1,host.docker.internal")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(stderr_file))
-        .kill_on_drop(false);
-    #[cfg(unix)]
-    cmd.process_group(0);
+        .stderr(Stdio::from(stderr_file));
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn maka host serve: {e}"))?;
-
-    let stdout = child.stdout.take().ok_or("missing host stdout pipe")?;
-    let handshake: Result<(tokio::task::JoinHandle<()>, String, Uuid), String> = budget
+    let (mut host, stdout) = ManagedHost::spawn(cmd)?;
+    let handshake: Result<Option<(tokio::task::JoinHandle<()>, String, Uuid)>, String> = budget
         .run_startup(
             "host startup",
             "timed out waiting for maka host serve ready line",
@@ -1376,20 +1843,8 @@ async fn spawn_host_serve(
                         break;
                     }
                 }
-                let ready_line = match ready_line {
-                    Some(parsed) => parsed,
-                    None => {
-                        let stderr_text = tokio::fs::read_to_string(&stderr_path)
-                            .await
-                            .unwrap_or_default();
-                        let trimmed = stderr_text.trim();
-                        if trimmed.is_empty() {
-                            return Err("maka host serve exited before printing ready line".into());
-                        }
-                        return Err(format!(
-                            "maka host serve exited before printing ready line: {trimmed}"
-                        ));
-                    }
+                let Some(ready_line) = ready_line else {
+                    return Ok(None);
                 };
 
                 let socket_path = ready_line["socketPath"]
@@ -1402,27 +1857,35 @@ async fn spawn_host_serve(
                 let host_epoch = Uuid::parse_str(epoch_str)
                     .map_err(|e| format!("invalid hostEpoch '{epoch_str}': {e}"))?;
 
-                // Keep draining remaining stdout lines so pipe never fills.
                 let stdout_drain = tokio::spawn(async move {
                     while let Ok(Some(_)) = stdout_lines.next_line().await {}
                 });
 
-                Ok((stdout_drain, socket_path, host_epoch))
+                Ok(Some((stdout_drain, socket_path, host_epoch)))
             },
         )
         .await;
 
-    match handshake {
-        Ok((stdout_drain, socket_path, host_epoch)) => Ok(HostServerProcess {
-            child,
-            socket_path,
-            host_epoch,
-            stdout_drain,
-        }),
-        Err(err) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(err)
+    let saw_stdout_eof = matches!(handshake, Ok(None));
+    let failure = match handshake {
+        Ok(Some((stdout_drain, socket_path, host_epoch))) => {
+            return Ok(HostServerProcess {
+                host,
+                socket_path,
+                host_epoch,
+                stdout_drain,
+            });
         }
-    }
+        Ok(None) => None,
+        Err(reason) => Some(reason),
+    };
+    let term = host.reap_after_failure(saw_stdout_eof).await;
+    let reason = failure
+        .as_deref()
+        .unwrap_or(if term.exited_before_signal() {
+            "maka host serve exited before printing ready line"
+        } else {
+            "maka host serve closed stdout before printing ready line"
+        });
+    Err(format!("{reason} ({term})"))
 }

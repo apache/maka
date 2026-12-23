@@ -2,7 +2,8 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling, same coalescing). With `cover`, iOS and Android decode large enough to fill
+  `BitmapFactory` power-of-two sampling, same coalescing; downloads and file and asset reads run on threads of their own
+  apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
   both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
@@ -13,12 +14,20 @@
   size and the blur radius. `blurRadius` is a stack blur on the decoding thread (`blur.rs`, `Blur.java`: the same algorithm, in
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over
   `fadeDuration` (iOS: `CATransition`; Android: alpha over the placeholder; default 0 on iOS and 300ms on Android, as in React
-  Native). Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
+  Native). Android's `ImageBox` normally releases the placeholder bitmap and its shader on the last draw of
+  a fade. A covered page or a background window can miss that draw. If the view becomes hidden during a fade,
+  or its source arrives while hidden, a one-shot callback releases the placeholder at the same deadline. The
+  view starts hidden until Android reports it visible, since a child added under a covered page may get
+  no initial callback. The source keeps its lease so a back gesture can draw it immediately, even offline.
+  Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
   divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
   holds the last frame so removing the animation leaves it visible. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
-  API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Windows, Linux and GPUI decode
+  API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Out of sight (its parent not
+  shown or wholly off screen) an Android animated image pauses at the frame it reached when it asks for the next, and
+  plays on from it once it comes into sight (`ImageBox.invalidateDrawable`, `Mounter.heldImages`): hwui draws a window
+  frame for any view invalidated, seen or not. Windows, Linux and GPUI decode
   GIF and WebP with `nsh_core::image::animation` at the view's size bucket: frames over 48 MiB stream on Windows and
   Linux (the encoded file kept, a worker decoding two frames ahead of the one showing while the view is drawn, streams
   sharing 128 MiB of working memory, four at once), so an enlarged screen recording keeps its detail; GPUI, which draws
@@ -243,6 +252,9 @@
   `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
   renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
   bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
+- **Folders** are not picked here: `Picker` and `FilePickRequest` never read a folder's contents. Apps ask for a
+  folder's path with `FileDialog.openFolder` (`nsh/desktop`; Rust `FileDialog::open_folder`) and list it with
+  `fs/promises` under the run-scoped grant (`file_dialog.rs`, `runtime/fs.rs`). The web has no folder pick.
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the

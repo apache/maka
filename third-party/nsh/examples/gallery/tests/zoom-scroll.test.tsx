@@ -7,7 +7,7 @@ const desktop = { width: 480, height: 560 } as const;
 
 test("zoomTo scales the content, which takes presses and scrolls where it is drawn", async () => {
   const app = await open("./fixtures/zoom-scroll.tsx", desktop);
-  if (!["macos", "windows"].some((os) => app.shows(`OS: ${os}`))) return;
+  if (!["macos", "windows", "linux"].some((os) => app.shows(`OS: ${os}`))) return;
   await app.waitFor("text:zoom=1.00 y=0");
   // Zoomed 2× around the content's corner: tile 5 (80 pt at 80, 80) is
   // drawn at 160, 160 and 160 pt wide.
