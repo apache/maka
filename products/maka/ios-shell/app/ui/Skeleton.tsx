@@ -18,6 +18,7 @@
  */
 
 import { cleanup, reduceMotion, signal, View, token, type JSX } from 'nsh';
+import { Presence } from 'nsh/base';
 import { tr } from '../locale';
 import { motion, spacing } from '../theme/tokens';
 import { GroupDivider, InsetGroup } from './InsetGroup';
@@ -38,17 +39,22 @@ function SkeletonBlock(props: { width: `${number}%`; height: number }) {
 
 function Skeleton(props: { children: JSX.Element }) {
   const visible = signal(false);
-  const timer = setTimeout(() => visible.set(true), motion.fast);
+  const timer = setTimeout(() => visible.set(true), motion.feedbackDelay);
   cleanup(() => clearTimeout(timer));
 
   return (
-    <If when={visible()}>
+    <Presence
+      when={visible()}
+      class={`transition-opacity duration-${motion.indicatorIn} ease-in-out motion-reduce:transition-none`}
+      startingClass="opacity-0"
+      endingClass={`opacity-0 duration-${motion.indicatorOut}`}
+    >
       <View role="progressbar" accessibilityLabel={tr('Loading…')}>
         <View
           accessibilityElementsHidden
           style={{
             animationName: reduceMotion() ? 'none' : 'pulse',
-            animationDuration: motion.skeletonPulse,
+            animationDuration: motion.pulse,
             animationTimingFunction: 'ease-in-out',
             animationIterationCount: 'infinite',
             animationFrameRate: 24,
@@ -57,7 +63,7 @@ function Skeleton(props: { children: JSX.Element }) {
           {props.children}
         </View>
       </View>
-    </If>
+    </Presence>
   );
 }
 

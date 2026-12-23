@@ -21,8 +21,9 @@ use crate::{ConfigError, ConfigurationStore, Result, TransactionMode};
 use maka_agent_facts::configuration::policy::{
     ExternalAgentShareScope, ModelShareScope, ShareScope,
 };
+use maka_agent_facts::configuration::validation::MAX_SAFE_INTEGER;
 use maka_remote_pairing::{
-    model_share::{ModelShareScopeSummary, ScopeSelectionMode},
+    model_share::{ModelShareGrant, ModelShareScopeSummary, ScopeSelectionMode},
     parse_peer_id,
     room_invite::RoomRoutes,
 };
@@ -37,15 +38,36 @@ pub enum ModelShareSourceState {
     Active,
     Revoked,
     Expired,
+    Exhausted,
 }
 
 impl ModelShareSourceState {
+    pub fn granted(
+        expires_at_ms: Option<u64>,
+        token_limit: Option<u64>,
+        tokens_used: u64,
+        now_ms: u64,
+    ) -> Self {
+        if expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+            Self::Expired
+        } else if token_limit.is_some_and(|cap| tokens_used >= cap) {
+            Self::Exhausted
+        } else {
+            Self::Active
+        }
+    }
+
+    pub fn follows_provider(self) -> bool {
+        matches!(self, Self::Active | Self::Exhausted)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Active => "active",
             Self::Revoked => "revoked",
             Self::Expired => "expired",
+            Self::Exhausted => "exhausted",
         }
     }
 
@@ -55,6 +77,7 @@ impl ModelShareSourceState {
             "active" => Ok(Self::Active),
             "revoked" => Ok(Self::Revoked),
             "expired" => Ok(Self::Expired),
+            "exhausted" => Ok(Self::Exhausted),
             other => Err(ConfigError::Invalid(format!(
                 "invalid model share source state: {other}"
             ))),
@@ -69,6 +92,8 @@ pub struct ModelShareRecord {
     pub note: String,
     pub invite_expires_at_ms: u64,
     pub grant_expires_at_ms: Option<u64>,
+    pub token_limit: Option<u64>,
+    pub tokens_used: u64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub redeemed_at_ms: Option<u64>,
@@ -83,17 +108,25 @@ impl ModelShareRecord {
         self.revoked_at_ms.is_some()
     }
 
-    pub fn is_expired_at(&self, now_ms: u64) -> bool {
-        if self.redeemed_at_ms.is_none() && self.invite_expires_at_ms <= now_ms {
-            return true;
+    pub fn state_at(&self, now_ms: u64) -> ModelShareSourceState {
+        if self.is_revoked() {
+            ModelShareSourceState::Revoked
+        } else if self.redeemed_at_ms.is_none() {
+            if self.invite_expires_at_ms <= now_ms
+                || self.grant_expires_at_ms.is_some_and(|exp| exp <= now_ms)
+            {
+                ModelShareSourceState::Expired
+            } else {
+                ModelShareSourceState::Pending
+            }
+        } else {
+            ModelShareSourceState::granted(
+                self.grant_expires_at_ms,
+                self.token_limit,
+                self.tokens_used,
+                now_ms,
+            )
         }
-        self.grant_expires_at_ms.is_some_and(|exp| exp <= now_ms)
-    }
-
-    pub fn is_active_at(&self, now_ms: u64) -> bool {
-        self.revoked_at_ms.is_none()
-            && self.redeemed_at_ms.is_some()
-            && !self.grant_expires_at_ms.is_some_and(|exp| exp <= now_ms)
     }
 }
 
@@ -110,6 +143,8 @@ pub struct ModelShareSourceRecord {
     pub scope_summary: ModelShareScopeSummary,
     pub state: ModelShareSourceState,
     pub expires_at_ms: Option<u64>,
+    pub token_limit: Option<u64>,
+    pub tokens_used: u64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub last_connected_at_ms: Option<u64>,
@@ -123,6 +158,7 @@ pub struct NewModelShare {
     pub note: String,
     pub invite_expires_at_ms: u64,
     pub grant_expires_at_ms: Option<u64>,
+    pub token_limit: Option<u64>,
     pub created_at_ms: u64,
 }
 
@@ -136,6 +172,8 @@ pub struct BeginConnectModelShareSource {
     pub routes: RoomRoutes,
     pub scope_summary: ModelShareScopeSummary,
     pub expires_at_ms: Option<u64>,
+    pub token_limit: Option<u64>,
+    pub tokens_used: u64,
     pub now_ms: u64,
 }
 
@@ -191,7 +229,7 @@ pub fn validate_key_file_name(key_file: &str) -> Result<()> {
 }
 
 fn to_i64(value: u64) -> Result<i64> {
-    i64::try_from(value).map_err(|_| ConfigError::Invalid("timestamp overflow".into()))
+    i64::try_from(value).map_err(|_| ConfigError::Invalid("integer overflow".into()))
 }
 
 fn opt_to_i64(value: Option<u64>) -> Result<Option<i64>> {
@@ -199,7 +237,7 @@ fn opt_to_i64(value: Option<u64>) -> Result<Option<i64>> {
 }
 
 fn to_u64(value: i64) -> Result<u64> {
-    u64::try_from(value).map_err(|_| ConfigError::Invalid("negative timestamp".into()))
+    u64::try_from(value).map_err(|_| ConfigError::Invalid("negative integer".into()))
 }
 
 fn opt_to_u64(value: Option<i64>) -> Result<Option<u64>> {
@@ -236,6 +274,8 @@ fn decode_share_row(row: &Row<'_>) -> rusqlite::Result<ModelShareRecord> {
         consumer_name: row.get(9)?,
         last_seen_at_ms: opt_conv(10, row.get(10)?)?,
         revoked_at_ms: opt_conv(11, row.get(11)?)?,
+        token_limit: opt_conv(12, row.get(12)?)?,
+        tokens_used: conv(13, row.get(13)?)?,
     })
 }
 
@@ -280,12 +320,14 @@ fn decode_source_row(row: &Row<'_>) -> rusqlite::Result<ModelShareSourceRecord> 
         created_at_ms: conv(11, row.get(11)?)?,
         updated_at_ms: conv(12, row.get(12)?)?,
         last_connected_at_ms: opt_conv(13, row.get(13)?)?,
+        token_limit: opt_conv(14, row.get(14)?)?,
+        tokens_used: conv(15, row.get(15)?)?,
     })
 }
 
-const SELECT_SHARE_COLS: &str = "share_id, scope_json, note, invite_expires_at_ms, grant_expires_at_ms, created_at_ms, updated_at_ms, redeemed_at_ms, consumer_peer_id, consumer_name, last_seen_at_ms, revoked_at_ms";
+const SELECT_SHARE_COLS: &str = "share_id, scope_json, note, invite_expires_at_ms, grant_expires_at_ms, created_at_ms, updated_at_ms, redeemed_at_ms, consumer_peer_id, consumer_name, last_seen_at_ms, revoked_at_ms, token_limit, tokens_used";
 
-const SELECT_SOURCE_COLS: &str = "source_id, provider_peer_id, share_id, provider_root_id, provider_name, note, key_file, routes_json, scope_summary_json, state, expires_at_ms, created_at_ms, updated_at_ms, last_connected_at_ms";
+const SELECT_SOURCE_COLS: &str = "source_id, provider_peer_id, share_id, provider_root_id, provider_name, note, key_file, routes_json, scope_summary_json, state, expires_at_ms, created_at_ms, updated_at_ms, last_connected_at_ms, token_limit, tokens_used";
 
 fn load_share(tx: &Connection, share_id: &str) -> Result<Option<ModelShareRecord>> {
     tx.query_row(
@@ -323,14 +365,15 @@ impl ConfigurationStore {
         let note = input.note;
         let invite_exp = to_i64(input.invite_expires_at_ms)?;
         let grant_exp = opt_to_i64(input.grant_expires_at_ms)?;
+        let token_limit = opt_to_i64(input.token_limit)?;
         let created_at = to_i64(input.created_at_ms)?;
         self.transaction(TransactionMode::Immediate, move |tx| {
             tx.execute(
                 "INSERT INTO model_shares (
                     share_id, secret_hash, scope_json, note,
                     invite_expires_at_ms, grant_expires_at_ms,
-                    created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    created_at_ms, updated_at_ms, token_limit
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
                 params![
                     share_id,
                     secret_hash.as_slice(),
@@ -338,7 +381,8 @@ impl ConfigurationStore {
                     note,
                     invite_exp,
                     grant_exp,
-                    created_at
+                    created_at,
+                    token_limit
                 ],
             )?;
             load_share(tx, &share_id)?
@@ -466,6 +510,7 @@ impl ConfigurationStore {
         scope: Option<ShareScope>,
         note: Option<String>,
         grant_expires_at_ms: Option<Option<u64>>,
+        token_limit: Option<Option<u64>>,
         now_ms: u64,
     ) -> Result<Option<ModelShareRecord>> {
         let normalized_scope = if let Some(mut next_scope) = scope {
@@ -505,11 +550,29 @@ impl ConfigurationStore {
             };
             tx.execute(
                 "UPDATE model_shares
-                 SET scope_json = ?2, note = ?3, grant_expires_at_ms = ?4, updated_at_ms = ?5
+                 SET scope_json = ?2, note = ?3, grant_expires_at_ms = ?4, updated_at_ms = ?5, token_limit = ?6
                  WHERE share_id = ?1 AND revoked_at_ms IS NULL",
-                params![share_id, scope_json, note_val, exp_val, now],
+                params![share_id, scope_json, note_val, exp_val, now, opt_to_i64(token_limit.unwrap_or(existing.token_limit))?],
             )?;
             load_share(tx, &share_id)
+        })
+        .await
+    }
+
+    pub async fn record_model_share_tokens(
+        &self,
+        share_id: String,
+        delta_tokens: u64,
+    ) -> Result<(u64, Option<u64>)> {
+        let delta = to_i64(delta_tokens.min(MAX_SAFE_INTEGER))?;
+        self.transaction(TransactionMode::ShareSnapshot, move |tx| {
+            let (used, limit) = tx.query_row(
+                "UPDATE model_shares SET tokens_used = MIN(tokens_used + ?1, ?3)
+                 WHERE share_id = ?2 RETURNING tokens_used, token_limit",
+                params![delta, share_id, to_i64(MAX_SAFE_INTEGER)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((to_u64(used)?, opt_to_u64(limit)?))
         })
         .await
     }
@@ -572,6 +635,8 @@ impl ConfigurationStore {
         let summary_json = serde_json::to_string(&input.scope_summary)
             .map_err(|e| ConfigError::Invalid(format!("invalid scope summary: {e}")))?;
         let expires_at = opt_to_i64(input.expires_at_ms)?;
+        let token_limit = opt_to_i64(input.token_limit)?;
+        let tokens_used = to_i64(input.tokens_used)?;
         let now = to_i64(input.now_ms)?;
         self.transaction(TransactionMode::Immediate, move |tx| {
             let existing: Option<ModelShareSourceRecord> = tx
@@ -591,13 +656,13 @@ impl ConfigurationStore {
                             .into(),
                     ));
                 }
-                if record.state == ModelShareSourceState::Active {
+                if record.state != ModelShareSourceState::Pending {
                     return Ok(record);
                 }
                 tx.execute(
                     "UPDATE model_share_sources
                      SET provider_name = ?2, note = ?3, scope_summary_json = ?4,
-                         expires_at_ms = ?5, updated_at_ms = ?6
+                         expires_at_ms = ?5, updated_at_ms = ?6, token_limit = ?7, tokens_used = ?8
                      WHERE source_id = ?1",
                     params![
                         record.source_id,
@@ -605,7 +670,9 @@ impl ConfigurationStore {
                         input.note,
                         summary_json,
                         expires_at,
-                        now
+                        now,
+                        token_limit,
+                        tokens_used
                     ],
                 )?;
                 return load_source(tx, &record.source_id)?
@@ -618,8 +685,8 @@ impl ConfigurationStore {
                 "INSERT INTO model_share_sources (
                     source_id, provider_peer_id, share_id, provider_root_id,
                     provider_name, note, key_file, routes_json, scope_summary_json,
-                    state, expires_at_ms, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?11)",
+                    state, expires_at_ms, created_at_ms, updated_at_ms, token_limit, tokens_used
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?11, ?12, ?13)",
                 params![
                     source_id,
                     input.provider_peer_id,
@@ -631,7 +698,9 @@ impl ConfigurationStore {
                     routes_json,
                     summary_json,
                     expires_at,
-                    now
+                    now,
+                    token_limit,
+                    tokens_used
                 ],
             )?;
             load_source(tx, &source_id)?
@@ -640,44 +709,58 @@ impl ConfigurationStore {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn activate_model_share_source(
+    pub async fn sync_model_share_source(
         &self,
         source_id: String,
-        provider_name: String,
-        note: String,
-        routes: RoomRoutes,
-        scope_summary: ModelShareScopeSummary,
-        expires_at_ms: Option<u64>,
+        grant: ModelShareGrant,
+        routes: Option<RoomRoutes>,
         now_ms: u64,
     ) -> Result<Option<ModelShareSourceRecord>> {
-        let routes_json = serde_json::to_string(&routes)
+        let ModelShareGrant {
+            provider_name,
+            note,
+            scope_summary,
+            grant_expires_at_ms: expires_at_ms,
+            token_limit,
+            tokens_used,
+        } = grant;
+        let routes_json = routes
+            .map(|r| serde_json::to_string(&r))
+            .transpose()
             .map_err(|e| ConfigError::Invalid(format!("invalid routes: {e}")))?;
         let summary_json = serde_json::to_string(&scope_summary)
             .map_err(|e| ConfigError::Invalid(format!("invalid scope summary: {e}")))?;
-        let expires_at = opt_to_i64(expires_at_ms)?;
-        let now = to_i64(now_ms)?;
-        self.transaction(TransactionMode::Immediate, move |tx| {
-            let changed = tx.execute(
-                "UPDATE model_share_sources
-                 SET provider_name = ?2, note = ?3, routes_json = ?4,
-                     scope_summary_json = ?5, state = 'active', expires_at_ms = ?6,
-                     updated_at_ms = ?7, last_connected_at_ms = ?7
-                 WHERE source_id = ?1 AND state <> 'revoked'",
+        let state = ModelShareSourceState::granted(expires_at_ms, token_limit, tokens_used, now_ms);
+        let expires_at_ms = opt_to_i64(expires_at_ms)?;
+        let token_limit = opt_to_i64(token_limit)?;
+        let tokens_used = to_i64(tokens_used)?;
+        let now_ms = to_i64(now_ms)?;
+        self.transaction(TransactionMode::ShareSnapshot, move |tx| {
+            tx.query_row(
+                &format!(
+                    "UPDATE model_share_sources
+                 SET provider_name = ?2, note = ?3, routes_json = COALESCE(?4, routes_json),
+                     scope_summary_json = ?5, state = ?6, expires_at_ms = ?7,
+                     token_limit = ?8, tokens_used = ?9,
+                     updated_at_ms = ?10, last_connected_at_ms = ?10
+                 WHERE source_id = ?1 AND state <> 'revoked' RETURNING {SELECT_SOURCE_COLS}"
+                ),
                 params![
                     source_id,
                     provider_name,
                     note,
                     routes_json,
                     summary_json,
-                    expires_at,
-                    now
+                    state.as_str(),
+                    expires_at_ms,
+                    token_limit,
+                    tokens_used,
+                    now_ms
                 ],
-            )?;
-            if changed == 0 {
-                return Ok(None);
-            }
-            load_source(tx, &source_id)
+                decode_source_row,
+            )
+            .optional()
+            .map_err(Into::into)
         })
         .await
     }
@@ -695,50 +778,10 @@ impl ConfigurationStore {
             let changed = tx.execute(
                 "UPDATE model_share_sources
                  SET routes_json = ?2, updated_at_ms = ?3
-                 WHERE source_id = ?1 AND state = 'active'",
+                 WHERE source_id = ?1 AND state IN ('active', 'exhausted')",
                 params![source_id, routes_json, now],
             )?;
             Ok(changed > 0)
-        })
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn update_model_share_source_metadata(
-        &self,
-        source_id: String,
-        provider_name: Option<String>,
-        note: Option<String>,
-        scope_summary: Option<ModelShareScopeSummary>,
-        expires_at_ms: Option<Option<u64>>,
-        now_ms: u64,
-    ) -> Result<Option<ModelShareSourceRecord>> {
-        let now = to_i64(now_ms)?;
-        let next_exp = match expires_at_ms {
-            Some(inner) => Some(opt_to_i64(inner)?),
-            None => None,
-        };
-        self.transaction(TransactionMode::Immediate, move |tx| {
-            let Some(existing) = load_source(tx, &source_id)? else {
-                return Ok(None);
-            };
-            let name = provider_name.unwrap_or(existing.provider_name);
-            let note_val = note.unwrap_or(existing.note);
-            let summary_json =
-                serde_json::to_string(&scope_summary.unwrap_or(existing.scope_summary))
-                    .map_err(|e| ConfigError::Invalid(format!("invalid scope summary: {e}")))?;
-            let exp_val = match next_exp {
-                Some(explicit) => explicit,
-                None => opt_to_i64(existing.expires_at_ms)?,
-            };
-            tx.execute(
-                "UPDATE model_share_sources
-                 SET provider_name = ?2, note = ?3, scope_summary_json = ?4,
-                     expires_at_ms = ?5, updated_at_ms = ?6
-                 WHERE source_id = ?1",
-                params![source_id, name, note_val, summary_json, exp_val, now],
-            )?;
-            load_source(tx, &source_id)
         })
         .await
     }
@@ -766,22 +809,6 @@ impl ConfigurationStore {
                 params![source_id, state.as_str(), now],
             )?;
             Ok(changed > 0)
-        })
-        .await
-    }
-
-    pub async fn touch_model_share_source_connected(
-        &self,
-        source_id: String,
-        now_ms: u64,
-    ) -> Result<()> {
-        let now = to_i64(now_ms)?;
-        self.transaction(TransactionMode::Immediate, move |tx| {
-            tx.execute(
-                "UPDATE model_share_sources SET last_connected_at_ms = ?2 WHERE source_id = ?1",
-                params![source_id, now],
-            )?;
-            Ok(())
         })
         .await
     }
@@ -863,6 +890,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_usage_survives_limit_edits_and_time_wins_at_expiry() {
+        let (_dir, store) = test_store().await;
+        let store = Arc::new(store);
+        let id = "shared".to_owned();
+        let pending = store
+            .create_model_share(NewModelShare {
+                share_id: id.clone(),
+                secret_hash: [1; 32],
+                scope: ShareScope {
+                    models: ModelShareScope::All,
+                    external_agents: ExternalAgentShareScope::None,
+                },
+                note: String::new(),
+                invite_expires_at_ms: 100,
+                grant_expires_at_ms: None,
+                token_limit: None,
+                created_at_ms: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending.state_at(99), ModelShareSourceState::Pending);
+        assert_eq!(pending.state_at(100), ModelShareSourceState::Expired);
+        let shortened = store
+            .update_model_share(id.clone(), None, None, Some(Some(10)), None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shortened.state_at(9), ModelShareSourceState::Pending);
+        assert_eq!(shortened.state_at(10), ModelShareSourceState::Expired);
+        let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let redeemed = store
+            .redeem_model_share(id.clone(), [1; 32], peer, "Bob".into(), 2)
+            .await
+            .unwrap();
+        assert!(matches!(redeemed, RedeemOutcome::Redeemed(_)));
+        let revision = store.change_revision();
+        let mut writers = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let store = store.clone();
+            let id = id.clone();
+            writers.spawn(async move { store.record_model_share_tokens(id, 10).await.unwrap() });
+        }
+        let mut totals = Vec::new();
+        while let Some(result) = writers.join_next().await {
+            let (total, limit) = result.unwrap();
+            assert_eq!(limit, None);
+            totals.push(total);
+        }
+        assert_eq!(store.change_revision(), revision);
+        totals.sort_unstable();
+        assert_eq!(totals, (10..=320).step_by(10).collect::<Vec<_>>());
+        let change = async |expiry, limit| {
+            store
+                .update_model_share(id.clone(), None, None, expiry, limit, 3)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        use ModelShareSourceState::*;
+        let token_only = change(Some(None), Some(Some(320))).await;
+        assert_eq!(token_only.state_at(4), Exhausted);
+        let both = change(Some(Some(20)), Some(Some(321))).await;
+        assert_eq!(both.tokens_used, 320);
+        assert_eq!(both.state_at(19), Active);
+        assert_eq!(both.state_at(20), Expired);
+        assert_eq!(
+            store
+                .record_model_share_tokens(id.clone(), 5)
+                .await
+                .unwrap(),
+            (325, Some(321))
+        );
+        let over = store.get_model_share(id.clone()).await.unwrap().unwrap();
+        assert_eq!(over.state_at(19), Exhausted);
+        assert_eq!(over.state_at(20), Expired);
+        let timed = change(None, Some(None)).await;
+        assert_eq!(timed.state_at(19), Active);
+        assert_eq!(timed.state_at(20), Expired);
+        assert_eq!(
+            store
+                .record_model_share_tokens(id.clone(), u64::MAX)
+                .await
+                .unwrap(),
+            (9_007_199_254_740_991, None)
+        );
+        assert_eq!(
+            store
+                .record_model_share_tokens(id.clone(), 1)
+                .await
+                .unwrap(),
+            (9_007_199_254_740_991, None)
+        );
+        store.revoke_model_share(id.clone(), 21).await.unwrap();
+        assert_eq!(
+            store
+                .get_model_share(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state_at(22),
+            Revoked
+        );
+    }
+
+    #[tokio::test]
     async fn provider_single_redeem_idempotent_retry_and_reissue() {
         let (_dir, store) = test_store().await;
         let peer_a = DeviceIdentity::generate().unwrap().public_key().to_string();
@@ -886,6 +1018,7 @@ mod tests {
                 note: "team".into(),
                 invite_expires_at_ms: 2_000,
                 grant_expires_at_ms: Some(10_000),
+                token_limit: None,
                 created_at_ms: 1_000,
             })
             .await
@@ -1007,6 +1140,8 @@ mod tests {
                 routes: routes.clone(),
                 scope_summary: summary.clone(),
                 expires_at_ms: None,
+                token_limit: None,
+                tokens_used: 0,
                 now_ms: 1_000,
             })
             .await
@@ -1024,6 +1159,8 @@ mod tests {
                 routes,
                 scope_summary: summary,
                 expires_at_ms: None,
+                token_limit: None,
+                tokens_used: 0,
                 now_ms: 1_100,
             })
             .await

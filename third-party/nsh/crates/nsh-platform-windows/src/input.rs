@@ -1945,7 +1945,7 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
                 // A multiline field scrolls its own lines.
-                |v| matches!(v.kind(), ViewKind::Scroll | ViewKind::Input),
+                |v| v.kind() == ViewKind::Scroll || crate::text_input::scrolls_text(v),
             )?;
             let along = input::wheel_along(
                 view.state().props.pan_activation,
@@ -7347,5 +7347,93 @@ mod tests {
             matches!(zoom_owner_after, Some((82, scale)) if scale > 1.0),
             "Ctrl+wheel zoom latch must move to window 8's view: {zoom_owner_after:?}"
         );
+    }
+
+    #[test]
+    fn wheel_over_single_line_input_reaches_ancestor_wheel_listener() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let host = view(
+            &surface.root,
+            901,
+            ViewKind::View,
+            rect(0.0, 0.0, 300.0, 200.0),
+        );
+        host.state_mut().events.set(EventKind::Wheel, true);
+
+        let single = view(&host, 902, ViewKind::Input, rect(10.0, 10.0, 200.0, 32.0));
+        crate::text_input::create(&surface, &single);
+        crate::text_input::config(
+            &surface,
+            &single,
+            &nsh_core::InputConfig {
+                multiline: false,
+                ..Default::default()
+            },
+        );
+
+        let multi = view(&host, 903, ViewKind::Input, rect(10.0, 60.0, 200.0, 80.0));
+        crate::text_input::create(&surface, &multi);
+        crate::text_input::config(
+            &surface,
+            &multi,
+            &nsh_core::InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+        );
+
+        // Single-line input is not scrollable: ancestor onWheel takes and latches the event.
+        assert!(wheel_event(
+            &surface,
+            &WheelEvent {
+                x: 50.0,
+                y: 20.0,
+                dx: 0.0,
+                dy: 48.0,
+                precise: false,
+                modifiers: Modifiers::default(),
+                time: 1.0,
+            },
+        ));
+        let single_events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(_, k, _)| *k == EventKind::Wheel)
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(single_events, vec![901]);
+        assert_eq!(
+            surface
+                .input
+                .wheel_listener
+                .borrow()
+                .taker()
+                .map(|v| v.id()),
+            Some(901)
+        );
+
+        // Multiline input scrolls its own text: ancestor observes the wheel without taking/latching it.
+        reset(&surface);
+        assert!(!wheel_event(
+            &surface,
+            &WheelEvent {
+                x: 50.0,
+                y: 90.0,
+                dx: 0.0,
+                dy: 48.0,
+                precise: false,
+                modifiers: Modifiers::default(),
+                time: 2.0,
+            },
+        ));
+        let multi_events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(_, k, _)| *k == EventKind::Wheel)
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(multi_events, vec![901]);
+        assert!(surface.input.wheel_listener.borrow().taker().is_none());
     }
 }

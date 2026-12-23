@@ -470,17 +470,43 @@ impl Decor {
         quiet(|| self.apply_quietly(view, kind, style, background, mtm));
     }
 
-    /// Like [`Decor::apply`], letting the current transaction animate the
-    /// changes of the extra layers (transitions).
-    pub(crate) fn apply_animated(
-        &mut self,
-        view: &UIView,
-        kind: Kind,
-        style: &ViewStyle,
-        background: Color,
-        mtm: MainThreadMarker,
+    pub(crate) fn transition_keys(
+        &self,
+        visit: &mut impl FnMut(u8, &CALayer, &[&'static NSString]),
     ) {
-        self.apply_quietly(view, kind, style, background, mtm);
+        use nsh_core::TransitionProps as P;
+        if let Some(fill) = &self.fill {
+            visit(P::COLORS, fill, &[ns_string!("fillColor")]);
+            visit(P::SHAPE, fill, &[ns_string!("path")]);
+        }
+        if let Some(stroke) = &self.stroke {
+            visit(P::COLORS, stroke, &[ns_string!("strokeColor")]);
+            visit(
+                P::SHAPE,
+                stroke,
+                &[ns_string!("path"), ns_string!("lineWidth")],
+            );
+        }
+        for ring in &self.ring {
+            visit(P::COLORS, ring, &[ns_string!("fillColor")]);
+            visit(P::SHAPE, ring, &[ns_string!("path")]);
+        }
+        if let Some(content) = &self.content {
+            let layer = content.layer();
+            visit(P::COLORS, &layer, &[ns_string!("borderColor")]);
+            visit(
+                P::SHAPE,
+                &layer,
+                &[ns_string!("cornerRadius"), ns_string!("borderWidth")],
+            );
+        }
+        if let Some(mask) = &self.mask {
+            visit(P::SHAPE, mask, &[ns_string!("path")]);
+        }
+        if let Some(image) = &self.image {
+            visit(P::SHAPE, image, &[ns_string!("cornerRadius")]);
+        }
+        self.visual.transition_keys(visit);
     }
 
     /// Like [`Decor::apply`] once `view` was resized in a UIKit animation
@@ -800,9 +826,7 @@ impl Decor {
                 layer.setBorderWidth(0.0);
                 c.setFrame(local);
                 let cl = c.layer();
-                crate::interaction::animate_geometry(&cl, ns_string!("cornerRadius"), || {
-                    set_corners(&cl, r, corners, raw.continuous);
-                });
+                set_corners(&cl, r, corners, raw.continuous);
                 match shared {
                     Some(_) => {
                         cl.setMasksToBounds(true);
@@ -1450,6 +1474,102 @@ mod tests {
     use objc2_quartz_core::CASpringAnimation;
 
     use super::*;
+
+    #[test]
+    fn delay_only_holds_opacity_until_the_model_value_is_revealed() {
+        let layer = CALayer::new();
+        let key = ns_string!("opacity");
+        let mut style = Style::default();
+        style
+            .set("transition", StyleValue::Str("opacity 0ms linear 150ms"))
+            .unwrap();
+        let changes = crate::interaction::style_changes(
+            &layer,
+            &Decor::default(),
+            &ViewStyle::default(),
+            &style.view,
+        );
+        quiet(|| layer.setOpacity(0.25));
+        for change in changes {
+            change.start();
+        }
+        // SAFETY: read the animation installed on this layer.
+        let hold = unsafe { layer.animationForKey(key) }
+            .unwrap()
+            .downcast::<CABasicAnimation>()
+            .unwrap();
+        assert_eq!(hold.duration(), 0.15);
+        assert_eq!(hold.beginTime(), 0.0);
+        for endpoint in [hold.fromValue(), hold.toValue()] {
+            assert_eq!(
+                endpoint
+                    .unwrap()
+                    .downcast::<NSNumber>()
+                    .unwrap()
+                    .floatValue(),
+                1.0
+            );
+        }
+        assert!(hold.isRemovedOnCompletion());
+        assert_eq!(layer.opacity(), 0.25);
+    }
+
+    #[test]
+    fn style_tracks_keep_their_targets_and_cancel_on_the_owning_layers() {
+        use crate::interaction::style_changes;
+        let layer = CALayer::new();
+        let stroke = CAShapeLayer::new();
+        let ring = CAShapeLayer::new();
+        let decor = Decor {
+            stroke: Some(stroke.clone()),
+            ring: vec![ring.clone()],
+            ..Default::default()
+        };
+        let mut style = Style::default();
+        style
+            .set(
+                "transition",
+                StyleValue::Str("colors 150ms linear 40ms, border-width 250ms, opacity 100ms"),
+            )
+            .unwrap();
+        let style = style.view;
+        quiet(|| {
+            stroke.setStrokeColor(cg_color(Color::BLACK).as_deref());
+            ring.setFillColor(cg_color(Color::BLACK).as_deref());
+            stroke.setLineWidth(1.0);
+        });
+        let before = style_changes(&layer, &decor, &ViewStyle::default(), &style);
+        quiet(|| {
+            stroke.setStrokeColor(cg_color(Color(0xffff_ffff)).as_deref());
+            ring.setFillColor(cg_color(Color(0xffff_ffff)).as_deref());
+            stroke.setLineWidth(2.0);
+        });
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        for change in before {
+            change.start();
+        }
+        // SAFETY: read only the animations installed on these layers.
+        let animation = |layer: &CALayer, key| unsafe { layer.animationForKey(key) }.unwrap();
+        let color = ns_string!("strokeColor");
+        let width = ns_string!("lineWidth");
+        let start = animation(&stroke, color).beginTime();
+        assert!(start >= now + 0.039);
+        assert_eq!(animation(&stroke, color).duration(), 0.15);
+        assert_eq!(animation(&ring, ns_string!("fillColor")).duration(), 0.15);
+        assert_eq!(animation(&stroke, width).duration(), 0.25);
+        let before = style_changes(&layer, &decor, &style, &style);
+        quiet(|| layer.setOpacity(0.5));
+        for change in before {
+            change.start();
+        }
+        assert_eq!(animation(&stroke, color).beginTime(), start);
+        let mut reduced = style.clone();
+        reduced.additional_transitions = None;
+        let _ = style_changes(&layer, &decor, &style, &reduced);
+        // SAFETY: a plain getter.
+        assert!(unsafe { stroke.animationForKey(width) }.is_none());
+        assert_eq!(animation(&stroke, color).beginTime(), start);
+    }
 
     #[test]
     fn scroll_masks_stay_in_the_viewport() {

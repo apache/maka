@@ -38,7 +38,7 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CALayer, CAMediaTiming, CATransaction, CATransform3D, CATransition};
 use objc2_ui_kit::{
-    NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
+    NSDirectionalRectEdge, NSForegroundColorAttributeName, NSObjectUIAccessibility, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
     UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
     UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIFont, UIGestureRecognizer,
@@ -462,7 +462,49 @@ fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
         .find_map(|child| first_responder(&child))
 }
 
+// During a focus handoff the scrub can reach the presenter. Even a
+// guarded or dismissing modal must consume it rather than pop a page.
+pub(crate) fn escape_modal(view: &UIView) -> bool {
+    let Some(mut top) = view.window().and_then(|window| window.rootViewController()) else {
+        return false;
+    };
+    while let Some(next) = top.presentedViewController() {
+        top = next;
+    }
+    let Some(modal) = top.downcast_ref::<ModalController>() else {
+        return false;
+    };
+    modal.cancel();
+    true
+}
+
+fn voice_over_focus() -> Weak<AnyObject> {
+    if !objc2_ui_kit::UIAccessibilityIsVoiceOverRunning() {
+        return Weak::default();
+    }
+    // SAFETY: UIKit exports this constant for the lifetime of the process.
+    let voice_over = unsafe { objc2_ui_kit::UIAccessibilityNotificationVoiceOverIdentifier };
+    objc2_ui_kit::UIAccessibilityFocusedElement(Some(voice_over))
+        .as_ref()
+        .map(Weak::from_retained)
+        .unwrap_or_default()
+}
+
+fn screen_changed(target: Option<&AnyObject>) {
+    if objc2_ui_kit::UIAccessibilityIsVoiceOverRunning() {
+        // SAFETY: a screen change accepts an accessibility element or nil
+        // to let UIKit pick the first accessible item on the new screen.
+        unsafe {
+            objc2_ui_kit::UIAccessibilityPostNotification(
+                objc2_ui_kit::UIAccessibilityScreenChangedNotification,
+                target,
+            )
+        }
+    }
+}
+
 pub(crate) struct ModalIvars {
+    return_focus: Cell<Weak<AnyObject>>,
     zoom_source: RefCell<Weak<UIView>>,
     zoom_layers: RefCell<Option<(Weak<CALayer>, Weak<CALayer>)>>,
     closing_alignment: Cell<Option<CGRect>>,
@@ -556,6 +598,7 @@ define_class!(
                 {
                     return;
                 }
+                this.restore_focus();
                 ivars.closed.set(true);
                 ivars
                     .control
@@ -585,8 +628,7 @@ define_class!(
         /// VoiceOver's escape gesture (a two-finger scrub).
         #[unsafe(method(accessibilityPerformEscape))]
         fn accessibility_perform_escape(&self) -> bool {
-            self.cancel();
-            true
+            self.viewIfLoaded().is_some_and(|view| escape_modal(&view))
         }
     }
 
@@ -634,6 +676,7 @@ define_class!(
         /// The user swiped a `closeOnSwipe` sheet away.
         #[unsafe(method(presentationControllerDidDismiss:))]
         fn did_dismiss(&self, _controller: &UIPresentationController) {
+            self.restore_focus();
             let ivars = self.ivars();
             ivars.closed.set(true);
             ivars
@@ -683,6 +726,7 @@ define_class!(
 impl ModalController {
     fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ModalIvars {
+            return_focus: Cell::default(),
             zoom_source: RefCell::new(Weak::default()),
             zoom_layers: RefCell::new(None),
             closing_alignment: Cell::new(None),
@@ -703,6 +747,27 @@ impl ModalController {
         // SAFETY: UIViewController's designated initializer.
         unsafe {
             msg_send![super(this), initWithNibName: Option::<&NSString>::None, bundle: Option::<&NSObject>::None]
+        }
+    }
+
+    fn restore_focus(&self) {
+        let Some(target) = self.ivars().return_focus.take().load() else {
+            return;
+        };
+        // A text link is a virtual element; its container owns the view.
+        let container = target
+            .downcast_ref::<objc2_ui_kit::UIAccessibilityElement>()
+            .and_then(|element| element.accessibilityContainer());
+        if let Some(view) = container
+            .as_deref()
+            .unwrap_or(&target)
+            .downcast_ref::<UIView>()
+            && crate::keyboard::visible(view)
+            && let Some(top) = crate::system::top_controller(view)
+            && let Some(root) = top.viewIfLoaded()
+            && view.isDescendantOfView(&root)
+        {
+            screen_changed(Some(&target));
         }
     }
 
@@ -3702,6 +3767,7 @@ impl ModalHost {
         let controller = ModalController::new(mtm, id, control);
         let view = NshView::new(mtm);
         if let Some(root) = controller.view() {
+            root.setAccessibilityViewIsModal(true, mtm);
             root.addSubview(&view);
         }
         Self {
@@ -3838,6 +3904,7 @@ impl ModalHost {
             ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
             _ => UIModalTransitionStyle::CoverVertical,
         });
+        controller.ivars().return_focus.set(voice_over_focus());
         controller.install_zoom(!at_once && c.animation != ModalAnimation::None, sheet);
         if let Some(view) = controller.view() {
             let color = if sheet {
@@ -3866,6 +3933,12 @@ impl ModalHost {
         let shown = controller.clone();
         let done = RcBlock::new(move || {
             crate::system::style_presented(&shown, crate::system::appearance());
+            if !shown.ivars().dismissing.get()
+                && !shown.ivars().closed.get()
+                && shown.presentedViewController().is_none()
+            {
+                screen_changed(None);
+            }
         });
         presenter.presentViewController_animated_completion(
             controller,
@@ -4008,6 +4081,11 @@ fn dismiss_settled(
     if system_ui_over(&controller) {
         return hold_under_system_ui(controller, animated, done);
     }
+    let dismissed = controller.clone();
+    let done = RcBlock::new(move || {
+        dismissed.restore_focus();
+        done.call(());
+    });
     match controller.presentingViewController() {
         Some(presenter) => {
             presenter.dismissViewControllerAnimated_completion(animated, Some(&done))

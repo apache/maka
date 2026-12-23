@@ -798,6 +798,114 @@ async fn remove_rejects_instance_depended_on_by_third_party_plugin() {
     );
 }
 
+fn room_space_package(ui: &[u8]) -> Package {
+    let room_manifest = json!({
+        "id": "m4n5ter.room-poker",
+        "displayName": "Texas Hold'em Poker",
+        "version": "0.1.0",
+        "roomSpaces": [{
+            "id": "poker",
+            "displayName": "Texas Hold'em",
+            "description": "Poker",
+            "hostEntry": "dist/room.host.js",
+            "uiEntry": "dist/room.ui.js",
+            "capabilities": ["reliable", "datagram"]
+        }]
+    });
+    Package::new(BTreeMap::from([
+        (
+            "maka.extension.json".to_owned(),
+            serde_json::to_vec(&room_manifest).unwrap(),
+        ),
+        (
+            "dist/room.host.js".to_owned(),
+            b"export default {};".to_vec(),
+        ),
+        ("dist/room.ui.js".to_owned(), ui.to_vec()),
+    ]))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn room_spaces_lists_same_version_rebuilds_in_install_order() {
+    let (_dir, manager, ..) = setup_manager_with_baseline().await;
+    let mut builds = [
+        room_space_package(b"export default 1;"),
+        room_space_package(b"export default 2;"),
+    ];
+    builds.sort_by(|a, b| b.digest().cmp(a.digest()));
+    let [first, second] = builds;
+    let (first, _) = install_pkg(&manager, first).await;
+    let (second, _) = install_pkg(&manager, second).await;
+
+    let result = manager.room_spaces(json!({})).await.unwrap();
+    assert_eq!(result["packages"][0]["package"], json!(first));
+    assert_eq!(result["packages"][1]["package"], json!(second));
+}
+
+#[tokio::test]
+async fn pure_room_space_package_coexists_with_edit_composition_and_binding_candidates() {
+    let (_dir, manager, _backend, _demo_v1, _host_key, _ui_key) =
+        setup_manager_with_baseline().await;
+    let room_pkg = room_space_package(b"export default () => null;");
+    let (_room_ref, _) = install_pkg(&manager, room_pkg).await;
+
+    let (provider_ref, rev) = install_pkg(
+        &manager,
+        custom_host_package(
+            "community.ordinary",
+            "1.0.0",
+            json!({ "type": "object", "additionalProperties": false }),
+            json!({}),
+            json!({
+                "backend": { "contract": backend_contract(), "availability": "required" }
+            }),
+        ),
+    )
+    .await;
+
+    let inserted = manager
+        .edit_composition(json!({
+            "expectedRevision": rev,
+            "edits": [{
+                "kind": "insert",
+                "name": "community-ordinary",
+                "package": provider_ref,
+                "usePackage": "host",
+                "settings": [],
+                "bindings": {}
+            }]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(inserted["status"], json!("committed"), "{inserted}");
+
+    let source = manager.metadata().await.unwrap().source.reference;
+    let candidates = manager
+        .binding_candidates(
+            &maka_sandbox::Sandbox::Disabled,
+            json!({
+                "source": source,
+                "consumer": { "kind": "root", "name": "community-acme--demo" },
+                "import": "backend",
+                "includePackages": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        candidates["candidates"].is_array(),
+        "expected binding candidates array, got {candidates}"
+    );
+
+    let room_spaces = manager.room_spaces(json!({})).await.unwrap();
+    assert_eq!(room_spaces["packages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        room_spaces["packages"][0]["package"]["id"],
+        json!("m4n5ter.room-poker")
+    );
+}
+
 #[tokio::test]
 async fn removable_is_false_without_baseline_and_for_nested_composition_children() {
     let (_dir, store) = open_test_store().await;

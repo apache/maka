@@ -4,6 +4,7 @@
   "capabilities": {
     "windows": true,
     "clipboard": true,
+    "picker": true,
     "openUrl": {
       "schemes": ["https", "http"]
     },

@@ -237,7 +237,7 @@ export interface DialogProps extends DialogHostProps {
   onClose?: () => void;
   /** The user tried to close it (Escape, back, a backdrop press, a swipe
    * down), whether or not a `closeOn*` flag let it close. */
-  onCancel?: () => void;
+  onCancel?: (event: { reason: DialogChangeReason }) => void;
   /** The user closed it (the `closeOn*` flag of what they did let it
    * close): it closes whatever `open` says, so keep `open` in sync (set it
    * to false here); while `open` stays true it stays closed, and it opens
@@ -1736,7 +1736,15 @@ fn close_attempt(
         free(cx, f);
         r
     };
-    let r = call(c"onCancel", &mut []);
+    // SAFETY: a fresh event owns the reason string. JS_Call borrows the event.
+    let event = unsafe {
+        let event = qjs::JS_NewObject(cx);
+        let reason = qjs::JS_NewStringLen(cx, reason.as_ptr().cast(), reason.len() as _);
+        qjs::JS_SetPropertyStr(cx, event, c"reason".as_ptr(), reason);
+        event
+    };
+    let r = call(c"onCancel", &mut [event]);
+    free(cx, event);
     // SAFETY: an inline tag check.
     if unsafe { qjs::JS_IsException(r) } {
         return r;

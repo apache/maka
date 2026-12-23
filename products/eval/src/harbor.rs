@@ -23,7 +23,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use maka_agent_facts::accounting::{ModelTotals, ToolTotals};
+use maka_agent_facts::accounting::{ModelTotals, ToolScope, ToolTotals};
 use maka_agent_facts::execution::ThinkingLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -157,6 +157,10 @@ pub(crate) enum TrialOutcome {
         metering: Metering,
         models: Box<ModelTotals>,
         tools: ToolTotals,
+        #[serde(default)]
+        tool_scope: ToolScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cell_tools: Option<ToolTotals>,
     },
     InfraFailed {
         error: String,
@@ -404,14 +408,23 @@ impl HarborRunOutcome {
 
     pub(crate) fn settle_outcome(&self) -> TrialOutcome {
         match self.classify() {
-            Ok(ev) => TrialOutcome::Scored {
-                guest: ev.guest,
-                reward: ev.reward,
-                steps_observed: ev.evidence.steps_observed,
-                metering: ev.metering,
-                models: Box::new(ev.evidence.host_usage.summary.models.clone()),
-                tools: ev.evidence.host_usage.summary.tools.clone(),
-            },
+            Ok(ev) => {
+                let cell_tools = ev.evidence.cell_tools.as_ref();
+                TrialOutcome::Scored {
+                    guest: ev.guest,
+                    reward: ev.reward,
+                    steps_observed: ev.evidence.steps_observed,
+                    metering: ev.metering,
+                    models: Box::new(ev.evidence.host_usage.summary.models.clone()),
+                    tools: ev.evidence.host_usage.summary.tools.clone(),
+                    tool_scope: if cell_tools.is_some() {
+                        ToolScope::Provider
+                    } else {
+                        ToolScope::All
+                    },
+                    cell_tools: cell_tools.map(|cell| cell.totals.clone()),
+                }
+            }
             Err(error) => TrialOutcome::InfraFailed { error },
         }
     }
@@ -497,6 +510,12 @@ fn build_guest_json(guest: &GuestRunResult) -> Value {
         map.insert("stepsObserved".into(), json!(ev.steps_observed));
         map.insert("execution".into(), json!(ev.execution));
         map.insert("usage".into(), json!(ev.host_usage.summary));
+        if let Some(cell_tools) = &ev.cell_tools {
+            map.insert("cellTools".into(), json!(cell_tools));
+        }
+        if let Some(model_calls) = &ev.model_calls {
+            map.insert("modelCalls".into(), json!(model_calls));
+        }
     }
     match settlement.map(|s| s.metering) {
         Some(Metering::Complete { cost_usd }) => {
@@ -578,6 +597,10 @@ pub(crate) fn run_trial(
     let jobs_dir = out_dir.join("harbor-jobs");
     let job_name = format!("run-{}", Uuid::new_v4());
     let config_path = out_dir.join("harbor-job-config.json");
+    let init_compose_path = out_dir.join("harbor-init-compose.yaml");
+    // Harbor's keepalive shell does not reap orphaned descendants, which can keep a killed process group visible.
+    std::fs::write(&init_compose_path, "services:\n  main:\n    init: true\n")
+        .map_err(|e| format!("failed to write {}: {e}", init_compose_path.display()))?;
     let harbor_plugin_dir = materialize_harbor_plugin(&out_dir)?;
     let mut agent_cfg = json!({
         "import_path": "maka_host_agent:MakaHostAgent",
@@ -627,6 +650,7 @@ pub(crate) fn run_trial(
             "type": "docker",
             "force_build": opts.force_build,
             "delete": true,
+            "extra_docker_compose": [init_compose_path],
             "mounts": [
                 {
                     "type": "bind",

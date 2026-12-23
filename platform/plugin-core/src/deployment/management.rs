@@ -65,6 +65,30 @@ pub struct PackageEntries {
     pub ui: bool,
     #[serde(default)]
     pub composition: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_spaces: Vec<crate::package::RoomSpaceSummary>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoomSpacesRead {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstalledRoomSpacePackage {
+    pub package: PackageRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub presentation: crate::package::PackagePresentation,
+    pub spaces: Vec<crate::package::RoomSpaceSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstalledRoomSpaces {
+    pub source: DeploymentRef,
+    pub packages: Vec<InstalledRoomSpacePackage>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -345,6 +369,10 @@ pub fn deployment_manager_contract() -> Contract {
                     (
                         "readUi".into(),
                         method::<UiRead, UiCatalog>(MethodMode::Query),
+                    ),
+                    (
+                        "roomSpaces".into(),
+                        method::<RoomSpacesRead, InstalledRoomSpaces>(MethodMode::Query),
                     ),
                     (
                         "watch".into(),

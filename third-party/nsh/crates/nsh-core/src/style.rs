@@ -1078,6 +1078,8 @@ pub struct ViewStyle {
     pub cursor: Cursor,
     /// `transition*`: style changes animate.
     pub transition: Option<Transition>,
+    /// Further disjoint property groups. Use [`Self::transitions`] to read all groups.
+    pub additional_transitions: Option<Arc<[Transition]>>,
     /// `animation*`: a keyframe animation runs.
     pub animation: Option<KeyframeAnimation>,
     /// In a terminal, the layout gave the view one row of its
@@ -1593,6 +1595,28 @@ impl FontVariant {
 }
 
 impl ViewStyle {
+    /// Property groups with independent timing. The first stays inline.
+    pub fn transitions(&self) -> impl Iterator<Item = &Transition> + Clone {
+        self.transition
+            .iter()
+            .chain(self.additional_transitions.as_deref().unwrap_or_default())
+            .filter(|t| t.properties.0 != 0)
+    }
+
+    pub(crate) fn set_transition(&mut self, transition: Option<Transition>) {
+        self.transition = transition;
+        self.additional_transitions = None;
+    }
+
+    pub(crate) fn edit_transitions(&mut self, edit: impl Fn(&mut Transition)) {
+        edit(self.transition.get_or_insert_default());
+        if let Some(more) = &mut self.additional_transitions {
+            for t in Arc::make_mut(more) {
+                edit(t);
+            }
+        }
+    }
+
     /// Drops the gradient backgrounds, so the background color shows: what
     /// press feedback and animated background colors do (a gradient is
     /// drawn over the color and would hide them).
@@ -1669,6 +1693,7 @@ impl ViewStyle {
         hidden: false,
         cursor: Cursor::Auto,
         transition: None,
+        additional_transitions: None,
         animation: None,
         shows_label: false,
         label_arrow_only: false,
@@ -2536,6 +2561,7 @@ style_keys! {
     OutlineOffset = "outlineOffset": View "number" "Distance from the border edge (negative: inside).",
     Visibility = "visibility": View "\"visible\" | \"hidden\" | \"collapse\"" "Hidden views keep their space. On a nested text (a span), its characters keep their place, are not drawn, and are left out of copies and screen readers.",
     Cursor = "cursor": View "\"auto\" | \"default\" | \"context-menu\" | \"alias\" | \"copy\" | \"cell\" | \"pointer\" | \"text\" | \"vertical-text\" | \"wait\" | \"progress\" | \"help\" | \"crosshair\" | \"move\" | \"all-scroll\" | \"grab\" | \"grabbing\" | \"not-allowed\" | \"no-drop\" | \"zoom-in\" | \"zoom-out\" | \"col-resize\" | \"e-resize\" | \"w-resize\" | \"ew-resize\" | \"row-resize\" | \"n-resize\" | \"s-resize\" | \"ns-resize\" | \"ne-resize\" | \"nw-resize\" | \"se-resize\" | \"sw-resize\" | \"nesw-resize\" | \"nwse-resize\" | \"none\"" "The pointer over the view (pointers and desktops).",
+    Transition = "transition": View "string" "Comma-separated CSS transitions by property group, e.g. `opacity 150ms ease-out, transform 250ms cubic-bezier(0.22, 1, 0.36, 1) 20ms`. Last matching group wins.",
     TransitionProperty = "transitionProperty": View "string" "The properties that animate when they change (`\"opacity, transform\"`, `\"all\"`, `\"colors\"`, `\"filter\"`, `\"clip-path\"`, `\"mask-image\"`).",
     TransitionDuration = "transitionDuration": View "number | `${number}ms` | `${number}s`" "Milliseconds as a number, or `\"150ms\"` / `\"0.2s\"`.",
     TransitionDelay = "transitionDelay": View "number | `${number}ms` | `${number}s`",
@@ -2790,6 +2816,8 @@ pub enum PropertyValue {
     BlendMode(BlendMode),
     /// `cursor`.
     Cursor(Cursor),
+    /// Parsed CSS `transition` shorthand.
+    Transitions(Rc<TransitionList>),
     /// `transitionProperty`.
     TransitionProps(TransitionProps),
     /// Milliseconds (durations, delays).
@@ -2919,6 +2947,23 @@ impl std::hash::Hash for PropertyValue {
             V::GlassEffect(g) => (discriminant(&g.effect), g.interactive).hash(state),
             V::BlendMode(m) => discriminant(m).hash(state),
             V::Cursor(c) => discriminant(c).hash(state),
+            V::Transitions(tracks) => {
+                for t in tracks
+                    .first
+                    .iter()
+                    .chain(tracks.more.as_deref().unwrap_or_default())
+                {
+                    t.properties.0.hash(state);
+                    (
+                        OrderedFloat(t.duration),
+                        OrderedFloat(t.delay),
+                        t.easing.map(OrderedFloat),
+                        t.spring
+                            .map(|s| [s.stiffness, s.damping, s.mass].map(OrderedFloat)),
+                    )
+                        .hash(state);
+                }
+            }
             V::TransitionProps(p) => p.0.hash(state),
             V::Easing(e) => e.hash(state),
             V::Spring(s) => [s.stiffness, s.damping, s.mass]
@@ -3275,6 +3320,12 @@ impl StyleKey {
                 K::BorderStartColor,
                 K::BorderEndColor,
             ],
+            K::Transition => &[
+                K::TransitionProperty,
+                K::TransitionDuration,
+                K::TransitionDelay,
+                K::TransitionTimingFunction,
+            ],
             K::Gap => &[K::RowGap, K::ColumnGap],
             K::Flex => &[K::FlexGrow, K::FlexShrink, K::FlexBasis],
             K::GridColumn => &[K::GridColumnStart, K::GridColumnEnd],
@@ -3622,17 +3673,19 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
     match v {
         StyleValue::Number(n) => Ok(n.max(0.0)),
         StyleValue::Null => Ok(0.0),
-        StyleValue::Str(s) => {
-            let s = s.trim();
-            let ms = if let Some(n) = css::strip_unit(s, "ms") {
-                css::number(n)
-            } else if let Some(n) = css::strip_unit(s, "s") {
-                css::number(n).map(|n| n * 1000.0)
-            } else {
-                css::number(s)
-            };
-            ms.map(|n| n.max(0.0)).ok_or(StyleError::InvalidValue)
-        }
+        StyleValue::Str(s) => milliseconds(s.trim())
+            .map(|n| n.max(0.0))
+            .ok_or(StyleError::InvalidValue),
+    }
+}
+
+fn milliseconds(s: &str) -> Option<f32> {
+    if let Some(n) = css::strip_unit(s, "ms") {
+        css::number(n)
+    } else if let Some(n) = css::strip_unit(s, "s") {
+        css::number(n).map(|n| n * 1000.0)
+    } else {
+        css::number(s)
     }
 }
 
@@ -3700,6 +3753,74 @@ pub(crate) fn spring_of(
         })
 }
 
+/// Disjoint groups compiled once when the class or inline style is parsed.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TransitionList {
+    first: Option<Transition>,
+    more: Option<Arc<[Transition]>>,
+}
+
+fn transitions(value: &str) -> Result<TransitionList, StyleError> {
+    if value.trim() == "none" {
+        return Ok(TransitionList {
+            first: Some(Transition {
+                properties: TransitionProps(0),
+                ..Default::default()
+            }),
+            more: None,
+        });
+    }
+    let mut tracks = Vec::new();
+    for item in css::split_top(value, ',') {
+        let mut t = Transition::default();
+        let mut property = false;
+        let mut easing = false;
+        let mut times = 0;
+        if item.is_empty() {
+            return Err(StyleError::InvalidValue);
+        }
+        for word in css::words(item) {
+            if let Some(props) = transition_properties(word) {
+                if property || word == "none" {
+                    return Err(StyleError::InvalidValue);
+                }
+                property = true;
+                t.properties = props;
+            } else if let Some(ms) = milliseconds(word) {
+                if ms < 0.0 || !ms.is_finite() {
+                    return Err(StyleError::InvalidValue);
+                }
+                match times {
+                    0 => t.duration = ms,
+                    1 => t.delay = ms,
+                    _ => return Err(StyleError::InvalidValue),
+                }
+                times += 1;
+            } else if !easing {
+                easing = true;
+                if let Some(spring) = spring_function(word) {
+                    t.spring = Some(spring?);
+                } else {
+                    t.easing = timing_function(StyleValue::Str(word))?;
+                }
+            } else {
+                return Err(StyleError::InvalidValue);
+            }
+        }
+        tracks.push(t);
+    }
+    let mut covered = 0;
+    for t in tracks.iter_mut().rev() {
+        t.properties.0 &= !covered;
+        covered |= t.properties.0;
+    }
+    tracks.retain(|t| t.properties.0 != 0);
+    Ok(TransitionList {
+        first: tracks.first().copied(),
+        more: (tracks.len() > 1).then(|| Arc::from(&tracks[1..])),
+    })
+}
+
 /// `transitionProperty`: CSS property names, mapped to the groups that
 /// transition natively.
 pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
@@ -3714,7 +3835,6 @@ pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
             | "backgroundColor"
             | "border-color"
             | "borderColor"
-            | "outline-color"
             | "text-decoration-color"
             | "fill"
             | "stroke"
@@ -3731,7 +3851,8 @@ pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
             "clip-path" | "clipPath" => TransitionProps::CLIP_PATH,
             "mask-image" | "maskImage" | "-webkit-mask-image" | "mask" => TransitionProps::MASK,
             // Properties that do not animate natively.
-            "backdrop-filter" | "display" | "visibility" | "content-visibility" | "overlay"
+            "outline" | "outline-color" | "outline-width" | "outline-offset"
+            | "backdrop-filter" | "display" | "visibility" | "content-visibility" | "overlay"
             | "pointer-events" => 0,
             _ => return None,
         };
@@ -4342,6 +4463,10 @@ impl StyleKey {
                 None => Cursor::Auto,
                 Some(s) => Cursor::parse(s).ok_or(StyleError::InvalidValue)?,
             }),
+            K::Transition => PropertyValue::Transitions(Rc::new(match keyword(value)? {
+                Some(value) => transitions(value)?,
+                None => TransitionList::default(),
+            })),
             K::TransitionProperty => PropertyValue::TransitionProps(match keyword(value)? {
                 None => TransitionProps(TransitionProps::ALL),
                 Some(s) => transition_properties(s).ok_or(StyleError::InvalidValue)?,
@@ -4634,16 +4759,6 @@ impl Style {
                 e.filters = filters;
             }
         });
-    }
-
-    fn transition_mut(&mut self) -> &mut Transition {
-        self.view.transition.get_or_insert(Transition {
-            properties: TransitionProps(TransitionProps::ALL),
-            duration: 0.0,
-            delay: 0.0,
-            easing: Transition::EASE,
-            spring: None,
-        })
     }
 
     fn set_border_width(&mut self, sides: &[usize], w: Points) {
@@ -5188,16 +5303,22 @@ impl Style {
             }
             (K::Visibility, V::Bool(v)) => self.view.hidden = *v,
             (K::Cursor, V::Cursor(v)) => self.view.cursor = *v,
-            (K::TransitionProperty, V::TransitionProps(v)) => self.transition_mut().properties = *v,
-            (K::TransitionDuration, V::Ms(ms)) => self.transition_mut().duration = ms.0,
-            (K::TransitionDelay, V::Ms(ms)) => self.transition_mut().delay = ms.0,
-            (K::TransitionTimingFunction, V::Easing(e)) => {
-                let t = self.transition_mut();
+            (K::Transition, V::Transitions(tracks)) => {
+                self.view.transition = tracks.first;
+                self.view.additional_transitions.clone_from(&tracks.more);
+            }
+            (K::TransitionProperty, V::TransitionProps(v)) => {
+                self.view.additional_transitions = None;
+                self.view.transition.get_or_insert_default().properties = *v;
+            }
+            (K::TransitionDuration, V::Ms(ms)) => self.view.edit_transitions(|t| t.duration = ms.0),
+            (K::TransitionDelay, V::Ms(ms)) => self.view.edit_transitions(|t| t.delay = ms.0),
+            (K::TransitionTimingFunction, V::Easing(e)) => self.view.edit_transitions(|t| {
                 t.easing = e.map(|n| n.0);
                 t.spring = None;
-            }
+            }),
             (K::TransitionTimingFunction, V::Spring(spring)) => {
-                self.transition_mut().spring = Some(*spring)
+                self.view.edit_transitions(|t| t.spring = Some(*spring))
             }
             (K::AnimationName, V::Keyframes(keyframes)) => {
                 // An animation already running (a class's) keeps its
@@ -6563,6 +6684,43 @@ mod tests {
         s.set("animationFrameRate", Null).unwrap();
         assert_eq!(s.view.animation.unwrap().frame_rate, None);
         assert!(s.set("animationFrameRate", Str("30")).is_err());
+    }
+
+    #[test]
+    fn transition_shorthand_rejects_partial_lists_and_longhands_override_all_tracks() {
+        use StyleValue::Str;
+        let mut style = Style::default();
+        for invalid in [
+            "opacity 1s,",
+            "opacity 1s, invalid 30ms",
+            "opacity 1s 2s 3s",
+            "opacity transform 2s",
+            "opacity ease linear",
+            "opacity -1ms",
+            "opacity 150ms linear -0.05s",
+            "opacity 150ms, transform -2s",
+        ] {
+            assert!(style.set("transition", Str(invalid)).is_err(), "{invalid}");
+        }
+        style
+            .set("transition", Str("opacity .1s, transform spring(620,36)"))
+            .unwrap();
+        style.set("transitionDelay", Str("25ms")).unwrap();
+        style
+            .set("transitionTimingFunction", Str("ease-out"))
+            .unwrap();
+        assert_eq!(style.view.transitions().count(), 2);
+        for t in style.view.transitions() {
+            assert_eq!(t.delay, 25.0);
+            assert_eq!(t.easing, [0.0, 0.0, 0.58, 1.0]);
+            assert!(t.spring.is_none());
+        }
+        style.set("transition", Str("none")).unwrap();
+        assert_eq!(style.view.transitions().count(), 0);
+        style.set("transitionDuration", Str("200ms")).unwrap();
+        assert_eq!(style.view.transitions().count(), 0);
+        style.set("transitionProperty", Str("opacity")).unwrap();
+        assert_eq!(style.view.transitions().next().unwrap().duration, 200.0);
     }
 
     #[test]

@@ -77,7 +77,7 @@ impl Query for Read {
             params_from_iter(&values),
             |r| r.get(0),
         )?;
-        let select = format!("SELECT r.request AS request,c.kind,COALESCE(ns.session,c.standalone_session) AS session,c.model_id,c.name,c.started_at,
+        let select = format!("SELECT r.request AS request,c.kind,COALESCE(ns.session,c.standalone_session) AS session,c.model_id,c.name,c.started_at,c.admission_sequence,
             b.body AS binding_json,q.body AS quote_json,maka_content_text(c.origin_json,c.origin_encoding) AS origin_json,r.completed_at AS completed_at,r.outcome,r.rejection,r.cleanup_json,
             r.input,r.output,r.cache_read,r.cache_write,r.reasoning,r.cost_usd
             FROM agent_usage_results r INDEXED BY agent_usage_result_time
@@ -147,6 +147,7 @@ fn decode(row: &rusqlite::Row<'_>) -> Result<Activity, StoreError> {
     match row.get::<_, String>("kind")?.as_str() {
         "model" => Ok(Activity::Model(ModelAttempt {
             request_id: row.get("request")?,
+            admission_sequence: count(row.get("admission_sequence")?)?,
             origin: serde_json::from_str(&row.get::<_, String>("origin_json")?)?,
             session_id: row.get("session")?,
             binding: optional_json(row, "binding_json")?,

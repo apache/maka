@@ -212,6 +212,13 @@ impl Source {
             .map_err(io::Error::other)?
     }
 
+    pub async fn read_tail_bytes(&self) -> io::Result<Option<Vec<u8>>> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || source.read_tail_bytes_blocking())
+            .await
+            .map_err(io::Error::other)?
+    }
+
     /// Serial delivery supplies backpressure without a queue or detached worker.
     pub async fn watch<F, Fut>(
         &self,
@@ -281,8 +288,16 @@ impl Source {
         }
     }
 
+    fn read_tail_bytes_blocking(&self) -> io::Result<Option<Vec<u8>>> {
+        let Some(mut file) = filesystem::read(&self.path)? else {
+            return Ok(None);
+        };
+        let end = file.metadata()?.len();
+        let start = end.saturating_sub(RAW_LIMIT as u64);
+        read_slice(&mut file, start, end, RAW_LIMIT).map(Some)
+    }
+
     fn read_blocking(&self, request: HostLogRequest) -> io::Result<HostLogPage> {
-        use std::io::{Read, Seek, SeekFrom};
         let tail = matches!(&request.position, HostLogPosition::Tail);
         let after = match request.position {
             HostLogPosition::Tail => None,
@@ -311,10 +326,7 @@ impl Source {
             Some(cursor) => (cursor.offset, None),
             None => (end.saturating_sub(RAW_LIMIT as u64), None),
         };
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::with_capacity(RAW_LIMIT);
-        file.take((end - start).min(RAW_LIMIT as u64))
-            .read_to_end(&mut bytes)?;
+        let bytes = read_slice(&mut file, start, end, RAW_LIMIT)?;
         let offset = start + bytes.len() as u64;
         let cursor = HostLogCursor::encode(CursorData {
             root: self.root_id.clone(),
@@ -330,6 +342,15 @@ impl Source {
             has_more: offset < end,
         })
     }
+}
+
+fn read_slice(file: &mut File, start: u64, end: u64, max_bytes: usize) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(start))?;
+    let limit = (end - start).min(max_bytes as u64);
+    let mut bytes = Vec::with_capacity(limit as usize);
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -499,5 +520,23 @@ mod tests {
             String::from_utf8(STANDARD.decode(bytes).unwrap()).unwrap(),
             "after-clear\n"
         );
+        assert_eq!(
+            source.read_tail_bytes().await.unwrap().as_deref(),
+            Some(b"after-clear\n".as_slice())
+        );
+        active_writer
+            .write_all(&vec![b'x'; RAW_LIMIT + 16])
+            .unwrap();
+        active_writer.write_all(b"tail\n").unwrap();
+        let mut expected_tail = vec![b'x'; RAW_LIMIT - b"tail\n".len()];
+        expected_tail.extend_from_slice(b"tail\n");
+        assert_eq!(
+            source.read_tail_bytes().await.unwrap().as_deref(),
+            Some(expected_tail.as_slice())
+        );
+
+        let missing_source =
+            Source::for_root(&"f".repeat(64), &test_namespaces(dir.path())).unwrap();
+        assert_eq!(missing_source.read_tail_bytes().await.unwrap(), None);
     }
 }

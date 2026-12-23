@@ -622,7 +622,8 @@ impl crate::ops::EventPayload {
             | P::FileRequest { .. }
             | P::CanvasImage { .. }
             | P::Native { .. }
-            | P::Json(_) => {}
+            | P::Json(_)
+            | P::Binary(_) => {}
         }
 
         fn unscale_value(v: &mut V, scale: f32) {

@@ -481,9 +481,7 @@ pub(crate) async fn resolve_peer_scope(
                 .remote_model_sharing
                 .effective_scope(*co_located))
         }
-        RootStreamPeer::ModelShare { lease, .. } => lease
-            .current_scope()
-            .ok_or_else(|| "model share has been revoked or expired".to_owned()),
+        RootStreamPeer::ModelShare { lease, .. } => lease.current_scope().map_err(str::to_owned),
     }
 }
 

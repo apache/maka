@@ -139,6 +139,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::Modal => on::MODAL,
             Tag::WebView => on::WEBVIEW,
             Tag::Video => on::VIDEO,
+            Tag::PluginSurface => on::PLUGIN_SURFACE,
             Tag::InputAccessory => on::INPUT_ACCESSORY,
             Tag::View | Tag::GpuView => on::VIEW,
             Tag::Shader => on::VIEW | on::SHADER | on::FILL,
@@ -296,6 +297,8 @@ pub mod on {
     pub const FILL: u32 = 1 << 17;
     /// `<ShaderEffect>` only (not `ScreenEffect`).
     pub const SHADER_EFFECT: u32 = 1 << 18;
+    /// `<PluginSurface>`.
+    pub const PLUGIN_SURFACE: u32 = 1 << 19;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
@@ -532,7 +535,17 @@ pub fn field<T: HostValue, I: HostInput>(input: &I, key: &str, cx: &mut HostCx) 
 /// The payloads of the host elements' events, and the shapes they are made
 /// of: `nsh_core::geometry`'s `Point`, `Size`, `Bounds` and `Edges` (in
 /// points) and `keymap::Modifiers`, with GPUI's field names.
-const EVENT_TYPES: &str = r#"/** A position, in points (`nsh_core::geometry::Point`). */
+const EVENT_TYPES: &str = r#"/** Per-VM resource limits for a `<PluginSurface>` sandbox. */
+export interface PluginSurfaceLimits {
+  /** QuickJS heap limit, in MiB (default 64, clamped 4..=256). */
+  heapMb?: number;
+  /** QuickJS stack limit, in KiB (default 512, clamped 64..=2048). */
+  stackKb?: number;
+  /** Per-call and load CPU budget, in milliseconds (clamped 10..=5000). */
+  cpuBudgetMs?: number;
+}
+
+/** A position, in points (`nsh_core::geometry::Point`). */
 export interface Point {
   x: number;
   y: number;
@@ -1015,10 +1028,16 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The device refused this fill's pipeline. Fires once for the current source.",
     ),
     (
+        EventKind::Error,
+        on::PLUGIN_SURFACE,
+        "(e: { message: string }) => void",
+        "The plugin surface failed to compile, verify, or execute (including memory or CPU budget exhaustion).",
+    ),
+    (
         EventKind::Ready,
-        on::FILL | on::SHADER_EFFECT,
+        on::FILL | on::SHADER_EFFECT | on::PLUGIN_SURFACE,
         "() => void",
-        "The first frame for the current source was drawn. Fires once for each source; not after a refusal (`onError`).",
+        "The first frame for the current source was drawn, or the plugin surface finished loading its source.",
     ),
     (
         EventKind::LoadEnd,
@@ -1185,6 +1204,30 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The page called `window.nsh.postMessage(data)`.",
     ),
     (
+        EventKind::Message,
+        on::PLUGIN_SURFACE,
+        "(data: unknown) => void",
+        "The plugin surface called `SpaceBridge.postMessage(data)`.",
+    ),
+    (
+        EventKind::Binary,
+        on::PLUGIN_SURFACE,
+        "(bytes: Uint8Array) => void",
+        "The plugin surface called `SpaceBridge.postBinary(bytes)`.",
+    ),
+    (
+        EventKind::PointerLockChange,
+        on::VIEW,
+        "(e: { locked: boolean }) => void",
+        "Pointer lock was acquired or released on this view. Pressing Escape always releases pointer lock immediately.",
+    ),
+    (
+        EventKind::PointerDelta,
+        on::VIEW,
+        "(e: { deltaX: number; deltaY: number }) => void",
+        "Relative mouse delta reported while pointer lock is active on this view.",
+    ),
+    (
         EventKind::NavigationStateChange,
         on::WEBVIEW,
         "(e: WebViewNavigation) => void",
@@ -1330,6 +1373,7 @@ const GROUPS: &[(u32, &str, &str)] = &[
     (on::FILL, "ShaderFill", "`<Shader>`"),
     (on::INPUT_ACCESSORY, "InputAccessory", "input accessories"),
     (on::OVERLAY, "Overlay", "`<Overlay>`"),
+    (on::PLUGIN_SURFACE, "PluginSurface", "`<PluginSurface>`"),
 ];
 
 /// The declarations of the host elements' props: the named types they use

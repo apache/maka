@@ -2798,6 +2798,7 @@ impl Access {
     /// web view's own `allowOrigin`.
     pub fn allows_webview_with(&self, url: &str, origin: Option<&WebOrigin>) -> bool {
         self.allows_webview(url)
+            || (self.allows_webviews() && crate::web_resource::is_global_url_scheme_url(url))
             || origin.is_some_and(|o| self.allows_runtime_origin() && o.contains(url))
     }
 

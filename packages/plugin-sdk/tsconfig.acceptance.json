@@ -6,7 +6,8 @@
     "noEmit": true,
     "incremental": false,
     "paths": {
-      "@maka-agent/plugin-sdk": ["./src/index.ts"]
+      "@maka-agent/plugin-sdk": ["./src/index.ts"],
+      "@maka-agent/plugin-sdk/rtc": ["./src/rtc.ts"]
     },
     "types": [],
     "useUnknownInCatchVariables": false,

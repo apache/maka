@@ -17,7 +17,14 @@
  * under the License.
  */
 
+mod delegated;
+mod fanout;
+pub use delegated::{DELEGATED_ALPNS, DedicatedAuthority};
+pub use fanout::{EDGE_ALPNS, EdgeFanoutHub, EdgePublication};
 mod guest;
+mod plugins;
+pub use plugins::{PluginClient, SpacePlugin};
+pub const ROOM_ALPNS: [&[u8]; 3] = [ROOM_ALPN_V3, ROOM_ALPN_V2, ROOM_ALPN];
 pub use guest::GuestRooms;
 use maka_agent_facts::{
     attachment::StorageRef,
@@ -25,6 +32,7 @@ use maka_agent_facts::{
 };
 use maka_agent_native::{Publication, RoomReceiver};
 pub use maka_agent_state::room::{
+    core::{CoreRequest, SelfAgentBinding},
     invite::{AgentHint, MemberEvent, Watermark},
     projection::{RoomProjection, RoomRequest},
 };
@@ -44,7 +52,7 @@ use maka_remote_pairing::{
     validate_pairing_name,
 };
 use maka_remote_transport::{
-    PeerEndpoint, PeerStream, ROOM_ALPN, ROOM_ALPN_V2, Relay, Result, RoomConnection,
+    PeerEndpoint, PeerStream, ROOM_ALPN, ROOM_ALPN_V2, ROOM_ALPN_V3, Relay, Result, RoomConnection,
     host::HostPeerTransport,
     maka_server::{HostRelayGrantRequest, MakaServerClient, ServerPeerId},
     room_link_metrics, room_recv, room_recv_limited, room_send,
@@ -95,7 +103,13 @@ enum Stream {
     View {
         membership_id: String,
     },
+    Core {
+        membership_id: String,
+        request: CoreRequest,
+    },
     Request {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binding_only: bool,
         membership_id: String,
         request: RoomRequest,
     },
@@ -108,12 +122,22 @@ enum Stream {
         membership_id: String,
         post: Publication,
     },
+    SetAvatar {
+        membership_id: String,
+        agent: bool,
+        bytes: Option<u64>,
+    },
     Leave {
         membership_id: String,
     },
     Routes {
         membership_id: String,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+struct BindingReply {
+    self_agent: Option<SelfAgentBinding>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -142,6 +166,8 @@ pub enum RoomMemberEvent {
         op_id: Uuid,
         message_id: String,
         hop: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session: Option<String>,
     },
     Routes(RoomRoutes),
 }
@@ -155,10 +181,12 @@ impl From<MemberEvent> for RoomMemberEvent {
                 op_id,
                 message_id,
                 hop,
+                target_session,
             } => Self::Wake {
                 op_id,
                 message_id,
                 hop,
+                target_session,
             },
         }
     }
@@ -638,6 +666,8 @@ impl RoomGrantSource {
 
 #[derive(Clone)]
 pub struct RoomHome {
+    plugins: plugins::Plugins,
+    space_hub: Option<Arc<maka_agent_native::room_space::RoomSpaceHub>>,
     receiver: Option<Arc<std::sync::RwLock<Option<RoomReceiver>>>>,
     host: Arc<Host>,
     data: DataWriter,
@@ -652,8 +682,21 @@ impl RoomHome {
             data,
             owner,
             receiver: None,
+            plugins: Default::default(),
+            space_hub: None,
             grants: RoomGrantSource::default(),
         }
+    }
+
+    pub fn with_space_hub(mut self, hub: Arc<maka_agent_native::room_space::RoomSpaceHub>) -> Self {
+        self.space_hub = Some(hub);
+        self
+    }
+
+    pub(super) fn space_hub(&self) -> Option<Arc<maka_agent_native::room_space::RoomSpaceHub>> {
+        self.space_hub
+            .clone()
+            .or_else(|| self.receiver()?.space_hub().ok())
     }
 
     pub fn with_grants(mut self, grants: RoomGrantSource) -> Self {
@@ -682,9 +725,7 @@ impl RoomHome {
         max_uses: u32,
         expires_at_ms: u64,
     ) -> Result<String> {
-        if max_uses == 0 {
-            return Err("Invite must allow at least one use".into());
-        }
+        maka_agent_state::room::invite::validate_invite_max_uses(max_uses)?;
         let rooms = self.rooms();
         let title = rooms.shared_title(room_id).await?;
         let (ticket, uri) = RoomInvite::issue(
@@ -721,14 +762,11 @@ impl RoomHome {
     }
 
     pub fn attach(&self, transport: HostPeerTransport) -> Result<HostPeerTransport> {
-        let home_v2 = self.clone();
-        let home_v1 = self.clone();
-        transport
-            .with_alpn(ROOM_ALPN_V2, move |connection| {
-                home_v2.clone().serve(connection)
-            })?
-            .with_alpn(ROOM_ALPN, move |connection| {
-                home_v1.clone().serve(connection)
+        ROOM_ALPNS
+            .into_iter()
+            .try_fold(transport, |transport, alpn| {
+                let home = self.clone();
+                transport.with_alpn(alpn, move |connection| home.clone().serve(connection))
             })
     }
 
@@ -738,7 +776,7 @@ impl RoomHome {
     ) -> Result<(RoomRoutes, tokio::task::JoinHandle<Result<()>>)> {
         let endpoint = PeerEndpoint::bind_direct(
             self.host.device_identity(),
-            vec![ROOM_ALPN_V2.to_vec(), ROOM_ALPN.to_vec()],
+            ROOM_ALPNS.map(<[u8]>::to_vec).into(),
         )
         .await?;
         let routes = RoomRoutes {
@@ -778,6 +816,9 @@ impl RoomHome {
     }
 
     pub async fn serve(self, connection: RoomConnection) -> Result<()> {
+        if connection.alpn() == ROOM_ALPN_V3 {
+            return self.serve_plugins(connection).await;
+        }
         const MAX_REQUEST_STREAMS: usize = 32;
         const MAX_SUBSCRIPTION_STREAMS: usize = 256;
         let peer = hex::encode(connection.remote_id().as_bytes());
@@ -986,6 +1027,85 @@ impl RoomHome {
                     }
                 }
             }
+            Stream::SetAvatar {
+                membership_id,
+                agent,
+                bytes,
+            } => {
+                const MAX_AVATAR_BYTES: u64 = 5 * 1024 * 1024;
+                let Some(receiver) = self.receiver() else {
+                    return room_send(
+                        io,
+                        &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                    )
+                    .await;
+                };
+                if rooms.membership(peer, &membership_id).await.is_err() {
+                    return room_send(
+                        io,
+                        &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                    )
+                    .await;
+                }
+                let raw = match bytes {
+                    Some(len) if len > 0 && len <= MAX_AVATAR_BYTES => {
+                        let Ok(payload) = io.reader_mut().read_to_end(len as usize + 1).await
+                        else {
+                            return room_send(
+                                io,
+                                &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                            )
+                            .await;
+                        };
+                        if payload.len() as u64 != len {
+                            return room_send(
+                                io,
+                                &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                            )
+                            .await;
+                        }
+                        Some(payload)
+                    }
+                    Some(_) => {
+                        return room_send(
+                            io,
+                            &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                        )
+                        .await;
+                    }
+                    None => {
+                        let Ok(extra) = io.reader_mut().read_to_end(1).await else {
+                            return room_send(
+                                io,
+                                &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                            )
+                            .await;
+                        };
+                        if !extra.is_empty() {
+                            return room_send(
+                                io,
+                                &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                            )
+                            .await;
+                        }
+                        None
+                    }
+                };
+                match receiver
+                    .set_guest_avatar(peer, &membership_id, agent, raw)
+                    .await
+                {
+                    Ok(avatar_id) => reply(io, Ok(avatar_id)).await,
+                    Err(error) => {
+                        log::debug!("Room set_avatar rejected: {error}");
+                        room_send(
+                            io,
+                            &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                        )
+                        .await
+                    }
+                }
+            }
             Stream::Leave { membership_id } => {
                 reply(
                     io,
@@ -993,9 +1113,33 @@ impl RoomHome {
                 )
                 .await
             }
+            Stream::Core {
+                membership_id,
+                request,
+            } => {
+                let mut core = rooms.guest_core(peer, &membership_id, request).await;
+                if let Ok(core) = &mut core {
+                    for space in &mut core.layout.spaces {
+                        space.config = serde_json::json!({});
+                    }
+                }
+                reply(io, core).await
+            }
+            Stream::Request {
+                membership_id,
+                request: RoomRequest::State,
+                binding_only: true,
+            } => {
+                let result = rooms
+                    .self_agent(peer, &membership_id)
+                    .await
+                    .map(|self_agent| BindingReply { self_agent });
+                reply(io, result).await
+            }
             Stream::Request {
                 membership_id,
                 request,
+                binding_only: _,
             } => {
                 let request = match (request, self.receiver()) {
                     (
@@ -1231,6 +1375,16 @@ impl RoomHome {
                         .await
                     {
                         Ok(next) if last_routes.as_ref() != Some(&next) => {
+                            if skip_loopback_route_broadcast(
+                                &self.grants,
+                                seen_version,
+                                stream_id,
+                                peer,
+                                last_routes.as_ref(),
+                                &next,
+                            ) {
+                                continue;
+                            }
                             let wire = RoomMemberEvent::Routes(next.clone());
                             if self
                                 .send_event_and_wait_ack(&member, &mut changes, io, &wire)
@@ -1346,8 +1500,21 @@ impl RoomClient {
         })
         .await
     }
+    async fn self_agent(&self, id: &str) -> Result<Option<SelfAgentBinding>> {
+        // Older v1/v2 peers ignore bindingOnly and include self_agent in their full reply.
+        let reply: BindingReply = self
+            .call(Stream::Request {
+                membership_id: id.into(),
+                binding_only: true,
+                request: RoomRequest::State,
+            })
+            .await?;
+        Ok(reply.self_agent)
+    }
+
     pub async fn request(&self, id: &str, request: RoomRequest) -> Result<RoomProjection> {
         self.call(Stream::Request {
+            binding_only: false,
             membership_id: id.into(),
             request,
         })
@@ -1370,6 +1537,7 @@ impl RoomClient {
     ) -> Result<(String, Vec<u8>)> {
         let mut io = self
             .open(Stream::Request {
+                binding_only: false,
                 membership_id: id.into(),
                 request: RoomRequest::Attachment {
                     message_id: message_id.into(),
@@ -1395,6 +1563,26 @@ impl RoomClient {
         io.write_all(&bytes).await?;
         io.shutdown().await?;
         Ok(room_recv::<_, std::result::Result<String, Denied>>(&mut io).await??)
+    }
+    pub async fn set_avatar(
+        &self,
+        id: &str,
+        agent: bool,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<Option<String>> {
+        let len = bytes.as_ref().map(|b| b.len() as u64);
+        let mut io = self
+            .open(Stream::SetAvatar {
+                membership_id: id.into(),
+                agent,
+                bytes: len,
+            })
+            .await?;
+        if let Some(payload) = bytes {
+            io.write_all(&payload).await?;
+        }
+        io.shutdown().await?;
+        Ok(room_recv::<_, std::result::Result<Option<String>, Denied>>(&mut io).await??)
     }
     pub async fn leave(&self, id: &str) -> Result<()> {
         self.call(Stream::Leave {
@@ -1445,11 +1633,32 @@ impl<R: tokio::io::AsyncRead + Unpin> View<R> {
     }
 }
 
-pub struct Events {
-    pub(super) io: PeerStream,
+fn skip_loopback_route_broadcast(
+    grants: &RoomGrantSource,
+    seen_version: u64,
+    stream_id: u64,
+    peer: &str,
+    last_routes: Option<&RoomRoutes>,
+    next: &RoomRoutes,
+) -> bool {
+    if last_routes.is_some_and(|prev| prev.would_downgrade_to_loopback(next)) {
+        log::warn!("skipping loopback-only room route update for remote peer {peer}");
+        grants.record_routes_delivered(seen_version, stream_id);
+        return true;
+    }
+    false
+}
+
+pub struct Events<IO = PeerStream> {
+    pub(super) io: IO,
     v2: bool,
 }
-impl Events {
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Events<IO> {
+    #[cfg(test)]
+    pub(super) fn from_io(io: IO, v2: bool) -> Self {
+        Self { io, v2 }
+    }
+
     pub async fn next(&mut self) -> Result<RoomMemberEvent> {
         if self.v2 {
             room_recv(&mut self.io).await
@@ -1461,5 +1670,74 @@ impl Events {
     }
     pub async fn ack(&mut self) -> Result<()> {
         room_send(&mut self.io, &()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routes_for(url: &str) -> RoomRoutes {
+        RoomRoutes::from_endpoints(
+            vec![RelayEndpoint {
+                url: url.to_owned(),
+                quic_port: None,
+                cert_sha256: None,
+            }],
+            vec![],
+        )
+    }
+
+    #[tokio::test]
+    async fn skipping_loopback_route_broadcast_unblocks_pre_stop_announcement() {
+        let grants = RoomGrantSource::default();
+        let guard = grants.enter_v2_stream();
+        let stream_id = guard.stream_id;
+        let mut rx = grants.subscribe();
+
+        let grants_announce = grants.clone();
+        let loopback_ep = RelayEndpoint {
+            url: "http://127.0.0.1:3340/".to_owned(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let announce = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            grants_announce
+                .announce_relays_before_stop(Some(&[]), None, vec![loopback_ep])
+                .await;
+            started.elapsed()
+        });
+
+        rx.changed().await.unwrap();
+        let seen_version = *rx.borrow_and_update();
+        let prev = routes_for("https://relay.example.com/");
+        let next = routes_for("http://127.0.0.1:3340/");
+
+        assert!(skip_loopback_route_broadcast(
+            &grants,
+            seen_version,
+            stream_id,
+            "peer-remote",
+            Some(&prev),
+            &next,
+        ));
+        let elapsed = announce.await.unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "announce_relays_before_stop should complete immediately when loopback broadcast is skipped, took {elapsed:?}"
+        );
+
+        // Local loopback-to-loopback transitions remain allowed.
+        let loopback_alt = routes_for("https://127.0.0.1:4443/");
+        assert!(!skip_loopback_route_broadcast(
+            &grants,
+            seen_version,
+            stream_id,
+            "peer-local",
+            Some(&next),
+            &loopback_alt,
+        ));
+        drop(guard);
     }
 }

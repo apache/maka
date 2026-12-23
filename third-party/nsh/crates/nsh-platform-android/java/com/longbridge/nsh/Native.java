@@ -121,6 +121,9 @@ final class Native {
     static final int SHARE_TEXT = 108;
     static final int AUX_CLICK = 109;
     static final int MEDIA_SESSION = 110;
+    static final int BINARY = 111;
+    static final int POINTER_LOCK_CHANGE = 112;
+    static final int POINTER_DELTA = 113;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -366,6 +369,17 @@ final class Native {
             String languages, String regional, String shortDate, int[] accent);
 
     static native void event(long handle, int id, int kind, String text, int count, float x, float y);
+
+    static native void pluginStart(long parentHandle, int id, long childHandle, String source, String contentHash,
+            int heapMb, int stackKb, int cpuBudgetMs, float widthDp, float heightDp);
+
+    static native void pluginStop(long parentHandle, int id, long childHandle);
+
+    static native void pluginResize(long parentHandle, long childHandle, float widthDp, float heightDp);
+
+    static native void pluginSendMessage(long childHandle, String json);
+
+    static native void pluginSendBinary(long childHandle, byte[] data);
 
     /**
      * A hardware key went down: whether the app's shortcuts ({@code nsh/keymap}) or a mounted
