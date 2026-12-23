@@ -112,7 +112,7 @@ fn compile_shortcuts(output: &std::path::Path, source: &std::path::Path) {
         .arg(source)
         .arg("-o")
         .arg(&object)
-        .arg("-const-gather-protocols-list")
+        .args(["-Xfrontend", "-const-gather-protocols-file", "-Xfrontend"])
         .arg(protocols)
         .arg("-emit-const-values-path")
         .arg(&values)
