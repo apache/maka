@@ -11,10 +11,10 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@base-ui/react": "^1.0.0",
+    "@base-ui/react": "^1.10.0",
     "@noble/ed25519": "^2.3.0",
     "@noble/hashes": "^1.8.0",
-    "highlight.js": "^11.11.1",
+    "highlight.js": "^11.13.0",
     "lucide-react": "^0.511.0",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
@@ -25,10 +25,10 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "@types/qrcode": "^1.5.5",
-    "@types/react": "^19.1.6",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
-    "vite": "^8.4.1"
+    "vite": "^8.4.4"
   }
 }
