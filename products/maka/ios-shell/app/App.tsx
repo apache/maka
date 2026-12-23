@@ -765,6 +765,7 @@ function MainTabShell() {
           onBack={() => chatsNav.pop()}
           active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+          onBotRestarted={(item) => chatsNav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent')
