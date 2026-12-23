@@ -180,6 +180,7 @@ export function ProjectFilesScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={workspaceName ?? tr('Workspace')}
+      headerBackTitle={tr('Changes')}
       hidesBottomBarWhenPushed
       headerTransparent
       headerBackgroundOnScroll

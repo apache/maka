@@ -839,6 +839,16 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal(false);
+  const resolvedTitle = () => {
+    const title = session().title;
+    return isBot() && !title ? 'Baka' : title;
+  };
+  const backTitle = () => {
+    if (pending) return tr('Side Question');
+    const title = resolvedTitle();
+    if (!side()) return title;
+    return title ? tr('Side Question · {title}', { title }) : tr('Side Question');
+  };
   const sessionTitle = () => {
     if (pending) {
       const source = pending.request.source;
@@ -847,11 +857,7 @@ export function ChatScreen(
         ? tr('Side Question · {title}', { title: source.preview })
         : tr('Side Question');
     }
-    const rawTitle = session().title;
-    const resolvedTitle = isBot() && !rawTitle ? 'Baka' : rawTitle;
-    return side() && !showContext()
-      ? tr('Side Question · {title}', { title: resolvedTitle })
-      : resolvedTitle;
+    return side() && showContext() ? resolvedTitle() : backTitle();
   };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBot = computed(
@@ -2946,6 +2952,7 @@ export function ChatScreen(
     <NavPage
       style={{ flex: 1 }}
       title={headerTitle()}
+      headerBackTitle={backTitle()}
       headerTitle={
         !dropHint() && fitsTitleStatus() && titleStatus() ? (
           <View
