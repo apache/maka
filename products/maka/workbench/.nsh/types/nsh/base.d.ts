@@ -3774,6 +3774,8 @@ export interface CommandProps extends Omit<ComponentHostProps, "ref" | "accessib
 export declare const Command: ((props: CommandProps) => JSX.Element);
 
 export interface ContextMenuProps extends ComponentHostProps {
+  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. Supply one Open item; both it and the preview press the original link. */
+  openTextLink?: boolean;
   /** Open (controlled): the app owns the value and changes it in `onOpenChange`. Without it the menu keeps its own state. Set true by the app itself (a key of its own, a list with the focus asking for its row's menu), it opens as from the keyboard: below the trigger with the keyboard focus on its first enabled item. */
   open?: boolean | null;
   /** No menu: the secondary button and held fingers do nothing. */
