@@ -91,6 +91,7 @@ import {
 import { errorText, renderText } from './text';
 import { WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
+import { workingFileEntries } from './workingChanges';
 import {
   Button,
   bodyTextStyle,
@@ -494,13 +495,10 @@ export function ChangesStudio(props: {
     const tab = sourceTab();
     const wt = activeWorktree() ?? undefined;
     if (tab === 'working') {
-      const entries = scopedData(workingStatus())?.entries ?? [];
-      const seen = new Set<string>();
+      const entries = workingFileEntries(scopedData(workingStatus())?.entries ?? []);
       const out: FileRowItem[] = [];
       for (const entry of entries) {
         const pathStr = host.pathLabel(entry.path);
-        if (seen.has(entry.path.bytesBase64)) continue;
-        seen.add(entry.path.bytesBase64);
         const sec = secMap.get(pathStr);
         const target: CurrentDiffTarget = {
           sessionId: sid,
