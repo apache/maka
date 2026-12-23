@@ -21,34 +21,20 @@ import { View, token } from 'nsh';
 import { differentiateWithoutColor, increaseContrast } from '../theme/tokens';
 import { Icon } from './Icon';
 
-const glyph = { online: 'check', working: 'play', waiting: 'clock', error: 'warning' } as const;
+import { status, type StatusKind } from './status';
 
-export type StatusKind = 'online' | 'working' | 'waiting' | 'offline' | 'error';
+export type { StatusKind } from './status';
 
 export function StatusDot(props: { kind: StatusKind; size?: number }) {
   const size = () => props.size ?? 8;
   const symbols = () => increaseContrast() || differentiateWithoutColor();
-  const color = () => {
-    if (symbols()) return token('foreground');
-    switch (props.kind) {
-      case 'online':
-        return token('success');
-      case 'working':
-        return token('primary');
-      case 'waiting':
-        return token('warning');
-      case 'error':
-        return token('destructive');
-      case 'offline':
-        return token('offline');
-    }
-  };
+  const color = () => token(status[props.kind].color);
   const hollow = () => props.kind === 'offline';
   const radius = () =>
     props.kind === 'error' ? Math.max(1.5, Math.round(size() * 0.25)) : size() / 2;
   return (
     <If
-      when={symbols() && props.kind !== 'offline' ? glyph[props.kind] : undefined}
+      when={symbols() ? status[props.kind].glyph : undefined}
       else={
         <View
           accessibilityElementsHidden
@@ -63,7 +49,7 @@ export function StatusDot(props: { kind: StatusKind; size?: number }) {
         />
       }
     >
-      {(name) => <Icon name={name()} size={14} color={color()} strokeWidth={2.5} />}
+      {(name) => <Icon name={name()} size={size()} color={color()} strokeWidth={2.5} />}
     </If>
   );
 }

@@ -19,7 +19,7 @@
 
 import { fontScale, reduceMotion, safeAreaInsets, Scroll, Text, token, View } from 'nsh';
 import { Dialog } from 'nsh/base';
-import type { TabAccessoryPlacement } from 'nsh/mobile';
+import { hasLiquidGlass, type TabAccessoryPlacement } from 'nsh/mobile';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import { runningChats, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -92,7 +92,7 @@ export function RunningChatsAccessory(props: {
       sharedElement="running-chats-pill"
       testID="running-chats"
       style={{
-        ...(useLiquidGlass() ? {} : glassSurfaceStyle(spacing.panelRadius)),
+        ...(hasLiquidGlass ? {} : glassSurfaceStyle(spacing.panelRadius)),
         width: '100%',
         height: '100%',
         flexDirection: 'row',
