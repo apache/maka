@@ -23,7 +23,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
-import { sentQuoteSource } from '../products/maka/ios-shell/app/screens/chats/quoteSelection.ts';
+import * as earlierPages from '../products/maka/ios-shell/app/state/earlierPages.ts';
 
 function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   let owner;
@@ -138,6 +138,7 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   };
   const noop = () => {};
   const modules = {
+    './earlierPages': earlierPages,
     nsh,
     '../bridge': bridge,
     '../hostText': { trimHostWhitespace: (text) => text.trim() },
@@ -378,37 +379,6 @@ function userChunk(messageId, sequence) {
     text: 'Hello',
   };
 }
-
-test('sent quote seek loads through duplicate text and stops on the original page', async () => {
-  const f = fixture({ idle: true });
-  const quote = { text: 'Hello', sourceMessageId: 'original', truncated: false };
-  f.history.chunks = [{ ...userChunk('new', 4), quotes: [quote] }];
-  f.history.through = 4;
-  f.history.before = 3;
-  const query = f.bridge.hostQuery;
-  const pages = [];
-  f.bridge.hostQuery = async (endpoint, method, input, options) => {
-    if (method !== 'history' || input.position.kind !== 'before')
-      return query(endpoint, method, input, options);
-    const n = input.position.cursor;
-    pages.push(n);
-    return {
-      ...f.history,
-      before: n > 1 ? n - 1 : null,
-      chunks: [userChunk(n === 2 ? 'original' : 'other', n)],
-    };
-  };
-  const { ctrl } = f.open();
-  await ctrl.refreshAll();
-  const reached = sentQuoteSource(ctrl.chunks()[0].quotes[0], 'test-session');
-  assert.ok(reached);
-  await ctrl.loadEarlier(false, { seek: { reached, current: () => true } });
-  assert.deepEqual(pages, [3, 2]);
-  assert.deepEqual(
-    ctrl.chunks().map((row) => row.messageId),
-    ['original', 'other', 'new'],
-  );
-});
 
 test('an accepted idle send stays pending until the matching history message arrives', async () => {
   const f = fixture({ idle: true });

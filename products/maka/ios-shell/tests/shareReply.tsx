@@ -20,7 +20,7 @@
 import { Buffer } from 'buffer';
 import { mount, signal, Text, View } from 'nsh';
 import type { AgentHistoryChunk } from '../app/bridge';
-import { ReplyActions } from '../app/screens/chats/ChatQuotes';
+import { createReplyActions, ReplyActions } from '../app/screens/chats/ChatQuotes';
 import { createMessageSelection } from '../app/screens/chats/messageSelection';
 import { MessageSelectionBar } from '../app/screens/chats/MessageSelectionBar';
 import { finalReply, projectReply, replyShare } from '../app/screens/chats/replyShare';
@@ -110,6 +110,13 @@ mount(() => {
     expanded: () => false,
     compact: () => true,
   });
+  const actions = createReplyActions(
+    () => ({ bodies }),
+    async () => {
+      throw new Error('Unexpected folded reply');
+    },
+    () => true,
+  );
   const status = signal('ready');
   let closed = 0;
   const didClose = () => status.set(currentToastMessage() ?? 'closed ' + ++closed);
@@ -144,8 +151,10 @@ mount(() => {
         <Text>Batch</Text>
       </Button>
       <ReplyActions
+        details={{ label: 'Details', onSelect: () => status.set('details') }}
         bodies={bodies}
-        limitReached
+        actions={actions}
+        drag={() => {}}
         onQuote={() => false}
         share={{
           ...share,
