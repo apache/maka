@@ -65,6 +65,8 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionSend",
     "SessionRespond",
     "SessionStop",
+    "RoomSpaceObserve",
+    "RoomSpaceAct",
     "SessionManage",
     "Read",
     super::video_view::NAME,
