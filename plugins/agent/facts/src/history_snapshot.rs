@@ -98,6 +98,9 @@ pub struct Manifest {
     /// imported archive's missing live tables. This is not an execution grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
+    /// Accepted discovery order, never tool definitions, bindings or permissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_tools: Vec<String>,
     /// Frozen applied-role snapshot captured from the source session for handoff continuation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_role: Option<serde_json::Value>,
@@ -327,12 +330,26 @@ pub struct ArchiveInventory {
     pub objects: u64,
 }
 impl Manifest {
+    pub fn valid_loaded_tools(names: &[String]) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        names.len() <= 256
+            && names
+                .iter()
+                .all(|name| !name.is_empty() && name.len() <= 256 && seen.insert(name))
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version != SNAPSHOT_VERSION {
             return Err("unsupported Agent history snapshot version");
         }
         if self.continuation.is_some() && !matches!(self.origin, Origin::Canonical { .. }) {
             return Err("continuation requires a canonical source");
+        }
+        if !self.loaded_tools.is_empty()
+            && (self.continuation != Some(Continuation::OrdinaryNativeV1)
+                || !Self::valid_loaded_tools(&self.loaded_tools))
+        {
+            return Err("invalid checkpoint tool discovery state");
         }
         if let Some(reference) = &self.inventory {
             reference.validate()?;
@@ -376,5 +393,40 @@ impl InventoryPage {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_certified_snapshots_carry_bounded_unique_discovery_names() {
+        let legacy = json!({
+            "version":1,"id":SnapshotId::new(),"objects":1,"inventory":null,
+            "origin":{"kind":"canonical","cut":{
+                "owner":{"deployment":Uuid::new_v4(),"namespace":[Uuid::new_v4()]},
+                "session":"source","throughSequence":0,"digest":crate::artifact::content_digest(b"")
+            }},
+            "continuation":{"kind":"unavailable","reason":"loaded_tools"}
+        });
+        let mut manifest: Manifest = serde_json::from_value(legacy.clone()).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(serde_json::to_value(&manifest).unwrap(), legacy);
+        manifest.loaded_tools = vec!["Read".into()];
+        assert!(manifest.validate().is_err());
+
+        manifest.continuation = Some(Continuation::OrdinaryNativeV1);
+        manifest.validate().unwrap();
+        for names in [
+            vec!["Read".into(), "Read".into()],
+            vec![String::new()],
+            vec!["t".repeat(257)],
+            (0..257).map(|n| format!("tool{n}")).collect(),
+        ] {
+            manifest.loaded_tools = names;
+            assert!(manifest.validate().is_err());
+        }
     }
 }

@@ -1163,7 +1163,14 @@ pub(super) async fn observation(
     let mut last_completed_turn_id = None;
     let mut compacting = None;
     let mut tool_seeds = Vec::new();
-    if let Some(latest) = observed.latest {
+    if let Some(latest) = &observed.latest
+        && let Some(terminal) = &latest.model_terminal
+    {
+        latest_run_id = Some(latest.source.run);
+        if *terminal == Terminal::Completed {
+            last_completed_turn_id = Some(latest.source.spec.turn_id.clone());
+        }
+    } else if let Some(latest) = observed.latest {
         let pending_interactions = latest.pending_interactions;
         let latest = latest.source;
         let view = history
@@ -3270,6 +3277,27 @@ mod readable_context_tail_tests {
         let index = (facts.len() - 2) as u64;
         let head = fx.append(&claim, head, facts, vec![descriptor]).await;
         (claim, head, task, index)
+    }
+
+    #[tokio::test]
+    async fn executor_history_uses_inclusive_input_for_cache_ratio() {
+        let mut fx = Fixture::open().await;
+        append_executor_outputs(
+            &mut fx,
+            "cache ratio",
+            [json!({"type": "turn_usage", "usage": {"tokens": {
+                "input_tokens": 80, "cache_read_tokens": 50, "cache_write_tokens": 20
+            }}})],
+        )
+        .await;
+        let (_, rows) = history_page(&fx.history, P::Start, V::Chat).await;
+        let timing = rows.iter().find_map(|row| row.timing.as_ref()).unwrap();
+        let cache = timing.prompt_cache.as_ref().unwrap();
+        assert_eq!((cache.read_tokens, cache.input_tokens), (50, 80));
+        assert_eq!(
+            timing.executor_usage.as_ref().unwrap().tokens.input_tokens,
+            Some(80)
+        );
     }
 
     #[tokio::test]

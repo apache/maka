@@ -22,7 +22,7 @@ use std::{path::Path, time::Duration};
 use nsh_core::{
     Size,
     element::Instance,
-    platform::{Environment, Idiom, Os},
+    platform::{ColorScheme, Environment, Idiom, Os},
     prelude::px,
 };
 
@@ -80,6 +80,7 @@ fn start_fixture() -> nsh_testing::Headless {
         environment: Environment {
             os: Os::MacOs,
             idiom: Idiom::Desktop,
+            color_scheme: ColorScheme::Dark,
             ..Environment::default()
         },
         ui_sets: sets,
@@ -98,21 +99,53 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
     app.wait_for("text:Bob Studio").unwrap();
     app.wait_for("text:Revoked").unwrap();
     app.wait_for("text:Teammate invite").unwrap();
+    app.wait_for("text:0 / 10M tokens").unwrap();
+    app.wait_for("text:12.4M / 500M tokens").unwrap();
+    app.wait_for("text:840 tokens").unwrap();
 
     // Update link appears only for routeExpired (Alice Mac), never for terminal revoked (Bob Studio).
     assert_eq!(app.screen().count("role:button[Update link]").unwrap(), 1);
     assert!(app.shows("Shared · All models"));
     assert!(!app.shows("Shared from Alice Mac"));
 
+    // Opening Update share link renders the themed URI input against dark C.background.
+    app.press("role:button[Update link]").unwrap();
+    app.wait_for("text:Update share link").unwrap();
+    let uri_style = app
+        .screen()
+        .view_style("label:Share link")
+        .unwrap()
+        .expect("connect URI input style");
+    assert_eq!(uri_style.background_color, Some(0x1114_18ff));
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone("text:Update share link", Duration::from_secs(3))
+        .unwrap();
+
     // Click Share on the local OpenAI connection card -> opens Share modal preselecting it.
     app.press("role:button[Share OpenAI Primary]").unwrap();
     app.wait_for("text:Share models").unwrap();
+    app.wait_for("role:button[Never expires]").unwrap();
+    assert_eq!(app.screen().count("role:button[Never]").unwrap(), 0);
+    let note_style = app
+        .screen()
+        .view_style("label:Note (optional)")
+        .unwrap()
+        .expect("note input style");
+    assert_eq!(note_style.background_color, Some(0x1114_18ff));
 
     // Choose models expands GPT-5; Hide models collapses it cleanly.
     app.press("role:button[Choose models]").unwrap();
     app.wait_for("text:GPT-5").unwrap();
     app.press("role:button[Hide models]").unwrap();
     app.wait_for_gone("text:GPT-5", Duration::from_secs(3))
+        .unwrap();
+
+    app.press("role:button[Custom]").unwrap();
+    app.type_text("label:Custom token limit", "0").unwrap();
+    app.wait_for("text:Enter a positive token count, e.g. 50M.")
+        .unwrap();
+    app.press("role:button[500M]").unwrap();
+    app.wait_for_gone("text:Custom token limit", Duration::from_secs(3))
         .unwrap();
 
     // Selecting All external agents surfaces the explicit security warning callout.
@@ -126,6 +159,12 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
     app.press("role:button[Create share link]").unwrap();
     app.wait_for("text:Share link ready").unwrap();
     app.wait_for("role:button[Copy link]").unwrap();
+    let readonly_link_style = app
+        .screen()
+        .view_style("label:Share link")
+        .unwrap()
+        .expect("readonly share link input style");
+    assert_eq!(readonly_link_style.background_color, None);
 
     // Deactivating clears the sensitive one-time link dialog immediately.
     app.press_keys(&["F8"]).unwrap();

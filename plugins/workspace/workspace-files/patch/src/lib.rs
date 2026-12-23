@@ -99,13 +99,23 @@ pub fn parse_patch(patch: &str) -> Result<Vec<PatchOperation>, PatchError> {
 
 /// Apply fuzzy chunks to a snapshot, preserving original context and mixed
 /// line endings. Insertions use the first source line ending (LF if absent).
-/// Like upstream, updates give an unterminated final line a line ending.
+/// A leading UTF-8 BOM is preserved outside the lines unless the patch
+/// explicitly matches it. Updates give an unterminated final line a line ending.
 /// Matching retains upstream's multiple search passes and nonlinear worst case.
 pub fn apply_update(source: &str, chunks: &[UpdateChunk]) -> Result<String, PatchError> {
     if chunks.is_empty() {
         return Err(PatchError::InvalidPatchError("empty update".into()));
     }
-    let mut source_file = text_file::SourceFile::parse(source);
+    let matches_bom = chunks
+        .iter()
+        .find_map(|chunk| {
+            chunk
+                .change_context
+                .as_ref()
+                .or_else(|| chunk.old_lines.first())
+        })
+        .is_some_and(|line| line.trim_start().starts_with(text_file::BOM));
+    let mut source_file = text_file::SourceFile::parse(source, matches_bom);
     let lines = source_file.line_texts();
     let replacements = update::compute_replacements(&lines, "snapshot", chunks)?;
     let mut previous_end = 0usize;

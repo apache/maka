@@ -113,33 +113,78 @@ pub(crate) fn document_name(mime: &str, name: &str) -> Option<String> {
     Some(format!("{stem}.{suffix}"))
 }
 
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) enum PreviewItem {
+    Document(String),
+    Markup(&'static str),
+}
+
+pub(crate) struct PreviewResult(Option<nsh_core::picker::PickedFile>);
+
+impl Ret for PreviewResult {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "File | null".into()
+    }
+
+    fn into_js(self, host: &dyn JsHost) -> Result<JsOwned<'_>, PropError> {
+        let value = match self.0 {
+            Some(file) => host.new_file(&file.data, &file.mime, &file.name, None)?,
+            None => host.null(),
+        };
+        Ok(JsOwned::new(host, value))
+    }
+}
+
 #[cfg(target_os = "ios")]
 pub(crate) async fn preview_document(
     blob: ImageData,
-    name: String,
+    item: PreviewItem,
     cancel: CancellationToken,
-) -> Result<(), JsError> {
+) -> Result<PreviewResult, JsError> {
     if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
         return Err(error("Invalid document size"));
     }
     if cancel.is_cancelled() {
-        return Ok(());
+        return Ok(PreviewResult(None));
     }
+    let (name, editable) = match item {
+        PreviewItem::Document(name) => (name, false),
+        PreviewItem::Markup(name) => (name.into(), true),
+    };
     let file = StagedFile::write(name, blob).await?;
-    let result = ios::quick_look::show(&file.path, cancel).await;
-    blocking(move || file._directory.close())
-        .await
-        .map_err(error)?
-        .map_err(error)?;
-    result
+    let result = ios::quick_look::show(&file.path, editable, cancel.clone()).await;
+    blocking(move || {
+        use std::io::Read;
+
+        file._directory.close().map_err(error)?;
+        let Some(copy) = result? else {
+            return Ok(PreviewResult(None));
+        };
+        if cancel.is_cancelled() {
+            return Ok(PreviewResult(None));
+        }
+        let mut bytes = Vec::new();
+        copy.take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        check_size(bytes.len() as u64)?;
+        let image = nsh_platform_ios::prepare_image(bytes, "Markup", &Default::default())
+            .filter(|image| image.size.width.0 > 0 && image.size.height.0 > 0)
+            .ok_or_else(|| error("Invalid Markup image"))?;
+        check_size(image.data.bytes().len() as u64)?;
+        Ok(PreviewResult(Some(image)))
+    })
+    .await
+    .map_err(error)?
 }
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) async fn preview_document(
     _: ImageData,
-    _: String,
+    _: PreviewItem,
     _: CancellationToken,
-) -> Result<(), JsError> {
+) -> Result<PreviewResult, JsError> {
     Err(error("Quick Look requires iOS"))
 }
 

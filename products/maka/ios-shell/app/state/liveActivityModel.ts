@@ -1,0 +1,158 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { HostStateSnapshot, LiveActivityInput } from '../bridge';
+import { catalogInput, type CatalogWindow } from './sessionCatalogCore.ts';
+
+type Snapshot = { running: number; waiting: number; observedAt: number };
+export type ActivityHost = {
+  rootId: string;
+  generation: number;
+  sequence: number;
+  retryDelay: number;
+  snapshot?: Snapshot;
+};
+type Connected = { rootId: string; generation: number };
+type Saved = { rootId: string; mirrored?: boolean; ephemeral?: boolean };
+type Directory = NonNullable<HostStateSnapshot['server']>['sync'] | undefined;
+type Environment = {
+  saved: readonly Saved[];
+  connected: readonly Connected[];
+  directory: Directory;
+  revoked: boolean;
+};
+type Request = { host: ActivityHost; sequence: number };
+
+export function liveActivityModel() {
+  const hosts = new Map<string, ActivityHost>();
+  const waitingRoots = new Set<string>();
+  let saved: Map<string, boolean> | undefined;
+  let lastPublished: string | undefined;
+
+  function current({ host, sequence }: Request) {
+    return hosts.get(host.rootId) === host && host.sequence === sequence;
+  }
+
+  return {
+    current,
+    reconcile(environment: Environment | undefined) {
+      if (!environment) return;
+      const { connected, directory, revoked } = environment;
+      const authoritative = directory == null || directory === 'ready';
+      const nextSaved = new Map(
+        environment.saved.map((host) => [host.rootId, !!(host.mirrored || host.ephemeral)]),
+      );
+      const removed =
+        !!saved &&
+        [...saved].some(
+          ([rootId, mirrored]) => !nextSaved.has(rootId) && (!mirrored || authoritative),
+        );
+      if (saved && !authoritative) {
+        for (const [rootId, mirrored] of saved) {
+          if (mirrored && !nextSaved.has(rootId)) nextSaved.set(rootId, mirrored);
+        }
+      }
+      saved = nextSaved;
+      for (const rootId of waitingRoots) {
+        if (revoked || !saved.has(rootId)) waitingRoots.delete(rootId);
+      }
+      const clear = removed || revoked || (environment.saved.length === 0 && authoritative);
+      if (clear) lastPublished = undefined;
+      const generations = new Map(connected.map(({ rootId, generation }) => [rootId, generation]));
+      const stop: ActivityHost[] = [];
+      for (const [rootId, host] of hosts) {
+        if (generations.get(rootId) === host.generation && !removed && !revoked) continue;
+        hosts.delete(rootId);
+        stop.push(host);
+      }
+      const start: { host: ActivityHost; input: ReturnType<typeof catalogInput> }[] = [];
+      if (!revoked)
+        for (const { rootId, generation } of connected) {
+          if (hosts.has(rootId)) continue;
+          const host: ActivityHost = { rootId, generation, sequence: 0, retryDelay: 1000 };
+          hosts.set(rootId, host);
+          start.push({ host, input: catalogInput('active') });
+        }
+      return { clear, stop, start, revoked };
+    },
+    receive(host: ActivityHost): Request | undefined {
+      if (hosts.get(host.rootId) !== host) return;
+      return { host, sequence: ++host.sequence };
+    },
+    fail(host: ActivityHost, source: 'watch' | 'catalog') {
+      if (hosts.get(host.rootId) !== host) return;
+      const delay = host.retryDelay;
+      host.retryDelay = Math.min(60_000, delay * 2);
+      host.sequence++;
+      host.snapshot = undefined;
+      return { action: source === 'watch' ? 'retry' : 'read', delay } as const;
+    },
+    complete(request: Request, catalog: CatalogWindow | undefined, observedAt: number) {
+      if (!catalog || !current(request) || catalog.after !== null) return false;
+      const { host } = request;
+      let running = 0;
+      let waiting = 0;
+      for (const session of catalog.sessions) {
+        if (session.incognito || session.archived) continue;
+        if (session.activity === 'waiting') waiting++;
+        else if (session.activity === 'working') running++;
+      }
+      host.retryDelay = 1000;
+      host.snapshot = { running, waiting, observedAt };
+      if (waiting) waitingRoots.add(host.rootId);
+      else waitingRoots.delete(host.rootId);
+      return true;
+    },
+    publish(
+      connected: readonly Connected[],
+      directory: Directory,
+      now: number,
+    ): LiveActivityInput | undefined {
+      if (!connected.length) return;
+      const missing = new Set(saved?.keys());
+      let running = 0;
+      let waiting = 0;
+      let oldestActive = Infinity;
+      let latest = -Infinity;
+      let partial = directory != null && directory !== 'ready';
+      for (const { rootId, generation } of connected) {
+        const entry = hosts.get(rootId);
+        const snapshot = entry?.generation === generation ? entry.snapshot : undefined;
+        if (!snapshot || now - snapshot.observedAt >= 300) {
+          partial = true;
+          continue;
+        }
+        missing.delete(rootId);
+        running += snapshot.running;
+        waiting += snapshot.waiting;
+        latest = Math.max(latest, snapshot.observedAt);
+        if (snapshot.running || snapshot.waiting)
+          oldestActive = Math.min(oldestActive, snapshot.observedAt);
+      }
+      if (!Number.isFinite(latest)) return;
+      partial ||= missing.size > 0;
+      const offlineWaiting = [...missing].some((rootId) => waitingRoots.has(rootId));
+      const observedAt = running || waiting ? oldestActive : latest;
+      const key = `${running}:${waiting}:${observedAt}:${partial}:${offlineWaiting}`;
+      if (lastPublished === key) return;
+      lastPublished = key;
+      return { kind: 'update', running, waiting, observedAt, partial, offlineWaiting };
+    },
+  };
+}

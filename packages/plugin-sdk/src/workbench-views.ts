@@ -116,6 +116,7 @@ export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
   revealConversation?(): void;
+  searchConversations?(): void;
   leave(current?: () => boolean): Promise<boolean>;
   activeBotSessionId?(): string | null;
   /** Finds or creates the Baka conversation and returns its id. */

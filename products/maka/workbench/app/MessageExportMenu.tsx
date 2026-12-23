@@ -54,8 +54,8 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
-  interactiveTransition,
   isDark,
   menuRowHoverStyle,
   menuRowStyle,
@@ -543,6 +543,7 @@ export function MessageExportButton(props: {
     <Menu
       offset={4}
       margin={8}
+      {...dropdownMotionProps()}
       popupStyle={floatingStyle()}
       trigger={
         <Button
@@ -551,7 +552,6 @@ export function MessageExportButton(props: {
           disabled={props.disabled || props.exporter.busy()}
           style={{
             ...controlStyle(),
-            ...interactiveTransition(),
             width: props.compact ? 24 : 32,
             minHeight: props.compact ? 24 : 32,
             paddingVertical: props.compact ? 4 : 8,

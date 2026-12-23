@@ -15,7 +15,7 @@ use std::cell::Cell;
 
 use nsh_core::{
     BackdropMaterial, BorderStyle, BoxShadow, ClipInset, Color, CornerRadii, Filter, GlassEffect,
-    Gradient, GradientKind, GradientSize, ViewStyle,
+    Gradient, GradientKind, GradientSize, TransitionProps, ViewStyle,
     geometry::{Points, px},
 };
 use objc2::{
@@ -522,6 +522,50 @@ pub(crate) fn filter_opacity(style: &ViewStyle) -> f32 {
 }
 
 impl Visual {
+    pub(crate) fn transition_keys(
+        &self,
+        visit: &mut impl FnMut(u8, &CALayer, &[&'static NSString]),
+    ) {
+        use TransitionProps as P;
+        let shadow_keys = [
+            ns_string!("shadowPath"),
+            ns_string!("shadowColor"),
+            ns_string!("shadowOpacity"),
+            ns_string!("shadowOffset"),
+            ns_string!("shadowRadius"),
+        ];
+        for shadow in &self.shadows {
+            visit(P::SHADOW, shadow, &shadow_keys);
+            if let Some(mask) = shadow.mask() {
+                visit(P::SHADOW, &mask, &[ns_string!("path")]);
+            }
+        }
+        if let Some((_, shadows)) = &self.insets {
+            for shadow in shadows {
+                visit(P::SHADOW, shadow, &shadow_keys);
+            }
+        }
+        let gradient_keys = [
+            ns_string!("colors"),
+            ns_string!("locations"),
+            ns_string!("startPoint"),
+            ns_string!("endPoint"),
+        ];
+        for gradient in &self.gradients {
+            visit(P::COLORS, gradient, &gradient_keys);
+            visit(P::SHAPE, gradient, &[ns_string!("cornerRadius")]);
+        }
+        if let Some(mask) = &self.mask_image {
+            visit(P::MASK, mask, &gradient_keys);
+        }
+        if let Some(clip) = &self.clip {
+            visit(P::CLIP_PATH, clip, &[ns_string!("path")]);
+        }
+        if let Some(veil) = &self.veil {
+            visit(P::FILTER, veil, &[ns_string!("opacity")]);
+        }
+    }
+
     /// The backdrop blur's view: a subview of the view itself, below its
     /// background, which stays there when the children move into a view of
     /// their own.
@@ -569,7 +613,9 @@ impl Visual {
             effects.map_or(&[][..], |e| &e.background_images[..])
         };
         self.set_gradients(&paint, gradients, local, radii);
-        self.set_outline(&layer, style, local, radii);
+        if self.outline.is_some() || style.outline.is_visible() {
+            crate::decor::quiet(|| self.set_outline(&layer, style, local, radii));
+        }
         let brightness = effects.map_or(1.0, |e| {
             e.filters
                 .iter()
@@ -649,9 +695,7 @@ impl Visual {
             let spread = s.spread.0 as CGFloat;
             let shape = grow(local, spread);
             l.setFrame(local);
-            crate::interaction::animate_geometry(l, ns_string!("shadowPath"), || {
-                l.setShadowPath(Some(&rounded(shape, grown(radii, s.spread))));
-            });
+            l.setShadowPath(Some(&rounded(shape, grown(radii, s.spread))));
             l.setShadowColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
             l.setShadowOpacity((s.color.0 & 0xff) as f32 / 255.0);
             l.setShadowOffset(CGSize::new(
@@ -675,9 +719,7 @@ impl Visual {
                 CGMutablePath::add_path(Some(&path), std::ptr::null(), Some(&box_path));
             }
             mask.setFrame(local);
-            crate::interaction::animate_geometry(&mask, ns_string!("path"), || {
-                mask.setPath(Some(&path));
-            });
+            mask.setPath(Some(&path));
         }
     }
 
@@ -908,21 +950,13 @@ impl Visual {
         };
         let shape = match clip {
             Some(clip) => {
-                let shown = self.clip.is_some();
                 let s = self
                     .clip
                     .get_or_insert_with(|| new_mask(CAShapeLayer::new(), scroll))
                     .clone();
                 crate::decor::quiet_frame(&s, if scroll { layer.bounds() } else { local });
                 let path = clip_outline(clip, local.size);
-                if shown && crate::interaction::transitions(nsh_core::TransitionProps::CLIP_PATH) {
-                    crate::interaction::animate_geometry(&s, ns_string!("path"), || {
-                        s.setPath(Some(&path));
-                    });
-                } else {
-                    s.removeAnimationForKey(ns_string!("path"));
-                    s.setPath(Some(&path));
-                }
+                s.setPath(Some(&path));
                 Some(s)
             }
             None => self.clip.take().and(None),

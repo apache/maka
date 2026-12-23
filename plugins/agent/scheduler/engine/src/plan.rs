@@ -319,13 +319,13 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
             Err(error) => {
                 self.task.last_error = Some(error);
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-                let reported = self.consecutive_errors > 1
-                    && self
-                        .task
-                        .runs
-                        .first()
-                        .is_some_and(|run| run.id.starts_with(SCRIPT_ERROR_PREFIX));
-                if !reported && let Some((effect, body)) = error_notice(self) {
+                let suppress_notice = self.consecutive_errors > 1
+                    && self.task.runs.first().is_some_and(|run| {
+                        // Pre-admission blocks have no session; a cancelled queued message does.
+                        run.id.starts_with(SCRIPT_ERROR_PREFIX)
+                            && (run.outcome != Outcome::Blocked || run.session_id.is_some())
+                    });
+                if !suppress_notice && let Some((effect, body)) = error_notice(self) {
                     self.pending = Some(Fire {
                         id: format!("{SCRIPT_ERROR_PREFIX}{}", uuid::Uuid::new_v4()),
                         task_id: self.task.id.clone(),

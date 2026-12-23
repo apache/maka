@@ -3842,6 +3842,23 @@ impl Screen {
         Some(Bounds::new(origin, view.frame.size))
     }
 
+    /// Direct parent of `id` in the current screen tree, if attached to one.
+    pub(crate) fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(&id).and_then(|v| v.parent)
+    }
+
+    /// Whether `id` is currently attached to the live surface root (`ROOT`).
+    pub(crate) fn is_attached(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(cur) = at {
+            if cur == ROOT {
+                return true;
+            }
+            at = self.nodes.get(&cur).and_then(|v| v.parent);
+        }
+        false
+    }
+
     /// View `id`'s transform as the platforms draw it: its `transform`,
     /// the entries native animations drive at their value now, around its
     /// `transformOrigin`, as a row-vector matrix about its top left corner.
@@ -4262,7 +4279,13 @@ impl Screen {
         self.nodes.get(&id).is_some_and(|v| {
             matches!(
                 v.kind,
-                Some(ViewKind::WebView | ViewKind::Native | ViewKind::Video | ViewKind::Input)
+                Some(
+                    ViewKind::WebView
+                        | ViewKind::Native
+                        | ViewKind::Video
+                        | ViewKind::Input
+                        | ViewKind::PluginSurface,
+                )
             )
         })
     }
@@ -4526,7 +4549,12 @@ impl Screen {
             let view = self.nodes.get(&id)?;
             if matches!(
                 view.kind,
-                Some(ViewKind::WebView | ViewKind::Native | ViewKind::Video)
+                Some(
+                    ViewKind::WebView
+                        | ViewKind::Native
+                        | ViewKind::Video
+                        | ViewKind::PluginSurface
+                )
             ) {
                 return Some(id);
             }
@@ -4763,6 +4791,7 @@ pub(crate) fn view_kind_name(kind: ViewKind) -> &'static str {
         ViewKind::WebView => "webView",
         ViewKind::Native => "native",
         ViewKind::Video => "video",
+        ViewKind::PluginSurface => "pluginSurface",
     }
 }
 
@@ -4784,6 +4813,7 @@ fn view_kind_from_name(name: &str) -> Result<ViewKind, String> {
         "webView" => Ok(ViewKind::WebView),
         "native" => Ok(ViewKind::Native),
         "video" => Ok(ViewKind::Video),
+        "pluginSurface" => Ok(ViewKind::PluginSurface),
         other => Err(format!("unknown view kind {other:?}")),
     }
 }

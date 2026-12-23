@@ -68,8 +68,7 @@ import {
   captionTextStyle,
   cardFocusStyle,
   controlStyle,
-  durations,
-  easeOut,
+  motion,
   focusRingColor,
   fontWeights,
   inputBorderRadius,
@@ -302,7 +301,7 @@ export function BotChoiceCard(props: {
           }}
           class={
             !reduceMotion()
-              ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+              ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
               : undefined
           }
           style={{

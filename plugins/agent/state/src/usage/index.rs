@@ -50,7 +50,10 @@ fn model_id(run: RunId, attempt: ModelAttemptId) -> String {
     format!("model:{run}:{attempt}")
 }
 fn tool_id(run: RunId, tool: &ToolKey) -> String {
-    format!("tool:{run}:{}:{}", tool.attempt, tool.call)
+    format!(
+        "{PROVIDER_TOOL_PREFIX}:{run}:{}:{}",
+        tool.attempt, tool.call
+    )
 }
 fn json<T: Serialize>(value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(Into::into)
