@@ -1647,6 +1647,453 @@ async fn executor_turn(
     (run, claim, head, task, corpus.probes)
 }
 
+async fn external_window_run(
+    fx: &Fixture,
+    session: &str,
+    turn: &str,
+    at: u64,
+) -> (DriverClaim, Head, ExternalTaskId) {
+    let activation = Uuid::new_v4().to_string();
+    let descriptor = blob(&json!({
+        "protocol":"maka.native-executor-task",
+        "source":{"executor_id":"external","package_id":"maka.agent.agent","entry_id":"external","activation":activation},
+        "payload":{}
+    }));
+    let backend = serde_json::from_value(json!({
+        "kind":"executor", "selection":{"executor":"external","settings":{}}, "descriptor":fx.empty.reference()
+    }))
+    .unwrap();
+    let (_, head, claim) = fx
+        .admit_turn(session, turn, "external-window-user", at, Some(backend))
+        .await;
+    let task = ExternalTaskId::new();
+    let head = fx
+        .store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: descriptor.reference().clone(),
+                        live_workspace: true,
+                    },
+                    UnixMillis((at + 1) as i64),
+                ),
+                Change::new(
+                    Fact::ExternalTaskAdmitted { task },
+                    UnixMillis((at + 2) as i64),
+                ),
+            ],
+            vec![descriptor],
+        )
+        .await
+        .unwrap()
+        .head;
+    (claim, head, task)
+}
+
+async fn append_sealed_external_tail(
+    fx: &Fixture,
+    claim: &DriverClaim,
+    head: Head,
+    task: ExternalTaskId,
+    message_id: &str,
+    base: u64,
+) -> (Head, Vec<(u64, String)>) {
+    let observed = |index, output, at| {
+        Change::new(
+            Fact::ExternalTaskObserved {
+                task,
+                index,
+                output,
+                model_time_ms: None,
+            },
+            UnixMillis(at as i64),
+        )
+    };
+    // The first delta is indexed as its own row; the sealed continuation starts at the second.
+    let mut changes = vec![observed(
+        0,
+        Output::OutputDelta {
+            message_id: message_id.into(),
+            text: "prefixdelta ".into(),
+        },
+        base,
+    )];
+    let mut tail = Vec::new();
+    for (index, offset, text) in [
+        (1, 100, "oracleprobe firsttailtoken "),
+        (3, 200, "oracleprobe middletailtoken "),
+        (6, 300, "oracleprobe finaltailtoken "),
+    ] {
+        let at = base + offset;
+        let text = text.to_owned();
+        changes.push(observed(
+            index,
+            Output::OutputDelta {
+                message_id: message_id.into(),
+                text: text.clone(),
+            },
+            at,
+        ));
+        tail.push((at, text));
+        match index {
+            1 => changes.push(observed(
+                2,
+                Output::ThinkingDelta {
+                    message_id: message_id.into(),
+                    text: "thinkingleak ".into(),
+                },
+                at + 50,
+            )),
+            3 => changes.push(observed(
+                4,
+                Output::OutputDelta {
+                    message_id: format!("{message_id}-other"),
+                    text: "messageleak ".into(),
+                },
+                at + 50,
+            )),
+            _ => {}
+        }
+        if index == 3 {
+            changes.push(observed(
+                5,
+                Output::ThinkingDelta {
+                    message_id: message_id.into(),
+                    text: "thinkingleak2 ".into(),
+                },
+                at + 75,
+            ));
+        }
+    }
+    changes.push(observed(
+        7,
+        Output::MessageEnd {
+            message_id: message_id.into(),
+        },
+        base + 400,
+    ));
+    let head = fx
+        .store
+        .append(claim, head, changes, vec![])
+        .await
+        .unwrap()
+        .head;
+    (head, tail)
+}
+
+fn window_query(session: &str, term: &str, since: Option<u64>, until: Option<u64>) -> SearchQuery {
+    SearchQuery {
+        session_id: Some(session.into()),
+        since,
+        until,
+        ..query_for(term)
+    }
+}
+
+fn expected_sealed_tail(
+    tail: &[(u64, String)],
+    since: Option<u64>,
+    until: Option<u64>,
+) -> Option<(String, u64)> {
+    let mut body = String::new();
+    let mut timestamp = None;
+    for (at, text) in tail {
+        if since.is_none_or(|since| *at >= since) && until.is_none_or(|until| *at <= until) {
+            body.push_str(text);
+            timestamp = Some(*at);
+        }
+    }
+    timestamp.map(|timestamp| (body, timestamp))
+}
+
+fn assert_sealed_tail(
+    fx: &Fixture,
+    session: &str,
+    task: ExternalTaskId,
+    message_id: &str,
+    packed: bool,
+    expected_bounds: (u64, u64),
+) {
+    let db = fx
+        ._temp
+        .path()
+        .join("root")
+        .join(maka_event_log::root::ROOT_DATABASE);
+    let c = Connection::open(db).unwrap();
+    let owner = serde_json::to_string(&fx.owner).unwrap();
+    let (count, start_at, end_at): (i64, i64, i64) = c
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(seg.tail_start_at), 0),
+                    COALESCE(MAX(seg.tail_end_at), 0)
+             FROM agent_recall_external_segments seg
+             JOIN agent_namespaces ns ON ns.id = seg.namespace_id
+             WHERE ns.owner = ?1 AND ns.session = ?2
+               AND seg.task = ?3 AND seg.message_id = ?4 AND seg.is_thinking = 0
+               AND seg.sealed = 1
+               AND seg.tail_start_sequence IS NOT NULL
+               AND seg.tail_end_sequence IS NOT NULL
+               AND seg.s0_sequence < seg.tail_start_sequence
+               AND seg.tail_start_sequence < seg.tail_end_sequence",
+            params![owner, session, task.to_string(), message_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1, "expected one sealed external tail");
+    assert_eq!(
+        (start_at, end_at),
+        (
+            i64::try_from(expected_bounds.0).unwrap(),
+            i64::try_from(expected_bounds.1).unwrap()
+        ),
+        "sealed tail timestamp bounds mismatch"
+    );
+    let packed_rows: i64 = c
+        .query_row(
+            "SELECT COUNT(*)
+                 FROM agent_recall_messages d
+                 JOIN agent_namespaces ns ON ns.id = d.namespace_id
+                 JOIN agent_recall_external_segments seg
+                   ON seg.namespace_id = d.namespace_id
+                  AND seg.run = d.run AND seg.tail_end_sequence = d.sequence
+                 WHERE ns.owner = ?1 AND ns.session = ?2
+                   AND seg.task = ?3 AND seg.message_id = ?4
+                   AND seg.is_thinking = 0 AND seg.sealed = 1
+                   AND d.ordinal = 0 AND d.block_id IS NOT NULL
+                   AND d.block_slot IS NOT NULL",
+            params![owner, session, task.to_string(), message_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        packed_rows,
+        i64::from(packed),
+        "sealed tail packing mismatch"
+    );
+}
+
+async fn assert_sealed_window(
+    recall: &RecallStore,
+    session: &str,
+    term: &str,
+    since: Option<u64>,
+    until: Option<u64>,
+    expected: Option<(&str, u64)>,
+) -> Vec<HitPrint> {
+    let batch = run_search(recall, window_query(session, term, since, until)).await;
+    assert_no_gaps(&batch);
+    assert_eq!(
+        batch.hits.len(),
+        usize::from(expected.is_some()),
+        "unexpected result for {term:?} in {since:?}..{until:?}"
+    );
+    if let Some((body, timestamp)) = expected {
+        assert_eq!(batch.hits[0].anchor.body, body);
+        assert_eq!(batch.hits[0].anchor.timestamp, timestamp);
+    }
+    hit_fingerprint(&batch)
+}
+
+async fn assert_sealed_windows(
+    recall: &RecallStore,
+    session: &str,
+    probe: &str,
+    first_only: &str,
+    middle_only: &str,
+    tail: &[(u64, String)],
+) -> Vec<Vec<HitPrint>> {
+    assert_eq!(tail.len(), 3);
+    let t1 = tail[0].0;
+    let t2 = tail[1].0;
+    let t3 = tail[2].0;
+    let mut fingerprints = Vec::new();
+    for (since, until) in [
+        (None, None),
+        (None, Some(t3)),
+        (None, Some(t2)),
+        (Some(t1), None),
+        (Some(t1), Some(t2)),
+        (Some(t1 + 60), Some(t2 - 20)),
+        (Some(t1 + 50), Some(t3)),
+        (Some(t1 + 50), None),
+        (Some(t2), Some(t2)),
+        (Some(t3), Some(t3)),
+        (Some(t3 + 50), None),
+        (None, Some(t1 - 50)),
+    ] {
+        let expected = expected_sealed_tail(tail, since, until);
+        let expected = expected
+            .as_ref()
+            .map(|(body, timestamp)| (body.as_str(), *timestamp));
+        fingerprints
+            .push(assert_sealed_window(recall, session, probe, since, until, expected).await);
+    }
+
+    fingerprints.push(
+        assert_sealed_window(
+            recall,
+            session,
+            first_only,
+            Some(t1),
+            Some(t1),
+            Some((&tail[0].1, t1)),
+        )
+        .await,
+    );
+    fingerprints
+        .push(assert_sealed_window(recall, session, first_only, Some(t2), Some(t3), None).await);
+
+    fingerprints.push(
+        assert_sealed_window(
+            recall,
+            session,
+            middle_only,
+            Some(t2),
+            Some(t2),
+            Some((&tail[1].1, t2)),
+        )
+        .await,
+    );
+    fingerprints
+        .push(assert_sealed_window(recall, session, middle_only, Some(t1), Some(t1), None).await);
+
+    let t0 = t1 - 100;
+    fingerprints.push(
+        assert_sealed_window(
+            recall,
+            session,
+            "prefixdelta",
+            Some(t0),
+            Some(t0),
+            Some(("prefixdelta ", t0)),
+        )
+        .await,
+    );
+    fingerprints
+        .push(assert_sealed_window(recall, session, "prefixdelta", Some(t1), Some(t3), None).await);
+    fingerprints
+}
+
+#[tokio::test]
+async fn sealed_external_segment_windows_preserve_tail_slices() {
+    const SESSION: &str = "ma_sealed_external";
+    const PROBE: &str = "oracleprobe";
+    const MESSAGE_ID: &str = "sealed-window-output";
+
+    let fx = Fixture::open().await;
+    fx.create_session(SESSION, 1_000).await;
+    let (claim, head, task) =
+        external_window_run(&fx, SESSION, "sealed-external-turn", 2_000).await;
+    let (head, tail) =
+        append_sealed_external_tail(&fx, &claim, head, task, MESSAGE_ID, 3_000).await;
+    let recall = fx.recall(PREFIX);
+
+    let batch = run_search(&recall, window_query(SESSION, PROBE, None, None)).await;
+    assert_no_gaps(&batch);
+    let bounds = (tail[0].0, tail[2].0);
+    assert_sealed_tail(&fx, SESSION, task, MESSAGE_ID, false, bounds);
+    assert_eq!(fx.representation(PREFIX).await.block_rows, 0);
+    let live_fingerprints = assert_sealed_windows(
+        &recall,
+        SESSION,
+        PROBE,
+        "firsttailtoken",
+        "middletailtoken",
+        &tail,
+    )
+    .await;
+
+    let head = fx
+        .store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    UnixMillis(3_500),
+                ),
+                Change::new(
+                    Fact::ExternalTaskClosed {
+                        task,
+                        outcome: Terminal::Completed,
+                        diagnostic: None,
+                        final_message: None,
+                    },
+                    UnixMillis(3_501),
+                ),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap()
+        .head;
+    fx.terminate(&claim, head, 4_000).await;
+    let batch = run_search(&recall, window_query(SESSION, PROBE, None, None)).await;
+    assert_no_gaps(&batch);
+    assert_sealed_tail(&fx, SESSION, task, MESSAGE_ID, true, bounds);
+    let packed = fx.representation(PREFIX).await;
+    assert!(packed.block_rows > 0, "terminated run must pack the tail");
+    assert!(packed.blocks > 0, "terminated run must create a block");
+    let packed_fingerprints = assert_sealed_windows(
+        &recall,
+        SESSION,
+        PROBE,
+        "firsttailtoken",
+        "middletailtoken",
+        &tail,
+    )
+    .await;
+    assert_eq!(
+        packed_fingerprints, live_fingerprints,
+        "packing changed sealed window hits"
+    );
+
+    let data = fx.root.data_writer().unwrap();
+    data.write(DropFtsPostings {
+        owner: serde_json::to_string(&fx.owner).unwrap(),
+        session: SESSION.into(),
+    })
+    .await
+    .unwrap();
+    drop(data);
+    let batch = run_search(&recall, window_query(SESSION, PROBE, None, None)).await;
+    assert_no_gaps(&batch);
+    assert!(
+        batch.hits.is_empty(),
+        "dropped FTS postings must be observable before rebuild"
+    );
+
+    recall.rebuild(SESSION.into()).await.unwrap();
+    let batch = run_search(&recall, window_query(SESSION, PROBE, None, None)).await;
+    assert_no_gaps(&batch);
+    assert_sealed_tail(&fx, SESSION, task, MESSAGE_ID, true, bounds);
+    let rebuilt_fingerprints = assert_sealed_windows(
+        &recall,
+        SESSION,
+        PROBE,
+        "firsttailtoken",
+        "middletailtoken",
+        &tail,
+    )
+    .await;
+    assert_eq!(
+        rebuilt_fingerprints, live_fingerprints,
+        "rebuild changed sealed window hits"
+    );
+    let rebuilt = fx.representation(PREFIX).await;
+    assert!(rebuilt.block_rows > 0, "rebuild must preserve packed rows");
+    assert!(rebuilt.blocks > 0, "rebuild must preserve packed blocks");
+    drop(recall);
+    fx.finish().await;
+}
+
 #[derive(Debug)]
 struct Probe {
     id: FactId,
