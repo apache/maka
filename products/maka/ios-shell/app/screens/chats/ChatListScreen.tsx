@@ -363,7 +363,7 @@ function SessionRow(props: {
 
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
-    if (unread(props.item)) return 'working' as const;
+    if (unread(props.item)) return 'unread' as const;
     return null;
   };
 
