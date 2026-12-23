@@ -77,6 +77,8 @@ function sourceKey(source: PreviewSource, fenced = true) {
       return [source.kind, source.id];
     case 'room':
       return [source.kind, source.messageId, source.attachmentIndex];
+    case 'room_avatar':
+      return [source.kind, source.avatarId];
     case 'history':
       return [
         source.kind,
@@ -553,7 +555,7 @@ export function createAttachmentPreview(
       if (row) row.failed = false;
       if (job.preview)
         state.set({
-          request: { ...job.preview, info: job.preview.info ?? info },
+          request: { ...job.preview, info },
           kind: 'ready',
           url: entry.url,
         });

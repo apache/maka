@@ -17,9 +17,11 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import Site from '../layouts/Site.astro';
-import { links, localized } from '../copy/links';
+import { Image } from 'astro:assets';
+import desktopWorkers from '../assets/desktop-workers.png';
+import { links } from '../copy/links';
 import type { Copy } from '../copy/types';
+import Site from '../layouts/Site.astro';
 
 interface Props {
   copy: Copy;
@@ -28,89 +30,592 @@ interface Props {
 const { copy } = Astro.props;
 const l = copy.locale;
 const downloads = `/${l}/downloads/`;
-
+const ws = copy.workspace;
+const beyond = copy.beyond;
+const demos = copy.hero.demos;
 ---
 
 <Site copy={copy} page="home" title={copy.siteName} description={copy.positioning}>
   <header class="hero">
-    <h1 class="display">{copy.hero.headline[0]}<b>{copy.hero.headline[1]}</b>{copy.hero.headline[2]}</h1>
+    <div class="eyebrow">
+      <span class="dot" aria-hidden="true"></span>
+      <span>{copy.hero.eyebrow}</span>
+    </div>
+    <h1 class="display">{copy.hero.headline[0]}<b>{copy.hero.headline[1]}</b></h1>
     <p class="lede">{copy.hero.lede}</p>
     <div class="cta">
-      <a class="btn primary" href={links.cli}>{copy.hero.nightly} <span class="arr">→</span></a>
-      <a class="btn secondary" href={`${downloads}#source`}>{copy.hero.source}</a>
+      <a class="btn primary lg" href={downloads}>{copy.hero.download} <span class="arr" aria-hidden="true">→</span></a>
+      <a class="btn secondary lg" href={links.repo}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.02c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5Z" /></svg>
+        <span>{copy.hero.github}</span>
+      </a>
     </div>
-    <div class="fine">{copy.hero.fine} · <a href={localized.architecture[l]}>{copy.hero.architecture}</a></div>
+    <div class="fine">{copy.hero.fine}</div>
 
-    <div class="scene" aria-hidden="true">
-      <div class="turn">
-        <div class="rail"></div>
-        <div class="hwline" style="--i: 5"><span>{copy.scene.highWater}</span></div>
-        {copy.scene.events.map((event, index) => (
-          <div class:list={['ev-pill', event.tone]} style={`--i: ${index}`}><b>{event.label}</b><small>{event.detail}</small></div>
-        ))}
+    <div class="hero-stage" id="showcase" data-cinema>
+      <div class="cinema-frame">
+        <div class="cinema-viewport">
+          {demos.map((demo, idx) => (
+            <figure
+              class="cinema-panel"
+              id={`showcase-panel-${demo.id}`}
+              role="tabpanel"
+              aria-labelledby={`showcase-tab-${demo.id}`}
+              data-cinema-panel={demo.id}
+              data-active={idx === 0 ? 'true' : 'false'}
+              aria-hidden={idx === 0 ? 'false' : 'true'}
+            >
+              <video
+                class="cinema-video"
+                data-cinema-video={demo.id}
+                src={demo.video}
+                poster={demo.poster}
+                autoplay
+                loop
+                muted
+                playsinline
+                preload="metadata"
+                controls
+                width="1920"
+                height="1080"
+                aria-label={demo.ariaLabel}
+              />
+            </figure>
+          ))}
+        </div>
+
+        <div class="cinema-caption-bar" aria-live="polite">
+          <span class="cinema-badge">
+            <i class="live-dot" aria-hidden="true"></i>
+            <span>{copy.hero.demoLiveBadge}</span>
+            <span class="cinema-counter" data-cinema-counter>1 / {demos.length}</span>
+          </span>
+          <p class="cinema-caption" data-cinema-caption>{demos[0].caption}</p>
+          <div class="cinema-nav">
+            <button
+              type="button"
+              class="cinema-step"
+              data-cinema-step="-1"
+              aria-label={copy.hero.demoPrevLabel}
+            >‹</button>
+            <button
+              type="button"
+              class="cinema-step"
+              data-cinema-step="1"
+              aria-label={copy.hero.demoNextLabel}
+            >›</button>
+          </div>
+        </div>
+
+        <div class="cinema-tabs" role="tablist" aria-label={copy.hero.demoTabsLabel}>
+          {demos.map((demo, idx) => (
+            <button
+              type="button"
+              class="cinema-tab"
+              id={`showcase-tab-${demo.id}`}
+              role="tab"
+              aria-selected={idx === 0 ? 'true' : 'false'}
+              aria-controls={`showcase-panel-${demo.id}`}
+              tabindex={idx === 0 ? 0 : -1}
+              data-cinema-tab={demo.id}
+              data-cinema-index={String(idx + 1)}
+              data-caption={demo.caption}
+            >
+              <span class="cinema-tab-head">
+                <span class="cinema-num">{demo.number}</span>
+                <strong class="cinema-tab-title">{demo.label}</strong>
+                <span class="cinema-dur">{demo.duration}</span>
+              </span>
+              <span class="cinema-tab-sub">{demo.tagline}</span>
+            </button>
+          ))}
+        </div>
       </div>
-      <div class="tape-cap"><span>{copy.scene.caption}</span><span class="hw">{copy.scene.formula}</span></div>
+
+      <div class="stage-bar">
+        <div class="platform-strip" aria-label="Supported surfaces">
+          {copy.hero.platforms.map((platform) => <span class="pill">{platform}</span>)}
+        </div>
+        <span class="stage-cap">{copy.hero.stageCaption}</span>
+      </div>
     </div>
   </header>
 
-  <section class="sec">
+  <!-- Chapter 1: Core Workspace (Baka + Right-Hand Stage + Notes & Global Launcher) -->
+  <section class="sec" id="features">
     <div class="sec-h">
-      <h2>{copy.features.h2}</h2>
-      <p>{copy.features.p}</p>
+      <div>
+        <div class="sec-eyebrow">{ws.eyebrow}</div>
+        <h2>{ws.h2}</h2>
+      </div>
+      <p>{ws.lede}</p>
     </div>
+
     <div class="bento">
-      <div class="tile c5 plain">
-        <h3>{copy.host.h3}</h3>
-        <p>{copy.host.p}</p>
-        <a class="more" href={localized.architecture[l]}>{copy.host.more}</a>
-        <div class="fig host">
-          <div class="col">{copy.host.clients.map((client) => <span class="chip">{client}</span>)}</div>
-          <div class="lines">→</div>
-          <div class="core">{copy.host.core}<small>{copy.host.coreSmall}</small></div>
+      <!-- 01. Baka — Spotlight Feature Card -->
+      <article class="tile c12 accent baka-card">
+        <div class="showcase-copy">
+          <div class="tile-eyebrow">{ws.baka.eyebrow}</div>
+          <h3>{ws.baka.h3}</h3>
+          <p>{ws.baka.p}</p>
+          <ul class="hl-list">
+            {ws.baka.highlights.map((item) => (
+              <li>
+                <b>{item.title}</b>
+                <span>{item.detail}</span>
+              </li>
+            ))}
+          </ul>
+          <div class="demo-jump-row">
+            <button type="button" class="demo-jump" data-jump-scene="baka">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{ws.baka.watchDemo}</span>
+            </button>
+          </div>
         </div>
-      </div>
-      <div class="tile c7">
-        <h3>{copy.log.h3}</h3>
-        <p>{copy.log.p}</p>
-        <a class="more" href={links.eventLog}>{copy.log.more}</a>
-        <div class="fig evs">
-          {copy.scene.events.map((event, index) => (
-            <span class:list={['e', event.tone.replace('dim', '').trim()]} style={`--i: ${index}`}>{event.name}</span>
-          ))}
-          <span class="cur" style={`--i: ${copy.scene.events.length}`}></span>
+
+        <div class="baka-preview">
+          <div class="action-card">
+            <div class="action-top">
+              <span class="action-who"><i class="live-dot" aria-hidden="true"></i>{ws.baka.cardHeader}</span>
+              <span class="action-badge">{ws.baka.cardBadge}</span>
+            </div>
+            <div class="action-title">{ws.baka.cardTitle}</div>
+            <p class="action-body">{ws.baka.cardBody}</p>
+            <div class="action-btns">
+              <span class="fake-btn primary">{ws.baka.cardActions[0]}</span>
+              <span class="fake-btn">{ws.baka.cardActions[1]}</span>
+            </div>
+          </div>
+
+          <div class="channels-box">
+            <span class="eco-label">{ws.baka.channelsLabel}</span>
+            <div class="chip-grid">
+              {ws.baka.channels.map((ch) => <span class="ch-chip">{ch}</span>)}
+            </div>
+          </div>
         </div>
-      </div>
-      <div class="tile c12 plain get">
-        <div class="get-h"><h3>{copy.get.h3}</h3><p>{copy.get.p}</p></div>
-        <div class="paths3">
-          <a class="path" href={links.cli}>
-            <div><b>{copy.get.nightly.title}</b><span>{copy.get.nightly.body}</span></div>
-            <span class="note">{copy.get.nightly.note}</span>
-          </a>
-          <a class="path" href={`${downloads}#source`}>
-            <div><b>{copy.get.source.title}</b><span>{copy.get.source.body}</span></div>
-            <span class="note mut">{copy.get.source.note}</span>
-          </a>
-          <a class="path" href={`${downloads}#apache-releases`}>
-            <div><b>{copy.get.releases.title}</b><span>{copy.get.releases.body}</span></div>
-            <span class="note mut">{copy.get.releases.note}</span>
-          </a>
+      </article>
+
+      <!-- 02. Right-Hand Stage (IDE + Office Reader + Cross-Format Select & Ask) -->
+      <article class="tile c7">
+        <div class="tile-eyebrow">{ws.stage.eyebrow}</div>
+        <h3>{ws.stage.h3}</h3>
+        <p>{ws.stage.p}</p>
+        <div class="fig">
+          <div class="surface-grid">
+            {ws.stage.formats.map((f) => (
+              <div class="surface-item">
+                <b>{f.name}</b>
+                <span>{f.detail}</span>
+              </div>
+            ))}
+          </div>
+          <div class="quote-bar">
+            <span class="quote-cap">{ws.stage.quoteCalloutLabel}</span>
+            <div class="quote-row">
+              {ws.stage.quotes.map((q) => <span class="quote-chip">{q}</span>)}
+              <span class="quote-cta">{ws.stage.quoteAction}</span>
+            </div>
+          </div>
+          <div class="demo-jump-row">
+            <button type="button" class="demo-jump" data-jump-scene="stage">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{ws.stage.watchDemo}</span>
+            </button>
+          </div>
         </div>
-      </div>
+      </article>
+
+      <!-- 03. Local Notes + Global Productivity Launcher -->
+      <article class="tile c5 plain">
+        <div class="tile-eyebrow">{ws.daily.eyebrow}</div>
+        <h3>{ws.daily.h3}</h3>
+        <p>{ws.daily.p}</p>
+        <div class="fig sub-stack">
+          <div class="sub-box">
+            <b>{ws.daily.notesTitle}</b>
+            <span>{ws.daily.notesBody}</span>
+            <div class="pillar-row">
+              {ws.daily.notesTags.map((t) => <span class="pillar">{t}</span>)}
+            </div>
+          </div>
+          <div class="sub-box">
+            <b>{ws.daily.launcherTitle}</b>
+            <span>{ws.daily.launcherBody}</span>
+            <div class="pillar-row">
+              {ws.daily.launcherTags.map((t) => <span class="pillar">{t}</span>)}
+            </div>
+          </div>
+          <div class="demo-jump-row">
+            <button type="button" class="demo-jump" data-jump-scene="notes">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{ws.daily.watchNotesDemo}</span>
+            </button>
+          </div>
+        </div>
+      </article>
     </div>
   </section>
 
-  <script is:inline>
-    // The hero scene and the log tile append their events one by one the first time they are seen.
-    (() => {
-      for (const el of document.querySelectorAll('.turn, .evs')) {
-        el.classList.add('armed');
-        new IntersectionObserver((entries, observer) => {
-          if (!entries.some((entry) => entry.isIntersecting)) return;
-          el.classList.add('play');
-          observer.disconnect();
-        }, { threshold: 0.4 }).observe(el);
-      }
-    })();
-  </script>
+  <!-- Chapter 2: Built Different -->
+  <section class="sec" id="beyond">
+    <div class="sec-h">
+      <div>
+        <div class="sec-eyebrow">{beyond.eyebrow}</div>
+        <h2>{beyond.h2}</h2>
+      </div>
+      <p>{beyond.lede}</p>
+    </div>
+
+    <div class="bento">
+      <!-- 04. Zero-WebView Native UI + Instant Re-Theming + Chat Settings -->
+      <article class="tile c6 plain">
+        <div class="tile-eyebrow">{beyond.nativeUi.eyebrow}</div>
+        <h3>{beyond.nativeUi.h3}</h3>
+        <p>{beyond.nativeUi.p}</p>
+        <div class="fig">
+          <div class="theme-demo">
+            <div class="theme-prompt">{beyond.nativeUi.themePrompt}</div>
+            <div class="theme-preview-card">
+              <div class="theme-card-top">
+                <span class="theme-card-badge">{beyond.nativeUi.themeBadge}</span>
+                <span class="theme-apply">{beyond.nativeUi.applyLabel}</span>
+              </div>
+              <div class="swatch-grid">
+                {beyond.nativeUi.presets.map((preset) => (
+                  <div class="swatch" style={`--sw-bg: ${preset.bg}; --sw-fg: ${preset.fg}; --sw-ac: ${preset.accent};`}>
+                    <span class="swatch-dot" aria-hidden="true"></span>
+                    <span>{preset.name}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div class="live-strip">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span>{beyond.nativeUi.diffStatus}</span>
+          </div>
+          <div class="pillar-row">
+            {beyond.nativeUi.tags.map((tag) => <span class="pillar">{tag}</span>)}
+          </div>
+          <div class="demo-jump-row">
+            <button type="button" class="demo-jump" data-jump-scene="theme">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{beyond.nativeUi.watchThemeDemo}</span>
+            </button>
+            <button type="button" class="demo-jump" data-jump-scene="genui">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{beyond.nativeUi.watchGenUiDemo}</span>
+            </button>
+            <button type="button" class="demo-jump" data-jump-scene="detach">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{beyond.nativeUi.watchSettingsDemo}</span>
+            </button>
+          </div>
+        </div>
+      </article>
+
+      <!-- 05. Effortless Long Sessions & Zero-Token Event Automation -->
+      <article class="tile c6 accent">
+        <div class="tile-eyebrow">{beyond.longRun.eyebrow}</div>
+        <h3>{beyond.longRun.h3}</h3>
+        <p>{beyond.longRun.p}</p>
+        <div class="fig">
+          <span class="eco-label">{beyond.longRun.handoffLabel}</span>
+          <ol class="handoff-list">
+            {beyond.longRun.handoffSteps.map((st, idx) => (
+              <li>
+                <span class="handoff-num">{String(idx + 1).padStart(2, '0')}</span>
+                <div>
+                  <b>{st.title}</b>
+                  <span>{st.detail}</span>
+                </div>
+              </li>
+            ))}
+          </ol>
+
+          <div class="auto-box">
+            <span class="eco-label">{beyond.longRun.autoLabel}</span>
+            <div class="flow-strip">
+              {beyond.longRun.autoFlow.map((step, idx) => (
+                <>
+                  <span class="flow-node">{step}</span>
+                  {idx < beyond.longRun.autoFlow.length - 1 && <span class="flow-arr" aria-hidden="true">→</span>}
+                </>
+              ))}
+            </div>
+          </div>
+
+          <div class="live-strip">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span>{beyond.longRun.status}</span>
+          </div>
+          <div class="demo-jump-row">
+            <button type="button" class="demo-jump" data-jump-scene="compaction">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{beyond.longRun.watchCompactionDemo}</span>
+            </button>
+            <button type="button" class="demo-jump" data-jump-scene="automation">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{beyond.longRun.watchAutomationDemo}</span>
+            </button>
+          </div>
+        </div>
+      </article>
+
+      <!-- 06. Rooms, Parallel Workers & Open Portability (with live screenshot) -->
+      <article class="tile c12 showcase">
+        <div class="showcase-copy">
+          <div class="tile-eyebrow">{beyond.openCollab.eyebrow}</div>
+          <h3>{beyond.openCollab.h3}</h3>
+          <p>{beyond.openCollab.p}</p>
+          <ul class="hl-list">
+            {beyond.openCollab.highlights.map((item) => (
+              <li>
+                <b>{item.title}</b>
+                <span>{item.detail}</span>
+              </li>
+            ))}
+          </ul>
+          <div class="import-strip">
+            <span class="eco-label">{beyond.openCollab.importStripLabel}</span>
+            <div class="pillar-row">
+              {beyond.openCollab.importSources.map((src) => <span class="pillar">{src}</span>)}
+            </div>
+          </div>
+        </div>
+        <figure class="shot-frame compact">
+          <Image
+            src={desktopWorkers}
+            widths={[760, 1280, 1920]}
+            sizes="(max-width: 900px) 100vw, 660px"
+            loading="eager"
+            decoding="sync"
+            alt={beyond.openCollab.imageAlt}
+          />
+        </figure>
+      </article>
+
+      <!-- 07. Native Multi-Device (Pixel GPU Terminal), Encrypted Peers & OS Sandboxes -->
+      <article class="tile c12 network-card">
+        <div class="network-head">
+          <div class="tile-eyebrow">{beyond.infra.eyebrow}</div>
+          <h3>{beyond.infra.h3}</h3>
+          <p>{beyond.infra.p}</p>
+        </div>
+        <div class="network-cols">
+          <div class="net-panel">
+            <h4>{beyond.infra.surfaces.title}</h4>
+            <p>{beyond.infra.surfaces.body}</p>
+            <ul>
+              {beyond.infra.surfaces.items.map((item) => <li>{item}</li>)}
+            </ul>
+          </div>
+          <div class="net-panel">
+            <h4>{beyond.infra.security.title}</h4>
+            <p>{beyond.infra.security.body}</p>
+            <ul>
+              {beyond.infra.security.items.map((item) => <li>{item}</li>)}
+            </ul>
+          </div>
+        </div>
+        <div class="net-strip">
+          {beyond.infra.strip.map((item) => <span class="net-pill">{item}</span>)}
+          <div class="net-jumps">
+            <button type="button" class="demo-jump" data-jump-scene="terminal">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{beyond.infra.watchTerminalDemo}</span>
+            </button>
+            <button type="button" class="demo-jump" data-jump-scene="detach">
+              <span class="play-tri" aria-hidden="true">▶</span>
+              <span>{beyond.infra.watchDetachDemo}</span>
+            </button>
+          </div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section class="sec get-sec">
+    <div class="tile c12 get">
+      <div class="get-h">
+        <h2>{copy.get.h2}</h2>
+        <p>{copy.get.p}</p>
+      </div>
+      <div class="paths3">
+        <a class="path" href={`${downloads}#convenience`}>
+          <div>
+            <b>{copy.get.installers.title}</b>
+            <span>{copy.get.installers.body}</span>
+          </div>
+          <span class="note">{copy.get.installers.note}</span>
+        </a>
+        <a class="path" href={`${downloads}#convenience`}>
+          <div>
+            <b>{copy.get.cli.title}</b>
+            <span>{copy.get.cli.body}</span>
+          </div>
+          <span class="note">{copy.get.cli.note}</span>
+        </a>
+        <a class="path" href={`${downloads}#apache-releases`}>
+          <div>
+            <b>{copy.get.releases.title}</b>
+            <span>{copy.get.releases.body}</span>
+          </div>
+          <span class="note mut">{copy.get.releases.note}</span>
+        </a>
+      </div>
+    </div>
+  </section>
 </Site>
+
+<script>
+  const stage = document.querySelector<HTMLElement>('[data-cinema]');
+  if (stage) {
+    const viewport = stage.querySelector<HTMLElement>('.cinema-viewport');
+    const tabs = [...stage.querySelectorAll<HTMLButtonElement>('[data-cinema-tab]')];
+    const panels = [...stage.querySelectorAll<HTMLElement>('[data-cinema-panel]')];
+    const videos = [...stage.querySelectorAll<HTMLVideoElement>('[data-cinema-video]')];
+    const captionEl = stage.querySelector<HTMLElement>('[data-cinema-caption]');
+    const counterEl = stage.querySelector<HTMLElement>('[data-cinema-counter]');
+    const stepButtons = [...stage.querySelectorAll<HTMLButtonElement>('[data-cinema-step]')];
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    let activeId = tabs[0]?.dataset.cinemaTab ?? '';
+    let inView = true;
+    let userPaused = false;
+    let programmaticPause = false;
+
+    const pauseVideo = (video: HTMLVideoElement) => {
+      if (video.paused) return;
+      programmaticPause = true;
+      video.pause();
+      programmaticPause = false;
+    };
+
+    const syncPlayback = () => {
+      const shouldPlay = inView && !document.hidden && !userPaused && !reducedMotion;
+      for (const video of videos) {
+        if (video.dataset.cinemaVideo === activeId && shouldPlay) {
+          video.play().catch(() => {});
+        } else {
+          pauseVideo(video);
+        }
+      }
+    };
+
+    const activate = (id: string, { restart = true, focusTab = false, forcePlay = false } = {}) => {
+      if (!tabs.some((tab) => tab.dataset.cinemaTab === id)) return;
+      activeId = id;
+      if (forcePlay || restart) userPaused = false;
+
+      for (const tab of tabs) {
+        const selected = tab.dataset.cinemaTab === id;
+        tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected) {
+          if (captionEl && tab.dataset.caption) captionEl.textContent = tab.dataset.caption;
+          if (counterEl && tab.dataset.cinemaIndex) {
+            counterEl.textContent = `${tab.dataset.cinemaIndex} / ${tabs.length}`;
+          }
+          if (focusTab) tab.focus();
+        }
+      }
+
+      for (const panel of panels) {
+        const active = panel.dataset.cinemaPanel === id;
+        panel.dataset.active = active ? 'true' : 'false';
+        panel.setAttribute('aria-hidden', active ? 'false' : 'true');
+      }
+
+      for (const video of videos) {
+        const isCurrent = video.dataset.cinemaVideo === id;
+        if (isCurrent) {
+          if (restart && video.readyState >= 1) {
+            try {
+              video.currentTime = 0;
+            } catch {}
+          }
+        } else {
+          pauseVideo(video);
+        }
+      }
+
+      if (forcePlay) {
+        const activeVideo = videos.find((v) => v.dataset.cinemaVideo === id);
+        if (activeVideo && !document.hidden) {
+          activeVideo.play().catch(() => {});
+          return;
+        }
+      }
+      syncPlayback();
+    };
+
+    for (const video of videos) {
+      if (video.dataset.cinemaVideo !== activeId) pauseVideo(video);
+      video.addEventListener('pause', () => {
+        if (!programmaticPause && inView && !document.hidden && video.dataset.cinemaVideo === activeId) {
+          userPaused = true;
+        }
+      });
+      video.addEventListener('play', () => {
+        if (video.dataset.cinemaVideo === activeId) userPaused = false;
+      });
+    }
+
+    for (const [idx, tab] of tabs.entries()) {
+      tab.addEventListener('click', () => {
+        const id = tab.dataset.cinemaTab;
+        if (id) activate(id, { restart: true, forcePlay: true });
+      });
+      tab.addEventListener('keydown', (event) => {
+        let nextIdx = -1;
+        if (event.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') nextIdx = 0;
+        else if (event.key === 'End') nextIdx = tabs.length - 1;
+        if (nextIdx >= 0) {
+          event.preventDefault();
+          const id = tabs[nextIdx]?.dataset.cinemaTab;
+          if (id) activate(id, { restart: true, focusTab: true, forcePlay: true });
+        }
+      });
+    }
+
+    for (const stepBtn of stepButtons) {
+      stepBtn.addEventListener('click', () => {
+        const delta = Number(stepBtn.dataset.cinemaStep || '0');
+        const currentIdx = tabs.findIndex((t) => t.dataset.cinemaTab === activeId);
+        const nextIdx = (currentIdx + delta + tabs.length) % tabs.length;
+        const id = tabs[nextIdx]?.dataset.cinemaTab;
+        if (id) activate(id, { restart: true, forcePlay: true });
+      });
+    }
+
+    for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-jump-scene]')) {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.jumpScene;
+        if (!id) return;
+        activate(id, { restart: true, forcePlay: true });
+        stage.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
+      });
+    }
+
+    if ('IntersectionObserver' in window && viewport) {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (!entry) return;
+          inView = entry.isIntersecting;
+          syncPlayback();
+        },
+        { threshold: 0.25 },
+      );
+      observer.observe(viewport);
+    }
+
+    document.addEventListener('visibilitychange', syncPlayback);
+    syncPlayback();
+  }
+</script>

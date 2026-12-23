@@ -208,6 +208,13 @@ impl AppView {
         }
     }
 
+    /// Where the apps this view loads keep their data
+    /// ([`SurfaceOptions::support_dir`]).
+    #[cfg(feature = "embed")]
+    pub(crate) fn support_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.state.borrow().options.support_dir.clone()
+    }
+
     /// The directory the storage (`nsh/storage`) of the apps this view loads
     /// is kept in (`storage.json` in it), overriding each app's own in
     /// [`SurfaceOptions::support_dir`] (`None`: theirs). A change applies from
@@ -216,6 +223,20 @@ impl AppView {
         if self.inner.state.borrow().options.storage != dir {
             self.reconfigure(|options| options.storage = dir);
         }
+    }
+
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    ///
+    /// [`Appearance::Light`]: nsh_core::platform::Appearance::Light
+    /// [`Appearance::Dark`]: nsh_core::platform::Appearance::Dark
+    /// [`Appearance::System`]: nsh_core::platform::Appearance::System
+    pub fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        crate::system::set_host_appearance(appearance, &self.inner.container);
     }
 
     /// The embedding app's locale, which stands in for the user's: what
@@ -234,6 +255,21 @@ impl AppView {
     /// system's again.
     pub fn set_font_scale(&self, scale: Option<f32>) {
         self.set_host(|host| host.font_scale = scale);
+    }
+
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        self.set_host(|host| host.ui_scale = Some(scale));
     }
 
     /// The embedding app's theme overrides: a theme file of shadcn/ui's
@@ -410,6 +446,18 @@ impl Inner {
     #[cfg(feature = "dev")]
     pub(crate) fn with_mounter<R>(&self, f: impl FnOnce(&crate::mount::Mounter) -> R) -> Option<R> {
         self.state.borrow().surface.as_ref()?.with_mounter(f)
+    }
+
+    /// Whether `nsh test` drives the apps this view runs.
+    #[cfg(feature = "dev")]
+    pub(crate) fn tested(&self) -> bool {
+        self.state.borrow().test_model.is_some()
+    }
+
+    /// The channel with the apps this view runs ([`AppView::host`]).
+    #[cfg(feature = "dev")]
+    pub(crate) fn host(&self) -> nsh_engine::HostChannel {
+        self.state.borrow().options.host.clone()
     }
 
     #[cfg(feature = "dev")]

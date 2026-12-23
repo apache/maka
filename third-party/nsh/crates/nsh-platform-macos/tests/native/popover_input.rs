@@ -20,6 +20,8 @@
 //! (#5397). The field keeps the focus, its caret and the keyboard in the
 //! panel. With `auto_focus` the panel can already have a field editor by
 //! the first draw, but still needs to take the keyboard from its owner.
+//! `dismiss_keyboard()` ends the editing and leaves the keyboard in the
+//! panel while the popup stays open (#6943).
 //!
 //! A process started from a terminal may never be the active app
 //! (activation is cooperative), so the key window is checked only when it
@@ -39,8 +41,9 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
-        NSEventType, NSResponder, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
+        NSEventModifierFlags, NSEventType, NSResponder, NSTextField, NSView, NSWindow,
+        NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
 };
@@ -448,6 +451,14 @@ fn check_focused(mode: &str, round: u32, main: &NSWindow, failures: &mut Vec<Str
             FIND_BLURS.load(Ordering::SeqCst)
         ));
     }
+    // The focus stays in the open popup's panel, which stays the key
+    // window: given back to the main window, the panel would draw its glass
+    // as an inactive window's (#6943).
+    if app.isActive() && !panel.isKeyWindow() {
+        failures.push(format!(
+            "{case}: the popup's panel stopped being the key window as the field was blurred"
+        ));
+    }
     FIND_OPEN.store(false, Ordering::SeqCst);
     until(&format!("{case}: closing"), || {
         view_with_id("find").is_none()
@@ -458,6 +469,9 @@ fn check_focused(mode: &str, round: u32, main: &NSWindow, failures: &mut Vec<Str
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
+    // A bare test binary is no regular app until told so, and never
+    // becomes the active app.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.finishLaunching();
     // SAFETY: The window is created on the process main thread.
     let window = unsafe {
@@ -483,7 +497,10 @@ pub(super) fn run() {
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Translated>()));
     window.makeKeyAndOrderFront(None);
-    app.activate();
+    // `activate()` only asks since macOS 14: a test started from a
+    // terminal would stay inactive.
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
     let mut failures = Vec::new();
 
     check("translated popup", &mut failures);

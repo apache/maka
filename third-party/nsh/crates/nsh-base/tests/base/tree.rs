@@ -23,9 +23,10 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{TreeApi, TreeEntry, TreeItem, button, tree};
+use nsh_base::{TreeApi, TreeEntry, TreeItem, TreeItemPress, button, tree};
 use nsh_core::{
-    Command, MountItem, NodeId, Size, ViewKind, element::Root, platform::Os, prelude::*,
+    Command, EventKind, EventPayload, MountItem, NodeId, Size, ViewKind, element::Root,
+    platform::Os, prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -64,6 +65,8 @@ struct HarnessProps {
     custom: bool,
     /// Nothing expanded at first (else `src`).
     collapsed: bool,
+    /// `onItemPress` is logged as `press=<id>:<clicks>`.
+    log_presses: bool,
 }
 
 fn props() -> HarnessProps {
@@ -75,16 +78,17 @@ fn props() -> HarnessProps {
         disabled: false,
         custom: false,
         collapsed: false,
+        log_presses: false,
     }
 }
 
 /// A button `Before`, the tree (`src` expanded at first) in a 300 × 400
 /// box, its rows `focus:opacity-50`, a button `After`; what the app heard
 /// as `log:…`, the selection and the expanded items as `selected:…` and
-/// `expanded:…` (the app's when it controls, else the events'). F5
-/// reveals `src/ui/tree.rs`, F6 `nope`; F7 toggles `disabled`; F8 adds an
-/// item `new.txt` at the top, F9 takes `docs` away; F10 collapses every
-/// item (when the app controls).
+/// `expanded:…` (the app's when it controls, else the events'). F4
+/// focuses the tree via its ref, F5 reveals `src/ui/tree.rs`, F6 `nope`;
+/// F7 toggles `disabled`; F8 adds an item `new.txt` at the top, F9 takes
+/// `docs` away; F10 collapses every item (when the app controls).
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let selected = signal(None::<SharedString>);
@@ -100,6 +104,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let disabled = signal(props.disabled);
     let push = move |s: String| log.update(|l| l.push(s));
     let r = component_ref::<nsh_base::Tree>();
+    on_key("f4", move |_| {
+        if let Some(api) = r.api::<TreeApi>() {
+            api.focus();
+        }
+    });
     on_key("f5", move |_| {
         if let Some(api) = r.api::<TreeApi>() {
             api.reveal_item("src/ui/tree.rs".into());
@@ -119,6 +128,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     });
     on_key("f10", move |_| expanded.set(Vec::new()));
     let follow = props.follow;
+    let log_presses = props.log_presses;
     let mut el = tree()
         .items(move || items.get())
         .single_click_action(props.single_click_action)
@@ -140,6 +150,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .on_expand(move |id: &SharedString| push(format!("expand={id}")))
         .on_collapse(move |id: &SharedString| push(format!("collapse={id}")))
         .on_action(move |id: &SharedString| push(format!("action={id}")))
+        .on_item_press(move |e: &TreeItemPress| {
+            if log_presses {
+                push(format!("press={}:{}", e.id, e.clicks));
+            }
+        })
         .component_ref(&r)
         .w(px(300.0))
         .h(px(400.0));
@@ -263,7 +278,7 @@ fn id(app: &Headless, selector: &str) -> NodeId {
 fn see_focus_on(app: &mut Headless, opacities: &Opacities, label: &str, labels: &[&str]) {
     let ids: Vec<(&str, NodeId)> = labels
         .iter()
-        .map(|&l| (l, id(app, &format!("role:treeitem[{l}]"))))
+        .map(|&l| (l, app.screen().id(&format!("role:treeitem[{l}]")).unwrap()))
         .collect();
     let opacities = opacities.clone();
     app.wait_until(
@@ -1452,4 +1467,195 @@ fn swapping_loading_children_while_expanding_and_collapsing_reads_no_disposed_ro
         0,
         "a row read its state after it was disposed"
     );
+}
+
+#[test]
+fn item_press_reports_each_press_of_an_enabled_row_with_its_clicks() {
+    let mut app = start(HarnessProps {
+        items: vec![
+            TreeItem::new("src", "src").child(TreeItem::new("src/lib.rs", "lib.rs")),
+            TreeItem::new("lazy", "lazy").expandable(true),
+            TreeItem::new("old.md", "old.md").disabled(true),
+            TreeItem::new("README.md", "README.md"),
+        ],
+        log_presses: true,
+        ..props()
+    });
+
+    // A press on a leaf: its selection first, then the press, no action.
+    app.press("role:treeitem[lib.rs]").unwrap();
+    app.wait_until("leaf press", Duration::from_secs(5), |s| {
+        s.texts()
+            .contains(&"log:selected=src/lib.rs press=src/lib.rs:1")
+    })
+    .unwrap();
+
+    // Pressing the selected leaf again reports the press, no selection.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[lib.rs]").unwrap();
+    app.wait_until("repress", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.ends_with("press=src/lib.rs:1 press=src/lib.rs:1"))
+    })
+    .unwrap();
+
+    // A double press: the second press has 2 clicks, then `onAction`.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[README.md]").unwrap();
+    app.press("role:treeitem[README.md]").unwrap();
+    app.wait_until("double press", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| {
+            t.ends_with("selected=README.md press=README.md:1 press=README.md:2 action=README.md")
+        })
+    })
+    .unwrap();
+
+    // A folder's press comes after its expansion.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[lazy]").unwrap();
+    app.wait_until("folder press", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.ends_with("selected=lazy expanded=src,lazy expand=lazy press=lazy:1"))
+    })
+    .unwrap();
+
+    // The keys never report a press.
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_until("keys", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.ends_with("press=lazy:1 selected=README.md action=README.md"))
+    })
+    .unwrap();
+
+    // Disabled items and a disabled tree report none.
+    assert!(app.press("role:treeitem[old.md]").is_err());
+    key(&mut app, "f7");
+    assert!(app.press("role:treeitem[README.md]").is_err());
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(log(&app).ends_with("selected=README.md action=README.md"));
+}
+
+#[test]
+fn disabling_a_focused_tree_drops_focus_and_clears_row_focus_style() {
+    let mut app = start(props());
+    let opacities = watch(&mut app);
+    let tree_root = app.screen().id("role:tree[Files]").unwrap();
+
+    enter(&mut app);
+    see_focus_on(
+        &mut app,
+        &opacities,
+        "src",
+        &["src", "lib.rs", "ui", "docs"],
+    );
+
+    // Turning disabled blurs the tree root and clears `focus:` styling on rows.
+    app.clear_commands();
+    key(&mut app, "f7");
+    app.wait_until("tree disabled", Duration::from_secs(5), |s| {
+        !s.enabled("role:treeitem[src]").unwrap()
+    })
+    .unwrap();
+    see_focus_on(&mut app, &opacities, "", &["src", "lib.rs", "ui", "docs"]);
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == tree_root && *cmd == Command::Blur),
+        "disabling must blur the focused tree root"
+    );
+
+    // Re-enabling does not restore focus or resume arrow navigation without refocusing.
+    key(&mut app, "f7");
+    app.wait_until("tree enabled", Duration::from_secs(5), |s| {
+        s.enabled("role:treeitem[src]").unwrap()
+    })
+    .unwrap();
+    see_focus_on(&mut app, &opacities, "", &["src", "lib.rs", "ui", "docs"]);
+    key(&mut app, "down");
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "");
+    see(&mut app, "selected:none");
+
+    // Focusing again via ref restores row focus styling and arrow navigation.
+    key(&mut app, "f4");
+    see_focus_on(
+        &mut app,
+        &opacities,
+        "src",
+        &["src", "lib.rs", "ui", "docs"],
+    );
+    key(&mut app, "down");
+    see(&mut app, "selected:src");
+}
+
+#[test]
+fn focus_api_and_stray_focus_are_ignored_while_disabled() {
+    let mut app = start_with(
+        HarnessProps {
+            disabled: true,
+            ..props()
+        },
+        true,
+    );
+    let opacities = watch(&mut app);
+    let tree_root = app.screen().id("role:tree[Files]").unwrap();
+
+    // TreeApi::focus() does nothing while disabled.
+    app.clear_commands();
+    key(&mut app, "f4");
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(
+        !app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == tree_root && *cmd == Command::Focus),
+        "TreeApi::focus must not send Command::Focus while disabled"
+    );
+    assert!(
+        !app.screen()
+            .commands()
+            .iter()
+            .any(|(_, cmd)| *cmd == Command::AccessibilityFocus),
+        "TreeApi::focus while disabled must not move accessibility focus"
+    );
+    see_focus_on(&mut app, &opacities, "", &["src", "lib.rs", "ui", "docs"]);
+
+    // A stray native Focus event while disabled immediately blurs without focusing or a11y focus.
+    app.clear_commands();
+    app.engine()
+        .control()
+        .dispatch_event(tree_root, EventKind::Focus, EventPayload::None);
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == tree_root && *cmd == Command::Blur),
+        "stray Focus on disabled tree must blur"
+    );
+    assert!(
+        !app.screen()
+            .commands()
+            .iter()
+            .any(|(_, cmd)| *cmd == Command::AccessibilityFocus),
+        "stray Focus on disabled tree must not move accessibility focus"
+    );
+    see_focus_on(&mut app, &opacities, "", &["src", "lib.rs", "ui", "docs"]);
+
+    // Re-enabling leaves the tree unfocused so arrow keys do not act until focused.
+    key(&mut app, "f7");
+    app.wait_until("tree enabled", Duration::from_secs(5), |s| {
+        s.enabled("role:treeitem[src]").unwrap()
+    })
+    .unwrap();
+    see_focus_on(&mut app, &opacities, "", &["src", "lib.rs", "ui", "docs"]);
+    key(&mut app, "down");
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "");
+    see(&mut app, "selected:none");
 }

@@ -415,9 +415,14 @@ pub(crate) struct Stats {
     symlink: bool,
 }
 
-/// Milliseconds since the Unix epoch as a time.
+/// Milliseconds since the Unix epoch (negative before it) as a time.
 fn time(millis: f64) -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(millis.max(0.0) / 1000.0)
+    let since = std::time::Duration::from_secs_f64(millis.abs() / 1000.0);
+    if millis < 0.0 {
+        std::time::UNIX_EPOCH - since
+    } else {
+        std::time::UNIX_EPOCH + since
+    }
 }
 
 #[class]
@@ -586,6 +591,141 @@ pub fn grant_user_files(locals: &crate::element::Locals, uris: &[String]) {
     }
 }
 
+/// The local folders the user picked with `FileDialog.openFolder` or
+/// `FileDialog.openFolders`: each is readable with everything below it for
+/// the rest of the VM's run, whatever `capabilities.fs.read` declares, as a
+/// folder the user opens in a sandboxed app is (macOS's security-scoped
+/// folders). The folder as picked and its resolved form. Never written;
+/// forgotten when the VM goes.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct UserFolders(std::cell::RefCell<Vec<(PathBuf, PathBuf)>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::element::Local for UserFolders {}
+
+/// The local file paths the user chose in `FileDialog.saveFile`: each is
+/// writable and readable at its exact path for the rest of the VM's run,
+/// whatever `capabilities.fs.write` or `capabilities.fs.read` declares, as
+/// a destination chosen in a sandboxed save panel (`NSSavePanel`). The path
+/// as chosen and its parent-resolved form (the file itself may not exist
+/// yet). Sibling entries stay out of reach; forgotten when the VM goes.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct UserSaveFiles(std::cell::RefCell<Vec<(PathBuf, PathBuf)>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::element::Local for UserSaveFiles {}
+
+/// Lets the app read what the user picked in the open dialog
+/// (`FileDialog.openFile`, `openFiles`, `openFolder`, `openFolders`) for
+/// the rest of the VM's run: files at their exact paths, as a pasted or
+/// dropped file; a folder with everything below it. Paths that do not exist
+/// are skipped.
+pub(crate) fn grant_picked_paths(locals: &crate::element::Locals, paths: &[PathBuf]) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = (locals, paths);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut files = Vec::new();
+        let folders = locals.get::<UserFolders>();
+        let mut folders = folders.0.borrow_mut();
+        for path in paths {
+            let given = lexical(path);
+            let Ok(real) = crate::access::canonicalize(&given) else {
+                continue;
+            };
+            if real.is_dir() {
+                if real.parent().is_none() {
+                    // A whole volume is no folder the user means to hand over.
+                    continue;
+                }
+                folders.retain(|(g, _)| *g != given);
+                folders.push((given, real));
+            } else {
+                files.push(crate::platform::clipboard::file_url(
+                    &given.display().to_string(),
+                ));
+            }
+        }
+        let over = folders.len().saturating_sub(MAX_USER_FILES);
+        folders.drain(..over);
+        drop(folders);
+        grant_user_files(locals, &files);
+    }
+}
+
+/// Lets the app write and read the exact file path the user chose in
+/// `FileDialog.saveFile` for the rest of the VM's run. The file itself does
+/// not need to exist yet; its parent directory must exist so symlinked
+/// ancestors are resolved once.
+pub(crate) fn grant_save_path(locals: &crate::element::Locals, path: &Path) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = (locals, path);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !path.is_absolute() {
+            return;
+        }
+        let given = lexical(path);
+        let (Some(parent), Some(name)) = (given.parent(), given.file_name()) else {
+            return;
+        };
+        let Ok(real_parent) = crate::access::canonicalize(parent) else {
+            return;
+        };
+        if !real_parent.is_dir() {
+            return;
+        }
+        let real = real_parent.join(name);
+        let files = locals.get::<UserSaveFiles>();
+        let mut files = files.0.borrow_mut();
+        files.retain(|(g, _)| *g != given);
+        files.push((given, real));
+        let over = files.len().saturating_sub(MAX_USER_FILES);
+        files.drain(..over);
+    }
+}
+
+/// The save destination `requested` names, by its path as chosen or its
+/// parent-resolved one: its parent folder (resolved) and its file name.
+#[cfg(not(target_arch = "wasm32"))]
+fn user_save_file(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !requested.is_absolute() {
+        return None;
+    }
+    let requested = lexical(requested);
+    let files = sys.locals.get::<UserSaveFiles>();
+    let files = files.0.borrow();
+    let (_, real) = files
+        .iter()
+        .rev()
+        .find(|(given, real)| *given == requested || *real == requested)?;
+    Some((
+        real.parent()?.to_path_buf(),
+        PathBuf::from(real.file_name()?),
+    ))
+}
+
+/// The folder the user picked that holds `requested` (by the path as
+/// picked or its resolved one): the folder, resolved, and the path in it.
+#[cfg(not(target_arch = "wasm32"))]
+fn user_folder(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !requested.is_absolute() {
+        return None;
+    }
+    let requested = lexical(requested);
+    let folders = sys.locals.get::<UserFolders>();
+    let folders = folders.0.borrow();
+    folders.iter().rev().find_map(|(given, real)| {
+        let rest = requested
+            .strip_prefix(given)
+            .or_else(|_| requested.strip_prefix(real))
+            .ok()?;
+        Some((real.clone(), rest.to_path_buf()))
+    })
+}
+
 /// The user's file `requested` names, by its path as it was granted or its
 /// resolved one: its folder (resolved) and its name in it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -637,6 +777,36 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 .with_code(codes::UNAVAILABLE),
         );
     }
+    // A destination the user chose in `FileDialog.saveFile`: writable and
+    // readable at its exact path, still bounded by the host's grant when
+    // the host narrows the app's.
+    #[cfg(not(target_arch = "wasm32"))]
+    if available {
+        let data = sys.data_dir.clone().unwrap_or_default();
+        if let Ok(requested) = requested_path(sys, path, &data)
+            && let Some((folder, name)) = user_save_file(sys, &requested)
+        {
+            let real = folder.join(&name);
+            let hosted = access.granted.as_ref().is_none_or(|host| {
+                let roots_of = sys.locals.get::<Roots>();
+                let grants = if write { &host.fs.write } else { &host.fs.read };
+                fs_roots(grants).any(|r| {
+                    roots_of
+                        .get(sys, &r)
+                        .is_some_and(|root| in_root(&real, &root).is_some())
+                })
+            });
+            if hosted {
+                return Ok(Grant {
+                    within: vec![(folder, name.clone())],
+                    write,
+                    search: true,
+                    name: name.display().to_string(),
+                    path: path.to_owned(),
+                });
+            }
+        }
+    }
     // A file the user pasted or dropped: read at its exact path, still
     // within the host's grant when the host narrows the app's. Before the
     // declared roots: a root that holds it would open every folder on the
@@ -662,6 +832,44 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                     write,
                     search: true,
                     name: name.display().to_string(),
+                    path: path.to_owned(),
+                });
+            }
+        }
+        // Below a folder the user picked: read from it as from a root.
+        if let Ok(requested) = requested_path(sys, path, &data)
+            && let Some((folder, relative)) = user_folder(sys, &requested)
+        {
+            let real = folder.join(&relative);
+            // The host's grant narrows the folder: the path must be in one
+            // of its roots too, and is read from the narrower of the two,
+            // so a link below cannot lead out of the host's grant.
+            let hosted = match access.granted.as_ref() {
+                None => Some((folder, relative)),
+                Some(host) => {
+                    let roots_of = sys.locals.get::<Roots>();
+                    fs_roots(&host.fs.read).find_map(|r| {
+                        let root = roots_of.get(sys, &r)?;
+                        let rest = in_root(&real, &root)?;
+                        Some(if inside(&root.1, &folder).is_some() {
+                            (root.1.clone(), rest)
+                        } else {
+                            (folder.clone(), relative.clone())
+                        })
+                    })
+                }
+            };
+            if let Some((folder, relative)) = hosted {
+                let (name, relative) = if relative.as_os_str().is_empty() {
+                    (".".to_owned(), PathBuf::from("."))
+                } else {
+                    (relative.display().to_string(), relative)
+                };
+                return Ok(Grant {
+                    within: vec![(folder, relative)],
+                    write,
+                    search: false,
+                    name,
                     path: path.to_owned(),
                 });
             }
@@ -1797,9 +2005,14 @@ pub(crate) mod confined {
 
     pub(super) fn stats(meta: Metadata) -> super::Stats {
         let millis = |time: io::Result<cap_std::time::SystemTime>| {
-            time.ok()
-                .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0.0, |t| t.as_secs_f64() * 1000.0)
+            // A time before the epoch is negative; one the file system does
+            // not keep is 0.
+            time.ok().map_or(0.0, |t| {
+                match t.into_std().duration_since(std::time::UNIX_EPOCH) {
+                    Ok(after) => after.as_secs_f64() * 1000.0,
+                    Err(before) => -before.duration().as_secs_f64() * 1000.0,
+                }
+            })
         };
         #[cfg(unix)]
         let mode = {

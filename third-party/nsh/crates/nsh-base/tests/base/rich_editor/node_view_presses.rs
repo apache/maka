@@ -13,7 +13,7 @@ use nsh_base::rich_editor::{
 };
 use nsh_core::{platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{DragOptions, Headless};
 use serde_json::json;
 
 use super::{keys, schema, see};
@@ -26,7 +26,9 @@ impl NodeView for Chip {
     fn create(&self, cx: &NodeViewCx, _node: &Node) -> AnyElement {
         let selected = cx.selected();
         view()
+            .test_id("chip")
             .w(px(60.0))
+            .h(px(16.0))
             .child(text(move || match selected.get() {
                 true => "Chip selected",
                 false => "Chip idle",
@@ -163,4 +165,62 @@ fn shift_and_mod_keep_their_meaning_on_an_inline_view() {
         app.screen().texts()
     );
     see(&mut app, "Chip idle");
+}
+
+/// Presses the middle of the chip, moves by `dx` points and lifts. The
+/// middle is where the chip's two sides meet: a step left is nearest the
+/// position before it, one right the position after it.
+fn drag_chip(app: &mut Headless, dx: f32) {
+    app.drag(
+        "id:chip",
+        Point::new(px(dx), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+}
+
+#[test]
+fn a_wobble_while_pressing_an_inline_view_keeps_its_node_selected() {
+    for dx in [-2.0, 2.0] {
+        let mut app = start();
+        on_chip(&mut app);
+        drag_chip(&mut app, dx);
+        see(&mut app, "Sel node 3-4");
+        see(&mut app, "Chip selected");
+    }
+}
+
+#[test]
+fn a_wobble_while_pressing_a_selected_inline_view_drops_nothing() {
+    for dx in [-2.0, 2.0] {
+        let mut app = start();
+        let at = on_chip(&mut app);
+        app.press_at("text:/^ab/", at).unwrap();
+        see(&mut app, "Sel node 3-4");
+        // Past a double click's time: a press of its own.
+        app.wait(std::time::Duration::from_millis(600)).unwrap();
+        drag_chip(&mut app, dx);
+        see(&mut app, "Sel node 3-4");
+        see(&mut app, "Chip selected");
+    }
+}
+
+#[test]
+fn a_drag_out_of_an_inline_view_selects_text() {
+    let mut app = start();
+    on_chip(&mut app);
+    drag_chip(&mut app, 150.0);
+    see(&mut app, "Sel text 3-6");
+}
+
+#[test]
+fn a_drag_of_a_selected_inline_view_moves_it() {
+    let mut app = start();
+    let at = on_chip(&mut app);
+    app.press_at("text:/^ab/", at).unwrap();
+    see(&mut app, "Sel node 3-4");
+    app.wait(std::time::Duration::from_millis(600)).unwrap();
+    drag_chip(&mut app, 150.0);
+    see(&mut app, "abcd\u{fffc}");
 }

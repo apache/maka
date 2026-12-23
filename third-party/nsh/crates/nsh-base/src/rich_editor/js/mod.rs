@@ -31,7 +31,9 @@ use nsh_core::{
 pub(crate) use self::{
     commands::{RichCommand, RichCommandName, RichFormat},
     json::SliceJson,
-    plugins::{RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks},
+    plugins::{
+        RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks, take_key_answer,
+    },
 };
 use self::{
     commands::{doc_of, fragment_of, resolve_with},
@@ -75,7 +77,7 @@ fn rect_json(b: &nsh_core::prelude::Bounds<nsh_core::prelude::Points>) -> JsonVa
 // `Send + Sync`: they hold a key into this thread's table; only the
 // thread that made one reaches its function, and dropping the last handle
 // there releases it.
-thread_local! {
+nsh_core::pooled_thread_local! {
     static EVENT_HOOKS: std::cell::RefCell<std::collections::HashMap<u64, Callback<JsonValue>>> =
         std::cell::RefCell::default();
 }

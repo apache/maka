@@ -453,6 +453,11 @@ struct Menu {
     items: Vec<EditorCompletionItem>,
     /// The app's list is not all there is: typing on asks again.
     incomplete: bool,
+    /// Where the caret was when the request that produced this menu was sent.
+    request_pos: EditorPosition,
+    /// UTF-16 length of `request_pos.line` when that request was sent, used to
+    /// carry an explicit `item.range.end` across characters typed since.
+    request_line_utf16: u32,
     /// The items the query matches, best first.
     hits: Vec<Hit>,
     /// Which hit is selected.
@@ -471,6 +476,12 @@ struct Session {
     trigger: EditorCompletionTrigger,
     /// The buffer's version the session was last checked at.
     version: u64,
+    /// The buffer's version when request `id` was issued.
+    requested_version: u64,
+    /// Where the caret was when request `id` was issued.
+    requested_caret: EditorPosition,
+    /// UTF-16 length of `requested_caret.line` when request `id` was issued.
+    requested_line_utf16: u32,
     menu: Option<Menu>,
 }
 
@@ -841,23 +852,42 @@ impl Ed {
             let last = text.chars().next_back();
             let trigger = (primary.is_empty())
                 .then(|| {
-                    self.props
-                        .completion_trigger_characters
-                        .with_untracked(|all| {
-                            all.iter()
-                                .find(|t| {
-                                    !t.is_empty()
-                                        && caret >= t.len()
-                                        && st.buffer.slice(caret - t.len()..caret) == t.as_str()
-                                        && text.ends_with(t.chars().next_back().unwrap_or(' '))
-                                })
-                                .map(|t| t.to_string())
-                        })
+                    let typed_start = caret.saturating_sub(text.len());
+                    let word_begin = word_start(&st, caret);
+                    let find_at = |end: usize, prefix: &str| {
+                        self.props
+                            .completion_trigger_characters
+                            .with_untracked(|all| {
+                                all.iter()
+                                    .find(|t| {
+                                        !t.is_empty()
+                                            && end >= t.len()
+                                            && st.buffer.slice(end - t.len()..end) == t.as_str()
+                                            && prefix
+                                                .ends_with(t.chars().next_back().unwrap_or(' '))
+                                    })
+                                    .map(|t| (end, t.to_string()))
+                            })
+                    };
+                    find_at(caret, text).or_else(|| {
+                        // A single edit may deliver a trigger followed by word
+                        // characters (e.g. `"@foo"` or `".pr"` from a coalesced
+                        // sink edit): fire the trigger with `query_start` right
+                        // after it so the trailing word is kept as the query.
+                        (word_begin < caret && word_begin > typed_start)
+                            .then(|| {
+                                let split = word_begin - typed_start;
+                                (split <= text.len() && text.is_char_boundary(split))
+                                    .then(|| find_at(word_begin, &text[..split]))
+                                    .flatten()
+                            })
+                            .flatten()
+                    })
                 })
                 .flatten();
-            if let Some(character) = trigger {
+            if let Some((start, character)) = trigger {
                 Next::Request(
-                    caret,
+                    start,
                     EditorCompletionTrigger::Character,
                     Some(character),
                     false,
@@ -1033,10 +1063,17 @@ impl Ed {
             let id = inner.last_id;
             let caret = st.primary_head();
             let version = st.buffer.version();
+            let requested_caret = st.position(caret);
+            let requested_line_utf16 = st
+                .position(st.buffer.line_end(st.buffer.line_of(caret)))
+                .column;
             match &mut inner.session {
                 Some(s) if again => {
                     s.id = id;
                     s.version = version;
+                    s.requested_version = version;
+                    s.requested_caret = requested_caret;
+                    s.requested_line_utf16 = requested_line_utf16;
                 }
                 _ => {
                     inner.session = Some(Session {
@@ -1044,6 +1081,9 @@ impl Ed {
                         query_start,
                         trigger,
                         version,
+                        requested_version: version,
+                        requested_caret,
+                        requested_line_utf16,
                         menu: None,
                     });
                 }
@@ -1051,7 +1091,7 @@ impl Ed {
             EditorCompletionRequest {
                 id,
                 offset: utf16_offset(&st.buffer, caret),
-                position: st.position(caret),
+                position: requested_caret,
                 query: st.buffer.slice(query_start..caret),
                 query_start: utf16_offset(&st.buffer, query_start),
                 trigger,
@@ -1093,25 +1133,44 @@ impl Ed {
             self.hide_completions();
             return;
         }
-        let fresh = {
+        let state = {
             let st = self.st.borrow();
             let inner = self.completion.inner.borrow();
             match &inner.session {
                 Some(s) if s.id == id => {
-                    s.version == st.buffer.version() && holds(&st, s.query_start)
+                    let fresh = s.version == st.buffer.version() && holds(&st, s.query_start);
+                    let edited = s.requested_version != st.buffer.version();
+                    let again = (s.query_start, s.trigger);
+                    let req = (s.requested_caret, s.requested_line_utf16);
+                    Some((fresh, edited, again, req))
                 }
                 // Another request since, or a session that ended.
-                _ => return,
+                _ => None,
             }
         };
-        if !fresh || !self.focused.get_untracked() || items.is_empty() {
+        let Some((fresh, edited, (query_start, trigger), (request_pos, request_line_utf16))) =
+            state
+        else {
+            return;
+        };
+        if !fresh || !self.focused.get_untracked() {
             self.hide_completions();
+            return;
+        }
+        if items.is_empty() {
+            if incomplete && edited {
+                self.request_completions(query_start, trigger, None, true);
+            } else {
+                self.hide_completions();
+            }
             return;
         }
         if let Some(s) = &mut self.completion.inner.borrow_mut().session {
             s.menu = Some(Menu {
                 items,
                 incomplete,
+                request_pos,
+                request_line_utf16,
                 hits: Vec::new(),
                 selected: 0,
                 kinds: false,
@@ -1119,6 +1178,9 @@ impl Ed {
         }
         self.hide_inline_completion();
         self.refine_completions();
+        if incomplete && edited {
+            self.request_completions(query_start, trigger, None, true);
+        }
     }
 
     /// Filters the list by the query as it is now, the best match selected.
@@ -1251,7 +1313,21 @@ impl Ed {
             let item = menu.items[hit.index].clone();
             let caret = st.primary_head();
             let range = match item.range {
-                Some(r) => {
+                Some(mut r) => {
+                    // An explicit replacement range was built for the text at
+                    // request time: carry its end across edits typed in the
+                    // query while the list stayed open or the request was in
+                    // flight.
+                    if r.end.line == menu.request_pos.line
+                        && r.end.column >= menu.request_pos.column
+                        && (r.end.line as usize) < st.buffer.line_count()
+                    {
+                        let cur_line_utf16 =
+                            st.position(st.buffer.line_end(r.end.line as usize)).column;
+                        let delta = cur_line_utf16 as i64 - menu.request_line_utf16 as i64;
+                        r.end.column =
+                            (r.end.column as i64 + delta).max(r.start.column as i64) as u32;
+                    }
                     let (a, b) = (st.offset_of(r.start), st.offset_of(r.end));
                     a.min(b)..a.max(b)
                 }
@@ -2092,6 +2168,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: nsh_core::element::FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =

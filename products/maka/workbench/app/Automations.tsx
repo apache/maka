@@ -98,6 +98,7 @@ import {
   codeTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontSizes,
   fontWeights,
@@ -112,6 +113,7 @@ import {
   radius,
   raisedControlStyle,
   raisedShadow,
+  SearchClearButton,
   selectedRowStyle,
   stateLayer,
   textTooltip,
@@ -534,6 +536,7 @@ function SessionPicker(props: {
     <FieldLabel label={tr('Target conversation')} error={props.error}>
       <Popover
         open={open()}
+        {...dropdownMotionProps()}
         onOpenChange={({ open: next }) => {
           open.set(next);
           if (!next) query.set('');
@@ -733,6 +736,7 @@ function TimeZonePicker(props: {
           align="start"
           offset={4}
           margin={8}
+          {...dropdownMotionProps('bottom', 'start')}
           popupStyle={{ ...floatingStyle(), width: 300, maxHeight: 300, padding: 8, gap: 6 }}
           trigger={
             <Button
@@ -3270,15 +3274,10 @@ export function Automations(props: AutomationsProps) {
                     style={{ ...fieldInputStyle(), flex: 1, height: 30 }}
                     focusStyle={{ borderColor: C.accent }}
                   />
-                  <If when={search().trim()}>
-                    <ActionButton
-                      label={tr('Clear')}
-                      icon="close"
-                      iconOnly
-                      tone="quiet"
-                      onPress={() => search.set('')}
-                    />
-                  </If>
+                  <SearchClearButton
+                    visible={Boolean(search().trim())}
+                    onPress={() => search.set('')}
+                  />
                 </View>
               </If>
 

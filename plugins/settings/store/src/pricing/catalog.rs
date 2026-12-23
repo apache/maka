@@ -34,12 +34,22 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     let bytes = zstd::decode_all(&include_bytes!(concat!(env!("OUT_DIR"), "/pricing.zst"))[..])
         .expect("bundled pricing frame");
     let digest = hex::encode(Sha256::digest(&bytes));
-    let prices: Vec<Pricing> = serde_json::from_slice(&bytes).expect("generated model rates");
+    let mut prices: Vec<Pricing> = serde_json::from_slice(&bytes).expect("generated model rates");
     for price in &prices {
         price.validate().expect("valid generated model rate");
     }
+    prices.sort_by(|a, b| a.model_key.cmp(&b.model_key));
     Catalog { prices, digest }
 });
+
+pub(crate) fn lookup(model_key: &str) -> Option<&'static Pricing> {
+    let catalog = &*CATALOG;
+    catalog
+        .prices
+        .binary_search_by(|p| p.model_key.as_str().cmp(model_key))
+        .ok()
+        .map(|idx| &catalog.prices[idx])
+}
 
 pub(crate) fn initialize(connection: &Connection) -> Result<(), StoreError> {
     let catalog = &*CATALOG;

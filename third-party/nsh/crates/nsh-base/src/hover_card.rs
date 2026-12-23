@@ -17,7 +17,7 @@ use std::time::Duration;
 use nsh_core::{element::Style, prelude::*};
 
 use crate::{
-    popup::{OpenChangeReason, OpenState, PopupPresence, StateLooks, lifecycle},
+    popup::{OpenChangeReason, OpenState, PopupPlatform, PopupPresence, StateLooks, lifecycle},
     roving::leave_bar,
 };
 
@@ -60,6 +60,19 @@ pub struct HoverCardProps {
     /// The inline style of the popup, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}`:
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}`:
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// Classes the popup has in its first frame, which its `transition`
     /// classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
@@ -204,6 +217,10 @@ pub fn HoverCard(props: HoverCardProps, cx: Scope<HoverCardEvent>) -> impl IntoE
             starting_style: props.popup_starting_style,
             ending_class: props.popup_ending_class,
             ending_style: props.popup_ending_style,
+            platform: Some(PopupPlatform {
+                macos: props.popup_macos,
+                windows: props.popup_windows,
+            }),
         },
     );
     lifecycle(

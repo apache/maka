@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::host::{HostCx, HostInput, HostList, HostValue, field};
 use crate::{
     AccessibilityCurrent, AccessibilityProp, AccessibilityRole, AccessibilityState, AutoFill,
-    CellSlot, EdgeInsets, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageScales,
+    CellSlot, EdgeInsets, FadingEdge, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageScales,
     ImageSource, KeyboardTaps, ListContentStyle, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ModalProp, Prop, RevealOptions, ScreenProp,
     ScrollAlignment, ScrollProp, StatusBarSetting, StatusBarStyle, Viewability, WindowsBackdrop,
@@ -1034,12 +1034,57 @@ pub(crate) fn accessibility_described_by<I: HostInput>(
     ))
 }
 
-/// `tooltip`: an element (a node JS made), or nothing.
-pub(crate) fn tooltip<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
-    let content = input
-        .node()
-        .map_or(TooltipContent::None, TooltipContent::Node);
+/// `tooltip`: an element (a node JS made), or nothing. Any other value
+/// shows nothing; a truthy one (text, a number) also warns, as the type
+/// (`JSX.Element`) lets text through. Falsy values stay quiet: they are
+/// what `cond && <Tooltip>…</Tooltip>` gives while `cond` is falsy.
+pub(crate) fn tooltip<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    let content = match input.node() {
+        Some(node) => TooltipContent::Node(node),
+        None => {
+            if input.truthy() {
+                cx.warn("`tooltip` takes an element: text goes in a `Tooltip` of `nsh/base`");
+            }
+            TooltipContent::None
+        }
+    };
     Some(Prop::Tooltip(content))
+}
+
+/// `dragValue`: any value but `null` and `undefined`, kept as its JSON
+/// value.
+pub(crate) fn drag_value<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if input.is_nullish() {
+        return Some(Prop::DragValue(None));
+    }
+    match input.json() {
+        Some(json) => Some(Prop::DragValue(Some(crate::drag::DragValue::new(json)))),
+        None => {
+            cx.warn("`dragValue` takes a value JSON can hold".to_owned());
+            Some(Prop::DragValue(None))
+        }
+    }
+}
+
+/// `dragPreview`: an element (a node JS made), or nothing.
+pub(crate) fn drag_preview<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
+    Some(Prop::DragPreview(input.node()))
+}
+
+/// `canDrop`: a function of the value, or nothing (it takes every value).
+pub(crate) fn can_drop<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if input.is_nullish() {
+        return Some(Prop::CanDrop(None));
+    }
+    match input.callback() {
+        Some(handle) => Some(Prop::CanDrop(Some(crate::drag::CanDrop::js(
+            crate::element::Callback::from_handle(handle),
+        )))),
+        None => {
+            cx.warn("`canDrop` takes a function".to_owned());
+            Some(Prop::CanDrop(None))
+        }
+    }
 }
 
 /// `rotation`: `{ angle }`.
@@ -1175,6 +1220,19 @@ pub(crate) fn refresh_indicator<I: HostInput>(input: &I, _: &mut HostCx) -> Opti
     Some(ScrollProp::RefreshIndicator(
         points(input, "height").map(|h| h.max(Points::ZERO)),
     ))
+}
+
+/// `fadingEdgeLength`: a number for both ends, or `{ start, end }`;
+/// negative lengths count as none.
+pub(crate) fn fading_edge<I: HostInput>(input: &I, _: &mut HostCx) -> Option<ScrollProp> {
+    let clamp = |p: Option<Points>| p.unwrap_or_default().max(Points::ZERO);
+    Some(ScrollProp::FadingEdge(match input.as_number() {
+        Some(n) => FadingEdge::both(clamp(Some(Points(n as f32)))),
+        None => FadingEdge {
+            start: clamp(points(input, "start")),
+            end: clamp(points(input, "end")),
+        },
+    }))
 }
 
 /// `contentOffset`: `{ x, y }`.

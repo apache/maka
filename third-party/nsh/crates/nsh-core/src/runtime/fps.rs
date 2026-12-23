@@ -14,7 +14,7 @@ pub(crate) struct Fps;
 impl Fps {
     /// Turns the performance monitor on or off: a panel at the top right
     /// of the app on macOS, one `nsh::fps` log line a second on iOS,
-    /// Windows, Linux and GPUI, a status line in the terminal. Platforms
+    /// Android, Windows, Linux and GPUI, a status line in the terminal. Platforms
     /// without a monitor ignore it; `fpsEnabled()` follows what the
     /// platform did.
     pub(crate) fn set_fps_enabled(enabled: bool, cx: &mut ModuleCx) {

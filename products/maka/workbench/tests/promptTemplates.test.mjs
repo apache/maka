@@ -30,6 +30,7 @@ import {
   isValidPromptTemplateName,
   matchPendingTemplateInsert,
   matchPromptTemplates,
+  promptHistorySearch,
   matchSlashCommands,
   normalizePromptTemplateName,
   pinnedPromptPillState,
@@ -275,6 +276,19 @@ test('promptTemplateEdit validates UTF-16 boundaries via composerCompletionSynta
     'review the diff',
   );
   assert.deepEqual(tokenEdit, { start: 7, end: 11, text: 'review the diff' });
+
+  for (const [start, end, expected] of [
+    [0, 0, 'x\n'],
+    [1, 1, '\nx\n'],
+    [2, 2, '\nx'],
+    [0, 1, 'x'],
+  ]) {
+    assert.deepEqual(promptTemplateEdit('ab', { start, end }, null, 'x'), {
+      start,
+      end,
+      text: expected,
+    });
+  }
 
   const emoji = '😀';
   assert.throws(() => promptTemplateEdit(emoji, { start: 1, end: 1 }, null, 'x'), RangeError);
@@ -846,4 +860,20 @@ test('pinnedPromptPillState reflects sendBlock for send and insert pills and hid
       actionHint: 'insert_or_send',
     },
   );
+});
+
+test('history search returns newest exact texts once and preserves their spelling and identity', () => {
+  const prompts = ['Café', 'tea', 'line 1\nCAFE\u0301', 'tea', 'Café'];
+  const search = promptHistorySearch(prompts);
+  const all = search('');
+  assert.deepEqual(
+    all.map((row) => row.content),
+    ['Café', 'tea', 'line 1\nCAFE\u0301'],
+  );
+  assert.deepEqual(search('  '), all);
+  for (const query of ['café', ' CAFE\u0301 ']) {
+    assert.deepEqual(search(query), [all[0], all[2]]);
+  }
+  assert.deepEqual(search('coffee'), []);
+  assert.deepEqual(promptHistorySearch([])(''), []);
 });

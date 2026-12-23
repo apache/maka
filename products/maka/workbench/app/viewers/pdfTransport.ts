@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { validExcerpt } from '../stageFileQuote.ts';
+
 // Matches MAX_RANGE_BYTES in plugins/workspace/workspace-files/engine/src/files/range.rs.
 export const MAX_RANGE_CHUNK_BYTES = 256 * 1024;
 export const PDF_INITIAL_PROBE_BYTES = 64 * 1024;
@@ -85,7 +87,41 @@ export type PdfZoomMode = 'fit-width' | 'custom';
 
 export type PdfViewerErrorCode = 'password' | 'invalid' | 'version_mismatch' | 'load_failed';
 
+export type PdfAnchor = { left: number; top: number; right: number; bottom: number };
+
+export type PdfSelection = {
+  type: 'selection';
+  docId: number;
+  seq: number;
+  page: number;
+  text: string;
+  anchor: PdfAnchor | null;
+};
+
+export type PdfSelectionEvent =
+  | PdfSelection
+  | { type: 'selection_start' | 'dock' | 'open_ask'; docId: number; seq: number }
+  | { type: 'clear'; docId: number; seq: number; cancelPress?: boolean }
+  | { type: 'blocked'; docId: number; seq: number; reason: 'page' | 'size' };
+
+export type PdfSelectionCommand = {
+  type: 'pin' | 'release' | 'clear_selection' | 'finish_selection';
+  docId: number;
+  seq: number;
+};
+
+function validAnchor(value: unknown): value is PdfAnchor {
+  if (!value || typeof value !== 'object') return false;
+  const { left, top, right, bottom } = value as PdfAnchor;
+  return (
+    [left, top, right, bottom].every((n) => Number.isFinite(n) && n >= 0 && n <= 1) &&
+    left < right &&
+    top < bottom
+  );
+}
+
 export type ViewerInboundMessage =
+  | PdfSelectionEvent
   | { type: 'ready' }
   | { type: 'open_find' }
   | {
@@ -154,6 +190,34 @@ export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | n
       return { type: 'ready' };
     case 'open_find':
       return { type: 'open_find' };
+    case 'selection_start':
+    case 'selection':
+    case 'blocked':
+    case 'clear':
+    case 'dock':
+    case 'open_ask': {
+      const { docId, seq, type } = msg;
+      if (!isPositiveSafeInt(docId) || !isPositiveSafeInt(seq)) return null;
+      if (type === 'selection') {
+        const { page, text, anchor } = msg;
+        if (
+          !isPositiveSafeInt(page) ||
+          typeof text !== 'string' ||
+          !validExcerpt(text) ||
+          (anchor !== null && !validAnchor(anchor))
+        )
+          return { type: 'clear', docId, seq };
+        return { type, docId, seq, page, text, anchor };
+      }
+      if (type === 'blocked') {
+        const { reason } = msg;
+        if (reason !== 'page' && reason !== 'size') return null;
+        return { type, docId, seq, reason };
+      }
+      if (type === 'clear' && typeof msg.cancelPress === 'boolean')
+        return { type, docId, seq, cancelPress: msg.cancelPress };
+      return { type, docId, seq };
+    }
     case 'range_request':
       if (
         !isPositiveSafeInt(msg.docId) ||

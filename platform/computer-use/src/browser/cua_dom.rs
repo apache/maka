@@ -278,3 +278,22 @@ impl Tab {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_script_embeds_expression_safe_helpers() {
+        assert!(
+            !include_str!("cua_dom.js").trim_end().ends_with(';'),
+            "cua_dom.js must be an expression-safe function declaration without a trailing semicolon"
+        );
+        assert!(
+            !include_str!("protected-input.js").trim_end().ends_with(';'),
+            "protected-input.js must be an expression-safe function declaration without a trailing semicolon"
+        );
+        assert!(SNAPSHOT.starts_with("function(request){return ("));
+        assert!(SNAPSHOT.ends_with(");}"));
+    }
+}

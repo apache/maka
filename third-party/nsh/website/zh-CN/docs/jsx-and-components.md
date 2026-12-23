@@ -1,7 +1,7 @@
 ---
 title: JSX 与组件
 description: NSH 如何用 TSX 和 Rust 描述界面：元素、组件、props、children、控制流、ref 和展开，以及 JSX 编译器和 Rust 的构建方法如何生成同样的原生元素。
-order: 30
+order: 10
 group: ui
 demo: guide-components
 ---

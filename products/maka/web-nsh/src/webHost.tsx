@@ -1274,9 +1274,7 @@ class WebHostRuntime {
       setServerDeviceAccess: async () => {
         throw new Error('Changing device access requires the local Host.');
       },
-      builtinServerStatus: async () => null,
       builtinServerInvite: async () => null,
-      fleetServerStatus: async () => null,
       joinMakaServer: async () => null,
       leaveMakaServer: async () => null,
       normalizeRemoteRelayUrl: (url: string) => url,

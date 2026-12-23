@@ -84,6 +84,9 @@ impl Recall {
             if !super::owns_session(&self.prefix, &execution.session_id) {
                 return Err(failed("Recall Session unavailable"));
             }
+            if execution.is_automation() {
+                return Ok(());
+            }
             RecallStore::new(data, self.owner.clone(), self.prefix.clone())
                 .map_err(failed)?
                 .validate_execution(execution.clone(), &call.cancellation)
@@ -117,7 +120,8 @@ impl Recall {
     ) -> Result<indexed::Batch, ToolError> {
         self.check(call).await?;
         let index = self.index(call)?;
-        let exclude = if let Some(execution) = call.identity.agent() {
+        let exclude = if let Some(execution) = call.identity.agent().filter(|e| !e.is_automation())
+        {
             Some(index.exclusion(execution.run_id).await.map_err(failed)?)
         } else {
             None
@@ -130,6 +134,7 @@ impl Recall {
             until: query.until,
             exclude,
             transcript_only,
+            tool_before: query.tool_before,
         };
         let stop = call.cancellation.child_token();
         let _guard = stop.clone().drop_guard();
@@ -145,6 +150,7 @@ impl Recall {
                 Err(error) => indexed::Batch {
                     titles: vec![],
                     hits: vec![],
+                    next_tool_before: None,
                     gaps: vec![format!("Conversation history unavailable: {error}")],
                 },
             };
@@ -241,85 +247,136 @@ impl Recall {
     pub async fn query(
         self: &Arc<Self>,
         mut query: search::Query,
-        call: &Scope,
+        context: &maka_host_runtime::application::Context,
     ) -> Result<RecallPage, String> {
+        const PAGE: usize = 16;
+        let call = context.scope();
         query.validate()?;
-        let found = self
-            .batch(call, &query, 0, 0, true)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut titles = Vec::new();
-        let mut gaps = found.gaps;
-        for record in found.titles {
-            match crate::service::summary_for(&self.data_source, record) {
-                Ok(summary) => titles.push(summary),
-                Err(reason) => {
-                    if query.session_id.is_some() {
-                        return Err(reason);
-                    }
-                    gaps.push(reason);
-                }
-            }
-        }
-        let mut passages = Vec::new();
-        for hit in found.hits {
-            if query
-                .limit
-                .is_some_and(|n| titles.len() + passages.len() >= n)
-            {
-                break;
-            }
-            let address = Self::address(&hit.anchor);
-            let session = match crate::service::summary_for(&self.data_source, hit.session) {
-                Ok(summary) => summary,
-                Err(reason) => {
-                    if query.session_id.is_some() {
-                        return Err(reason);
-                    }
-                    gaps.push(reason);
-                    continue;
-                }
-            };
-            passages.push(RecallPassage {
-                session,
-                anchor_message_id: hit.anchor.message_id,
-                anchor_position: address,
-                through: hit.cut.through_sequence,
-                excerpt: hit.anchor.body,
-                highlights: vec![],
-                matched_terms: hit.matched_terms,
-            });
-        }
+        let streaming = query.limit.is_none();
+        let mut facts = self.facts(call, &query, None).await;
+        let scoped = query.session_id.is_some();
         let stop = call.cancellation.child_token();
         let _guard = stop.clone().drop_guard();
-        let facts = self.facts(call, &query, None).await;
-        gaps.extend(facts.gaps);
-        let terms = query.terms;
-        let passages = self
-            .worker(call, async move {
-                tokio::task::spawn_blocking(move || {
-                    for passage in &mut passages {
-                        let (excerpt, highlights) =
-                            preview::excerpt(&passage.excerpt, &terms, &stop).map_err(failed)?;
-                        passage.excerpt = excerpt;
-                        passage.highlights = highlights;
-                    }
-                    Ok::<_, ToolError>(passages)
-                })
+        let mut gaps = std::mem::take(&mut facts.gaps);
+        let mut sent_titles = std::collections::HashSet::new();
+        let mut sent_turns = std::collections::HashSet::new();
+        if streaming {
+            query.limit = Some(PAGE);
+        }
+        loop {
+            let mut found = self
+                .batch(call, &query, 0, 0, true)
                 .await
-                .map_err(failed)?
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        self.check(call).await.map_err(|e| e.to_string())?;
-        Ok(RecallPage {
-            facts: facts.facts,
-            next_facts_after: facts.next,
-            titles,
-            passages,
-            complete: gaps.is_empty(),
-            gaps,
-        })
+                .map_err(|e| e.to_string())?;
+            gaps.append(&mut found.gaps);
+            let preview = streaming && query.limit == Some(PAGE);
+            let more = streaming
+                && (found.next_tool_before.is_some()
+                    || (preview && (found.titles.len() == PAGE || found.hits.len() == PAGE)));
+            if streaming {
+                found
+                    .titles
+                    .retain(|r| sent_titles.insert(r.metadata.id.clone()));
+                found.hits.retain(|h| {
+                    sent_turns.insert((h.session.metadata.id.clone(), h.anchor.turn_id.clone()))
+                });
+            }
+            let mut titles = found.titles.into_iter();
+            let mut hits = found.hits.into_iter();
+            loop {
+                self.check(call).await.map_err(|e| e.to_string())?;
+                let records = titles.by_ref().take(PAGE).collect::<Vec<_>>();
+                let anchors = hits.by_ref().take(PAGE).collect::<Vec<_>>();
+                let exhausted = titles.len() == 0 && hits.len() == 0;
+                let last = exhausted && !more;
+                let source = self.data_source.clone();
+                let cancel = stop.clone();
+                let (page_titles, passages, errors) = self
+                    .worker(call, async move {
+                        tokio::task::spawn_blocking(move || {
+                            let mut errors = Vec::new();
+                            let mut summary =
+                                |record| match crate::service::summary_for(&source, record) {
+                                    Ok(value) => Ok(Some(value)),
+                                    Err(reason) if scoped => Err(failed(reason)),
+                                    Err(reason) => {
+                                        errors.push(reason);
+                                        Ok(None)
+                                    }
+                                };
+                            let mut page_titles = Vec::with_capacity(records.len());
+                            for record in records {
+                                if let Some(title) = summary(record)? {
+                                    page_titles.push(title);
+                                }
+                            }
+                            let mut passages = Vec::with_capacity(anchors.len());
+                            for hit in anchors {
+                                let Some(session) = summary(hit.session)? else {
+                                    continue;
+                                };
+                                let (excerpt, highlights) = preview::excerpt(
+                                    &hit.anchor.body,
+                                    hit.first_match_folded_byte,
+                                    &hit.matched_terms,
+                                    &cancel,
+                                )
+                                .map_err(failed)?;
+                                passages.push(RecallPassage {
+                                    session,
+                                    anchor_position: Self::address(&hit.anchor),
+                                    anchor_message_id: hit.anchor.message_id,
+                                    through: hit.cut.through_sequence,
+                                    excerpt,
+                                    highlights,
+                                    matched_terms: hit.matched_terms,
+                                });
+                            }
+                            Ok::<_, ToolError>((page_titles, passages, errors))
+                        })
+                        .await
+                        .map_err(failed)?
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                gaps.extend(errors);
+                if !last && page_titles.is_empty() && passages.is_empty() {
+                    if exhausted {
+                        break;
+                    }
+                    continue;
+                }
+                self.check(call).await.map_err(|e| e.to_string())?;
+                let page = RecallPage {
+                    facts: std::mem::take(&mut facts.facts),
+                    next_facts_after: facts.next.take(),
+                    next_tool_before: found.next_tool_before.filter(|_| last && !streaming),
+                    titles: page_titles,
+                    passages,
+                    complete: last && gaps.is_empty() && found.next_tool_before.is_none(),
+                    gaps: if last {
+                        std::mem::take(&mut gaps)
+                    } else {
+                        Vec::new()
+                    },
+                };
+                if last {
+                    return Ok(page);
+                }
+                context
+                    .emit(serde_json::to_value(page).map_err(|e| e.to_string())?)
+                    .await?;
+                if exhausted {
+                    break;
+                }
+            }
+            // The preview discarded non-winning turns. Drain the entire first window once
+            // before moving the exclusive tool cursor, or those turns would disappear.
+            if !preview {
+                query.tool_before = found.next_tool_before;
+            }
+            query.limit = Some(usize::MAX);
+        }
     }
     async fn search_result(
         self: &Arc<Self>,
@@ -330,29 +387,47 @@ impl Recall {
         source_session: Option<&str>,
     ) -> Result<search::ResultSet, ToolError> {
         let found = self.batch(call, query, before, after, false).await?;
-        let mut passages = Vec::with_capacity(found.hits.len());
-        for hit in found.hits {
-            let address = Self::address(&hit.anchor);
-            passages.push(passage(
-                hit.session,
-                address,
-                hit.cut.through_sequence,
-                hit.anchor,
-                hit.messages,
-                hit.matched_terms,
-                hit.score,
-                hit.has_more_before,
-                hit.has_more_after,
-            )?);
-        }
+        let stop = call.cancellation.child_token();
+        let _guard = stop.clone().drop_guard();
+        let passages = self
+            .worker(call, async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut passages = Vec::with_capacity(found.hits.len());
+                    for mut hit in found.hits {
+                        preview::tool_messages(
+                            &mut hit.messages,
+                            Some((&hit.anchor.message_id, hit.first_match_folded_byte)),
+                            &stop,
+                        )
+                        .map_err(failed)?;
+                        passages.push(passage(
+                            hit.session,
+                            Self::address(&hit.anchor),
+                            hit.cut.through_sequence,
+                            hit.anchor,
+                            hit.messages,
+                            hit.matched_terms,
+                            hit.score,
+                            hit.has_more_before,
+                            hit.has_more_after,
+                        )?);
+                    }
+                    Ok::<_, ToolError>(passages)
+                })
+                .await
+                .map_err(failed)?
+            })
+            .await?;
         let facts = self.facts(call, query, source_session).await;
+        let searched_every_session = found.gaps.is_empty() && found.next_tool_before.is_none();
         let mut gaps = found.gaps;
         gaps.extend(facts.gaps);
         Ok(search::ResultSet {
             facts: facts.facts,
             next_facts_after: facts.next,
+            next_tool_before: found.next_tool_before,
             passages,
-            searched_every_session: gaps.is_empty(),
+            searched_every_session,
             gaps,
         })
     }
@@ -363,7 +438,8 @@ impl Recall {
     ) -> Result<search::ResultSet, ToolError> {
         self.check(call).await?;
         let index = self.index(call)?;
-        let exclude = if let Some(execution) = call.identity.agent() {
+        let exclude = if let Some(execution) = call.identity.agent().filter(|e| !e.is_automation())
+        {
             Some(index.exclusion(execution.run_id).await.map_err(failed)?)
         } else {
             None
@@ -374,7 +450,7 @@ impl Recall {
         let scope = call.clone();
         let context = self
             .worker(call, async move {
-                let context = index
+                let mut context = index
                     .context(
                         more.session_id,
                         more.anchor_message_id,
@@ -384,18 +460,24 @@ impl Recall {
                         },
                         None,
                         exclude,
-                        stop,
+                        stop.clone(),
                     )
                     .await
                     .map_err(failed)?;
                 recall.check(&scope).await?;
-                Ok(context)
+                tokio::task::spawn_blocking(move || {
+                    preview::tool_messages(&mut context.messages, None, &stop).map_err(failed)?;
+                    Ok(context)
+                })
+                .await
+                .map_err(failed)?
             })
             .await?;
         let address = Self::address(&context.anchor);
         Ok(search::ResultSet {
             facts: vec![],
             next_facts_after: None,
+            next_tool_before: None,
             passages: vec![passage(
                 context.session,
                 address,
@@ -439,78 +521,6 @@ enum Input {
     More(search::More),
 }
 impl Recall {
-    pub(super) async fn invoke_background(
-        self: &Arc<Self>,
-        session_id: &str,
-        name: &str,
-        input: Value,
-        cancellation: CancellationToken,
-    ) -> Result<Value, ToolError> {
-        if !self.enabled {
-            return Err(failed("Recall access is disabled"));
-        }
-        if cancellation.is_cancelled() || self.stop.is_cancelled() {
-            return Err(failed("Recall cancelled"));
-        }
-        let parsed = match name {
-            "Recall" => {
-                let value: search::ToolQuery =
-                    serde_json::from_value(input).map_err(|e| failed(e.to_string()))?;
-                let (query, before, after) =
-                    value.into_parts().map_err(|e| failed(e.to_string()))?;
-                Input::Search {
-                    query,
-                    before,
-                    after,
-                }
-            }
-            "RecallMore" => {
-                let value: search::More =
-                    serde_json::from_value(input).map_err(|e| failed(e.to_string()))?;
-                value.validate().map_err(|e| failed(e.to_string()))?;
-                Input::More(value)
-            }
-            _ => return Err(failed(format!("unsupported Recall tool: {name}"))),
-        };
-        let request = self
-            .services
-            .request(maka_capabilities::call::Identity::Native, cancellation)
-            .map_err(failed)?;
-        let call = request.scope();
-        let result = async {
-            self.check(call).await?;
-            let found = match parsed {
-                Input::Search {
-                    query,
-                    before,
-                    after,
-                } => {
-                    self.search_result(call, &query, before, after, Some(session_id))
-                        .await?
-                }
-                Input::More(more) => self.more_result(call, more).await?,
-            };
-            self.check(call).await?;
-            let stop = call.cancellation.child_token();
-            let _guard = stop.clone().drop_guard();
-            self.worker(call, async move {
-                tokio::task::spawn_blocking(move || {
-                    let found = preview::tool_passages(found, &stop).map_err(failed)?;
-                    serde_json::to_value(found).map_err(failed)
-                })
-                .await
-                .map_err(failed)?
-            })
-            .await
-        }
-        .await;
-        request
-            .finish()
-            .await
-            .map_err(ToolError::CleanupUnconfirmed)?;
-        result
-    }
-
     pub(super) async fn prepare_native(
         self: &Arc<Self>,
         name: String,
@@ -534,7 +544,7 @@ impl Recall {
         }
         let input: search::Material = serde_json::from_value(input).map_err(invalid)?;
         input.validate().map_err(invalid)?;
-        self.prepare_material(input, context, cancellation, access, semantics)
+        self.prepare_material(input, context, cancellation, Some(access), semantics)
             .await
     }
 }
@@ -577,6 +587,20 @@ impl ToolPreparer for Recall {
                     value.validate().map_err(invalid)?;
                     let offset = value.output_offset;
                     (Input::More(value), offset)
+                }
+                "RecallMaterial" if context.execution.is_automation() => {
+                    let input: search::Material = serde_json::from_value(input).map_err(invalid)?;
+                    input.validate().map_err(invalid)?;
+                    return Ok(recall
+                        .prepare_material(
+                            input,
+                            context,
+                            cancellation,
+                            None,
+                            ToolSemantics::Parallel,
+                        )
+                        .await?
+                        .effect);
                 }
                 "RecallMaterial" => {
                     return Err(ToolRejection::PreparationFailed {
@@ -624,19 +648,24 @@ impl ToolPreparer for Recall {
                                 after,
                             } => {
                                 recall
-                                    .search_result(call, &query, before, after, None)
+                                    .search_result(
+                                        call,
+                                        &query,
+                                        before,
+                                        after,
+                                        call.identity
+                                            .agent()
+                                            .filter(|e| e.is_automation())
+                                            .map(|e| e.session_id.as_str()),
+                                    )
                                     .await?
                             }
                             Input::More(more) => recall.more_result(call, more).await?,
                         };
                         recall.check(call).await?;
-                        let stop = call.cancellation.child_token();
-                        let _guard = stop.clone().drop_guard();
                         recall
                             .worker(call, async move {
                                 tokio::task::spawn_blocking(move || {
-                                    let found =
-                                        preview::tool_passages(found, &stop).map_err(failed)?;
                                     let text = model_page(&found, output_offset.unwrap_or(0))?;
                                     Ok(ToolSuccess::projected(
                                         ToolOutput::Json(
@@ -795,3 +824,5 @@ fn passage(
 }
 mod material;
 mod preview;
+#[cfg(test)]
+mod tests;

@@ -320,6 +320,22 @@ impl Owner {
     pub fn activated(self: &Arc<Self>) {
         if self.store.checkpoint_execution().is_none() {
             self.recover_removed_sessions();
+            let store = self.store.clone();
+            self.background(move |stop| async move {
+                let result = async {
+                    let data = store.data_writer()?;
+                    while !stop.is_cancelled() {
+                        if !maka_agent_state::recall::backfill_step(&data).await? {
+                            break;
+                        }
+                    }
+                    Ok::<_, maka_event_log::StoreError>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::error!(%error, "Recall index backfill stopped");
+                }
+            });
         }
         self.scheduler.bind(self);
         self.todo.bind(self);
@@ -338,6 +354,9 @@ impl Owner {
             self.start_completion_notifications();
             self.start_automatic_memory();
             self.start_root_delivery();
+            if let Some(network) = &self.network {
+                network.bind(joined_rooms::RoomReceiver(Arc::downgrade(self)));
+            }
         }
         let owner = self.clone();
         self.producers.spawn(async move { owner.schedule().await });

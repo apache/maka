@@ -630,9 +630,9 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
         ...(input.stageBotDraft
           ? [
               {
-                icon: 'bot' as const,
+                icon: 'baka' as const,
                 startsGroup: true,
-                title: tr('Send to Maka Bot'),
+                title: tr('Send to Baka'),
                 shortcut: 'mod+shift+enter',
                 run: () => void sendCheckboxTaskToBot(task),
               },
@@ -695,9 +695,9 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
           ...(input.stageBotDraft
             ? [
                 {
-                  icon: 'bot' as const,
+                  icon: 'baka' as const,
                   startsGroup: true,
-                  title: tr('Send to Maka Bot'),
+                  title: tr('Send to Baka'),
                   shortcut: 'mod+shift+enter',
                   run: () =>
                     sendDraftToBot(

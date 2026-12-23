@@ -1,15 +1,33 @@
 Cua Driver Rust SDK and its workspace crates
 Source: https://github.com/trycua/cua
 Fork: https://github.com/maka-agent/cua
-Revision: 168c8320360074958c539cbd0a649f5786a37127
-The pinned fork includes the upstream driver and retains Maka cursor
-ownership and overlay adaptations.
+Revision: 619e28b5fdc5b4d124194c6e968ff7267f0f54e7
+The pinned fork tracks upstream Cua Driver 0.79.1, retains Maka's active
+browser-extension, cursor-overlay, and desktop adaptations, and omits the
+optional LGPL-2.1-or-later KDE keystate Wayland protocol.
 Linked as pinned Cargo Git dependencies. No Cua perception extension or model
 artifacts are included. Transitive dependencies retain their own licenses.
 
 MIT License
 
-Copyright (c) 2025 Cua AI, Inc.
+Copyright (c) 2025-2026 Cua AI, Inc.
+
+Parts of the Cua Driver Rust workspace linked by Maka are derived from, or
+generate bindings from, the following MIT-licensed projects:
+
+- trope-cua (https://github.com/voctory/trope-cua)
+  Copyright (c) 2026 Victor Vannara
+- Interface-Agent (https://github.com/francedot/Interface-Agent)
+  Copyright (c) 2024 Francesco Bonacci
+- yabai (https://github.com/koekeishiya/yabai)
+  Copyright (c) 2019 Åsmund Vikane
+- T3 Code (https://github.com/pingdotgg/t3code)
+  Copyright (c) 2026 T3 Tools Inc.
+- virtual-keyboard-unstable-v1 (Wayland protocol definition)
+  Copyright (c) 2008-2011 Kristian Høgsberg
+  Copyright (c) 2010-2013 Intel Corporation
+  Copyright (c) 2012-2013 Collabora, Ltd.
+  Copyright (c) 2018 Purism SPC
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -29,10 +47,43 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+hyprland-toplevel-export-v1 Wayland protocol definition (Linux builds)
+Source: https://github.com/hyprwm/hyprland-protocols
+
+BSD 3-Clause License
+
+Copyright (c) 2022 Vaxry
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING FROM, OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 Inter typeface embedded by Cua's cursor label renderer
 Source: https://github.com/rsms/inter
 
-Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

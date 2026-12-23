@@ -1,7 +1,8 @@
 //! How a menu presents itself on a tablet: on an iPad, an Android tablet or
-//! a touch tablet's browser whose horizontal size class is regular, a popup
-//! at its trigger as on the desktops (it reports where it went); in a
-//! compact width and on a phone, the sheet (which reports no position).
+//! a touch tablet's browser whose horizontal size class is regular, and on
+//! a foldable iPhone's inner screen (regular in both classes), a popup at
+//! its trigger as on the desktops (it reports where it went); in a compact
+//! width and on a phone, the sheet (which reports no position).
 //! Resizing a tablet's window across its size class presents the next
 //! opening the other way, and an open menu stays open in its new
 //! presentation. A press outside a tablet's popup only closes it, as a
@@ -25,13 +26,26 @@ const GONE: Duration = Duration::from_secs(5);
 /// `os` in `idiom`, its horizontal size class `width` as the platform
 /// reports it (`None`: from the window's width).
 fn start(os: Os, idiom: Idiom, width: Option<SizeClass>) -> Headless {
+    launch(os, idiom, Size::new(px(834.0), px(1194.0)), width, None)
+}
+
+/// The menus in a `window` on `os` in `idiom`, its size classes as the
+/// platform reports them (`None`: from the window's size).
+fn launch(
+    os: Os,
+    idiom: Idiom,
+    window: Size<Points>,
+    width: Option<SizeClass>,
+    height: Option<SizeClass>,
+) -> Headless {
     let mut config = EngineConfig {
-        viewport: Size::new(px(834.0), px(1194.0)),
+        viewport: window,
         ..EngineConfig::new(nsh_testing::windowed_root::<Menus>())
     };
     config.environment.os = os;
     config.environment.idiom = idiom;
     config.environment.horizontal_size_class = width;
+    config.environment.vertical_size_class = height;
     let mut app = Headless::start(config).expect("the engine starts");
     app.first_render().unwrap();
     app
@@ -39,6 +53,18 @@ fn start(os: Os, idiom: Idiom, width: Option<SizeClass>) -> Headless {
 
 fn ipad(width: SizeClass) -> Headless {
     start(Os::Ios, Idiom::Pad, Some(width))
+}
+
+/// The menus on an iPhone whose size classes UIKit reports as `width` and
+/// `height` (the window's size stands in only for a class not reported).
+fn iphone(width: SizeClass, height: SizeClass) -> Headless {
+    launch(
+        Os::Ios,
+        Idiom::Phone,
+        Size::new(px(834.0), px(1194.0)),
+        Some(width),
+        Some(height),
+    )
 }
 
 /// A File menu at (40, 100) and a photo's context menu below it, each
@@ -124,11 +150,72 @@ fn an_android_tablet_in_a_regular_width_opens_a_popup_like_the_ipad() {
 }
 
 #[test]
+fn a_foldable_iphones_inner_screen_opens_a_popup_like_the_ipad() {
+    // The phone idiom, but UIKit reports the inner screen regular in both
+    // classes, as an iPad's window.
+    let mut app = iphone(SizeClass::Regular, SizeClass::Regular);
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+}
+
+#[test]
+fn a_large_iphone_in_landscape_keeps_the_sheet() {
+    // Regular in width, compact in height: still a phone.
+    let mut app = iphone(SizeClass::Regular, SizeClass::Compact);
+    open_file(&mut app);
+    assert!(app.shows("Side: None"), "a sheet, placed by no anchor");
+}
+
+#[test]
+fn folding_an_iphone_switches_the_presentation() {
+    // Its outer screen is compact in width: the sheet.
+    let mut app = iphone(SizeClass::Compact, SizeClass::Regular);
+    open_file(&mut app);
+    assert!(app.shows("Side: None"), "the outer screen: the sheet");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("New", GONE).unwrap();
+    app.set_environment("opened out", |e| {
+        e.horizontal_size_class = Some(SizeClass::Regular)
+    })
+    .unwrap();
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+    // Open while the phone folds: it stays open, as the sheet.
+    app.set_environment("folded", |e| {
+        e.horizontal_size_class = Some(SizeClass::Compact)
+    })
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    assert!(app.shows("New"), "still open, in the sheet");
+}
+
+#[test]
+fn an_iphones_height_class_switches_the_presentation() {
+    // Regular in width but compact in height: the sheet.
+    let mut app = iphone(SizeClass::Regular, SizeClass::Compact);
+    open_file(&mut app);
+    assert!(app.shows("Side: None"), "compact in height: the sheet");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("New", GONE).unwrap();
+    app.set_environment("regular height", |e| {
+        e.vertical_size_class = Some(SizeClass::Regular)
+    })
+    .unwrap();
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+    // Open while the height turns compact: it stays open, as the sheet.
+    app.set_environment("compact height", |e| {
+        e.vertical_size_class = Some(SizeClass::Compact)
+    })
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    assert!(app.shows("New"), "still open, in the sheet");
+}
+
+#[test]
 fn a_compact_tablet_and_a_phone_open_the_sheet() {
     for (os, idiom, width) in [
         (Os::Ios, Idiom::Pad, Some(SizeClass::Compact)),
-        // A large phone in landscape is regular in width: still a phone.
-        (Os::Ios, Idiom::Phone, Some(SizeClass::Regular)),
         // An Android phone: the 834-point window is regular in width, but
         // a phone keeps the sheet. (A narrow Android tablet window is in the
         // resizing test below.)

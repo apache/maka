@@ -101,7 +101,7 @@ project:
     min_hours: 72
     vote_recipients:
       to: dev@maka.apache.org
-    start_vote_subject: "[VOTE] Release Apache Maka (Incubating) {{VERSION}}"
+    start_vote_subject: "[VOTE] Release Apache Maka (Incubating) {{VERSION}} revision {{REVISION}}"
     start_vote_template: |
       Hello everyone,
 
@@ -176,6 +176,7 @@ project:
 github:
   description: >-
     Apache Maka (Incubating) is a high-performance agent workspace that keeps a complete record of everything it did.
+  homepage: https://maka.apache.org
   labels:
     - ai
     - ai-agent

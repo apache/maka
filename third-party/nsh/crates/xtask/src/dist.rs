@@ -3,6 +3,7 @@
 //! ```text
 //! dist/nsh/bin/nsh                                             the CLI
 //! dist/nsh/runtime/ios/iphoneos/nsh-ios-app                    packaged app runner
+//! dist/nsh/runtime/ios/iphoneos/nsh-ios-host                   development host (devices)
 //! dist/nsh/runtime/ios/iphonesimulator/{nsh-ios-app,nsh-ios-host}
 //! dist/nsh/runtime/ios/maccatalyst/nsh-ios-host                development host
 //! dist/nsh/runtime/macos/{nsh-macos-host,nsh-macos-app}        development host, packaged app runner
@@ -256,7 +257,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         .into_iter()
         .filter(|_| android)
     {
-        let built = android::build(true, dev, &abis)?;
+        let built = android::build(true, dev, &abis, false, None)?;
         let dest = out.join("runtime/android").join(name);
         copy(&built.join("classes.dex"), &dest.join("classes.dex"))?;
         for abi in &abis {
@@ -283,7 +284,8 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         crate::ios::xcframeworks(
             &out.join("embed/ios"),
             &out.join("work"),
-            crate::ios::Options::default(),
+            &crate::ios::Options::default(),
+            None,
         )?;
         fs::remove_dir_all(out.join("work"))?;
     }
@@ -466,7 +468,17 @@ fn ios_runtimes(release: &Path, out: &Path) -> anyhow::Result<()> {
             &out.join("runtime/ios").join(dir).join("nsh-ios-app"),
         )?;
     }
-    for (triple, dir) in [(IOS_SIM, "iphonesimulator"), (CATALYST, "maccatalyst")] {
+    let hosts: &[(&str, &str)] = if WITH_IOS_DEVICES {
+        // The device's: `nsh run`/`nsh test --target ios --device <paired>`.
+        &[
+            (IOS, "iphoneos"),
+            (IOS_SIM, "iphonesimulator"),
+            (CATALYST, "maccatalyst"),
+        ]
+    } else {
+        &[(IOS_SIM, "iphonesimulator"), (CATALYST, "maccatalyst")]
+    };
+    for &(triple, dir) in hosts {
         cargo(
             &[
                 "build",

@@ -68,6 +68,7 @@ import {
   composerToolbarChevronSize,
   composerToolbarControlStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontSizes,
   fontWeights,
@@ -92,10 +93,7 @@ type SelectionAction = {
   label?: string | null;
 };
 type EffortAction = SelectionAction & { level: string };
-type ModelsPage = Pick<
-  Extract<AgentModelsPage, { kind: 'ready' }>,
-  'revision' | 'next' | 'choices'
->;
+type ModelsPage = Extract<AgentModelsPage, { kind: 'ready' }>;
 type ModelMenuHandle = { instance: number; cancel(): void; dismiss(): void };
 type ModelTarget = { sessionId: string; instance: number | null };
 type ModelOwner = Pick<
@@ -164,6 +162,7 @@ export function ModelSelect(props: {
       align="end"
       offset={8}
       margin={8}
+      {...dropdownMotionProps('top', 'end')}
       style={{ minWidth: 0, flexShrink: 1, maxWidth: '100%', alignItems: 'flex-end' }}
       popupStyle={{
         ...floatingStyle(),
@@ -294,6 +293,7 @@ function ModelMenu(props: {
   let modelsQueued = false;
   let restartQueued = false;
   let pageSearch = '';
+  let watchedPage: ModelsPage | null = null;
   let subscription: { close(): Promise<void> } | null = null;
   const searchFocused = signal(false);
   let list: ListRef | undefined;
@@ -400,18 +400,22 @@ function ModelMenu(props: {
         const sameSearch = search === pageSearch;
         const focused = () => (sameSearch ? choices()[index()] : undefined);
         const count = reset ? (sameSearch ? Math.max(16, choices().length) : 16) : 0;
+        let firstPage = reset && !search ? watchedPage : null;
         let previousPage = reset ? null : page();
         let changed = false;
         try {
           do {
             if (previousPage && !previousPage.next) break;
-            const result = await host.query(
-              'agent',
-              'models',
-              previousPage?.next
-                ? { kind: 'continue', revision: previousPage.revision, cursor: previousPage.next }
-                : { kind: 'start', query: search },
-            );
+            const result: AgentModelsPage =
+              firstPage ??
+              (await host.query(
+                'agent',
+                'models',
+                previousPage?.next
+                  ? { kind: 'continue', revision: previousPage.revision, cursor: previousPage.next }
+                  : { kind: 'start', query: search },
+              ));
+            firstPage = null;
             if (!active() || reading !== generation) break;
             if (result.kind === 'changed') {
               if (changed)
@@ -422,11 +426,9 @@ function ModelMenu(props: {
               previousPage = null;
               continue;
             }
-            const nextPage = {
-              revision: result.revision,
-              next: result.next,
-              choices: [...(previousPage?.choices ?? []), ...result.choices],
-            };
+            const nextPage: ModelsPage = previousPage
+              ? { ...result, choices: [...previousPage.choices, ...result.choices] }
+              : result;
             refreshing.set(result.refreshing);
             if (
               nextPage.next &&
@@ -478,6 +480,7 @@ function ModelMenu(props: {
         const result = await opened.next();
         if (!active() || result === null) break;
         if (result.kind !== 'ready') continue;
+        watchedPage = result;
         refreshing.set(result.refreshing);
         if (page()?.revision !== result.revision) {
           void loadModels(true);
@@ -486,11 +489,15 @@ function ModelMenu(props: {
       }
     } catch (reason) {
       if (active()) error.set(errorText(reason, 'Could not load models.'));
+    } finally {
+      watchedPage = null;
     }
   })();
 
   const retryCatalog = () => {
-    if (active() && !pending()) void loadModels(true);
+    if (!active() || pending()) return;
+    watchedPage = null;
+    void loadModels(true);
   };
   const retryPolicy = () => {
     if (active() && !pending()) void owner.refreshModel();
@@ -585,7 +592,9 @@ function ModelMenu(props: {
                   <Button
                     accessibilityLabel={tr('Use {model} · {connection}', {
                       model: choice().label,
-                      connection: choice().sourceName,
+                      connection: choice().hostName
+                        ? `${choice().hostName} · ${choice().sourceName}`
+                        : choice().sourceName,
                     })}
                     disabled={pending()}
                     selected={checked()}

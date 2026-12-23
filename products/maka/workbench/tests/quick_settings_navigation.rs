@@ -102,6 +102,55 @@ fn fixture_app(fixture: &str) -> nsh_testing::Headless {
     )
 }
 
+#[test]
+fn model_picker_uses_watch_page_until_search() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.wait_for("text:Searches:[]").unwrap();
+    app.type_text("label:Search models and sources", "k")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k"]"#).unwrap();
+    app.wait_for("role:button[Use Plain model · DeepSeek]")
+        .unwrap();
+    assert!(!app.shows("Reasoning model"));
+    app.send_host_event("fixture.publish", serde_json::json!({}))
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k","k"]"#).unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k","k"]"#).unwrap();
+}
+
+#[test]
+fn model_picker_retry_queries_after_watch_failure() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "watchFailed": true,
+            "choices": [{
+                "label": "New model", "sourceName": "Cloud", "thinkingLevels": [],
+                "selection": {"kind": "model", "connectionId": "cloud", "modelId": "new"}
+            }]
+        }),
+    )
+    .unwrap();
+    app.wait_for("role:button[Retry model catalog]").unwrap();
+    app.press("role:button[Retry model catalog]").unwrap();
+    app.wait_for(r#"text:Searches:[""]"#).unwrap();
+    app.wait_for("role:button[Use New model · Cloud]").unwrap();
+}
+
 fn sidebar_hover_app(os: Os) -> nsh_testing::Headless {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-hover-peek.tsx",
@@ -479,11 +528,12 @@ fn sidebar_hover_peek_macos_handoff_pin_scroll_and_clean_unmount() {
     app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_FLOATING).unwrap();
 
-    // Leaving closes after the delay and leaves no hidden focusable controls behind.
+    // Leaving closes after the hover delay + 150ms Presence exit and leaves no focusable controls behind.
     app.hover(SIDEBAR_AWAY).unwrap();
     app.run_for(SIDEBAR_HOVER_CLOSE_DELAY / 2).unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(true));
-    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY).unwrap();
+    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY + std::time::Duration::from_millis(200))
+        .unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
     assert_eq!(
         app.screen().matches("role:button[Navigation actions]"),
@@ -1032,6 +1082,12 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 }
 
+fn close_whats_new(app: &mut nsh_testing::Headless) {
+    app.press("role:button[Done]").unwrap();
+    app.wait_for_gone("role:button[Done]", Duration::from_secs(3))
+        .unwrap();
+}
+
 #[test]
 fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() {
     let mut app = fixture_app("tests/fixtures/whats-new.tsx");
@@ -1052,18 +1108,18 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
 
     // Switching UI locale to zh-CN selects localized highlights in the modal; unmatched ja falls back to English.
     app.wait_for("text:Added PDF preview").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     app.wait_for("text:dismissed:1").unwrap();
     app.press("role:button[Locale zh-CN]").unwrap();
     app.press("role:button[Manual What's New]").unwrap();
     app.wait_for("text:新增 PDF 预览").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     app.press("role:button[Locale ja]").unwrap();
     app.press("role:button[Manual What's New]").unwrap();
     app.wait_for("text:Added PDF preview").unwrap();
 
     // Closing the details dialog hides the modal cleanly.
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     app.wait_for("text:dismissed:1").unwrap();
     assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
     assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
@@ -1071,7 +1127,7 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
     // Manual reopen from Settings always works even after dismissal.
     app.press("role:button[Manual What's New]").unwrap();
     app.wait_for("text:What's New in 0.4.0").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
     assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
 }
 
@@ -1102,7 +1158,7 @@ fn whats_new_banner_requires_resolved_notes_for_active_locale_while_manual_open_
     )
     .unwrap();
     app.wait_for("role:button[Full release notes]").unwrap();
-    app.press("role:button[Done]").unwrap();
+    close_whats_new(&mut app);
 }
 
 #[test]
@@ -1396,7 +1452,7 @@ fn whats_new_short_viewports_keep_sidebar_footer_and_modal_chrome_unclipped() {
         header_bounds,
         done_bounds
     );
-    short_modal.press("role:button[Done]").unwrap();
+    close_whats_new(&mut short_modal);
     assert_eq!(
         short_modal.screen().matches("text:What's New in 0.4.0"),
         Ok(false)
@@ -1699,4 +1755,103 @@ fn role_select_hover_does_not_shift_rows_or_leave_footer_gap() {
         short_footer.bounds.origin.y.0 >= 0.0,
         "short viewport pushed footer above viewport: {short_footer:?}"
     );
+}
+
+#[test]
+fn plugin_error_escape_hatches_render_and_trigger_by_root_scope() {
+    let mut app = fixture_app("tests/fixtures/plugin-error-escape-hatch.tsx");
+    app.wait_for("text:Could not load this panel. Remote plugin bundle failed to load")
+        .unwrap();
+
+    // Remote state shows Retry, Switch to this computer, and Open settings; each invokes its callback.
+    app.wait_for("role:button[Retry]").unwrap();
+    app.wait_for("role:button[Switch to this computer]")
+        .unwrap();
+    app.wait_for("role:button[Open settings]").unwrap();
+
+    app.press("role:button[Switch to this computer]").unwrap();
+    app.wait_for("text:counts:retry=0,local=1,settings=0")
+        .unwrap();
+
+    app.press("role:button[Open settings]").unwrap();
+    app.wait_for("text:counts:retry=0,local=1,settings=1")
+        .unwrap();
+
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for("text:counts:retry=1,local=1,settings=1")
+        .unwrap();
+
+    // Narrow sidebar width wraps buttons cleanly within container bounds without clipping.
+    app.press("role:button[Narrow Width]").unwrap();
+    app.wait_until(
+        "narrow container resized to 220px",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout("Error Panel Container")
+                .ok()
+                .flatten()
+                .is_some_and(|info| info.bounds.size.width.0 <= 221.0)
+        },
+    )
+    .unwrap();
+    let container = app
+        .screen()
+        .layout("Error Panel Container")
+        .unwrap()
+        .expect("container layout");
+    let container_left = container.bounds.origin.x.0;
+    let container_right = container_left + container.bounds.size.width.0;
+    for label in [
+        "role:button[Retry]",
+        "role:button[Switch to this computer]",
+        "role:button[Open settings]",
+    ] {
+        let btn = app.screen().layout(label).unwrap().expect(label);
+        let btn_left = btn.bounds.origin.x.0;
+        let btn_right = btn_left + btn.bounds.size.width.0;
+        assert!(
+            !btn.clipped && btn_left >= container_left - 0.5 && btn_right <= container_right + 0.5,
+            "narrow sidebar overflowed or clipped {label}: btn={btn:?}, container={container:?}"
+        );
+    }
+
+    // Local state hides Switch to this computer while keeping Retry and Open settings.
+    app.press("role:button[Set Local]").unwrap();
+    app.wait_until(
+        "local state hides Switch to this computer",
+        Duration::from_secs(2),
+        |screen| screen.matches("role:button[Switch to this computer]") == Ok(false),
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
+    assert_eq!(app.screen().matches("role:button[Open settings]"), Ok(true));
+
+    // When settings are already open, Open settings is suppressed.
+    app.press("role:button[Set Remote]").unwrap();
+    app.press("role:button[Hide Settings]").unwrap();
+    app.wait_until(
+        "open settings hidden while settings overlay is open",
+        Duration::from_secs(2),
+        |screen| screen.matches("role:button[Open settings]") == Ok(false),
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
+    assert_eq!(
+        app.screen().matches("role:button[Switch to this computer]"),
+        Ok(true)
+    );
+
+    // Without shell recovery registered, only Retry remains.
+    app.press("role:button[Clear Recovery]").unwrap();
+    app.wait_until(
+        "cleared recovery leaves only Retry",
+        Duration::from_secs(2),
+        |screen| {
+            screen.matches("role:button[Switch to this computer]") == Ok(false)
+                && screen.matches("role:button[Open settings]") == Ok(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
 }

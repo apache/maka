@@ -1,0 +1,13 @@
+[package]
+name = "web-by-name-fixture"
+description = "A component that makes a sibling of its UI set only by name: the web's check that a TSX entry loads its part on demand (tests/web/by-name)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nsh-core.workspace = true

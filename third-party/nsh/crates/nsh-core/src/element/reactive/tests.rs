@@ -58,6 +58,36 @@ fn a_signal_reuses_its_value_unless_a_reader_still_holds_it() {
 }
 
 #[test]
+fn a_panicking_update_keeps_the_signal_readable_and_notifies() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    run(
+        move || {
+            let list = signal(vec![1]);
+            effect(move || log.borrow_mut().push(list.get()));
+            list
+        },
+        |list| {
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                list.update(|v| {
+                    v.push(2);
+                    panic!("update failed");
+                });
+            }));
+            assert!(failed.is_err());
+            assert_eq!(
+                list.get_untracked(),
+                [1, 2],
+                "the change made before the panic stays"
+            );
+            assert_eq!(*seen.borrow(), [vec![1], vec![1, 2]], "readers see it");
+            list.update(|v| v.push(3));
+            assert_eq!(list.get_untracked(), [1, 2, 3]);
+        },
+    );
+}
+
+#[test]
 fn equality_disposing_a_signal_cannot_write_its_replacement() {
     #[derive(Clone, Default)]
     struct OnCompare(Option<Rc<dyn Fn() -> bool>>);
@@ -958,5 +988,227 @@ fn dropping_replaced_signal_value_that_disposes_owner_skips_notification() {
             assert!(!owner.is_live(), "old value's Drop disposed the owner");
             assert_eq!(runs.get(), 2, "disposed signal must not notify again");
         }
+    }
+}
+
+/// A handler's batch runs its effects once at its end; `flush` (what a
+/// component API read does) runs what it queued so far, and the batch goes
+/// on for the writes after it. Outside a handler's batch, or in an effect,
+/// `flush` does nothing.
+#[test]
+fn a_flush_in_a_handler_batch_runs_its_effects_so_far() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    run(
+        move || {
+            let n = signal(0);
+            effect(move || log.borrow_mut().push(n.get()));
+            n
+        },
+        |n| {
+            crate::reactive::handler_batch(Rust, || {
+                n.set(1);
+                n.set(2);
+                assert_eq!(*seen.borrow(), [0]);
+                crate::reactive::flush(Rust);
+                assert_eq!(*seen.borrow(), [0, 2]);
+                // Nothing queued: nothing runs.
+                crate::reactive::flush(Rust);
+                n.set(3);
+                assert_eq!(*seen.borrow(), [0, 2]);
+            });
+            assert_eq!(*seen.borrow(), [0, 2, 3]);
+            // A plain batch is not brought forward.
+            batch(|| {
+                n.set(4);
+                crate::reactive::flush(Rust);
+                assert_eq!(*seen.borrow(), [0, 2, 3]);
+            });
+            assert_eq!(*seen.borrow(), [0, 2, 3, 4]);
+        },
+    );
+}
+
+#[test]
+fn owner_parent_after_compact_returns_none_without_panicking() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (placeholder, ()) = create_root(|| ());
+    let (parent, ()) = create_root(|| ());
+    placeholder.dispose();
+    let (child, ()) = parent.run(|| create_root(|| ()));
+    let parent_id = parent.0.expect("parent handle").id;
+    let child_id = child.0.expect("child handle").id;
+    assert!(child_id < parent_id, "child reused lower slot");
+
+    parent.dispose();
+    graph().compact();
+    assert!(
+        graph().slots().1 <= parent_id as usize,
+        "parent slot was popped by compact()"
+    );
+
+    assert!(
+        child.parent().is_none(),
+        "compacted parent returns None without panicking"
+    );
+    assert!(boundary_of(child).is_none());
+
+    // Growing the arena back past `parent_id` must not resurrect a stale parent link.
+    let (recreated, ()) = create_root(|| ());
+    assert_eq!(recreated.0.expect("recreated handle").id, parent_id);
+    assert!(
+        child.parent().is_none(),
+        "reused parent slot with a newer generation still returns None"
+    );
+
+    recreated.dispose();
+    child.dispose();
+}
+
+/// A shared element's resize mode is passed as a value, as other options
+/// are (`View::shared_resize(SharedResize::Scale)`).
+#[test]
+fn a_shared_resize_value_is_static() {
+    let r: Reactive<crate::SharedResize> = crate::SharedResize::Scale.into_reactive();
+    assert!(matches!(r, Reactive::Static(crate::SharedResize::Scale)));
+    let _ = crate::element::view().shared_resize(crate::SharedResize::Clip);
+}
+
+/// Debug builds report a signal written inside an effect or a component
+/// body, whichever way the Rust code writes it: `set` as much as `update`.
+#[cfg(debug_assertions)]
+mod write_warnings {
+    use std::sync::Once;
+
+    use super::*;
+
+    thread_local! {
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "nsh_core::reactive" && metadata.level() == log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                WARNINGS.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURE: Capture = Capture;
+
+    fn capture() {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            if log::set_logger(&CAPTURE).is_ok() {
+                log::set_max_level(log::LevelFilter::Warn);
+            }
+        });
+        WARNINGS.with_borrow_mut(Vec::clear);
+    }
+
+    fn take() -> Vec<String> {
+        WARNINGS.with_borrow_mut(std::mem::take)
+    }
+
+    #[test]
+    fn sets_in_effects_are_reported_like_updates() {
+        capture();
+        run(
+            || {
+                let source = signal(0);
+                let by_set = signal(0);
+                let by_try_set = signal(0);
+                let by_update = signal(0);
+                let made = line!() + 1;
+                effect(move || {
+                    let value = source.get();
+                    by_set.set(value);
+                    by_try_set.try_set(value);
+                    by_update.update(|n| *n = value);
+                });
+                (source, by_set, by_try_set, by_update, made)
+            },
+            |(source, _, _, _, made)| {
+                let warnings = take();
+                assert_eq!(warnings.len(), 3, "{warnings:?}");
+                assert!(
+                    warnings.iter().all(|w| w.contains("written in an effect")),
+                    "{warnings:?}"
+                );
+                // Each names the line that wrote and where the effect was made.
+                let file = file!();
+                for (warning, line) in warnings.iter().zip([made + 2, made + 3, made + 4]) {
+                    assert!(
+                        warning.contains(&format!(" at {file}:{line}:")),
+                        "{warning}"
+                    );
+                    assert!(
+                        warning.contains(&format!("(effect made at {file}:{made}:")),
+                        "{warning}"
+                    );
+                }
+                // Once per signal and generation, as `update` already was.
+                source.set(1);
+                assert!(take().is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn sets_in_component_bodies_are_reported_like_updates() {
+        capture();
+        run(
+            || {
+                let outer = signal(0);
+                let other = signal(0);
+                let owner = create_root(|| {
+                    r::component_body(Rust, || {
+                        outer.set(1);
+                        other.update(|n| *n += 1);
+                        // The body's own signal is not reported.
+                        let own = signal(0);
+                        own.set(1);
+                    });
+                })
+                .0;
+                (outer, other, owner)
+            },
+            |(_, _, owner)| {
+                let warnings = take();
+                assert_eq!(warnings.len(), 2, "{warnings:?}");
+                assert!(
+                    warnings
+                        .iter()
+                        .all(|w| w.contains("written in a component body")),
+                    "{warnings:?}"
+                );
+                owner.dispose();
+            },
+        );
+    }
+
+    #[test]
+    fn untracked_sets_are_not_reported() {
+        capture();
+        run(
+            || {
+                let target = signal(0);
+                effect(move || untracked(|| target.set(1)));
+                target
+            },
+            |target| {
+                target.set(2);
+                assert!(take().is_empty());
+            },
+        );
     }
 }

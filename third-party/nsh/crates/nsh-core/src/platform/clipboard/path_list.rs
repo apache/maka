@@ -34,27 +34,59 @@ pub fn files_from_text(text: &str) -> Option<Vec<String>> {
         return None;
     }
     let words = words(text)?;
-    (!words.is_empty()).then(|| {
-        words
-            .into_iter()
-            .map(|word| {
-                if file_uri(&word) {
-                    word
-                } else {
-                    super::file_url(&word)
-                }
-            })
-            .collect()
+    if words.is_empty() {
+        return None;
+    }
+    words
+        .into_iter()
+        .map(|word| {
+            let uri = if file_uri(&word) {
+                word
+            } else {
+                super::file_url(&word)
+            };
+            valid_file_uri(&uri).then_some(uri)
+        })
+        .collect()
+}
+
+fn valid_file_uri(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|uri| {
+        uri.scheme() == "file" && uri.query().is_none() && uri.fragment().is_none()
     })
 }
 
 fn absolute(value: &str, quoted: bool) -> bool {
-    value
-        .strip_prefix('/')
-        .is_some_and(|path| quoted || path.contains('/'))
+    posix_path(value, quoted)
         || drive_path(value)
-        || value.starts_with("\\\\")
-        || file_uri(value) && url::Url::parse(value).is_ok()
+        || value.strip_prefix(r"\\?\").is_some_and(drive_path)
+        || unc_path(value)
+        || file_uri(value) && valid_file_uri(value)
+}
+
+fn posix_path(value: &str, quoted: bool) -> bool {
+    let Some(rest) = value.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return false;
+    }
+    quoted || rest.contains('/')
+}
+
+fn unc_path(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("\\\\") else {
+        return false;
+    };
+    let Some((host, share)) = rest.split_once(['\\', '/']) else {
+        return false;
+    };
+    !host.is_empty()
+        && !share.is_empty()
+        && !share.starts_with(['\\', '/'])
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
 }
 
 fn file_uri(value: &str) -> bool {
@@ -161,6 +193,13 @@ mod tests {
             Some(vec!["file:///C:/Users/A%20B/image.png".into()])
         );
         assert_eq!(
+            files_from_text(r#""\\?\C:\Docs\a b.txt" \\?\d:/a"#),
+            Some(vec![
+                "file:///C:/Docs/a%20b.txt".into(),
+                "file:///d:/a".into(),
+            ])
+        );
+        assert_eq!(
             files_from_text(r#""\\wsl.localhost\Ubuntu\tmp\a b.png""#),
             Some(vec!["file://wsl.localhost/Ubuntu/tmp/a%20b.png".into()])
         );
@@ -183,6 +222,23 @@ mod tests {
             "'/tmp/a.png' && '/tmp/b.png'",
             "'/tmp/a.png' ''",
             "https://example.com/a.png",
+            "//88x45h=EY:507Zr4=Tkpw26xm6TQ9@",
+            "'//88x45h=EY:507Zr4=Tkpw26xm6TQ9@'",
+            "//comment",
+            "//example.com/path",
+            "///root",
+            "/",
+            "'/'",
+            r"\\host-only",
+            r"\\host\\file",
+            r"\\host\/file",
+            r"\\bad=host\share\file.txt",
+            r"\\?\C:relative",
+            r"\\?\1:\a",
+            r"\\?\Volume{x}\a",
+            "file://88x45h=EY:507Zr4=Tkpw26xm6TQ9@/",
+            "file:///tmp/a.png?raw=1",
+            "file:///tmp/a.rs#L10",
         ] {
             assert_eq!(files_from_text(text), None, "native text paste: {text}");
         }
