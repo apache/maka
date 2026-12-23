@@ -95,6 +95,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       <ResourcePane
         resources={resources}
         docked={input()?.docked ?? true}
+        sidebarDocked={input()?.sidebarDocked}
         fileDropTarget={(sessionId) => input()?.fileDropTarget?.(sessionId) ?? null}
       />
     </HostProvider>
@@ -119,6 +120,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                     <ResourcePane
                       resources={resources}
                       docked={next.docked}
+                      sidebarDocked={next.sidebarDocked}
                       fileDropTarget={next.fileDropTarget}
                     />
                   )}
