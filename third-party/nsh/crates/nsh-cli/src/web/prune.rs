@@ -110,8 +110,36 @@ pub(crate) fn unused_gates(wasm: &[u8], app_parts: &[&str]) -> anyhow::Result<Ve
             .map(|e| e.index)
             .collect()
     };
+    let (kept_parts, live) = made_by_name(&module, funcs(&|e| !is_gate(e)), funcs(&is_part))?;
+    let shaders = module
+        .func_names
+        .iter()
+        .any(|&(func, name)| live.funcs[func as usize] && name.contains(SHADER_MARK));
+    Ok(module
+        .exports
+        .iter()
+        .filter(|e| {
+            if is_part(e) {
+                e.kind == ExternalKind::Func && !kept_parts.contains(&e.index)
+            } else if is_gate(e) {
+                !shaders
+            } else {
+                false
+            }
+        })
+        .map(|e| e.name.to_owned())
+        .collect())
+}
+
+/// Of `gates`, part gates of `module`, those whose components the code
+/// reachable from `roots` (and from the gates that stay) makes by name, and
+/// what is then live ([`unused_gates`]).
+fn made_by_name(
+    module: &Module<'_>,
+    mut roots: Vec<u32>,
+    gates: Vec<u32>,
+) -> anyhow::Result<(Vec<u32>, Live)> {
     let is_type_id = module.marked(TYPE_ID_MARK);
-    let mut roots = funcs(&|e| !is_gate(e));
     let mut live = module.mark_from(roots.clone(), Vec::new())?;
 
     // The types each part gate registers: the first marked function on
@@ -123,7 +151,7 @@ pub(crate) fn unused_gates(wasm: &[u8], app_parts: &[&str]) -> anyhow::Result<Ve
     }
     let body_relocs = module.body_relocs()?;
     let mut parts: Vec<(u32, Vec<u32>)> = Vec::new();
-    for gate in funcs(&is_part) {
+    for gate in gates {
         let mut types = module.first_reached(gate, &body_relocs, &live, &stop)?;
         types.retain(|&func| is_type_id[func as usize]);
         parts.push((gate, types));
@@ -151,27 +179,47 @@ pub(crate) fn unused_gates(wasm: &[u8], app_parts: &[&str]) -> anyhow::Result<Ve
         }
         live = module.mark_from(roots.clone(), Vec::new())?;
     }
-    let shaders = module
-        .func_names
-        .iter()
-        .any(|&(func, name)| live.funcs[func as usize] && name.contains(SHADER_MARK));
-    let kept_parts: Vec<u32> = parts
+    let kept = parts
         .iter()
         .zip(&kept)
         .filter(|(_, kept)| **kept)
         .map(|((gate, _), _)| *gate)
         .collect();
+    Ok((kept, live))
+}
+
+/// Of `app_parts`, gates of the parts of a TSX app's own UI sets in `wasm`
+/// (its linkable runtime) that its imports do not link, those it does not
+/// need: each goes unless the code reachable from `linked` (the exports
+/// the plan links, its main module's and its chunks') and from the parts
+/// that stay makes one of the components the part registers by name, as
+/// [`unused_gates`] decides for a Rust app's. The parts of `nsh/base`
+/// (`nsh_part_*`) and the shader gate are not among them: in a TSX app
+/// they follow the app's imports, `linked` has those it needs.
+pub(crate) fn unused_app_parts(
+    wasm: &[u8],
+    linked: &[&str],
+    app_parts: &[&str],
+) -> anyhow::Result<Vec<String>> {
+    let module = Module::parse(wasm)?;
+    let funcs = |keep: &dyn Fn(&str) -> bool| -> Vec<u32> {
+        module
+            .exports
+            .iter()
+            .filter(|e| e.kind == ExternalKind::Func && keep(e.name))
+            .map(|e| e.index)
+            .collect()
+    };
+    let gates = funcs(&|name| app_parts.contains(&name));
+    if gates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (kept, _) = made_by_name(&module, funcs(&|name| linked.contains(&name)), gates)?;
     Ok(module
         .exports
         .iter()
         .filter(|e| {
-            if is_part(e) {
-                e.kind == ExternalKind::Func && !kept_parts.contains(&e.index)
-            } else if is_gate(e) {
-                !shaders
-            } else {
-                false
-            }
+            e.kind == ExternalKind::Func && app_parts.contains(&e.name) && !kept.contains(&e.index)
         })
         .map(|e| e.name.to_owned())
         .collect())
@@ -1280,6 +1328,37 @@ pub(super) mod tests {
         assert_eq!(unused_gates(&wasm, &[APP_PART]).unwrap(), [APP_PART]);
         let wasm = module_linking(APP_PART, "a", &editor, true, true);
         assert!(unused_gates(&wasm, &[APP_PART]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tsx_app_keeps_the_app_parts_the_code_it_links_makes_by_name() {
+        let editor = type_id("app::Editor");
+        // The linked entry makes the part's component by name.
+        let wasm = module_linking(APP_PART, "a", &editor, true, true);
+        assert!(
+            unused_app_parts(&wasm, &["a"], &[APP_PART])
+                .unwrap()
+                .is_empty()
+        );
+        // The entry is not linked (the app's imports leave it out), or makes
+        // only another component by name: the part goes.
+        assert_eq!(
+            unused_app_parts(&wasm, &[], &[APP_PART]).unwrap(),
+            [APP_PART]
+        );
+        let wasm = module_linking(APP_PART, &type_id("app::Other"), &editor, true, false);
+        assert_eq!(
+            unused_app_parts(&wasm, &["a"], &[APP_PART]).unwrap(),
+            [APP_PART]
+        );
+        // Only the parts asked about are candidates, `nsh/base`'s follow
+        // the app's imports.
+        let wasm = module_linking("nsh_part_plot", "a", "app::helper", true, false);
+        assert!(
+            unused_app_parts(&wasm, &["a"], &[APP_PART])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

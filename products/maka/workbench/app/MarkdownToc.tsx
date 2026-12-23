@@ -39,7 +39,9 @@ import {
   Button,
   C,
   captionTextStyle,
+  dropdownMotionProps,
   floatingStyle,
+  tooltipMotionProps,
   quietFocusStyle,
   radius,
   stateLayer,
@@ -158,13 +160,12 @@ function TurnHeadingList(props: TurnHeadingListProps) {
     if (!list || index < 0 || frame < ROW_HEIGHT || hovered) return;
     const start = index * ROW_HEIGHT;
     const current = untracked(scrollOffset);
-    if (start < current || start + ROW_HEIGHT > current + frame) {
-      list.scrollToIndex({
-        index,
-        viewPosition: start <= current ? 0 : 1,
-        animated: false,
-      });
-    }
+    // NSH can deliver onScroll after the next heading change. Supersede any
+    // in-flight scroll even when the last reported viewport contains this row.
+    list.scrollToOffset({
+      offset: Math.min(start, Math.max(current, start + ROW_HEIGHT - frame, 0)),
+      animated: false,
+    });
   });
 
   const surface = () => (props.floating ? C.floating : C.panel);
@@ -208,6 +209,7 @@ function TurnHeadingList(props: TurnHeadingListProps) {
                 props.floating || platform.idiom === 'terminal' ? undefined : (
                   <Tooltip
                     placement="right"
+                    {...tooltipMotionProps('right')}
                     delay={350}
                     offset={8}
                     margin={16}
@@ -313,6 +315,7 @@ export function InlineSections(props: { turnKey(): string; sections: TurnSection
         onCancel={() => open.set(false)}
         placement="bottom"
         align="start"
+        {...dropdownMotionProps('bottom', 'start')}
         popupStyle={{ ...floatingStyle(), padding: 6 }}
         trigger={
           <Button accessibilityLabel={tr('Table of contents')} style={{ padding: 8 }}>
@@ -385,6 +388,7 @@ function CompactTocRail(props: {
     >
       <Popover
         open={mode() !== 'closed'}
+        {...dropdownMotionProps('right', 'center')}
         onOpenChange={({ reason }) => {
           if (reason !== 'triggerPress') return;
           clearClose();

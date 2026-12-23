@@ -30,6 +30,7 @@ use platform_linux::{
         interactive::{InteractiveInputConfig, InteractiveInputSession},
     },
     installed_apps::{self, InstalledApp},
+    routes::{self, LinuxCapture, LinuxPointer},
     wayland::{self as wl, DesktopInputSpace},
     x11,
 };
@@ -151,10 +152,11 @@ pub(super) fn screen() -> Result<Geometry> {
     })
 }
 pub(super) fn capture(id: &Identity) -> Result<Vec<u8>> {
+    let routes = routes::routes();
     if id.id == 0 {
-        wl::screenshot_display_dispatch()
+        routes.capture_display()
     } else {
-        wl::screenshot_dispatch_with_pid(id.id, id.pid)
+        routes.capture_window(id.id, Some(id.pid))
     }
 }
 pub(super) type HandleId = atspi::AtspiIdentity;
@@ -225,12 +227,12 @@ fn button(b: Button) -> u8 {
 }
 pub(super) fn click([x, y]: Point, b: Button, count: u8) -> Result<()> {
     if wl::is_wayland() {
-        wl::click_desktop(
+        routes::routes().click_desktop(
             &DesktopInputSpace::current()?,
-            x,
-            y,
-            count.into(),
+            (x, y),
+            count as usize,
             button(b),
+            &[],
         )
     } else {
         input::send_click_xtest_desktop(x, y, button(b), count as usize)
@@ -246,7 +248,13 @@ pub(super) fn scroll([x, y]: Point, dx: i32, dy: i32) -> Result<()> {
         }
         let ticks = d.unsigned_abs().div_ceil(40);
         if wl::is_wayland() {
-            wl::scroll_desktop(&DesktopInputSpace::current()?, x, y, dir, ticks)?
+            routes::routes().scroll_desktop(
+                &DesktopInputSpace::current()?,
+                (x, y),
+                dir,
+                ticks,
+                ticks as usize,
+            )?
         } else {
             input::send_scroll_xtest_desktop(x, y, dir, ticks as usize)?
         }
@@ -308,7 +316,7 @@ impl Device {
         if let Some(pointer) = &mut self.wayland {
             pointer.move_to(point)?;
         } else if wl::is_wayland() {
-            wl::move_cursor_desktop(&DesktopInputSpace::current()?, x, y)?;
+            routes::routes().move_cursor_desktop(&DesktopInputSpace::current()?, (x, y))?;
         } else if self.session.is_some() {
             self.x11(|g| pointer_event(g, point, PointerPhase::Move, None))?;
         } else {

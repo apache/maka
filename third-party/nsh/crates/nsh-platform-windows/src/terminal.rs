@@ -480,7 +480,7 @@ impl NativeSurface for TerminalSurface {
             self.cancel_pointer();
             crate::text_input::terminal_composition(self.view.surface(), "", "", None, false)?;
         }
-        crate::text_input::window_focus(self.view.surface(), nsh_core::ROOT_ID, active);
+        crate::text_input::window_focus_for(self.view.surface(), nsh_core::ROOT_ID, active);
         self.view.surface().activation_changed(active);
         crate::system::lifecycle_changed(self.view.surface());
         self.sync_focus();

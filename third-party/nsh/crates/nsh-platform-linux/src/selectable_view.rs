@@ -830,6 +830,26 @@ pub(crate) fn select_in(surface: &Rc<Surface>, view: &NshView) {
     select_all(surface, id);
 }
 
+/// A JS responder at `responder` took the pointer: when it is inside the
+/// area the mouse is selecting in (a scroll bar's thumb over a `TextView`),
+/// the drag ends and the area's selection clears, as the control drags
+/// instead.
+pub(crate) fn responder_granted(surface: &Surface, responder: &NshView) {
+    let Some(id) = surface.selection.drag.borrow().as_ref().map(|d| d.area) else {
+        return;
+    };
+    if !view_of(surface, id).is_some_and(|area| area == *responder || responder.is_ancestor(&area))
+    {
+        return;
+    }
+    if let Some(mut drag) = surface.selection.drag.take()
+        && let Some(timer) = drag.autoscroll.take()
+    {
+        timer.remove();
+    }
+    clear(surface, id);
+}
+
 /// `ref.clearSelection()` on `view` (`Command::ClearSelection`): clears
 /// the selections of the areas that are `view`, inside it or around it.
 pub(crate) fn clear_in(surface: &Surface, view: &NshView) {
@@ -1097,6 +1117,71 @@ mod tests {
                 .collect();
             lit.sort();
             assert_eq!(lit, ["delta", "eps", "four tail", "gamma", "three", "two"]);
+        });
+    }
+
+    /// A JS responder granted inside the area the mouse selects in (an app
+    /// scroll bar's thumb over a `TextView`) ends the drag and clears the
+    /// selection, as on macOS; one around the area leaves it be.
+    #[test]
+    fn a_responder_inside_the_area_stops_its_selection() {
+        run(|| {
+            let surface = surface();
+            surface.start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<Doc>()));
+            let window = show(&surface);
+            window.set_default_size(700, 400);
+            let views =
+                || -> Vec<NshView> { surface.mounter.borrow().views.values().cloned().collect() };
+            let find = |s: &str| {
+                views().into_iter().find(|v| {
+                    v.state()
+                        .text
+                        .as_ref()
+                        .map(|t| t.text.text.to_string())
+                        .as_deref()
+                        == Some(s)
+                        && v.is_mapped()
+                })
+            };
+            assert!(wait_until(
+                || find("two").is_some() && find("four tail").is_some()
+            ));
+            wait_until(|| false);
+            let (two, four) = (find("two").unwrap(), find("four tail").unwrap());
+            let area = area_of(&two).expect("the TextView is a selectable view");
+            let at = |v: &NshView, dx: f32| {
+                let c = v.state().text.as_ref().unwrap().content;
+                let p = v
+                    .compute_point(
+                        &surface.root,
+                        &graphene::Point::new(c.origin.x.0 + dx, c.origin.y.0 + 5.0),
+                    )
+                    .unwrap();
+                (p.x(), p.y())
+            };
+            let (from, to) = (at(&two, 1.0), at(&four, 20.0));
+            let select = || {
+                begin(
+                    &surface,
+                    &area,
+                    from,
+                    0.0,
+                    gdk::ModifierType::empty(),
+                    false,
+                );
+                assert!(dragged(&surface, to.0, to.1));
+            };
+            select();
+            responder_granted(&surface, &surface.root);
+            assert!(selected_text(&surface, area.id()).is_some());
+            released(&surface);
+
+            select();
+            responder_granted(&surface, &four);
+            assert!(selected_text(&surface, area.id()).is_none());
+            assert!(!dragged(&surface, from.0, from.1));
+            released(&surface);
+            assert!(selected_text(&surface, area.id()).is_none());
         });
     }
 

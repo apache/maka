@@ -11,7 +11,7 @@
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
   Lists keep their rows themselves.
-- **Content extent** (`scroll_extent` in `core/mod.rs`): a scroll view's content size is its content's own extent along
+- **Content extent** (`scroll_extent` in `core/text_measure.rs`): a scroll view's content size is its content's own extent along
   its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
@@ -19,7 +19,7 @@
 - **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
-  `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
+  `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `fadingEdgeLength`, `contentOffset`, `keyboardShouldPersistTaps`
   (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; coalesced per turn, with
   pending movement flushed before the same view's subscribed drag, momentum and scroll-end events), `onScrollDragStart` /
   `onScrollDragEnd`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). `scrollsToTop`
@@ -28,7 +28,10 @@
   the indicator clear of bars floating over the view (`ScrollBehavior::scrollbar_inset`): iOS sets its indicator
   insets, the other platforms and the built-in bars keep their track within it, and the keyboard's room is added at
   the bottom where the platform avoids the keyboard. On Android an all-zero inset keeps the earlier track (within
-  `contentInset`), since the bridge cannot tell it from an unset one. Snapping is decided
+  `contentInset`), since the bridge cannot tell it from an unset one. `fadingEdgeLength`
+  (`ScrollBehavior::fading_edge`) fades the content, never the indicator or the built-in bar, at the ends of the
+  scroll axis: every platform draws `nsh_core::scroll::fading_edges` (the strength grows with the content beyond an
+  edge, as Android's fading edges do, and a length is held to half the viewport). Snapping is decided
   by `ScrollBehavior::snap_target` (core) on iOS and its Java port on Android, from the release offset, the projected glide and
   the velocity. Lists report committed content-size changes through `onContentSizeChange` (`{ size }`, Rust
   `List::on_content_size_change(|size: &Size<Points>| ..)`), raised at most once per commit from
@@ -91,11 +94,20 @@
   the innermost zoomable view around the pointer (`scroll.rs`'s `pinch`), wheels and trackpads scroll it both ways, and
   texts and canvases are drawn again at the zoomed resolution when a zoom ends. GPUI: the zoom is `nsh_core::scroll`'s
   (`ScrollState::zoom`, offsets along both axes, `pinch`, `zoomTo`), on for the backends that set
-  `ScrollState::can_zoom` (GPUI and Windows; Linux leaves it off and ignores the zoom props); the children are drawn
-  scaled by the zoom (`ViewState::child_matrix`, which hit tests follow), glyphs at the zoomed size every frame. Windows
-  draws, hit tests and exposes to UI Automation through the same matrix (`ViewState::child_place`); two fingers, a
-  precision touchpad's pinch and Ctrl + wheel zoom the innermost zoomable view around the pointer. Zoom
-  reports go to the core (`EngineControl::zoom`).
+  `ScrollState::can_zoom` (GPUI, Windows and Linux); the children are drawn scaled by the zoom (`ViewState::child_matrix`,
+  which hit tests follow), glyphs at the zoomed size every frame. Windows draws, hit tests and exposes to UI Automation
+  through the same matrix (`ViewState::child_place`); Linux puts the zoom in each child's GTK allocation transform, which
+  its picking, conversions, accessibility and snapshots follow, and draws scaled children without clip culling. On
+  Windows and Linux, two fingers, a touchpad's pinch and Ctrl + wheel zoom the innermost zoomable view around the
+  pointer. Zoom reports go to the core (`EngineControl::zoom`).
+- **Nested horizontal scroll views on iOS** (a table's columns in a page of a pager, `scroll_handoff.rs`, the rules in
+  `nsh_core::scroll::handoff`): a drag on the inner view moves it while it can; one that reaches its edge moves the
+  nearest horizontal scroll view around by the rest, and turning back moves that one back to where it was first, then
+  the inner one again. Without room around, the inner view keeps the drag and rubber-bands. On release the outer view
+  animates to where its own fling would end (`ScrollBehavior::snap_target`: its page) and reports the drag as its own
+  (`onScrollDragStart` when it first moves, `onScrollDragEnd`, `onMomentumStart`, `onMomentumEnd`, `onScrollEnd`).
+  Android does the same in `ScrollBox.claim`, for vertical nesting too. iOS leaves vertical nesting to UIKit, and the
+  desktops and the web keep a gesture on the view it started on, as their systems do.
 - **List** props: `each`, `estimatedItemSize`, `numColumns` (both may change while the list shows: the first visible item keeps its place, `ListState::visible_anchor`; a change of columns remembers it in `columns_anchor`, so resizing back and forth does not drift), `inverted` (chat: item 0 at the bottom, starts at the end and keeps its
   distance from the end as content changes; with `onLoadMoreAtStart`, only while at it, the visible rows when scrolled away), `maintainVisibleContentPosition` (`autoscrollToBottomThreshold`: a list
   that is not inverted follows its end while within that distance of it, `ListState::anchor_end`; scrolled up, growth
@@ -120,6 +132,21 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   while the content stands still;
   the web, whose scroll events trail the browser's scrolling by a frame, puts each in a track spanning that travel
   instead and lets the browser's `position: sticky` keep it pinned (`nsh.js` `op_sticky`).
+- **Scroll ownership while following the end** (`ListState::ownership`, `scroll_lifecycle`): a list that follows
+  its end (`maintainVisibleContentPosition`, or `alignment="bottom"` without a threshold using its 2 pt slack)
+  mounts the scroll lifecycle events for itself — `Node::mounted_events` adds `onScrollDragStart`, `onScrollDragEnd`,
+  `onMomentumStart` and `onScrollEnd` to the mask of a `watches_scroll_ownership` list, and the core consumes them
+  before JS (`dispatch_event`: the event reaches JS only when JS subscribed to it). A drag (`Dragging`) owns the
+  scroll until it ends, and the release stays owned (`Settling`) until `onScrollEnd`, so the platform's own
+  momentum and bounce never race a follow `ScrollBy`; a `Settling` quiet for 500 ms without an offset report heals
+  to `Idle` in case `ScrollEnd` never comes, and `moved_to` refreshes that clock so a long fling stays owned to
+  rest. While the user owns it, `anchor_end` keeps recording the end it did not follow, so growth past the
+  threshold during the hold stays unfollowed on release. `scrollToEnd` takes the scroll back even mid-drag;
+  `scrollTo` / `scrollToIndex` only end a settling release (`ListState::command_scrolled`). A `ScrollEnd` that
+  arrives under a new drag (a late `didEndDecelerating`, a programmatic scroll ending with a finger down) is not
+  the new drag's end, and discrete wheel notches and key scrolls are not drags: their short animations simply
+  settle, and the next growth within the threshold follows. Above-viewport anchoring (`kept`) and `inverted`
+  lists are untouched, and `viewport="parent"` lists never watch — the view around them owns the drag.
 - **Loading at either end** (`ListState::update_window`, which returns the `Edges` to raise; both raised by the core):
   `onLoadMore` fires once per item count when the viewport comes within `loadMoreThreshold` viewports of the end (also
   where the list opens: a first page shorter than that asks for the next). `onLoadMoreAtStart` is its counterpart at
@@ -149,19 +176,30 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   batch, so it never delays the frame that scrolled; the core knows nothing of images or text, the app warms them
   (`Image.prefetch`).
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
-  `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed or
-  the items changed, and shows them as it places them; the few the window leaves behind while scrolling stay shown.
+  `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window or overlap the bound
+  item window (including folded overscan near an end), were never placed, were laid out again while unbound
+  (cross-axis resize or style/content changes inside a left-behind cell whose mounted frame is no longer up to date),
+  belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
+  or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
+  scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
+  If a spare cell still shows a previously measured row, the list measures it with the bound rows before
+  anchoring, resolving scroll commands and choosing the window.
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back
   as a panel showed and went), so it is not made again; spare cells follow their rows through splices. A row shows
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless
-  that row came there with its own cell; then a component's list lets its content go before it reads there, and it is
-  the first cell a new row takes.
+  that row came there with its own cell; then the list (a component's or the runtime's) lets its content go before it
+  reads there, and it is the first cell a new row takes. A TSX list's spare past the new end keeps its last row, unless
+  that row is still in the list at another index (the browser's lists, which change by splice): then it goes too.
 - **Hidden lists**: a list under `display: none`, on it or on any view above it, is not updated (`Core::update_list`
   returns at `Core::displays_none`): it keeps its window, its bound cells and its rows' sizes until it shows again.
   `displays_none` looks across layout roots, as a page of a navigation stack is one: tabs that keep their stacks
   mounted hide the stack, and its pages are laid out at the hidden stack's size of none. Updated there, a list would
   take that for its viewport and width, let its cells go and measure its rows at no width (a row as tall as a share
-  of its width, a picture's, at none), and keep those sizes once the tab shows again.
+  of its width, a picture's, at none), and keep those sizes once the tab shows again. Hiding gives its cells and their
+  views empty frames (`Core::emit_frames_in`, `Core::cull_frames_in` for a cell still waiting to be made) and marks
+  each cell `relaid`, so the list emits its views' frames again as it places the cell on showing: a clean cell whose
+  list kept its cross size (in a box of a fixed width) can skip layout, and its views would otherwise stay of no
+  size.
 - **Kept rows**: a row holding the keyboard focus, an open overlay (a row's menu or popover; not a hint) or an end of
   a text selection stays bound wherever the list scrolls, so the field keeps the focus and the menu stays open
   (`Core::sync_kept`, each commit before the lists update). Once none is left in it, the row is recycled as any other.
@@ -214,7 +252,16 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
 - **List internals** (the window, binding cells, recycling): `crates/nsh-core/src/core/list.rs`; its rows under a
   layout animation (they slide though the core scrolls the list, a recycled cell appears in place): `core/list_motion.rs`
-  (`docs/dev/animation.md` "Layout animation").
+  (`docs/dev/animation.md` "Layout animation"). The render window is the viewport and one viewport of overscan on
+  each side, at most 1000 pt (`MAX_OVERSCAN`), less for costly rows: each item cell counts its native views when it is
+  laid out (`Core::views_in`), and `ListState::update_cost` spreads a budget of 512 views per side
+  (`OVERSCAN_VIEWS`) over the shown rows' views per point, down to 200 pt (`MIN_OVERSCAN`). Rows of a few views keep
+  the whole 1000 pt (a cap within an eighth of it is 1000 pt); a dense table's rows of dozens of views get about
+  200 pt. A list in a row counts as one view: its cells are its own layout roots. The runtime's lists bind the overscan
+  paced, nearest the viewport first, and the cells laid out meanwhile set the cap the rest binds within. A Rust
+  component's list binds its first window's viewport alone and its overscan in the next round of the same commit, within
+  the cap the viewport's rows set; the overscan's views are paced as any list's (`pace.rs`). So costly rows do not fill
+  the full window with cells first. Lowering the cap later keeps the cells made for a wider window for recycling.
 - **Paced binding** (the runtime's lists): what shows binds in the commit that assigns it (the viewport, sticky items,
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'

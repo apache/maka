@@ -722,7 +722,7 @@ impl NotesStore {
                 fs::read_to_string(&src_path).map_err(|e| format!("notes_read_failed: {e}"))?;
             let meta = fs::metadata(&src_path).map_err(|e| format!("notes_stat_failed: {e}"))?;
             let dst_path = note_path(&dir, &dst_clone);
-            if dst_path.exists() {
+            if dst_path.exists() && !is_case_only_leaf_rename(&src_path, &dst_path) {
                 return Err(format!(
                     "notes_already_exists: target note `{dst_clone}` already exists"
                 ));
@@ -962,7 +962,12 @@ impl NotesStore {
                 return Err(format!("notes_folder_not_found: {src_clone}"));
             }
             let dst_dir = folder_path(&dir, &dst_clone);
-            if dst_dir.exists() {
+            if is_canonical_descendant(&src_dir, &dst_dir, &dir) {
+                return Err(format!(
+                    "notes_move_folder_invalid: cannot move `{src_clone}` into `{dst_clone}`"
+                ));
+            }
+            if dst_dir.exists() && !is_case_only_leaf_rename(&src_dir, &dst_dir) {
                 return Err(format!(
                     "notes_folder_already_exists: target folder `{dst_clone}` already exists"
                 ));
@@ -1509,6 +1514,51 @@ fn normalize_folder_path(raw: &str) -> Result<String, String> {
         validate_segment(seg).map_err(|_| format!("notes_invalid_folder: {raw}"))?;
     }
     Ok(segments.join("/"))
+}
+
+pub(crate) fn leaf_names_case_fold_equal(src: &Path, dst: &Path) -> bool {
+    let (Some(src_name), Some(dst_name)) = (
+        src.file_name().and_then(|n| n.to_str()),
+        dst.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    src_name != dst_name && src_name.to_lowercase() == dst_name.to_lowercase()
+}
+
+/// Returns `true` when `src` and `dst` share the same exact parent spelling,
+/// differ only in leaf name casing, are not symlinks, and resolve to the
+/// exact same on-disk entry (a case-only leaf rename on a case-insensitive
+/// filesystem such as NTFS or APFS).
+pub(crate) fn is_case_only_leaf_rename(src: &Path, dst: &Path) -> bool {
+    src != dst
+        && src.parent() == dst.parent()
+        && leaf_names_case_fold_equal(src, dst)
+        && fs::symlink_metadata(src).is_ok_and(|m| !m.file_type().is_symlink())
+        && fs::symlink_metadata(dst).is_ok_and(|m| !m.file_type().is_symlink())
+        && matches!(
+            (fs::canonicalize(src), fs::canonicalize(dst)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+fn is_canonical_descendant(src: &Path, dst: &Path, root: &Path) -> bool {
+    let Ok(src_canon) = fs::canonicalize(src) else {
+        return false;
+    };
+    let mut cur = dst.parent();
+    while let Some(ancestor) = cur {
+        if ancestor == root {
+            break;
+        }
+        if let Ok(canon) = fs::canonicalize(ancestor)
+            && canon == src_canon
+        {
+            return true;
+        }
+        cur = ancestor.parent();
+    }
+    false
 }
 
 fn folder_path(notes_dir: &Path, folder: &str) -> PathBuf {
@@ -3307,5 +3357,110 @@ mod tests {
         );
         assert_eq!(unclosed.title.as_deref(), Some("Keep me"));
         assert_eq!(unclosed.tags, vec!["重要"]);
+    }
+
+    #[tokio::test]
+    async fn case_only_note_and_folder_renames_succeed_and_block_self_descendant() {
+        let (_guard, store) = test_store();
+        let notes_dir = store.notes_dir.clone();
+        store
+            .create(CreateInput {
+                id: Some("daily-plan".into()),
+                title: Some("Daily Plan".into()),
+                content: Some("# Daily Plan\n\nBody\n".into()),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("other".into()),
+                title: Some("Other".into()),
+                content: Some("# Other\n".into()),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("projects/roadmap".into()),
+                title: Some("Roadmap".into()),
+                content: Some("# Roadmap\n".into()),
+            })
+            .await
+            .unwrap();
+
+        // Case-only note rename succeeds and updates the actual on-disk filename.
+        let moved = store
+            .move_note(MoveInput {
+                id: "daily-plan".into(),
+                target_id: "Daily-Plan".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved.note.id, "Daily-Plan");
+        let root_files: Vec<String> = fs::read_dir(&notes_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            root_files.iter().any(|name| name == "Daily-Plan.md"),
+            "expected Daily-Plan.md on disk, found {root_files:?}"
+        );
+
+        // Moving onto a genuinely different existing note is still rejected.
+        let err = store
+            .move_note(MoveInput {
+                id: "Daily-Plan".into(),
+                target_id: "other".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("notes_already_exists"), "got {err}");
+
+        // Case-only folder rename succeeds and updates the actual on-disk directory name.
+        let moved_folder = store
+            .move_folder(MoveFolderInput {
+                path: "projects".into(),
+                target_path: "Projects".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved_folder.path, "Projects");
+        assert_eq!(moved_folder.moved_notes.len(), 1);
+        assert_eq!(moved_folder.moved_notes[0].from_id, "projects/roadmap");
+        assert_eq!(moved_folder.moved_notes[0].to_id, "Projects/roadmap");
+        let root_dirs: Vec<String> = fs::read_dir(&notes_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            root_dirs.iter().any(|name| name == "Projects"),
+            "expected Projects directory on disk, found {root_dirs:?}"
+        );
+
+        // Moving a folder into a case-folded descendant of itself is rejected on case-insensitive FS.
+        if is_case_only_leaf_rename(&notes_dir.join("Projects"), &notes_dir.join("projects")) {
+            let err = store
+                .move_folder(MoveFolderInput {
+                    path: "Projects".into(),
+                    target_path: "projects/sub".into(),
+                })
+                .await
+                .unwrap_err();
+            assert!(err.contains("notes_move_folder_invalid"), "got {err}");
+        }
+
+        // Different leaf names never qualify as a case-only rename even if they share a parent.
+        assert!(!is_case_only_leaf_rename(
+            &notes_dir.join("Daily-Plan.md"),
+            &notes_dir.join("other.md"),
+        ));
+        assert!(!is_case_only_leaf_rename(
+            &notes_dir.join("Daily-Plan.md"),
+            &notes_dir.join("DAILY-~1.md"),
+        ));
     }
 }

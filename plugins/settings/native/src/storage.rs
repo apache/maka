@@ -1550,7 +1550,7 @@ pub async fn cleanup(
                     removed_items: sweep
                         .eligible_to_freeze
                         .saturating_add(sweep.eligible_to_prune),
-                    skipped_items: sweep.skipped_busy,
+                    skipped_items: sweep.skipped_busy.saturating_add(sweep.deferred_recall),
                 };
                 return serde_json::to_value(preview)
                     .map_err(|_| "settings_storage_encode_failed".into());
@@ -1567,7 +1567,7 @@ pub async fn cleanup(
                 CleanupResult {
                     reclaimed_bytes,
                     removed_items: sweep.frozen_sessions.saturating_add(sweep.pruned_sessions),
-                    skipped_items: sweep.skipped_busy,
+                    skipped_items: sweep.skipped_busy.saturating_add(sweep.deferred_recall),
                 }
             }
         }

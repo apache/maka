@@ -195,7 +195,8 @@ fn indexed_guard(db: &Connection, work: &Work) -> Result<Guard, StoreError> {
         &serde_json::to_string(&cut.owner)?,
         &cut.session,
         Some(cut.through_sequence),
-    )?;
+    )
+    .map_err(crate::recall::index::CatchUpError::into_store)?;
     tx.commit()?;
     Ok(Guard {
         cut: cut.clone(),

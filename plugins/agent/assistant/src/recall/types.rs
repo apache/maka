@@ -30,6 +30,8 @@ pub struct Query {
     pub terms: Vec<String>,
     /// Resume current memory facts after the last returned key.
     pub facts_after: Option<u64>,
+    /// Continue the older tool-message scan at the returned exclusive row boundary.
+    pub tool_before: Option<u64>,
     /// An explicit caller-selected result budget; omission retains all matching results.
     #[schemars(range(min = 1))]
     pub limit: Option<usize>,
@@ -47,12 +49,15 @@ impl Query {
             return Err("Each Recall term must fit in 256 UTF-8 bytes".into());
         }
         if self.facts_after.is_some_and(|n| n > 9_007_199_254_740_991)
+            || self
+                .tool_before
+                .is_some_and(|n| !(1..=9_007_199_254_740_991).contains(&n))
             || self.limit.is_some_and(|n| n == 0)
             || self.since.zip(self.until).is_some_and(|(a, b)| a > b)
             || self.session_id.as_ref().is_some_and(|text| !nonempty(text))
         {
             return Err(
-                "Recall requires a safe facts_after cursor, a positive limit and valid Session/time bounds"
+                "Recall requires safe facts_after and tool_before cursors, a positive limit and valid Session/time bounds"
                     .into(),
             );
         }
@@ -80,6 +85,8 @@ pub struct ToolQuery {
     pub terms: Vec<String>,
     /// Resume current memory facts after the last returned key.
     pub facts_after: Option<u64>,
+    /// Continue the older tool-message scan at the returned exclusive row boundary.
+    pub tool_before: Option<u64>,
     /// An explicit caller-selected result budget; omission retains all matching results.
     #[schemars(range(min = 1))]
     pub limit: Option<usize>,
@@ -97,6 +104,7 @@ impl ToolQuery {
         let mut query = Query {
             terms: self.terms,
             facts_after: self.facts_after,
+            tool_before: self.tool_before,
             limit: self.limit,
             session_id: self.session_id,
             since: self.since,
@@ -161,6 +169,7 @@ pub struct Passage {
 pub struct ResultSet {
     pub facts: Vec<maka_agent_facts::memory::RecallFact>,
     pub next_facts_after: Option<u64>,
+    pub next_tool_before: Option<u64>,
     pub passages: Vec<Passage>,
     pub searched_every_session: bool,
     pub gaps: Vec<String>,
@@ -183,6 +192,12 @@ impl std::fmt::Display for ResultSet {
         }
         if let Some(after) = self.next_facts_after {
             writeln!(text, "Continue facts with facts_after={after}")?;
+        }
+        if let Some(cursor) = self.next_tool_before {
+            writeln!(
+                text,
+                "Continue older tool messages with tool_before={cursor}"
+            )?;
         }
         for gap in &self.gaps {
             writeln!(text, "{gap}")?;

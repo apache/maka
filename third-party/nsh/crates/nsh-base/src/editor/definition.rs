@@ -373,6 +373,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =

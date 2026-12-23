@@ -47,6 +47,11 @@ use nsh_core::{
 
 use crate::{surface::Surface, view::NshView};
 
+/// The popover is a transparent host for an overlay that draws its own
+/// frame. Keep user theme rules for ordinary popovers off this host, and
+/// leave the per-popup shadow above the reset.
+const POPUP_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
+
 /// The popover's own theme taken off: no frame, background, shadow, arrow
 /// or padding around what the overlay draws.
 const POPUP_CSS: &str = "popover.nsh-popup, popover.nsh-popup > contents {
@@ -536,7 +541,7 @@ fn shadow_class(popover: &gtk::Popover, m: i32) {
         gtk::style_context_add_provider_for_display(
             &popover.display(),
             &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 3,
+            POPUP_PRIORITY + 1,
         );
     }
     popover.add_css_class(&class);
@@ -792,11 +797,7 @@ fn style_display(root: &NshView) {
     STYLED.set(true);
     let provider = gtk::CssProvider::new();
     provider.load_from_string(POPUP_CSS);
-    gtk::style_context_add_provider_for_display(
-        &root.display(),
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
-    );
+    gtk::style_context_add_provider_for_display(&root.display(), &provider, POPUP_PRIORITY);
 }
 
 /// A popup's content: the render node of the overlay its root view

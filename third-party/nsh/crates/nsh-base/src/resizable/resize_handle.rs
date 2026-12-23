@@ -128,20 +128,48 @@ pub(crate) fn band(
         (None, None) => HANDLE_SIZE + HANDLE_PADDING * 2.0,
     };
     let drag = std::rc::Rc::new(drag);
+    let last_offset = stored(Points::ZERO);
     let offset = move |e: &ResponderEvent| e.gesture.delta.along(axis);
     let set = move |next: ResizeHandleState| {
         if state.get_untracked() != next {
             state.set(next);
         }
     };
-    let finish = {
+    let end_active = {
         let drag = drag.clone();
-        move |e: &ResponderEvent| {
-            let active = state.get_untracked().is_active();
-            set(ResizeHandleState::Idle);
-            if active {
-                drag(Drag::End(offset(e)));
+        move |by: Points| {
+            if !state.get_untracked().is_active() {
+                return;
             }
+            last_offset.replace(Points::ZERO);
+            set(ResizeHandleState::Idle);
+            drag(Drag::End(by));
+        }
+    };
+    // Disabling ends any active drag at its last offset and clears hover.
+    {
+        let end_active = end_active.clone();
+        effect(move || {
+            if disabled.get() {
+                untracked(|| {
+                    if state.get_untracked().is_active() {
+                        end_active(last_offset.get());
+                    } else if state.get_untracked() == ResizeHandleState::Hovered {
+                        set(ResizeHandleState::Idle);
+                    }
+                });
+            }
+        });
+    }
+    let finish = {
+        let end_active = end_active.clone();
+        move |e: &ResponderEvent| {
+            let by = if disabled.get_untracked() {
+                last_offset.get()
+            } else {
+                offset(e)
+            };
+            end_active(by);
         }
     };
     let band = view()
@@ -178,7 +206,7 @@ pub(crate) fn band(
             v.hit_slop(slop)
         })
         .on_mouse_enter(move |_: &MouseEvent| {
-            if state.get_untracked() == ResizeHandleState::Idle {
+            if !disabled.get_untracked() && state.get_untracked() == ResizeHandleState::Idle {
                 set(ResizeHandleState::Hovered);
             }
         })
@@ -201,15 +229,24 @@ pub(crate) fn band(
     let started = drag.clone();
     let moved = drag;
     band.on_responder_grant(move |_: &ResponderEvent| {
+        if disabled.get_untracked() {
+            return;
+        }
+        last_offset.replace(Points::ZERO);
         set(ResizeHandleState::Pressed);
         started(Drag::Start);
     })
     .on_responder_move(move |e: &ResponderEvent| {
+        if disabled.get_untracked() {
+            end_active(last_offset.get());
+            return;
+        }
         let by = offset(e);
         if state.get_untracked() == ResizeHandleState::Pressed && by != Points::ZERO {
             set(ResizeHandleState::Dragging);
         }
         if state.get_untracked() == ResizeHandleState::Dragging {
+            last_offset.replace(by);
             moved(Drag::Move(by));
         }
     })
@@ -258,6 +295,7 @@ fn terminal_band(
 ) -> View {
     use crate::terminal::{DIVIDER_HORIZONTAL, DIVIDER_VERTICAL, Tone, columns_in, tone_color};
     let focused = signal(false);
+    let band_ref = element_ref();
     let cells = signal(0usize);
     let step = move |step: Step| {
         if disabled.get_untracked() {
@@ -275,9 +313,23 @@ fn terminal_band(
         Axis::Horizontal => HORIZONTAL_KEYS,
         Axis::Vertical => VERTICAL_KEYS,
     };
+    effect(move || {
+        if disabled.get() {
+            untracked(|| {
+                if focused.get_untracked() {
+                    focused.set(false);
+                    band_ref.blur();
+                }
+            });
+        }
+    });
     match axis {
-        Axis::Horizontal => crate::keys::bind_while_directed(move || focused.get(), keys, step),
-        Axis::Vertical => crate::keys::bind_while(move || focused.get(), keys, step),
+        Axis::Horizontal => {
+            crate::keys::bind_while_directed(move || focused.get() && !disabled.get(), keys, step)
+        }
+        Axis::Vertical => {
+            crate::keys::bind_while(move || focused.get() && !disabled.get(), keys, step)
+        }
     }
     let pointer_only = use_context::<PointerOnly>().is_some();
     let line = text(move || {
@@ -307,28 +359,35 @@ fn terminal_band(
             Tone::Muted
         }))
     });
-    band.child(
-        view()
-            .flex_1()
-            .pointer_events(PointerEvents::None)
-            .on_layout(move |frame: &Bounds<Points>| {
-                let n = match axis {
-                    Axis::Horizontal => columns_in(frame.size.height, cell.height),
-                    Axis::Vertical => columns_in(frame.size.width, cell.width),
-                };
-                if cells.get_untracked() != n {
-                    cells.set(n);
-                }
-            })
-            .child(line),
-    )
-    // A press makes it a stop of the keyboard focus (Tab), unless its
-    // owner keeps it to the pointer ([`PointerOnly`]); the drag is the
-    // responder's.
-    .on_press(|| {})
-    .focusable(use_context::<PointerOnly>().is_none())
-    .on_focus(move || focused.set(true))
-    .on_blur(move || focused.set(false))
+    band.element_ref(&band_ref)
+        .child(
+            view()
+                .flex_1()
+                .pointer_events(PointerEvents::None)
+                .on_layout(move |frame: &Bounds<Points>| {
+                    let n = match axis {
+                        Axis::Horizontal => columns_in(frame.size.height, cell.height),
+                        Axis::Vertical => columns_in(frame.size.width, cell.width),
+                    };
+                    if cells.get_untracked() != n {
+                        cells.set(n);
+                    }
+                })
+                .child(line),
+        )
+        // A press makes it a stop of the keyboard focus (Tab), unless its
+        // owner keeps it to the pointer ([`PointerOnly`]); the drag is the
+        // responder's.
+        .on_press(|| {})
+        .focusable(move || !pointer_only && !disabled.get())
+        .on_focus(move || {
+            if disabled.get_untracked() {
+                band_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
+        .on_blur(move || focused.set(false))
 }
 
 /// Provided around a [`ResizeHandle`], it keeps the handle to the pointer:

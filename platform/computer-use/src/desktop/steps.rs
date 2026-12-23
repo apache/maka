@@ -60,13 +60,18 @@ struct Identity {
     generation: Option<String>,
     app: String,
 }
+fn process_generation(pid: i32) -> Option<String> {
+    platform_macos::ax::enablement::process_start_stamp(pid)
+        .map(|(seconds, micros)| format!("{pid}:{seconds}:{micros}"))
+}
+
 impl Identity {
     fn window(id: u32) -> Result<Self> {
         let w = describe_window(id).context("Window closed")?;
         Ok(Self {
             target: FrameTarget::Window(id),
             pid: w.pid,
-            generation: w.process_generation,
+            generation: process_generation(w.pid),
             app: w.app_name,
         })
     }
@@ -240,6 +245,11 @@ pub(super) struct Desktop {
     next: u64,
     pub(super) cursor: Arc<crate::cursor::Host>,
 }
+impl Desktop {
+    pub(super) fn emergency_stopped(&self) -> bool {
+        self.input.as_ref().is_some_and(DesktopInput::stopped)
+    }
+}
 fn inventory(apps: bool) -> Value {
     if apps {
         let apps = platform_macos::apps::list_running_apps();
@@ -274,6 +284,7 @@ impl Desktop {
         let FrameTarget::Window(window) = id.target else {
             return vec![];
         };
+        let mut tree_pid = id.pid;
         let mut tree = walk_tree_budgeted(
             id.pid,
             Some(window),
@@ -296,6 +307,7 @@ impl Desktop {
                     && w.bounds.y + w.bounds.height > g.bounds.y
             })
         {
+            tree_pid = xpc.pid;
             tree = walk_tree_budgeted(
                 xpc.pid,
                 Some(xpc.window_id),
@@ -304,6 +316,19 @@ impl Desktop {
                 WalkBudget::new(450, 800),
             );
         }
+        struct FocusedGuard(Option<ax::AXUIElementRef>);
+        impl Drop for FocusedGuard {
+            fn drop(&mut self) {
+                if let Some(el) = self.0 {
+                    // SAFETY: focused_element_of_pid returns a retained AXUIElementRef.
+                    unsafe {
+                        core_foundation::base::CFRelease(el as core_foundation::base::CFTypeRef)
+                    };
+                }
+            }
+        }
+        // SAFETY: focused_element_of_pid returns an owned AXUIElementRef released by FocusedGuard.
+        let focused_el = FocusedGuard(unsafe { ax::focused_element_of_pid(tree_pid) });
         let snapshot = AxSnapshot::from_nodes(&tree.nodes);
         let mut elements = Vec::new();
         let mut readonly_text = 0usize;
@@ -368,7 +393,16 @@ impl Desktop {
                 if let Some(c) = checked {
                     entry.insert("checked".into(), json!(c));
                 }
-                if node.focused == Some(true) {
+                if let Some(focused) = focused_el.0
+                    && node.element_ptr != 0
+                    // SAFETY: focused is retained by FocusedGuard and node.element_ptr is retained by snapshot.
+                    && unsafe {
+                        core_foundation::base::CFEqual(
+                            focused as core_foundation::base::CFTypeRef,
+                            node.element_ptr as core_foundation::base::CFTypeRef,
+                        )
+                    } != 0
+                {
                     entry.insert("focused".into(), json!(true));
                 }
                 entry.insert("bounds".into(), json!(bounds));
@@ -1102,7 +1136,7 @@ impl Desktop {
                 && id.target != FrameTarget::Window(window)
                 && let Some(actual) = describe_window(window)
                 && actual.pid == id.pid
-                && actual.process_generation == id.generation
+                && process_generation(actual.pid) == id.generation
             {
                 id.target = FrameTarget::Window(window);
                 key = id.key();

@@ -171,8 +171,10 @@ define_class!(
         /// VoiceOver's press: as a click.
         #[unsafe(method(accessibilityPerformPress))]
         fn accessibility_press(&self) -> bool {
-            toggle(self.ivars().get());
-            true
+            crate::access::on_main(|| {
+                toggle(self.ivars().get());
+                true
+            })
         }
     }
 );

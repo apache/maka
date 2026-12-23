@@ -3,6 +3,15 @@ import * as buffer from "./buffer.js";
 const { Buffer } = buffer;
 const bytes = (value, encoding) => typeof value === "string" ? Buffer.from(value, encoding) : Buffer.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 export function createStandard(invoke, live) {
+  // Browser base64 functions need the app's Window as their receiver, even
+  // when called as methods of the default export. Strings have no Web API
+  // for their limit; use V8's 64-bit limit as a portable ceiling.
+  const helpers = {
+    atob: globalThis.atob.bind(globalThis),
+    btoa: globalThis.btoa.bind(globalThis),
+    constants: { MAX_LENGTH: buffer.kMaxLength, MAX_STRING_LENGTH: 2 ** 29 - 24 },
+  };
+  const bufferModule = { ...buffer, ...helpers, Blob, File, default: { ...buffer.default, ...helpers } };
   const nativeCrypto = globalThis.crypto;
   const finalizers = new FinalizationRegistry(id => { if (live()) invoke(905, [id]); });
   const hash = (algorithm, key, crc = false) => {
@@ -39,7 +48,7 @@ export function createStandard(invoke, live) {
   };
   const crypto = {
     createHash: name => hash(name), createHmac: (name, key) => hash(name, bytes(key)),
-    randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
+    randomUUID: nativeCrypto.randomUUID?.bind(nativeCrypto) ?? randomUUID,
     getRandomValues: target => nativeCrypto.getRandomValues(target),
     randomBytes(n, cb) { const result = () => randomFillSync(Buffer.alloc(size(n))); if (cb !== undefined) return callback(result, cb); return result(); },
     randomFillSync,
@@ -81,7 +90,14 @@ export function createStandard(invoke, live) {
     domainToASCII: value => invoke(902, ["domainToASCII", String(value)]),
     domainToUnicode: value => invoke(902, ["domainToUnicode", String(value)]),
     // Preserve NSH's existing native projection (including escaped characters).
-    fileURLToPath: value => String(value).replace(/^(?:file:\/\/)+/, ""),
+    fileURLToPath(value) {
+      // Node semantics on the virtual POSIX root; matches nsh-js url/file_path.rs.
+      const parsed = new URL(String(value));
+      if (parsed.protocol !== "file:") throw new TypeError("The URL must be of scheme file");
+      if (parsed.hostname) throw new TypeError('File URL host must be "localhost" or empty on this platform');
+      if (/%2f/i.test(parsed.pathname)) throw new TypeError("File URL path must not include encoded / characters");
+      try { return decodeURIComponent(parsed.pathname); } catch { throw new TypeError("URI malformed"); }
+    },
     pathToFileURL(value) { if (typeof value !== "string") throw new TypeError("path must be a string"); const result = new URL("file:///"); result.pathname = value.replaceAll("%", "%25").replaceAll("\\", "%5C"); return result; },
     format(value, options = {}) {
       const parsed = new URL(String(value));
@@ -98,5 +114,5 @@ export function createStandard(invoke, live) {
       return result;
     },
   };
-  return new Map([["path", { ...path, default: path }], ["buffer", { ...buffer, Blob, File }], ["crypto", { ...crypto, default: crypto }], ["zlib", { ...zlib, default: zlib }], ["url", { ...url, default: url }], ["console", { ...console, default: console }]]);
+  return new Map([["path", { ...path, default: path }], ["buffer", bufferModule], ["crypto", { ...crypto, default: crypto }], ["zlib", { ...zlib, default: zlib }], ["url", { ...url, default: url }], ["console", { ...console, default: console }]]);
 }

@@ -37,6 +37,7 @@ import {
   platform,
   signal,
   Text,
+  untracked,
   View,
   List,
 } from 'nsh';
@@ -66,7 +67,7 @@ import {
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { dialogTop, ownTitleBar } from './chrome';
-import { dialogCardStyle, WindowDialog } from './ModalDialog';
+import { dialogCardStyle, dialogMotionProps, WindowDialog } from './ModalDialog';
 
 type Location = {
   id: number;
@@ -226,7 +227,9 @@ export function WorkspacePicker(props: {
     const read = location();
     if (owns(read) && original === read.id) navigate(read.trail);
   };
+  const open = signal(true);
   const choose = (action: FolderAction) => {
+    if (!untracked(open)) return;
     const read = location();
     const directory = currentDirectory();
     if (
@@ -252,7 +255,7 @@ export function WorkspacePicker(props: {
   };
   /** Chooses the workspace with the system's folder dialog (the desktop window's). */
   const chooseFolder = () => {
-    if (!alive || !props.current() || picking()) return;
+    if (!alive || !untracked(open) || !props.current() || picking()) return;
     picking.set(true);
     error.set('');
     void (async () => {
@@ -302,33 +305,47 @@ export function WorkspacePicker(props: {
     if (next >= matches().length - 2) void load();
   };
   const activate = (read: Location) => {
-    if (!owns(read)) return;
+    if (!untracked(open) || !owns(read)) return;
     const directory = matches()[index()];
     if (directory) browse({ location: read.id, name: directory.name });
   };
   effect(() => {
     if (!loading() && !error() && matches().length < count()) void load();
   });
+  const dismiss = () => {
+    if (platform.idiom === 'terminal') {
+      props.close(props.instance);
+      return;
+    }
+    if (untracked(open)) open.set(false);
+  };
   cleanup(() => {
     alive = false;
   });
   void load();
   return (
     <WindowDialog
-      animation="none"
+      open={open()}
+      {...dialogMotionProps()}
       closeOnEscape
       closeOnBackdropPress
       closeOnSwipe
-      onOpenChange={() => {
+      onOpenChange={({ open: next }) => {
+        if (!next) dismiss();
+      }}
+      onClose={() => {
         props.close(props.instance);
       }}
+      backdropStyle={platform.idiom === 'terminal' ? undefined : { backgroundColor: C.scrim }}
       style={{
         flex: 1,
         justifyContent: 'center',
         alignItems: 'center',
-        backgroundColor: C.scrim,
         padding: 16,
         paddingTop: dialogTop(16),
+        ...(platform.idiom === 'terminal'
+          ? { backgroundColor: C.scrim }
+          : { pointerEvents: 'box-none' }),
       }}
     >
       <Each of={[location().id]} key={(id: number) => id}>
@@ -375,7 +392,7 @@ export function WorkspacePicker(props: {
             cleanup(keymap.bind('up', () => move(read, -1), { when: 'always', repeat: true }));
             cleanup(keymap.bind('down', () => move(read, 1), { when: 'always', repeat: true }));
             cleanup(keymap.bind('enter', () => activate(read), { when: 'always' }));
-            cleanup(keymap.bind('escape', () => props.close(props.instance), { when: 'always' }));
+            cleanup(keymap.bind('escape', dismiss, { when: 'always' }));
           });
           return (
             <View
@@ -419,7 +436,7 @@ export function WorkspacePicker(props: {
                 <Button
                   accessibilityLabel={tr('Close workspace picker')}
                   tooltip={textTooltip(() => tr('Close · Esc'))}
-                  onPress={inputAction(props.close, props.instance)}
+                  onPress={dismiss}
                   style={{
                     ...controlStyle(),
                     width: 32,
@@ -666,7 +683,7 @@ export function WorkspacePicker(props: {
               >
                 <Button
                   accessibilityLabel={tr('Cancel')}
-                  onPress={inputAction(props.close, props.instance)}
+                  onPress={dismiss}
                   style={controlStyle()}
                   hoverStyle={controlHoverStyle()}
                   activeStyle={quietActiveStyle()}

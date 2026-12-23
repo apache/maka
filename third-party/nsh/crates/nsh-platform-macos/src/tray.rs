@@ -115,6 +115,12 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
     let mut item = ITEM.with(|i| i.borrow_mut().take()).unwrap_or_else(|| {
         let status =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if nsh_platform_apple::headless::is_enabled() {
+            // Named first: AppKit keeps whether an item shows in the app's
+            // defaults, by its name, for its next runs.
+            status.setAutosaveName(Some(&NSString::from_str("nsh-headless")));
+            status.setVisible(false);
+        }
         Item {
             owner: surface.key(),
             menu_items: tray.menu.clone(),

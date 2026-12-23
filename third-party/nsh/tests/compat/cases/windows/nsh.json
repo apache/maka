@@ -1,4 +1,5 @@
 {
   "name": "API Windows",
-  "id": "com.example.api-windows"
+  "id": "com.example.api-windows",
+  "windows": { "removeOnUninstall": ["cache"] }
 }

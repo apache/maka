@@ -65,7 +65,12 @@ pub(super) fn disconnected() -> io::Result<bool> {
     });
     // SAFETY: fds points to two initialized pollfd values. This is a nonblocking lifetime check.
     if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) } < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        // A terminal resize delivers SIGWINCH, which may interrupt this check.
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
     }
     Ok(fds
         .iter()
@@ -107,7 +112,11 @@ fn input_at_eof() -> io::Result<bool> {
     let mut queued: libc::c_int = 0;
     // SAFETY: FIONREAD writes the number of queued bytes to the initialized integer.
     if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD as _, &mut queued) } < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
     }
     Ok(queued == 0)
 }

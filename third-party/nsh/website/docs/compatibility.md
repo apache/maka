@@ -1,7 +1,7 @@
 ---
 title: Backward Compatibility
 description: "How Native Shell keeps apps running across releases: what a compatible release promises, the record in nsh-compat that holds every change to it, the release flow, and how to add, rename or change an API."
-order: 22
+order: 70
 group: delivery
 ---
 

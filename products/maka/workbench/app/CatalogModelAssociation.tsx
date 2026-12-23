@@ -29,7 +29,7 @@ import {
   type ListRef,
 } from 'nsh';
 import { Input } from 'nsh/base';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import type { CatalogModelReference } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ModelAction, ModelSettingsOwner } from './settings';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/index.js';
@@ -174,7 +174,10 @@ function CatalogModelPicker(props: {
       dismissOnBackdrop
       onCancel={props.close}
     >
-      <DialogHeader title={tr('Associate catalog model')} />
+      <DialogHeader
+        title={tr('Associate catalog model')}
+        trailing={<DialogClose onPress={props.close} />}
+      />
       <Input
         accessibilityLabel={tr('Search catalog models')}
         value={query()}
@@ -260,21 +263,14 @@ function CatalogModelPicker(props: {
       </List>
       <If when={failure()}>
         <Text style={{ ...captionTextStyle, color: C.danger }}>{failure()}</Text>
-      </If>
-      <DialogFooter>
-        <If when={failure()}>
+        <DialogFooter>
           <SettingsButton
             label={tr('Retry')}
             disabled={loading()}
             onPress={() => void search(query(), !!after())}
           />
-        </If>
-        <SettingsButton
-          label={tr('Close')}
-          accessibilityLabel={tr('Close catalog models')}
-          onPress={props.close}
-        />
-      </DialogFooter>
+        </DialogFooter>
+      </If>
     </ModalDialog>
   );
 }

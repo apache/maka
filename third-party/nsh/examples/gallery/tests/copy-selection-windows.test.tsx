@@ -58,7 +58,7 @@ for (const id of ["composer", "notes"] as const) {
       await app.waitUntil(
         () => {
           const pasted = app.value(`id:${id}`);
-          return pasted.length > 0 && "Zeta eta theta iota".includes(pasted);
+          return pasted !== null && pasted.length > 0 && "Zeta eta theta iota".includes(pasted);
         },
         { timeout: 2000 },
       );

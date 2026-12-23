@@ -1,7 +1,7 @@
 ---
 title: GPUI
 description: Embed TSX and Rust NSH apps in a GPUI or GPUI Kit app with AppView, drawn by GPUI on macOS, Windows and Linux, try TSX apps in the GPUI development host, and what the GPUI backend does differently.
-order: 15.5
+order: 90
 group: platforms
 ---
 
@@ -188,6 +188,9 @@ the view owns its host window (`AppView::own_window`), regardless of whether you
 - `AppView::set_locale(locale, cx)` and `AppView::set_font_scale(scale, cx)` give the app your app's language and
   text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
   follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
+- `AppView::set_ui_scale(scale, cx)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text,
+  spacing, sizes, borders and images grow together, and the app lays out in a window that many times smaller
+  ([Interface zoom](./device-and-environment.md#interface-zoom)).
 - `AppView::set_theme_overrides(Some(json), cx)` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens):
   a theme file in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light
   and dark mode while the app's others stay; classes such as `bg-primary` restyle at once, and apps loaded later start
@@ -202,7 +205,8 @@ the view owns its host window (`AppView::own_window`), regardless of whether you
   growth still depend on the host's viewport.
 - With a host theme or theme overrides, text inherits the `foreground` token unless it sets its own color.
 - `AppView::run_package(&package)` runs a [signed package](./signed-packages.md#loading-packages-in-a-host-app)
-  from `verify_package` or `load_package`; `accept_package` records it once your app decided it is healthy.
+  from `verify_package` or `load_package`, given `host_profile()` so a package needing native code your
+  build lacks is refused before it is accepted; `accept_package` records it once your app decided it is healthy.
 - `set_ui_sets(sets)` sets the UI sets every engine serves: NSH's (`nsh_base::registry()`) and your crates'
   (`my_app::registry()`, which `#[native_module]` makes; [Building with Rust](./rust.md)), and gives your app's own sets: an app reaches the functions and classes of one by name with
   [`nativeModule`](../modules/nsh.md#nativemodule) and is built with the stock `nsh build`. The repository's
