@@ -754,7 +754,7 @@ impl WebItem {
         }
         let window = crate::app_window::window_of(surface, &view);
         let made = if window == ROOT_ID {
-            surface.compose().map(|c| (surface.hwnd(), c))
+            surface.compose().map(|c| (surface.display_hwnd(), c))
         } else {
             crate::app_window::compose(surface, window)
         };
@@ -830,7 +830,7 @@ impl WebItem {
         };
         let window = crate::app_window::window_of(surface, &view);
         let made = if window == ROOT_ID {
-            surface.compose().map(|c| (surface.hwnd(), c))
+            surface.compose().map(|c| (surface.display_hwnd(), c))
         } else {
             crate::app_window::compose(surface, window)
         };
