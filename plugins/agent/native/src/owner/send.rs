@@ -522,35 +522,29 @@ impl Owner {
         } else {
             None
         };
-        let prompt_tools: Option<Vec<String>> = allowed_tools.as_ref().map(|tools| {
-            if automatic_memory_epoch.is_some() {
-                tools.clone()
-            } else {
-                let excluded: Vec<&str> = self.memory_extraction_tool_names().collect();
-                tools
-                    .iter()
-                    .filter(|name| !excluded.contains(&name.as_str()))
-                    .cloned()
-                    .collect()
-            }
-        });
+        let core = if is_bot {
+            bot::bot_prompt(
+                language,
+                allowed_tools.as_deref().unwrap_or_default(),
+                input_modalities,
+            )
+        } else {
+            bot::ordinary_prompt(
+                language,
+                self.settings.assistant.is_some(),
+                self.settings.bot && self.inherits_bot_history(id).await?,
+            )
+        };
         let behavior = self
-            .bot_behavior(
-                id,
-                self.capture_behavior(
-                    (!host_bridge).then_some(&session.configuration.workspace),
-                    Some(&session.configuration.workspace),
-                    &snapshot,
-                    language,
-                    session.configuration.applied_role.as_ref(),
-                    session.configuration.system_prompt.as_deref(),
-                    advertise_roles,
-                )
-                .await?,
+            .capture_behavior(
+                core,
+                (!host_bridge).then_some(&session.configuration.workspace),
+                Some(&session.configuration.workspace),
                 &snapshot,
                 language,
-                prompt_tools.as_deref(),
-                input_modalities,
+                session.configuration.applied_role.as_ref(),
+                session.configuration.system_prompt.as_deref(),
+                advertise_roles,
             )
             .await?;
         let memory = match pinned {
