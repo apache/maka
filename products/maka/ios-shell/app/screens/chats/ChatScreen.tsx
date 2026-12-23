@@ -2814,6 +2814,8 @@ export function ChatScreen(
       headerBackVisible={!selection.active() && !sideDraft?.busy()}
       popOnBack={!selection.active() && !sideDraft?.busy()}
       onBackPress={selection.active() ? selection.cancel : undefined}
+      headerVisible={!roomSpace.pluginSpaceActive()}
+      statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
       ios={nativeHeader()}
@@ -4845,21 +4847,18 @@ export function ChatScreen(
               right: 0,
               bottom: 0,
               left: 0,
-              paddingTop: insets().top,
-              paddingLeft: insets().left,
-              paddingRight: insets().right,
-              paddingBottom: keyboardFrame().height || insets().bottom,
+              paddingBottom: keyboardFrame().height,
               backgroundColor: token('canvas'),
             }}
           >
             <IosRoomSpaceStage
               rootId={rootId}
               roomId={sessionId}
-              spaceId={roomSpace.activeBinding()?.id ?? ''}
-              title={roomSpace.primaryTitle()}
+              space={roomSpace}
               active={props.active}
-              onEscape={roomSpace.escapeToChat}
-              onOpenSpaces={roomSpace.openSpaces}
+              roomTitle={sessionTitle()}
+              onBack={props.onBack}
+              onInfo={openDetails}
             />
           </View>
         </If>
