@@ -104,3 +104,47 @@ test("Tab goes through a shown overlay's content right after the view it follows
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('Tab keeps the tree order where zIndex moved a view after its sibling (#6276)', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-restack-tab-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><body>
+    <script type="module">
+      import { Player } from '${module}';
+      try {
+        const views=new Map();
+        const div=(parent, id)=>{ const el=document.createElement('div'); parent.append(el); views.set(id, el); return el; };
+        const stop=(parent, id, name)=>{ const el=div(parent, id); el.tabIndex=0; el.id=name; el.textContent=name; return el; };
+        const root=div(document.body, 1), start=stop(root, 2, 'start'), row=div(root, 3);
+        const left=div(row, 4), rail=stop(left, 5, 'rail'), right=div(row, 6), page=stop(right, 7, 'page');
+        const player=Object.create(Player.prototype); player.root=root; player.view=(id)=>views.get(id);
+        player.topModal=()=>null;
+        player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7]]);
+        if (player.restacked) throw Error('restacked in tree order');
+        rail.focus();
+        if (player.overlayTab(false, rail)) throw Error('Tab taken while the DOM is in tree order');
+        // The left column raised: the DOM puts it after its sibling.
+        row.append(left);
+        player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7]]);
+        if (!player.restacked) throw Error('restack not seen');
+        start.focus();
+        if (!player.overlayTab(false, start) || document.activeElement!==rail) throw Error('Tab after start: '+document.activeElement.id);
+        rail.focus();
+        if (!player.overlayTab(false, rail) || document.activeElement!==page) throw Error('Tab after rail: '+document.activeElement.id);
+        if (!player.overlayTab(true, page) || document.activeElement!==rail) throw Error('Shift+Tab after page: '+document.activeElement.id);
+        if (!player.overlayTab(true, rail) || document.activeElement!==start) throw Error('Shift+Tab after rail: '+document.activeElement.id);
+        // Out of the page from the last stop: past rail, which the DOM puts after page.
+        page.focus();
+        if (player.overlayTab(false, page) || !rail.inert) throw Error('Tab from the last stop did not pass rail');
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

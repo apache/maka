@@ -30,7 +30,7 @@ pub(super) struct LocalGeometry {
     pub(super) scrolled: Rc<Cell<Points>>,
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static GEOMETRIES: RefCell<HashMap<u64, LocalGeometry>> = RefCell::default();
 }
 

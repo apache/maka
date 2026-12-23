@@ -8,12 +8,12 @@
 // input found by its test id (`inputTestID`), and focused by the app
 // through its ref (`focus()`). Its script checks each.
 import { Text, View, signal } from "nsh";
-import { Combobox, type ComboboxRef } from "nsh/base";
+import { Combobox, type ComboboxRef, type SelectItem } from "nsh/base";
 
-const TAGS = [
-  { value: "red", title: "Red" },
-  { value: "green", title: "Green" },
-  { value: "blue", title: "Blue" },
+const TAGS: SelectItem[] = [
+  { value: "red", title: "Red", keywords: ["crimson"] },
+  { value: "green", title: "Green", keywords: ["jade"] },
+  { value: "blue", title: "Blue", keywords: ["navy"] },
 ];
 
 function App() {

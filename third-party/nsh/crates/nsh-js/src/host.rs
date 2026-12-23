@@ -67,6 +67,8 @@ pub(crate) struct Shared {
     pub(crate) system_updater: RefCell<Option<std::sync::Arc<dyn nsh_core::runtime::UpdaterHost>>>,
     /// The core's address (`UrlScheme.url()`).
     pub(crate) system_app_url: RefCell<nsh_core::url_scheme::AppUrlCell>,
+    /// The core's media session snapshot (`MediaSession`).
+    pub(crate) system_media_session: RefCell<nsh_core::media_session::MediaSessionCell>,
     pub(crate) system_data_dir: RefCell<Option<std::path::PathBuf>>,
     /// Where the app's bundled (`asset:/…`) files are on disk: a packaged
     /// desktop app's own. `process.run` of an `asset:/…` program resolves
@@ -144,6 +146,8 @@ pub struct Host {
     scheduler: Rc<Scheduler>,
     /// Set by the heap's allocator when it refuses an allocation.
     exhausted: Arc<AtomicBool>,
+    /// Bytes the JS heap holds, kept by its allocator.
+    heap_bytes: Arc<std::sync::atomic::AtomicUsize>,
     shared: Rc<Shared>,
     on_error: Option<ErrorHandler>,
     on_rejection: Option<ErrorHandler>,
@@ -161,7 +165,7 @@ pub struct Host {
 }
 
 /// How a VM is set up.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HostOptions {
     /// Resource limits.
     pub limits: Limits,
@@ -180,6 +184,22 @@ pub struct HostOptions {
     /// resolve against: the page's on the web. `None` (native hosts):
     /// they are invalid, as there is no document they belong to.
     pub base_url: Option<String>,
+    /// When set, runs this VM as a physically isolated `<PluginSurface>`
+    /// sandbox: forces hardening and non-zero limits, strips privileged
+    /// host/system modules and globals, and injects frozen `SpaceBridge`.
+    pub space_bridge: Option<Arc<dyn nsh_core::space_bridge::SpaceBridgeSink>>,
+}
+
+impl std::fmt::Debug for HostOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostOptions")
+            .field("limits", &self.limits)
+            .field("harden", &self.harden)
+            .field("ui_sets", &self.ui_sets.len())
+            .field("base_url", &self.base_url)
+            .field("space_bridge", &self.space_bridge.is_some())
+            .finish()
+    }
 }
 
 impl Host {
@@ -192,10 +212,38 @@ impl Host {
     /// Creates a runtime set up by `options` and installs `console`, timers
     /// and the op bridge.
     pub fn with_options(options: HostOptions) -> Result<Host, JsError> {
-        let limits = options.limits;
+        let sandboxed = options.space_bridge.is_some();
+        let limits = if sandboxed {
+            let defaults = nsh_core::space_bridge::PluginSurfaceLimits::default().to_limits();
+            Limits {
+                memory_bytes: if options.limits.memory_bytes == 0 {
+                    defaults.memory_bytes
+                } else {
+                    options.limits.memory_bytes
+                },
+                stack_bytes: if options.limits.stack_bytes == 0 {
+                    defaults.stack_bytes
+                } else {
+                    options.limits.stack_bytes
+                },
+                load_budget: if options.limits.load_budget == Duration::MAX {
+                    defaults.load_budget
+                } else {
+                    options.limits.load_budget
+                },
+                call_budget: if options.limits.call_budget == Duration::MAX {
+                    defaults.call_budget
+                } else {
+                    options.limits.call_budget
+                },
+                ..options.limits
+            }
+        } else {
+            options.limits
+        };
         // The allocator enforces the heap limit (`set_memory_limit` does
         // nothing with one) and tells when it was reached.
-        let (allocator, exhausted) = sandbox::HeapAllocator::new(limits.memory_bytes);
+        let (allocator, exhausted, heap_bytes) = sandbox::HeapAllocator::new(limits.memory_bytes);
         let scheduler = Scheduler::new();
         let rt = AsyncRuntime::new_with_alloc(allocator)?;
         scheduler.ready(rt.set_loader(crate::modules::Resolver, crate::modules::Loader));
@@ -218,31 +266,20 @@ impl Host {
                     .track(&cx, promise, reason, handled);
             },
         ))));
-        cx.with(|cx| {
-            crate::state::install(&cx, shared.clone(), &options.ui_sets, options.posts.clone());
-            web::web(cx.as_raw().as_ptr()).base_url = options
-                .base_url
-                .as_deref()
-                .and_then(|u| url::Url::parse(u).ok());
-            install(&cx, &shared)?;
-            crate::standard::install(&cx)?;
-            // Before hardening freezes the globals.
-            crate::clock::install(&cx)?;
-            if options.harden {
-                sandbox::harden(&cx)?;
-            }
-            Ok(())
-        })
-        .map_err(|e| cx.with(|cx| JsError::from_engine(&cx, e)))?;
         // SAFETY: the context is live; its runtime outlives it.
         let raw_rt = cx.with(|cx| unsafe { qjs::JS_GetRuntime(cx.as_raw().as_ptr()) });
-        Ok(Host {
+        // Construct `Host` before installing context state so any early error
+        // (or unwind) drops `Host` and runs `stop_work()` in the safe order:
+        // `state::uninstall`, `cx.retire`, clearing the rejection tracker and
+        // `shared.rejections`, then dropping `rt`.
+        let host = Host {
             raw_rt,
             auto_gcs: Cell::new((0, Duration::ZERO)),
             cx,
             rt: RefCell::new(Some(rt)),
             scheduler,
             exhausted,
+            heap_bytes,
             shared,
             on_error: None,
             on_rejection: None,
@@ -250,7 +287,69 @@ impl Host {
             evaluations: RefCell::new(Vec::new()),
             entry_depth: Cell::new(0),
             coverage: RefCell::new(None),
-        })
+        };
+        host.cx
+            .with(|cx| {
+                crate::state::install(
+                    &cx,
+                    host.shared.clone(),
+                    &options.ui_sets,
+                    options.posts.clone(),
+                    sandboxed,
+                )?;
+                web::web(cx.as_raw().as_ptr()).base_url = options
+                    .base_url
+                    .as_deref()
+                    .and_then(|u| url::Url::parse(u).ok());
+                install(&cx, &host.shared, sandboxed)?;
+                if let Some(bridge) = options.space_bridge.clone() {
+                    crate::standard::install_sandbox(&cx)?;
+                    // Strip ambient network constructors inside plugin sandboxes.
+                    let globals = cx.globals();
+                    for name in ["fetch", "WebSocket", "Request", "Response", "Headers"] {
+                        let _ = globals.remove(name);
+                    }
+                    crate::space_bridge::install(&cx, bridge)?;
+                } else {
+                    crate::standard::install(&cx)?;
+                }
+                // Before hardening freezes the globals.
+                crate::clock::install(&cx)?;
+                if options.harden || sandboxed {
+                    sandbox::harden(&cx)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                host.cx.with(|cx| {
+                    // Runtime-level C APIs (such as `JS_NewClass`) can fail on
+                    // OOM without setting a pending JS exception; map an
+                    // exception-less `Error::Exception` to `Error::Allocation`
+                    // instead of surfacing a misleading "uninitialized" error.
+                    let e = match e {
+                        rquickjs::Error::Exception
+                            // SAFETY: reading the exception flag of a live context.
+                            if unsafe { !qjs::JS_HasException(cx.as_raw().as_ptr()) } =>
+                        {
+                            rquickjs::Error::Allocation
+                        }
+                        other => other,
+                    };
+                    let err = JsError::from_engine(&cx, e);
+                    // On heap exhaustion, QuickJS may leave a `null` exception
+                    // or fail to allocate the error message string while
+                    // formatting it; surface an explicit allocation error.
+                    if host.exhausted.load(Ordering::Relaxed)
+                        && !err.message.to_ascii_lowercase().contains("memory")
+                        && !err.message.to_ascii_lowercase().contains("allocation")
+                    {
+                        JsError::from(rquickjs::Error::Allocation)
+                    } else {
+                        err
+                    }
+                })
+            })?;
+        Ok(host)
     }
 
     /// Aborts running JS (with an uncatchable exception) once `stop` is
@@ -616,6 +715,21 @@ impl Host {
         });
     }
 
+    /// Maps script locations (`bundle.js:3:5`) to the app's sources in
+    /// debug warnings that name where app code ran (a signal written in an
+    /// effect).
+    pub fn set_source_mapper(&self, mapper: std::rc::Rc<dyn Fn(&str) -> String>) {
+        #[cfg(not(debug_assertions))]
+        let _ = mapper;
+        #[cfg(debug_assertions)]
+        self.cx.with(|cx| {
+            // SAFETY: the graph, for this call; no JS runs.
+            unsafe { crate::reactive::graph(cx.as_raw().as_ptr()) }
+                .data
+                .source_mapper = Some(mapper);
+        });
+    }
+
     /// Sets what is told that an extension's activation failed: its default
     /// export threw or its promise rejected. It gets the extension's id and
     /// what it threw (message and stack, as the VM has them). Without one,
@@ -668,6 +782,30 @@ impl Host {
         }
     }
 
+    /// Delivers a parent JSON message to this plugin VM's `SpaceBridge.onMessage` listeners.
+    pub fn deliver_space_message(&self, data: &nsh_core::JsonValue) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let res = crate::space_bridge::deliver_message(cx.as_raw().as_ptr(), data)
+                    .map_err(|_| rquickjs::Error::Exception);
+                self.report(&cx, res);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Delivers a parent raw binary frame to this plugin VM's `SpaceBridge.onBinary` listeners.
+    pub fn deliver_space_binary(&self, bytes: &[u8]) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let res = crate::space_bridge::deliver_binary(cx.as_raw().as_ptr(), bytes)
+                    .map_err(|_| rquickjs::Error::Exception);
+                self.report(&cx, res);
+            });
+            self.run_jobs();
+        });
+    }
+
     /// Delivers a native event (and its data) to the node's JS handler.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         let payload_in = payload;
@@ -693,9 +831,7 @@ impl Host {
                 // removal. Only the closing end retires the callbacks.
                 if event == EventKind::TransitionEnd
                     && let EventPayload::Map(fields) = payload
-                    && fields.iter().any(|(key, value)| {
-                        *key == "closing" && matches!(value, PayloadValue::Bool(true))
-                    })
+                    && fields.contains(&("closing", PayloadValue::Bool(true)))
                 {
                     crate::dom::forget_transition(raw, id);
                 }
@@ -755,11 +891,25 @@ impl Host {
                     (EventKind::CompositionChange, EventPayload::Map(fields)) => {
                         composition_change(&cx, fields)
                     }
+                    (_, EventPayload::Drag(drag)) => drag_object(&cx, event, drag),
                     _ => payload_object(&cx, payload),
                 };
                 let result = payload.and_then(|payload| {
                     grant_user_files(raw, event, payload_in);
-                    f.call::<_, ()>((payload,))
+                    // One batch per event, as for Rust listeners (a component
+                    // method it calls runs the effects first, `call_method`).
+                    let called =
+                        if crate::reactive::call_listener(raw, f.as_raw(), payload.as_raw()) {
+                            Err(rquickjs::Error::Exception)
+                        } else {
+                            Ok(())
+                        };
+                    // Its effects ran at the batch's end: what they threw
+                    // reaches error boundaries (or this listener) now.
+                    if crate::reactive::finish_listener(raw) && called.is_ok() {
+                        return Err(rquickjs::Error::Exception);
+                    }
+                    called
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
@@ -780,6 +930,9 @@ impl Host {
     /// placeholders, until the core asks for them (`content_culling`);
     /// off by default. Set before evaluating the bundle.
     pub fn set_lazy_rows(&self, lazy: bool) {
+        if !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the state of this host's context.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).dom }
@@ -791,6 +944,9 @@ impl Host {
     /// Marks the surface as an embedded desktop `AppView` whose caller owns
     /// the host window (plain `mount` renders directly into `ROOT_ID`).
     pub fn set_embedded(&self, embedded: bool) {
+        if !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the state of this host's context.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).windows }
@@ -913,6 +1069,12 @@ impl Host {
         *self.shared.system_app_url.borrow_mut() = app_url;
     }
 
+    /// Shares the core's media session snapshot with the VM's modules
+    /// (`MediaSession`).
+    pub fn set_media_session(&self, media_session: nsh_core::media_session::MediaSessionCell) {
+        *self.shared.system_media_session.borrow_mut() = media_session;
+    }
+
     /// Installs the host WebSocket transport.
     pub fn set_websocket_transport(
         &self,
@@ -982,8 +1144,9 @@ impl Host {
         *self.shared.system_wake.borrow_mut() = Some(wake);
     }
 
-    /// Drains pending promise jobs (the runtime modules' work runs as core
-    /// tasks, whose results arrive through the core).
+    /// Retires released header menus on the VM thread and drains pending
+    /// promise jobs (the runtime modules' work runs as core tasks, whose
+    /// results arrive through the core).
     pub fn run_system(&self) {
         self.guarded(Phase::Call, || {
             if let Some(queue) = self.shared.menu_releases.get() {
@@ -1205,6 +1368,15 @@ impl Host {
         });
     }
 
+    /// Whether JS committed ops nothing has taken yet ([`Host::take_ops`]):
+    /// what a host callback queued while the platform applied a batch, after
+    /// the pump that produced it returned.
+    pub fn has_pending_ops(&self) -> bool {
+        !self.shared.ops.borrow().is_empty()
+            || !self.shared.releases.borrow().is_empty()
+            || !self.shared.animation_releases.borrow().is_empty()
+    }
+
     /// Whether calls Rust queued wait for [`Host::run_posted`].
     pub fn has_posted(&self) -> bool {
         if !self.cx.is_live() {
@@ -1378,7 +1550,7 @@ impl Host {
                 return;
             }
             *self.shared.running_frames.borrow_mut() = callbacks.into();
-            self.cx.with(|cx| {
+            let now = self.cx.with(|cx| {
                 let now = (|| -> rquickjs::Result<f64> {
                     let performance: rquickjs::Object = cx.globals().get("performance")?;
                     performance.get::<_, Function>("now")?.call(())
@@ -1387,19 +1559,25 @@ impl Host {
                 // performance.now() and `at` are on the same clock: step
                 // back by how long ago the frame began.
                 let late = nsh_core::time::now().saturating_duration_since(at);
-                let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
-                // Popped one at a time, with the borrow released before the
-                // call: a callback may cancel the ones after it.
-                loop {
-                    let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
-                    else {
-                        break;
-                    };
+                (now - late.as_secs_f64() * 1000.0).max(0.0)
+            });
+            // Popped one at a time, with the borrow released before the
+            // call: a callback may cancel the ones after it. Each one, with
+            // the microtasks it queues, ends before the next starts.
+            loop {
+                let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
+                else {
+                    break;
+                };
+                self.cx.with(|cx| {
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
+                });
+                self.run_jobs();
+                if self.fatal().is_some() {
+                    break;
                 }
-            });
-            self.run_jobs();
+            }
         });
     }
 
@@ -1453,6 +1631,12 @@ impl Host {
             let m = self.scheduler.ready(rt.memory_usage());
             (m.malloc_size.max(0) as u64, m.obj_count.max(0) as u64)
         })
+    }
+
+    /// Bytes the JS heap holds now, without walking it (cheap enough for
+    /// every frame).
+    pub fn heap_bytes(&self) -> u64 {
+        self.heap_bytes.load(Ordering::Relaxed) as u64
     }
 
     /// The collections QuickJS ran by itself since the last call, and the
@@ -1588,6 +1772,32 @@ fn text_selection<'js>(
 }
 
 /// The JS object handed to event handlers.
+/// A drop destination's drag event (`onDragEnter` to `onDrop`):
+/// `{ value }`, with where the pointer is in it for `onDragOver` and
+/// `onDrop` (`x`, `y`, `width`, `height`). The value is a new JS value
+/// equal to the one the app dragged; `undefined` for a Rust one.
+fn drag_object<'js>(
+    cx: &Ctx<'js>,
+    kind: EventKind,
+    drag: &nsh_core::DragEvent,
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    match drag.value.json() {
+        Some(json) => obj.set("value", json_value(cx, json)?)?,
+        None => obj.set("value", Value::new_undefined(cx.clone()))?,
+    }
+    match kind {
+        EventKind::DragOver | EventKind::Drop => {
+            obj.set("x", drag.position.x.0)?;
+            obj.set("y", drag.position.y.0)?;
+            obj.set("width", drag.size.width.0)?;
+            obj.set("height", drag.size.height.0)?;
+        }
+        _ => {}
+    }
+    Ok(obj.into_value())
+}
+
 fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Result<Value<'js>> {
     // Payloads that are not an object of their own fields return before
     // one is made, rather than allocating one to drop.
@@ -1598,6 +1808,13 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         // Handled natively (`crate::window`).
         EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Json(value) => return json_value(cx, value),
+        EventPayload::Binary(bytes) => {
+            let arr = crate::web::js::uint8_array(cx.as_raw().as_ptr(), bytes)
+                .map_err(|_| rquickjs::Error::Exception)?;
+            // SAFETY: `arr` is an owned JSValue created in `cx`.
+            return Ok(unsafe { Value::from_raw(cx.clone(), arr.take()) });
+        }
+        EventPayload::Drag(drag) => return drag_object(cx, EventKind::Drop, drag),
         _ => rquickjs::Object::new(cx.clone())?,
     };
     match payload {
@@ -1606,7 +1823,9 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         | EventPayload::Value(_)
         | EventPayload::Map(_)
         | EventPayload::Window(_)
-        | EventPayload::Json(_) => {}
+        | EventPayload::Json(_)
+        | EventPayload::Binary(_)
+        | EventPayload::Drag(_) => {}
         EventPayload::Press(nsh_core::PressEvent {
             position,
             page_position,
@@ -1638,6 +1857,15 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("pressure", e.pressure)?;
             obj.set("tiltX", e.tilt_x)?;
             obj.set("tiltY", e.tilt_y)?;
+        }
+        EventPayload::AuxClick(e) => {
+            obj.set("position", point_object(cx, e.position)?)?;
+            obj.set("pagePosition", point_object(cx, e.page_position)?)?;
+            obj.set("modifiers", modifiers_object(cx, &e.modifiers)?)?;
+            obj.set("button", e.button.name())?;
+            if let Some(native_button) = e.button.native_button() {
+                obj.set("nativeButton", native_button)?;
+            }
         }
         EventPayload::Key(event) => {
             obj.set("key", event.key.as_str())?;
@@ -2148,12 +2376,14 @@ fn add_timer<'js>(
     shared.timers.borrow_mut().add(callback, delay, repeat)
 }
 
-fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
+fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>, sandboxed: bool) -> rquickjs::Result<()> {
     let globals = cx.globals();
     console::install(cx)?;
     web::install(cx.as_raw().as_ptr())?;
-    crate::chunks::install(cx.as_raw().as_ptr()).map_err(|_| rquickjs::Error::Exception)?;
-    crate::dom::install_globals(cx.as_raw().as_ptr());
+    if !sandboxed {
+        crate::chunks::install(cx.as_raw().as_ptr()).map_err(|_| rquickjs::Error::Exception)?;
+    }
+    crate::dom::install_globals(cx.as_raw().as_ptr())?;
 
     for (name, repeat) in [("setTimeout", false), ("setInterval", true)] {
         let s = shared.clone();
@@ -2308,8 +2538,10 @@ mod tests {
             insert(view, Array.from({ length: 400 }, (_, i) => text(String(i))), after);"#,
         )
         .unwrap();
+        assert!(host.has_pending_ops());
         let mut ops = Vec::new();
         host.take_ops(&mut ops);
+        assert!(!host.has_pending_ops());
         let mut children = Vec::new();
         let mut texts = std::collections::HashMap::new();
         for op in ops {
@@ -2475,6 +2707,80 @@ report(`${{loading()}} ${{state()}}`);"#
                 "ready 42 | refreshing first | errored Error: no",
                 "true refreshing"
             ]
+        );
+    }
+
+    #[test]
+    fn linked_signals_follow_their_source_until_set() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ effect, linkedSignal, signal }} from "nsh";
+const options = signal(["a", "b"]);
+globalThis.options = options;
+const selected = linkedSignal(() => options()[0]);
+globalThis.selected = selected;
+globalThis.report = report;
+effect(() => report(selected()));"#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["a"]);
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // Set here: visible on return, and holds.
+        assert_eq!(
+            step(r#"selected.set("b"); report(`read ${selected()}`);"#),
+            ["b", "read b"]
+        );
+        assert_eq!(step(r#"selected.update((v) => v + "!");"#), ["b!"]);
+        // The source changes: the derived value again, even when equal to before.
+        assert_eq!(step(r#"options.set(["a", "c"]);"#), ["a"]);
+        assert_eq!(step(r#"selected.set("c"); options.set(["c"]);"#), ["c"]);
+        assert!(step(r#"selected.set("c");"#).is_empty());
+    }
+
+    #[test]
+    fn async_computeds_are_resources_tracking_their_reads() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ computed, effect, signal }} from "nsh";
+const id = signal(1);
+const loads = [];
+globalThis.id = id;
+globalThis.loads = loads;
+globalThis.user = computed(async (info) => {{
+  const n = id();
+  report(`load ${{n}} ${{info.refetching}}`);
+  info.signal.addEventListener("abort", () => report(`aborted ${{n}}`));
+  return await new Promise((resolve) => loads.push(resolve));
+}});
+// Chained: what it reads after an await is not tracked; a resource read before is.
+globalThis.greeting = computed(async () => `hi ${{user() ?? "-"}}`);
+effect(() => report(`${{user.state()}}|${{user() ?? ""}}|${{greeting()}}`));"#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["load 1 false", "pending||undefined", "pending||hi -"]
+        );
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // A new read value supersedes the running load; the old one ending changes nothing.
+        assert_eq!(step("id.set(2);"), ["aborted 1", "load 2 false"]);
+        assert!(step(r#"loads[0]("one");"#).is_empty());
+        assert_eq!(
+            step(r#"loads[1]("two");"#),
+            ["ready|two|hi -", "ready|two|hi two"]
+        );
+        // Loading again keeps the value.
+        assert_eq!(
+            step("user.refetch();"),
+            ["load 2 true", "refreshing|two|hi two"]
         );
     }
 
@@ -2992,6 +3298,39 @@ const report = (v) => text(String(v));
             assert_eq!(obj.get::<_, String>("button").unwrap(), "right");
             let pressed: Value = obj.get("pressedButton").unwrap();
             assert!(pressed.is_null());
+        });
+    }
+
+    #[test]
+    fn aux_click_payload_omits_native_button_for_named_buttons_and_includes_it_for_other() {
+        let host = Host::new().unwrap();
+        let named = nsh_core::AuxClickEvent::new(
+            point(px(3.0), px(4.5)),
+            point(px(30.0), px(40.5)),
+            nsh_core::keymap::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            nsh_core::AuxClickButton::Middle,
+        );
+        let extra = nsh_core::AuxClickEvent::new(
+            point(px(7.0), px(8.0)),
+            point(px(70.0), px(80.0)),
+            Default::default(),
+            nsh_core::AuxClickButton::Other(5),
+        );
+        host.cx.with(|cx| {
+            let named_val = payload_object(&cx, &EventPayload::AuxClick(named)).unwrap();
+            let named_obj = named_val.as_object().unwrap();
+            assert_eq!(named_obj.get::<_, String>("button").unwrap(), "middle");
+            assert!(!named_obj.contains_key("nativeButton").unwrap());
+            let modifiers: rquickjs::Object = named_obj.get("modifiers").unwrap();
+            assert!(modifiers.get::<_, bool>("alt").unwrap());
+
+            let extra_val = payload_object(&cx, &EventPayload::AuxClick(extra)).unwrap();
+            let extra_obj = extra_val.as_object().unwrap();
+            assert_eq!(extra_obj.get::<_, String>("button").unwrap(), "other");
+            assert_eq!(extra_obj.get::<_, u32>("nativeButton").unwrap(), 5);
         });
     }
 
@@ -4108,6 +4447,108 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// A local `Date` built from fields across a daylight saving change
+    /// resolves at the offset in force at that local time (ECMA-262
+    /// `UTC(t)`): a repeated time takes the earlier instant, a skipped one
+    /// the offset before the change (#5483). The zone is the process's `TZ`,
+    /// so each zone runs in a child test process.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn local_dates_resolve_across_daylight_saving_changes() {
+        let cases: &[(&str, &[&str])] = &[
+            ("Australia/Sydney", &["2026-04-04T13:00:00.000Z 0:0"]),
+            (
+                "Australia/Lord_Howe",
+                &[
+                    "2026-04-04T13:00:00.000Z 0:0",
+                    "2026-10-03T13:30:00.000Z 0:0",
+                ],
+            ),
+            (
+                "America/Santiago",
+                &[
+                    "2026-04-05T02:30:00.000Z 23:30",
+                    "2026-04-05T04:00:00.000Z 0:0",
+                    "2026-09-06T04:00:00.000Z 1:0",
+                ],
+            ),
+            (
+                "Europe/London",
+                &[
+                    "2026-03-29T01:30:00.000Z 2:30",
+                    "2026-10-25T00:30:00.000Z 1:30",
+                ],
+            ),
+        ];
+        let mut ran = 0;
+        for (zone, expected) in cases {
+            // Without the zone's tzdata `TZ` falls back to UTC.
+            if !std::path::Path::new("/usr/share/zoneinfo")
+                .join(zone)
+                .exists()
+            {
+                eprintln!("{zone}: no tzdata on this machine, skipped");
+                continue;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::tests::local_dates_across_daylight_saving_changes_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("TZ", zone)
+                .env("NSH_DST_DATE_CHILD", zone)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{zone}: {stdout}\n{stderr}");
+            let line = stdout
+                .lines()
+                .find_map(|line| line.split_once("dst-dates: ").map(|(_, rest)| rest))
+                .unwrap_or_else(|| panic!("{zone}: no result\n{stdout}\n{stderr}"));
+            assert_eq!(line, expected.join(" | "), "{zone}");
+            ran += 1;
+        }
+        assert!(ran > 0, "no zone had tzdata in /usr/share/zoneinfo");
+    }
+
+    /// The child of `local_dates_resolve_across_daylight_saving_changes`,
+    /// run with `TZ` set to the zone under test.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    #[ignore = "run by local_dates_resolve_across_daylight_saving_changes"]
+    fn local_dates_across_daylight_saving_changes_child() {
+        let Ok(zone) = std::env::var("NSH_DST_DATE_CHILD") else {
+            return;
+        };
+        let fields = match zone.as_str() {
+            // Both back to standard time at 03:00 on April 5; Lord Howe
+            // (half an hour) also moves forward at 02:00 on October 4.
+            "Australia/Sydney" => "[2026, 3, 5]",
+            "Australia/Lord_Howe" => "[2026, 3, 5], [2026, 9, 4]",
+            // Changes at midnight: 23:00-24:00 on April 4 repeats, and
+            // 00:00-01:00 on September 6 is skipped.
+            "America/Santiago" => "[2026, 3, 4, 23, 30], [2026, 3, 5], [2026, 8, 6]",
+            // 01:30 is skipped on March 29 and repeated on October 25.
+            "Europe/London" => "[2026, 2, 29, 1, 30], [2026, 9, 25, 1, 30]",
+            other => panic!("unknown zone {other}"),
+        };
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report([{fields}].map((f) => {{
+              const d = new Date(...f);
+              return `${{d.toISOString()}} ${{d.getHours()}}:${{d.getMinutes()}}`;
+            }}).join(" | "));
+            "#
+        ))
+        .unwrap();
+        let reported = reported(&host);
+        println!("dst-dates: {}", reported.join(""));
+    }
+
     #[test]
     fn intl_plural_rules_and_traditional_chinese_dates() {
         let host = Host::new().unwrap();
@@ -4294,6 +4735,35 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), ["first,third"]);
     }
 
+    /// The microtasks of a frame callback run before the next callback of
+    /// the frame, as the HTML standard's "run the animation frame callbacks"
+    /// invokes each callback with a microtask checkpoint after it.
+    #[test]
+    fn a_frame_callbacks_microtasks_run_before_the_next_callback() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            requestAnimationFrame(() => {
+                log.push("a");
+                queueMicrotask(() => log.push("a-micro"));
+                Promise.resolve().then(() => log.push("a-then"));
+            });
+            requestAnimationFrame(() => {
+                log.push("throws");
+                queueMicrotask(() => log.push("throws-micro"));
+                throw new Error("boom");
+            });
+            requestAnimationFrame(() => log.push("b"));
+            "#,
+        )
+        .unwrap();
+        host.run_frame();
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["a,a-micro,a-then,throws,throws-micro,b"]);
+    }
+
     #[test]
     fn large_and_non_finite_timer_delays_do_not_panic() {
         let host = Host::new().unwrap();
@@ -4466,7 +4936,9 @@ const report = (v) => text(String(v));
             &transition_payload(true),
         );
         host.collect_garbage();
-        host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(true));
+        for _ in 0..2 {
+            host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(true));
+        }
         assert_eq!(
             reported(&host),
             [
@@ -4741,13 +5213,25 @@ const report = (v) => text(String(v));
             static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         }
 
+        thread_local! {
+            static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// The reactive graph's debug warnings (`warn_write`).
+        fn reactive(metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "nsh_core::reactive" && metadata.level() == log::Level::Warn
+        }
+
         impl log::Log for Capture {
             fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                metadata.target() == "js" && metadata.level() == log::Level::Error
+                (metadata.target() == "js" && metadata.level() == log::Level::Error)
+                    || reactive(metadata)
             }
 
             fn log(&self, record: &log::Record<'_>) {
-                if self.enabled(record.metadata()) {
+                if reactive(record.metadata()) {
+                    WARNINGS.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+                } else if self.enabled(record.metadata()) {
                     LINES.with_borrow_mut(|lines| lines.push(record.args().to_string()));
                 }
             }
@@ -4763,16 +5247,138 @@ const report = (v) => text(String(v));
             static INSTALL: std::sync::Once = std::sync::Once::new();
             INSTALL.call_once(|| {
                 if log::set_logger(&CAPTURE).is_ok() {
-                    log::set_max_level(log::LevelFilter::Error);
+                    log::set_max_level(log::LevelFilter::Warn);
                 }
             });
             LINES.with_borrow_mut(Vec::clear);
+            WARNINGS.with_borrow_mut(Vec::clear);
         }
 
         /// The lines logged since the last call.
         pub(super) fn take() -> Vec<String> {
             LINES.with_borrow_mut(std::mem::take)
         }
+
+        /// The reactive graph's warnings logged since the last call.
+        #[cfg(debug_assertions)]
+        pub(super) fn take_warnings() -> Vec<String> {
+            WARNINGS.with_borrow_mut(std::mem::take)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn async_computeds_starting_a_load_are_no_signal_writes() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ computed, effect, signal }} from "nsh";
+const id = signal(1);
+globalThis.id = id;
+const user = computed(async () => `user ${{id()}}`);
+effect(() => report(`${{user.state()}} ${{user() ?? "-"}}`));"#
+        ))
+        .unwrap();
+        host.run_jobs();
+        host.eval_source("id.set(2);").unwrap();
+        host.run_jobs();
+        assert_eq!(
+            reported(&host),
+            [
+                "pending -",
+                "ready user 1",
+                "refreshing user 1",
+                "ready user 2"
+            ]
+        );
+        assert_eq!(logs::take_warnings(), Vec::<String>::new());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn resources_made_in_an_effect_under_loading_are_no_signal_writes() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ Loading, computed, effect, resource, signal }} from "nsh";
+const id = signal(1);
+globalThis.id = id;
+const view = Loading({{
+  fallback: "loading",
+  get children() {{
+    effect(() => {{
+      const user = computed(async () => `user ${{id()}}`);
+      const plain = resource(() => "plain");
+      effect(() => report(`${{user() ?? "-"}} ${{plain() ?? "-"}}`));
+    }});
+    return "loaded";
+  }},
+}});
+effect(() => report(String(view())));"#
+        ))
+        .unwrap();
+        host.run_jobs();
+        host.eval_source("id.set(2);").unwrap();
+        host.run_jobs();
+        let reports = reported(&host);
+        assert!(reports.contains(&"user 2 plain".to_string()), "{reports:?}");
+        assert_eq!(logs::take_warnings(), Vec::<String>::new());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn signals_written_in_an_effect_are_reported() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { computed, effect, linkedSignal, signal } from "nsh";
+const source = signal(1);
+const copy = signal(0);
+// Computeds the write brings up to date are not reported along with it.
+const double = computed(() => copy() * 2);
+const quadruple = computed(() => double() * 2);
+effect(() => quadruple());
+effect(() => copy.set(source()));
+// A linked signal's `set` is the app's write: still reported.
+const picked = linkedSignal(() => source());
+effect(() => picked.set(source() + 1));
+source.set(2);"#,
+        )
+        .unwrap();
+        let warnings = logs::take_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("written in an effect")),
+            "{warnings:?}"
+        );
+        // Each names the script line that wrote.
+        assert!(
+            warnings[0].contains(" at <anonymous> (bundle.js:8:"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains(" at <anonymous> (bundle.js:11:"),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn signals_written_at_one_place_are_reported_once() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { effect, signal } from "nsh";
+const source = signal(1);
+const rows = [signal(0), signal(0), signal(0)];
+for (const row of rows) effect(() => row.set(source()));
+source.set(2);"#,
+        )
+        .unwrap();
+        let warnings = logs::take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     /// Lines about unhandled rejections among `lines`.
@@ -5234,6 +5840,91 @@ const report = (v) => text(String(v));
             seen,
             r#"{"composing":true,"text":"a"}|{"composing":false,"text":""}"#
         );
+    }
+
+    /// A failure after `state::install` (here, stack overflow during post-state
+    /// JS initialization such as LLRT standard globals / hardening) must
+    /// uninstall the context state and return the original `JsError` without
+    /// aborting inside `JS_FreeRuntime`.
+    #[test]
+    fn with_options_cleans_up_when_init_hits_stack_limit() {
+        let err = Host::with_options(HostOptions {
+            limits: Limits {
+                stack_bytes: 1,
+                ..Limits::default()
+            },
+            harden: true,
+            ..HostOptions::default()
+        })
+        .err()
+        .expect("tiny stack limit should fail after state::install");
+        assert!(
+            !err.message.contains("uninitialized"),
+            "unexpected uninitialized error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("stack"),
+            "expected stack overflow error, got: {}",
+            err.message
+        );
+    }
+
+    /// Sampling the heap limit across every initialization step (`Context::full`,
+    /// `state::install`, host globals, `standard::install`, manual clock, and
+    /// hardening) must always return a real allocation error cleanly rather than
+    /// aborting inside QuickJS, until enough memory is available for a working
+    /// host.
+    #[test]
+    fn with_options_cleans_up_on_oom_across_init() {
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _guard = clock.enter();
+        let mut saw_err = false;
+        let mut succeeded = false;
+        for kib in 64..=2048 {
+            let options = HostOptions {
+                limits: Limits {
+                    memory_bytes: kib * 1024,
+                    ..Limits::default()
+                },
+                harden: true,
+                ..HostOptions::default()
+            };
+            match Host::with_options(options) {
+                Ok(host) => {
+                    assert!(!host.has_exception());
+                    succeeded = true;
+                    break;
+                }
+                Err(err) => {
+                    saw_err = true;
+                    assert!(
+                        !err.message.is_empty() && !err.message.contains("uninitialized"),
+                        "misleading error at {kib} KiB: {}",
+                        err.message
+                    );
+                    let msg = err.message.to_ascii_lowercase();
+                    assert!(
+                        err.null || msg.contains("memory") || msg.contains("allocation"),
+                        "expected allocation/OOM error at {kib} KiB, got: {}",
+                        err.message
+                    );
+                }
+            }
+        }
+        assert!(saw_err, "expected at least one OOM failure during sweep");
+        assert!(succeeded, "expected Host::with_options to succeed by 2 MiB");
+
+        // Follow-up sanity check on a separate roomy host: thread-local state
+        // and runtime teardown must remain clean after repeated init failures.
+        let roomy = Host::with_options(HostOptions {
+            harden: true,
+            ..HostOptions::default()
+        })
+        .unwrap();
+        assert!(!roomy.has_exception());
+        let ok: bool = roomy.cx.with(|cx| cx.eval("true").unwrap());
+        assert!(ok);
     }
 
     /// Micro-benchmark for handled events whose payload is no object of its

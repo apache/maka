@@ -60,8 +60,13 @@ import type { Host } from '../host';
 import type { ImagePreview } from '../ImageThumbnail';
 import type { ViewerImage } from '../ImageViewer';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
-import { tableLeaveDialog } from '../viewers/TableAsk';
+import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
+import {
+  isWorkspaceStageContribution,
+  parseStageUriTarget,
+  shouldDispatchFileToExtensionStage,
+} from './launchpadCore';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
@@ -74,6 +79,7 @@ import {
   type ReviewNote,
 } from '../reviewState';
 import { settingsValue } from '../settingsOperations';
+import { resolveTerminalFileTarget } from '../terminalLayout';
 import { completed, createTerminals, terminalRunning } from '../terminalState';
 import { errorText, UiError } from '../text';
 import {
@@ -128,13 +134,13 @@ export type ResourceTab = {
     }
 );
 
-type TableQuestion = NonNullable<CurrentFileModel['tableQuestion']>;
+type SelectionQuestion = NonNullable<CurrentFileModel['selectionQuestion']>;
 
 type StageOverlayEntry = {
   id: number;
   render(): JSX.Element;
   leave?: {
-    question: TableQuestion;
+    question: SelectionQuestion;
     text: string;
     decision: Promise<boolean>;
     cancel(): void;
@@ -164,6 +170,7 @@ export function createResources(
     sessions(): readonly string[];
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
+    hideWorkspaceTools?(sessionId: string): boolean;
     prompt?(
       sessionId: string,
       input: {
@@ -278,7 +285,7 @@ export function createResources(
       const drafts = tabs().filter(
         (tab) =>
           tab.kind === 'file' &&
-          (tab.model.dirty() || tab.model.saving() || tab.model.tableQuestion?.hasText()),
+          (tab.model.dirty() || tab.model.saving() || tab.model.selectionQuestion?.hasText()),
       );
       for (const tab of tabs()) {
         if (tab.kind === 'file' && drafts.includes(tab)) {
@@ -400,6 +407,9 @@ export function createResources(
   const admitsScope = (target: StageScope) =>
     target.kind === 'session' ? admits(target.sessionId) : admitsRoot();
 
+  const workspaceToolsHidden = (sessionId: string | null) =>
+    sessionId !== null && (options.hideWorkspaceTools?.(sessionId) ?? false);
+
   const reveal = () => {
     if (!shown()) {
       instance.set(instance() + 1);
@@ -409,15 +419,15 @@ export function createResources(
   };
 
   const activeTab = () => tabs().find((tab) => tab.instance === active());
-  const activeTableQuestion = () => {
+  const activeSelectionQuestion = () => {
     const tab = activeTab();
-    return tab?.kind === 'file' ? tab.model.tableQuestion : undefined;
+    return tab?.kind === 'file' ? tab.model.selectionQuestion : undefined;
   };
-  const deferTableLeave = (proceed: () => void): boolean => {
+  const deferSelectionLeave = (proceed: () => void): boolean => {
     if (!shown()) return false;
     const tab = activeTab();
     if (tab?.kind !== 'file') return false;
-    const question = tab.model.tableQuestion;
+    const question = tab.model.selectionQuestion;
     if (!question?.hasText()) return false;
     question.leave(() => {
       if (alive && activeTab() === tab) proceed();
@@ -433,7 +443,7 @@ export function createResources(
       !tabs().some((tab) => tab.instance === target.instance && tab.sessionId === target.sessionId)
     )
       return;
-    if (active() !== target.instance && deferTableLeave(() => select(target))) return;
+    if (active() !== target.instance && deferSelectionLeave(() => select(target))) return;
     pendingPreview = null;
     imageViewer.set(null);
     active.set(target.instance);
@@ -457,8 +467,8 @@ export function createResources(
   };
 
   const openPullRequest = (target: WorkspacePullRequestTarget) => {
-    if (!admits(target.sessionId)) return;
-    if (deferTableLeave(() => openPullRequest(target))) return;
+    if (!admits(target.sessionId) || workspaceToolsHidden(target.sessionId)) return;
+    if (deferSelectionLeave(() => openPullRequest(target))) return;
     const repoKey = target.repo
       ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
       : 'default';
@@ -531,12 +541,13 @@ export function createResources(
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
     if (!admitsScope(targetScope)) return false;
-    if (deferTableLeave(() => openPluginStageInScope(contribution, targetScope, stageOptions)))
+    if (deferSelectionLeave(() => openPluginStageInScope(contribution, targetScope, stageOptions)))
       return true;
-    const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
+    const workspaceOwned = isWorkspaceStageContribution(contribution);
     if (workspaceOwned) {
       if (targetScope.kind !== 'session') return false;
       const targetSession = targetScope.sessionId;
+      if (workspaceToolsHidden(targetSession)) return false;
       if (contribution.id === 'terminals') {
         inventory({ sessionId: targetSession, kind: 'terminals' });
         return true;
@@ -605,7 +616,7 @@ export function createResources(
     stageOptions?: StageOpenOptions,
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
-    const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
+    const workspaceOwned = isWorkspaceStageContribution(contribution);
     const targetScope = resolveScopeForStage(stageOptions?.sessionId, !workspaceOwned);
     if (!targetScope) return false;
     return openPluginStageInScope(contribution, targetScope, stageOptions);
@@ -648,14 +659,14 @@ export function createResources(
   const openStageUriInScope = (uri: string, targetScope: StageScope): boolean => {
     const rt = options.runtime;
     if (!rt) return false;
-    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
-    if (!match) return false;
-    const contribution = rt.stageForScheme(match[1].toLowerCase());
+    const parsed = parseStageUriTarget(uri);
+    if (!parsed) return false;
+    const contribution = rt.stageForScheme(parsed.scheme);
     if (!contribution || contribution.declaration.kind !== 'stage') return false;
-    const tabKey = contribution.declaration.singleton ? contribution.id : uri;
+    const tabKey = contribution.declaration.singleton ? contribution.id : parsed.uri;
     return openPluginStageInScope(contribution, targetScope, {
       tabKey,
-      params: { uri },
+      params: { uri: parsed.uri },
       sessionId: targetScope.kind === 'session' ? targetScope.sessionId : null,
     });
   };
@@ -663,12 +674,12 @@ export function createResources(
   const openStageUri = (uri: string, sessionId?: string | null): boolean => {
     const rt = options.runtime;
     if (!rt) return false;
-    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
-    if (!match) return false;
-    const contribution = rt.stageForScheme(match[1].toLowerCase());
+    const parsed = parseStageUriTarget(uri);
+    if (!parsed) return false;
+    const contribution = rt.stageForScheme(parsed.scheme);
     if (!contribution || contribution.declaration.kind !== 'stage') return false;
-    const tabKey = contribution.declaration.singleton ? contribution.id : uri;
-    return openPluginStage(contribution, { tabKey, params: { uri }, sessionId });
+    const tabKey = contribution.declaration.singleton ? contribution.id : parsed.uri;
+    return openPluginStage(contribution, { tabKey, params: { uri: parsed.uri }, sessionId });
   };
 
   const openFileRaw = (
@@ -680,7 +691,7 @@ export function createResources(
     const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
     if (
       (session() !== displaySession || activeTab()?.identity !== identity) &&
-      deferTableLeave(() => openFileRaw(target, restoreFocus, displaySession))
+      deferSelectionLeave(() => openFileRaw(target, restoreFocus, displaySession))
     )
       return;
     const stampedAnchor: WorkspaceFileAnchor | undefined = target.anchor
@@ -714,8 +725,14 @@ export function createResources(
   ) => {
     if (!admits(displaySession)) return;
     // Dispatch workspace files to any registered Stage claiming their file extension
-    // (unless an explicit line anchor jump was requested for code review).
-    const stageForExt = !target.anchor
+    // unless an explicit line anchor jump was requested for code review or the session
+    // hides workspace tools (so Baka .md deliverables/attachments open in the raw file
+    // viewer instead of falling into Notes' workspace-file flow).
+    const stageForExt = shouldDispatchFileToExtensionStage(
+      Boolean(target.anchor),
+      displaySession,
+      workspaceToolsHidden,
+    )
       ? options.runtime?.stageForExtension?.(target.title)
       : undefined;
     if (stageForExt) {
@@ -739,7 +756,7 @@ export function createResources(
 
   const openDiff = (target: CurrentDiffTarget, restoreFocus?: () => boolean) => {
     if (!admits(target.sessionId)) return;
-    if (deferTableLeave(() => openDiff(target, restoreFocus))) return;
+    if (deferSelectionLeave(() => openDiff(target, restoreFocus))) return;
     const stampedAnchor = target.anchor ? { ...target.anchor, nonce: ++anchorNonce } : undefined;
     const enriched: CurrentDiffTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
@@ -785,7 +802,7 @@ export function createResources(
     meta?: { title?: string; externalUrl?: string; hostname?: string },
   ) => {
     if (!admits(sessionId)) return;
-    if (deferTableLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
+    if (deferSelectionLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
     open(sessionId, uri, (instance) => ({
       kind: 'image',
       instance,
@@ -816,7 +833,7 @@ export function createResources(
   };
   const openMedia = (media: MediaPreview): boolean => {
     if (!admits(media.sessionId)) return false;
-    if (deferTableLeave(() => openMedia(media))) return true;
+    if (deferSelectionLeave(() => openMedia(media))) return true;
     const identity = JSON.stringify(['media', media.sessionId, media.source]);
     open(media.sessionId, identity, (instance) => ({
       kind: 'media',
@@ -899,9 +916,10 @@ export function createResources(
 
   const inventory = (target: { sessionId: string | null; kind: ResourceSection }) => {
     if (target.sessionId === null && target.kind !== 'launchpad') return;
+    if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope)) return;
-    if (deferTableLeave(() => inventory(target))) return;
+    if (deferSelectionLeave(() => inventory(target))) return;
     adoptScope(targetScope);
     imageViewer.set(null);
     ensureSectionTab(target.kind);
@@ -946,7 +964,7 @@ export function createResources(
   const goBack = () => {
     const current = scope();
     if (!current || !canGoBack()) return;
-    if (deferTableLeave(goBack)) return;
+    if (deferSelectionLeave(goBack)) return;
     const nextIdx = navIndex() - 1;
     const step = navStack()[nextIdx];
     if (!step) return;
@@ -957,7 +975,7 @@ export function createResources(
   const goForward = () => {
     const current = scope();
     if (!current || !canGoForward()) return;
-    if (deferTableLeave(goForward)) return;
+    if (deferSelectionLeave(goForward)) return;
     const nextIdx = navIndex() + 1;
     const step = navStack()[nextIdx];
     if (!step) return;
@@ -986,7 +1004,7 @@ export function createResources(
     return dismiss;
   };
 
-  const confirmDiscard = (question: TableQuestion, title: string, text: string) => {
+  const confirmDiscard = (question: SelectionQuestion, title: string, text: string) => {
     const pending = overlays().find((entry) => entry.leave?.question === question)?.leave;
     if (pending) return pending.text === text ? pending.decision : false;
     let finish!: (discard: boolean) => void;
@@ -997,7 +1015,7 @@ export function createResources(
     const dismiss = openOverlay(
       () => {
         cleanup(cancel);
-        return tableLeaveDialog(title, text, finish);
+        return selectionLeaveDialog(title, text, finish);
       },
       { question, text, decision, cancel },
     );
@@ -1010,7 +1028,7 @@ export function createResources(
     const files = () => (session() === id ? tabs() : (parked.get(id) ?? []));
     for (const tab of files()) {
       if (tab.kind !== 'file') continue;
-      const question = tab.model.tableQuestion;
+      const question = tab.model.selectionQuestion;
       if (!question?.hasText()) continue;
       question.verification.set(null);
       const text = question.text();
@@ -1020,10 +1038,10 @@ export function createResources(
       question.text.set('');
     }
     const remaining = files();
-    if (remaining.some((tab) => tab.kind === 'file' && tab.model.tableQuestion?.hasText()))
+    if (remaining.some((tab) => tab.kind === 'file' && tab.model.selectionQuestion?.hasText()))
       return false;
     for (const tab of remaining) {
-      if (tab.kind === 'file') tab.model.tableQuestion?.clearSelection();
+      if (tab.kind === 'file') tab.model.selectionQuestion?.clearSelection();
     }
     return true;
   };
@@ -1057,21 +1075,21 @@ export function createResources(
     if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const tab = tabs().find((tab) => tab.instance === target.instance);
     if (!tab) return;
-    if (tab.kind === 'file' && tab.model.tableQuestion?.hasText()) {
-      if (active() !== tab.instance && deferTableLeave(() => void closeTab(target))) return;
+    if (tab.kind === 'file' && tab.model.selectionQuestion?.hasText()) {
+      if (active() !== tab.instance && deferSelectionLeave(() => void closeTab(target))) return;
       active.set(tab.instance);
-      tab.model.tableQuestion.leave(() => void closeTab(target));
+      tab.model.selectionQuestion.leave(() => void closeTab(target));
       return;
     }
     if (tab.kind === 'file' && (tab.model.dirty() || tab.model.saving())) {
       const saved = await tab.model.save();
       if (!tabs().includes(tab)) return;
       if (!saved || tab.model.dirty()) {
-        if (active() !== tab.instance && !activeTableQuestion()?.hasText())
+        if (active() !== tab.instance && !activeSelectionQuestion()?.hasText())
           active.set(tab.instance);
         return;
       }
-      if (tab.model.tableQuestion?.hasText()) return void closeTab(target);
+      if (tab.model.selectionQuestion?.hasText()) return void closeTab(target);
     }
     if (imageViewer()?.tab === tab) imageViewer.set(null);
     dispose(tab);
@@ -1112,7 +1130,7 @@ export function createResources(
     )
       return;
     if (target.section === 'terminals') {
-      if (target.sessionId !== null) void terminals.closeAll(target.sessionId);
+      if (target.sessionId !== null) terminals.requestCloseAll(target.sessionId);
     } else removeSection(target.section);
   };
 
@@ -1149,9 +1167,38 @@ export function createResources(
       target.instance !== instance()
     )
       return;
-    if (deferTableLeave(() => close(target))) return;
+    if (deferSelectionLeave(() => close(target))) return;
     hide();
     opener?.();
+  };
+
+  const closeActive = (target: { sessionId: string | null; instance: number }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (
+      !admitsScope(targetScope) ||
+      !sameScope(scope(), targetScope) ||
+      target.instance !== instance()
+    )
+      return;
+    const current = active();
+    if (typeof current === 'number') {
+      const tab = tabs().find((candidate) => candidate.instance === current);
+      if (tab) {
+        void closeTab({ sessionId: tab.sessionId, instance: tab.instance });
+        return;
+      }
+    } else if (current === 'terminals' && openSections().includes('terminals')) {
+      if (terminals.shells().length > 0 || terminals.starting()) {
+        terminals.requestClosePane();
+        return;
+      }
+      removeSection('terminals');
+      return;
+    } else if (openSections().includes(current)) {
+      closeSection({ sessionId: target.sessionId, section: current });
+      return;
+    }
+    close(target);
   };
 
   const openLaunchpad = (target: { sessionId: string | null }) => {
@@ -1165,7 +1212,7 @@ export function createResources(
 
   const toggleStage = (target: { sessionId: string }) => {
     if (!admits(target.sessionId)) return;
-    if (deferTableLeave(() => toggleStage(target))) return;
+    if (deferSelectionLeave(() => toggleStage(target))) return;
     if (shown() && (session() === target.sessionId || scope()?.kind === 'root')) {
       hide();
       opener?.();
@@ -1181,7 +1228,7 @@ export function createResources(
   };
 
   const openFiles = (target: { sessionId: string }) => {
-    if (admits(target.sessionId)) {
+    if (admits(target.sessionId) && !workspaceToolsHidden(target.sessionId)) {
       inventory({ ...target, kind: 'files' });
       opener = headerOpener(target.sessionId);
       focusRequest.set(true);
@@ -1189,7 +1236,7 @@ export function createResources(
   };
 
   const openChanges = (target: { sessionId: string; worktreePath?: string | null }) => {
-    if (admits(target.sessionId)) {
+    if (admits(target.sessionId) && !workspaceToolsHidden(target.sessionId)) {
       if (target.worktreePath !== undefined) {
         reviewStore.setActiveWorktree(target.sessionId, target.worktreePath);
       }
@@ -1475,11 +1522,81 @@ export function createResources(
       const section = active();
       return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
     },
+    keepAlive: () => shown() && openSections().includes('terminals'),
     empty: (id) => {
       if (session() === id) removeSection('terminals');
     },
     report: options.report,
   });
+
+  const encodeUtf8Base64 = (text: string): string => {
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+    return btoa(binary);
+  };
+
+  const openTerminalFile = (
+    sessionId: string,
+    target: string,
+    cwd: string,
+    line?: number,
+    column?: number,
+  ) => {
+    if (!admits(sessionId)) return;
+    const resolved = resolveTerminalFileTarget(target, cwd, options.directory(sessionId));
+    if (!resolved) return;
+    const anchor: WorkspaceFileAnchor | undefined =
+      typeof line === 'number' && line >= 1
+        ? {
+            line: line - 1,
+            ...(typeof column === 'number' && column >= 1 ? { column: column - 1 } : {}),
+          }
+        : undefined;
+    if (resolved.kind === 'workspace') {
+      const path: WorkspacePath = { bytesBase64: encodeUtf8Base64(resolved.relativePath) };
+      openFile({
+        sessionId,
+        path,
+        parent: parentPathOf(path),
+        title: host.pathLabel(path),
+        ...(anchor ? { anchor } : {}),
+      });
+    } else {
+      openFile({
+        sessionId,
+        path: { absolute: resolved.absolutePath },
+        parent: null,
+        title: externalBasename(resolved.absolutePath),
+        ...(anchor ? { anchor } : {}),
+      });
+    }
+  };
+
+  const openShellInDir = (sessionId: string, cwd: string) => {
+    if (!admits(sessionId)) return;
+    inventory({ sessionId, kind: 'terminals' });
+    void terminals.openShellInDir(cwd);
+  };
+
+  const toggleTerminal = (sessionId: string) => {
+    if (!admits(sessionId)) return;
+    if (shown() && session() === sessionId && active() === 'terminals') {
+      const onlyTerminal =
+        openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;
+      if (onlyTerminal) {
+        hide();
+        opener?.();
+      } else {
+        const cur = terminals.selected();
+        if (cur && !cur.agentOwned()) cur.focusRequested.set(true);
+      }
+      return;
+    }
+    inventory({ sessionId, kind: 'terminals' });
+    const cur = terminals.selected();
+    if (cur && !cur.agentOwned()) cur.focusRequested.set(true);
+  };
   const agentTerminals = computed(() => terminals.entries().toReversed());
   const showTerminal = (entry: ResourceUpdate) => {
     if (session() !== entry.sessionId || !admits(entry.sessionId)) return;
@@ -1502,7 +1619,7 @@ export function createResources(
         entry.result.ref !== target.ref
       )
         throw new UiError('Agent terminal is unavailable.');
-      if (deferTableLeave(() => void openAgentTerminal(target, restoreFocus))) return;
+      if (deferSelectionLeave(() => void openAgentTerminal(target, restoreFocus))) return;
       inventory({ sessionId: target.sessionId, kind: 'agent-terminals' });
       terminals.syncSession(target.sessionId);
       showTerminal(entry);
@@ -1587,6 +1704,7 @@ export function createResources(
         }));
     },
     runtime: options.runtime ?? null,
+    hideWorkspaceTools: workspaceToolsHidden,
     stageContributions: () => options.runtime?.stages() ?? [],
     openPluginStage,
     openPluginStageInScope,
@@ -1606,17 +1724,22 @@ export function createResources(
     openAttachment,
     openMedia,
     openLink,
+    openTerminalFile,
+    openShellInDir,
+    toggleTerminal,
     openImageViewer,
     imageViewer,
     select,
     reorderTab,
     reorderSection,
+    blocked: () => !alive || options.blocked(),
     closeTab,
     closeSection,
+    closeActive,
     hide,
     close,
     closePreview() {
-      const question = activeTableQuestion();
+      const question = activeSelectionQuestion();
       if (question?.editing() && question.cancelEditor) {
         question.cancelEditor();
         return;
@@ -1628,7 +1751,7 @@ export function createResources(
     sessionId: session,
     activeTab,
     selectionConversation: () => {
-      const question = activeTableQuestion();
+      const question = activeSelectionQuestion();
       const sessionId = session();
       return shown() && sessionId && question?.accepted()
         ? { sessionId, dismiss: () => question.accepted.set(false) }
@@ -1670,7 +1793,7 @@ export function createResources(
     },
     root: () => root,
     focused: () => {
-      const question = activeTableQuestion();
+      const question = activeSelectionQuestion();
       return focused() || !!question?.editing() || !!question?.hasText();
     },
     setFocused: (value: boolean) => focused.set(value),

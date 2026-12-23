@@ -910,12 +910,19 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Subscript { content } => tag("sub", content, out),
         Inline::Small { content } => tag("small", content, out),
         Inline::Code { code } => {
-            let ticks = if code.contains('`') { "``" } else { "`" };
-            let pad = if code.starts_with('`') || code.ends_with('`') {
-                " "
-            } else {
-                ""
-            };
+            // The delimiter is longer than any run of backticks inside, and
+            // a space on each side keeps a backtick from touching it or a
+            // space of the code from being stripped as the span's own.
+            let longest = code
+                .split(|c| c != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or_default();
+            let ticks = "`".repeat(longest + 1);
+            let edge = code.starts_with('`') || code.ends_with('`');
+            let spaced =
+                code.starts_with(' ') && code.ends_with(' ') && !code.trim_matches(' ').is_empty();
+            let pad = if edge || spaced { " " } else { "" };
             let _ = write!(out, "{ticks}{pad}{code}{pad}{ticks}");
         }
         Inline::Keyboard { text } => {
@@ -1601,6 +1608,19 @@ mod tests {
             ),
             "| 1 | 2 |\n| --- | --- |"
         );
+    }
+
+    /// Copied as Markdown, an inline code span reads back as the same
+    /// code, whatever backticks or edge spaces it holds.
+    #[test]
+    fn inline_code_round_trips_through_markdown() {
+        for code in ["a``b", "a```b", "``", "`a`", " a ", "`", "a`b"] {
+            let source = Parser::new().html(&format!("<p><code>{code}</code></p>"));
+            assert_eq!(source.plain_text(), code);
+            let md = to_markdown(&source);
+            let read = Parser::new().markdown(&md);
+            assert_eq!(read.plain_text(), code, "copied as {md:?}");
+        }
     }
 
     #[test]

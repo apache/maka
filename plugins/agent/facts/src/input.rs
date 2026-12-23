@@ -42,6 +42,9 @@ pub use sources::{
 pub enum RunInput {
     HistorySource {
         source: crate::durable::ContentRef,
+        /// Only a managed handoff projects discovery from the pinned source.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_discovery: bool,
     },
     Continuation {
         claim: Box<crate::continuation::ContinuationClaim>,
@@ -95,7 +98,7 @@ impl RunInput {
     ) -> Result<(), &'static str> {
         match self {
             Self::Continuation { claim, .. } => claim.validate(target),
-            Self::HistorySource { source } => source.validate(),
+            Self::HistorySource { source, .. } => source.validate(),
             _ => Ok(()),
         }
     }

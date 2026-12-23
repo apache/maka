@@ -49,6 +49,8 @@ export interface InboxItem {
   hostName: string;
   sessionId: string;
   sessionTitle: string;
+  incognito?: boolean;
+  generation: number;
   workspaceName: string;
   requestId: string;
   summary: AgentInteractionSummary;
@@ -86,6 +88,21 @@ export const allInboxItems = computed<InboxItem[]>(() => {
   out.sort((a, b) => (b.record?.createdAt ?? 0) - (a.record?.createdAt ?? 0));
   return out;
 });
+
+export const inboxSnapshot = () => itemsByHost();
+
+export function reliablePendingCount() {
+  for (const { rootId } of savedHosts()) {
+    const status = statusByHost()[rootId];
+    if (
+      !hasAgentEndpoint(activeHostInfo(rootId)) ||
+      status?.sync.kind !== 'ready' ||
+      status.watchError
+    )
+      return;
+  }
+  return totalPendingCount();
+}
 
 export const totalPendingCount = computed<number>(() => allInboxItems().length);
 
@@ -252,6 +269,8 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
             hostName,
             sessionId: session.id,
             sessionTitle: session.title,
+            incognito: session.incognito,
+            generation: host.connectionGeneration,
             workspaceName,
             requestId: summary.requestId,
             summary,

@@ -30,7 +30,7 @@ import {
   type ScrollRef,
   type ViewRef,
 } from 'nsh';
-import { Input, Popover } from 'nsh/base';
+import { Input, Popover, Tab, Tabs } from 'nsh/base';
 
 import type {
   WorkspacePullRequestTarget,
@@ -63,6 +63,7 @@ import {
   C,
   captionTextStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingElevation,
   floatingStyle,
   fontSizes,
@@ -80,11 +81,13 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  SearchClearButton,
   sectionHeaderTextStyle,
   sheetStyle,
   textTooltip,
 } from './ui';
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
+import { countPatchLines } from './patchStats';
 
 type InspectorTab = 'assets' | 'workspace';
 
@@ -99,26 +102,6 @@ const ASSET_FILTERS: readonly {
   { id: 'media', labelKey: 'Media' },
   { id: 'links', labelKey: 'Links' },
 ];
-
-function countPatchLines(patch: string): { added: number; deleted: number } {
-  let added = 0;
-  let deleted = 0;
-  let inHunk = false;
-  for (const line of patch.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      inHunk = false;
-      continue;
-    }
-    if (line.startsWith('@@ ')) {
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) continue;
-    if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
-    else if (line.startsWith('-') && !line.startsWith('---')) deleted += 1;
-  }
-  return { added, deleted };
-}
 
 function assetIcon(kind: SessionAssetKind): IconName {
   if (kind === 'Image') return 'image';
@@ -189,6 +172,13 @@ export function SessionInspector(props: {
   const selectedWorktree = () => props.activeWorktree?.() ?? null;
   const effectivePath = () => selectedWorktree() ?? props.workspacePath ?? '';
   const openSources = () => props.sources?.() ?? [];
+  const hasWorkspaceTab = () =>
+    Boolean(effectivePath()) ||
+    openSources().length > 0 ||
+    props.openFiles !== undefined ||
+    props.openChanges !== undefined ||
+    props.openLaunchpad !== undefined ||
+    props.openPullRequest !== undefined;
 
   // Lock the opening tab once so background asset scanning never hijacks an active Workspace view.
   const activeTab = signal<InspectorTab>(
@@ -243,7 +233,7 @@ export function SessionInspector(props: {
       if (wsDiff || st) {
         const counts = wsDiff ? countPatchLines(wsDiff.patch) : { added: 0, deleted: 0 };
         diffStats.set({
-          files: st?.entries.length ?? 0,
+          files: st ? new Set(st.entries.map((entry) => entry.path.bytesBase64)).size : 0,
           added: counts.added,
           deleted: counts.deleted,
         });
@@ -369,13 +359,13 @@ export function SessionInspector(props: {
   function InspectorTabButton(tabProps: { id: InspectorTab; label: string; count?: () => number }) {
     const selected = () => activeTab() === tabProps.id;
     return (
-      <Button
-        role="tab"
+      <Tab
         accessibilityLabel={tabProps.label}
         selected={selected()}
         onPress={() => selectTab(tabProps.id)}
-        surface={selected() ? 'bare' : 'quiet'}
-        focusStyle={quietFocusStyle()}
+        hoverStyle={selected() ? undefined : quietHoverStyle()}
+        activeStyle={selected() ? undefined : quietActiveStyle()}
+        focusVisibleStyle={quietFocusStyle()}
         style={{
           flex: 1,
           minWidth: 0,
@@ -386,13 +376,7 @@ export function SessionInspector(props: {
           alignItems: 'center',
           justifyContent: 'center',
           gap: 4,
-          ...(selected()
-            ? {
-                backgroundColor: C.raised,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-              }
-            : { backgroundColor: 'transparent' }),
+          backgroundColor: 'transparent',
         }}
       >
         <Text
@@ -420,7 +404,7 @@ export function SessionInspector(props: {
             {formatCount(tabProps.count!())}
           </Text>
         </If>
-      </Button>
+      </Tab>
     );
   }
 
@@ -472,18 +456,15 @@ export function SessionInspector(props: {
                 placeholderColor: C.muted,
               }}
             />
-            <If when={query().length > 0}>
-              <IconButton
-                compact
-                icon="close"
-                label={tr('Clear search')}
-                tooltip={tr('Clear search')}
-                onPress={() => {
-                  query.set('');
-                  searchInput?.focus();
-                }}
-              />
-            </If>
+            <SearchClearButton
+              compact
+              visible={query().length > 0}
+              label={tr('Clear search')}
+              onPress={() => {
+                query.set('');
+                searchInput?.focus();
+              }}
+            />
           </View>
 
           <View
@@ -926,6 +907,7 @@ export function SessionInspector(props: {
                   align="end"
                   offset={4}
                   margin={8}
+                  {...dropdownMotionProps('bottom', 'end')}
                   popupStyle={{ ...floatingStyle(), width: 184 }}
                   trigger={
                     <Button
@@ -1238,8 +1220,8 @@ export function SessionInspector(props: {
       }}
     >
       <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
-        <View
-          role="tablist"
+        <Tabs
+          orientation="horizontal"
           accessibilityLabel={tr('Inspector sections')}
           style={{
             flexDirection: 'row',
@@ -1249,10 +1231,20 @@ export function SessionInspector(props: {
             borderRadius: radius(8),
             backgroundColor: ink(0.055),
           }}
+          indicatorStyle={{
+            top: 2,
+            bottom: 2,
+            backgroundColor: C.raised,
+            borderWidth: lineWidth(),
+            borderColor: C.lineSoft,
+            borderRadius: radius(6),
+          }}
         >
           <InspectorTabButton id="assets" label={tr('Assets')} count={() => props.links().length} />
-          <InspectorTabButton id="workspace" label={tr('Workspace')} />
-        </View>
+          <If when={hasWorkspaceTab()}>
+            <InspectorTabButton id="workspace" label={tr('Workspace')} />
+          </If>
+        </Tabs>
       </View>
       <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
 
@@ -1268,7 +1260,10 @@ export function SessionInspector(props: {
           style={{ flexShrink: 1, minHeight: 0 }}
         >
           <View onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}>
-            <If when={activeTab() === 'assets'} else={<WorkspaceTabContent />}>
+            <If
+              when={!hasWorkspaceTab() || activeTab() === 'assets'}
+              else={<WorkspaceTabContent />}
+            >
               <AssetsTabContent />
             </If>
           </View>

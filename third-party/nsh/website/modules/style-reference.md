@@ -122,7 +122,7 @@ Layout is computed in Rust (flexbox and CSS grid). A view that sets no `display`
 | `flexWrap` | `"wrap" \| "nowrap" \| "wrap-reverse"` | `.flex_wrap()` | Whether children wrap onto several lines. Default `"nowrap"`. |
 | `flex` | `number` | `.flex_1()`, `.flex_auto()`, `.flex_none()` | One number, not the CSS shorthand: a positive number sets `flexGrow` to it, `flexShrink: 1` and `flexBasis: 0`; `0` makes the element inflexible; a negative number shrinks it down to its minimum size. |
 | `flexGrow` | `number` | `.flex_grow(f)` | How much of the free space the element takes. Default `0`. |
-| `flexShrink` | `number` | `.flex_shrink(f)`, `.flex_shrink_0()` | How much the element shrinks when space runs out. Default `0`, not `1` as in CSS. |
+| `flexShrink` | `number` | `.flex_shrink(f)`, `.flex_shrink_0()`, `.flex_shrink_1()` | How much the element shrinks when space runs out. Default `0`, not `1` as in CSS. |
 | `flexBasis` | `DimensionValue` | `.basis(…)` | The main-axis size before free space is distributed. |
 | `justifyContent` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "center" \| "space-between" \| "space-around" \| "space-evenly" \| "stretch" \| "normal"` | `.justify_start()`, `.justify_center()`, `.justify_end()`, `.justify_between()`, `.justify_around()`, `.justify_evenly()` | Distribution of children along the main axis. Default `"normal"`: `"flex-start"` in flex containers; in grids, tracks sized `auto` stretch. |
 | `alignItems` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "self-start" \| "self-end" \| "center" \| "stretch" \| "baseline" \| "normal"` | `.items_start()`, `.items_center()`, `.items_end()`, `.items_stretch()`, `.items_baseline()` | Alignment of children on the cross axis. Default `"stretch"`. |
@@ -176,8 +176,8 @@ view()
 | `height` | `DimensionValue` | `.h(…)`, `.h_full()` | Height. |
 | `minWidth` | `LengthValue` | `.min_w(…)` | Minimum width. |
 | `minHeight` | `LengthValue` | `.min_h(…)` | Minimum height. |
-| `maxWidth` | `LengthValue` | `.max_w(…)` | Maximum width. |
-| `maxHeight` | `LengthValue` | `.max_h(…)` | Maximum height. |
+| `maxWidth` | `LengthValue` | `.max_w(…)`, `.max_w_full()` | Maximum width. |
+| `maxHeight` | `LengthValue` | `.max_h(…)`, `.max_h_full()` | Maximum height. |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`, `.aspect_square()` | Width divided by height, a number (`1.5`) or CSS's ratio (`"16 / 9"`); the missing dimension is computed from the other one. `"auto"` sets none. |
 
 ### Margin
@@ -363,7 +363,7 @@ const angle = createAnimatedValue(0);
 | `filter` | `string` | `.blur(r)`, `.brightness(…)`, `.contrast(…)`, `.grayscale(…)`, `.hue_rotate(…)`, `.invert(…)`, `.saturate(…)`, `.sepia(…)` | CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: "filter"` (`.transition_filter()`, `.transition()`, or `"all"`), the native transition engine animates a lone `blur()` radius (including to or from `"none"`) on backends that draw foreground blur at draw time (Linux and Windows) and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser. |
 | `backdropFilter` | `string` | `.backdrop_blur(r)`, `.backdrop_brightness(…)`, ... | CSS filters of what is behind the view, such as `"blur(10px)"` for frosted glass. |
 | `maskImage` | `string` | `.mask_linear(angle, stops)`, `.mask_radial(stops)`, `.mask_none()` | A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. A transition animates it (`transitionProperty: "mask-image"`, `.transition_mask()`) between gradients of the same kind and number of stops, stop by stop; any other change, and to or from `"none"`, applies at once, as in CSS. Not drawn on GPUI. |
-| `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | Liquid Glass behind the view's content on iOS 26 and macOS 26 and later. `"regular"` uses the standard material; `"clear"` takes less color from the background. `"none"` is the default. `interactive` (Rust `GlassEffect::Regular.interactive()`) lets the glass react to presses on iOS 26 and macOS 27 and later and clips its content to the glass shape. Pair with `backdropFilter` for the blur shown on earlier iOS versions and other platforms. |
+| `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | Liquid Glass behind the view's content on iOS 26 and macOS 26 and later, and a matching glass material on Android 13 and later. `"regular"` uses the standard material; `"clear"` takes less color from the background. `"none"` is the default. `interactive` (Rust `GlassEffect::Regular.interactive()`) lets the glass react to presses on iOS 26, macOS 27 and Android 13 and later and clips its content to the glass shape; elsewhere it is the plain material. Pair with `backdropFilter` for the blur shown on earlier systems and other platforms. |
 | `mixBlendMode` | `"normal" \| "multiply" \| "screen" \| "overlay" \| "darken" \| "lighten" \| "color-dodge" \| "color-burn" \| "hard-light" \| "soft-light" \| "difference" \| "exclusion" \| "hue" \| "saturation" \| "color" \| "luminosity" \| "plus-darker" \| "plus-lighter"` | `.mix_blend_mode(mode)` | How the view blends with what is behind it. |
 
 > [!WARNING]
@@ -420,7 +420,7 @@ For animations driven by values, gestures or springs, use [`nsh`'s animation API
 | Key | Type | Rust | Description |
 |---|---|---|---|
 | `cursor` | `"auto" \| "default" \| "pointer" \| "text" \| "grab" \| "grabbing" \| "not-allowed" \| ...` (every CSS cursor keyword, and `"none"`) | `.cursor(Cursor)`, `.cursor_pointer()` | The pointer shape over the view, for pointers (iPad trackpads, Mac Catalyst, desktops). Each resize keyword keeps its CSS shape (`col-resize` is `Cursor::ColResize`, `ew-resize` `Cursor::EwResize`, `n-resize` `Cursor::NResize`, …): `col-resize` / `row-resize` show a divider's barred arrows, `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` double arrows, `n-resize` … `sw-resize` one arrow. The web, Linux and AppKit on macOS 15+ show each shape (macOS 14 falls back to the barred, single-arrow or open-hand cursors); GPUI shows double arrows on the diagonals; Windows and Android show their axis's double arrow. UIKit uses pointer effects on iPad and Mac Catalyst. |
-| `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | Which touches the view and the views in it take (`pointer-events-none`, `pointer-events-auto`). `"none"`: none, for the views in it too unless one sets `"auto"`, inherited as in CSS. `"box-none"`: none on the view itself, the views in it take theirs; `"box-only"`: the view itself takes them, the views in it none (both React Native's, for the view only). Default `"auto"`. See [touch and gestures](../docs/touch-and-gestures.md#pointerevents). |
+| `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | Which touches the view and the views in it take (`pointer-events-none`, `pointer-events-auto`, `pointer-events-box-none`). `"none"`: none, for the views in it too unless one sets `"auto"`, inherited as in CSS. `"box-none"`: none on the view itself, the views in it take theirs; `"box-only"`: the view itself takes them, the views in it none (both React Native's, for the view only). Default `"auto"`. See [touch and gestures](../docs/touch-and-gestures.md#pointerevents). |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`, `.select_none()` | Whether a `<Text>` can be selected and copied (`"text"`, `select-text`) or not (`"none"`, `select-none`); a view's reaches the texts in it that set none. `"auto"` (`select-auto`), the default, leaves it to the view around it, else to the platform. See [text](../elements/text.md). |
 
 ### SVG paint
@@ -478,7 +478,7 @@ Text styles apply to `<Text>` and `<Input>`. They are also inherited, as in CSS:
 |---|---|---|---|
 | `textDecorationLine` | `"none" \| "underline" \| "line-through" \| "underline line-through"` | `.underline()`, `.line_through()`, `.no_underline()` | Lines drawn with the text. |
 | `textDecorationColor` | `ColorValue` | `.text_decoration_color(c)` | Color of the lines (default the text color). |
-| `textDecorationStyle` | `"solid" \| "double" \| "dotted" \| "dashed" \| "wavy"` | `.text_decoration_solid()`, `_double()`, `_dotted()`, `_dashed()`, `_wavy()` | Line style. |
+| `textDecorationStyle` | `"solid" \| "double" \| "dotted" \| "dashed" \| "wavy"` | `.text_decoration_solid()`, `_double()`, `_dotted()`, `_dashed()`, `_wavy()` | Line style. A dashed line starts and ends with a whole dash, its gaps evened out over its length, as in browsers. |
 | `textDecorationThickness` | `number \| "auto" \| "from-font"` | `.text_decoration_thickness(t)` | Line thickness. |
 | `textUnderlineOffset` | `number \| "auto"` | `.underline_offset(o)` | Distance of the underline from the baseline. |
 
@@ -491,7 +491,7 @@ selectable texts take it too.
 |---|---|---|---|
 | `placeholderColor` | `ColorValue` | `.placeholder_color(c)` of an input | The color of an `<Input>`'s placeholder (`placeholder:text-*`). |
 | `textAlignVertical` | `"auto" \| "top" \| "center" \| "bottom"` | | Where text shorter than its box sits (a `<Text>` with a height). |
-| `selectionColor` | `ColorValue` | `.selection_color(c)` of an input or a text | An `<Input>`'s or a selectable `<Text>`'s selection highlight and handles (`selection:bg-*`); the platform's accent by default. On iOS also an input's caret, unless `caretColor` is set (UIKit tints both with one color). |
+| `selectionColor` | `ColorValue` | `.selection_color(c)` of an input or a text | An `<Input>`'s or a selectable `<Text>`'s selection highlight and handles (`selection:bg-*`); the platform's accent by default. An opaque color is a tint, which the highlight draws at the opacity of the system's own; a color with an alpha of its own is the highlight as written (`selection:bg-primary/20`). The handles take the color made opaque; a transparent color hides them with the highlight. On iOS an input's and a single selectable text's highlight is UIKit's, drawn from the opaque color as the view's tint. On iOS also an input's caret, unless `caretColor` is set (UIKit tints both with one color). |
 | `caretColor` | `ColorValue` | `.caret_color(c)` of an input | An `<Input>`'s caret (`caret-*`); the platform's default when unset. |
 
 ### Text shadow

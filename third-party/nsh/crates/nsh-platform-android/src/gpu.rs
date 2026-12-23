@@ -43,6 +43,8 @@ use nsh_core::{
     geometry::{Points, size},
     gpu::GpuSource,
 };
+#[cfg(feature = "shader")]
+use nsh_engine::shader::VulkanGuard;
 use nsh_engine::{gpu::GpuViews, shader::PixelFormat};
 use rustc_hash::FxHashMap;
 
@@ -69,12 +71,21 @@ pub(crate) struct Gpu {
     /// Whether the `NshView` ticks for the views: while it does, the
     /// renderers' events wait for the next tick; else they ask for one.
     ticking: Arc<AtomicBool>,
+    /// Shared Android Vulkan crash guard (`files/nsh/vulkan-guard.json`).
+    #[cfg(feature = "shader")]
+    vulkan_guard: Option<Arc<VulkanGuard>>,
 }
 
 impl Gpu {
     /// The `NshView` the views show in.
     pub(crate) fn set_view(&mut self, nsh_view: GlobalRef) {
         self.nsh_view = Some(nsh_view);
+    }
+
+    /// Sets the process-wide Android Vulkan crash guard before any device opens.
+    #[cfg(feature = "shader")]
+    pub(crate) fn set_vulkan_guard(&mut self, guard: Option<Arc<VulkanGuard>>) {
+        self.vulkan_guard = guard;
     }
 
     /// Forgets every view (a new app runs): the render thread ends with
@@ -91,8 +102,13 @@ impl Gpu {
 
     fn views(&mut self) -> &mut GpuViews {
         let (nsh_view, ticking) = (&self.nsh_view, &self.ticking);
+        #[cfg(feature = "shader")]
+        let guard = self.vulkan_guard.clone();
         self.views.get_or_insert_with(|| {
             // RGBA as Android's bitmaps; frames go to windows, never read back.
+            #[cfg(feature = "shader")]
+            let views = GpuViews::new_with_vulkan_guard(PixelFormat::Rgba, guard);
+            #[cfg(not(feature = "shader"))]
             let views = GpuViews::new(PixelFormat::Rgba);
             if let Some(nsh_view) = nsh_view.clone() {
                 let ticking = ticking.clone();

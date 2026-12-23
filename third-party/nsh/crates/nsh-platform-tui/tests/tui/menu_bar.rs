@@ -1,4 +1,4 @@
-//! The application menu as a menu bar on the surface's top row.
+//! The application menu on the surface's top row and context menus.
 
 use nsh_platform_tui::{Bundle, Handled, Input, Modifiers, MouseButton, MouseKind};
 use ratatui_core::{backend::TestBackend, terminal::Terminal};
@@ -22,6 +22,10 @@ fn app(menu: bool) -> Bundle {
     } else {
         ""
     };
+    app_with_menu(set)
+}
+
+fn app_with_menu(set: &str) -> Bundle {
     let code = nsh_bundler::compile_module(
         "App.tsx",
         &format!(
@@ -50,6 +54,11 @@ fn key(name: &str) -> Input {
     }
 }
 
+fn click(view: &mut nsh_platform_tui::AppView, x: u16, y: u16) {
+    view.handle(mouse(MouseKind::Down(MouseButton::Left), x, y));
+    view.handle(mouse(MouseKind::Up(MouseButton::Left), x, y));
+}
+
 fn row(terminal: &Terminal<TestBackend>, y: u16) -> String {
     let buffer = terminal.backend().buffer();
     (0..buffer.area.width)
@@ -62,6 +71,95 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
     (0..buffer.area.height)
         .map(|y| row(terminal, y) + "\n")
         .collect()
+}
+
+#[test]
+fn a_tall_popup_scrolls_to_the_focused_item_and_opens_its_submenu_beside_it() {
+    let app = app_with_menu(
+        r#"Menu.popup([
+            ...Array.from({ length: 19 }, (_, i) => ({ label: `File ${i + 1}` })),
+            { label: "Share", submenu: [{ label: "Mail", onSelect: () => log.set("mail") }] },
+        ]);"#,
+    );
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+    view.load(app).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "File 1");
+    view.handle(key("End"));
+    draw_until(&mut view, &mut terminal, &rx, "Share");
+    view.handle(key("ArrowRight"));
+    draw_until(&mut view, &mut terminal, &rx, "Mail");
+    let last = row(&terminal, 5);
+    assert!(
+        last.starts_with("│ Share") && last.contains("› ││ Mail"),
+        "{}",
+        screen(&terminal)
+    );
+    view.handle(key("ArrowLeft"));
+    view.handle(mouse(MouseKind::Move, 2, 5));
+    draw_until(&mut view, &mut terminal, &rx, "Mail");
+    click(&mut view, 17, 5);
+    draw_until(&mut view, &mut terminal, &rx, "chose mail");
+}
+
+#[test]
+fn an_empty_popup_takes_keys_and_the_next_popup_fits_at_a_distant_point() {
+    let app = app_with_menu(
+        r#"Menu.popup([]).then(() => Menu.popup([
+            { label: "Open", onSelect: () => log.set("open") },
+        ], { x: 1e7, y: 1e7 }));"#,
+    );
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(app).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "╭");
+    for name in ["a", "ArrowDown", "z", "Escape"] {
+        assert_eq!(view.handle(key(name)), Handled::Yes);
+    }
+    draw_until(&mut view, &mut terminal, &rx, "Open");
+    assert!(row(&terminal, 7).ends_with('╯'), "{}", screen(&terminal));
+    click(&mut view, 30, 6);
+    draw_until(&mut view, &mut terminal, &rx, "chose open");
+}
+
+#[test]
+fn dismissing_a_dialog_or_menu_restores_hover_without_releasing_on_the_view_below() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { AlertDialog } from "nsh/base";
+        import { Menu } from "nsh/desktop";
+        const log = signal("");
+        const record = name => log.set(log() + " " + name);
+        const show = () => AlertDialog.show({ title: "Save?", closeOnBackdropPress: true,
+            actions: [{ label: "Save", id: "save" }] });
+        mount(() => <View>
+            <View onMouseEnter={() => record("A")} onPress={show}
+                onContextMenu={() => Menu.popup([{ label: "Copy" }])}><Text>Open</Text></View>
+            <View onMouseEnter={() => record("B")} onMouseUp={() => record("up")}
+                onPress={() => record("press")}><Text>Target</Text></View>
+            <Text>events{log()}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    for (button, title) in [(MouseButton::Left, "Save?"), (MouseButton::Right, "Copy")] {
+        let (mut view, rx) = surface();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        view.load(Bundle::source(code.clone())).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "Open");
+        view.handle(mouse(MouseKind::Down(button), 1, 0));
+        view.handle(mouse(MouseKind::Up(button), 1, 0));
+        draw_until(&mut view, &mut terminal, &rx, title);
+        view.handle(mouse(MouseKind::Down(button), 30, 1));
+        draw_until(&mut view, &mut terminal, &rx, "events A B");
+        view.handle(mouse(MouseKind::Up(button), 30, 1));
+        click(&mut view, 30, 1);
+        draw_until(&mut view, &mut terminal, &rx, "press");
+        assert_eq!(row(&terminal, 2).trim(), "events A B up press");
+    }
 }
 
 #[test]
@@ -162,10 +260,6 @@ fn a_press_on_a_title_opens_its_menu_and_its_shortcut_chooses_without_it() {
     let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
     view.load(app(true)).unwrap();
     draw_until(&mut view, &mut terminal, &rx, "chose none");
-    let click = |view: &mut nsh_platform_tui::AppView, x, y| {
-        view.handle(mouse(MouseKind::Down(MouseButton::Left), x, y));
-        view.handle(mouse(MouseKind::Up(MouseButton::Left), x, y));
-    };
     // ` Edit ` is Cells 7 to 12.
     click(&mut view, 8, 0);
     draw_until(&mut view, &mut terminal, &rx, "Find");
@@ -197,16 +291,57 @@ fn a_press_on_a_title_opens_its_menu_and_its_shortcut_chooses_without_it() {
     draw_until(&mut view, &mut terminal, &rx, "chose open");
 }
 
-/// A surface whose terminal reports Command (`command_key`) or not.
-fn surface_with(command_key: bool) -> (nsh_platform_tui::AppView, crossbeam_channel::Receiver<()>) {
+fn surface_with(
+    configure: impl FnOnce(&mut nsh_platform_tui::TerminalCapabilities),
+) -> (nsh_platform_tui::AppView, crossbeam_channel::Receiver<()>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut options = nsh_platform_tui::AppOptions::default();
     options.wake = Some(std::sync::Arc::new(move || {
         let _ = tx.send(());
     }));
     options.cache = nsh_engine::CacheOptions::off();
-    options.capabilities.command_key = command_key;
+    configure(&mut options.capabilities);
     (nsh_platform_tui::AppView::new(options), rx)
+}
+
+#[test]
+fn the_active_menu_bar_title_is_reversed_in_monochrome_and_accented_in_true_color() {
+    use nsh_platform_tui::ColorDepth;
+    use ratatui_core::{
+        buffer::Buffer,
+        layout::Rect,
+        style::{Color, Modifier},
+        widgets::Widget,
+    };
+
+    for depth in [ColorDepth::Monochrome, ColorDepth::TrueColor] {
+        let (mut view, rx) = surface_with(|caps| {
+            caps.colors = depth;
+            caps.background_color = Some([24; 3]);
+        });
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        view.load(app(true)).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "chose none");
+        view.handle(key("F10"));
+        draw_until(&mut view, &mut terminal, &rx, "File");
+        let buffer = terminal.backend().buffer();
+        let title = &buffer[(2, 0)];
+        assert_eq!(title.symbol(), "F");
+        if depth == ColorDepth::Monochrome {
+            assert!(title.modifier.contains(Modifier::REVERSED));
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, 0)];
+                assert_eq!([cell.fg, cell.bg, cell.underline_color], [Color::Reset; 3]);
+            }
+        } else {
+            assert_eq!(title.bg, crate::ACCENT);
+            assert_eq!(title.fg, Color::Rgb(0x11, 0x11, 0x1b));
+        }
+
+        let mut clipped = Buffer::empty(Rect::new(0, 1, 40, 9));
+        Widget::render(&mut view, Rect::new(0, 0, 40, 10), &mut clipped);
+        assert_eq!(clipped[(0, 1)].symbol(), "t");
+    }
 }
 
 #[test]
@@ -230,7 +365,7 @@ fn shortcuts_show_the_keys_to_press_where_ctrl_stands_in_for_command() {
     .unwrap();
     let mac = cfg!(target_os = "macos");
     for command_key in [false, true] {
-        let (mut view, rx) = surface_with(command_key);
+        let (mut view, rx) = surface_with(|caps| caps.command_key = command_key);
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
         view.load(Bundle::source(code.clone())).unwrap();
         // A macOS terminal that cannot report Command: Ctrl stands in.

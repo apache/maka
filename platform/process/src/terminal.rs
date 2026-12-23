@@ -73,6 +73,7 @@ impl Screen {
     pub fn write(&mut self, mut text: &str) -> Result<String, ScreenError> {
         self.check()?;
 
+        self.state.history_shift = Some(0);
         // Native transport decoding belongs to the caller. Keep parser cuts
         // on UTF-8 boundaries too: vte's partial-codepoint path can consume a
         // following ASCII character when its four-byte lookahead spans both.
@@ -98,6 +99,12 @@ impl Screen {
             }
         }
         Ok(self.state.take_replies())
+    }
+
+    /// Primary history rows evicted by the last write, or None if it reset
+    /// the screen or cleared scrollback and invalidated prior positions.
+    pub fn history_shift(&self) -> Option<usize> {
+        self.state.history_shift
     }
 
     pub fn resize(&mut self, size: TerminalSize) -> Result<(), ScreenError> {
@@ -144,6 +151,13 @@ impl Screen {
     /// support from the shell name or terminal environment.
     pub fn bracketed_paste(&self) -> bool {
         self.state.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn clear_display_and_history(&mut self) {
+        use ansi::{ClearMode, Handler as _};
+        self.state.term.clear_screen(ClearMode::All);
+        self.state.term.clear_screen(ClearMode::Saved);
+        self.state.term.goto(0, 0);
     }
 
     pub fn preview(&self, budget: usize) -> Result<TerminalScreen, ScreenError> {

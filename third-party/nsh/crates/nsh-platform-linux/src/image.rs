@@ -1158,7 +1158,10 @@ fn loaded(
                     image.placeholder_load = None;
                 }
             }
-            Err(message) => log::warn!("image failed: {message}"),
+            Err(message) => {
+                let uri = image.source.as_ref().map_or("", |s| &*s.uri);
+                log::warn!("image `{uri}` failed: {message}");
+            }
         }
         (events, id, image.fade.is_some(), hook)
     };
@@ -1193,6 +1196,44 @@ fn loaded(
     if result.is_ok() {
         resized(surface, view);
     }
+}
+
+/// The images a picture of `root` would miss, by URI: those of its shown
+/// image views still loading (a first load or a larger size), waiting for
+/// the view's first frame, or fading in while it is mapped, and the
+/// bitmaps its shown canvases still load. Views out of sight (hidden, or
+/// a screen under the top one) are left out, as failed images are: the
+/// view shows what it shows on error. A test's screenshot waits for none
+/// to be left ([`crate::agent`]).
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(root: &gtk::Widget) -> Vec<String> {
+    fn walk(widget: &gtk::Widget, uris: &mut Vec<String>) {
+        if !widget.is_visible() || !widget.is_child_visible() {
+            return;
+        }
+        if let Some(view) = widget.downcast_ref::<NshView>() {
+            let s = view.state();
+            if let Some(image) = s.image.as_ref()
+                && let Some(source) = &image.source
+                && (image.deferred
+                    || image.load.is_some()
+                    || (image.fade.is_some() && view.is_mapped()))
+            {
+                uris.push(source.uri.to_string());
+            }
+            if let Some(canvas) = s.canvas.as_ref() {
+                uris.extend(crate::canvas::loading(canvas));
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            walk(&c, uris);
+            child = c.next_sibling();
+        }
+    }
+    let mut uris = Vec::new();
+    walk(root, &mut uris);
+    uris
 }
 
 /// Advances a fade-in to frame time `now` (µs).
@@ -1402,6 +1443,91 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_lists_the_shown_images_still_loading() {
+        let _ = crate::gtk_test::run(loading_lists_the_shown_images_still_loading_inner);
+    }
+
+    fn loading_lists_the_shown_images_still_loading_inner() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        // A server that takes the request and never answers: the load
+        // stays in flight.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = format!("http://{}/slow.png", listener.local_addr().unwrap());
+        let _held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+        let surface = crate::gtk_test::surface();
+        for id in [2, 3] {
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Image,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        let (shown, broken) = (
+            crate::gtk_test::view(&surface, 2),
+            crate::gtk_test::view(&surface, 3),
+        );
+        let source = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        let root: &gtk::Widget = surface.root.upcast_ref();
+        let ctx = glib::MainContext::default();
+        let iterate = || {
+            let end = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < end {
+                while ctx.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Waiting for its first frame, then reading.
+        set(
+            &surface,
+            &shown,
+            Some(&source(&slow)),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert!(shown.state().image.as_ref().unwrap().deferred);
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+        iterate();
+        assert!(shown.state().image.as_ref().unwrap().load.is_some());
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+
+        // A failed image is not waited for: the view shows its error.
+        set(
+            &surface,
+            &broken,
+            Some(&source("asset:/missing.png")),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        iterate();
+        let state = broken.state();
+        let image = state.image.as_ref().unwrap();
+        assert!(image.image.is_none() && image.load.is_none() && !image.deferred);
+        drop(state);
+        assert_eq!(loading(root), std::slice::from_ref(&slow));
+
+        // Nor one out of sight.
+        shown.set_visible(false);
+        assert!(loading(root).is_empty());
+        shown.set_visible(true);
+        shown.set_child_visible(false);
+        assert!(loading(root).is_empty());
+    }
 
     #[test]
     fn deferred_source_change_and_placeholder_epoch_races() {

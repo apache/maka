@@ -51,7 +51,8 @@ import {
   textTooltip,
 } from '../ui';
 import { PreviewTable } from './PreviewTable';
-import { createTableAsk, type TableAsk } from './TableAsk';
+import { createTableAsk } from './TableAsk';
+import type { SelectionAsk } from './SelectionAsk';
 import {
   computeShortPageFollowUpOffset,
   computeSpreadsheetFetchOffset,
@@ -122,7 +123,7 @@ export function SpreadsheetView(props: {
   onRefresh: () => void;
   onOpenInDefaultApp?: () => void;
   actions?: JSX.Element;
-  ask: TableAsk;
+  ask: SelectionAsk;
 }) {
   const terminal = platform.idiom === 'terminal';
   let lastInitial = untracked(props.initial);

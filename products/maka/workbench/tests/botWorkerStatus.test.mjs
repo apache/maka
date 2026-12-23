@@ -25,6 +25,7 @@ import {
   insertWorkerReferenceDraft,
   parseWorkerPillTitle,
   shownWorkers,
+  stripWorkerPillMarkdown,
   workerLabel,
   workerReferenceToken,
   workerStatus,
@@ -179,6 +180,39 @@ test('workerStatus, workerLabel, and shownWorkers format activities and visible 
       mockTr,
     ),
     'Editing App.tsx',
+  );
+  assert.equal(
+    workerStatus(
+      makeWorker({
+        activity: 'working',
+        progress: { kind: 'summary', detail: '我会从 `e94fc3dc` 取最新 **日志**' },
+      }),
+      mockTr,
+    ),
+    '我会从 e94fc3dc 取最新 日志',
+  );
+  assert.equal(
+    stripWorkerPillMarkdown('### 检查 [PR #12](https://example.com) 的 `ads_sync` 与 *状态*'),
+    '检查 PR #12 的 ads_sync 与 状态',
+  );
+  assert.equal(stripWorkerPillMarkdown('我会从 `e94fc3dc'), '我会从 e94fc3dc');
+  assert.equal(stripWorkerPillMarkdown('正在检查 __init__.py 文件'), '正在检查 __init__.py 文件');
+  assert.equal(stripWorkerPillMarkdown('正在检查 `__init__.py` 文件'), '正在检查 __init__.py 文件');
+  assert.equal(
+    stripWorkerPillMarkdown('定位 my__var__x 与 foo_bar_baz'),
+    '定位 my__var__x 与 foo_bar_baz',
+  );
+  assert.equal(stripWorkerPillMarkdown('计算 a * b * c 的结果'), '计算 a * b * c 的结果');
+  assert.equal(
+    stripWorkerPillMarkdown('保留 `__keep__` 与 `**raw**`，但清理 __强调__ 与 _斜体_'),
+    '保留 __keep__ 与 **raw**，但清理 强调 与 斜体',
+  );
+  assert.equal(
+    workerStatus(
+      makeWorker({ activity: 'working', progress: { kind: 'summary', detail: '``' } }),
+      mockTr,
+    ),
+    'Worker running',
   );
 
   assert.equal(

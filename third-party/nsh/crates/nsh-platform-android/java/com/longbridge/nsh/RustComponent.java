@@ -34,6 +34,19 @@ final class RustComponent implements NshComponent {
     @Override
     public void command(String name, Object args) {}
 
+    @Override
+    public boolean focus(int direction) {
+        return !destroyed && host.handle == hostHandle && hostHandle != 0
+                && Native.componentFocus(hostHandle, id, direction);
+    }
+
+    @Override
+    public void blur() {
+        if (!destroyed && host.handle == hostHandle && hostHandle != 0) {
+            Native.componentBlur(hostHandle, id);
+        }
+    }
+
     void step(long seq) {
         if (!destroyed && host.handle == hostHandle && hostHandle != 0) {
             Native.componentStep(hostHandle, seq, id);

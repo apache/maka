@@ -2,8 +2,14 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! A URL in a link label keeps the enclosing link's destination and title.
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
+//! Both escape literal character references so they survive a second read.
+//! The writer encodes CR and LF in destinations and titles as character
+//! references and encloses destinations with spaces or other ASCII
+//! controls in angle brackets.
+//! The writer escapes plain URLs and email addresses so they stay unlinked.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -754,7 +760,9 @@ impl Reader<'_> {
                 let marks = self.with_mark(marks, &n.strike, Attrs::new());
                 out.extend(self.inlines(&d.children, &marks));
             }
-            mdast::Node::Link(l) => {
+            // GFM can nest an autolink inside a link label. Let its
+            // children inherit the enclosing link's marks below.
+            mdast::Node::Link(l) if !marks.iter().any(|m| m.ty.name() == n.link) => {
                 let marks = self.link_marks(marks, &l.url, l.title.as_deref());
                 out.extend(self.inlines(&l.children, &marks));
             }
@@ -882,11 +890,15 @@ impl Writer<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 6);
-            format!(
-                "{} {}",
-                "#".repeat(level as usize),
-                self.inline(node.content())
-            )
+            // A final run of hashes after a space or tab closes an ATX
+            // heading. Escaping the first hash keeps the whole run as text.
+            let mut title = self.inline(node.content());
+            let end = title.trim_end_matches([' ', '\t']);
+            let before = end.trim_end_matches('#');
+            if before.len() < end.len() && before.ends_with([' ', '\t']) {
+                title.insert(before.len(), '\\');
+            }
+            format!("{} {title}", "#".repeat(level as usize))
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
         } else if name == n.code_block {
@@ -1060,7 +1072,8 @@ impl Writer<'_> {
                 if code {
                     code_span(text)
                 } else {
-                    escape(text, line_start)
+                    let linked = marks.iter().any(|m| m.ty.name() == n.link);
+                    escape(text, line_start, !linked)
                 }
             } else if child.ty().name() == n.hard_break {
                 "\\\n".to_string()
@@ -1075,7 +1088,7 @@ impl Writer<'_> {
                 };
                 format!(
                     "![{}]({})",
-                    escape(&attr("alt"), false),
+                    escape(&attr("alt"), false, false),
                     destination(&attr("src"), &attr("title"))
                 )
             } else {
@@ -1169,11 +1182,15 @@ fn longest_run(text: &str, c: char) -> usize {
     best
 }
 
-/// A code span whose fence is longer than the backtick runs inside, padded
-/// when the text starts or ends with a backtick.
+/// A code span whose fence is longer than the backtick runs inside.
 fn code_span(text: &str) -> String {
     let fence = "`".repeat(longest_run(text, '`') + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') {
+    // Keep backticks apart from the fence. CommonMark also strips one space
+    // from each end when both are present, unless the span is all spaces.
+    let pad = if text.starts_with('`')
+        || text.ends_with('`')
+        || (text.starts_with(' ') && text.ends_with(' ') && text.bytes().any(|b| b != b' '))
+    {
         " "
     } else {
         ""
@@ -1181,28 +1198,125 @@ fn code_span(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
-/// A link destination and title: angle brackets when the URL has spaces
-/// or parentheses, the title quoted with its quotes escaped.
-fn destination(url: &str, title: &str) -> String {
-    let url = if url.contains([' ', '(', ')', '<', '>']) || url.is_empty() {
-        format!("<{}>", url.replace('<', "\\<").replace('>', "\\>"))
-    } else {
-        url.to_string()
+/// Whether the text after an `&` starts a CommonMark character reference.
+fn starts_character_reference(rest: &str) -> bool {
+    // The longest name has 31 bytes. Bound the search even for a URL
+    // with many query parameters and no semicolon.
+    let Some(end) = rest.bytes().take(32).position(|b| b == b';') else {
+        return false;
     };
-    if title.is_empty() {
-        url
-    } else {
-        format!(
-            "{url} \"{}\"",
-            title.replace('\\', "\\\\").replace('"', "\\\"")
-        )
+    match &rest.as_bytes()[..end] {
+        [b'#', b'x' | b'X', digits @ ..] => {
+            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
+        }
+        [b'#', digits @ ..] => {
+            (1..=7).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+        }
+        _ => html5ever::data::NAMED_ENTITIES.contains_key(&rest[..=end]),
+    }
+}
+
+/// A link or image destination and its optional quoted title.
+fn destination(url: &str, title: &str) -> String {
+    fn push_escaped(out: &mut String, value: &str, delimiters: &[char]) {
+        for (i, c) in value.char_indices() {
+            // Line endings are forbidden in destinations and can start a
+            // new block even inside a quoted title.
+            if matches!(c, '\r' | '\n') {
+                out.push_str(if c == '\r' { "&#13;" } else { "&#10;" });
+                continue;
+            }
+            if c == '\\'
+                || delimiters.contains(&c)
+                || (c == '&' && starts_character_reference(&value[i + 1..]))
+            {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+
+    let mut out = String::with_capacity(url.len() + title.len() + 5);
+    let wrap = url.is_empty()
+        || url.bytes().any(|b| match b {
+            b'\r' | b'\n' => false,
+            b' ' | b'(' | b')' | b'<' | b'>' => true,
+            _ => b.is_ascii_control(),
+        });
+    if wrap {
+        out.push('<');
+    }
+    push_escaped(&mut out, url, &['<', '>']);
+    if wrap {
+        out.push('>');
+    }
+    if !title.is_empty() {
+        out.push_str(" \"");
+        push_escaped(&mut out, title, &['"']);
+        out.push('"');
+    }
+    out
+}
+
+/// GFM recognizes bare URLs and email addresses even after the user
+/// removes a link. Escape a separator so the address stays plain text.
+fn autolink_separator(before: &str, rest: &[char]) -> bool {
+    match rest {
+        [':', '/', '/', domain @ ..] => {
+            let scheme = before
+                .rsplit(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap();
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && domain
+                    .iter()
+                    .find(|&&c| !matches!(c, '.' | '-'))
+                    .is_some_and(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        }
+        // A closing mark after `www.` is enough for GFM to link `www`.
+        ['.', ..] => before
+            .as_bytes()
+            .split_last_chunk::<3>()
+            .is_some_and(|(prefix, www)| {
+                www.eq_ignore_ascii_case(b"www")
+                    && matches!(
+                        prefix.last(),
+                        None | Some(b' ' | b'\t' | b'\n' | b'(' | b'*' | b'_' | b'[' | b']' | b'~')
+                    )
+            }),
+        ['@', domain @ ..] => {
+            // An underscore is already escaped, so it splits the email token.
+            let prefix = before.trim_end_matches(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+            });
+            if prefix.len() == before.len() || prefix.ends_with('/') {
+                return false;
+            }
+            // GFM needs a dot in the domain and a letter at its end.
+            let mut dot = false;
+            let mut letter = false;
+            for (i, &c) in domain.iter().enumerate() {
+                match c {
+                    '.' if domain.get(i + 1).is_some_and(char::is_ascii_alphanumeric) => dot = true,
+                    '/' if prefix
+                        .as_bytes()
+                        .last_chunk::<5>()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"xmpp:")) => {}
+                    '-' | 'a'..='z' | 'A'..='Z' | '0'..='9' => {}
+                    _ => break,
+                }
+                letter = c.is_ascii_alphabetic();
+            }
+            dot && letter
+        }
+        _ => false,
     }
 }
 
 /// Escapes text so it reads back as the same text: the characters that
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
-fn escape(text: &str, mut line_start: bool) -> String {
+fn escape(text: &str, mut line_start: bool, escape_autolinks: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -1237,6 +1351,9 @@ fn escape(text: &str, mut line_start: bool) -> String {
                 out.push('\\')
             }
             '!' if chars.get(i + 1) == Some(&'[') => out.push('\\'),
+            ':' | '.' | '@' if escape_autolinks && autolink_separator(&out, &chars[i..]) => {
+                out.push('\\')
+            }
             _ => {}
         }
         out.push(c);
@@ -1323,6 +1440,32 @@ mod tests {
             Some(&Value::from("rust"))
         );
         assert_eq!(doc.child(4).ty().name(), "horizontalRule");
+    }
+
+    #[test]
+    fn headings_keep_literal_trailing_hashes() {
+        for (md, expected) in [
+            ("# Version \\#\n", "# Version \\#\n"),
+            ("Version ##\n==========\n", "# Version \\##\n"),
+            ("## **Version** &#35;\n", "## **Version** \\#\n"),
+            ("# Version\t\\###\n", "# Version\t\\###\n"),
+            ("# C#\n", "# C#\n"),
+            ("# \\##\n", "# \\##\n"),
+            ("# Version # tag\n", "# Version # tag\n"),
+            ("# Version ###\n", "# Version\n"),
+            ("Paragraph #\n", "Paragraph #\n"),
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn heading_hashes_before_trailing_whitespace_are_escaped() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let doc = f.parse(&schema, "# Version &#35;&#32;&#9;\n").unwrap();
+        assert_eq!(f.serialize(&doc).unwrap(), "# Version \\# \t\n");
     }
 
     #[test]
@@ -1607,6 +1750,155 @@ mod tests {
         assert_eq!(out, md);
         let para = doc.child(0);
         assert!(para.child(0).marks().iter().any(|m| m.ty.name() == "bold"));
+    }
+
+    #[test]
+    fn code_spans_preserve_surrounding_spaces() {
+        for md in [
+            "`  a  `\n",
+            "`   a  `\n",
+            "`  \t  `\n",
+            "`\ta\t`\n",
+            "` a`\n",
+            "`a `\n",
+            "`   `\n",
+            "`` `a` ``\n",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn urls_in_link_labels_keep_the_explicit_destination_and_title() {
+        for md in [
+            r#"[https://example.org](/guide "Guide")"#,
+            r#"[See https://example.org here](/guide "Guide")"#,
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn urls_in_reference_link_labels_keep_the_definition() {
+        let (_, out) =
+            round_trip("[**www.example.org**][doc] and www.example.org\n\n[doc]: /guide \"Guide\"");
+        assert_eq!(
+            out.trim_end(),
+            r#"[**www.example.org**](/guide "Guide") and [www.example.org](http://www.example.org)"#
+        );
+    }
+
+    #[test]
+    fn link_destinations_preserve_backslashes() {
+        for md in [r"[folder](C:\\docs\\)", r"[guide](guides\\#intro)"] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn image_destinations_preserve_backslashes() {
+        for md in [
+            r#"![plan](<C:\\My Docs\\> "Plan")"#,
+            r"![chart](plots\\#1.png)",
+            r"![arrow](<a\\\>b>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn destinations_preserve_tabs() {
+        for md in [
+            "[doc](<docs\tv2>)",
+            "![map](<maps\t1.png> \"Map\")",
+            "[start](<\tstart>)",
+            "![end](<end\t>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn reference_image_preserves_decoded_tab() {
+        let (_, out) = round_trip("![map][id]\n\n[id]: maps&#9;1.png");
+        assert_eq!(out, "![map](<maps\t1.png>)\n");
+    }
+
+    #[test]
+    fn destinations_preserve_ascii_controls() {
+        for c in ('\0'..='\x1f').chain(['\x7f']) {
+            if matches!(c, '\r' | '\n') {
+                continue;
+            }
+            let md = format!("[doc](<a{c}b>)![map](<c{c}d.png>)");
+            let (_, out) = round_trip(&md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn destinations_preserve_line_endings() {
+        for md in [
+            "[doc](a&#13;b)",
+            "![map](a&#10;b.png \"Map\")",
+            r"[both](<a b&#13;&#10;c\&#10;>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn destinations_preserve_literal_character_references() {
+        for md in [
+            r"[doc](docs/\&copy;.html)",
+            r"![map](<My Maps/\&#35;1.png>)",
+            r"[path](dir\\\&#x2F;file)",
+            r"[math](/\&CounterClockwiseContourIntegral;\&#X00003B;)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn titles_preserve_line_endings() {
+        for md in [
+            r#"[doc](/a "first&#10;&#10;last")"#,
+            r#"![map](/map.png "a&#13;&#10;&#13;&#10;b")"#,
+            r#"[doc](/a "a&#13;  &#13;b")"#,
+            r#"![map](/map.png "a&#10;# heading")"#,
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn reference_image_title_preserves_blank_lines_and_literal_references() {
+        let (_, out) = round_trip("![map][id]\n\n[id]: /map.png \"a&#10;&#10;&amp;#10;\"");
+        assert_eq!(out.trim_end(), r#"![map](/map.png "a&#10;&#10;\&#10;")"#);
+    }
+
+    #[test]
+    fn titles_preserve_literal_character_references() {
+        let (_, out) = round_trip(r#"![plan](/plan.png "A &amp;amp; \"B\"")"#);
+        assert_eq!(out.trim_end(), r#"![plan](/plan.png "A \&amp; \"B\"")"#);
+    }
+
+    #[test]
+    fn destinations_leave_other_ampersands_unescaped() {
+        let (_, out) = round_trip("[search](/?q=a&amp;sort=asc&page=2)");
+        assert_eq!(out.trim_end(), "[search](/?q=a&sort=asc&page=2)");
+
+        let md = "[doc](/&unknown;/&copy/&#xZZ;/&#12345678;)";
+        let (_, out) = round_trip(md);
+        assert_eq!(out.trim_end(), md);
     }
 
     #[test]
@@ -1935,6 +2227,38 @@ mod tests {
                 .unwrap();
             let back = f.parse(&schema, &f.serialize(&doc).unwrap()).unwrap();
             assert!(doc.eq(&back), "{start:?}");
+        }
+    }
+
+    #[test]
+    fn unlinked_urls_and_email_stay_text() {
+        for md in [
+            r"https\://example.org",
+            r"See (HTTP\://localhost:8080/a) and WWW\.example.org",
+            r"**www\.**",
+            r"Email **first.last+tag\@example.org** or visit www\.example.org.",
+            r"Contact dev\@host.1alpha or xmpp:user\@host/path.example",
+            r"See /user\_name\@domain.example",
+            r"联系 user\@example.org，或看 https\://example.org/a",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn autolink_escapes_leave_links_code_and_ordinary_punctuation_alone() {
+        for md in [
+            "[https://example.org](https://example.org)",
+            "[www.example.org](http://www.example.org)",
+            "[user@example.org](mailto:user@example.org)",
+            "`https://example.org www.example.org user@example.org`",
+            "![www.example.org](https://images.example.org/p.png)",
+            "Ask @alice.smith at 12:30 about v1.2, name@1.0 and name@localhost.",
+            r"Use a scheme (http://) or a local name like abc\_@example.org.",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
         }
     }
 
