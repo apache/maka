@@ -30,6 +30,7 @@ import {
   View,
   type ViewRef,
   token,
+  untracked,
 } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
@@ -121,8 +122,7 @@ export function InboxScreen(props: {
     if (accepted !== null) deferred.set({ item, index, accepted });
   };
 
-  const visibleItems = () => {
-    const previous = feedback.outcome();
+  const visibleItems = (previous = feedback.outcome()) => {
     const list = [...allInboxItems()];
     if (previous && !list.some(({ key }) => previous.item.key === key))
       list.splice(Math.max(0, previous.index), 0, previous.item);
@@ -149,8 +149,10 @@ export function InboxScreen(props: {
       !screenReaderEnabled()
     )
       return;
-    const rows = visibleItems();
-    const next = rows[Math.min(dismissed.index, rows.length - 1)];
+    const rows = untracked(() => visibleItems(dismissed));
+    const index = rows.findIndex(({ key }) => key === dismissed.item.key);
+    if (index < 0) return;
+    const next = rows[index + 1] ?? rows[index - 1];
     const target = (next && headings.get(next.key)) ?? filters;
     if (target) setAccessibilityFocus(target);
   });
