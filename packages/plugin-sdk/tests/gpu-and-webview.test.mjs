@@ -41,7 +41,7 @@ import {
   parseWebViewToHostEnvelope,
 } from '../src/space-webview-bridge.ts';
 
-function webViewBridge() {
+function webViewBridge(queueMicrotask = (fn) => fn()) {
   const sentToHost = [];
   const messageListeners = [];
   const hideListeners = [];
@@ -49,7 +49,7 @@ function webViewBridge() {
   const sandbox = {
     btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
     atob: (b64) => Buffer.from(b64, 'base64').toString('binary'),
-    queueMicrotask: (fn) => fn(),
+    queueMicrotask,
     document: { readyState: 'complete' },
     window: null,
   };
@@ -546,4 +546,29 @@ test('WebView rejects requests without a transport and cancels outstanding calls
   bridge.onMessage((message) => messages.push(message.type));
   dispatchFromHost(encodeHostToWebViewMessage({ type: 'snapshot' }));
   assert.deepEqual(messages, ['snapshot']);
+});
+
+test('WebView reports listener errors and continues both inbox replay and live delivery', () => {
+  for (const [register, encode, read] of [
+    ['onMessage', (n) => encodeHostToWebViewMessage({ type: 'event', n }), (event) => event.n],
+    ['onBinary', (n) => encodeHostToWebViewBinary(new Uint8Array([n])), (bytes) => bytes[0]],
+  ]) {
+    const tasks = [];
+    const { bridge, dispatchFromHost } = webViewBridge((task) => tasks.push(task));
+    for (const task of tasks.splice(0)) task();
+    dispatchFromHost(encode(1));
+    dispatchFromHost(encode(2));
+    const seen = [];
+    const stop = bridge[register]((value) => {
+      if (read(value) !== 2) throw new Error(register);
+      seen.push(2);
+    });
+    bridge[register]((value) => seen.push(read(value)));
+    dispatchFromHost(encode(3));
+    stop();
+    dispatchFromHost(encode(4));
+    assert.deepEqual(seen, [2, 3, 4]);
+    assert.equal(tasks.length, 2);
+    for (const task of tasks) assert.throws(task, new RegExp(register));
+  }
 });

@@ -42,7 +42,6 @@ impl UsageStore {
                 || cursor.completed_at < query.from
                 || cursor.completed_at > query.to
                 || cursor.request_id.is_empty()
-                || cursor.request_id.chars().any(char::is_control)
         }) {
             return Err(Error::Invalid("invalid activity cursor".into()));
         }
@@ -70,10 +69,6 @@ impl UsageStore {
                 || cursor.group != group
                 || cursor.tool_scope != tool_scope
                 || (cursor.key.is_none() && group != Group::ByProvider)
-                || cursor
-                    .key
-                    .as_ref()
-                    .is_some_and(|key| key.chars().any(char::is_control))
         }) {
             return Err(Error::Invalid("invalid group cursor".into()));
         }

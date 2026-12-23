@@ -27,6 +27,7 @@ import {
 import { Icon, type IconName } from './Icon';
 import { SettingsSkeleton } from './Loading';
 import { tr } from './locale';
+import { SettingsAnchor } from './SettingsAnchor';
 import {
   SettingsBody,
   SettingsButton,
@@ -65,6 +66,15 @@ import {
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
+
+const CATEGORY_ANCHOR_IDS: Record<StorageCategoryId, string> = {
+  conversations: 'conversations-media',
+  worktrees: 'isolated-workspaces',
+  checkpoints: 'history-checkpoints',
+  search_memory: 'search-memory',
+  plugins: 'plugins-data',
+  system: 'system-cache',
+};
 
 const categoryOrder: StorageCategoryId[] = [
   'conversations',
@@ -324,190 +334,195 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
       </If>
 
       {/* Hero summary + segmented storage bar */}
-      <View
-        style={{
-          ...sheetStyle(12),
-          padding: terminal ? 8 : 16,
-          gap: terminal ? 8 : 14,
-        }}
-      >
+      <SettingsAnchor id="storage">
         <View
           style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            flexWrap: 'wrap',
+            ...sheetStyle(12),
+            padding: terminal ? 8 : 16,
+            gap: terminal ? 8 : 14,
           }}
         >
-          <View style={{ gap: 2, minWidth: 0, flex: 1 }}>
-            <Text
-              style={{
-                fontSize: terminal ? fontSizes.heading : fontSizes.display,
-                fontWeight: fontWeights.semibold,
-                color: C.text,
-              }}
-            >
-              {formatStorageBytes(data().totalBytes)}
-            </Text>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
-              {hovered()
-                ? `${categoryTitle(hovered()!.id)} · ${
-                    isPendingCategory(hovered()!.id) ? '…' : formatStorageBytes(hovered()!.bytes)
-                  }`
-                : canSafeReclaim()
-                  ? tr('{size} can be freed safely', {
-                      size: formatStorageBytes(data().reclaimableSafeBytes),
-                    })
-                  : compactPath(data().stateRootPath)}
-            </Text>
-          </View>
-          <If when={canSafeReclaim()}>
-            <SettingsButton
-              label={
-                owner.cleaning()
-                  ? tr('Cleaning…')
-                  : tr('Free {size}', { size: formatStorageBytes(data().reclaimableSafeBytes) })
-              }
-              tone="primary"
-              disabled={owner.busy()}
-              onPress={owner.reclaimAllSafe}
-            />
-          </If>
-        </View>
-
-        {/* Segmented breakdown bar */}
-        <If when={!terminal}>
           <View
             style={{
-              height: 12,
-              borderRadius: radius(6),
-              backgroundColor: C.card,
               flexDirection: 'row',
-              overflow: 'hidden',
-              gap: 2,
-              padding: 1,
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
             }}
           >
-            <Each of={nonEmptyCategories()} key={(c) => c.id}>
-              {(cat) => {
-                const isDimmed = () =>
-                  owner.hoveredCategory() !== null && owner.hoveredCategory() !== cat().id;
-                const weight = () => Math.max(1, Math.round((cat().bytes / totalForBar()) * 1000));
-                return (
-                  <Button
-                    accessibilityLabel={`${categoryTitle(cat().id)}: ${formatStorageBytes(cat().bytes)}`}
-                    onPress={() => owner.openCategory(cat().id)}
-                    onMouseEnter={() => owner.setHoveredCategory(cat().id)}
-                    onMouseLeave={() => {
-                      if (owner.hoveredCategory() === cat().id) owner.setHoveredCategory(null);
-                    }}
-                    style={{
-                      flexGrow: weight(),
-                      flexBasis: 0,
-                      minWidth: 6,
-                      height: '100%',
-                      borderRadius: radius(4),
-                      backgroundColor: categoryColor(cat().id),
-                      opacity: isDimmed() ? 0.3 : 1,
-                    }}
-                  />
-                );
-              }}
-            </Each>
-          </View>
-        </If>
-
-        {/* Compact legend */}
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', columnGap: 14, rowGap: 6 }}>
-          <Each of={data().categories} key={(c) => c.id}>
-            {(cat) => (
-              <Button
-                accessibilityLabel={categoryTitle(cat().id)}
-                onPress={() => owner.openCategory(cat().id)}
-                onMouseEnter={() => owner.setHoveredCategory(cat().id)}
-                onMouseLeave={() => {
-                  if (owner.hoveredCategory() === cat().id) owner.setHoveredCategory(null);
-                }}
+            <View style={{ gap: 2, minWidth: 0, flex: 1 }}>
+              <Text
                 style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  opacity:
-                    owner.hoveredCategory() !== null && owner.hoveredCategory() !== cat().id
-                      ? 0.45
-                      : 1,
+                  fontSize: terminal ? fontSizes.heading : fontSizes.display,
+                  fontWeight: fontWeights.semibold,
+                  color: C.text,
                 }}
               >
-                <View
-                  style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: 4,
-                    backgroundColor: categoryColor(cat().id),
+                {formatStorageBytes(data().totalBytes)}
+              </Text>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                {hovered()
+                  ? `${categoryTitle(hovered()!.id)} · ${
+                      isPendingCategory(hovered()!.id) ? '…' : formatStorageBytes(hovered()!.bytes)
+                    }`
+                  : canSafeReclaim()
+                    ? tr('{size} can be freed safely', {
+                        size: formatStorageBytes(data().reclaimableSafeBytes),
+                      })
+                    : compactPath(data().stateRootPath)}
+              </Text>
+            </View>
+            <If when={canSafeReclaim()}>
+              <SettingsButton
+                label={
+                  owner.cleaning()
+                    ? tr('Cleaning…')
+                    : tr('Free {size}', { size: formatStorageBytes(data().reclaimableSafeBytes) })
+                }
+                tone="primary"
+                disabled={owner.busy()}
+                onPress={owner.reclaimAllSafe}
+              />
+            </If>
+          </View>
+
+          {/* Segmented breakdown bar */}
+          <If when={!terminal}>
+            <View
+              style={{
+                height: 12,
+                borderRadius: radius(6),
+                backgroundColor: C.card,
+                flexDirection: 'row',
+                overflow: 'hidden',
+                gap: 2,
+                padding: 1,
+              }}
+            >
+              <Each of={nonEmptyCategories()} key={(c) => c.id}>
+                {(cat) => {
+                  const isDimmed = () =>
+                    owner.hoveredCategory() !== null && owner.hoveredCategory() !== cat().id;
+                  const weight = () =>
+                    Math.max(1, Math.round((cat().bytes / totalForBar()) * 1000));
+                  return (
+                    <Button
+                      accessibilityLabel={`${categoryTitle(cat().id)}: ${formatStorageBytes(cat().bytes)}`}
+                      onPress={() => owner.openCategory(cat().id)}
+                      onMouseEnter={() => owner.setHoveredCategory(cat().id)}
+                      onMouseLeave={() => {
+                        if (owner.hoveredCategory() === cat().id) owner.setHoveredCategory(null);
+                      }}
+                      style={{
+                        flexGrow: weight(),
+                        flexBasis: 0,
+                        minWidth: 6,
+                        height: '100%',
+                        borderRadius: radius(4),
+                        backgroundColor: categoryColor(cat().id),
+                        opacity: isDimmed() ? 0.3 : 1,
+                      }}
+                    />
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+
+          {/* Compact legend */}
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', columnGap: 14, rowGap: 6 }}>
+            <Each of={data().categories} key={(c) => c.id}>
+              {(cat) => (
+                <Button
+                  accessibilityLabel={categoryTitle(cat().id)}
+                  onPress={() => owner.openCategory(cat().id)}
+                  onMouseEnter={() => owner.setHoveredCategory(cat().id)}
+                  onMouseLeave={() => {
+                    if (owner.hoveredCategory() === cat().id) owner.setHoveredCategory(null);
                   }}
-                />
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {categoryTitle(cat().id)}
-                </Text>
-              </Button>
-            )}
-          </Each>
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    opacity:
+                      owner.hoveredCategory() !== null && owner.hoveredCategory() !== cat().id
+                        ? 0.45
+                        : 1,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: 4,
+                      backgroundColor: categoryColor(cat().id),
+                    }}
+                  />
+                  <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                    {categoryTitle(cat().id)}
+                  </Text>
+                </Button>
+              )}
+            </Each>
+          </View>
         </View>
-      </View>
+      </SettingsAnchor>
 
       {/* Category breakdown list */}
       <SettingsSection title={tr('Categories')}>
         <Each of={data().categories} key={(c) => c.id}>
           {(cat, index) => (
-            <View
-              onMouseEnter={() => owner.setHoveredCategory(cat().id)}
-              onMouseLeave={() => {
-                if (owner.hoveredCategory() === cat().id) owner.setHoveredCategory(null);
-              }}
-              style={{
-                backgroundColor:
-                  owner.hoveredCategory() === cat().id ? stateLayer('hover') : 'transparent',
-              }}
-            >
-              <SettingsRow
-                line={index() > 0}
-                label={categoryTitle(cat().id)}
-                description={categorySubtitle(cat())}
-                leading={
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <View
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: 4,
-                        backgroundColor: categoryColor(cat().id),
-                      }}
-                    />
-                    <Icon
-                      name={categoryIcons[cat().id]}
-                      size={16}
-                      color={cat().warning ? C.warning : C.secondary}
-                    />
-                  </View>
-                }
-                trailing={
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <Text
-                      style={{
-                        ...bodyTextStyle,
-                        fontWeight: fontWeights.medium,
-                        color: cat().warning ? C.warning : C.text,
-                      }}
-                    >
-                      {isPendingCategory(cat().id) ? '…' : formatStorageBytes(cat().bytes)}
-                    </Text>
-                    <Icon name="right" size={14} color={C.muted} />
-                  </View>
-                }
-                onPress={() => owner.openCategory(cat().id)}
-              />
-            </View>
+            <SettingsAnchor id={CATEGORY_ANCHOR_IDS[cat().id]}>
+              <View
+                onMouseEnter={() => owner.setHoveredCategory(cat().id)}
+                onMouseLeave={() => {
+                  if (owner.hoveredCategory() === cat().id) owner.setHoveredCategory(null);
+                }}
+                style={{
+                  backgroundColor:
+                    owner.hoveredCategory() === cat().id ? stateLayer('hover') : 'transparent',
+                }}
+              >
+                <SettingsRow
+                  line={index() > 0}
+                  label={categoryTitle(cat().id)}
+                  description={categorySubtitle(cat())}
+                  leading={
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <View
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: 4,
+                          backgroundColor: categoryColor(cat().id),
+                        }}
+                      />
+                      <Icon
+                        name={categoryIcons[cat().id]}
+                        size={16}
+                        color={cat().warning ? C.warning : C.secondary}
+                      />
+                    </View>
+                  }
+                  trailing={
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <Text
+                        style={{
+                          ...bodyTextStyle,
+                          fontWeight: fontWeights.medium,
+                          color: cat().warning ? C.warning : C.text,
+                        }}
+                      >
+                        {isPendingCategory(cat().id) ? '…' : formatStorageBytes(cat().bytes)}
+                      </Text>
+                      <Icon name="right" size={14} color={C.muted} />
+                    </View>
+                  }
+                  onPress={() => owner.openCategory(cat().id)}
+                />
+              </View>
+            </SettingsAnchor>
           )}
         </Each>
       </SettingsSection>

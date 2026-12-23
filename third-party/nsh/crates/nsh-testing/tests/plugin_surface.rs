@@ -1035,6 +1035,7 @@ fn plugin_surface_rejects_oversized_binary_frames_before_copying() {
 
 #[test]
 fn plugin_surface_source_swap_restarts_vm_and_preserves_binary_bridge() {
+    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let plugin_v1 = r#"
         import { Text, View, mount } from 'nsh';
         let counter = 0;
@@ -1119,6 +1120,7 @@ fn plugin_surface_source_swap_restarts_vm_and_preserves_binary_bridge() {
 
 #[test]
 fn plugin_surface_propagates_environment_changes_preserving_child_window_size() {
+    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let plugin_source = r#"
         import { Text, View, colorScheme, locale, windowSize, effect, mount } from 'nsh';
         effect(() => {
@@ -1184,4 +1186,81 @@ fn plugin_surface_propagates_environment_changes_preserving_child_window_size() 
         },
     )
     .unwrap();
+}
+
+#[test]
+fn space_bridge_reports_handler_errors_and_continues_delivery() {
+    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for binary in [false, true] {
+        for queued in [false, true] {
+            let plugin_source = format!(
+                r#"
+                import {{ Text, mount }} from 'nsh';
+
+                const subscribe = {binary} ? SpaceBridge.onBinary : SpaceBridge.onMessage;
+                const seq = data => {binary} ? data[0] : data.seq;
+                const ack = data => SpaceBridge.postMessage({{ ack: seq(data) }});
+                if ({queued}) {{
+                    const trigger = {binary} ? SpaceBridge.onMessage : SpaceBridge.onBinary;
+                    trigger(() => {{
+                        const unsubscribe = subscribe(data => {{
+                            if (seq(data) === 1) throw new Error('boom-on-first');
+                            ack(data);
+                        }});
+                        unsubscribe();
+                        SpaceBridge.postMessage({{ ack: 'unsubscribed' }});
+                    }});
+                }} else {{
+                    subscribe(() => {{ throw new Error('boom-always'); }});
+                    subscribe(ack);
+                }}
+                mount(() => Text({{ children: 'bridge-ready' }}));
+                "#,
+            );
+            let parent_source = format!(
+                r#"
+                import {{ PluginSurface, Text, View, mount, signal }} from 'nsh';
+
+                mount(() => {{
+                    let child;
+                    const ack = signal('');
+                    const error = signal('');
+                    return View({{
+                        style: {{ flex: 1 }},
+                        children: [
+                            Text({{ children: () => 'ack:' + ack() }}),
+                            Text({{ children: () => 'error:' + error() }}),
+                            PluginSurface({{
+                                ref: el => {{ child = el; }},
+                                source: {plugin},
+                                style: {{ width: 200, height: 100 }},
+                                onReady: () => {{
+                                    for (const seq of [1, 2]) {{
+                                        if ({binary}) child.postBinary(new Uint8Array([seq]));
+                                        else child.postMessage({{ seq }});
+                                    }}
+                                    if ({queued}) {{
+                                        if ({binary}) child.postMessage({{ start: true }});
+                                        else child.postBinary(new Uint8Array([9]));
+                                    }}
+                                }},
+                                onMessage: msg => ack.update(s => s + msg.ack + ','),
+                                onError: e => error.set(e.message.match(/boom-[a-z-]+/)?.[0] ?? e.message),
+                            }}),
+                        ],
+                    }});
+                }});
+                "#,
+                plugin = serde_json::to_string(&plugin_source).unwrap(),
+            );
+            let mut app = start_parent(&parent_source);
+            let (acks, error) = if queued {
+                ("2,unsubscribed,", "boom-on-first")
+            } else {
+                ("1,2,", "boom-always")
+            };
+            app.wait_for(&format!("text:ack:{acks}")).unwrap();
+            app.wait_for(&format!("text:error:{error}")).unwrap();
+        }
+    }
 }

@@ -88,15 +88,15 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  composerIconSlot,
   controlFocusStyle,
-  controlStyle,
   floatingStyle,
   inputTextStyle,
   isTouchIdiom,
-  layered,
   lineWidth,
   PILL,
   radius,
+  sheetElevation,
   stateLayer,
   composerFieldStyle,
   composerTrayStyle,
@@ -1010,7 +1010,7 @@ export function RoomComposer(props: {
   };
 
   const hasBusyTarget = () => {
-    const memberMap = new Map(props.members().map((m) => [m.sessionId, m.activity]));
+    const memberMap = new Map(props.members().map((m) => [roomMemberId(m), m.activity]));
     return effectiveMentions().some((id) => memberMap.get(id) === 'working');
   };
 
@@ -1361,9 +1361,14 @@ export function RoomComposer(props: {
         </Overlay>
       </If>
 
-      <View style={{ flexShrink: 0, ...composerTrayStyle(20) }}>
+      <View
+        style={{
+          flexShrink: 0,
+          ...(hasFailure() || hasAttachmentWarning() || hasWaiting() ? composerTrayStyle(12) : {}),
+        }}
+      >
         <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
-          <ComposerShelf inset={20}>
+          <ComposerShelf inset={12}>
             <If when={hasFailure()}>
               <ComposerShelfRow
                 tone="danger"
@@ -1421,10 +1426,19 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            ...composerFieldStyle(),
-            borderRadius: radius(20),
-            padding: 16,
-            gap: 12,
+            ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
+              ? composerFieldStyle(editorFocused())
+              : {
+                  backgroundColor: C.sheet,
+                  borderWidth: lineWidth(),
+                  borderColor: editorFocused() ? C.line : C.lineSoft,
+                  ...sheetElevation(),
+                }),
+            borderRadius: radius(12),
+            paddingHorizontal: 14,
+            paddingTop: 12,
+            paddingBottom: 10,
+            gap: 8,
           }}
         >
           <If when={replyTo() !== null}>
@@ -1436,6 +1450,7 @@ export function RoomComposer(props: {
                 borderLeftWidth: 2,
                 borderLeftColor: C.accent,
                 paddingLeft: 10,
+                paddingVertical: 2,
               }}
             >
               <Text
@@ -1453,9 +1468,15 @@ export function RoomComposer(props: {
                   replyQuote.set(null);
                   changed();
                 }}
-                style={controlStyle()}
+                style={{
+                  width: isTouchIdiom() ? 32 : 24,
+                  height: isTouchIdiom() ? 32 : 24,
+                  borderRadius: radius(6),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
               >
-                <Icon name="close" color={C.muted} />
+                <Icon name="close" size={12} color={C.muted} />
               </Button>
             </View>
           </If>
@@ -1554,28 +1575,43 @@ export function RoomComposer(props: {
             }}
           />
 
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
             <If when={attachments}>
               <Button
+                pressScale="icon"
                 accessibilityLabel={tr('Attach files…')}
                 onPress={() =>
                   attachments!.open({ owner: props.sessionId, value: !attachments!.picker() })
                 }
                 disabled={!ready() || busy() || pending() !== null}
-                style={controlStyle()}
+                style={{
+                  ...composerIconSlot,
+                  borderRadius: radius(6),
+                }}
                 focusVisibleStyle={controlFocusStyle()}
               >
-                <Icon name="plus" color={C.secondary} />
+                <Icon name="plus" size={15} color={C.muted} />
               </Button>
             </If>
             <Button
+              pressScale="icon"
               accessibilityLabel={tr('Mention a session')}
               onPress={openPicker}
               disabled={!ready() || busy() || pending() !== null}
-              style={controlStyle()}
+              style={{
+                ...composerIconSlot,
+                borderRadius: radius(6),
+                backgroundColor: choosing() ? stateLayer('selected') : 'transparent',
+              }}
               focusVisibleStyle={controlFocusStyle()}
             >
-              <Text style={{ ...bodyTextStyle, color: choosing() ? C.accentText : C.secondary }}>
+              <Text
+                style={{
+                  fontSize: fontSizes.body,
+                  fontWeight: fontWeights.medium,
+                  color: choosing() ? C.accentText : C.muted,
+                }}
+              >
                 @
               </Text>
             </Button>
@@ -1590,26 +1626,22 @@ export function RoomComposer(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderRadius: radius(PILL),
-                  backgroundColor: delivery() === 'queue' ? C.surface : 'transparent',
-                  borderWidth: lineWidth(),
-                  borderColor: delivery() === 'queue' ? C.accent : C.line,
+                  height: isTouchIdiom() ? 34 : 26,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(6),
+                  backgroundColor: delivery() === 'queue' ? stateLayer('selected') : 'transparent',
                 }}
-                surface={delivery() === 'queue' ? 'filled' : 'quiet'}
-                fill={C.surface}
                 focusVisibleStyle={controlFocusStyle()}
               >
                 <Icon
                   name={delivery() === 'queue' ? 'queue' : 'activity'}
-                  size={13}
-                  color={delivery() === 'queue' ? C.accentText : C.secondary}
+                  size={12}
+                  color={delivery() === 'queue' ? C.accentText : C.muted}
                 />
                 <Text
                   style={{
                     ...captionTextStyle,
-                    color: delivery() === 'queue' ? C.accentText : C.secondary,
+                    color: delivery() === 'queue' ? C.accentText : C.muted,
                   }}
                 >
                   {delivery() === 'queue' ? tr('Queue delivery') : tr('Steer delivery')}
@@ -1627,10 +1659,7 @@ export function RoomComposer(props: {
                   : undefined
               }
               style={{
-                width: 34,
-                height: 34,
-                alignItems: 'center',
-                justifyContent: 'center',
+                ...composerIconSlot,
                 borderRadius: radius(PILL),
                 backgroundColor: canSend() ? C.action : stateLayer('hover'),
               }}
@@ -1643,7 +1672,7 @@ export function RoomComposer(props: {
             >
               <If
                 when={busy()}
-                else={<Icon name="send" color={canSend() ? C.onAction : C.muted} />}
+                else={<Icon name="send" size={14} color={canSend() ? C.onAction : C.muted} />}
               >
                 <LoadingIndicator color={C.muted} />
               </If>

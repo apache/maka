@@ -19,10 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import './settingsTestHost.mjs';
-
-const { installCommunityRoomPlugin } = await import('../app/installCommunityRoomPlugin.ts');
-const {
+import {
   CHAT_PACKAGE,
   CHAT_SPACE_ID,
   buildInitialRoomLayout,
@@ -33,6 +30,7 @@ const {
   encodeBase64Bytes,
   flattenInstalledRoomSpaces,
   hasChatSpace,
+  installCommunityRoomPlugin,
   isChatPrimary,
   isLocalSpaceMessage,
   isRoomModelShareRequest,
@@ -40,7 +38,7 @@ const {
   switchPrimarySpace,
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
-} = await import('../app/roomSpacesCore.ts');
+} from '../app/roomSpacesCore.ts';
 
 test('poker → arena → poker only accepts events and send failures from the mounted view', async () => {
   let token = 'poker-1';
@@ -239,6 +237,26 @@ test('mount, switch, toggle companion chat, and unmount preserve valid room layo
   assert.equal(hasChatSpace(solo), false);
 });
 
+test('room spaces prefer valid SemVer, then the last installed build of that version', () => {
+  const pkg = (version, revision) => ({
+    package: { id: 'community.poker', revision },
+    version,
+    spaces: [{ id: 'poker' }],
+  });
+  const dev = pkg('dev', 'dev-build');
+  const old = pkg('0.9.0', 'old');
+  const released = pkg('1.0.0', 'fff');
+  const rebuilt = pkg('1.0.0', 'aaa');
+  const revisions = (...packages) =>
+    flattenInstalledRoomSpaces({ packages }).map((space) => space.packageRevision);
+
+  assert.deepEqual(revisions(old, released), ['fff']);
+  assert.deepEqual(revisions(dev, released), ['fff']);
+  assert.deepEqual(revisions(released, dev, old), ['fff']);
+  assert.deepEqual(revisions(released, rebuilt), ['aaa']);
+  assert.deepEqual(revisions(dev, pkg(null, 'unversioned')), ['unversioned']);
+});
+
 test('flattenInstalledRoomSpaces extracts safe metadata without hostEntry', () => {
   const flattened = flattenInstalledRoomSpaces({
     source: {
@@ -278,6 +296,7 @@ test('base64 binary helpers round-trip arbitrary non-UTF8 bytes cleanly', () => 
   assert.deepEqual(Array.from(decodeBase64Bytes('')), []);
 });
 
+await import('./settingsTestHost.mjs');
 const { dispatchRoomModelShare } = await import('../app/roomModelShare.ts');
 const { createSpaceClient } = await import('../../../../packages/plugin-sdk/src/space.ts');
 

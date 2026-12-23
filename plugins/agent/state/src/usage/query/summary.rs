@@ -343,10 +343,10 @@ mod tests {
                 },
             )?;
             for i in 0..34 {
-                let name = format!("provider-{i:02}");
+                let name = format!("provider-{i:02}\n");
                 let tool = ToolKey {
                     attempt,
-                    call: i.to_string(),
+                    call: format!("{i:02}\t"),
                 };
                 let key = crate::fold::tool_key(&tool);
                 let body = serde_json::to_vec(&json!({"call": {"name": name}}))?;
@@ -524,6 +524,24 @@ mod tests {
         };
         let totals = store.totals(query.clone()).await.unwrap();
         query.through = Some(totals.through.clone());
+        // Both cursors must round-trip the exact text already stored in the usage index.
+        let selection = Selection {
+            search: "provider-".into(),
+            ..Selection::default()
+        };
+        let first = store
+            .activity(query.clone(), selection.clone(), None)
+            .await
+            .unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert!(cursor.request_id.ends_with('\t'));
+        let last = store
+            .activity(query.clone(), selection, Some(cursor))
+            .await
+            .unwrap();
+        assert_eq!(last.attempts.len(), 2);
+        assert!(last.next_cursor.is_none());
+
         let summary = |scope, cursor| store.summary(query.clone(), Group::ByTool, scope, cursor);
         let mut partition = Sums::default();
 
@@ -556,6 +574,7 @@ mod tests {
             if scope == ToolScope::All {
                 assert_eq!(tools, totals.summary.tools);
                 let cursor = page.next_cursor.as_ref().unwrap();
+                assert!(cursor.key.as_deref().unwrap().ends_with('\n'));
                 let legacy = json!({"group": "byTool", "key": cursor.key});
                 let legacy: UsageGroupCursor = serde_json::from_value(legacy).unwrap();
                 assert_eq!(&legacy, cursor);

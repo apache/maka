@@ -26,7 +26,13 @@ import type {
   SpaceBinding as SdkSpaceBinding,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host, Input, Output } from './host';
+import {
+  isNewerVersion,
+  preferLaterInstall,
+  type CommunityRepoMetadata,
+} from './pluginLifecycle.ts';
 import { createSerialQueue } from './roomMessage.ts';
+import { settingsValue } from './settingsReply.ts';
 
 export const CHAT_PACKAGE = 'maka.room.chat';
 export const CHAT_SPACE_ID = 'chat';
@@ -217,11 +223,32 @@ export function toggleCompanionChatInLayout(layout: RoomLayout, enabled: boolean
   return unmountSpaceFromLayout(normalized, chatSpace.id);
 }
 
+export function latestRoomPackages(response: InstalledRoomSpacesResponse) {
+  const latest = new Map<string, InstalledRoomSpacesResponse['packages'][number]>();
+  for (const pkg of response.packages) {
+    const current = latest.get(pkg.package.id);
+    if (!current || preferLaterInstall(current.version, pkg.version)) {
+      latest.set(pkg.package.id, pkg);
+    }
+  }
+  return latest;
+}
+
+export function communityRoomAction(
+  repo: CommunityRepoMetadata,
+  installed: { version: string | null } | null | undefined,
+) {
+  if (!installed) return 'install';
+  return repo.installable && isNewerVersion(installed.version, repo.version)
+    ? 'update'
+    : 'installed';
+}
+
 export function flattenInstalledRoomSpaces(
   response: InstalledRoomSpacesResponse,
 ): InstalledRoomSpaceOption[] {
   const options: InstalledRoomSpaceOption[] = [];
-  for (const pkg of response.packages ?? []) {
+  for (const pkg of latestRoomPackages(response).values()) {
     for (const space of pkg.spaces ?? []) {
       options.push({
         packageId: pkg.package.id,
@@ -243,6 +270,29 @@ export async function loadInstalledRoomSpaces(
 ): Promise<InstalledRoomSpaceOption[]> {
   const res = await host.query('management', 'roomSpaces', {});
   return flattenInstalledRoomSpaces(res);
+}
+
+export async function installCommunityRoomPlugin(
+  host: Pick<Host, 'query' | 'settingsMutation' | 'refresh'>,
+  repo: string,
+): Promise<{ packageId: string; spaces: string[] }> {
+  const read = await host.query('management', 'read', {});
+  const url = `https://github.com/${repo}/releases/latest/download/plugin.maka-plugin`;
+  const { reply } = await host.settingsMutation('management', 'installUrl', {
+    expectedRevision: read.source.reference.revision,
+    url,
+  });
+  const installed = settingsValue(reply) as Output<'management', 'installUrl'>;
+  if (installed.status === 'conflict')
+    throw new Error(
+      `Plugin configuration changed (current revision ${installed.currentRevision}). Refresh and try again.`,
+    );
+  if (installed.status === 'rejected') throw new Error(installed.diagnostic ?? installed.reason);
+  await host.refresh();
+  return {
+    packageId: installed.value.package.id,
+    spaces: (installed.value.entries?.roomSpaces ?? []).map((space) => space.id),
+  };
 }
 
 export type RoomModelShareRequest = Extract<

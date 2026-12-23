@@ -446,3 +446,57 @@ test('standalone share client correlates replies, rejects errors and cancels pen
   await assert.rejects(list, /disposed/);
   await assert.rejects(client.listShares(), /disposed/);
 });
+
+test('space replay reports errors and returns a working unsubscribe', (t) => {
+  const reports = [];
+  t.mock.method(globalThis, 'queueMicrotask', (task) => reports.push(task));
+  let deliver;
+  const client = createSpaceClient({
+    onMessage(cb) {
+      deliver = cb;
+    },
+    onBinary() {},
+  });
+  for (const [type, register] of [
+    ['snapshot', 'onSnapshot'],
+    ['host_context', 'onHostContext'],
+  ]) {
+    deliver({ type, locale: 'ja' });
+    const error = new Error(type);
+    const unsubscribe = client[register](() => {
+      throw error;
+    });
+    unsubscribe();
+    deliver({ type, locale: 'ja' });
+    assert.equal(reports.length, 1);
+    assert.throws(reports.pop(), (caught) => caught === error);
+  }
+});
+
+test('space binary dispatch snapshots listeners and reports errors without interrupting delivery', (t) => {
+  const reports = [];
+  t.mock.method(globalThis, 'queueMicrotask', (task) => reports.push(task));
+  let deliver;
+  const client = createSpaceClient({
+    onMessage() {},
+    onBinary(cb) {
+      deliver = cb;
+    },
+  });
+  const seen = [];
+  const stop = client.onBinary(() => {
+    stop();
+    remove();
+    client.onBinary(([byte]) => seen.push(['new', byte]));
+    throw new Error('binary');
+  });
+  const remove = client.onBinary(([byte]) => seen.push(['old', byte]));
+  deliver(new Uint8Array([1]));
+  deliver(new Uint8Array([2]));
+  assert.deepEqual(seen, [
+    ['old', 1],
+    ['new', 2],
+  ]);
+  assert.equal(reports.length, 1);
+  assert.throws(reports[0], /binary/);
+});

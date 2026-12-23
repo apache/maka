@@ -156,6 +156,32 @@ fn room_watch_keeps_the_live_webview_until_the_primary_space_changes() {
 }
 
 #[test]
+fn deploying_a_new_room_package_replaces_only_its_live_webview() {
+    let mut app = session_app("room-split.tsx");
+    app.wait_for("text:reads:1 connections:0").unwrap();
+    app.press("role:button[Poker]").unwrap();
+    let poker = "id:room-plugin-webview-poker";
+    app.wait_for(poker).unwrap();
+    let first = app.screen().id(poker).unwrap();
+    app.press("role:button[Deploy]").unwrap();
+    app.wait_for("text:reads:2 connections:2").unwrap();
+    app.wait_for(poker).unwrap();
+    let updated = app.screen().id(poker).unwrap();
+    assert_ne!(updated, first);
+
+    app.press("role:button[Deploy]").unwrap();
+    app.wait_for("text:reads:2 connections:3").unwrap();
+    app.wait_for(poker).unwrap();
+    let rebuilt = app.screen().id(poker).unwrap();
+    assert_ne!(rebuilt, updated);
+
+    app.press("role:button[Deploy]").unwrap();
+    app.press("role:button[Poker]").unwrap();
+    app.wait_for("text:reads:3 connections:3").unwrap();
+    assert_eq!(app.screen().id(poker).unwrap(), rebuilt);
+}
+
+#[test]
 fn an_unmounted_room_split_allows_only_current_navigation() {
     let mut app = session_app("room-split.tsx");
     app.wait_for("text:Split room").unwrap();

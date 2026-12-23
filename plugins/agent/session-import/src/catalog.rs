@@ -19,10 +19,12 @@
 
 //! Live, bounded source catalogs. Cursors bind the query and root, not a
 //! snapshot of a source application that may keep appending between requests.
+mod claude_desktop;
 mod codex;
 mod database;
 mod summary;
 use crate::{Error, transcript::source_cwd};
+pub(crate) use claude_desktop::apply_metadata as apply_claude_desktop_metadata;
 pub use codex::list as codex;
 pub use database::opencode;
 use maka_capabilities::filesystem::OpenFile;
@@ -171,6 +173,7 @@ fn scan(
         if format == Format::Codex && query.include_archived {
             roots.push(("archived_sessions".into(), true));
         }
+        let mut has_projects = false;
         for (root, archived) in roots {
             let mut directories = vec![(root, 0)];
             while let Some((directory, depth)) = directories.pop() {
@@ -240,12 +243,25 @@ fn scan(
                     Ok::<_, Error>(())
                 });
                 match result {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if format == Format::ClaudeCode && depth == 0 {
+                            has_projects = true;
+                        }
+                    }
                     Err(Error::Read(ReadError::Io(error)))
                         if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
             }
+        }
+        if format == Format::ClaudeCode {
+            claude_desktop::scan(
+                &reader,
+                &query,
+                after.as_ref(),
+                !has_projects,
+                &mut candidates,
+            )?;
         }
     }
     page(

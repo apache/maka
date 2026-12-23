@@ -561,3 +561,493 @@ async fn codex_catalog_discovers_zst_rollouts_via_sqlite_and_filesystem() {
 
     owner.finish().await.unwrap();
 }
+
+struct MockDesktopSource {
+    view: ReadDirectory,
+}
+
+impl ReadSource for MockDesktopSource {
+    fn open_file(
+        &self,
+        _path: String,
+    ) -> BoxFuture<'_, Result<maka_capabilities::filesystem::PinnedFile, Error>> {
+        Box::pin(async { Err(Error::Invalid("unexpected open_file")) })
+    }
+
+    fn directory(&self, _path: String) -> BoxFuture<'_, Result<ReadDirectory, Error>> {
+        let view = self.view.clone();
+        Box::pin(async move { Ok(view) })
+    }
+
+    fn query_database(
+        &self,
+        _input: database::Read,
+    ) -> BoxFuture<'_, Result<Vec<database::Table>, database::Error>> {
+        Box::pin(async { Err(database::Error::Denied) })
+    }
+}
+
+#[derive(Default)]
+struct CountSink {
+    messages: usize,
+}
+
+impl maka_session_import::ExactSink for CountSink {
+    fn record(
+        &mut self,
+        record: maka_session_import::ExactRecord,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        self.messages += record.messages.len();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn claude_desktop_transcript(session_id: &str, cwd: &str, user_text: &str) -> Vec<u8> {
+    format!(
+        "{}\n{}\n",
+        json!({
+            "type": "user",
+            "sessionId": session_id,
+            "uuid": "u-1",
+            "cwd": cwd,
+            "timestamp": "2026-12-23T03:00:00Z",
+            "message": {"role": "user", "content": user_text}
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "a-1",
+            "parentUuid": "u-1",
+            "timestamp": "2026-12-23T03:00:05Z",
+            "message": {"id": "msg-1", "role": "assistant", "content": [{"type": "text", "text": "Done."}]}
+        }),
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn claude_desktop_catalog_discovers_local_agent_mode_sessions_and_applies_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = "local-agent-mode-sessions/org-1/00000000";
+
+    // Session 1: active, with userSelectedFolders, plus stale previous JSONL, audit.jsonl, and subagent sidechain.
+    let cli_1 = "aa111111-1111-4111-8111-111111111111";
+    let stale_1 = "bb222222-2222-4222-8222-222222222222";
+    write(
+        directory.path(),
+        &format!("{profile}/local_8a020e9a-9140-4083-ab8e-15578ecc8486.json"),
+        serde_json::to_vec(&json!({
+            "sessionId": "local_8a020e9a-9140-4083-ab8e-15578ecc8486",
+            "cliSessionId": cli_1,
+            "title": "Workspace workhub notes",
+            "cwd": "/Users/dev/Library/Application Support/Claude/local-agent-mode-sessions/org-1/00000000/8a020e9a/outputs",
+            "userSelectedFolders": ["/workspace/baka"],
+            "isArchived": false,
+            "lastActivityAt": 20_000
+        }))
+        .unwrap()
+        .as_slice(),
+        20_000,
+    );
+    write(
+        directory.path(),
+        &format!("{profile}/8a020e9a/.claude/projects/session/{cli_1}.jsonl"),
+        &claude_desktop_transcript(
+            cli_1,
+            "/Users/dev/Library/Application Support/Claude/local-agent-mode-sessions/org-1/00000000/8a020e9a/host-cwd",
+            "Raw first prompt",
+        ),
+        20_000,
+    );
+    write(
+        directory.path(),
+        &format!("{profile}/8a020e9a/.claude/projects/session/{stale_1}.jsonl"),
+        &claude_desktop_transcript(stale_1, "/workspace/baka", "Stale previous session"),
+        25_000,
+    );
+    write(
+        directory.path(),
+        &format!("{profile}/8a020e9a/audit.jsonl"),
+        b"{\"type\":\"audit\",\"sessionId\":\"audit\"}\n",
+        25_000,
+    );
+    write(
+        directory.path(),
+        &format!("{profile}/8a020e9a/.claude/projects/session/{cli_1}/subagents/agent-1.jsonl"),
+        &claude_desktop_transcript(cli_1, "/workspace/baka", "Subagent"),
+        25_000,
+    );
+
+    // Session 2: active, no userSelectedFolders (internal host-cwd should be cleared to None).
+    let cli_2 = "cc333333-3333-4333-8333-333333333333";
+    write(
+        directory.path(),
+        &format!("{profile}/local_c5c114f6-5f8a-4d17-8897-d23a54a05554.json"),
+        serde_json::to_vec(&json!({
+            "sessionId": "local_c5c114f6-5f8a-4d17-8897-d23a54a05554",
+            "cliSessionId": cli_2,
+            "title": "PR architecture walkthrough",
+            "cwd": "C:\\Users\\dev\\AppData\\Local\\Claude-3p\\local-agent-mode-sessions\\org-1\\00000000\\c5c114f6\\outputs",
+            "userSelectedFolders": [],
+            "isArchived": false,
+            "lastActivityAt": 30_000
+        }))
+        .unwrap()
+        .as_slice(),
+        30_000,
+    );
+    write(
+        directory.path(),
+        &format!("{profile}/c5c114f6/.claude/projects/session/{cli_2}.jsonl"),
+        &claude_desktop_transcript(
+            cli_2,
+            "C:\\Users\\dev\\AppData\\Local\\Claude-3p\\local-agent-mode-sessions\\org-1\\00000000\\c5c114f6\\host-cwd",
+            "Walk through PR",
+        ),
+        30_000,
+    );
+
+    // Session 3: archived session.
+    let cli_3 = "dd444444-4444-4444-8444-444444444444";
+    write(
+        directory.path(),
+        &format!("{profile}/local_f34a12f7-88a9-4910-91f9-eaa299450700.json"),
+        serde_json::to_vec(&json!({
+            "sessionId": "local_f34a12f7-88a9-4910-91f9-eaa299450700",
+            "cliSessionId": cli_3,
+            "title": "Archived chat",
+            "userSelectedFolders": ["/workspace/old"],
+            "isArchived": true,
+            "lastActivityAt": 40_000
+        }))
+        .unwrap()
+        .as_slice(),
+        40_000,
+    );
+    write(
+        directory.path(),
+        &format!("{profile}/f34a12f7/.claude/projects/session/{cli_3}.jsonl"),
+        &claude_desktop_transcript(cli_3, "/workspace/old", "Old chat"),
+        40_000,
+    );
+
+    let owner = owner();
+    // 1. Scanning parent root (containing `local-agent-mode-sessions/`) works.
+    let parent_root = ReadRoot::open(directory.path()).await.unwrap();
+    let parent_view = parent_root.bind_scope(&owner);
+    let page = catalog::list(&parent_view, Format::ClaudeCode, query())
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].id, cli_2);
+    assert_eq!(page.entries[0].title, "PR architecture walkthrough");
+    assert_eq!(page.entries[0].cwd, None);
+    assert!(!page.entries[0].archived);
+    assert_eq!(page.entries[1].id, cli_1);
+    assert_eq!(page.entries[1].title, "Workspace workhub notes");
+    assert_eq!(page.entries[1].cwd.as_deref(), Some("/workspace/baka"));
+
+    // 2. Scanning `local-agent-mode-sessions` directly works, respects `include_archived`, cwd filter, and pagination.
+    let direct_path = directory.path().join("local-agent-mode-sessions");
+    let direct_root = ReadRoot::open(&direct_path).await.unwrap();
+    let direct_view = direct_root.bind_scope(&owner);
+
+    let with_archived = catalog::list(
+        &direct_view,
+        Format::ClaudeCode,
+        Query {
+            include_archived: true,
+            ..query()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        with_archived
+            .entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.archived))
+            .collect::<Vec<_>>(),
+        vec![(cli_3, true), (cli_2, false), (cli_1, false)]
+    );
+
+    let scoped = catalog::list(
+        &direct_view,
+        Format::ClaudeCode,
+        Query {
+            cwd: Some("/workspace/baka".into()),
+            ..query()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(scoped.entries.len(), 1);
+    assert_eq!(scoped.entries[0].id, cli_1);
+
+    let page_1 = catalog::list(
+        &direct_view,
+        Format::ClaudeCode,
+        Query {
+            limit: 1,
+            ..query()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page_1.entries.len(), 1);
+    assert_eq!(page_1.entries[0].id, cli_2);
+    let page_2 = catalog::list(
+        &direct_view,
+        Format::ClaudeCode,
+        Query {
+            limit: 1,
+            cursor: page_1.next,
+            ..query()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page_2.entries.len(), 1);
+    assert_eq!(page_2.entries[0].id, cli_1);
+    assert!(page_2.next.is_none());
+
+    // 3. `Source::read_exact` and `Source::read` apply Claude Desktop title & cwd metadata.
+    let source_id = uuid::Uuid::new_v4();
+    let source = maka_session_import::source::Source {
+        id: source_id,
+        name: "Claude Desktop".into(),
+        location: maka_session_import::source::Location::ClaudeCode {
+            root: direct_path.to_string_lossy().into_owned(),
+        },
+    };
+    let mock_source = MockDesktopSource {
+        view: direct_view.clone(),
+    };
+    let mut sink = CountSink::default();
+    let exact_1 = source
+        .read_exact(
+            &mock_source,
+            &maka_session_import::source::Selection {
+                source_id,
+                source_revision: 1,
+                session_id: cli_1.into(),
+                path: page_2.entries[0].path.clone(),
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_1.title, "Workspace workhub notes");
+    assert_eq!(exact_1.cwd.as_deref(), Some("/workspace/baka"));
+    assert_eq!(sink.messages, 2);
+
+    let exact_2 = source
+        .read_exact(
+            &mock_source,
+            &maka_session_import::source::Selection {
+                source_id,
+                source_revision: 1,
+                session_id: cli_2.into(),
+                path: page_1.entries[0].path.clone(),
+            },
+            &mut CountSink::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_2.title, "PR architecture walkthrough");
+    assert_eq!(exact_2.cwd, None);
+
+    let legacy_1 = source
+        .read(
+            &mock_source,
+            &maka_session_import::source::Selection {
+                source_id,
+                source_revision: 1,
+                session_id: cli_1.into(),
+                path: page_2.entries[0].path.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_1.title, "Workspace workhub notes");
+    assert_eq!(legacy_1.cwd.as_deref(), Some("/workspace/baka"));
+
+    // 4. Edge cases: explicit null fields, non-`session` project directory, forked parent rows,
+    // corrupt JSON, oversized (>1 MiB) metadata, and hybrid root with both `projects/` and `local-agent-mode-sessions/`.
+    let cli_4 = "ee555555-5555-4555-8555-555555555555";
+    write(
+        directory.path(),
+        &format!("{profile}/local_11112222-3333-4444-8555-666677778888.json"),
+        serde_json::to_vec(&json!({
+            "sessionId": "local_11112222-3333-4444-8555-666677778888",
+            "cliSessionId": cli_4,
+            "title": "Forked custom project",
+            "cwd": null,
+            "userSelectedFolders": null,
+            "isArchived": null,
+            "lastActivityAt": "2026-12-23T03:05:00Z"
+        }))
+        .unwrap()
+        .as_slice(),
+        50_000,
+    );
+    let forked = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "user",
+            "sessionId": "parent-0000",
+            "uuid": "p-1",
+            "cwd": "/Users/dev/Library/Application Support/Claude/local-agent-mode-sessions/org-1/00000000/11112222/host-cwd",
+            "timestamp": "2026-12-23T03:04:00Z",
+            "message": {"role": "user", "content": "Parent turn"}
+        }),
+        json!({
+            "type": "user",
+            "sessionId": cli_4,
+            "uuid": "u-4",
+            "parentUuid": "p-1",
+            "cwd": "/Users/dev/Library/Application Support/Claude/local-agent-mode-sessions/org-1/00000000/11112222/host-cwd",
+            "timestamp": "2026-12-23T03:05:00Z",
+            "message": {"role": "user", "content": "Child turn"}
+        }),
+    );
+    write(
+        directory.path(),
+        &format!(
+            "{profile}/11112222-3333-4444-8555-666677778888/.claude/projects/custom-dir/{cli_4}.jsonl"
+        ),
+        forked.as_bytes(),
+        50_000,
+    );
+    write(
+        directory.path(),
+        &format!("{profile}/local_bad00000-0000-4000-8000-000000000000.json"),
+        b"{not-valid-json",
+        60_000,
+    );
+    let oversized = format!(
+        "{{\"cliSessionId\":\"ff666666-6666-4666-8666-666666666666\",\"pad\":\"{}\"}}",
+        "x".repeat(1_100_000)
+    );
+    write(
+        directory.path(),
+        &format!("{profile}/local_big00000-0000-4000-8000-000000000000.json"),
+        oversized.as_bytes(),
+        60_000,
+    );
+    // Also add a standard Claude CLI session under `projects/` in the same parent root.
+    let cli_std = "ff777777-7777-4777-8777-777777777777";
+    write(
+        directory.path(),
+        &format!("projects/-workspace-cli/{cli_std}.jsonl"),
+        &claude_desktop_transcript(cli_std, "/workspace/cli", "Standard CLI session"),
+        55_000,
+    );
+
+    let hybrid = catalog::list(&parent_view, Format::ClaudeCode, query())
+        .await
+        .unwrap();
+    assert_eq!(
+        hybrid
+            .entries
+            .iter()
+            .map(|entry| (
+                entry.id.as_str(),
+                entry.title.as_str(),
+                entry.cwd.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (cli_std, "Standard CLI session", Some("/workspace/cli")),
+            (cli_4, "Forked custom project", None),
+            (cli_2, "PR architecture walkthrough", None),
+            (cli_1, "Workspace workhub notes", Some("/workspace/baka")),
+        ]
+    );
+
+    // Deleting local_*.json still clears internal desktop host-cwd on read_exact.
+    std::fs::remove_file(directory.path().join(format!(
+        "{profile}/local_c5c114f6-5f8a-4d17-8897-d23a54a05554.json"
+    )))
+    .unwrap();
+    let exact_without_meta = source
+        .read_exact(
+            &mock_source,
+            &maka_session_import::source::Selection {
+                source_id,
+                source_revision: 1,
+                session_id: cli_2.into(),
+                path: page_1.entries[0].path.clone(),
+            },
+            &mut CountSink::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_without_meta.cwd, None);
+
+    // 5. Top-level scan_root surfaces access errors on direct roots and does not fall back to
+    // scanning parent directories when `local-agent-mode-sessions` itself is rejected.
+    let denied_parent_dir = tempfile::tempdir().unwrap();
+    let denied_desktop_dir = denied_parent_dir.path().join("local-agent-mode-sessions");
+    std::fs::create_dir_all(&denied_desktop_dir).unwrap();
+    let decoy_cli = "aa999999-9999-4999-8999-999999999999";
+    write(
+        denied_parent_dir.path(),
+        "decoy-org/00000000/local_99999999-9999-4999-8999-999999999999.json",
+        serde_json::to_vec(&json!({
+            "sessionId": "local_99999999-9999-4999-8999-999999999999",
+            "cliSessionId": decoy_cli,
+            "title": "Should not be scanned via fallback",
+            "isArchived": false
+        }))
+        .unwrap()
+        .as_slice(),
+        70_000,
+    );
+    write(
+        denied_parent_dir.path(),
+        &format!("decoy-org/00000000/99999999/.claude/projects/session/{decoy_cli}.jsonl"),
+        &claude_desktop_transcript(decoy_cli, "/workspace/decoy", "Decoy"),
+        70_000,
+    );
+
+    let denied_desktop_policy = std::sync::Arc::new(
+        maka_sandbox::filesystem::Policy {
+            default: maka_sandbox::filesystem::Access::Read,
+            rules: vec![maka_sandbox::filesystem::Rule::subtree(
+                maka_sandbox::policy_path_from_resolved(&denied_desktop_dir).unwrap(),
+                maka_sandbox::filesystem::Access::Deny,
+            )],
+            deny_globs: vec![],
+        }
+        .compile()
+        .unwrap(),
+    );
+    let restricted_parent = ReadRoot::open(denied_parent_dir.path())
+        .await
+        .unwrap()
+        .restrict(denied_desktop_policy.clone())
+        .unwrap();
+    let restricted_parent_view = restricted_parent.bind_scope(&owner);
+    assert!(
+        catalog::list(&restricted_parent_view, Format::ClaudeCode, query())
+            .await
+            .is_err(),
+        "rejected local-agent-mode-sessions must return Err instead of falling back to parent"
+    );
+
+    let restricted_direct = ReadRoot::open(&denied_desktop_dir)
+        .await
+        .unwrap()
+        .restrict(denied_desktop_policy)
+        .unwrap();
+    let restricted_direct_view = restricted_direct.bind_scope(&owner);
+    assert!(
+        catalog::list(&restricted_direct_view, Format::ClaudeCode, query())
+            .await
+            .is_err(),
+        "rejected direct local-agent-mode-sessions root must return Err"
+    );
+
+    owner.finish().await.unwrap();
+}

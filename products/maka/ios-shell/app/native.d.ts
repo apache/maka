@@ -44,10 +44,11 @@ declare module 'maka/host' {
       mimeType: string,
       name: string,
     ): {
-      present(blobUrl: string): Promise<void>;
+      present(blobUrl: string): Promise<File | null>;
       dispose(): void;
     } | null;
     share(blobUrl: string, name: string): Promise<void>;
+    liveText(image: import('nsh').ViewRef): void;
     scanAvailable(): Promise<boolean>;
     scanDocument(): Promise<File | null>;
     cancelScan(): void;

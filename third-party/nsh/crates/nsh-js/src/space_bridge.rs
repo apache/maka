@@ -176,7 +176,10 @@ fn on_message(cx: Ctx, _: &[V], args: Args<'_>) -> R<V> {
     if !had_listeners && !state.message_inbox.borrow().is_empty() {
         let queued: Vec<JsonValue> = state.message_inbox.borrow_mut().drain().collect();
         for data in queued {
-            deliver_message(cx, &data)?;
+            // Listener throws are handled inside delivery. Only JSON conversion can fail here.
+            if deliver_message(cx, &data).is_err() {
+                js::report_exception(cx);
+            }
         }
     }
     closure(cx, Vec::new(), move |cx, _, _| {
@@ -207,7 +210,10 @@ fn on_binary(cx: Ctx, _: &[V], args: Args<'_>) -> R<V> {
     if !had_listeners && !state.binary_inbox.borrow().is_empty() {
         let queued: Vec<Vec<u8>> = state.binary_inbox.borrow_mut().drain().collect();
         for bytes in queued {
-            deliver_binary(cx, &bytes)?;
+            // Listener throws are handled inside delivery. Only Uint8Array allocation can fail here.
+            if deliver_binary(cx, &bytes).is_err() {
+                js::report_exception(cx);
+            }
         }
     }
     closure(cx, Vec::new(), move |cx, _, _| {
@@ -235,12 +241,13 @@ pub(crate) fn deliver_message(cx: Ctx, data: &JsonValue) -> R<()> {
     }
     let js_val = V::checked(cx, crate::host::json_to_js(cx, data))?;
     for listener in listeners {
-        if crate::reactive::call_listener(cx, listener.raw(), js_val.raw()) {
-            let _ = crate::reactive::finish_listener(cx);
-            return Err(Throw);
-        }
-        if crate::reactive::finish_listener(cx) {
-            return Err(Throw);
+        let threw = crate::reactive::call_listener(cx, listener.raw(), js_val.raw());
+        let failed = crate::reactive::finish_listener(cx);
+        if threw || failed {
+            // A handler's error reports and goes on, as the DOM dispatch
+            // reports a listener that threw (`web::event`): the listeners
+            // after it still hear the message.
+            js::report_exception(cx);
         }
     }
     Ok(())
@@ -262,12 +269,12 @@ pub(crate) fn deliver_binary(cx: Ctx, bytes: &[u8]) -> R<()> {
     }
     for listener in listeners {
         let arr = js::uint8_array(cx, bytes)?;
-        if crate::reactive::call_listener(cx, listener.raw(), arr.raw()) {
-            let _ = crate::reactive::finish_listener(cx);
-            return Err(Throw);
-        }
-        if crate::reactive::finish_listener(cx) {
-            return Err(Throw);
+        let threw = crate::reactive::call_listener(cx, listener.raw(), arr.raw());
+        let failed = crate::reactive::finish_listener(cx);
+        if threw || failed {
+            // As in `deliver_message`: the error reports and the listeners
+            // after it still hear the frame.
+            js::report_exception(cx);
         }
     }
     Ok(())

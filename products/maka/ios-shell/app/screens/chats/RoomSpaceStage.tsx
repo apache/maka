@@ -848,7 +848,9 @@ export function useRoomSpaceLayout(options: {
     const current = layout();
     const chat = current.spaces.find((s) => s.package === CHAT_PACKAGE);
     if (!options.guest && chat) {
-      void updateLayout(switchPrimarySpace(current, chat.id));
+      void updateLayout(switchPrimarySpace(current, chat.id)).then((updated) => {
+        if (!updated && layout().primary === current.primary) localEscapedToChat.set(true);
+      });
     } else {
       localEscapedToChat.set(true);
     }

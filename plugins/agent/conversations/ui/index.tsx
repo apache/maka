@@ -158,6 +158,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       <View style={{ flex: 1, minHeight: 0 }}>
         <SplitHeader title={title()} close={shell.closePane!} />
         <RoomTimeline
+          deploymentRevision={() => context.runtime.source()?.revision}
           sessionId={id}
           host={host}
           directory={shell.roomDirectory}

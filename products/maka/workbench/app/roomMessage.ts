@@ -100,6 +100,10 @@ export function guestMember(id: string) {
   return /^(guest_human|guest_agent)_(.+)$/.exec(id);
 }
 
+export function isHumanRoomMember(member: Pick<AgentRoomMember, 'sessionId'>): boolean {
+  return member.sessionId === 'human' || guestMember(member.sessionId)?.[1] === 'guest_human';
+}
+
 export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
   const trimmed = memberTitle?.trim();
   return trimmed && trimmed !== 'Human' ? trimmed : fallback;
