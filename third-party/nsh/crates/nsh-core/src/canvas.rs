@@ -492,12 +492,13 @@ impl CanvasFont {
 /// `14px` / `14px/1.2` / `1.5rem` / `12pt`: the size.
 fn font_size(word: &str) -> Option<Points> {
     let word = word.split('/').next()?;
-    let (num, scale) = if let Some(n) = word.strip_suffix("px") {
+    let unit = |unit| crate::css::strip_unit(word, unit);
+    let (num, scale) = if let Some(n) = unit("px") {
         (n, 1.0)
-    } else if let Some(n) = word.strip_suffix("rem").or_else(|| word.strip_suffix("em")) {
+    } else if let Some(n) = unit("rem").or_else(|| unit("em")) {
         (n, 16.0)
     } else {
-        (word.strip_suffix("pt")?, 4.0 / 3.0)
+        (unit("pt")?, 4.0 / 3.0)
     };
     num.parse::<f32>()
         .ok()
@@ -558,7 +559,7 @@ fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str)
         };
         attributed.push(text, font.text_style());
         let prepared = engine.prepare(&attributed);
-        engine.measure(&prepared, None).width
+        engine.measure_advance(&prepared)
     };
     // A line break ends the line: what follows it is not on it.
     let hangs =
@@ -1818,6 +1819,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canvas_keeps_fractional_advances_through_rc() {
+        struct Rounded;
+        impl TextEngine for Rounded {
+            type Prepared = Points;
+            fn prepare(&self, text: &AttributedText) -> Points {
+                Points(7.25 * text.text.chars().count() as f32)
+            }
+            fn prepare_aligned(
+                &self,
+                text: &AttributedText,
+                _: &crate::text::AttachmentAlignments,
+            ) -> Points {
+                self.prepare(text)
+            }
+            fn measure(&self, width: &Points, _: Option<Points>) -> Size<Points> {
+                Size::new(Points(width.0.ceil()), Points(13.0))
+            }
+            fn measure_advance(&self, width: &Points) -> Points {
+                *width
+            }
+            fn layout(&self, _: &Points, _: Size<Points>) -> TextLayout {
+                TextLayout(std::sync::Arc::new(()))
+            }
+        }
+
+        let font = CanvasFont::default();
+        let rc = std::rc::Rc::new(Rounded);
+        assert_eq!(measure_line(&Rounded, &font, "a"), Points(7.25));
+        assert_eq!(measure_line(&rc, &font, "a"), Points(7.25));
+        assert_eq!(measure_line(&rc, &font, "a "), Points(14.5));
+    }
+
     fn consts(op: &PathOp) -> Vec<f32> {
         let v = |n: &Num| match n {
             Num::Const(v) => *v,
@@ -1917,6 +1951,12 @@ mod tests {
             crate::style::font_families(quoted_generic.family.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             vec![crate::style::FamilyName::Named("serif")]
+        );
+        // Units are ASCII case-insensitive.
+        assert_eq!(CanvasFont::parse("14PX system-ui").unwrap().size, px(14.0));
+        assert_eq!(
+            CanvasFont::parse("1.5Rem system-ui").unwrap().size,
+            px(24.0)
         );
         let f = CanvasFont::parse("600 12px/1.5 system-ui").unwrap();
         assert_eq!((f.size, f.weight, f.family), (px(12.0), 600, None));

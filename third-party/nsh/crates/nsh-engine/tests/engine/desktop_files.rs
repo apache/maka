@@ -1,6 +1,6 @@
-//! `openPath`, `revealPath`, `moveToTrash` and `pickSavePath` of `nsh/desktop`: what they
-//! refuse before asking the platform (a relative path, a path the app's
-//! capabilities do not grant, a filter without extensions).
+//! `openPath`, `revealPath`, `moveToTrash` and `FileDialog` of `nsh/desktop`:
+//! what they refuse before asking the platform (a relative path, a path the
+//! app's capabilities do not grant, a filter without extensions).
 
 use std::time::Duration;
 
@@ -39,23 +39,33 @@ fn bundle(app: &str, tag: &str) -> Bundle {
 }
 
 const APP: &str = r#"import { mount, signal, Text } from "nsh";
-import { moveToTrash, openPath, pickSavePath, revealPath } from "nsh/desktop";
+import { FileDialog, moveToTrash, openPath, revealPath } from "nsh/desktop";
 
 const log = signal<string[]>([]);
 const say = (s: string) => log.set([...log(), s]);
 const fail = (what: string) => (e: any) => say(`${what} ${e.name} ${e.code ?? ""}`.trim());
 
 Promise.resolve().then(() => openPath("notes.md")).catch(fail("relative"));
-Promise.resolve().then(() => revealPath("/nsh-test-not-granted/file.md")).catch(fail("ungranted"));
+Promise.resolve().then(() => revealPath("UNGRANTED")).catch(fail("ungranted"));
 Promise.resolve().then(() => moveToTrash("notes.md")).catch(fail("trash-relative"));
-Promise.resolve().then(() => moveToTrash("/nsh-test-not-granted/file.md")).catch(fail("trash-ungranted"));
+Promise.resolve().then(() => moveToTrash("UNGRANTED")).catch(fail("trash-ungranted"));
 Promise.resolve()
-  .then(() => pickSavePath({ filters: [{ name: "None", extensions: [] }] }))
+  .then(() => FileDialog.saveFile({ filters: [{ name: "None", extensions: [] }] }))
   .catch(fail("filter"));
-Promise.resolve().then(() => pickSavePath({ directory: "docs" })).catch(fail("directory"));
+Promise.resolve().then(() => FileDialog.saveFile({ directory: "docs" })).catch(fail("directory"));
 
 mount(() => <Text>{log().join(" | ")}</Text>);
 "#;
+
+/// An absolute path on this host that no capability grants: `/x` has no
+/// drive, so it is relative on Windows. Forward slashes need no escaping
+/// in the app's string.
+fn ungranted() -> String {
+    let path = std::env::temp_dir()
+        .join("nsh-test-not-granted")
+        .join("file.md");
+    path.to_string_lossy().replace('\\', "/")
+}
 
 /// The app's text once it holds six results.
 fn run(os: Os) -> String {
@@ -67,7 +77,10 @@ fn run(os: Os) -> String {
             os,
             ..Default::default()
         },
-        ..EngineConfig::new(bundle(APP, &format!("{os:?}")))
+        ..EngineConfig::new(bundle(
+            &APP.replace("UNGRANTED", &ungranted()),
+            &format!("{os:?}"),
+        ))
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     let mut last = String::new();

@@ -80,7 +80,7 @@ impl Owner {
         else {
             return Ok(rejected(Rejection::SessionUnavailable));
         };
-        if record.is_room || record.metadata.archived {
+        if record.is_room || record.metadata.archived || self.bot.is(&id) {
             return Ok(rejected(Rejection::SessionUnavailable));
         }
         if record.metadata.revision != input.expected_revision {
@@ -95,10 +95,9 @@ impl Owner {
             .durable
             .quiescence_guard(self.run_owner(), id.clone())
             .map_err(|error| error.to_string())?;
-        if !guard
-            .observe()
-            .await
-            .map_err(|error| error.to_string())?
+        if !self
+            .observe_quiescence_with_repair(&guard)
+            .await?
             .is_quiescent()
         {
             return Ok(rejected(Rejection::Busy));

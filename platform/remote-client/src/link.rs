@@ -113,9 +113,28 @@ impl Link {
             Self::WebSocket(_) => None,
         }
     }
+
+    pub(crate) fn close(&self) {
+        if let Self::Peer(peer) = self {
+            peer.connection.close();
+        }
+    }
 }
 
 impl RemoteHostConnection {
+    /// Open a new session over an already authenticated QUIC peer connection.
+    pub async fn connect_peer(
+        endpoint: impl Into<Arc<PeerEndpoint>>,
+        connection: PeerConnection,
+        root_id: &str,
+        client_instance: Arc<str>,
+    ) -> Result<Self, RemoteClientError> {
+        if root_id.trim().is_empty() {
+            return Err(RemoteClientError::EmptyField("expected_root_id"));
+        }
+        Self::connect(Link::peer(endpoint, connection), root_id, client_instance).await
+    }
+
     /// Open a new session using an explicitly provisioned WebSocket Bearer.
     /// Signed native-peer invitations are not WebSocket credentials.
     pub async fn connect_websocket(

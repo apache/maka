@@ -34,13 +34,14 @@ pub use effect_snapshot::{ConnectionObservation, UsageFingerprint, UsageObservat
 pub use mcp_trust::ProjectMcpDecision;
 pub mod model_catalog;
 pub mod model_fetch;
+pub mod model_shares;
 pub mod network;
 pub mod oauth;
 pub mod onboarding;
 pub mod plugin_authorization;
 mod plugin_credentials;
 mod policy;
-pub use policy::MemoryAuthority;
+pub use policy::{DictationCatalogSnapshot, MemoryAuthority};
 pub mod pricing;
 pub mod projection;
 pub mod public_catalog;
@@ -89,6 +90,7 @@ impl From<StoreError> for ConfigError {
 pub(crate) enum TransactionMode {
     Deferred,
     Immediate,
+    ShareSnapshot,
 }
 
 pub struct ConfigurationStore {
@@ -146,7 +148,9 @@ impl ConfigurationStore {
                         connection,
                         match mode {
                             TransactionMode::Deferred => rusqlite::TransactionBehavior::Deferred,
-                            TransactionMode::Immediate => rusqlite::TransactionBehavior::Immediate,
+                            TransactionMode::Immediate | TransactionMode::ShareSnapshot => {
+                                rusqlite::TransactionBehavior::Immediate
+                            }
                         },
                     )?;
                     match operation(&tx) {
@@ -155,7 +159,9 @@ impl ConfigurationStore {
                                 .commit()
                                 .map(|()| value)
                                 .map_err(|_| ConfigError::CommitUnknown);
-                            if connection.total_changes() != before {
+                            if !matches!(mode, TransactionMode::ShareSnapshot)
+                                && connection.total_changes() != before
+                            {
                                 change_revision.fetch_add(1, Ordering::Release);
                                 if let Some(owner) = owner.upgrade() {
                                     owner.control_source_changed();

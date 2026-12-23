@@ -49,6 +49,20 @@ pub(super) struct Config {
     bypass: Option<String>,
 }
 
+impl crate::Policy {
+    /// Raw WinINet exceptions for a child process. An enabled manual proxy
+    /// without exceptions yields an empty list. No manual proxy yields None.
+    pub async fn windows_proxy_bypass() -> Result<Option<String>, crate::Error> {
+        Ok(super::System::capture().await?.and_then(|system| {
+            let config = &system.0;
+            config
+                .proxy
+                .as_ref()
+                .map(|_| config.bypass.clone().unwrap_or_default())
+        }))
+    }
+}
+
 pub(super) fn capture() -> Result<Option<Config>, crate::Error> {
     let mut raw = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
     if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut raw) } == 0 {

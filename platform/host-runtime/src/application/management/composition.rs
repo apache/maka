@@ -243,20 +243,8 @@ impl Manager {
         let plan = loaded.plan();
         let (imports, configuration, current) = match &request.consumer {
             BindingConsumer::Root { name } => {
-                let mut declarations = maka_plugin_core::package::Packages::default();
-                for package in loaded.packages() {
-                    declarations
-                        .insert_checked(
-                            package.application_ref(),
-                            package
-                                .manifest()
-                                .application
-                                .as_ref()
-                                .ok_or("application declaration missing")?
-                                .clone(),
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
+                let declarations = maka_packages::application_packages(loaded.packages())
+                    .map_err(|error| error.to_string())?;
                 let effective = loaded
                     .source()
                     .input
@@ -517,20 +505,8 @@ impl Manager {
         }
         let loaded = self.source_at(Some(metadata.source.reference)).await?;
         let (mut source, packages, _, _) = loaded.into_parts();
-        let mut declarations = maka_plugin_core::package::Packages::default();
-        for package in &packages {
-            declarations
-                .insert_checked(
-                    package.application_ref(),
-                    package
-                        .manifest()
-                        .application
-                        .as_ref()
-                        .ok_or("application declaration missing")?
-                        .clone(),
-                )
-                .map_err(|error| error.to_string())?;
-        }
+        let declarations =
+            maka_packages::application_packages(&packages).map_err(|error| error.to_string())?;
 
         let applied = (|| -> Result<()> {
             if request.edits.is_empty() {

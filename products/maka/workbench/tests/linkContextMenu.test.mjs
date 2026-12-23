@@ -403,3 +403,75 @@ test('dotfiles and filenames ending in dots still allow default-app open', () =>
     );
   }
 });
+
+test('macOS .app bundle links only reveal, including in shared menus, while non-macOS and .app dotfiles stay openable', async () => {
+  for (const url of [
+    'file:///Applications/Safari.app',
+    'file:///Applications/Safari.APP',
+    'file:///Applications/My%20App.app/',
+    './build/Maka.app',
+    'file:///Applications/Safari.app?x=1#top',
+  ]) {
+    const calls = [];
+    const path = { absolute: '/Applications/Safari.app' };
+    const host = {
+      ...desktop,
+      query: async (...args) => {
+        calls.push(args);
+        return path;
+      },
+      revealWorkspaceFile: async (...args) => {
+        calls.push(args);
+      },
+    };
+    const actions = linkFileActions(host, 'desktop', 's', url, 'macos');
+    assert.equal(actions.openInDefaultApp, undefined, url);
+    await actions.reveal();
+    assert.deepEqual(calls, [
+      ['agent', 'resolveFileLink', { sessionId: 's', pathBytes: parseMarkdownLink(url).pathBytes }],
+      ['s', path],
+    ]);
+    const text = '[app](' + url + ')';
+    assert.equal(
+      markdownFileMenu(desktop, text, () => ({ blocks: [paragraph(link(url))] }), 'macos'),
+      'reveal',
+      url,
+    );
+    assert.equal(
+      markdownFileMenu(
+        desktop,
+        text + ' [file](./a.txt)',
+        () => ({ blocks: [paragraph(link(url), link('./a.txt'))] }),
+        'macos',
+      ),
+      'reveal',
+      url,
+    );
+  }
+
+  for (const url of ['./.app', 'file:///tmp/.app']) {
+    assert.equal(
+      typeof linkFileActions(desktop, 'desktop', 's', url, 'macos').openInDefaultApp,
+      'function',
+      url,
+    );
+  }
+
+  for (const os of ['linux', 'windows']) {
+    assert.equal(
+      typeof linkFileActions(desktop, 'desktop', 's', 'file:///tmp/Demo.app', os).openInDefaultApp,
+      'function',
+      os,
+    );
+    assert.equal(
+      markdownFileMenu(
+        desktop,
+        '[app](file:///tmp/Demo.app)',
+        () => ({ blocks: [paragraph(link('file:///tmp/Demo.app'))] }),
+        os,
+      ),
+      'openAndReveal',
+      os,
+    );
+  }
+});

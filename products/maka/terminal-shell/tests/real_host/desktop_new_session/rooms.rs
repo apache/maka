@@ -324,7 +324,9 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
         "The patch is ready.\n\n> A2 · Sales · report.xlsx\n> 2 [\"{reviewer}\"]\n\n\
          > **Data rows 1 · Columns 1,2 · sales.csv**\n\
          > sales.csv · Data rows 1 · Columns 1,2 · [\"{reviewer}\",\"{remote}\"] · Preview values\n\
-         > 1 [\"{remote}\",\"\\u005b@Reviewer](maka://role/reviewer)\"]"
+         > 1 [\"{remote}\",\"\\u005b@Reviewer](maka://role/reviewer)\"]\n\n\
+         > **Agreement.docx**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)\n\n\
+         > **Terms.pdf · Page 2**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)"
     );
     desktop.type_text(&report).await;
     let bytes = STANDARD.decode(PNG).unwrap();
@@ -532,9 +534,15 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
         .await;
     desktop.press("Focus message composer").await;
     let summary = "Release review · You mentioned this session · Please review @Room reviewer";
-    desktop.open_group(summary).await;
+    assert!(desktop.controls(summary).is_empty());
+    desktop.press("Trajectory").await;
+    desktop.press("Inspect User").await;
     desktop
-        .press_until(summary, "Release review · You mentioned this session")
+        .press("Release review · You mentioned this session")
+        .await;
+    desktop.press(summary).await;
+    desktop
+        .control("Release review · You mentioned this session")
         .await;
     desktop
         .press("Open source conversation beside this one")

@@ -946,9 +946,15 @@ pub(crate) fn doctor(entry: &Path) -> anyhow::Result<()> {
             r.warn(format!("{key} is missing: Flathub asks for it"))
         }
     }
-    match app.config.icon(crate::package::PackageTarget::Linux) {
-        None => r.fail("no icon for linux (`icon` in nsh.json)"),
-        Some(icon) => match image::image_dimensions(icon) {
+    // An SVG is checked as the PNG a package draws from it.
+    let work = crate::package::config_dir(entry).join(".nsh");
+    match app
+        .config
+        .icon_file(crate::package::PackageTarget::Linux, &work)
+    {
+        Err(e) => r.fail(format!("icon: {e:#}")),
+        Ok(None) => r.fail("no icon for linux (`icon` in nsh.json)"),
+        Ok(Some(icon)) => match image::image_dimensions(&icon) {
             Ok((w, h)) if w != h => r.fail(format!(
                 "icon {} is {w}×{h}: it must be square",
                 icon.display()

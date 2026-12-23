@@ -249,6 +249,7 @@ impl Outline {
             PathOp::RoundRect(rect, radii) => {
                 let [x, y, w, h] = rect.map(n);
                 let [tl, tr, br, bl] = fit(w, h, radii.map(n));
+                let origin = apply(m, x, y);
                 // A box with positive sides (the radii keep their corners).
                 let (x, w) = if w < 0.0 { (x + w, -w) } else { (x, w) };
                 let (y, h) = if h < 0.0 { (y + h, -h) } else { (y, h) };
@@ -265,6 +266,9 @@ impl Outline {
                 corner(self, x + bl, y + h - bl, bl, PI / 2.0);
                 corner(self, x + tl, y + tl, tl, PI);
                 self.close();
+                // The next subpath starts at (x, y), not where the outline
+                // does, as with `rect`.
+                self.move_to(origin);
             }
             PathOp::Close => self.close(),
         }
@@ -622,6 +626,29 @@ mod tests {
             pt(55.0, 5.0),
             |_| 50.0
         ));
+    }
+
+    #[test]
+    fn a_round_rect_leaves_the_current_point_at_its_origin() {
+        // Canvas starts the next subpath at (x, y), not where the outline
+        // does (after the top left corner's radius).
+        let path = [
+            PathOp::RoundRect([c(0.0), c(0.0), c(100.0), c(100.0)], [c(20.0); 4]),
+            PathOp::LineTo(c(0.0), c(200.0)),
+        ];
+        let width = [CanvasOp::LineWidth(c(2.0))];
+        let hit = |x, y| point_in_stroke(&width, Some(&path), pt(x, y), zero);
+        assert!(hit(0.0, 150.0));
+        assert!(!hit(5.0, 150.0));
+        // Drawn the other way round (negative sizes), (x, y) is still the
+        // rectangle's first point.
+        let path = [
+            PathOp::RoundRect([c(100.0), c(100.0), c(-100.0), c(-100.0)], [c(20.0); 4]),
+            PathOp::LineTo(c(100.0), c(200.0)),
+        ];
+        let hit = |x, y| point_in_stroke(&width, Some(&path), pt(x, y), zero);
+        assert!(hit(100.0, 150.0));
+        assert!(!hit(95.0, 150.0));
     }
 
     #[test]

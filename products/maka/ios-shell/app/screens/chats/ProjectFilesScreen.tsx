@@ -455,7 +455,9 @@ export function ProjectFilesScreen(props: {
                   {(file, index) => {
                     const source = 'diff-row-' + nextDiffSource++;
                     const zoomSource = () =>
-                      Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()
+                      platform.os === 'ios' &&
+                      Number.parseInt(platform.version, 10) >= 18 &&
+                      !reduceMotion()
                         ? source
                         : undefined;
                     const selectable = () => file().status !== 'deleted';
@@ -469,6 +471,7 @@ export function ProjectFilesScreen(props: {
                       <FileRow index={index()} path={selectable() ? file().path : undefined}>
                         <GroupRow
                           sharedElement={zoomSource()}
+                          first={index() === 0}
                           selected={checked(file().path)}
                           disabled={editing() && !selectable()}
                           leading={

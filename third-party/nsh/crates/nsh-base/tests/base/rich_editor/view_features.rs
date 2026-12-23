@@ -34,6 +34,8 @@ fn arrows_reach_the_gap_between_atoms() {
     see(&mut app, "Sel 4-5");
     keys(&mut app, &["right"]);
     see(&mut app, "Sel 5-5");
+    keys(&mut app, &["up"]);
+    see(&mut app, "Sel 5-5");
     // On past the last atom: into the trailing paragraph (Tiptap's
     // trailing node), 6..8.
     keys(&mut app, &["right", "right"]);

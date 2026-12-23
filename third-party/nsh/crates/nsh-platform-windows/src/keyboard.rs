@@ -46,10 +46,10 @@
 use std::cell::RefCell;
 
 use nsh_core::{
-    EventKind, EventPayload, NodeId, PointerEvents, ViewKind, element::SharedString,
-    keymap::Keystroke,
+    EventKind, EventPayload, FocusDirection, NodeId, PointerEvents, ViewKind,
+    element::SharedString, keymap::Keystroke,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(test)]
 use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
 use windows::Win32::UI::{
@@ -57,8 +57,11 @@ use windows::Win32::UI::{
         GetFocus, GetKeyState, GetKeyboardLayout, GetKeyboardState, HKL, MAPVK_VK_TO_CHAR,
         MapVirtualKeyExW, SetFocus, ToUnicodeEx, VK_NUMLOCK,
     },
-    WindowsAndMessaging::{MSG, WM_KEYDOWN, WM_SYSKEYDOWN},
+    WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN},
 };
+
+mod child_focus;
+pub(crate) use child_focus::FocusWatch;
 
 use crate::{app_window::window_of, input::KeyEvent, surface::Surface, view::NshView};
 
@@ -73,11 +76,16 @@ pub(crate) struct Keyboard {
     /// The focused custom view of each native window, by the window's root
     /// node ([`ROOT_ID`](nsh_core::ROOT_ID) for the main window).
     focus: RefCell<FxHashMap<NodeId, NshView>>,
+    /// Windows whose custom-view focus was restored while inactive, so UIA
+    /// announcement and hosted child focus wait for the next `WM_SETFOCUS`
+    /// (or an explicit `focus()`).
+    pending_activation: RefCell<FxHashSet<NodeId>>,
 }
 
 /// The app stopped: its views are gone with it.
 pub(crate) fn reset(surface: &Surface) {
     surface.keyboard.focus.borrow_mut().clear();
+    surface.keyboard.pending_activation.borrow_mut().clear();
 }
 
 /// Whether Tab stops at `view`: it takes presses or is `focusable`, it has
@@ -87,9 +95,9 @@ pub(crate) fn is_stop(view: &NshView) -> bool {
     {
         let state = view.state();
         if state.kind == ViewKind::Input
-            || !state
-                .props
-                .focus_stop(state.events.contains(EventKind::Press))
+            || !state.props.focus_stop(
+                state.kind == ViewKind::PluginSurface || state.events.contains(EventKind::Press),
+            )
         {
             return false;
         }
@@ -235,10 +243,87 @@ pub(crate) fn listens(surface: &Surface, view: &NshView) -> bool {
 /// [`nsh_core::KeyCapture`]). Disabled views and the views outside the
 /// window capture nothing.
 pub(crate) fn captures(surface: &Surface, view: &NshView, stroke: Option<&Keystroke>) -> bool {
+    if stroke.is_some_and(|key| {
+        key.key == nsh_core::keymap::Key::F(4)
+            && key.reserved(nsh_core::platform::Os::Windows).is_some()
+    }) {
+        return false;
+    }
     walk_keyboard(surface, view, |view| {
         let state = view.state();
         !state.props.accessibility.state.disabled && state.props.key_capture.captures_key(stroke)
     })
+}
+
+/// The text input a typing key moves into (`captureKeys="text"`): the first
+/// visible, enabled, editable `Input` inside the nearest enabled keyboard
+/// ancestor of `view` (itself included) within the same native window whose
+/// `capture_keys` rule is [`nsh_core::KeyCapture::Text`]. `None` when no rule
+/// applies or the rule's view holds no eligible input.
+fn text_target(surface: &Surface, view: &NshView) -> Option<NshView> {
+    let mut rule = None;
+    walk_keyboard(surface, view, |candidate| {
+        let state = candidate.state();
+        if !state.props.accessibility.state.disabled && state.props.key_capture.types_into_input() {
+            rule = Some(candidate.clone());
+            return true;
+        }
+        false
+    });
+    let rule = rule?;
+    let window = window_of(surface, &rule);
+    first_input(surface, &rule, window)
+}
+
+/// The first visible, enabled, editable `Input` in `view`'s subtree within
+/// `window`, in tree order.
+fn first_input(surface: &Surface, view: &NshView, window: NodeId) -> Option<NshView> {
+    let children = view.with_children_in_reading_order(<[NshView]>::to_vec);
+    for child in children {
+        if window_root(surface, &child) || window_of(surface, &child) != window {
+            continue;
+        }
+        let kind = {
+            let state = child.state();
+            if state.style.hidden
+                || state.concealed
+                || state.props.accessibility.state.disabled
+                || state.live.as_ref().is_some_and(|live| live.dying())
+            {
+                continue;
+            }
+            state.kind
+        };
+        if kind == ViewKind::Input
+            && has_area(&child)
+            && crate::text_input::accessible_flags(&child).is_some_and(|(read_only, _)| !read_only)
+            && crate::navigation::in_focus_scope(surface, &child)
+        {
+            return Some(child);
+        }
+        if let Some(input) = first_input(surface, &child, window) {
+            return Some(input);
+        }
+    }
+    None
+}
+
+/// Focuses `input` in `window` for a `captureKeys="text"` key: true when
+/// `input` now holds that window's text focus.
+fn move_into(surface: &Surface, window: NodeId, input: &NshView) -> bool {
+    crate::text_input::focus(input);
+    crate::text_input::focused_in(surface, window).as_ref() == Some(input)
+}
+
+/// Focuses the `captureKeys="text"` input for `surface`'s input window when
+/// no input is focused there yet (`synth::type_text`).
+#[cfg(feature = "dev")]
+pub(crate) fn focus_text_target(surface: &Surface) -> bool {
+    let window = surface.input_root().id();
+    let Some(view) = key_target(surface, window) else {
+        return false;
+    };
+    text_target(surface, &view).is_some_and(|input| move_into(surface, window, &input))
 }
 
 /// The focused custom view of window `window`, if it is still a stop
@@ -253,8 +338,20 @@ pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
     Some(view)
 }
 
+pub(crate) fn focused_plugin(surface: &Surface, window: NodeId) -> Option<std::rc::Rc<Surface>> {
+    let view = surface.keyboard.focus.borrow().get(&window).cloned()?;
+    if view.kind() != ViewKind::PluginSurface
+        || crate::system::dialog_shown_in(surface, window)
+        || !crate::navigation::in_focus_scope(surface, &view)
+    {
+        return None;
+    }
+    crate::native::plugin_child(surface, &view).filter(|child| child.placed())
+}
+
 /// The focused custom view of the input window (or of any window when that
-/// one has none): UI Automation's focus, per window.
+/// one has none): fallback for the dev host's update prompt.
+#[cfg(feature = "dev")]
 pub(crate) fn focused_any(surface: &Surface) -> Option<NshView> {
     let windows: Vec<NodeId> = surface.keyboard.focus.borrow().keys().copied().collect();
     let input = surface.input_root().id();
@@ -290,6 +387,31 @@ pub(crate) fn key_target(surface: &Surface, window: NodeId) -> Option<NshView> {
     }
 }
 
+/// The focused `Input` in `window` when the key is one the field does not
+/// use: a function key, or Tab on a single-line field, outside a
+/// composition ([`nsh_core::keyboard::input_passes_key`]). Its ancestors'
+/// listeners hear it and their capture rules may take it; every other key
+/// stays the field's.
+fn passing_field(surface: &Surface, window: NodeId, event: &KeyEvent) -> Option<NshView> {
+    let field = crate::text_input::focused_in(surface, window)?;
+    let stroke = crate::keymap::keystroke(event);
+    let composing =
+        crate::text_input::is_composing(&field) || event.vk == crate::keymap::VK_PROCESSKEY;
+    nsh_core::keyboard::input_passes_key(
+        stroke.as_ref(),
+        crate::text_input::multiline(&field),
+        composing,
+    )
+    .then_some(field)
+}
+
+/// The view `event` in `window` reports to: [`key_target`], or a focused
+/// `Input` that lets this key pass to its keyboard ancestors
+/// ([`passing_field`]).
+fn event_target(surface: &Surface, window: NodeId, event: &KeyEvent) -> Option<NshView> {
+    key_target(surface, window).or_else(|| passing_field(surface, window, event))
+}
+
 /// Whether the focus held for `view` is still valid: a stop, and not
 /// given to a text field of the same window (a field and a custom view
 /// never both have the keyboard of one window).
@@ -306,11 +428,72 @@ fn valid(surface: &Surface, view: &NshView) -> bool {
 /// `ref.focus()` on a view that is not a field: the keyboard focus moves
 /// to it if it is a stop, as Tab moves it there. False when it is not.
 pub(crate) fn focus_control(surface: &std::rc::Rc<Surface>, view: &NshView) -> bool {
+    focus_control_toward(surface, view, FocusDirection::Programmatic)
+}
+
+/// As [`focus_control`], for Tab (`Forward`) and Shift + Tab (`Backward`):
+/// a native component there focuses its first or last control
+/// ([`crate::NativeComponent::focus`]).
+pub(crate) fn focus_control_toward(
+    surface: &std::rc::Rc<Surface>,
+    view: &NshView,
+    direction: FocusDirection,
+) -> bool {
     if view.kind() == ViewKind::Input || view.id() == nsh_core::ROOT_ID || !is_stop(view) {
         return false;
     }
-    focus_view(surface, view, true);
+    focus_view(surface, view, true, direction, Activation::Request);
     true
+}
+
+/// Restores custom-control focus after a modal leaves. When `view`'s window is
+/// not active (for example, the user is typing in another window), records the
+/// NSH focus and `FOCUSED` state without calling `SetFocus`, focusing a hosted
+/// child window, or raising a UIA focus event on it, and defers the hosted
+/// child focus and UIA announcement until the window receives `WM_SETFOCUS`
+/// (or an explicit `focus()`).
+pub(crate) fn restore_control(surface: &std::rc::Rc<Surface>, view: &NshView) -> bool {
+    if !is_stop(view) {
+        return false;
+    }
+    let window = window_of(surface, view);
+    let active = crate::text_input::window_active_in(surface, window)
+        || (!crate::text_input::another_window_active(surface, window)
+            && window_is_active_hwnd(surface, view));
+    focus_view(
+        surface,
+        view,
+        true,
+        FocusDirection::Programmatic,
+        if active {
+            Activation::Request
+        } else {
+            Activation::Defer
+        },
+    );
+    true
+}
+
+/// True when `view`'s window is the thread's active window, or owns the
+/// currently focused child HWND (for example, a WebView or hosted component
+/// inside a modal that sent `WM_KILLFOCUS` to its top-level window).
+fn window_is_active_hwnd(surface: &Surface, view: &NshView) -> bool {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::IsChild,
+    };
+    let hwnd = crate::app_window::hwnd_showing(surface, view);
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain queries on windows of this thread.
+    unsafe {
+        let active = GetActiveWindow();
+        if !active.is_invalid() && active == hwnd {
+            return true;
+        }
+        let focus = GetFocus();
+        !focus.is_invalid() && IsChild(hwnd, focus).as_bool()
+    }
 }
 
 /// A press at `view`: the focus stop it belongs to is the view itself or
@@ -330,17 +513,93 @@ pub(crate) fn focus_target(surface: &Surface, view: &NshView) -> Option<NshView>
     None
 }
 
-/// A press focused `view`: as [`focus_control`], without scrolling it into
-/// view (the pointer is on it).
+/// A press, or the pointer moving onto it (`Command::FocusInPlace`),
+/// focused `view`: as [`focus_control`], without scrolling it into view
+/// (the pointer is on it).
 pub(crate) fn focus_pointer(surface: &std::rc::Rc<Surface>, view: &NshView) {
     if is_stop(view) {
-        focus_view(surface, view, false);
+        focus_view(
+            surface,
+            view,
+            false,
+            FocusDirection::Programmatic,
+            Activation::Request,
+        );
     }
 }
 
-/// Moves the keyboard focus to `view` in its window, reporting the blur of
-/// the view that had it and the focus of the new one.
-fn focus_view(surface: &std::rc::Rc<Surface>, view: &NshView, reveal: bool) {
+/// Completes deferred UIA announcement and hosted child focus for `window`
+/// once it is active and no dialog covers it.
+pub(crate) fn complete_activation(surface: &std::rc::Rc<Surface>, window: NodeId) {
+    if crate::system::dialog_shown_in(surface, window) {
+        return;
+    }
+    if !surface
+        .keyboard
+        .pending_activation
+        .borrow_mut()
+        .remove(&window)
+    {
+        return;
+    }
+    let Some(view) = focused_in(surface, window) else {
+        return;
+    };
+    crate::access::focus_changed(surface, &view);
+    for item in hosted(&view) {
+        item.focus(FocusDirection::Programmatic);
+    }
+}
+
+/// The input window just received `WM_SETFOCUS`. When custom-control focus was
+/// restored while the window was in the background, complete the deferred UIA
+/// announcement and hosted child focus once — unless focus is returning from
+/// one of this window's own child windows or a dialog currently covers it.
+pub(crate) fn window_activated(surface: &std::rc::Rc<Surface>, from_child: bool) {
+    let window = surface.input_root().id();
+    if from_child {
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .remove(&window);
+        return;
+    }
+    complete_activation(surface, window);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Request,
+    Defer,
+    AlreadyFocused,
+}
+
+/// A hosted child already owns the keys. Record the stop for Tab and
+/// accessibility without moving focus out of the child and back.
+fn child_focused(surface: &std::rc::Rc<Surface>, view: &NshView) {
+    if view.state().props.focusable == Some(true)
+        && is_stop(view)
+        && !crate::system::dialog_shown_in(surface, window_of(surface, view))
+    {
+        focus_view(
+            surface,
+            view,
+            false,
+            FocusDirection::Programmatic,
+            Activation::AlreadyFocused,
+        );
+    }
+}
+
+/// Moves NSH focus and reports blur and focus in the view's own window.
+fn focus_view(
+    surface: &std::rc::Rc<Surface>,
+    view: &NshView,
+    reveal: bool,
+    direction: FocusDirection,
+    activation: Activation,
+) {
     let window = window_of(surface, view);
     if surface
         .keyboard
@@ -349,6 +608,23 @@ fn focus_view(surface: &std::rc::Rc<Surface>, view: &NshView, reveal: bool) {
         .get(&window)
         .is_some_and(|held| held == view)
     {
+        if activation != Activation::Defer
+            && surface
+                .keyboard
+                .pending_activation
+                .borrow_mut()
+                .remove(&window)
+        {
+            if activation == Activation::Request {
+                take_keyboard(surface, view);
+            }
+            crate::access::focus_changed(surface, view);
+            if activation == Activation::Request {
+                for item in hosted(view) {
+                    item.focus(direction);
+                }
+            }
+        }
         return;
     }
     // A field of this window that edits leaves the focus to the custom
@@ -359,7 +635,9 @@ fn focus_view(surface: &std::rc::Rc<Surface>, view: &NshView, reveal: bool) {
         crate::text_input::blur(&field);
     }
     clear(surface, window);
-    take_keyboard(surface, view);
+    if activation == Activation::Request {
+        take_keyboard(surface, view);
+    }
     surface
         .keyboard
         .focus
@@ -367,8 +645,26 @@ fn focus_view(surface: &std::rc::Rc<Surface>, view: &NshView, reveal: bool) {
         .insert(window, view.clone());
     crate::input::set_state(surface, view, nsh_core::tailwind::state::FOCUSED, true);
     surface.event(view.id(), EventKind::Focus, EventPayload::None);
-    // Focused stops report it to assistive technologies, as fields do.
-    crate::access::focus_changed(surface, view);
+    // Focused stops report it to assistive technologies, as fields do, when
+    // their window is active; otherwise only clear stale explicit UIA focus in
+    // that window and defer hosted focus / UIA notification to `WM_SETFOCUS`.
+    if activation != Activation::Defer {
+        crate::access::focus_changed(surface, view);
+        // A native component's child window takes the keys from here on (after
+        // `take_keyboard` gave them to the window).
+        if activation == Activation::Request {
+            for item in hosted(view) {
+                item.focus(direction);
+            }
+        }
+    } else {
+        crate::access::clear_focus(surface, window);
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .insert(window);
+    }
     if reveal {
         crate::scroll::reveal(surface, view);
     }
@@ -379,6 +675,11 @@ fn focus_view(surface: &std::rc::Rc<Surface>, view: &NshView, reveal: bool) {
 /// `WM_KEY*` message comes to it rather than to a child a page took it
 /// from.
 fn take_keyboard(surface: &Surface, view: &NshView) {
+    if surface.portal.get().is_some()
+        && !crate::text_input::window_active_in(surface, nsh_core::ROOT_ID)
+    {
+        return;
+    }
     let hwnd = crate::app_window::hwnd_showing(surface, view);
     if hwnd.is_invalid() {
         return;
@@ -401,6 +702,11 @@ pub(crate) fn blur(surface: &Surface, view: &NshView) {
         .get(&window)
         .is_some_and(|held| held == view);
     if holds {
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .remove(&window);
         surface.keyboard.focus.borrow_mut().remove(&window);
         blur_view(surface, view);
     }
@@ -423,24 +729,78 @@ pub(crate) fn blur_within(surface: &Surface, ancestor: &NshView) {
             .collect()
     };
     for (window, view) in affected {
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .remove(&window);
         surface.keyboard.focus.borrow_mut().remove(&window);
         blur_view(surface, &view);
     }
 }
 
 /// `view` (or one of its views) is gone: forget the focus without an
-/// event (a removed view has no one to tell).
+/// event (a removed view has no one to tell), while still blurring any
+/// hosted component that held it.
 pub(crate) fn forget(surface: &Surface, view: &NshView) {
-    surface
-        .keyboard
-        .focus
-        .borrow_mut()
-        .retain(|_, focused| &*focused != view && !within(focused, view));
+    let mut forgotten = Vec::new();
+    {
+        let mut focus = surface.keyboard.focus.borrow_mut();
+        focus.retain(|_, focused| {
+            if &*focused == view || within(focused, view) {
+                forgotten.push(focused.clone());
+                false
+            } else {
+                true
+            }
+        });
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .retain(|window| focus.contains_key(window));
+    }
+    for focused in forgotten {
+        for item in hosted(&focused) {
+            item.blur();
+        }
+    }
 }
 
 /// The window showing dialog root `window` was destroyed.
 pub(crate) fn forget_window(surface: &Surface, window: NodeId) {
-    surface.keyboard.focus.borrow_mut().remove(&window);
+    surface
+        .keyboard
+        .pending_activation
+        .borrow_mut()
+        .remove(&window);
+    let removed = surface.keyboard.focus.borrow_mut().remove(&window);
+    if let Some(view) = removed {
+        for item in hosted(&view) {
+            item.blur();
+        }
+    }
+}
+
+/// Removes `view` from keyboard focus without emitting a JS blur event,
+/// returning whether it was a `focusable` view whose hosted component
+/// should be blurred.
+pub(crate) fn take_focused_hosted(surface: &Surface, view: &NshView) -> bool {
+    let removed = {
+        let mut focus = surface.keyboard.focus.borrow_mut();
+        let window = focus
+            .iter()
+            .find_map(|(&window, focused)| (focused == view).then_some(window));
+        window.and_then(|window| {
+            surface
+                .keyboard
+                .pending_activation
+                .borrow_mut()
+                .remove(&window);
+            focus.remove(&window)
+        })
+    };
+    removed.is_some_and(|v| v.state().props.focusable == Some(true))
 }
 
 /// Whether `view` is `ancestor` or inside it.
@@ -455,9 +815,23 @@ fn within(view: &NshView, ancestor: &NshView) -> bool {
     false
 }
 
+/// The items `view` hosts that hear the keyboard focus, copied out so their
+/// callbacks may change it. Plugin surfaces enclose their own focus
+/// stops. Other controls opt in with `focusable`.
+fn hosted(view: &NshView) -> Vec<std::rc::Rc<dyn crate::view::Hosted>> {
+    let state = view.state();
+    if state.kind != ViewKind::PluginSurface && state.props.focusable != Some(true) {
+        return Vec::new();
+    }
+    state.natives.iter().map(|n| n.item.clone()).collect()
+}
+
 /// Reports the blur of `view`: its `focus:` state goes off and a `Blur`
 /// event follows.
 fn blur_view(surface: &Surface, view: &NshView) {
+    for item in hosted(view) {
+        item.blur();
+    }
     crate::input::set_state(surface, view, nsh_core::tailwind::state::FOCUSED, false);
     surface.event(view.id(), EventKind::Blur, EventPayload::None);
     view.changed();
@@ -465,10 +839,79 @@ fn blur_view(surface: &Surface, view: &NshView) {
 
 /// Clears the focus held in `window`, reporting the blur.
 fn clear(surface: &Surface, window: NodeId) {
+    surface
+        .keyboard
+        .pending_activation
+        .borrow_mut()
+        .remove(&window);
     let view = surface.keyboard.focus.borrow_mut().remove(&window);
     if let Some(view) = view {
         blur_view(surface, &view);
     }
+}
+
+/// The DOM name of a non-character virtual key (or Space), if `vk` is one.
+fn named_key(vk: u16) -> Option<&'static str> {
+    Some(match vk {
+        0x03 => "Cancel",
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0C => "Clear",
+        0x0D => "Enter",
+        0x13 => "Pause",
+        0x14 => "CapsLock",
+        0x1B => "Escape",
+        0x20 => " ",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "ArrowLeft",
+        0x26 => "ArrowUp",
+        0x27 => "ArrowRight",
+        0x28 => "ArrowDown",
+        0x29 => "Select",
+        0x2A => "Print",
+        0x2B => "Execute",
+        0x2C => "PrintScreen",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x2F => "Help",
+        0x5D => "ContextMenu",
+        0x5F => "Sleep",
+        // The keypad's operators and decimal point are named by the
+        // character they type (`+`, `.` or the locale's `,`), as in DOM and
+        // on the other backends; only the separator has no character.
+        0x6C => "Separator",
+        // The Windows, Command/Super key.
+        0x5B | 0x5C => "Meta",
+        // The modifier keys themselves (the left and right ones too).
+        0x10 | 0xA0 | 0xA1 => "Shift",
+        0x11 | 0xA2 | 0xA3 => "Control",
+        0x12 | 0xA4 | 0xA5 => "Alt",
+        0x90 => "NumLock",
+        0x91 => "ScrollLock",
+        0xA6 => "BrowserBack",
+        0xA7 => "BrowserForward",
+        0xA8 => "BrowserRefresh",
+        0xA9 => "BrowserStop",
+        0xAA => "BrowserSearch",
+        0xAB => "BrowserFavorites",
+        0xAC => "BrowserHome",
+        0xAD => "AudioVolumeMute",
+        0xAE => "AudioVolumeDown",
+        0xAF => "AudioVolumeUp",
+        0xB0 => "MediaTrackNext",
+        0xB1 => "MediaTrackPrevious",
+        0xB2 => "MediaStop",
+        0xB3 => "MediaPlayPause",
+        0xB4 => "LaunchMail",
+        0xB5 => "LaunchMediaPlayer",
+        0xB6 => "LaunchApplication1",
+        0xB7 => "LaunchApplication2",
+        0xFA => "MediaPlay",
+        _ => return None,
+    })
 }
 
 /// The key a key message went down or up on, as the layout names it: a
@@ -485,67 +928,7 @@ fn key_name(event: &KeyEvent) -> SharedString {
     {
         return SharedString::new_static(name);
     }
-    let named = match event.vk {
-        0x03 => Some("Cancel"),
-        0x08 => Some("Backspace"),
-        0x09 => Some("Tab"),
-        0x0C => Some("Clear"),
-        0x0D => Some("Enter"),
-        0x13 => Some("Pause"),
-        0x14 => Some("CapsLock"),
-        0x1B => Some("Escape"),
-        0x20 => Some(" "),
-        0x21 => Some("PageUp"),
-        0x22 => Some("PageDown"),
-        0x23 => Some("End"),
-        0x24 => Some("Home"),
-        0x25 => Some("ArrowLeft"),
-        0x26 => Some("ArrowUp"),
-        0x27 => Some("ArrowRight"),
-        0x28 => Some("ArrowDown"),
-        0x29 => Some("Select"),
-        0x2A => Some("Print"),
-        0x2B => Some("Execute"),
-        0x2C => Some("PrintScreen"),
-        0x2D => Some("Insert"),
-        0x2E => Some("Delete"),
-        0x2F => Some("Help"),
-        0x5D => Some("ContextMenu"),
-        0x5F => Some("Sleep"),
-        // The keypad's operators and decimal point are named by the
-        // character they type (`+`, `.` or the locale's `,`), as in DOM and
-        // on the other backends; only the separator has no character.
-        0x6C => Some("Separator"),
-        // The Windows, Command/Super key.
-        0x5B | 0x5C => Some("Meta"),
-        // The modifier keys themselves (the left and right ones too).
-        0x10 | 0xA0 | 0xA1 => Some("Shift"),
-        0x11 | 0xA2 | 0xA3 => Some("Control"),
-        0x12 | 0xA4 | 0xA5 => Some("Alt"),
-        0x90 => Some("NumLock"),
-        0x91 => Some("ScrollLock"),
-        0xA6 => Some("BrowserBack"),
-        0xA7 => Some("BrowserForward"),
-        0xA8 => Some("BrowserRefresh"),
-        0xA9 => Some("BrowserStop"),
-        0xAA => Some("BrowserSearch"),
-        0xAB => Some("BrowserFavorites"),
-        0xAC => Some("BrowserHome"),
-        0xAD => Some("AudioVolumeMute"),
-        0xAE => Some("AudioVolumeDown"),
-        0xAF => Some("AudioVolumeUp"),
-        0xB0 => Some("MediaTrackNext"),
-        0xB1 => Some("MediaTrackPrevious"),
-        0xB2 => Some("MediaStop"),
-        0xB3 => Some("MediaPlayPause"),
-        0xB4 => Some("LaunchMail"),
-        0xB5 => Some("LaunchMediaPlayer"),
-        0xB6 => Some("LaunchApplication1"),
-        0xB7 => Some("LaunchApplication2"),
-        0xFA => Some("MediaPlay"),
-        _ => None,
-    };
-    if let Some(named) = named {
+    if let Some(named) = named_key(event.vk) {
         return SharedString::new_static(named);
     }
     if (0x70..=0x87).contains(&event.vk) {
@@ -565,22 +948,35 @@ fn key_name(event: &KeyEvent) -> SharedString {
 /// then the key without them is used (`a`), with Shift and Caps Lock kept
 /// (a shortcut reports the character it is on). A dead key has none (it
 /// composes with the next key), and neither has a key that types nothing.
+fn logical_char_from_translations(
+    actual: Translation,
+    logical: impl FnOnce() -> Translation,
+    mapped: impl FnOnce() -> Option<char>,
+) -> Option<char> {
+    match actual {
+        Translation::Char(c) => return Some(c),
+        Translation::Dead => return None,
+        Translation::None => {}
+    }
+    match logical() {
+        Translation::Char(c) => Some(c),
+        Translation::Dead => None,
+        Translation::None => mapped().filter(|c| !c.is_control()),
+    }
+}
+
 fn logical_char(event: &KeyEvent) -> Option<char> {
-    if dead_key(event.vk) {
-        return None;
-    }
-    // The source's own translation first: AltGr's `@`, Shift's `?` and
-    // Caps Lock's `A` are the character the key is, even though the
-    // modifiers held are Control and Alt. A Control/Alt combination that
-    // makes a control character (`Ctrl+A`'s 0x01) is not a key name: then
-    // the key without them (`a`), which is what a shortcut is on.
-    if let Some(c) = translated(event, &actual_state()) {
-        return Some(c);
-    }
-    translated(event, &logical_state()).or_else(|| {
-        // A virtual key with no character (an arrow, a function key).
-        mapped_char(event.vk).filter(|c| !c.is_control())
-    })
+    // The source's own translation first: AltGr's `@` (including on a key
+    // whose unshifted base is a dead key), Shift's `°`/`?`, and Caps Lock's `A`
+    // are the character the key is, even though the modifiers held are Control
+    // and Alt. A dead key on the active layer produces no character (`None`),
+    // while a Control/Alt combination that only makes a control character
+    // (`Ctrl+A`'s 0x01) falls back to the base key without Ctrl/Alt (`a`).
+    logical_char_from_translations(
+        translation(event, &actual_state()),
+        || translation(event, &logical_state()),
+        || mapped_char(event.vk),
+    )
 }
 
 /// Whether `event` is a shortcut, which does not show the focus
@@ -588,33 +984,49 @@ fn logical_char(event: &KeyEvent) -> Option<char> {
 /// Windows key is held and the key does not type AltGr's character.
 pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    (m.ctrl || m.alt || m.meta) && !(m.ctrl && m.alt && !m.meta && alt_graph(event))
+    (m.ctrl || m.alt || m.meta) && !alt_graph(event)
 }
 
-/// Whether `event` types its character from the layout's AltGr level, as
-/// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
-/// as Left Control plus Right Alt, so Control and Alt are held, Right Alt
-/// is down, and the key translates to a character with them held. A
-/// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
-fn alt_graph(event: &KeyEvent) -> bool {
+fn is_alt_graph_translation(
+    modifiers: crate::input::Modifiers,
+    rmenu_down: bool,
+    actual: Translation,
+) -> bool {
+    modifiers.ctrl
+        && modifiers.alt
+        && !modifiers.meta
+        && rmenu_down
+        && matches!(actual, Translation::Char(_) | Translation::Dead)
+}
+
+/// Whether `event` types its character (or composes a dead key) from the
+/// layout's AltGr level, as DOM's `getModifierState("AltGraph")` reports:
+/// Windows sends AltGr as Left Control plus Right Alt, without the Windows
+/// key, and the key translates to a character or dead key with those modifiers
+/// held. A Ctrl+Alt shortcut (left Alt, or a key with no AltGr output) is not.
+pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    if !(m.ctrl && m.alt) || dead_key(event.vk) {
+    if !(m.ctrl && m.alt && !m.meta) {
         return false;
     }
     let state = actual_state();
     // VK_RMENU: the high bit is set while the key is down.
-    state[0xA5] & 0x80 != 0 && translated(event, &state).is_some()
+    is_alt_graph_translation(m, state[0xA5] & 0x80 != 0, translation(event, &state))
 }
 
-/// `event`'s key translated with `state` (`ToUnicodeEx`): the first
-/// character, when the source writes one and it is printable. A dead key
-/// is never translated (`dead_key`) and written nothing.
-///
-/// Every translation passes [`NO_STATE_CHANGE`], so a dead key in a layer
-/// the virtual key's base character does not show (an AltGr dead key) is
-/// read without being stored: the layout's pending dead key, ligatures and
-/// Alt+numpad entry are left as `TranslateMessage` left them.
-fn translated(event: &KeyEvent, state: &[u8; 256]) -> Option<char> {
+/// What `ToUnicodeEx` produced for a key without changing the thread's
+/// keyboard state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Translation {
+    None,
+    Char(char),
+    Dead,
+}
+
+/// Translates `event`'s key with `state` (`ToUnicodeEx`), always passing
+/// [`NO_STATE_CHANGE`] so a dead key (including one on an AltGr layer),
+/// ligatures and Alt+numpad entry are left as `TranslateMessage` left them.
+fn translation(event: &KeyEvent, state: &[u8; 256]) -> Translation {
     let mut buffer = [0u16; 4];
     // SAFETY: plain calls; `buffer` is a local out value and `state` a
     // full keyboard-state array.
@@ -628,11 +1040,99 @@ fn translated(event: &KeyEvent, state: &[u8; 256]) -> Option<char> {
             Some(layout()),
         )
     };
-    if written <= 0 {
-        return None;
+    if written < 0 {
+        return Translation::Dead;
+    }
+    if written == 0 {
+        return Translation::None;
     }
     let text = String::from_utf16_lossy(&buffer[..written as usize]);
-    text.chars().next().filter(|c| !c.is_control())
+    match text.chars().next().filter(|c| !c.is_control()) {
+        Some(c) => Translation::Char(c),
+        None => Translation::None,
+    }
+}
+
+/// `event`'s key translated with `state` (`ToUnicodeEx`): the first
+/// character, when the source writes one and it is printable.
+#[cfg(test)]
+fn translated(event: &KeyEvent, state: &[u8; 256]) -> Option<char> {
+    match translation(event, state) {
+        Translation::Char(c) => Some(c),
+        Translation::None | Translation::Dead => None,
+    }
+}
+
+/// Whether `event` types text into an input (`captureKeys="text"`): a key
+/// that types a printable character or a dead key that composes one, with no
+/// Control, Alt or Windows key held — except AltGr (Left Control + Right
+/// Alt), which types characters and dead keys on layouts that use it. Named
+/// keys (Return, Tab, Escape, arrows, function keys), modifier keys and
+/// Space (which activates the focused control) stay where they are.
+fn types_text(event: &KeyEvent) -> bool {
+    let m = event.modifiers;
+    if m.meta
+        || event.vk == crate::keymap::VK_PROCESSKEY
+        || named_key(event.vk).is_some()
+        || (0x70..=0x87).contains(&event.vk)
+    {
+        return false;
+    }
+    if !num_lock() && keypad_navigation(event.vk).is_some() {
+        return false;
+    }
+    let state = if m.ctrl || m.alt {
+        if !(m.ctrl && m.alt) {
+            return false;
+        }
+        let state = actual_state();
+        // Windows sends AltGr as Left Control + Right Alt (`VK_RMENU`); a
+        // Ctrl+Alt shortcut with Left Alt is never text.
+        if state[0xA5] & 0x80 == 0 {
+            return false;
+        }
+        state
+    } else {
+        let mut state = logical_state();
+        if m.shift {
+            state[0x10] |= 0x80;
+        } else {
+            state[0x10] &= !0x80;
+            state[0xA0] &= !0x80;
+            state[0xA1] &= !0x80;
+        }
+        state
+    };
+    match translation(event, &state) {
+        Translation::Char(c) => c != ' ',
+        Translation::Dead => true,
+        Translation::None => false,
+    }
+}
+
+/// Whether a `VK_PACKET` key down (Unicode text injected via `SendInput`)
+/// queued a printable character other than Space in `window`'s message
+/// queue.
+fn packet_types_text(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
+    const VK_PACKET: u16 = 0xE7;
+    let m = event.modifiers;
+    if event.vk != VK_PACKET || !event.translated || event.sys || m.ctrl || m.alt || m.meta {
+        return false;
+    }
+    let Some(hwnd) = crate::keymap::keyboard_window(surface, window) else {
+        return false;
+    };
+    let mut msg = MSG::default();
+    // SAFETY: a look at this thread's queue (no removal), with a local out
+    // value.
+    if !unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE) }.as_bool() {
+        return false;
+    }
+    let unit = msg.wParam.0 as u16;
+    if (0xD800..0xDC00).contains(&unit) {
+        return true;
+    }
+    char::from_u32(u32::from(unit)).is_some_and(|c| !c.is_control() && c != ' ')
 }
 
 /// The keyboard state as the message found it: what the character is with
@@ -686,9 +1186,8 @@ fn logical_state() -> [u8; 256] {
     state
 }
 
-/// Whether `vk` is a dead key (it composes with the next key on the
-/// current layout). `ToUnicodeEx` would then change the layout's pending
-/// dead key, so its callers do not ask it.
+/// Whether `vk` is a dead key on the unshifted layer of the current layout.
+#[cfg(test)]
 fn dead_key(vk: u16) -> bool {
     let value = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_CHAR, Some(layout())) };
     value & 0x8000_0000 != 0
@@ -887,12 +1386,17 @@ fn dom_code(event: &KeyEvent) -> &'static str {
     }
 }
 
-/// The capture rule's keystroke: the same shortcut key [`crate::keymap`]
-/// matches (virtual keys, US letters under non-Latin layouts), or `None`
-/// for a key no shortcut names (a modifier key, an unidentified one) —
-/// only [`nsh_core::KeyCapture::All`] takes those.
-fn capture_keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    crate::keymap::virtual_keystroke(event.vk, event.modifiers.core())
+/// Whether `event` on `view` is captured by a mounted rule. Keys an input
+/// method is translating (`VK_PROCESSKEY`) are never captured, not even by
+/// [`nsh_core::KeyCapture::All`], so `TranslateMessage` and the IME still
+/// receive them while the view hears the event with `is_composing: true`
+/// and `default_prevented: false`.
+fn captures_event(surface: &Surface, view: &NshView, event: &KeyEvent) -> bool {
+    if event.vk == crate::keymap::VK_PROCESSKEY {
+        return false;
+    }
+    let stroke = crate::keymap::keystroke(event);
+    captures(surface, view, stroke.as_ref())
 }
 
 /// The core event of `event`, with the transition's capture decision.
@@ -912,27 +1416,42 @@ fn core_event(event: &KeyEvent, down: bool, default_prevented: bool) -> nsh_core
     key
 }
 
-/// A key down on the focused custom view: reports it and says whether a
-/// capture consumed it (no native default follows).
+/// Whether the focused view (or an enabled keyboard ancestor) captures
+/// `event` (`captureKeys`): a shortcut recorder takes F11 and the dev
+/// host's reload too, so the window's own shortcuts leave it alone.
+pub(crate) fn captured(surface: &Surface, event: &KeyEvent) -> bool {
+    event_target(surface, surface.input_root().id(), event)
+        .is_some_and(|view| captures_event(surface, &view, event))
+}
+
+/// A key down on the focused custom view (or a focused `Input` whose key
+/// passes to its ancestors): reports it and says whether a capture consumed
+/// it (no native default follows).
 pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     let window = surface.input_root().id();
-    let Some(view) = key_target(surface, window) else {
+    let Some(view) = event_target(surface, window, event) else {
         return false;
     };
     if !listens(surface, &view) {
         return false;
     }
-    let stroke = capture_keystroke(event);
-    let captured = captures(surface, &view, stroke.as_ref());
-    let mut key = core_event(event, true, captured);
+    let captured = captures_event(surface, &view, event);
+    // A typing key under a `captureKeys="text"` rule moves into its input
+    // before any default: `TranslateMessage` already queued its `WM_CHAR`
+    // (or updated the thread's dead-key state), which now delivers there.
+    let typed_into = !captured
+        && (types_text(event) || packet_types_text(surface, window, event))
+        && text_target(surface, &view).is_some_and(|input| move_into(surface, window, &input));
+    let mut key = core_event(event, true, captured || typed_into);
     key.is_composing |= crate::text_input::is_composing(&view);
     key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyDown, EventPayload::Key(key));
     // A captured key was never translated into characters
     // (`suppress_translation`), so no text follows it; no queue is
     // touched here, and a character the queue already held stays where it
-    // is.
-    captured
+    // is. For `typed_into`, `TranslateMessage` already queued `WM_CHAR` (or
+    // stored the dead key), which now delivers to the focused input.
+    captured || typed_into
 }
 
 /// The focused custom view of the input window when it takes presses: a
@@ -1051,11 +1570,12 @@ fn opens_context_menu(event: &KeyEvent) -> bool {
     nsh_core::input::opens_context_menu(event.vk == crate::input::VK_APPS, function, held)
 }
 
-/// A key up: the focused custom view hears it (whichever view has the
-/// focus now), with the capture rule that matches the release.
+/// A key up: the focused custom view (or a focused `Input` whose key passes
+/// to its ancestors) hears it (whichever view has the focus now), with the
+/// capture rule that matches the release.
 pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     let window = surface.input_root().id();
-    let Some(view) = key_target(surface, window) else {
+    let Some(view) = event_target(surface, window, event) else {
         return;
     };
     if !listens(surface, &view) {
@@ -1066,8 +1586,7 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     if crate::system::dialog_shown(surface) {
         return;
     }
-    let stroke = capture_keystroke(event);
-    let captured = captures(surface, &view, stroke.as_ref());
+    let captured = captures_event(surface, &view, event);
     let mut key = core_event(event, false, captured);
     key.is_composing |= crate::text_input::is_composing(&view);
     key.timestamp = surface.event_time(event.time);
@@ -1107,7 +1626,12 @@ pub(crate) fn suppress_translation(msg: &mut MSG) -> bool {
         time: None,
     };
     let window = crate::window::app_window_root(msg.hwnd).unwrap_or(nsh_core::ROOT_ID);
-    if !captured_now(&surface, window, &event) {
+    let plugin = focused_plugin(&surface, window);
+    let captured = match plugin {
+        Some(child) => captured_now(&child, nsh_core::ROOT_ID, &event),
+        None => captured_now(&surface, window, &event),
+    };
+    if !captured {
         return false;
     }
     msg.message = if sys {
@@ -1118,18 +1642,23 @@ pub(crate) fn suppress_translation(msg: &mut MSG) -> bool {
     true
 }
 
-/// Whether the key down on window `window`'s focused custom view is
-/// consumed by a mounted capture rule: the decision [`press`] makes when
-/// the message is dispatched.
+/// Whether the key down on window `window`'s focused custom view (or a
+/// focused `Input` whose key passes to its ancestors) is consumed by a
+/// mounted capture rule: the decision [`press`] makes when the message is
+/// dispatched.
 fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
-    let Some(view) = key_target(surface, window) else {
+    // A modal alert dialog over this window owns its keyboard: leave its
+    // key downs to `TranslateMessage` and `system::key`.
+    if crate::system::dialog_shown_in(surface, window) {
+        return false;
+    }
+    let Some(view) = event_target(surface, window, event) else {
         return false;
     };
     if !listens(surface, &view) {
         return false;
     }
-    let stroke = capture_keystroke(event);
-    captures(surface, &view, stroke.as_ref())
+    captures_event(surface, &view, event)
 }
 
 #[cfg(test)]
@@ -1185,6 +1714,178 @@ mod tests {
             }],
         );
         view
+    }
+
+    /// What a hosted item heard of the keyboard focus.
+    #[derive(Default)]
+    struct Heard(std::cell::RefCell<Vec<Option<FocusDirection>>>);
+
+    impl crate::view::Hosted for Heard {
+        fn draw(&self, _: &mut crate::render::DrawCx<'_>, _: (f32, f32)) {}
+
+        fn focus(&self, direction: FocusDirection) -> bool {
+            self.0.borrow_mut().push(Some(direction));
+            true
+        }
+
+        fn blur(&self) {
+            self.0.borrow_mut().push(None);
+        }
+    }
+
+    #[test]
+    fn native_focus_does_not_request_focus_again() {
+        use windows::{
+            Win32::UI::{
+                Accessibility::NotifyWinEvent,
+                WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS,
+                    OBJID_CLIENT, PM_REMOVE, PeekMessageW, WINDOW_EX_STYLE, WS_CHILD,
+                },
+            },
+            core::w,
+        };
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let hosting = focusable(surface, 2);
+        let after = focusable(surface, 3);
+        let heard = std::rc::Rc::new(Heard::default());
+        let item: std::rc::Rc<dyn crate::view::Hosted> = heard.clone();
+        hosting.set_native(&item, rect(0.0, 0.0, 100.0, 40.0));
+        let child = |parent| {
+            // SAFETY: temporary child windows on the test thread.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    40,
+                    20,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let container = child(app.hwnd());
+        let editor = child(container);
+        let watch = FocusWatch::new(surface, &hosting, container).unwrap();
+        // SAFETY: focus and dispatch messages on the test thread's own windows.
+        unsafe {
+            let _ = SetFocus(Some(editor));
+            assert_eq!(GetFocus(), editor);
+            // A renderer can also announce focus on its accessible client.
+            NotifyWinEvent(EVENT_OBJECT_FOCUS, editor, OBJID_CLIENT.0, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut msg = MSG::default();
+            while focused_in(surface, ROOT_ID).is_none() && std::time::Instant::now() < deadline {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(GetFocus(), editor);
+        }
+        assert_eq!(focused_in(surface, ROOT_ID).as_ref(), Some(&hosting));
+        assert!(heard.0.borrow().is_empty());
+        assert!(crate::input::tab_from(surface, None, false));
+        assert_eq!(focused_in(surface, ROOT_ID).as_ref(), Some(&after));
+        assert_eq!(*heard.0.borrow(), [None]);
+        drop(watch);
+        // SAFETY: destroying the test host also destroys its children.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    /// Tab into a focusable view hosting a native component focuses the
+    /// component's first control, Shift + Tab its last, `ref.focus()` its
+    /// own; leaving the view blurs it, and the component hands the focus on
+    /// from its view (`ComponentContext::focus_next`, #5404).
+    #[test]
+    fn tab_moves_into_and_out_of_a_hosted_component() {
+        let surface = surface();
+        let before = focusable(&surface, 2);
+        let hosting = focusable(&surface, 3);
+        let after = focusable(&surface, 4);
+        let heard = std::rc::Rc::new(Heard::default());
+        let item: std::rc::Rc<dyn crate::view::Hosted> = heard.clone();
+        hosting.set_native(&item, rect(0.0, 0.0, 100.0, 40.0));
+        let held = |surface: &std::rc::Rc<Surface>| focused_in(surface, ROOT_ID);
+        assert!(focus_control(&surface, &before));
+        assert!(heard.0.borrow().is_empty());
+        // Tab in.
+        assert!(crate::input::tab_from(&surface, None, false));
+        assert_eq!(held(&surface).as_ref(), Some(&hosting));
+        assert_eq!(*heard.0.borrow(), [Some(FocusDirection::Forward)]);
+        // Its last control hands the focus on.
+        assert!(crate::input::tab_from(&surface, Some(&hosting), false));
+        assert_eq!(held(&surface).as_ref(), Some(&after));
+        // Shift + Tab back in, then out before it.
+        assert!(crate::input::tab_from(&surface, None, true));
+        assert_eq!(held(&surface).as_ref(), Some(&hosting));
+        assert!(crate::input::tab_from(&surface, Some(&hosting), true));
+        assert_eq!(held(&surface).as_ref(), Some(&before));
+        // `ref.focus()`.
+        assert!(focus_control(&surface, &hosting));
+        assert_eq!(
+            *heard.0.borrow(),
+            [
+                Some(FocusDirection::Forward),
+                None,
+                Some(FocusDirection::Backward),
+                None,
+                Some(FocusDirection::Programmatic),
+            ]
+        );
+        blur(&surface, &hosting);
+        assert_eq!(heard.0.borrow().last(), Some(&None));
+    }
+
+    /// A component's view that is not `focusable` is no stop: Tab passes
+    /// it by and its component hears nothing.
+    #[test]
+    fn tab_passes_a_component_that_is_not_focusable() {
+        let surface = surface();
+        let before = focusable(&surface, 2);
+        apply(
+            &surface,
+            &[
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(0.0, 0.0, 100.0, 40.0),
+                },
+            ],
+        );
+        let hosting = surface.view(3).expect("the view");
+        let after = focusable(&surface, 4);
+        let heard = std::rc::Rc::new(Heard::default());
+        let item: std::rc::Rc<dyn crate::view::Hosted> = heard.clone();
+        hosting.set_native(&item, rect(0.0, 0.0, 100.0, 40.0));
+        assert!(focus_control(&surface, &before));
+        assert!(crate::input::tab_from(&surface, None, false));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&after));
+        assert!(heard.0.borrow().is_empty());
+        // Its own control hands the focus on from where it is, not from
+        // the ends.
+        assert!(crate::input::tab_from(&surface, Some(&hosting), true));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&before));
+        assert!(crate::input::tab_from(&surface, Some(&hosting), false));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&after));
+        assert!(heard.0.borrow().is_empty());
     }
 
     fn key(vk: u16) -> KeyEvent {
@@ -1355,7 +2056,7 @@ mod tests {
     fn the_capture_uses_the_keymaps_shortcut_key() {
         let mut event = key(0x41);
         assert_eq!(
-            capture_keystroke(&event),
+            crate::keymap::keystroke(&event),
             Some(Keystroke {
                 modifiers: CoreModifiers::default(),
                 key: Key::Char('a'),
@@ -1363,7 +2064,7 @@ mod tests {
         );
         event.modifiers.ctrl = true;
         assert_eq!(
-            capture_keystroke(&event),
+            crate::keymap::keystroke(&event),
             Some(Keystroke {
                 modifiers: CoreModifiers {
                     ctrl: true,
@@ -1373,7 +2074,52 @@ mod tests {
             })
         );
         // A modifier key has no shortcut.
-        assert!(capture_keystroke(&key(0x10)).is_none());
+        assert!(crate::keymap::keystroke(&key(0x10)).is_none());
+    }
+
+    #[test]
+    fn altgr_text_bypasses_ctrl_alt_bindings_and_captures() {
+        use nsh_core::keymap::{KeyBinding, KeyMatch, Keymap, When};
+
+        let mut event = key(0x30);
+        event.scan = 0x0B;
+        event.modifiers.ctrl = true;
+        event.modifiers.alt = true;
+        let shortcut = stroke("ctrl+alt+0");
+        let capture = nsh_core::KeyCapture::keys([shortcut]);
+        let map = Keymap::new(vec![KeyBinding::new(7, shortcut, When::Always, false)]);
+
+        let previous = actual_state();
+        let set = |state: &[u8; 256]| {
+            // SAFETY: a full keyboard-state array for this thread.
+            unsafe { SetKeyboardState(state) }.unwrap();
+        };
+        let mut state = [0u8; 256];
+        state[0x11] = 0x80; // Control
+        state[0x12] = 0x80; // Alt
+        state[0xA5] = 0x80; // Right Alt
+        set(&state);
+        let right = crate::keymap::keystroke(&event).unwrap();
+        let types_text = matches!(
+            translation(&event, &state),
+            Translation::Char(_) | Translation::Dead
+        );
+        state[0xA5] = 0;
+        state[0xA4] = 0x80; // Left Alt
+        set(&state);
+        let left = crate::keymap::keystroke(&event).unwrap();
+        set(&previous);
+
+        // AltGr+0 types e.g. '}' on a German layout, nothing on a US one.
+        if types_text {
+            assert_eq!(map.find(right, false, false), KeyMatch::None);
+            assert!(!capture.captures_key(Some(&right)));
+        } else {
+            assert_eq!(map.find(right, false, false), KeyMatch::Fire(7));
+            assert!(capture.captures_key(Some(&right)));
+        }
+        assert_eq!(map.find(left, false, false), KeyMatch::Fire(7));
+        assert!(capture.captures_key(Some(&left)));
     }
 
     #[test]
@@ -1796,6 +2542,35 @@ mod tests {
         assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&first));
     }
 
+    /// A `zIndex` that raises a view moves it among its siblings' paint
+    /// order only: Tab and Shift+Tab keep the tree order (#6276).
+    #[test]
+    fn tab_keeps_tree_order_when_a_view_is_raised() {
+        let surface = surface();
+        let start = focusable(&surface, 2);
+        let rail = focusable(&surface, 3);
+        let page = focusable(&surface, 4);
+        // `rail` raised: drawn last.
+        apply(
+            &surface,
+            &[
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::TreeOrder(vec![ROOT_ID, 2, 3, 4]),
+            ],
+        );
+        assert!(focus_control(&surface, &start));
+        crate::input::tab(&surface, &key(0x09));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&rail));
+        crate::input::tab(&surface, &key(0x09));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&page));
+        crate::input::tab_from(&surface, Some(&page), true);
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&rail));
+    }
+
     /// A stop `display: none` holds (laid out at no size) is passed by Tab,
     /// and a focused stop that hides so gives up the focus once the batch
     /// that hid it is applied, as on macOS.
@@ -1881,5 +2656,1517 @@ mod tests {
         // Removed: the focus goes with the view.
         apply(&surface, &[MountItem::Delete { id: 4 }]);
         assert!(focused_in(&surface, ROOT_ID).is_none());
+    }
+
+    /// An `Input` view `id` under `parent` with a non-empty frame and `config`.
+    fn input_under(
+        surface: &std::rc::Rc<Surface>,
+        parent: NodeId,
+        id: NodeId,
+        config: nsh_core::InputConfig,
+    ) -> NshView {
+        apply(
+            surface,
+            &[
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: rect(0.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::Input {
+                    id,
+                    config: Box::new(config),
+                },
+            ],
+        );
+        surface.view(id).expect("the input")
+    }
+
+    /// `captureKeys="text"`: which keys type into an input and which stay on
+    /// the focused view.
+    #[test]
+    fn typing_keys_are_characters_and_dead_keys() {
+        let with = |vk: u16, modifiers: Modifiers| KeyEvent {
+            modifiers,
+            ..key(vk)
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let meta = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+
+        // Letters, Shift+letter, digits, punctuation and numpad operators type.
+        for ev in [
+            key(0x41),
+            with(0x45, shift),
+            key(0x30),
+            key(0x39),
+            key(0xBE),
+            key(0x6A),
+            key(0x6B),
+            key(0x6D),
+            key(0x6F),
+        ] {
+            assert!(types_text(&ev), "expected {ev:?} to type text");
+        }
+
+        // Shortcuts, named keys, Space, modifier keys and IME process keys stay.
+        for ev in [
+            with(0x41, ctrl),
+            with(0x46, alt),
+            with(0x4B, meta),
+            key(0x20),
+            with(0x20, shift),
+            key(0x1B),
+            key(0x0D),
+            key(0x09),
+            key(0x08),
+            key(0x2E),
+            key(0x2D),
+            key(0x25),
+            key(0x26),
+            key(0x27),
+            key(0x28),
+            key(0x24),
+            key(0x23),
+            key(0x21),
+            key(0x22),
+            key(0x5D),
+            key(0x70),
+            key(0x7B),
+            key(0x87),
+            key(0x10),
+            key(0xA0),
+            key(0x11),
+            key(0xA2),
+            key(0x12),
+            key(0xA4),
+            key(0x5B),
+            key(0x14),
+            key(0x90),
+            key(crate::keymap::VK_PROCESSKEY),
+        ] {
+            assert!(!types_text(&ev), "expected {ev:?} not to type text");
+        }
+
+        // Dead keys on the active layout count as typing without mutating
+        // pending dead-key state.
+        if let Some(vk) = (0x20u16..=0xFF).find(|vk| dead_key(*vk)) {
+            let dead = key(vk);
+            assert!(types_text(&dead), "{vk:#x} is a dead key");
+            assert!(
+                types_text(&dead),
+                "{vk:#x} remains a dead key without mutating thread state"
+            );
+            assert!(translated(&dead, &actual_state()).is_none());
+        }
+
+        // Left Ctrl + Left Alt is a shortcut, never text; AltGr (Left Ctrl +
+        // Right Alt) types iff the active layout maps that key on its AltGr
+        // layer to a non-space character or dead key.
+        let saved = actual_state();
+        let mut left_ctrl_alt = saved;
+        left_ctrl_alt[0x11] = 0x80;
+        left_ctrl_alt[0xA2] = 0x80;
+        left_ctrl_alt[0x12] = 0x80;
+        left_ctrl_alt[0xA4] = 0x80;
+        left_ctrl_alt[0xA5] = 0;
+        // SAFETY: full keyboard-state array for this thread.
+        if unsafe { SetKeyboardState(&left_ctrl_alt) }.is_ok() {
+            assert!(!types_text(&with(0x51, ctrl_alt)));
+            let mut alt_gr = left_ctrl_alt;
+            alt_gr[0xA4] = 0;
+            alt_gr[0xA5] = 0x80;
+            // SAFETY: as above.
+            if unsafe { SetKeyboardState(&alt_gr) }.is_ok() {
+                let q = with(0x51, ctrl_alt);
+                let expected = match translation(&q, &actual_state()) {
+                    Translation::Char(c) => c != ' ',
+                    Translation::Dead => true,
+                    Translation::None => false,
+                };
+                assert_eq!(types_text(&q), expected);
+            }
+            // SAFETY: restore the thread's prior keyboard state.
+            let _ = unsafe { SetKeyboardState(&saved) };
+        }
+    }
+
+    /// `captureKeys="text"` over a real Win32 message loop: typing moves focus
+    /// to the first visible, enabled, editable `Input`, reports
+    /// `default_prevented` on the previously focused view, leaves `WM_KEYDOWN`
+    /// translatable so `TranslateMessage` queues `WM_CHAR`, and delivers the
+    /// typed character to the input. Non-typing keys and disabled rule
+    /// ancestors keep focus where it was.
+    #[test]
+    fn capture_keys_text_moves_focus_and_delivers_the_character() {
+        use nsh_core::{InputConfig, KeyCapture, ViewStyle};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                DestroyWindow, DispatchMessageW, PM_REMOVE, PostMessageW, TranslateMessage,
+            },
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let hwnd = crate::window::create(
+            &surface,
+            "NSH captureKeys text test",
+            (400, 400),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let container = under(&surface, ROOT_ID, 2, false);
+        let stop = under(&surface, 2, 3, true);
+        let mut mask = EventMask::default();
+        mask.set(EventKind::Press, true);
+        mask.set(EventKind::KeyDown, true);
+        apply(
+            &surface,
+            &[MountItem::Events {
+                id: 3,
+                events: mask,
+            }],
+        );
+
+        // Skipped inputs before the real target: hidden, disabled, zero-area
+        // (`display: none`), and read-only (`editable: false`).
+        let _hidden = input_under(&surface, 2, 4, InputConfig::default());
+        apply(
+            &surface,
+            &[MountItem::ViewStyle {
+                id: 4,
+                style: Box::new(ViewStyle {
+                    hidden: true,
+                    ..Default::default()
+                }),
+            }],
+        );
+        let disabled_input = input_under(&surface, 2, 5, InputConfig::default());
+        let mut props = disabled_input.state().props.clone();
+        props.accessibility.state.disabled = true;
+        apply(&surface, &[MountItem::ViewProps { id: 5, props }]);
+
+        let _zero_area = input_under(&surface, 2, 6, InputConfig::default());
+        apply(
+            &surface,
+            &[MountItem::Frame {
+                id: 6,
+                frame: rect(0.0, 0.0, 0.0, 0.0),
+            }],
+        );
+
+        let _read_only = input_under(
+            &surface,
+            2,
+            7,
+            InputConfig {
+                editable: false,
+                ..InputConfig::default()
+            },
+        );
+        let input = input_under(&surface, 2, 8, InputConfig::default());
+
+        let mut props = container.state().props.clone();
+        props.key_capture = KeyCapture::Text;
+        apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+
+        let drain = || {
+            let mut msg = MSG::default();
+            // SAFETY: draining messages for this test's own window.
+            unsafe {
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+        let post_key = |vk: u16, scan: usize| {
+            // SAFETY: posting to this test's own window.
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_KEYDOWN,
+                    WPARAM(vk as usize),
+                    LPARAM((1 | (scan << 16)) as isize),
+                )
+                .unwrap();
+            }
+        };
+
+        assert!(focus_control(&surface, &stop));
+        drain();
+
+        // Non-typing keys (Escape, Left, Space, Ctrl+A) stay on `stop`.
+        for (vk, scan) in [(0x1B, 0x01), (0x25, 0x4B), (0x20, 0x39)] {
+            post_key(vk, scan);
+            drain();
+            assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&stop));
+            assert!(crate::text_input::focused_in(&surface, ROOT_ID).is_none());
+        }
+        let mut ctrl_a = key(0x41);
+        ctrl_a.modifiers.ctrl = true;
+        crate::input::key(&surface, ctrl_a);
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&stop));
+        assert!(crate::text_input::focused_in(&surface, ROOT_ID).is_none());
+        assert_eq!(crate::text_input::current_text(&input).as_deref(), Some(""));
+
+        // A typing key stays translatable (`WM_KEYDOWN`), focuses `input`,
+        // reports `default_prevented` on `stop`, and delivers `WM_CHAR`.
+        surface.record_events();
+        let expected_char = translated(&key(0x41), &actual_state()).map(|c| c.to_string());
+        post_key(0x41, 0x1E);
+        let mut msg = MSG::default();
+        let down = loop {
+            // SAFETY: reading from this test's own window queue.
+            assert!(unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() });
+            if msg.message == WM_KEYDOWN || msg.message == crate::window::WM_NSH_KEYDOWN {
+                break msg;
+            }
+            // SAFETY: dispatching unrelated messages.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+        assert_eq!(
+            down.message, WM_KEYDOWN,
+            "captureKeys=\"text\" must not suppress TranslateMessage"
+        );
+        // SAFETY: translating and dispatching the posted key message.
+        unsafe {
+            let _ = TranslateMessage(&down);
+            DispatchMessageW(&down);
+        }
+        assert!(focused_in(&surface, ROOT_ID).is_none());
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&input),
+            "skipped hidden, disabled, zero-area and read-only inputs"
+        );
+        let events = surface.take_events();
+        assert!(
+            events.iter().any(|(id, kind, payload)| {
+                *id == stop.id()
+                    && *kind == EventKind::KeyDown
+                    && matches!(payload, EventPayload::Key(k) if k.default_prevented)
+            }),
+            "previously focused view hears KeyDown with default_prevented: {events:?}"
+        );
+        // Dispatch the queued `WM_CHAR` into the newly focused input.
+        drain();
+        let typed = crate::text_input::current_text(&input).unwrap_or_default();
+        assert!(!typed.is_empty(), "the typed character reached the input");
+        if let Some(expected) = expected_char {
+            assert_eq!(typed, expected);
+        }
+
+        // `VK_PACKET` with a queued printable `WM_CHAR` also moves focus and
+        // delivers its character; Space via `VK_PACKET` does not.
+        assert!(focus_control(&surface, &stop));
+        drain();
+        // SAFETY: posting `WM_CHAR` to simulate `TranslateMessage` for `VK_PACKET`.
+        unsafe {
+            PostMessageW(Some(hwnd), WM_CHAR, WPARAM(' ' as usize), LPARAM(1)).unwrap();
+        }
+        let mut packet = key(0xE7);
+        packet.translated = true;
+        assert!(!press(&surface, &packet));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&stop));
+        drain();
+        // SAFETY: posting `WM_CHAR` for a printable Unicode character.
+        unsafe {
+            PostMessageW(Some(hwnd), WM_CHAR, WPARAM('z' as usize), LPARAM(1)).unwrap();
+        }
+        assert!(press(&surface, &packet));
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&input)
+        );
+        drain();
+        assert!(
+            crate::text_input::current_text(&input).is_some_and(|text| text.ends_with('z')),
+            "VK_PACKET character reached the input"
+        );
+
+        // A disabled rule ancestor does not move focus.
+        let before = crate::text_input::current_text(&input).unwrap_or_default();
+        assert!(focus_control(&surface, &stop));
+        drain();
+        let mut props = container.state().props.clone();
+        props.accessibility.state.disabled = true;
+        apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+        post_key(0x42, 0x30);
+        drain();
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&stop));
+        assert!(crate::text_input::focused_in(&surface, ROOT_ID).is_none());
+        assert_eq!(
+            crate::text_input::current_text(&input).as_deref(),
+            Some(before.as_str())
+        );
+
+        // SAFETY: destroying this test's own window.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    /// `captureKeys="text"` when nothing is focused, across portals
+    /// (`key_parent`), when an explicit capture matches first, and when a
+    /// second input already holds focus.
+    #[test]
+    fn capture_keys_text_respects_root_portals_explicit_capture_and_focused_inputs() {
+        use nsh_core::{InputConfig, KeyCapture};
+
+        let surface = surface();
+        let ancestor = under(&surface, ROOT_ID, 2, false);
+        let first = input_under(&surface, 2, 3, InputConfig::default());
+        let second = input_under(&surface, 2, 4, InputConfig::default());
+
+        let mut props = ancestor.state().props.clone();
+        props.key_capture = KeyCapture::Text;
+        apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+
+        // Nothing focused in the window (`key_content` points at `ancestor`):
+        // typing moves straight into `first`.
+        let mut root_props = surface.root.state().props.clone();
+        root_props.key_content = Some(2);
+        apply(
+            &surface,
+            &[MountItem::ViewProps {
+                id: ROOT_ID,
+                props: root_props,
+            }],
+        );
+        assert!(focused_in(&surface, ROOT_ID).is_none());
+        assert!(crate::text_input::focused_in(&surface, ROOT_ID).is_none());
+        assert!(press(&surface, &key(0x41)));
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&first)
+        );
+
+        // When a second input is already focused, typing stays there instead
+        // of jumping back to the first input.
+        crate::text_input::focus(&second);
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&second)
+        );
+        assert!(!press(&surface, &key(0x41)));
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&second)
+        );
+
+        // A portaled view (`key_parent` -> `ancestor`) moves focus to `first`;
+        // an unrelated sibling portal does not.
+        let portal = under(&surface, ROOT_ID, 5, false);
+        let mut props = portal.state().props.clone();
+        props.key_parent = Some(2);
+        apply(&surface, &[MountItem::ViewProps { id: 5, props }]);
+        let portal_stop = under(&surface, 5, 6, true);
+        assert!(focus_control(&surface, &portal_stop));
+        assert!(press(&surface, &key(0x41)));
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&first)
+        );
+        let sibling_portal = under(&surface, ROOT_ID, 7, false);
+        let sibling_stop = under(&surface, 7, 8, true);
+        assert!(sibling_portal.parent_view().is_some());
+        assert!(focus_control(&surface, &sibling_stop));
+        assert!(!press(&surface, &key(0x41)));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&sibling_stop));
+        assert!(crate::text_input::focused_in(&surface, ROOT_ID).is_none());
+
+        // An explicit `captureKeys` on a descendant wins over `KeyCapture::Text`.
+        let mut props = portal_stop.state().props.clone();
+        props.key_capture = KeyCapture::keys([stroke("a")]);
+        apply(&surface, &[MountItem::ViewProps { id: 6, props }]);
+        assert!(focus_control(&surface, &portal_stop));
+        assert!(press(&surface, &key(0x41)));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&portal_stop));
+        assert!(crate::text_input::focused_in(&surface, ROOT_ID).is_none());
+    }
+
+    fn alert_dialog(id: u32) -> nsh_core::AlertDialogRequest {
+        nsh_core::AlertDialogRequest {
+            id,
+            title: Some("Confirm?".into()),
+            message: None,
+            buttons: vec![
+                nsh_core::DialogButton {
+                    text: "Cancel".into(),
+                    style: nsh_core::DialogButtonStyle::Cancel,
+                },
+                nsh_core::DialogButton {
+                    text: "OK".into(),
+                    style: nsh_core::DialogButtonStyle::Default,
+                },
+            ],
+            cancelable: true,
+            sheet: false,
+            input: None,
+        }
+    }
+
+    /// Windows' close shortcut (`Alt+F4`) is never captured, not even under
+    /// `KeyCapture::All` or an explicit `KeyCapture::keys` rule: the focused
+    /// view still receives `KeyDown`/`KeyUp` with `default_prevented: false`.
+    /// `Ctrl+Q`, `F11`, non-close `F4` variants, and modifier keys remain
+    /// capturable for terminal and editor views.
+    #[test]
+    fn alt_f4_is_never_captured_while_ctrl_q_and_f11_stay_capturable() {
+        let surface = surface();
+        let view = focusable(&surface, 2);
+        let mut mask = EventMask::default();
+        mask.set(EventKind::KeyDown, true);
+        mask.set(EventKind::KeyUp, true);
+        apply(
+            &surface,
+            &[MountItem::Events {
+                id: 2,
+                events: mask,
+            }],
+        );
+        let set_capture = |capture: nsh_core::KeyCapture| {
+            let mut props = view.state().props.clone();
+            props.key_capture = capture;
+            apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+        };
+        set_capture(nsh_core::KeyCapture::All);
+        assert!(focus_control(&surface, &view));
+
+        let with = |vk: u16, modifiers: Modifiers, sys: bool| KeyEvent {
+            modifiers,
+            sys,
+            ..key(vk)
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        let alt_f4_stroke = stroke("alt+f4");
+        let alt_f4_down = with(0x73, alt, true);
+        assert!(
+            !captures(&surface, &view, Some(&alt_f4_stroke)),
+            "alt+f4 must not be captured under KeyCapture::All"
+        );
+        assert!(
+            !captured_now(&surface, ROOT_ID, &alt_f4_down),
+            "alt+f4 must not suppress translation"
+        );
+        surface.record_events();
+        assert!(
+            !press(&surface, &alt_f4_down),
+            "alt+f4 must not be consumed by press()"
+        );
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1, "alt+f4 still delivers KeyDown");
+        match &events[0] {
+            (id, EventKind::KeyDown, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert!(
+                    !reported.default_prevented,
+                    "alt+f4 KeyDown must report default_prevented = false"
+                );
+            }
+            other => panic!("unexpected event for alt+f4: {other:?}"),
+        }
+
+        let alt_f4_up = KeyEvent {
+            down: false,
+            ..alt_f4_down
+        };
+        surface.record_events();
+        release(&surface, &alt_f4_up);
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1, "alt+f4 still delivers KeyUp");
+        match &events[0] {
+            (id, EventKind::KeyUp, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert!(
+                    !reported.default_prevented,
+                    "alt+f4 KeyUp must report default_prevented = false"
+                );
+            }
+            other => panic!("unexpected release event for alt+f4: {other:?}"),
+        }
+
+        // An explicit `KeyCapture::keys` rule naming `alt+f4` cannot take it either.
+        set_capture(nsh_core::KeyCapture::keys([alt_f4_stroke]));
+        assert!(
+            !captures(&surface, &view, Some(&alt_f4_stroke)),
+            "alt+f4 must not be captured by explicit KeyCapture::keys"
+        );
+        assert!(!captured_now(&surface, ROOT_ID, &alt_f4_down));
+        assert!(!press(&surface, &alt_f4_down));
+
+        // `Ctrl+Q`, `F11`, non-close `F4` variants, and modifier keys stay
+        // captured under `KeyCapture::All`.
+        set_capture(nsh_core::KeyCapture::All);
+        let ctrl_alt = Modifiers { ctrl: true, ..alt };
+        let shift_alt = Modifiers { shift: true, ..alt };
+        let meta_alt = Modifiers { meta: true, ..alt };
+        for (name, event) in [
+            ("ctrl+q", with(0x51, ctrl, false)),
+            ("f11", with(0x7A, Modifiers::default(), false)),
+            ("f4", with(0x73, Modifiers::default(), false)),
+            ("ctrl+alt+f4", with(0x73, ctrl_alt, true)),
+            ("shift+alt+f4", with(0x73, shift_alt, true)),
+            ("meta+alt+f4", with(0x73, meta_alt, true)),
+            ("ctrl+s", with(0x53, ctrl, false)),
+            ("shift modifier", with(0x10, shift, false)),
+        ] {
+            assert!(
+                captured_now(&surface, ROOT_ID, &event),
+                "{name} should remain captured under KeyCapture::All"
+            );
+            assert!(
+                press(&surface, &event),
+                "{name} should remain consumed by press()"
+            );
+        }
+    }
+
+    /// An IME-processed key (`VK_PROCESSKEY`) is never captured, not even under
+    /// `KeyCapture::All`: `TranslateMessage` must still see it, and `KeyDown` /
+    /// `KeyUp` report `is_composing: true` and `default_prevented: false`.
+    #[test]
+    fn ime_processkey_is_never_captured() {
+        let surface = surface();
+        let view = focusable(&surface, 2);
+        let mut mask = EventMask::default();
+        mask.set(EventKind::KeyDown, true);
+        mask.set(EventKind::KeyUp, true);
+        apply(
+            &surface,
+            &[MountItem::Events {
+                id: 2,
+                events: mask,
+            }],
+        );
+        let mut props = view.state().props.clone();
+        props.key_capture = nsh_core::KeyCapture::All;
+        apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+        assert!(focus_control(&surface, &view));
+
+        let ime_down = key(crate::keymap::VK_PROCESSKEY);
+        assert!(crate::keymap::keystroke(&ime_down).is_none());
+        assert!(!captures_event(&surface, &view, &ime_down));
+        assert!(!captured_now(&surface, ROOT_ID, &ime_down));
+        // Contrast with a non-IME unmapped key (modifier): still captured by `All`.
+        assert!(captures_event(&surface, &view, &key(0x10)));
+
+        surface.record_events();
+        assert!(!press(&surface, &ime_down));
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            (id, EventKind::KeyDown, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert_eq!(reported.key.as_str(), "Unidentified");
+                assert!(reported.is_composing);
+                assert!(!reported.default_prevented);
+            }
+            other => panic!("unexpected IME KeyDown event: {other:?}"),
+        }
+
+        let ime_up = KeyEvent {
+            down: false,
+            ..ime_down
+        };
+        surface.record_events();
+        release(&surface, &ime_up);
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            (id, EventKind::KeyUp, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert!(reported.is_composing);
+                assert!(!reported.default_prevented);
+            }
+            other => panic!("unexpected IME KeyUp event: {other:?}"),
+        }
+    }
+
+    /// A modal alert dialog shown in one window stops `suppress_translation` /
+    /// `captured_now` only in that window, leaving capture active in other
+    /// windows and resuming once the dialog closes.
+    #[test]
+    fn modal_alert_stops_capture_in_its_window_only() {
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                DestroyWindow, DispatchMessageW, PM_REMOVE, PeekMessageW, PostMessageW,
+                TranslateMessage,
+            },
+        };
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+
+        let hwnd_a = crate::app_window::tests::open_test_window(&surface, 7, None);
+        let hwnd_b = crate::app_window::tests::open_test_window(&surface, 8, None);
+        let view_a = under(&surface, 7, 20, true);
+        let view_b = under(&surface, 8, 21, true);
+        for (id, view) in [(20, &view_a), (21, &view_b)] {
+            let mut props = view.state().props.clone();
+            props.key_capture = nsh_core::KeyCapture::All;
+            apply(&surface, &[MountItem::ViewProps { id, props }]);
+            assert!(focus_control(&surface, view));
+        }
+
+        let drain = |hwnd: HWND| {
+            let mut msg = MSG::default();
+            // SAFETY: draining queued messages on this thread's own test window.
+            unsafe {
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+        let post_and_peek = |hwnd: HWND| -> MSG {
+            drain(hwnd);
+            // SAFETY: posting and peeking a key down on this thread's own test window.
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_KEYDOWN,
+                    WPARAM(0x41),
+                    LPARAM(1 | (0x1E << 16)),
+                )
+                .unwrap();
+            }
+            let mut msg = MSG::default();
+            // SAFETY: removing the posted message; the WH_GETMESSAGE hook runs on it.
+            assert!(unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() });
+            msg
+        };
+
+        assert!(captured_now(&surface, 7, &key(0x41)));
+        assert!(captured_now(&surface, 8, &key(0x41)));
+
+        crate::system::show_dialog(&surface, 7, &alert_dialog(1));
+        assert!(
+            !captured_now(&surface, 7, &key(0x41)),
+            "alert dialog stops capture in its own window"
+        );
+        assert!(
+            captured_now(&surface, 8, &key(0x41)),
+            "alert dialog in window 7 does not affect window 8"
+        );
+        assert_eq!(
+            post_and_peek(hwnd_a).message,
+            WM_KEYDOWN,
+            "WM_KEYDOWN in the alerted window must not be rewritten"
+        );
+        assert_eq!(
+            post_and_peek(hwnd_b).message,
+            crate::window::WM_NSH_KEYDOWN,
+            "WM_KEYDOWN in the other window is still captured"
+        );
+
+        crate::system::clear(&surface);
+        assert!(
+            captured_now(&surface, 7, &key(0x41)),
+            "capture resumes after the alert dialog closes"
+        );
+        assert_eq!(post_and_peek(hwnd_a).message, crate::window::WM_NSH_KEYDOWN);
+
+        crate::app_window::close_all(&surface);
+        // SAFETY: destroying this test's own host window.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    /// End-to-end Win32 message-loop test (via the real `WH_GETMESSAGE` hook,
+    /// `TranslateMessage`, and `DispatchMessageW`): under `KeyCapture::All`,
+    /// `VK_PROCESSKEY`, keys while a modal alert dialog is open, and `Alt+F4`
+    /// are not rewritten to `WM_NSH_*`, `F11` stays captured, and `Alt+F4`
+    /// still falls through to `DefWindowProcW` to close the window.
+    #[test]
+    fn suppress_translation_leaves_ime_alert_and_alt_f4_unmodified() {
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                DestroyWindow, DispatchMessageW, IsWindow, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+                PostMessageW, TranslateMessage, WM_CHAR,
+            },
+        };
+
+        struct RestoreKeyboardState([u8; 256]);
+        impl Drop for RestoreKeyboardState {
+            fn drop(&mut self) {
+                // SAFETY: restoring the thread keyboard state captured before the test.
+                let _ = unsafe { SetKeyboardState(&self.0) };
+            }
+        }
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let hwnd = app.hwnd();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 150.0);
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+
+        let view = focusable(&surface, 2);
+        let mut mask = EventMask::default();
+        mask.set(EventKind::KeyDown, true);
+        apply(
+            &surface,
+            &[MountItem::Events {
+                id: 2,
+                events: mask,
+            }],
+        );
+        let mut props = view.state().props.clone();
+        props.key_capture = nsh_core::KeyCapture::All;
+        apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+        assert!(focus_control(&surface, &view));
+
+        let next_message = |hwnd: HWND| -> Option<MSG> {
+            let mut msg = MSG::default();
+            // SAFETY: removing the next queued message on this thread's own test window.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }
+                .as_bool()
+                .then_some(msg)
+        };
+        let char_queued = |hwnd: HWND| -> bool {
+            let mut msg = MSG::default();
+            // SAFETY: inspecting this thread's queue without removing messages.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() }
+        };
+        let translate_and_dispatch = |msg: &MSG| -> bool {
+            // SAFETY: translating and dispatching a message for this thread's own test window.
+            let translated = unsafe { TranslateMessage(msg).as_bool() };
+            // SAFETY: dispatching the message to this thread's own test window.
+            unsafe { DispatchMessageW(msg) };
+            translated
+        };
+        let drain_messages = |hwnd: HWND| {
+            while let Some(msg) = next_message(hwnd) {
+                let _ = translate_and_dispatch(&msg);
+            }
+        };
+        let post = |hwnd: HWND, message: u32, vk: u16, scan: usize, flags: usize| {
+            // SAFETY: posting a synthetic key message to this thread's own test window.
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    message,
+                    WPARAM(vk as usize),
+                    LPARAM((1 | (scan << 16) | flags) as isize),
+                )
+                .unwrap();
+            }
+        };
+
+        // 0. Baseline: a normal key under `KeyCapture::All` is rewritten to `WM_NSH_KEYDOWN`.
+        drain_messages(hwnd);
+        post(hwnd, WM_KEYDOWN, 0x41, 0x1E, 0);
+        let down = next_message(hwnd).expect("normal key down");
+        assert_eq!(down.message, crate::window::WM_NSH_KEYDOWN);
+        assert!(!translate_and_dispatch(&down));
+        assert!(!char_queued(hwnd));
+
+        // 1. IME `VK_PROCESSKEY` must stay `WM_KEYDOWN` so `TranslateMessage` sees it.
+        drain_messages(hwnd);
+        post(hwnd, WM_KEYDOWN, crate::keymap::VK_PROCESSKEY, 0x1E, 0);
+        let down = next_message(hwnd).expect("IME processkey");
+        assert_eq!(
+            down.message, WM_KEYDOWN,
+            "VK_PROCESSKEY must not be rewritten to WM_NSH_KEYDOWN"
+        );
+        surface.record_events();
+        let _ = translate_and_dispatch(&down);
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            (id, EventKind::KeyDown, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert!(reported.is_composing);
+                assert!(!reported.default_prevented);
+            }
+            other => panic!("unexpected IME event: {other:?}"),
+        }
+
+        // 2. While a modal alert dialog is open, keys stay `WM_KEYDOWN` and translate normally.
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_dialog(1));
+        drain_messages(hwnd);
+        post(hwnd, WM_KEYDOWN, 0x41, 0x1E, 0);
+        let down = next_message(hwnd).expect("key while alert open");
+        assert_eq!(
+            down.message, WM_KEYDOWN,
+            "WM_KEYDOWN must not be rewritten while a modal alert dialog is open"
+        );
+        assert!(translate_and_dispatch(&down));
+        assert!(char_queued(hwnd));
+        drain_messages(hwnd);
+        crate::system::clear(&surface);
+
+        // 3. `F11` remains capturable under `KeyCapture::All`.
+        drain_messages(hwnd);
+        post(hwnd, WM_KEYDOWN, 0x7A, 0x57, 0);
+        let down = next_message(hwnd).expect("F11 key down");
+        assert_eq!(
+            down.message,
+            crate::window::WM_NSH_KEYDOWN,
+            "F11 must remain capturable under KeyCapture::All"
+        );
+        let _ = translate_and_dispatch(&down);
+
+        // 4. `Alt+F4` is not rewritten to `WM_NSH_SYSKEYDOWN`, reports
+        // `KeyDown` with `default_prevented: false`, and falls through to
+        // `DefWindowProcW` to close the window.
+        let mut saved = [0u8; 256];
+        // SAFETY: reading this thread's current keyboard state.
+        let saved_ok = unsafe { GetKeyboardState(&mut saved) }.is_ok();
+        let mut alt_down = [0u8; 256];
+        alt_down[0x12] = 0x80; // VK_MENU
+        // SAFETY: setting Alt held in this thread's keyboard state.
+        if saved_ok && unsafe { SetKeyboardState(&alt_down) }.is_ok() {
+            let _restore = RestoreKeyboardState(saved);
+            drain_messages(hwnd);
+            // Bit 29 (`KF_ALTDOWN`) matches Windows' `WM_SYSKEYDOWN` for Alt+F4.
+            post(hwnd, WM_SYSKEYDOWN, 0x73, 0x3E, 1 << 29);
+            let down = next_message(hwnd).expect("Alt+F4 syskeydown");
+            assert_eq!(
+                down.message, WM_SYSKEYDOWN,
+                "Alt+F4 must not be rewritten to WM_NSH_SYSKEYDOWN"
+            );
+            surface.record_events();
+            let _ = translate_and_dispatch(&down);
+            let events = surface.take_events();
+            assert!(
+                events.iter().any(|(id, kind, payload)| {
+                    *id == view.id()
+                        && *kind == EventKind::KeyDown
+                        && matches!(
+                            payload,
+                            EventPayload::Key(k)
+                                if k.key.as_str() == "F4"
+                                    && k.modifiers.alt
+                                    && !k.default_prevented
+                        )
+                }),
+                "Alt+F4 must still deliver KeyDown with default_prevented = false: {events:?}"
+            );
+            // Drain any queued `WM_SYSCOMMAND` / `WM_CLOSE` produced by `DefWindowProcW`.
+            // SAFETY: querying whether this thread's own test window is still alive.
+            while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                let Some(msg) = next_message(hwnd) else {
+                    break;
+                };
+                let _ = translate_and_dispatch(&msg);
+            }
+            // SAFETY: querying whether `DefWindowProcW` closed this test's window.
+            assert!(
+                !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+                "Alt+F4 must fall through to DefWindowProcW and close the window"
+            );
+        }
+
+        // SAFETY: destroying the test window if it was not already closed above.
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            // SAFETY: destroying this test's own window.
+            unsafe { DestroyWindow(hwnd).unwrap() };
+        }
+    }
+
+    fn key_events(surface: &Surface) -> Vec<(NodeId, EventKind, nsh_core::KeyEvent)> {
+        surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(id, kind, payload)| match payload {
+                EventPayload::Key(key) if matches!(kind, EventKind::KeyDown | EventKind::KeyUp) => {
+                    Some((id, kind, key))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn key_up(mut event: KeyEvent) -> KeyEvent {
+        event.down = false;
+        event
+    }
+
+    fn listen_raw(surface: &std::rc::Rc<Surface>, id: NodeId) {
+        let mut mask = EventMask::default();
+        mask.set(EventKind::KeyDown, true);
+        mask.set(EventKind::KeyUp, true);
+        apply(surface, &[MountItem::Events { id, events: mask }]);
+    }
+
+    fn set_capture(surface: &std::rc::Rc<Surface>, view: &NshView, capture: nsh_core::KeyCapture) {
+        let mut props: ViewProps = (*view.state().props).clone();
+        props.key_capture = capture;
+        apply(
+            surface,
+            &[MountItem::ViewProps {
+                id: view.id(),
+                props: Box::new(props),
+            }],
+        );
+    }
+
+    /// A single-line `Input` passes Tab, Shift+Tab and function keys to its
+    /// keyboard ancestors' listeners and `captureKeys` rules while keeping
+    /// editing keys, typing and Ctrl+Tab for itself.
+    #[test]
+    fn focused_single_line_input_passes_captured_tab_and_function_keys() {
+        let surface = surface();
+        let ancestor = under(&surface, ROOT_ID, 2, false);
+        listen_raw(&surface, 2);
+        set_capture(
+            &surface,
+            &ancestor,
+            nsh_core::KeyCapture::keys([stroke("tab"), stroke("shift+tab"), stroke("f6")]),
+        );
+        let field = input_under(
+            &surface,
+            2,
+            4,
+            nsh_core::InputConfig {
+                multiline: false,
+                ..Default::default()
+            },
+        );
+        let _after = focusable(&surface, 6);
+        assert!(!crate::text_input::multiline(&field));
+        crate::text_input::focus(&field);
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&field)
+        );
+        surface.record_events();
+
+        // Tab is captured: reported on down and up, and focus stays in the field.
+        let tab = key(0x09);
+        assert!(captured_now(&surface, ROOT_ID, &tab));
+        assert!(crate::input::key(&surface, tab));
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&field),
+            "captured Tab must not move focus away from the input"
+        );
+        crate::input::key(&surface, key_up(tab));
+        let events = key_events(&surface);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, 4);
+        assert_eq!(events[0].1, EventKind::KeyDown);
+        assert_eq!(events[0].2.key.as_str(), "Tab");
+        assert!(events[0].2.default_prevented);
+        assert!(!events[0].2.is_composing);
+        assert_eq!(events[1].0, 4);
+        assert_eq!(events[1].1, EventKind::KeyUp);
+        assert_eq!(events[1].2.key.as_str(), "Tab");
+        assert!(events[1].2.default_prevented);
+
+        // Shift+Tab is captured too and keeps focus in the field.
+        let shift_tab = KeyEvent {
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..tab
+        };
+        assert!(captured_now(&surface, ROOT_ID, &shift_tab));
+        assert!(crate::input::key(&surface, shift_tab));
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&field)
+        );
+        crate::input::key(&surface, key_up(shift_tab));
+        let events = key_events(&surface);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1, EventKind::KeyDown);
+        assert!(events[0].2.modifiers.shift && events[0].2.default_prevented);
+        assert_eq!(events[1].1, EventKind::KeyUp);
+        assert!(events[1].2.modifiers.shift && events[1].2.default_prevented);
+
+        // F6 is captured and reported on down and up.
+        let f6 = key(0x75);
+        assert!(captured_now(&surface, ROOT_ID, &f6));
+        assert!(crate::input::key(&surface, f6));
+        crate::input::key(&surface, key_up(f6));
+        let events = key_events(&surface);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, 4);
+        assert_eq!(events[0].1, EventKind::KeyDown);
+        assert_eq!(events[0].2.key.as_str(), "F6");
+        assert!(events[0].2.default_prevented);
+        assert_eq!(events[1].0, 4);
+        assert_eq!(events[1].1, EventKind::KeyUp);
+        assert_eq!(events[1].2.key.as_str(), "F6");
+        assert!(events[1].2.default_prevented);
+
+        // Even under `KeyCapture::All`, typing, Return, Escape, Backspace,
+        // arrows and Ctrl+Tab stay the field's and emit no raw key events.
+        set_capture(&surface, &ancestor, nsh_core::KeyCapture::All);
+        let ctrl_tab = KeyEvent {
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            ..tab
+        };
+        for blocked in [
+            key(0x41),
+            key(0x0D),
+            key(0x1B),
+            key(0x08),
+            key(0x25),
+            ctrl_tab,
+        ] {
+            assert!(
+                !captured_now(&surface, ROOT_ID, &blocked),
+                "vk {:#x}",
+                blocked.vk
+            );
+            assert!(!press(&surface, &blocked), "vk {:#x}", blocked.vk);
+            release(&surface, &key_up(blocked));
+        }
+        assert!(key_events(&surface).is_empty());
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&field)
+        );
+        crate::text_input::destroyed(&surface);
+    }
+
+    /// Through the real message loop and `WH_GETMESSAGE` hook, a captured Tab
+    /// on a focused single-line `Input` is rewritten to `WM_NSH_KEYDOWN` so
+    /// `TranslateMessage` queues no `WM_CHAR`, while ordinary typing is still
+    /// translated even under `KeyCapture::All`.
+    #[test]
+    fn focused_single_line_input_suppresses_translation_only_for_captured_passing_keys() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                DestroyWindow, DispatchMessageW, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+                PostMessageW, TranslateMessage, WM_CHAR, WM_KEYUP,
+            },
+        };
+
+        let surface = surface();
+        let hwnd = crate::window::create(
+            &surface,
+            "NSH input key capture test",
+            (200, 150),
+            None,
+            false,
+        )
+        .unwrap();
+        let ancestor = under(&surface, ROOT_ID, 2, false);
+        listen_raw(&surface, 2);
+        set_capture(
+            &surface,
+            &ancestor,
+            nsh_core::KeyCapture::keys([stroke("tab"), stroke("f6")]),
+        );
+        let field = input_under(
+            &surface,
+            2,
+            4,
+            nsh_core::InputConfig {
+                multiline: false,
+                ..Default::default()
+            },
+        );
+        let _after = focusable(&surface, 6);
+        crate::text_input::focus(&field);
+
+        let next_message = || {
+            let mut msg = MSG::default();
+            // SAFETY: a removal from this thread's queue for our test window.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }
+                .as_bool()
+                .then_some(msg)
+        };
+        let char_queued = || {
+            let mut msg = MSG::default();
+            // SAFETY: a non-removing peek on our test window's queue.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() }
+        };
+        while let Some(msg) = next_message() {
+            // SAFETY: dispatching messages for our test window.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        surface.record_events();
+
+        // Tab down + up: hook rewrites Tab down to `WM_NSH_KEYDOWN` and no
+        // `WM_CHAR` is queued; focus stays in the input.
+        // SAFETY: posting key messages to our test window.
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_KEYDOWN,
+                WPARAM(0x09),
+                LPARAM(1 | (0x0F << 16)),
+            )
+            .unwrap();
+            PostMessageW(
+                Some(hwnd),
+                WM_KEYUP,
+                WPARAM(0x09),
+                LPARAM((1u32 | (0x0F << 16) | (1 << 30) | (1 << 31)) as isize),
+            )
+            .unwrap();
+        }
+        let down = next_message().expect("Tab key down");
+        assert_eq!(
+            down.message,
+            crate::window::WM_NSH_KEYDOWN,
+            "captured Tab on a single-line input must skip TranslateMessage"
+        );
+        // SAFETY: translating and dispatching our test message.
+        let translated = unsafe {
+            let t = TranslateMessage(&down).as_bool();
+            DispatchMessageW(&down);
+            t
+        };
+        assert!(!translated);
+        assert!(!char_queued(), "captured Tab must not queue a WM_CHAR");
+        let up = next_message().expect("Tab key up");
+        // SAFETY: translating and dispatching our test message.
+        unsafe {
+            let _ = TranslateMessage(&up);
+            DispatchMessageW(&up);
+        }
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&field)
+        );
+        let events = key_events(&surface);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1, EventKind::KeyDown);
+        assert_eq!(events[0].2.key.as_str(), "Tab");
+        assert!(events[0].2.default_prevented);
+        assert_eq!(events[1].1, EventKind::KeyUp);
+        assert_eq!(events[1].2.key.as_str(), "Tab");
+        assert!(events[1].2.default_prevented);
+
+        // Even under `KeyCapture::All`, typing 'a' is NOT rewritten and still
+        // translates to `WM_CHAR` with no raw `KeyDown`.
+        set_capture(&surface, &ancestor, nsh_core::KeyCapture::All);
+        // SAFETY: posting a key down to our test window.
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_KEYDOWN,
+                WPARAM(0x41),
+                LPARAM(1 | (0x1E << 16)),
+            )
+            .unwrap();
+        }
+        let down = next_message().expect("letter key down");
+        assert_eq!(
+            down.message, WM_KEYDOWN,
+            "non-passing keys in a focused input must stay WM_KEYDOWN"
+        );
+        // SAFETY: translating and dispatching our test message.
+        let translated = unsafe {
+            let t = TranslateMessage(&down).as_bool();
+            DispatchMessageW(&down);
+            t
+        };
+        assert!(translated, "letter key must still translate into WM_CHAR");
+        assert!(char_queued());
+        assert!(key_events(&surface).is_empty());
+        while let Some(msg) = next_message() {
+            // SAFETY: draining queued test messages.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        // SAFETY: destroying the test window.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    /// Listening to `onKeyDown` on an ancestor without capturing reports Tab
+    /// from a single-line `Input` with `default_prevented: false` and still
+    /// lets Tab move focus to the next stop.
+    #[test]
+    fn focused_single_line_input_listened_tab_still_traverses_focus() {
+        let surface = surface();
+        let _ancestor = under(&surface, ROOT_ID, 2, false);
+        listen_raw(&surface, 2);
+        let field = input_under(
+            &surface,
+            2,
+            4,
+            nsh_core::InputConfig {
+                multiline: false,
+                ..Default::default()
+            },
+        );
+        let after = focusable(&surface, 6);
+        crate::text_input::focus(&field);
+        surface.record_events();
+
+        let tab = key(0x09);
+        assert!(!captured_now(&surface, ROOT_ID, &tab));
+        assert!(crate::input::key(&surface, tab));
+        let events = key_events(&surface);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 4);
+        assert_eq!(events[0].1, EventKind::KeyDown);
+        assert_eq!(events[0].2.key.as_str(), "Tab");
+        assert!(!events[0].2.default_prevented);
+        assert!(
+            crate::text_input::focused_in(&surface, ROOT_ID).is_none(),
+            "uncaptured Tab must leave the input"
+        );
+        assert_eq!(
+            focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&after),
+            "uncaptured Tab must traverse to the next focus stop"
+        );
+        crate::text_input::destroyed(&surface);
+    }
+
+    /// A multiline `Input` keeps Tab and Shift+Tab out of keyboard ancestors,
+    /// while function keys still pass and can be captured.
+    #[test]
+    fn focused_multiline_input_keeps_tab_and_passes_function_keys() {
+        let surface = surface();
+        let ancestor = under(&surface, ROOT_ID, 2, false);
+        listen_raw(&surface, 2);
+        set_capture(
+            &surface,
+            &ancestor,
+            nsh_core::KeyCapture::keys([
+                stroke("tab"),
+                stroke("shift+tab"),
+                stroke("f6"),
+                stroke("shift+f6"),
+            ]),
+        );
+        let field = input_under(
+            &surface,
+            2,
+            4,
+            nsh_core::InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+        );
+        assert!(crate::text_input::multiline(&field));
+        crate::text_input::focus(&field);
+        surface.record_events();
+
+        let tab = key(0x09);
+        let shift_tab = KeyEvent {
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..tab
+        };
+        for kept in [tab, shift_tab] {
+            assert!(!captured_now(&surface, ROOT_ID, &kept));
+            assert!(!press(&surface, &kept));
+            release(&surface, &key_up(kept));
+        }
+        assert!(key_events(&surface).is_empty());
+
+        let f6 = key(0x75);
+        let shift_f6 = KeyEvent {
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..f6
+        };
+        for passed in [f6, shift_f6] {
+            assert!(captured_now(&surface, ROOT_ID, &passed));
+            assert!(crate::input::key(&surface, passed));
+            crate::input::key(&surface, key_up(passed));
+        }
+        let events = key_events(&surface);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].1, EventKind::KeyDown);
+        assert_eq!(events[0].2.key.as_str(), "F6");
+        assert!(events[0].2.default_prevented);
+        assert_eq!(events[1].1, EventKind::KeyUp);
+        assert!(events[1].2.default_prevented);
+        assert_eq!(events[2].1, EventKind::KeyDown);
+        assert!(events[2].2.modifiers.shift && events[2].2.default_prevented);
+        assert_eq!(events[3].1, EventKind::KeyUp);
+        assert!(events[3].2.modifiers.shift && events[3].2.default_prevented);
+        crate::text_input::destroyed(&surface);
+    }
+
+    /// While an IME composition is active (or for `VK_PROCESSKEY`), a focused
+    /// `Input` passes neither Tab nor function keys to its ancestors.
+    #[test]
+    fn composing_input_passes_neither_tab_nor_function_keys() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let surface = surface();
+        let hwnd = crate::window::create(
+            &surface,
+            "NSH composing input key test",
+            (200, 150),
+            None,
+            false,
+        )
+        .unwrap();
+        let ancestor = under(&surface, ROOT_ID, 2, false);
+        listen_raw(&surface, 2);
+        set_capture(&surface, &ancestor, nsh_core::KeyCapture::All);
+        let field = input_under(
+            &surface,
+            2,
+            4,
+            nsh_core::InputConfig {
+                multiline: false,
+                ..Default::default()
+            },
+        );
+        crate::text_input::focus(&field);
+        crate::text_input::start_ime_composition_for_test(&surface, &field);
+        assert!(crate::text_input::is_composing(&field));
+        surface.record_events();
+
+        for event in [key(0x09), key(0x75)] {
+            assert!(!captured_now(&surface, ROOT_ID, &event));
+            assert!(!press(&surface, &event));
+            release(&surface, &key_up(event));
+        }
+        assert!(key_events(&surface).is_empty());
+
+        // `VK_PROCESSKEY` is also treated as composing even outside an active
+        // RichEdit composition.
+        let other = input_under(
+            &surface,
+            2,
+            6,
+            nsh_core::InputConfig {
+                multiline: false,
+                ..Default::default()
+            },
+        );
+        crate::text_input::focus(&other);
+        assert!(!crate::text_input::is_composing(&other));
+        let process = key(crate::keymap::VK_PROCESSKEY);
+        assert!(!captured_now(&surface, ROOT_ID, &process));
+        assert!(!press(&surface, &process));
+        release(&surface, &key_up(process));
+        assert!(key_events(&surface).is_empty());
+
+        // SAFETY: destroying the test window.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn alt_graph_and_logical_char_handle_dead_keys_and_dead_base_layers() {
+        let altgr = crate::input::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        // AltGr on a dead-base key (e.g. Spanish AltGr+VK_OEM_1 -> `[`) and
+        // Shift on a dead-base key (e.g. German Shift+^ -> `°`) both report their char.
+        assert_eq!(
+            logical_char_from_translations(Translation::Char('['), || Translation::Dead, || None),
+            Some('[')
+        );
+        assert_eq!(
+            logical_char_from_translations(Translation::Char('°'), || Translation::Dead, || None),
+            Some('°')
+        );
+        // Active dead key (plain or AltGr dead `~` / `` ` ``) reports None (never falls back to base).
+        assert_eq!(
+            logical_char_from_translations(
+                Translation::Dead,
+                || Translation::Char('2'),
+                || Some('2')
+            ),
+            None
+        );
+        assert_eq!(
+            logical_char_from_translations(Translation::Dead, || Translation::Dead, || Some('^')),
+            None
+        );
+        // Plain Ctrl+A (control char -> Translation::None) still falls back to logical base `'a'`.
+        assert_eq!(
+            logical_char_from_translations(
+                Translation::None,
+                || Translation::Char('a'),
+                || Some('A')
+            ),
+            Some('a')
+        );
+
+        // AltGr recognizes both printed chars and AltGr dead keys (preventing ctrl+alt+* misfires).
+        assert!(is_alt_graph_translation(
+            altgr,
+            true,
+            Translation::Char('[')
+        ));
+        assert!(is_alt_graph_translation(altgr, true, Translation::Dead));
+        assert!(!is_alt_graph_translation(altgr, true, Translation::None));
+        // Left Alt (rmenu_down = false) or Meta held is never AltGr.
+        assert!(!is_alt_graph_translation(
+            altgr,
+            false,
+            Translation::Char('[')
+        ));
+        assert!(!is_alt_graph_translation(altgr, false, Translation::Dead));
+        assert!(!is_alt_graph_translation(
+            crate::input::Modifiers {
+                meta: true,
+                ..altgr
+            },
+            true,
+            Translation::Char('['),
+        ));
     }
 }

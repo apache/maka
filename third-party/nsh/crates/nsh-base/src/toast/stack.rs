@@ -328,8 +328,8 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
 }
 
 /// A terminal's stack: its newest toast on the status line
-/// ([`crate::status_line`]), the bottom row, which a newer one takes over
-/// and which a hint (a tooltip) gets back once no toast is left. Nothing
+/// ([`crate::status_line`]), the bottom row, which a newer one takes over.
+/// The mounted row keeps its place in the root's safe area. Nothing
 /// stacks, expands or moves: the others stay mounted, hidden, so the stack
 /// knows how many it holds. The stack itself takes no Cell where the app
 /// places it, and it hears Escape (not the back button) while it holds a
@@ -342,7 +342,9 @@ fn terminal_stack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
         .size_0()
         .child(
             crate::status_line::row()
-                .style_when(move || !on_line.get(), |s| s.hidden())
+                // Keep its overlay placement while empty, so the root's
+                // safe area stays put as toasts come and go.
+                .style_when(move || !on_line.get(), |s| s.invisible())
                 .children_each(props.children, move |child, at| {
                     held.update(|n| *n += 1);
                     cleanup(move || {

@@ -34,8 +34,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
 import { Button, C, controlStyle, controlHoverStyle, quietFocusStyle } from './ui';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
-import { SettingsButton } from './SettingsPage';
+import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 
 type Reading =
   | { kind: 'loading'; checked: number }
@@ -257,7 +256,10 @@ export function TurnUsage(props: {
   };
   return (
     <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
-      <DialogHeader title={props.reported ? tr('Turn usage') : tr('Main model usage')} />
+      <DialogHeader
+        title={props.reported ? tr('Turn usage') : tr('Main model usage')}
+        trailing={<DialogClose onPress={props.close} />}
+      />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
         <View style={{ gap: 8 }}>
           <If when={props.promptCache}>
@@ -356,14 +358,6 @@ export function TurnUsage(props: {
           </If>
         </View>
       </Scroll>
-      <DialogFooter>
-        <SettingsButton
-          label={tr('Close')}
-          accessibilityLabel={tr('Close turn usage')}
-          autoFocus
-          onPress={props.close}
-        />
-      </DialogFooter>
     </ModalDialog>
   );
 }

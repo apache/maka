@@ -352,7 +352,7 @@ enum SessionEnd {
 /// ([`DevEvent::UpdateReady`]).
 #[derive(Default)]
 struct Held {
-    /// Hot updates, in order: each applies to the build before it.
+    /// Hot updates forming a continuous chain from the running build.
     patches: Vec<DevEvent>,
     /// The latest bundle, for an app the updates do not reach.
     bundle: Option<DevEvent>,
@@ -363,6 +363,74 @@ struct Held {
 impl Held {
     fn is_empty(&self) -> bool {
         self.patches.is_empty() && self.bundle.is_none() && !self.restart
+    }
+
+    fn clear(&mut self) {
+        self.patches.clear();
+        self.bundle = None;
+        self.restart = false;
+    }
+
+    /// The build `self.patches` reaches when applied to `running`, or `None`
+    /// once a full-reload bundle broke the patch chain.
+    fn patch_tip(&self, running: Option<RunningBuild>) -> Option<RunningBuild> {
+        match self.patches.last() {
+            Some(DevEvent::Patch {
+                session, version, ..
+            }) => Some(RunningBuild {
+                session: *session,
+                version: *version,
+            }),
+            _ if self.bundle.is_none() => running,
+            _ => None,
+        }
+    }
+
+    /// Keeps a hot update when it continues the chain from `running`.
+    fn push_patch(&mut self, patch: DevEvent, running: Option<RunningBuild>) {
+        let DevEvent::Patch { session, base, .. } = &patch else {
+            return;
+        };
+        let from = RunningBuild {
+            session: *session,
+            version: *base,
+        };
+        if self.patch_tip(running) == Some(from) {
+            self.patches.push(patch);
+            // Any earlier held bundle predates this update; the bundle for
+            // this build follows unless its bytecode fails to compile.
+            self.bundle = None;
+        }
+    }
+
+    /// Keeps `bundle` as the latest waiting build, dropping any patches that
+    /// do not reach it.
+    fn set_bundle(&mut self, bundle: DevEvent) {
+        let DevEvent::Bundle {
+            session, version, ..
+        } = &bundle
+        else {
+            return;
+        };
+        let target = RunningBuild {
+            session: *session,
+            version: *version,
+        };
+        let reaches = matches!(
+            self.patches.last(),
+            Some(DevEvent::Patch {
+                session: ps,
+                version: pv,
+                ..
+            }) if RunningBuild {
+                session: *ps,
+                version: *pv,
+            } == target
+        );
+        if !reaches {
+            self.patches.clear();
+        }
+        self.bundle = Some(bundle);
     }
 }
 
@@ -463,7 +531,7 @@ fn session(
     loop {
         while reloads.try_recv().is_ok() {
             if held.restart {
-                held = Held::default();
+                held.clear();
                 send(&mut socket, &ClientMessage::Reload)?;
             } else {
                 apply_held(&mut held, running, on_event);
@@ -497,6 +565,9 @@ fn session(
                     auto_reload,
                     ..
                 }) => {
+                    if server_session != session {
+                        held.clear();
+                    }
                     server_session = session;
                     // The developer asked for every build as it comes.
                     if auto_reload {
@@ -526,6 +597,7 @@ fn session(
                 Ok(ServerMessage::Fetch { id, reply }) => on_event(DevEvent::Fetch { id, reply }),
                 Ok(ServerMessage::Root) => {
                     *running = None;
+                    held.clear();
                     on_event(DevEvent::Root)
                 }
                 // The update prompt stays while a build waits.
@@ -651,12 +723,12 @@ fn session(
                     continue;
                 }
                 match event {
-                    DevEvent::Patch { .. } => held.patches.push(event),
-                    _ => {
-                        // Bundles of the builds the patches reach.
-                        held.bundle = Some(event);
+                    DevEvent::Patch { .. } => held.push_patch(event, *running),
+                    DevEvent::Bundle { .. } => {
+                        held.set_bundle(event);
                         on_event(DevEvent::UpdateReady);
                     }
+                    _ => {}
                 }
             }
             Message::Close(_) => return Err(SessionEnd::Disconnected(None)),

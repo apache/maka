@@ -328,6 +328,70 @@ fn system_dialogs_are_answered_with_keys_and_presses() {
     draw_until(&mut view, &mut terminal, &rx, "a cancel b copy c done");
 }
 
+#[cfg(feature = "js")]
+#[test]
+fn system_dialogs_keep_the_focused_action_visible_on_a_short_terminal() {
+    use super::{app::reversed, dock::find};
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, Text } from "nsh";
+        import { AlertDialog } from "nsh/base";
+        const result = signal("waiting");
+        setTimeout(async () => {
+          const { action } = await AlertDialog.show({
+            title: "Deploy release?",
+            description: "Apply migrations\nRestart instance prod-東\nClear caches\nRun checks\nNotify users",
+            actions: [
+              { label: "Cancel", role: "cancel", id: "cancel" },
+              { label: "Approve", id: "approve" },
+            ],
+          });
+          const { action: target } = await AlertDialog.show({
+            presentation: "actionSheet",
+            title: "Deploy release",
+            description: "Choose a server",
+            actions: [
+              { label: "Cancel", role: "cancel", id: "cancel" },
+              ...Array.from({ length: 9 }, (_, i) => ({ label: `Server ${i}`, id: `s${i}` })),
+            ],
+          });
+          result.set(`${action} ${target}`);
+        }, 0);
+        mount(() => <Text>{result()}</Text>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(32, 6)).unwrap();
+    view.load(nsh_platform_tui::Bundle::source(code)).unwrap();
+    let click = |view: &mut AppView, terminal: &Terminal<TestBackend>, label: &str| {
+        let (x, y) = find(terminal, label).unwrap();
+        assert!(reversed(terminal.backend().buffer(), x, y));
+        view.handle(mouse(MouseKind::Down(MouseButton::Left), x, y));
+        view.handle(mouse(MouseKind::Up(MouseButton::Left), x, y));
+    };
+    draw_until(&mut view, &mut terminal, &rx, "Deploy release?");
+    assert!(find(&terminal, "Restart instance prod-…").is_some());
+    assert_eq!(find(&terminal, "< Cancel >  < Approve >").unwrap().1, 4);
+    click(&mut view, &terminal, "Approve");
+
+    draw_until(&mut view, &mut terminal, &rx, "Choose a server");
+    assert!(find(&terminal, "Server 0").is_some());
+    assert!(find(&terminal, "Server 3").is_none());
+    for _ in 0..3 {
+        key(&mut view, "ArrowDown", false);
+    }
+    draw_until(&mut view, &mut terminal, &rx, "Server 3");
+    assert!(find(&terminal, "Server 0").is_none());
+    key(&mut view, "End", false);
+    draw_until(&mut view, &mut terminal, &rx, "Cancel");
+    click(&mut view, &terminal, "Cancel");
+    draw_until(&mut view, &mut terminal, &rx, "approve cancel");
+}
+
 /// A page with an opener, a sheet it opens with a stop inside, and a stop
 /// after; the stops the focus came to, on screen.
 #[component]

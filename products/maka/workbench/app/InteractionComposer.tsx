@@ -1516,9 +1516,7 @@ export function InteractionComposer({
           </If>
           <If when={needsRefresh()}>
             <Text style={{ ...bodyTextStyle, color: C.warning }}>
-              {tr(
-                'This request is no longer listed as pending. Refresh to read its canonical outcome.',
-              )}
+              {tr('This request is no longer pending. Refresh to see the result.')}
             </Text>
             <View style={{ flexDirection: 'row', justifyContent: 'flex-start' }}>
               <InteractionAction

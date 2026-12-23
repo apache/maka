@@ -8,7 +8,7 @@
 //! a checkable item keeps a column for the `✓` at its rows' right end, a
 //! Cell inside the line and a Cell after the shortcuts; a submenu's `›`
 //! takes that column there. Disabled items are faint; separators are lines across the box.
-//! Every label is the app's.
+//! Each box scrolls to keep its focused item in view. Every label is the app's.
 //!
 //! An open menu takes every key and press until it closes. Up / Down and
 //! Tab / Shift+Tab move between the items that can be chosen, round the
@@ -53,7 +53,6 @@ use ratatui_core::{
     layout::{Position, Rect},
     style::{Color, Modifier},
 };
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
     CellSize,
@@ -61,6 +60,7 @@ use crate::{
     key_scheme::{self, Action},
     palette::{RAISED, Ramp, SELECT},
     render::ACCENT,
+    text_width,
 };
 
 /// Where a menu's top left corner goes.
@@ -79,6 +79,7 @@ struct Level {
     items: Vec<MenuItem>,
     /// The focused item (an index of `items`).
     focused: Option<usize>,
+    scroll: usize,
     /// The box, as last drawn.
     rect: Rect,
     /// Each item's row, as last drawn (separators included).
@@ -90,6 +91,7 @@ impl Level {
         let mut level = Self {
             items,
             focused: None,
+            scroll: 0,
             rect: Rect::default(),
             rows: Vec::new(),
         };
@@ -124,6 +126,9 @@ impl Level {
     /// The next item after the focused one whose label starts with `c`.
     fn typed(&self, c: char) -> Option<usize> {
         let count = self.items.len();
+        if count == 0 {
+            return None;
+        }
         let from = self.focused.unwrap_or(count - 1);
         let c = c.to_lowercase().next()?;
         (1..=count).map(|step| (from + step) % count).find(|&i| {
@@ -241,6 +246,9 @@ impl Bar {
     /// The next title after the active one whose label starts with `c`.
     fn typed(&self, c: char) -> Option<usize> {
         let count = self.menus.len();
+        if count == 0 {
+            return None;
+        }
         let from = self.active.unwrap_or(count - 1);
         let c = c.to_lowercase().next()?;
         (1..=count).map(|step| (from + step) % count).find(|&i| {
@@ -713,6 +721,13 @@ impl Menus {
         let Some(anchor) = self.anchor else {
             return;
         };
+        if area.width < 2 || area.height < 2 {
+            for level in &mut self.levels {
+                level.rect = Rect::default();
+                level.rows.clear();
+            }
+            return;
+        }
         let at = match anchor {
             Anchor::Cell(at) => at,
             Anchor::Title(index) => {
@@ -736,7 +751,7 @@ impl Menus {
             // A level with an item to check keeps a column for the mark
             // at its rows' right end, after the shortcuts (with a Cell
             // between them); a submenu's `›` takes that column too.
-            let mark = u16::from(checks);
+            let mark = usize::from(checks);
             let ctrl = self.ctrl_for_command;
             let rights: Vec<String> = level
                 .items
@@ -749,45 +764,40 @@ impl Menus {
             let labels = level
                 .items
                 .iter()
-                .map(|i| width(label(i)))
+                .map(|i| text_width(label(i)))
                 .max()
                 .unwrap_or(0);
-            let widest_right = rights.iter().map(|r| width(r)).max().unwrap_or(0);
-            let tail = widest_right + mark + u16::from(widest_right > 0 && checks);
+            let widest_right = rights.iter().map(|r| text_width(r)).max().unwrap_or(0);
+            let tail = widest_right + mark + usize::from(widest_right > 0 && checks);
             let gap = if tail > 0 { 3 } else { 0 };
             let inner = (labels + gap + tail).max(8);
-            let w = (inner + 4).min(area.width);
-            let h = (level.items.len() as u16 + 2).min(area.height);
+            let w = (inner + 4).min(usize::from(area.width)) as u16;
+            let h = (level.items.len() + 2).min(usize::from(area.height)) as u16;
+            let max_x = area.right().saturating_sub(w);
+            let max_y = area.bottom().saturating_sub(h);
             let (x, y) = match beside {
                 // A submenu beside its row, on the other side when it has
                 // no room.
                 Some((parent, row)) => {
-                    let x = if parent.right() + w <= area.right() {
+                    let x = if parent.right() <= max_x {
                         parent.right()
                     } else {
-                        parent.x.saturating_sub(w).max(area.x)
+                        parent.x.saturating_sub(w)
                     };
                     (x, row.saturating_sub(1))
                 }
                 None => {
-                    let x = if at.x + w <= area.right() {
-                        at.x
-                    } else {
-                        area.right().saturating_sub(w)
-                    };
                     // Above the pointer when there is no room below it.
-                    let y = if at.y + h <= area.bottom() {
-                        at.y
-                    } else if at.y + 1 >= area.y + h {
-                        at.y + 1 - h
+                    let bottom = at.y.saturating_add(1);
+                    let y = if at.y > max_y && bottom >= area.y.saturating_add(h) {
+                        bottom.saturating_sub(h)
                     } else {
-                        area.bottom().saturating_sub(h)
+                        at.y
                     };
-                    (x, y)
+                    (at.x, y)
                 }
             };
-            let y = y.min(area.bottom().saturating_sub(h)).max(area.y);
-            let rect = Rect::new(x.max(area.x), y, w, h);
+            let rect = Rect::new(x.clamp(area.x, max_x), y.clamp(area.y, max_y), w, h);
             level.rect = rect;
             clear(buffer, rect);
             let (line, surface, band) = match ramp {
@@ -806,20 +816,28 @@ impl Menus {
                 }
             }
             border(buffer, rect, line, ramp.is_none());
-            level.rows.clear();
             let content = Rect::new(
                 rect.x + 1,
                 rect.y + 1,
                 rect.width.saturating_sub(2),
                 rect.height.saturating_sub(2),
             );
-            for (index, item) in level.items.iter().enumerate() {
-                let y = content.y + index as u16;
-                if y >= content.bottom() {
-                    break;
-                }
+            let visible = usize::from(content.height);
+            level.scroll = level.scroll.min(level.items.len().saturating_sub(visible));
+            if let Some(focused) = level.focused
+                && visible > 0
+            {
+                level.scroll = level
+                    .scroll
+                    .clamp((focused + 1).saturating_sub(visible), focused);
+            }
+            level.rows.clear();
+            level.rows.resize(level.items.len(), Rect::default());
+            let items = level.items.iter().enumerate().skip(level.scroll);
+            for (offset, (index, item)) in items.take(visible).enumerate() {
+                let y = content.y + offset as u16;
                 let row = Rect::new(content.x, y, content.width, 1);
-                level.rows.push(row);
+                level.rows[index] = row;
                 if matches!(item, MenuItem::Separator) {
                     for x in rect.x..rect.right() {
                         let symbol = if x == rect.x {
@@ -891,6 +909,7 @@ impl Menus {
             beside = level
                 .focused
                 .and_then(|i| level.rows.get(i))
+                .filter(|row| !row.is_empty())
                 .map(|row| (rect, row.y));
         }
     }
@@ -1037,7 +1056,7 @@ fn border(buffer: &mut Buffer, rect: Rect, line: Color, dim: bool) {
 }
 
 fn width(text: &str) -> u16 {
-    text.width().min(usize::from(u16::MAX)) as u16
+    text_width(text).min(usize::from(u16::MAX)) as u16
 }
 
 #[cfg(test)]

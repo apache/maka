@@ -61,21 +61,27 @@ fn show(value: Option<f64>) -> String {
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let value = signal(props.value);
+    let disabled = signal(props.disabled);
     let changes = signal(Vec::<String>::new());
     let events = signal(Vec::<String>::new());
+    let prefix_presses = signal(0u32);
+    let suffix_presses = signal(0u32);
     let follows = !props.refusing && !props.uncontrolled;
     let log = move |e: String| events.update(|all| all.push(e));
+    on_key("f10", move |_| disabled.update(|d| *d = !*d));
     let el = number_input()
+        .test_id("num")
         .min(props.min)
         .max(props.max)
         .step(props.step)
-        .disabled(props.disabled)
+        .disabled(disabled)
         .readonly(props.readonly)
         .controls_right(props.controls_right)
         .accessibility_label("Quantity")
         .placeholder("Amount")
         .decrement_button(text("Less"))
         .increment_button(text("More"))
+        .app_class("disabled:opacity-50")
         .input_style(|s| s.w(px(100.0)).h(px(30.0)))
         .decrement_button_style(|s| s.size(px(30.0)))
         .increment_button_style(|s| s.size(px(30.0)))
@@ -88,8 +94,17 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .on_focus(move || log("focus".into()))
         .on_blur(move || log("blur".into()))
         .on_submit(move |v: &Option<f64>| log(format!("submit {}", show(*v))));
+    let affix = |id: &'static str, label: &'static str, count: Signal<u32>| {
+        view()
+            .test_id(id)
+            .size(px(24.0))
+            .app_class("disabled:opacity-50")
+            .on_press(move || count.update(|n| *n += 1))
+            .child(text(label))
+    };
     let el = if props.affixes {
-        el.prefix(text("about")).suffix(text("kg"))
+        el.prefix(affix("prefix-btn", "about", prefix_presses))
+            .suffix(affix("suffix-btn", "kg", suffix_presses))
     } else {
         el
     };
@@ -118,6 +133,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             format!("Changes {}", changes.get().join(", "))
         }))
         .child(text(move || format!("Events {}", events.get().join(", "))))
+        .child(text(move || {
+            format!("Affixes {},{}", prefix_presses.get(), suffix_presses.get())
+        }))
 }
 
 /// The harness of `props` on a headless macOS surface (Tab stops at the
@@ -201,7 +219,22 @@ fn other_keyboards_digits_signs_and_decimal_comma_read_as_ascii() {
     app.clear("label:Quantity").unwrap();
     app.type_text("label:Quantity", "3,25").unwrap();
     app.wait_for("text:Value 3.25").unwrap();
-    assert_eq!(field(&app), "3.25");
+    // The field keeps the comma the user typed (#6777).
+    assert_eq!(field(&app), "3,25");
+}
+
+#[test]
+fn a_typed_decimal_comma_stays_through_steps() {
+    let mut app = start(controlled(None));
+    app.type_text("label:Quantity", "2,5").unwrap();
+    app.wait_for("text:Value 2.5").unwrap();
+    assert_eq!(field(&app), "2,5");
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 3.5").unwrap();
+    assert_eq!(field(&app), "3,5");
+    app.press_key("tab").unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    assert_eq!(field(&app), "3,5");
 }
 
 #[test]
@@ -871,4 +904,79 @@ fn disabling_while_focused_drops_focus_unbinds_keys_and_blocks_events() {
     app.press_key("up").unwrap();
     app.wait_for("text:Value 8").unwrap();
     assert_eq!(field(&app), "8");
+}
+
+fn assert_affix_disabled(app: &mut Headless, disabled: bool, right: bool) {
+    let expected_opacity = if disabled { 0.5 } else { 1.0 };
+    for sel in ["id:num", "id:prefix-btn", "id:suffix-btn"] {
+        let opacity = app.screen().view_style(sel).unwrap().unwrap().opacity;
+        assert!(
+            (opacity - expected_opacity).abs() < 0.01,
+            "{right}: {sel} opacity={opacity}"
+        );
+        assert_eq!(
+            app.screen().enabled(sel).unwrap(),
+            !disabled,
+            "{right}: {sel}"
+        );
+    }
+    assert_eq!(
+        app.screen().enabled("label:Quantity").unwrap(),
+        !disabled,
+        "{right}"
+    );
+    if disabled {
+        for sel in ["id:prefix-btn", "id:suffix-btn", "text:Less", "text:More"] {
+            assert!(app.press(sel).is_err(), "{right}: {sel}");
+        }
+        assert!(app.type_text("label:Quantity", "9").is_err());
+    }
+}
+
+#[test]
+fn a_disabled_number_input_disables_its_root_and_affixes() {
+    for controls_right in [false, true] {
+        let mut app = start(HarnessProps {
+            disabled: true,
+            affixes: true,
+            controls_right,
+            ..controlled(Some(5.0))
+        });
+        assert_affix_disabled(&mut app, true, controls_right);
+        app.idle(Duration::from_millis(50)).unwrap();
+        assert!(app.shows("Affixes 0,0") && app.shows("Value 5"));
+    }
+}
+
+#[test]
+fn toggling_disabled_updates_root_and_affixes_and_restores_editing() {
+    for controls_right in [false, true] {
+        let mut app = start(HarnessProps {
+            affixes: true,
+            controls_right,
+            ..controlled(Some(5.0))
+        });
+        assert_affix_disabled(&mut app, false, controls_right);
+        app.press("id:prefix-btn").unwrap();
+        app.press("id:suffix-btn").unwrap();
+        app.press("text:More").unwrap();
+        app.wait_for("text:Affixes 1,1").unwrap();
+        app.wait_for("text:Value 6").unwrap();
+
+        app.press_key("f10").unwrap();
+        app.settle();
+        assert_affix_disabled(&mut app, true, controls_right);
+        assert!(app.shows("Affixes 1,1") && app.shows("Value 6"));
+
+        app.press_key("f10").unwrap();
+        app.settle();
+        assert_affix_disabled(&mut app, false, controls_right);
+        app.press("id:prefix-btn").unwrap();
+        app.press("id:suffix-btn").unwrap();
+        app.press("text:More").unwrap();
+        app.wait_for("text:Affixes 2,2").unwrap();
+        app.wait_for("text:Value 7").unwrap();
+        app.type_text("label:Quantity", "1").unwrap();
+        app.wait_for("text:Value 71").unwrap();
+    }
 }

@@ -130,6 +130,10 @@ export function errorText(reason: unknown, fallback: MessageKey, values?: UiText
       return '';
     case 'agent_reveal_missing':
       return message('This file no longer exists.');
+    case 'open_path_directory':
+      return message('Folders cannot be opened in the default app. Reveal this item instead.');
+    case 'open_path_unsupported':
+      return message('Only regular files can be opened in the default app.');
     case 'agent_files_private':
       return message('This conversation cannot read that path.');
     case 'files_hard_link':
