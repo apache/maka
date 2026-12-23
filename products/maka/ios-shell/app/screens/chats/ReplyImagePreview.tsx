@@ -104,7 +104,8 @@ export function ReplyImagePreview(props: {
 
   return (
     <Dialog
-      presentation="fullScreen"
+      presentation={reduceMotion() ? 'pageSheet' : 'fullScreen'}
+      detents={reduceMotion() ? ['large'] : undefined}
       ios={{ zoomTransition: reduceMotion() ? undefined : props.zoomSource }}
       closeOnSwipe={!zoomed()}
       animation={reduceMotion() ? 'none' : 'fade'}
