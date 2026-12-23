@@ -260,32 +260,74 @@ impl Decoder {
         }
     }
 }
-const STARTUP_EXCERPT_BYTES: usize = 4096;
-
-fn bounded_tail(text: &str) -> &str {
-    let mut start = text.len().saturating_sub(STARTUP_EXCERPT_BYTES);
-    while !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    &text[start..]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrustScreenProblem {
+    UnknownHeading,
+    MissingPath,
+    MissingSelector,
+    UnexpectedSelector,
+    ConflictingPaths,
 }
 
-/// Path on Claude's folder-trust screen. Older Claude Code printed
-/// `Permission Required: Accessing workspace:` above a bare path; newer
-/// versions print `Permission Required: Trust this folder?` above a selector
-/// (`> ` / `❯ `) and path.
-fn trust_screen_path(text: &str) -> Option<&str> {
-    let mut lines = text
-        .lines()
-        .skip_while(|line| !line.trim_start().starts_with("Permission Required:"));
-    lines.next()?;
-    let line = lines.find(|line| !line.trim().is_empty())?.trim();
-    let path = line
-        .strip_prefix('>')
-        .or_else(|| line.strip_prefix('❯'))
-        .unwrap_or(line)
-        .trim();
+impl TrustScreenProblem {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::UnknownHeading => "no documented folder-trust heading",
+            Self::MissingPath => "missing workspace path line",
+            Self::MissingSelector => "missing path selector",
+            Self::UnexpectedSelector => "unexpected path selector",
+            Self::ConflictingPaths => "conflicting workspace paths",
+        }
+    }
+}
+
+fn selector_path(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('>').or_else(|| line.strip_prefix('❯'))?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let path = rest.trim();
     (!path.is_empty()).then_some(path)
+}
+
+/// Path on Claude's folder-trust screen. Only the two documented layouts are
+/// recognized, and conflicting or malformed candidates fail closed so the
+/// screen is never answered automatically on a guess.
+fn trust_screen_path(text: &str) -> Result<&str, TrustScreenProblem> {
+    let mut candidates = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let heading = line.trim_start();
+        let selector = if heading.starts_with("Permission Required: Accessing workspace:") {
+            false
+        } else if heading.starts_with("Permission Required: Trust this folder?") {
+            true
+        } else {
+            continue;
+        };
+        let line = lines
+            .find(|line| !line.trim().is_empty())
+            .ok_or(TrustScreenProblem::MissingPath)?
+            .trim();
+        if line.starts_with("Permission Required:") {
+            return Err(TrustScreenProblem::MissingPath);
+        }
+        let path = if selector {
+            selector_path(line).ok_or(TrustScreenProblem::MissingSelector)?
+        } else if line.starts_with('>') || line.starts_with('❯') {
+            return Err(TrustScreenProblem::UnexpectedSelector);
+        } else {
+            line
+        };
+        candidates.push(path);
+    }
+    let Some(first) = candidates.first().copied() else {
+        return Err(TrustScreenProblem::UnknownHeading);
+    };
+    if candidates.iter().any(|path| *path != first) {
+        return Err(TrustScreenProblem::ConflictingPaths);
+    }
+    Ok(first)
 }
 
 pub(super) fn text(prompt: &str) -> String {
@@ -339,12 +381,12 @@ fn startup<'a>(text: &str, cwd: &str) -> Result<Startup<'a>, Error> {
         return Err(Error::Invalid("Claude native login is required".into()));
     }
     if lower.contains("yes, i trust this folder") && lower.contains("enter y/n:") {
-        let Some(shown) = trust_screen_path(text) else {
-            return Err(Error::Invalid(format!(
-                "Claude folder-trust screen not recognized. Recent terminal output:\n{}",
-                bounded_tail(text).trim()
-            )));
-        };
+        let shown = trust_screen_path(text).map_err(|problem| {
+            Error::Invalid(format!(
+                "Claude folder-trust screen not recognized: {}",
+                problem.detail()
+            ))
+        })?;
         if !same_workspace_path(shown, cwd) {
             return Err(Error::Invalid(
                 "Claude requested trust outside this invocation's workspace".into(),
@@ -643,12 +685,44 @@ mod tests {
             _ => panic!("expected workspace-boundary error"),
         }
 
-        let unparsed = "y. Yes, I trust this folder\nn. No, exit\nEnter y/n:";
-        match startup(unparsed, cwd) {
+        let expect_not_recognized = |screen: &str, detail: &str| match startup(screen, cwd) {
             Err(Error::Invalid(message)) => {
-                assert!(message.starts_with("Claude folder-trust screen not recognized"));
-                assert!(message.contains("Recent terminal output:"));
+                assert_eq!(
+                    message,
+                    format!("Claude folder-trust screen not recognized: {detail}")
+                );
             }
+            _ => panic!("expected unrecognized-screen error"),
+        };
+
+        let unknown_heading = format!(
+            "Permission Required: Something else?\n> {cwd}\nSECRET-TERMINAL-CONTENT\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:"
+        );
+        expect_not_recognized(&unknown_heading, "no documented folder-trust heading");
+
+        let bare_current = format!(
+            "Permission Required: Trust this folder?\n{cwd}\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:"
+        );
+        expect_not_recognized(&bare_current, "missing path selector");
+
+        let legacy_selector = format!(
+            "Permission Required: Accessing workspace:\n> {cwd}\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:"
+        );
+        expect_not_recognized(&legacy_selector, "unexpected path selector");
+
+        let conflicting = format!(
+            "Permission Required: Accessing workspace:\n{cwd}\nPermission Required: Trust this folder?\n> {cwd}elsewhere\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:"
+        );
+        expect_not_recognized(&conflicting, "conflicting workspace paths");
+
+        let missing_path =
+            "Permission Required: Trust this folder? y. Yes, I trust this folder Enter y/n:";
+        expect_not_recognized(missing_path, "missing workspace path line");
+
+        let private_screen =
+            "SECRET-TERMINAL-CONTENT\ny. Yes, I trust this folder\nn. No, exit\nEnter y/n:";
+        match startup(private_screen, cwd) {
+            Err(Error::Invalid(message)) => assert!(!message.contains("SECRET-TERMINAL-CONTENT")),
             _ => panic!("expected unrecognized-screen error"),
         }
     }
