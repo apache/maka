@@ -534,6 +534,7 @@
   "Scan QR Code": "掃描 QR Code",
   "Scan QR code on computer": "掃描電腦上的 QR Code",
   "Scan Documents": "掃描文件",
+  "Scan Text": "掃描文字",
   "Scan up to 10 pages and 16 MiB at a time.": "每次最多掃描 10 頁，檔案不得超過 16 MiB。",
   "Take photos, record videos and scan documents in chat, or scan a QR code to pair with your Maka Host.": "在對話中拍照、錄影或掃描文件，或掃描 QR 碼與 Maka 主機配對。",
   "Scan again": "重新掃描",
