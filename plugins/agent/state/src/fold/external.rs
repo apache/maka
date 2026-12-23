@@ -341,10 +341,9 @@ impl RunView {
             && task.live_workspace
             && task.cleanup == OperationCleanup::Confirmed
             && task.publication.is_none()
-            && task
-                .effects
-                .iter()
-                .all(|(id, effect)| !effect.unsettled() || missing.contains_key(id))
+            && task.effects.iter().all(|(id, effect)| {
+                !effect.unsettled() || missing.contains_key(id) || effect.is_host_interaction()
+            })
             && self.tools.values().all(|tool| !self.tool_unsettled(tool))
             && !self.attempts.values().any(super::attempt_unsettled)
             && self
@@ -355,7 +354,14 @@ impl RunView {
                 BlockerKind::ExternalEffectUnknown {
                     task: id,
                     operation,
-                } => *id == task.task && missing.contains_key(operation),
+                } => {
+                    *id == task.task
+                        && (missing.contains_key(operation)
+                            || task
+                                .effects
+                                .get(operation)
+                                .is_some_and(|effect| effect.is_host_interaction()))
+                }
                 BlockerKind::CodeCellRecoveryUnavailable { cell } => self
                     .recovery_cell(cell)
                     .is_some_and(|cell| covers_cell(cell.id)),
@@ -364,6 +370,64 @@ impl RunView {
                 }
                 _ => false,
             })
+    }
+
+    pub(crate) fn is_sealed_closed_native_external(&self) -> bool {
+        self.spec.origin == RunOrigin::Local
+            && self.closed_native_process()
+            && matches!(self.terminal, Some(Terminal::Failed | Terminal::Cancelled))
+    }
+
+    pub fn settled_interrupted_host_calls(&self) -> bool {
+        if !self.is_sealed_closed_native_external() || !self.interrupted_host_calls() {
+            return false;
+        }
+        self.cells.values().all(|cell| {
+            !cell.has_unsettled_effects()
+                || (matches!(
+                    cell.status,
+                    maka_agent_facts::cells::CellStatus::Interrupted { .. }
+                ) && cell.vm_uncertainty.is_none()
+                    && cell.children.values().all(|child| {
+                        child.physical_cleanup_confirmed()
+                            || (child.reference.is_none()
+                                && child.reply.is_none()
+                                && child.local_result.is_none()
+                                && child.provider_result.is_none())
+                    }))
+        })
+    }
+
+    pub fn external_effect_retired(
+        &self,
+        effect: &crate::external_effects::ExternalEffect,
+    ) -> bool {
+        if !effect.unsettled() {
+            return true;
+        }
+        if !self.is_sealed_closed_native_external() {
+            return false;
+        }
+        effect.is_host_interaction()
+            || (effect.missing_return.is_some() && self.settled_interrupted_host_calls())
+    }
+
+    pub fn settled_for_cold_archive(&self) -> bool {
+        let Some(terminal) = &self.terminal else {
+            return false;
+        };
+        if self.settled_interrupted_host_calls() {
+            return true;
+        }
+        let closed_native = self.is_sealed_closed_native_external();
+        !self.has_unsettled_recovery_except(
+            |_| false,
+            |effect| effect.ended_unknown() || (closed_native && effect.is_host_interaction()),
+            matches!(terminal, Terminal::Cancelled | Terminal::Failed),
+        ) && self
+            .cells
+            .values()
+            .all(|cell| !cell.blocks_session_retirement(Some(terminal)))
     }
 
     pub fn external_terminal_allowed(&self, terminal: &Terminal) -> bool {

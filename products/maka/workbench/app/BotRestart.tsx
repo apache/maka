@@ -59,8 +59,8 @@ export function BotRestart(props: { restart(): Promise<void> }) {
   return (
     <>
       <Button
-        accessibilityLabel={tr('Start the Bot over')}
-        tooltip={textTooltip(() => tr('Start the Bot over'))}
+        accessibilityLabel={tr('Start Baka over')}
+        tooltip={textTooltip(() => tr('Start Baka over'))}
         onPress={inputAction(() => asking.set(true), null)}
         style={{
           ...headerControlStyle(),
@@ -71,37 +71,35 @@ export function BotRestart(props: { restart(): Promise<void> }) {
       >
         <Icon name="refresh" color={C.secondary} />
       </Button>
-      <If when={asking()}>
-        <ModalDialog size="alert" onCancel={cancel}>
-          <DialogHeader
-            title={tr('Start the Bot over?')}
-            detail={tr(
-              'This opens a new Bot. The current Bot and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
-            )}
+      <ModalDialog open={asking()} size="alert" onCancel={cancel}>
+        <DialogHeader
+          title={tr('Start Baka over?')}
+          detail={tr(
+            'This opens a new Baka. The current Baka and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
+          )}
+        />
+        <If when={error() !== null}>
+          <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
+            {renderText(errorText(error(), 'Could not restart Baka.'))}
+          </Text>
+        </If>
+        <DialogFooter>
+          <SettingsButton
+            label={tr('Cancel')}
+            tone="quiet"
+            autoFocus
+            disabled={pending()}
+            onPress={cancel}
           />
-          <If when={error() !== null}>
-            <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
-              {renderText(errorText(error(), 'Could not restart Maka Bot.'))}
-            </Text>
-          </If>
-          <DialogFooter>
-            <SettingsButton
-              label={tr('Cancel')}
-              tone="quiet"
-              autoFocus
-              disabled={pending()}
-              onPress={cancel}
-            />
-            <SettingsButton
-              label={pending() ? tr('Starting over…') : tr('Start over')}
-              accessibilityLabel={tr('Start over')}
-              tone="danger"
-              disabled={pending()}
-              onPress={() => void confirm()}
-            />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+          <SettingsButton
+            label={pending() ? tr('Starting over…') : tr('Start over')}
+            accessibilityLabel={tr('Start over')}
+            tone="danger"
+            disabled={pending()}
+            onPress={() => void confirm()}
+          />
+        </DialogFooter>
+      </ModalDialog>
     </>
   );
 }

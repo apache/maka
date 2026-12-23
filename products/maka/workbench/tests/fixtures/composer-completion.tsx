@@ -25,7 +25,7 @@ import {
   createComposerCompletion,
 } from '../../../../../plugins/agent/composer/ui/ComposerCompletion';
 import type { ComposerViewInput } from '../../../../../packages/plugin-sdk/src/composer-view';
-import { SkillInput } from '../../app/SkillInput';
+import { RichInput } from '../../app/RichInput';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 const skills = Array.from({ length: 16 }, (_, index) => `skill-${String(index).padStart(2, '0')}`);
@@ -151,7 +151,7 @@ function PendingComposer() {
     <View style={{ flex: 1, justifyContent: 'flex-end' }}>
       <Text>{`Draft ${JSON.stringify(draft())}`}</Text>
       <Text>{`Submitted ${JSON.stringify(submitted())}`}</Text>
-      <SkillInput
+      <RichInput
         accessibilityLabel="New chat"
         value={draft()}
         readonly={false}

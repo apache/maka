@@ -1,12 +1,18 @@
 //! A window keeps its active look while a view in one of its overlays'
 //! panels has the keyboard focus (#5958). A desktop menu focuses the item
 //! under the pointer, which makes the overlay's panel the key window
-//! (`popup.rs`, `make_first_responder`); moving off the item gives the key
-//! back to the window. The window stayed the main window but lost its key
-//! appearance each time, so its title bar buttons flickered between their
-//! colors and grey as the pointer crossed the items. The panel shares its
-//! parent's key state, as AppKit's own popover windows do: the window
+//! (`popup.rs`, `make_first_responder`); moving off the item blurs it.
+//! The window stayed the main window but lost its key appearance each
+//! time the panel took the key, so its title bar buttons flickered between
+//! their colors and grey as the pointer crossed the items. The panel shares
+//! its parent's key state, as AppKit's own popover windows do: the window
 //! keeps `_hasKeyAppearance` while the keyboard is in its panel.
+//!
+//! The blur gave the key back to the window, and a panel that is not key
+//! draws its glass (`NSGlassEffectView`) as an inactive window's: a flat
+//! grey card between two items (#6943). A view of the overlay that lets
+//! the focus go leaves it to the panel itself, which stays key and hands
+//! its keys to the root view (Tab is checked).
 //!
 //! A process started from a terminal may never be the active app
 //! (activation is cooperative); no window has the key appearance then, so
@@ -23,10 +29,10 @@ use nsh_base::popover;
 use nsh_core::prelude::*;
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained},
+    objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, sel},
     objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSWindow,
-        NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
+        NSEventModifierFlags, NSEventType, NSResponder, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
 };
@@ -67,7 +73,13 @@ fn Items() -> impl IntoElement {
         popover()
             .default_open(true)
             .placement(Placement::Bottom)
-            .trigger(view().w(px(80.0)).h(px(24.0)).child(text("Menu")))
+            .trigger(
+                view()
+                    .test_id("trigger")
+                    .w(px(80.0))
+                    .h(px(24.0))
+                    .child(text("Menu")),
+            )
             .child(
                 view()
                     .p(px(6.0))
@@ -119,6 +131,46 @@ fn panel_of(main: &NSWindow) -> Option<Retained<NSWindow>> {
         .find(|w| w.isVisible() && w.parentWindow().as_deref() == Some(main))
 }
 
+/// Whether `responder` is the view with test id `id`.
+fn responds(responder: Option<&NSResponder>, id: &str) -> bool {
+    responder
+        .and_then(|r| r.downcast_ref::<NSView>())
+        .and_then(|v| v.accessibilityIdentifier())
+        .is_some_and(|value| value.to_string() == id)
+}
+
+/// Whether `responder` is `window` itself: no view of it has the focus.
+fn is_window(responder: Option<&NSResponder>, window: &NSWindow) -> bool {
+    responder.is_some_and(|r| {
+        std::ptr::eq(
+            std::ptr::from_ref(r).cast::<u8>(),
+            std::ptr::from_ref(window).cast(),
+        )
+    })
+}
+
+/// Presses Tab in `window`, the key window, as the keyboard does.
+fn send_tab(window: &NSWindow) {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let tab = NSString::from_str("\t");
+    for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            platform::objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
+            window.windowNumber(),
+            None,
+            &tab,
+            &tab,
+            false,
+            48,
+        )
+        .expect("a key event");
+        app.sendEvent(&event);
+    }
+}
+
 /// AppKit's own answer to whether `window` draws as the active window (its
 /// title bar buttons colored): `-[NSWindow _hasKeyAppearance]`. Private,
 /// read by this check only.
@@ -160,7 +212,10 @@ pub(super) fn run() {
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Items>()));
     window.makeKeyAndOrderFront(None);
-    app.activate();
+    // `activate()` only asks since macOS 14: a test started from a
+    // terminal would stay inactive.
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
     let shown = until("the popover's panel", || panel_of(&window).is_some());
     assert!(shown, "the popover never showed in a panel");
     let panel = panel_of(&window).unwrap();
@@ -184,26 +239,37 @@ pub(super) fn run() {
     }
 
     let mut failures = Vec::new();
-    // As the pointer crosses the items: each takes the focus, the last
-    // gives it back.
-    for (step, expect_panel_key) in [(1, true), (2, true), (3, false), (1, true), (3, false)] {
+    // As the pointer crosses the items: each takes the focus, and leaving
+    // one gives it back. The panel stays the key window throughout: its
+    // glass draws as an inactive window's while it is not (#6943).
+    for step in [1, 2, 3, 1, 3] {
         FOCUS.store(step, Ordering::SeqCst);
-        let moved = until("the keyboard moving", || {
-            panel.isKeyWindow() == expect_panel_key
-        });
         let case = match step {
             1 => "first item focused",
             2 => "second item focused",
             _ => "item blurred",
         };
+        let moved = until("the focus moving", || {
+            let responder = panel.firstResponder();
+            match step {
+                1 => responds(responder.as_deref(), "first"),
+                2 => responds(responder.as_deref(), "second"),
+                _ => is_window(responder.as_deref(), &panel),
+            }
+        });
         if !moved {
             failures.push(format!(
-                "{case}: the panel is {}the key window",
-                if expect_panel_key { "not " } else { "still " }
+                "{case}: the panel's first responder did not follow"
             ));
             continue;
         }
         pump(30);
+        if !panel.isKeyWindow() {
+            failures.push(format!(
+                "{case}: the panel is not the key window (the window is{} key)",
+                if window.isKeyWindow() { "" } else { " not" }
+            ));
+        }
         if !window.isMainWindow() {
             failures.push(format!("{case}: the window is no longer the main window"));
         }
@@ -212,6 +278,29 @@ pub(super) fn run() {
                 "{case}: the window lost its key appearance (its title bar buttons turn grey)"
             ));
         }
+    }
+    // The Edit menu's actions reach the root view (in the window), as when
+    // it is the window's first responder.
+    // SAFETY: AppKit's responder chain lookup, on the main thread.
+    let target = unsafe { app.targetForAction(sel!(copy:)) };
+    let to_root = target
+        .as_deref()
+        .and_then(|t| t.downcast_ref::<NSView>())
+        .is_some_and(|v| v.window().as_deref() == Some(&*window));
+    if !to_root {
+        failures.push("Copy after a blur: the root view does not take the action".into());
+    }
+    // With no view of the overlay focused, the panel hands its keys to the
+    // root view, as the window would with the root its first responder:
+    // Tab goes to the window's first stop, the trigger, where AppKit's own
+    // key view loop of the panel would go to the first item.
+    if let Some(key) = app.keyWindow() {
+        send_tab(&key);
+    }
+    if !until("Tab focusing the trigger", || {
+        responds(window.firstResponder().as_deref(), "trigger")
+    }) {
+        failures.push("Tab after a blur: the trigger did not take the focus".into());
     }
 
     surface.stop();

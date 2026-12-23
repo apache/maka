@@ -135,10 +135,19 @@ pub(crate) fn unescape(value: &str) -> String {
     out
 }
 
-/// One argument of `Exec`: quoted, `"`, `` ` ``, `$` and `\` escaped inside
-/// the quotes, `%` doubled (a field code otherwise), then escaped as every
-/// string value is (so a backslash is four).
+/// One argument of `Exec`: as it is when it has no reserved character (some
+/// launchers, xdg-open's generic one among them, run the first word as
+/// written, quotes included), else quoted, `"`, `` ` ``, `$` and `\` escaped
+/// inside the quotes, `%` doubled (a field code otherwise), then escaped as
+/// every string value is (so a backslash is four).
 pub(crate) fn exec_arg(arg: &str) -> String {
+    const RESERVED: &[char] = &[
+        ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
+        '(', ')', '`', '%', '=',
+    ];
+    if !arg.is_empty() && !arg.contains(RESERVED) {
+        return arg.to_owned();
+    }
     let mut quoted = String::from("\"");
     for c in arg.chars() {
         match c {

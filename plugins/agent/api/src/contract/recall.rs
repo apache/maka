@@ -25,6 +25,7 @@ pub type RecallQuery = maka_assistant::recall::search::Query;
 pub struct RecallPage {
     pub facts: Vec<maka_agent_facts::memory::RecallFact>,
     pub next_facts_after: Option<u64>,
+    pub next_tool_before: Option<u64>,
     pub titles: Vec<Session>,
     pub passages: Vec<RecallPassage>,
     pub complete: bool,

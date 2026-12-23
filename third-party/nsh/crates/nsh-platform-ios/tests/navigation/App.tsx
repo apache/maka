@@ -20,6 +20,7 @@ const pages: Route[] = [
 ];
 // Its row sits below the editor, which keeps its place on the root page.
 const responders: Route = { ...root, name: "Responders" };
+const horizontalPan: Route = { ...root, name: "Horizontal pan", headerVisible: true };
 // Each pad claims the finger; all but "open" keep native gestures out.
 const pads = [
   { id: "start", onStart: true, block: true },
@@ -34,6 +35,7 @@ function App() {
   const focused = signal(false);
   const blurDuringDrag = signal(false);
   const pad = signal("idle");
+  const panned = signal(0);
   return (
     <View style={{ flex: 1, paddingTop: 64, backgroundColor: "#ffffff" }}
       onTouchStart={() => down.set(true)}
@@ -43,6 +45,7 @@ function App() {
       <Text>{`dismissed:${dismissed()}`}</Text>
       <Text>{`focused:${focused()} blurDuringDrag:${blurDuringDrag()}`}</Text>
       <Text>{`pad:${pad()}`}</Text>
+      <Text>{`panned:${panned()}`}</Text>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) => (
           <NavPage
@@ -77,6 +80,17 @@ function App() {
                 <View role="button" onPress={() => nav.push(responders)} style={{ height: 50 }}>
                   <Text>{responders.name}</Text>
                 </View>
+                <View role="button" onPress={() => nav.push(horizontalPan)} style={{ height: 50 }}>
+                  <Text>{horizontalPan.name}</Text>
+                </View>
+              </If>
+              <If when={route.name === horizontalPan.name}>
+                <View
+                  testID="horizontal-pan"
+                  style={{ position: "absolute", left: 60, top: 320, width: 220, height: 80, backgroundColor: "#ddf4ff" }}
+                  panActivation={{ activeOffsetX: 18, failOffsetY: 12 }}
+                  onPanStart={() => panned.update((n) => n + 1)}
+                />
               </If>
               <If when={route.name === responders.name}>
                 <Each of={pads}>

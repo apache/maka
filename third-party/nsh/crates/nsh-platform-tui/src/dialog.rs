@@ -4,8 +4,10 @@
 //! Android's alerts): what is behind dims, the dialog is a cleared box with
 //! a rounded dim border, its title in the border, its message wrapped
 //! inside, and its buttons as `< Label >` in a row at the bottom right (an
-//! action sheet's options as rows); the focused button is reversed, the
-//! default one bold, a destructive one red. Every label is the app's.
+//! action sheet's options as rows). A long message ends in `…` to leave
+//! room for the buttons. A tall sheet scrolls to keep the focus visible.
+//! The focused button is reversed, the default one bold, a destructive one
+//! red. Every label is the app's.
 //!
 //! The oldest dialog shown is on top until answered; it takes every key and
 //! press. Left / Right, Up / Down and Tab / Shift+Tab move between the
@@ -25,7 +27,6 @@ use ratatui_core::{
     style::{Color, Modifier},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
     key_scheme,
@@ -76,6 +77,8 @@ pub(crate) struct SystemDialog {
     order: Vec<usize>,
     /// The focused entry of `order`.
     focused: usize,
+    /// The first visible entry of `order` on a sheet.
+    scroll: usize,
     /// The box, as last drawn.
     rect: Rect,
     /// Each shown button's Cells, by entry of `order`.
@@ -113,6 +116,7 @@ impl SystemDialog {
             dialog,
             order,
             focused,
+            scroll: 0,
             rect: Rect::default(),
             buttons: Vec::new(),
         }
@@ -213,33 +217,33 @@ impl SystemDialog {
                 None => format!("< {} >", self.dialog.buttons[i].text),
             })
             .collect();
-        let row: u16 = labels.iter().map(|l| width(l)).sum::<u16>()
-            + BUTTON_GAP * labels.len().saturating_sub(1) as u16;
-        let title = self.dialog.title.as_deref().unwrap_or_default();
-        let widest_option = labels.iter().map(|l| width(l)).max().unwrap_or(0);
-        let message = self.dialog.message.as_deref().unwrap_or_default();
-        let wanted = [
-            width(title) + 2,
-            width(message),
-            if self.dialog.sheet {
-                widest_option
-            } else {
-                row
-            },
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0)
-        .max(12)
-        .min(inner_max);
-        let lines = wrap(message, wanted);
-        let buttons_rows = if self.dialog.sheet {
-            self.order.len() as u16
+        let widths = labels.iter().map(|l| width(l));
+        let row = if self.dialog.sheet {
+            widths.max()
         } else {
-            u16::from(!self.order.is_empty())
+            widths.reduce(|row, w| row.saturating_add(BUTTON_GAP).saturating_add(w))
+        }
+        .unwrap_or(0);
+        let title = self.dialog.title.as_deref().unwrap_or_default();
+        let message = self.dialog.message.as_deref().unwrap_or_default();
+        let wanted = width(title)
+            .saturating_add(2)
+            .max(width(message))
+            .max(row)
+            .max(12)
+            .min(inner_max);
+        let lines = wrap(message, wanted);
+        let rows = usize::from(area.height - 2);
+        let button_rows = if self.dialog.sheet {
+            let keep_message = !lines.is_empty() && rows > 1;
+            labels.len().min(rows - usize::from(keep_message))
+        } else {
+            usize::from(!labels.is_empty())
         };
-        let gap = u16::from(!lines.is_empty() && buttons_rows > 0);
-        let height = (lines.len() as u16 + gap + buttons_rows + 2).min(area.height);
+        let remaining = rows - button_rows;
+        let gap = usize::from(!lines.is_empty() && button_rows > 0 && remaining > 1);
+        let message_rows = lines.len().min(remaining - gap);
+        let height = (message_rows + gap + button_rows + 2) as u16;
         let width = wanted + 4;
         let rect = Rect::new(
             area.x + (area.width - width) / 2,
@@ -252,22 +256,23 @@ impl SystemDialog {
         frame(buffer, rect, title, ramp);
         let inner = Rect::new(rect.x + 2, rect.y + 1, wanted, height.saturating_sub(2));
         let mut y = inner.y;
-        for line in &lines {
-            if y >= inner.bottom() {
-                break;
-            }
-            put(
+        for (i, line) in lines.iter().take(message_rows).enumerate() {
+            let cut = i + 1 == message_rows && lines.len() > message_rows;
+            let shown = put(
                 buffer,
                 inner.x,
                 y,
                 line,
-                inner.width,
+                inner.width - u16::from(cut),
                 Color::Reset,
                 Modifier::empty(),
             );
+            if cut {
+                buffer[(inner.x + shown, y)].set_symbol("…");
+            }
             y += 1;
         }
-        y += gap;
+        y += gap as u16;
         self.buttons.clear();
         let style = |dialog: &Self, entry: usize| {
             let button = &dialog.dialog.buttons[dialog.order[entry]];
@@ -297,10 +302,14 @@ impl SystemDialog {
             }
         };
         if self.dialog.sheet {
-            for (entry, label) in labels.iter().enumerate() {
-                if y >= inner.bottom() {
-                    break;
-                }
+            self.scroll = self
+                .scroll
+                .min(self.focused)
+                .max((self.focused + 1).saturating_sub(button_rows))
+                .min(labels.len().saturating_sub(button_rows));
+            self.buttons.resize(labels.len(), Rect::default());
+            let entries = labels.iter().enumerate().skip(self.scroll);
+            for (entry, label) in entries.take(button_rows) {
                 let (color, modifier) = style(self, entry);
                 let text = if ramp.is_some() {
                     label.as_str()
@@ -318,10 +327,10 @@ impl SystemDialog {
                         }
                     }
                 }
-                self.buttons.push(row);
+                self.buttons[entry] = row;
                 y += 1;
             }
-        } else if y < inner.bottom() {
+        } else if button_rows > 0 {
             let mut x = inner.right().saturating_sub(row.min(inner.width));
             for (entry, label) in labels.iter().enumerate() {
                 let (color, modifier) = style(self, entry);
@@ -330,7 +339,10 @@ impl SystemDialog {
                     band(buffer, Rect::new(x, y, shown, 1));
                 }
                 self.buttons.push(Rect::new(x, y, shown, 1));
-                x = (x + shown + BUTTON_GAP).min(inner.right());
+                x = x
+                    .saturating_add(shown)
+                    .saturating_add(BUTTON_GAP)
+                    .min(inner.right());
             }
         }
     }
@@ -479,13 +491,14 @@ pub(crate) fn put(
     let mut at = x;
     for grapheme in text.graphemes(true) {
         let text = crate::control::cell_text(grapheme);
-        let w = text.width() as u16;
+        let w = crate::grapheme_width(&text);
         if w == 0 {
             continue;
         }
-        if at + w > end {
+        if w > usize::from(end.saturating_sub(at)) {
             break;
         }
+        let w = w as u16;
         if grapheme.chars().any(char::is_control) || text.bytes().all(|b| b == b' ') {
             // Continuation Cells of a wide glyph are single spaces; keep
             // a blank run in that form rather than storing several spaces
@@ -505,7 +518,7 @@ pub(crate) fn put(
 }
 
 fn width(text: &str) -> u16 {
-    text.width().min(usize::from(u16::MAX)) as u16
+    crate::text_width(text).min(usize::from(u16::MAX)) as u16
 }
 
 /// `text` wrapped at words to lines of at most `room` Cells (a word wider
@@ -517,7 +530,7 @@ fn wrap(text: &str, room: u16) -> Vec<String> {
         let mut line = String::new();
         let mut used = 0;
         for word in paragraph.split_word_bounds() {
-            let w = word.width();
+            let w = crate::text_width(word);
             if used + w > room && used > 0 {
                 lines.push(std::mem::take(&mut line).trim_end().to_owned());
                 used = 0;
@@ -527,7 +540,7 @@ fn wrap(text: &str, room: u16) -> Vec<String> {
             }
             if w > room {
                 for grapheme in word.graphemes(true) {
-                    let g = grapheme.width();
+                    let g = crate::grapheme_width(grapheme);
                     if used + g > room {
                         lines.push(std::mem::take(&mut line));
                         used = 0;
@@ -683,6 +696,21 @@ mod tests {
             let rect = dialogs.shown[0].rect;
             assert_eq!(rect.intersection(area), rect, "{columns} columns: {rect:?}");
         }
+    }
+
+    #[test]
+    fn oversized_alert_content_fits_a_short_terminal() {
+        let mut alert = dialog(false);
+        alert.title = Some("T".repeat(70_000));
+        alert.message = Some("File\n".repeat(70_000));
+        alert.buttons[0].text = "Delete".repeat(12_000);
+        let mut dialogs = Dialogs::default();
+        dialogs.show(alert);
+        let area = Rect::new(0, 0, 32, 5);
+        let mut buffer = Buffer::empty(area);
+        dialogs.draw(&mut buffer, area, None);
+        assert!(text(&buffer, 1).contains("File…"));
+        assert!(text(&buffer, 3).contains("< Cancel >  < Delete"));
     }
 
     #[test]

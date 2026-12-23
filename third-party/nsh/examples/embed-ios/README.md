@@ -16,6 +16,7 @@ Signed packages (`nsh publish`; see `docs/dev/signed-packages.md`), e.g. updates
 ```swift
 let trust = try NshTrust(stateDirectory: applicationSupport.appendingPathComponent("nsh"))
 try trust.addRoot(rootPublicKey)                 // root.pub from `nsh keygen`
+let profile = NshTrust.hostProfile               // JSON: send it where packages come from
 let info = try await app.loadPackage(at: downloaded, trust: trust)
 ```
 

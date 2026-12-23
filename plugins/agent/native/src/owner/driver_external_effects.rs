@@ -1904,6 +1904,10 @@ fn persistence(error: impl std::fmt::Display) -> ToolError {
 mod tests {
     use super::*;
     use crate::executor::external::HostEffects;
+    use crate::remote_inference::{
+        protocol::{Discovery, ModelServerFrame},
+        write_frame,
+    };
     use maka_agent_facts::{
         input::{DeliveredMessage, MessageInput, RunInput},
         message::{MessageDisposition, Placement, RootSourceMessage},
@@ -1920,7 +1924,8 @@ mod tests {
         root::{RootNamespaces, RootOwner},
     };
     use maka_host_runtime::application::{
-        Attachments, NativeActivation, NativeRegistry, NativeServices,
+        Attachments, NativeActivation, NativeRegistry, NativeRequest, NativeServices,
+        PeerRootSummary, RootCallError, RootRouter, RootStream, Subscription,
         host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
     };
     use maka_packages::Package;
@@ -1971,6 +1976,253 @@ mod tests {
         }
     }
 
+    struct CatalogPeer(tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>);
+
+    impl RootRouter for CatalogPeer {
+        fn peers(&self) -> Vec<PeerRootSummary> {
+            vec![PeerRootSummary {
+                root_id: "peer".into(),
+                name: "Peer".into(),
+                online: true,
+                underlying_root_id: None,
+            }]
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: Value,
+            _: Attachments,
+            _: Option<Uuid>,
+        ) -> BoxFuture<'a, Result<Value, RootCallError>> {
+            unreachable!()
+        }
+
+        fn open_stream<'a>(
+            &'a self,
+            root: &'a str,
+            channel: &'a str,
+        ) -> BoxFuture<'a, Result<RootStream, RootCallError>> {
+            assert_eq!(
+                (root, channel),
+                ("peer", crate::remote_inference::MODEL_CHANNEL)
+            );
+            let (client, peer) = tokio::io::duplex(4096);
+            self.0.send(peer).unwrap();
+            Box::pin(async move { Ok(Box::new(client) as RootStream) })
+        }
+    }
+
+    fn zephyr_catalog(discovery: Discovery) -> ModelServerFrame {
+        ModelServerFrame::Catalog {
+            native: vec![
+                serde_json::from_value(json!({
+                    "selection": {"kind":"model", "connectionId":"cloud", "modelId":"zephyr"},
+                    "sourceName":"Cloud", "label":"Zephyr", "thinkingLevels":[]
+                }))
+                .unwrap(),
+            ],
+            external: vec![],
+            discovery,
+        }
+    }
+
+    async fn watch_peer_models(
+        host: &TestHost,
+        stop: CancellationToken,
+    ) -> (NativeRequest, Subscription) {
+        let request = host
+            .services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                stop,
+            )
+            .unwrap();
+        let watch = request
+            .subscribe(
+                "agent",
+                0,
+                "watchModels".into(),
+                json!({"query":"Zephyr"}),
+                Attachments::new(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        (request, watch)
+    }
+
+    #[tokio::test]
+    async fn model_picker_recovers_failed_discovery_and_settles_without_a_replacement() {
+        use maka_agent_api::contract::{ModelsPage, ModelsRead};
+        use tokio::time::{Duration, timeout};
+
+        let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+        let mut native = NativeRegistry::default();
+        native.set_root_router(Arc::new(CatalogPeer(tx)));
+        let host = TestHost::open(native).await;
+        let stop = CancellationToken::new();
+        let (request, mut watch) = watch_peer_models(&host, stop.clone()).await;
+        let mut failed = streams.recv().await.unwrap();
+        assert_eq!(watch.recv().await.unwrap()["refreshing"], true);
+        write_frame(
+            &mut failed,
+            &ModelServerFrame::Catalog {
+                native: vec![],
+                external: vec![],
+                discovery: Discovery::Failed,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(watch.recv().await.unwrap()["refreshing"], false);
+        assert!(streams.is_empty());
+
+        let search = || {
+            host.owner.models(
+                ModelsRead::Start {
+                    query: "Zephyr".into(),
+                },
+                &stop,
+            )
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                search().await.unwrap(),
+                ModelsPage::Ready {
+                    refreshing: true,
+                    ..
+                }
+            ));
+        }
+        let mut peer = timeout(Duration::from_secs(1), streams.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(failed);
+        write_frame(&mut peer, &zephyr_catalog(Discovery::Ready))
+            .await
+            .unwrap();
+        let ready = timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready["choices"][0]["label"], "Zephyr");
+        assert_eq!(ready["refreshing"], false);
+        assert!(streams.is_empty());
+
+        write_frame(&mut peer, &ModelServerFrame::CatalogRetired)
+            .await
+            .unwrap();
+        let retired = watch.recv().await.unwrap();
+        assert_eq!(retired["choices"], json!([]));
+        assert_eq!(retired["refreshing"], true);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        let settled = timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .expect("retired peer blocked the picker")
+            .unwrap();
+        assert_eq!(settled["refreshing"], false);
+        assert_eq!(settled["choices"], json!([]));
+        assert!(streams.is_empty());
+        drop(watch);
+        request.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_picker_streams_cached_page_before_peer_replies() {
+        use crate::remote_inference::{FrameReader, protocol::ModelClientFrame};
+        use maka_agent_api::contract::{ModelsPage, ModelsRead};
+        use tokio::time::{Duration, timeout};
+
+        let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+        let mut native = NativeRegistry::default();
+        native.set_root_router(Arc::new(CatalogPeer(tx)));
+        let host = TestHost::open(native).await;
+        let stop = CancellationToken::new();
+        let (request, mut watch) = watch_peer_models(&host, stop.clone()).await;
+        async fn settled(watch: &mut Subscription) -> Value {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let page = watch.recv().await.unwrap();
+                    if page["refreshing"] == false {
+                        return page;
+                    }
+                }
+            })
+            .await
+            .expect("catalog refresh did not settle")
+        }
+
+        let failed = timeout(Duration::from_secs(5), streams.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let first = timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .expect("watch blocked on peer")
+            .unwrap();
+        assert_eq!(first["kind"], "ready");
+        assert_eq!(first["refreshing"], true);
+        drop(failed);
+        assert_eq!(settled(&mut watch).await["choices"], json!([]));
+        let search = || {
+            host.owner.models(
+                ModelsRead::Start {
+                    query: "Zephyr".into(),
+                },
+                &stop,
+            )
+        };
+        for _ in 0..2 {
+            let page = timeout(Duration::from_secs(1), search())
+                .await
+                .expect("search blocked on peer")
+                .unwrap();
+            assert!(
+                matches!(page, ModelsPage::Ready { refreshing: true, choices, .. } if choices.is_empty())
+            );
+        }
+        let mut peer = timeout(Duration::from_secs(1), streams.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            FrameReader::new(&mut peer)
+                .read_frame::<ModelClientFrame>()
+                .await
+                .unwrap(),
+            Some(ModelClientFrame::WatchCatalog)
+        ));
+        write_frame(&mut peer, &zephyr_catalog(Discovery::Refreshing))
+            .await
+            .unwrap();
+        let pending = timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending["refreshing"], true);
+        assert_eq!(pending["choices"][0]["label"], "Zephyr");
+        write_frame(&mut peer, &zephyr_catalog(Discovery::Ready))
+            .await
+            .unwrap();
+        let updated = settled(&mut watch).await;
+        assert_eq!(updated["choices"][0]["label"], "Zephyr");
+        assert_eq!(updated["choices"][0]["hostRootId"], "peer");
+        assert!(
+            matches!(search().await.unwrap(), ModelsPage::Ready { refreshing: false, choices, .. } if choices.len() == 1 && choices[0].label == "Zephyr")
+        );
+        assert!(streams.is_empty());
+        drop(watch);
+        request.finish().await.unwrap();
+    }
+
     struct TestHost {
         _temp: tempfile::TempDir,
         _host: Arc<Host>,
@@ -1981,7 +2233,7 @@ mod tests {
     }
 
     impl TestHost {
-        async fn open() -> Self {
+        async fn open(mut native: NativeRegistry) -> Self {
             let temp = tempfile::tempdir().expect("tempdir");
             let root_owner = Arc::new(
                 RootOwner::create(
@@ -2018,7 +2270,6 @@ mod tests {
             let helper = std::env::current_exe().expect("current exe");
             let state_for_agent = state.clone();
 
-            let mut native = NativeRegistry::default();
             native
                 .insert(
                     crate::IMPLEMENTATION.into(),
@@ -2459,7 +2710,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interrupted_unadmitted_external_effect_converges_to_rejected_without_pending_row() {
-        let host = TestHost::open().await;
+        let host = TestHost::open(NativeRegistry::default()).await;
         let (session_id, _) = host.create_session("External Cancel Convergence").await;
         let empty = ContentBlob::json(&json!({})).expect("empty blob");
         let (run, spec, claim, _head, task, activation, _) = host
@@ -2637,7 +2888,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn side_fork_succeeds_over_historical_unadmitted_effect_and_rejects_admitted_unsettled() {
-        let host = TestHost::open().await;
+        let host = TestHost::open(NativeRegistry::default()).await;
         let backend_desc = ContentBlob::json(&json!({
             "selection": {
                 "executor": "external",

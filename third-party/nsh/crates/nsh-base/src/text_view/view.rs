@@ -16,7 +16,7 @@ use nsh_core::{
         PropError, Reactive, Renderer, Ret, ScrollIntent, StyleRefinement, TsTypes, ViewableItems,
         desktop::{MenuItem, popup_menu_at},
     },
-    geometry::{Length, Percentage},
+    geometry::{Edges, Length, Percentage},
     keymap::Modifiers,
     prelude::*,
 };
@@ -111,7 +111,9 @@ pub struct TextViewProps {
     /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
     /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
     /// the app's, shown everywhere in the view. Every choice is reported
-    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own.
+    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own;
+    /// `linkSchemes` restricts an item to links with one of those schemes,
+    /// `"path"` matching paths.
     /// The default is the link's two items; `[]` leaves every right click
     /// to the platform. Whether the text outside links listens (an item
     /// that is not a link's) is read when the view is made.
@@ -301,6 +303,10 @@ pub struct TextViewMenuItem {
     /// link-only.
     #[prop(default)]
     pub link_only: bool,
+    /// Restricts this item to links with one of these URI schemes.
+    /// `"path"` matches links without a scheme, including Windows drive paths.
+    #[prop(skip_none)]
+    pub link_schemes: Option<Vec<SharedString>>,
 }
 
 impl TextViewMenuItem {
@@ -317,6 +323,7 @@ impl TextViewMenuItem {
             id: id.into(),
             label: None,
             link_only: false,
+            link_schemes: None,
         }
     }
 
@@ -336,6 +343,35 @@ impl TextViewMenuItem {
     /// Whether this item appears only when right-clicking a link.
     fn of_link(&self) -> bool {
         self.link_only || self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+    }
+
+    fn visible_for(&self, url: Option<&str>) -> bool {
+        let Some(schemes) = &self.link_schemes else {
+            return url.is_some() || !self.of_link();
+        };
+        let Some(url) = url.map(str::trim) else {
+            return false;
+        };
+        if url.is_empty() || url.starts_with(['#', '?']) {
+            return false;
+        }
+        // `None`: a path (no scheme), matched by `"path"`.
+        let scheme = match url.split_once(':') {
+            Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
+            Some((name, _))
+                if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        };
+        schemes.iter().any(|s| match scheme {
+            Some(scheme) => s.as_ref() != "path" && s.eq_ignore_ascii_case(scheme),
+            None => s.as_ref() == "path",
+        })
     }
 }
 
@@ -783,7 +819,13 @@ pub struct TextViewCodeActionEvent {
 pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElement {
     let plugins = use_context::<MarkdownPlugins>().unwrap_or_default();
     let stream = super::stream::StreamController::new(props.markdown, props.stream_reveal);
-    let parsed = super::parse::document(props, stream.markdown, plugins.clone(), cx);
+    let parsed = super::parse::document(
+        props,
+        stream.markdown,
+        stream.has_backlog,
+        plugins.clone(),
+        cx,
+    );
     let source_document = parsed.document;
     let was_announced = std::cell::Cell::new(false);
     effect({
@@ -908,7 +950,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let has_text_menu = computed(move || {
         props
             .context_menu
-            .with(|items| items.iter().any(|item| !item.of_link()))
+            .with(|items| items.iter().any(|item| item.visible_for(None)))
     });
     dynamic(move || {
         parsed.track_source();
@@ -1402,6 +1444,15 @@ impl BlockChoices {
         signal(initial)
     }
 
+    fn has(&self, path: &str) -> bool {
+        let address = self.address(path);
+        let owners = self.document.with_untracked(|d| choice_owners(d, &address));
+        self.values
+            .borrow()
+            .get(&address)
+            .is_some_and(|choice| Some(&choice.owners) == owners.as_ref())
+    }
+
     fn set(&self, path: &str, value: bool) {
         let address = self.address(path);
         if let Some(owners) = self.document.with_untracked(|d| choice_owners(d, &address)) {
@@ -1562,6 +1613,24 @@ impl std::fmt::Debug for CodeHighlighter {
 }
 
 /// What the blocks of one run are made with: the props read.
+#[derive(Clone, Copy)]
+enum InheritedDone {
+    Static(bool),
+    Reactive(Memo<bool>),
+}
+
+impl InheritedDone {
+    fn reset_nested<E: Styled>(self, el: E) -> E {
+        match self {
+            Self::Static(false) => el,
+            Self::Static(true) => el.text_color(move || theme().foreground).no_underline(),
+            Self::Reactive(done) => el.style_when(done, |s| {
+                s.text_color(move || theme().foreground).no_underline()
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Cx {
     selectable: bool,
@@ -1589,7 +1658,7 @@ struct Cx {
     list_depth: std::cell::Cell<u8>,
     /// Inside a checked task item's content: its muted, struck-through
     /// style is inherited, so the items nested in it reset it.
-    in_done: std::cell::Cell<bool>,
+    in_done: InheritedDone,
     /// The line height of the text being made, which images in it are
     /// sized by.
     line: std::cell::Cell<f32>,
@@ -1641,7 +1710,7 @@ impl Cx {
             highlighter: use_context::<CodeHighlighter>(),
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
-            in_done: std::cell::Cell::new(false),
+            in_done: InheritedDone::Static(false),
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
@@ -1912,7 +1981,7 @@ impl Cx {
                 return dynamic(move || {
                     let mut current = cx.refresh();
                     if !is_terminal()
-                        && cx.props.options.get().streaming
+                        && (cx.props.options.get().streaming || cx.stream.has_backlog.get())
                         && current.render_table_actions.is_none()
                         && let Some((columns, align)) = table_shape.get()
                     {
@@ -1945,8 +2014,11 @@ impl Cx {
                 let cx = self.clone();
                 let props = cx.props;
                 let typed_empty = cx.typed.is_empty();
+                let stream_backlog = cx.stream.has_backlog;
                 let list_shape = computed(move || {
-                    if is_terminal() || !props.options.with(|o| o.streaming) {
+                    if is_terminal()
+                        || !(props.options.with(|o| o.streaming) || stream_backlog.get())
+                    {
                         return None;
                     }
                     block.with(|b| match b {
@@ -1962,7 +2034,7 @@ impl Cx {
                     })
                 });
                 let should_defer = computed(move || {
-                    !props.options.get().streaming
+                    !(props.options.get().streaming || stream_backlog.get())
                         && !is_terminal()
                         && props.streaming_caret.get().is_none()
                         && typed_empty
@@ -1990,6 +2062,18 @@ impl Cx {
             Block::List { .. } => return self.list(block, key, tail),
             Block::Details { open, .. } => {
                 let shown = self.choices.signal(&key, open);
+                let prop_open = computed(move || match block.get() {
+                    Block::Details { open, .. } => open,
+                    _ => unreachable!(),
+                });
+                let sync_choices = self.choices.clone();
+                let sync_key = key.clone();
+                effect(move || {
+                    let open = prop_open.get();
+                    if !sync_choices.has(&sync_key) {
+                        shown.set(open);
+                    }
+                });
                 let choices = self.choices.clone();
                 let choice_key = key.clone();
                 let children = computed(move || match block.get() {
@@ -2353,7 +2437,7 @@ impl Cx {
 
     fn list_static_item(
         &self,
-        (ordered, start, loose): (bool, u32, bool),
+        (ordered, start, loose, indent): (bool, u32, bool, ListIndent),
         item: &ListItem,
         i: usize,
         total: usize,
@@ -2382,7 +2466,7 @@ impl Cx {
             .child(inside);
         let mut item_cx = self.clone();
         item_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
-        item_cx.in_done = std::cell::Cell::new(done);
+        item_cx.in_done = InheritedDone::Static(done);
         let all_static = item.children.iter().all(|b| {
             matches!(
                 b,
@@ -2442,18 +2526,16 @@ impl Cx {
             let last_memo = computed(move || last);
             item_cx.blocks(container, children_memo, item_key.to_owned(), last_memo)
         };
-        let row = view()
-            .flex_row()
-            .when(self.in_done.get(), |v| {
-                v.text_color(move || theme().foreground).no_underline()
-            })
-            .map(|v| {
-                if task {
-                    v.gap(px(8.0)).ps(px(1.5))
-                } else {
-                    v.ps(px(LIST_INDENT))
+        let row = self.in_done.reset_nested(view().flex_row()).map(|v| {
+            if task {
+                v.gap(px(8.0)).ps(px(1.5))
+            } else {
+                match indent {
+                    ListIndent::Static(indent) => v.ps(px(indent)),
+                    ListIndent::Reactive(indent) => v.ps(move || px(indent.get())),
                 }
-            });
+            }
+        });
         self.part(row, Part::ListItem)
             .child(before)
             .child(self.part(content, Part::ListItemContent))
@@ -2461,7 +2543,7 @@ impl Cx {
 
     fn list_static_rows(
         &self,
-        shape: (bool, u32, bool),
+        (ordered, start, loose): (bool, u32, bool),
         items: &[ListItem],
         key: &str,
         tail: bool,
@@ -2469,10 +2551,11 @@ impl Cx {
     ) -> Vec<View> {
         let total = items.len();
         let depth = self.list_depth.get();
+        let indent = ListIndent::Static(list_indent(ordered, start, total));
         range
             .map(|i| {
                 self.list_static_item(
-                    shape,
+                    (ordered, start, loose, indent),
                     &items[i],
                     i,
                     total,
@@ -2544,6 +2627,17 @@ impl Cx {
                 })
             }
         });
+        let indent = computed(move || {
+            block.with(|b| match b {
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                    ..
+                } => list_indent(*ordered, *start, items.len()),
+                _ => LIST_INDENT,
+            })
+        });
         let key = key.to_owned();
         let depth = self.list_depth.get();
         let cx = self.clone();
@@ -2575,7 +2669,7 @@ impl Cx {
                             item_cx.caret_placed.set(false);
                         }
                         let el = item_cx.list_static_item(
-                            shape,
+                            (shape.0, shape.1, shape.2, ListIndent::Reactive(indent)),
                             &r.item,
                             r.index,
                             r.index + 1,
@@ -2718,7 +2812,7 @@ impl Cx {
                     view()
                         .flex_col()
                         .gap(px(ITEM_GAP))
-                        .ps(px(LIST_INDENT))
+                        .ps(px(list_indent(ordered, start, items.len())))
                         .children(rows)
                         .child(probe)
                         .into_element(),
@@ -2738,6 +2832,17 @@ impl Cx {
             _ => unreachable!(),
         });
         let ordered = matches!(block.get_untracked(), Block::List { ordered: true, .. });
+        let indent = computed(move || {
+            block.with(|b| match b {
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                    ..
+                } => list_indent(*ordered, *start, items.len()),
+                _ => LIST_INDENT,
+            })
+        });
         let kind = if ordered {
             Part::OrderedList
         } else {
@@ -2752,16 +2857,16 @@ impl Cx {
                 |(i, item): &(usize, ListItem)| (*i, item.checked.is_some()),
                 move |item, index| {
                     let key = format!("{key}.{}", item.get_untracked().0);
-                    let checked = item.get_untracked().1.checked;
-                    let task = checked.is_some();
-                    let done = checked == Some(true);
+                    let task = item.get_untracked().1.checked.is_some();
+                    let done = task.then(|| computed(move || item.get().1.checked == Some(true)));
                     let terminal = is_terminal();
                     let children = computed(move || item.get().1.children);
                     let last =
                         computed(move || tail.get() && index.get() + 1 == items.with(Vec::len));
                     let mut child_cx = cx.clone();
                     child_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
-                    child_cx.in_done = std::cell::Cell::new(done);
+                    child_cx.in_done =
+                        done.map_or(InheritedDone::Static(false), InheritedDone::Reactive);
                     let address = task.then(|| cx.choices.address(&key));
                     let marker_cx = cx.clone();
                     let marker = dynamic(move || {
@@ -2800,32 +2905,29 @@ impl Cx {
                                     _ => ITEM_GAP,
                                 })
                             })
-                            .when(done, |v| {
-                                v.text_color(move || theme().muted_foreground)
-                                    .line_through()
-                                    .text_decoration_color(move || {
-                                        theme().muted_foreground.opacity(0.6)
-                                    })
+                            .when_some(done, |v, done| {
+                                v.style_when(done, |s| {
+                                    s.text_color(move || theme().muted_foreground)
+                                        .line_through()
+                                        .text_decoration_color(move || {
+                                            theme().muted_foreground.opacity(0.6)
+                                        })
+                                })
                             })
                             .child(inside),
                         children,
                         key,
                         last,
                     );
-                    let row = view()
-                        .flex_row()
-                        .when(cx.in_done.get(), |v| {
-                            v.text_color(move || theme().foreground).no_underline()
-                        })
-                        .map(|v| {
-                            if terminal {
-                                v
-                            } else if task {
-                                v.gap(px(8.0)).ps(px(1.5))
-                            } else {
-                                v.ps(px(LIST_INDENT))
-                            }
-                        });
+                    let row = cx.in_done.reset_nested(view().flex_row()).map(|v| {
+                        if terminal {
+                            v
+                        } else if task {
+                            v.gap(px(8.0)).ps(px(1.5))
+                        } else {
+                            v.ps(move || px(indent.get()))
+                        }
+                    });
                     cx.part(row, Part::ListItem)
                         .child(before)
                         .child(cx.part(content, Part::ListItemContent))
@@ -2901,7 +3003,8 @@ impl Cx {
                 self.parts(marker, &parts).into_element()
             }
             None if terminal => {
-                let digits = (start as usize + total.saturating_sub(1)).to_string().len();
+                let digits =
+                    decimal_digits((start as usize).saturating_add(total.saturating_sub(1)));
                 let marker = if ordered {
                     format!("{:>digits$}. ", start as usize + index)
                 } else {
@@ -2970,13 +3073,14 @@ impl Cx {
                 // out of text selection and pointer hit-testing so drags
                 // across the indent or past an item's end never capture
                 // the marker.
+                let marker_box = MARKER_BOX.max(list_indent(ordered, start, index + 1));
                 let marker = self
                     .chrome(text(marker))
                     .absolute()
                     .top(px(0.0))
                     .end(relative(1.0))
-                    .w(px(MARKER_BOX))
-                    .pe(px(6.0))
+                    .w(px(marker_box))
+                    .pe(px(MARKER_GAP))
                     .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
@@ -3330,9 +3434,11 @@ impl Cx {
                 },
             ));
         let app_highlighter = self.highlighter.is_some();
+        let stream_backlog = self.stream.has_backlog;
         let streamed_code = computed(move || {
-            let built_in =
-                !is_terminal() && !app_highlighter && props.options.with(|o| o.streaming);
+            let built_in = !is_terminal()
+                && !app_highlighter
+                && (props.options.with(|o| o.streaming) || stream_backlog.get());
             if !built_in {
                 return None;
             }
@@ -3661,6 +3767,10 @@ impl Cx {
             })
             .into_element()
         };
+        // The button looks 24 x 24; its press area reaches the
+        // accessibility floor around it: 44 points on touch, 28 for a
+        // pointer. Slop never takes a press from a neighbor's frame.
+        let slop = px(if is_desktop() { 2.0 } else { 10.0 });
         view()
             .flex_row()
             .gap(px(4.0))
@@ -3668,6 +3778,7 @@ impl Cx {
             .h(px(24.0))
             .px(px(5.0))
             .rounded(px(6.0))
+            .hit_slop(Edges::all(slop))
             .items_center()
             .justify_center()
             .hover(|s| s.bg(theme().foreground.opacity(0.08)))
@@ -4483,31 +4594,25 @@ impl Cx {
             AccessibilityRole::ImageButton
         };
         if let Some(render) = &self.render_image {
-            // The renderer names its controls. Grouping them under the alt text hides them from screen readers.
             let el = render.render(format!("image:{key}"), InContext(image.clone(), context));
-            if let ImageFlow::Block(width) = flow {
-                return view()
-                    .w(move || width.get())
-                    .items_start()
-                    .when(is_link, |v| {
-                        v.role(role)
-                            .focusable(true)
-                            .element_ref(&target)
-                            .label(SharedString::from(image.alt.clone()))
-                            .on_press(press)
-                            .when_some(link_menu.clone(), |v, menu| v.on_context_menu(menu))
-                    })
-                    .child(el.w_full().when(!is_link, |el| {
-                        el.accessible(false)
-                            .label(SharedString::from(image.alt.clone()))
-                    }))
-                    .when_some(hint, |v, hint| v.child(hint.0))
-                    .into_element();
-            }
-            return el
-                .accessible(false)
-                .label(SharedString::from(image.alt.clone()))
-                .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+            let wrapper = if is_link {
+                view()
+                    .role(role)
+                    .focusable(true)
+                    .element_ref(&target)
+                    .label(SharedString::from(image.alt.clone()))
+            } else {
+                view().__fallback_image_button(&image.alt)
+            };
+            let wrapper = match flow {
+                ImageFlow::Block(width) => wrapper.w(move || width.get()),
+                ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)),
+            };
+            return wrapper
+                .on_press(press)
+                .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                .child(el)
+                .when_some(hint, |v, hint| v.child(hint.0))
                 .into_element();
         }
         // A source no image loads from (an email's `cid:` part the app
@@ -4701,9 +4806,9 @@ fn has_link_url(url: &str) -> bool {
 }
 
 /// What a right click shows of `items_prop`: over the link to `url`, every
-/// item; outside links, all but the link's. None when that is nothing, so
-/// the platform's own menu shows. Items are read untracked at click time so
-/// reactive label or selection changes never re-render the document.
+/// item visible for `url`; outside links, only non-link items. Items are read
+/// untracked at click time so reactive label or selection changes never
+/// re-render the document.
 fn context_menu_handler(
     items_prop: Prop<Vec<TextViewMenuItem>>,
     url: Option<SharedString>,
@@ -4711,18 +4816,19 @@ fn context_menu_handler(
     links: TextViewLinks,
 ) -> impl Fn(&ContextMenuEvent) + Clone + 'static {
     move |e: &ContextMenuEvent| {
-        let items: Vec<TextViewMenuItem> = items_prop
+        let items: Vec<_> = items_prop
             .get_untracked()
             .into_iter()
-            .filter(|item| url.is_some() || !item.of_link())
+            .filter(|item| item.visible_for(url.as_deref()))
+            .map(|item| (item.id, item.label))
             .collect();
         if items.is_empty() {
             return;
         }
         let menu = items
             .iter()
-            .map(|item| {
-                let id = item.id.clone();
+            .map(|(item_id, label)| {
+                let id = item_id.clone();
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
@@ -4741,13 +4847,13 @@ fn context_menu_handler(
                         },
                     ));
                 };
-                let entry = match &*item.id {
+                let entry = match item_id.as_ref() {
                     TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
                     TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
                     TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
                     other => MenuItem::new(other),
                 };
-                let entry = match &item.label {
+                let entry = match label {
                     Some(label) => entry.label(label.to_string()),
                     None => entry,
                 };
@@ -5163,10 +5269,36 @@ const BLOCK_GAP: f32 = BODY_SIZE * 0.75;
 const ITEM_GAP: f32 = BODY_SIZE * 0.25;
 /// The indent of list items, their markers in it (1.4em).
 const LIST_INDENT: f32 = BODY_SIZE * 1.4;
-/// The width of the box a list marker is right-aligned in, before the
-/// content (its overflow reaches left of the indent, as numbers past 9 do
-/// in a browser).
+// Extra leading indent per digit past single-digit ordered markers so wide
+// numbers stay inside x >= 0 when parent-viewport virtualization clips cells.
+const ORDERED_DIGIT_STEP: f32 = BODY_SIZE * 0.7;
+const MARKER_GAP: f32 = 6.0;
+/// Minimum width of the box a list marker is right-aligned in before content.
 const MARKER_BOX: f32 = BODY_SIZE * 3.0;
+
+#[derive(Clone, Copy)]
+enum ListIndent {
+    Static(f32),
+    Reactive(Memo<f32>),
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn list_indent(ordered: bool, start: u32, total: usize) -> f32 {
+    if !ordered {
+        return LIST_INDENT;
+    }
+    let last = (start as usize).saturating_add(total.saturating_sub(1));
+    let extra = decimal_digits(last).saturating_sub(1);
+    LIST_INDENT + extra as f32 * ORDERED_DIGIT_STEP
+}
 /// The size of a task item's box.
 const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.
@@ -5252,10 +5384,23 @@ impl ShownRuns {
 /// column and re-place every cell of every row. These tracks change only
 /// when the estimates do.
 fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
+    if floors.is_empty() {
+        return SharedString::from("");
+    }
+    // `Part::TableGrid` draws a 1 pt left border (`border_l_1`), so its
+    // content box is 1 pt narrower than its `min_w` (`rems(floors.sum())`).
+    // Reserve that 1 pt out of the track floors (and floor to 0.01 pt
+    // instead of rounding up) so the tracks never push the grid 1 pt past
+    // its own `min_w` and spuriously overflow `Part::TableScroll`.
+    let share = 1.0 / floors.len() as f32;
     floors
         .iter()
         .zip(widths)
-        .map(|(f, w)| format!("minmax({f:.2}rem, {:.2}fr)", w.max(*f).max(1.0)))
+        .map(|(f, w)| {
+            let floor =
+                (((*f * nsh_core::geometry::REM_SIZE.0 - share).max(0.0)) * 100.0).floor() / 100.0;
+            format!("minmax({floor:.2}px, {:.2}fr)", w.max(*f).max(1.0))
+        })
         .collect::<Vec<_>>()
         .join(" ")
         .into()
@@ -5627,6 +5772,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn context_menu_link_schemes() {
+        let mut item = TextViewMenuItem::new("custom");
+        assert!(item.visible_for(None));
+        assert!(!TextViewMenuItem::new("openLink").visible_for(None));
+        assert!(TextViewMenuItem::new("copyLink").visible_for(Some("#heading")));
+        item.link_schemes = Some(vec!["path".into(), "file".into(), "app+doc".into()]);
+        assert!(!item.visible_for(None));
+        for url in [
+            "docs/a.md",
+            "src/main.rs:42",
+            "/tmp/a",
+            r"C:\a",
+            "D:/a",
+            "FILE:///a",
+            "app+doc:1",
+        ] {
+            assert!(item.visible_for(Some(url)), "{url}");
+        }
+        for url in [
+            "",
+            " #heading",
+            "?q=1",
+            "https://x",
+            "mailto:a",
+            "data:text",
+            "app+doc2:x",
+            "path:x",
+        ] {
+            assert!(!item.visible_for(Some(url)), "{url}");
+        }
+        item.link_schemes = Some(vec![]);
+        assert!(!item.visible_for(Some("docs/a.md")));
+    }
+
+    #[test]
     fn streaming_table_retains_completed_cells_and_restores_column_floors() {
         let cell =
             |text: &str| super::super::TableCell::new(vec![Inline::Text { text: text.into() }]);
@@ -5654,10 +5834,11 @@ mod tests {
 
     #[test]
     fn table_tracks_share_the_spare_width_by_estimated_content() {
-        // Flexible shares, so measuring a cell again cannot move a column.
+        // Flexible shares, so measuring a cell again cannot move a column;
+        // 1 pt is reserved across the floors for `TableGrid`'s left border.
         assert_eq!(
             grid_tracks(&[10.0, 4.0], &[24.0, 0.5]),
-            "minmax(10.00rem, 24.00fr) minmax(4.00rem, 4.00fr)"
+            "minmax(159.50px, 24.00fr) minmax(63.50px, 4.00fr)"
         );
     }
 
@@ -6045,5 +6226,139 @@ mod tests {
         app.wait_for("label:Wrap code").unwrap();
         assert!(app.screen().selected("label:Wrap code").unwrap());
         assert!(!app.screen().shows("disclosed child"));
+    }
+
+    #[component]
+    fn StreamingFinishPreservesSource() -> impl IntoElement {
+        let streaming = signal(true);
+        let first = signal(None::<TextViewLinkTarget>);
+        let status = signal(String::from("ready"));
+        view()
+            .flex_col()
+            .child(
+                view()
+                    .test_id("finish")
+                    .h(px(30.0))
+                    .on_press(move || streaming.set(false)),
+            )
+            .child(view().test_id("check-old").h(px(30.0)).on_press(move || {
+                status.set(format!(
+                    "old {}",
+                    first
+                        .get_untracked()
+                        .is_some_and(|target| target.focus_native())
+                ))
+            }))
+            .child(text(move || status.get()))
+            .child(
+                text_view()
+                    .source_id("stream-msg")
+                    .markdown(
+                        "[keep](file.txt)
+
+<details><summary>Toggle</summary>
+
+inner
+
+</details>
+
+Middle
+
+42",
+                    )
+                    .options(move || MarkdownOptions {
+                        streaming: streaming.get(),
+                        ..MarkdownOptions::default()
+                    })
+                    .on_link_press(move |event: &TextViewLinkPressEvent| {
+                        let target = event.target.clone().expect("original Link capability");
+                        first.set(Some(target.clone()));
+                        status.set(format!("captured {}", target.focus_native()));
+                    }),
+            )
+    }
+
+    #[test]
+    fn streaming_finish_reveals_held_digits_without_replacing_source() {
+        use nsh_core::{Size, element::Root};
+        use nsh_testing::Headless;
+        let mut app = Headless::start(nsh_engine::EngineConfig {
+            viewport: Size::new(px(500.0), px(400.0)),
+            ..nsh_engine::EngineConfig::new(Root::of::<StreamingFinishPreservesSource>())
+        })
+        .unwrap();
+        app.wait_for("text:keep").unwrap();
+        assert!(!app.screen().shows("42"));
+        app.press("text:Toggle").unwrap();
+        app.wait_for("text:inner").unwrap();
+        app.press("text:keep").unwrap();
+        app.wait_for("captured true").unwrap();
+
+        app.press("id:finish").unwrap();
+        app.wait_for("text:42").unwrap();
+        assert!(app.screen().shows("inner"));
+        app.press("id:check-old").unwrap();
+        app.wait_for("old true").unwrap();
+    }
+
+    #[component]
+    fn StreamingDrainRepairsUntilDrained() -> impl IntoElement {
+        let streaming = signal(true);
+        let markdown = signal(SharedString::from("**Ready** "));
+        view()
+            .flex_col()
+            .child(
+                view()
+                    .test_id("append-and-finish")
+                    .h(px(30.0))
+                    .on_press(move || {
+                        markdown.set(
+                            "**Ready** **strongly emphasized phrase that drains across multiple frames**\n\n7"
+                                .into(),
+                        );
+                        streaming.set(false);
+                    }),
+            )
+            .child(
+                text_view()
+                    .source_id("drain-msg")
+                    .markdown(move || Some(markdown.get()))
+                    .options(move || MarkdownOptions {
+                        streaming: streaming.get(),
+                        ..MarkdownOptions::default()
+                    })
+                    .stream_reveal(move || {
+                        Some(crate::StreamReveal {
+                            active: streaming.get(),
+                            speed: 40.0,
+                            ..crate::StreamReveal::default()
+                        })
+                    }),
+            )
+    }
+
+    #[test]
+    fn stream_reveal_keeps_streaming_repair_until_backlog_drains() {
+        use nsh_core::{Size, element::Root};
+        use nsh_testing::Headless;
+        let mut config = nsh_engine::EngineConfig {
+            viewport: Size::new(px(500.0), px(400.0)),
+            ..nsh_engine::EngineConfig::new(Root::of::<StreamingDrainRepairsUntilDrained>())
+        };
+        config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+        let mut app = Headless::start(config).unwrap();
+        app.pause_clock().unwrap();
+        app.wait_for("text:Ready").unwrap();
+
+        app.press("id:append-and-finish").unwrap();
+        for _ in 0..15 {
+            app.run_for(std::time::Duration::from_millis(50)).unwrap();
+            let texts = app.screen().texts();
+            assert!(
+                texts.iter().all(|t| !t.contains("**")),
+                "streaming repair must stay active while backlog drains, got: {texts:?}"
+            );
+        }
+        app.wait_for("text:7").unwrap();
     }
 }

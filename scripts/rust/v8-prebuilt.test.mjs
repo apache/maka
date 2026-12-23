@@ -89,7 +89,7 @@ test('source-pinned V8 downloads validate before admission and remain usable off
     syncBuiltinESMExports();
     const pin = (bytes) => ({ url, sha256: createHash('sha256').update(bytes).digest('hex') });
     let attempt = 0;
-    const invoke = (cache) =>
+    const invoke = (cache, overrides) =>
       buildV8({
         root,
         target,
@@ -97,6 +97,7 @@ test('source-pinned V8 downloads validate before admission and remain usable off
         env: {},
         cache,
         directory: join(stage, 'attempt-' + attempt++),
+        ...overrides,
       });
     await writeFile(manifest, JSON.stringify({ [key]: pin(valid) }));
     const cache = join(stage, 'consumer');
@@ -157,7 +158,20 @@ test('source-pinned V8 downloads validate before admission and remain usable off
       await assert.rejects(invoke(join(stage, 'invalid-' + invalid)), /Invalid V8 prebuilt pin/);
     }
     await writeFile(manifest, '{}');
-    await assert.rejects(invoke(join(stage, 'missing-pin')), /source build selected/);
+    await assert.rejects(
+      invoke(join(stage, 'missing-pin-arm64'), { host: { platform: 'linux', arch: 'arm64' } }),
+      new RegExp(`${key}.*${target}.*cannot run Chromium's Linux_x64 Clang`),
+    );
+    assert.equal(spawnMock.mock.callCount(), 0);
+    await assert.rejects(
+      invoke(join(stage, 'missing-pin'), {
+        host: { platform: 'linux', arch: 'x64' },
+        compile: async () => {
+          throw new Error('source build selected');
+        },
+      }),
+      /source build selected/,
+    );
     await new Promise((resolve) => server.close(resolve));
     assert.deepEqual(await invoke(cache), result);
   } finally {

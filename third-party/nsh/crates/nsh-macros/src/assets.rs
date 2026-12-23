@@ -152,61 +152,163 @@ fn check_variant(file: &Path, points: (f64, f64), scale: f32) -> Result<(), Stri
     Ok(())
 }
 
+/// Skips an XML declaration (`<!DOCTYPE ...>`, etc.) starting at `rest`,
+/// respecting quoted literals, an internal subset (`[ ... ]`), and any
+/// comments or processing instructions inside it.
+fn skip_xml_declaration(rest: &str) -> Option<&str> {
+    let mut rest = rest.strip_prefix("<!")?;
+    let mut subset = false;
+    loop {
+        let at = rest.find(['"', '\'', '[', ']', '>', '<'])?;
+        let byte = rest.as_bytes()[at];
+        rest = &rest[at + 1..];
+        match byte {
+            b'"' | b'\'' => {
+                let end = rest.find(byte as char)?;
+                rest = &rest[end + 1..];
+            }
+            b'[' => subset = true,
+            b']' => subset = false,
+            b'>' if !subset => return Some(rest),
+            b'<' if subset => {
+                if let Some(after) = rest.strip_prefix("!--") {
+                    rest = &after[after.find("-->")? + 3..];
+                } else if let Some(after) = rest.strip_prefix('?') {
+                    rest = &after[after.find("?>")? + 2..];
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Locates the root `<svg` start tag after any BOM, whitespace, XML comments,
+/// processing instructions, CDATA sections, or `<!DOCTYPE ...>` declarations,
+/// returning the slice immediately following `<svg`.
+fn svg_root_rest(text: &str) -> Result<&str, String> {
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
+    loop {
+        rest = rest.trim_ascii_start();
+        let skipped = if let Some(after) = rest.strip_prefix("<?") {
+            after.find("?>").map(|i| &after[i + 2..])
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            after.find("-->").map(|i| &after[i + 3..])
+        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            after.find("]]>").map(|i| &after[i + 3..])
+        } else if rest.starts_with("<!") {
+            skip_xml_declaration(rest)
+        } else {
+            break;
+        };
+        rest = skipped.ok_or("no <svg> element")?;
+    }
+    rest.strip_prefix("<svg")
+        .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/'))
+        .ok_or_else(|| "no <svg> element".into())
+}
+
+/// The sizing attributes read from a root `<svg ...>` start tag.
+#[derive(Default)]
+struct SvgRootAttrs<'a> {
+    width: Option<&'a str>,
+    height: Option<&'a str>,
+    view_box: Option<&'a str>,
+}
+
+/// Parses the root `<svg ...>` start tag in a single quote-aware pass,
+/// returning trimmed values of `width`, `height`, and `viewBox` if present.
+fn parse_svg_root_attrs(mut rest: &str) -> Result<SvgRootAttrs<'_>, String> {
+    let mut attrs = SvgRootAttrs::default();
+    loop {
+        let before_ws = rest.len();
+        rest = rest.trim_ascii_start();
+        if rest.starts_with('>') || rest.starts_with("/>") {
+            return Ok(attrs);
+        }
+        if rest.is_empty() {
+            return Err("an unterminated <svg> tag".into());
+        }
+        if rest.len() == before_ws {
+            return Err("malformed <svg> tag".into());
+        }
+        let name_end = rest
+            .find(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/' | '<' | '"' | '\'')
+            })
+            .ok_or("an unterminated <svg> tag")?;
+        if name_end == 0 {
+            return Err("malformed <svg> tag".into());
+        }
+        let (name, after_name) = rest.split_at(name_end);
+        let after_name = after_name.trim_ascii_start();
+        let Some(after_eq) = after_name.strip_prefix('=') else {
+            return Err(if after_name.is_empty() {
+                "an unterminated <svg> tag".into()
+            } else {
+                "malformed <svg> tag".into()
+            });
+        };
+        let after_eq = after_eq.trim_ascii_start();
+        let Some(quote) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            return Err(if after_eq.is_empty() {
+                "an unterminated <svg> tag".into()
+            } else {
+                "malformed <svg> tag".into()
+            });
+        };
+        let after_open = &after_eq[1..];
+        let value_end = after_open.find(quote).ok_or("an unterminated <svg> tag")?;
+        let value = after_open[..value_end].trim();
+        rest = &after_open[value_end + 1..];
+        match name {
+            "width" if attrs.width.is_none() => attrs.width = Some(value),
+            "height" if attrs.height.is_none() => attrs.height = Some(value),
+            "viewBox" if attrs.view_box.is_none() => attrs.view_box = Some(value),
+            _ => {}
+        }
+    }
+}
+
 /// The natural size in points of the SVG document `text`, as the core's
 /// `svg::size` reads it: the root's `width` and `height` (absolute units:
 /// `px`, `pt`, `pc`, `mm`, `cm`, `in`; a percentage of the `viewBox`), one
 /// alone taking the other from the `viewBox`'s aspect ratio, else the
 /// `viewBox`'s size.
 fn svg_size(text: &str) -> Result<(f64, f64), String> {
-    let start = text.find("<svg").ok_or("no <svg> element")?;
-    let rest = &text[start + 4..];
-    let tag = &rest[..rest.find('>').ok_or("an unterminated <svg> tag")?];
-    let attr = |name: &str| -> Option<&str> {
-        let mut at = 0;
-        while let Some(i) = tag[at..].find(name) {
-            let i = at + i;
-            at = i + name.len();
-            let before = tag[..i].chars().next_back();
-            if !before.is_some_and(char::is_whitespace) {
-                continue;
-            }
-            let after = tag[at..].trim_start();
-            let Some(after) = after.strip_prefix('=') else {
-                continue;
-            };
-            let after = after.trim_start();
-            let quote = after.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-            let value = &after[1..];
-            return value.find(quote).map(|end| value[..end].trim());
-        }
-        None
-    };
-    let view_box = attr("viewBox").and_then(|v| {
+    let rest = svg_root_rest(text)?;
+    let attrs = parse_svg_root_attrs(rest)?;
+    let view_box = attrs.view_box.and_then(|v| {
         let n: Vec<f64> = v
-            .split(|c: char| c == ',' || c.is_whitespace())
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
             .filter(|s| !s.is_empty())
             .map(str::parse)
             .collect::<Result<_, _>>()
             .ok()?;
-        (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
+        (n.len() == 4 && n.iter().all(|v| v.is_finite()) && n[2] > 0.0 && n[3] > 0.0)
+            .then(|| (n[2], n[3]))
     });
     let length = |value: Option<&str>, of: Option<f64>| -> Result<Option<f64>, String> {
         let Some(value) = value else { return Ok(None) };
         if let Some(percent) = value.strip_suffix('%') {
             let p: f64 = percent
-                .trim()
                 .parse()
-                .map_err(|_| format!("bad length `{value}`"))?;
+                .ok()
+                .filter(|n: &f64| n.is_finite())
+                .ok_or_else(|| format!("bad length `{value}`"))?;
+            if p <= 0.0 {
+                return Err("an empty size".into());
+            }
             return Ok(of.map(|of| of * p / 100.0));
         }
         let split = value
-            .find(|c: char| c.is_ascii_alphabetic())
-            .unwrap_or(value.len());
+            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+            .len();
         let (number, unit) = value.split_at(split);
         let n: f64 = number
-            .trim()
             .parse()
-            .map_err(|_| format!("bad length `{value}`"))?;
+            .ok()
+            .filter(|n: &f64| n.is_finite())
+            .ok_or_else(|| format!("bad length `{value}`"))?;
         let scale = match unit {
             "" | "px" => 1.0,
             "pt" => 4.0 / 3.0,
@@ -214,16 +316,24 @@ fn svg_size(text: &str) -> Result<(f64, f64), String> {
             "mm" => 96.0 / 25.4,
             "cm" => 96.0 / 2.54,
             "in" => 96.0,
-            _ => {
+            "em" | "ex" => {
                 return Err(format!(
                     "length `{value}`: a size in em or ex depends on a font"
                 ));
             }
+            _ => return Err(format!("bad length `{value}`")),
         };
-        Ok(Some(n * scale))
+        let points = n * scale;
+        if !points.is_finite() {
+            return Err(format!("bad length `{value}`"));
+        }
+        if points <= 0.0 {
+            return Err("an empty size".into());
+        }
+        Ok(Some(points))
     };
-    let width = length(attr("width"), view_box.map(|v| v.0))?;
-    let height = length(attr("height"), view_box.map(|v| v.1))?;
+    let width = length(attrs.width, view_box.map(|v| v.0))?;
+    let height = length(attrs.height, view_box.map(|v| v.1))?;
     let size = match (width, height, view_box) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some((vw, vh))) => (w, w * vh / vw),
@@ -231,7 +341,14 @@ fn svg_size(text: &str) -> Result<(f64, f64), String> {
         (None, None, Some(v)) => v,
         _ => return Err("no width and height or viewBox: its size is what it draws".into()),
     };
-    if size.0 > 0.0 && size.1 > 0.0 {
+    if !size.0.is_finite()
+        || !size.1.is_finite()
+        || !(size.0 as f32).is_finite()
+        || !(size.1 as f32).is_finite()
+    {
+        return Err("a non-finite size".into());
+    }
+    if size.0 > 0.0 && size.1 > 0.0 && (size.0 as f32) > 0.0 && (size.1 as f32) > 0.0 {
         Ok(size)
     } else {
         Err("an empty size".into())
@@ -709,6 +826,98 @@ mod tests {
             "{icon}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_size_skips_prolog_and_rejects_non_svg_root_tags() {
+        assert_eq!(
+            svg_size(
+                "<!-- <svg> icon -->\n<svg width=\"24\" height=\"24\"><path d=\"M0 0\"/></svg>"
+            ),
+            Ok((24.0, 24.0))
+        );
+        assert_eq!(
+            svg_size(
+                "<?xml version=\"1.0\"?>\n\
+                 <!-- <svg width=\"1\" height=\"1\"> -->\n\
+                 <!DOCTYPE svg [ <!ENTITY a \"b>\"> <!ENTITY b \"<svg>\"> ]>\n\
+                 <svg width=\"32\" height=\"16\"/>"
+            ),
+            Ok((32.0, 16.0))
+        );
+        assert_eq!(
+            svg_size("\u{feff}<!-- comment --><svg width=\"12\" height=\"8\"/>"),
+            Ok((12.0, 8.0))
+        );
+        assert_eq!(
+            svg_size(
+                "<![CDATA[<svg width=\"1\" height=\"1\"/>]]><svg width=\"20\" height=\"10\"/>"
+            ),
+            Ok((20.0, 10.0))
+        );
+        assert!(svg_size(r#"<svg-icon width="24" height="24"/>"#).is_err());
+        assert!(svg_size(r#"<html><svg width="24" height="24"/></html>"#).is_err());
+        assert!(svg_size(r#"<!-- <svg width="24" height="24"/>"#).is_err());
+    }
+
+    #[test]
+    fn svg_size_parses_quoted_attributes_accurately() {
+        assert_eq!(
+            svg_size(r#"<svg aria-label="a > b" width="24" height="24"/>"#),
+            Ok((24.0, 24.0))
+        );
+        assert_eq!(
+            svg_size(r#"<svg aria-label='a > "b"' width = "16" height = '8'/>"#),
+            Ok((16.0, 8.0))
+        );
+        assert_eq!(
+            svg_size(r#"<svg data-note="width='1'" width="24" height="24"/>"#),
+            Ok((24.0, 24.0))
+        );
+        assert_eq!(
+            svg_size(
+                r#"<svg data-width="1" svg:width="2" WIDTH="3" viewbox="0 0 1 1" width="24" height="12"/>"#
+            ),
+            Ok((24.0, 12.0))
+        );
+        assert!(svg_size(r#"<svg aria-label="unterminated width="24" height="24">"#).is_err());
+    }
+
+    #[test]
+    fn svg_size_supports_scientific_notation_and_rejects_non_finite_lengths() {
+        let svg = |attrs: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {attrs}/>"#);
+        assert_eq!(
+            svg_size(&svg(r#"width="1e2" height="2.5e1px""#)),
+            Ok((100.0, 25.0))
+        );
+        assert_eq!(
+            svg_size(&svg(r#"width="1E2pt" height="5e-1in""#)),
+            Ok((100.0 * (4.0 / 3.0), 48.0))
+        );
+        assert_eq!(
+            svg_size(&svg(r#"width="1e2" viewBox="0 0 2e1 1e1""#)),
+            Ok((100.0, 50.0))
+        );
+        for invalid in [
+            r#"viewBox="0 0 inf 10""#,
+            r#"viewBox="inf 0 10 10""#,
+            r#"viewBox="0 0 NaN 10""#,
+            r#"width="inf" height="10""#,
+            r#"width="NaN" height="10""#,
+            r#"width="infpx" height="10""#,
+            r#"width="1e308in" height="10""#,
+            r#"width="inf%" viewBox="0 0 24 12""#,
+            r#"width="10%" height="10%""#,
+            r#"width="0" height="10""#,
+            r#"width="-10px" height="10""#,
+            r#"width="10vw" height="10""#,
+            r#"width="10 px" height="10""#,
+        ] {
+            assert!(
+                svg_size(&svg(invalid)).is_err(),
+                "expected Err for {invalid}"
+            );
+        }
     }
 
     #[test]

@@ -192,6 +192,25 @@ pub(crate) fn status_basis(status: &CredentialStatus) -> Option<CredentialVersio
     status.basis()
 }
 
+pub(crate) fn provider_credential_connection_ids(
+    tx: &Connection,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut stmt = tx.prepare_cached("SELECT locator FROM credentials")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut ids = std::collections::BTreeSet::new();
+    for raw in rows {
+        let raw = raw?;
+        if let Ok(CredentialLocator::Connection {
+            connection_id,
+            kind: ConnectionCredentialKind::Provider,
+        }) = serde_json::from_str::<CredentialLocator>(&raw)
+        {
+            ids.insert(connection_id);
+        }
+    }
+    Ok(ids)
+}
+
 pub(crate) fn advance(tx: &Connection) -> Result<u64> {
     let previous: i64 = tx
         .prepare_cached("SELECT revision FROM credential_vault WHERE singleton = 1")?

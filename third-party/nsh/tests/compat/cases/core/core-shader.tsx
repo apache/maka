@@ -24,6 +24,7 @@ function App() {
         source={SOURCE}
         uniforms={{ level: 0.8, tint: "#3366ff", center: [0.5, 0.5], glow }}
         paused={false}
+        frameRate={30}
         onError={({ message }) => error.set(message)}
         style={{ width: 200, height: 100, borderRadius: 12, padding: 10 }}
       >

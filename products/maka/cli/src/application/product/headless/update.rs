@@ -587,19 +587,7 @@ struct IsolatedPlugin {
 fn declarations_from(
     available: &[Package],
 ) -> Result<maka_plugin_core::package::Packages, HostError> {
-    let mut declarations = maka_plugin_core::package::Packages::default();
-    for package in available {
-        declarations.insert_checked(
-            package.application_ref(),
-            package
-                .manifest()
-                .application
-                .as_ref()
-                .ok_or("missing application declaration")?
-                .clone(),
-        )?;
-    }
-    Ok(declarations)
+    maka_packages::application_packages(available).map_err(|e| HostError::from(e.to_string()))
 }
 
 fn has_disabled_prefix(overrides: &[Override], path: &[String]) -> bool {
@@ -2555,5 +2543,61 @@ mod tests {
         assert!(!input.instances["gateway"].disabled);
         assert!(!input.instances["agent"].disabled);
         assert!(Plan::prepare(&input, &declarations, &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn upgrade_declarations_and_selected_preserve_pure_room_space_packages() {
+        let agent = host_pkg(
+            "maka.agent",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "agent".into(),
+                Export {
+                    contract: agent_contract(false, false),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let pure_room = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "id": "m4n5ter.room-poker",
+                    "displayName": "Texas Hold'em Poker",
+                    "version": "0.1.0",
+                    "roomSpaces": [{
+                        "id": "poker",
+                        "displayName": "Texas Hold'em",
+                        "description": "Poker",
+                        "hostEntry": "dist/room.host.js",
+                        "uiEntry": "dist/room.ui.js",
+                        "capabilities": ["reliable", "datagram"]
+                    }]
+                }))
+                .unwrap(),
+            ),
+            ("dist/room.host.js".into(), b"export default {};".to_vec()),
+            (
+                "dist/room.ui.js".into(),
+                b"export default () => null;".to_vec(),
+            ),
+        ]))
+        .unwrap();
+
+        let declarations = declarations_from(&[agent.clone(), pure_room.clone()]).unwrap();
+        assert!(declarations.get(&agent.application_ref()).is_some());
+        assert!(declarations.get(&pure_room.application_ref()).is_none());
+
+        let input = Input {
+            base: None,
+            ui: None,
+            instances: BTreeMap::from([("agent".into(), pinned_node(1, &agent, BTreeMap::new()))]),
+        };
+        let kept =
+            crate::application::product::selected(&input, &[], &[agent.clone(), pure_room.clone()])
+                .unwrap();
+        let kept_ids: Vec<&str> = kept.iter().map(|p| p.manifest().id.as_str()).collect();
+        assert!(kept_ids.contains(&"maka.agent"));
+        assert!(kept_ids.contains(&"m4n5ter.room-poker"));
     }
 }

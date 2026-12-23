@@ -1,8 +1,8 @@
 ---
 title: 画布
 description: 用 TSX 和 Rust 在画布上绘图：2D 操作、路径与 SVG 路径数据、渐变、文字、图片、根据 signal 重绘，以及用动画值驱动绘制动画。
-order: 44
-group: ui
+order: 70
+group: interaction
 demo: guide-canvas
 ---
 

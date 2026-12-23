@@ -1,8 +1,8 @@
 ---
 title: Device and environment
 description: Reading the window size, color scheme, font scale, safe areas, the platform, pixel density and layout direction, and reacting when they change.
-order: 47
-group: ui
+order: 100
+group: interaction
 demo: guide-device
 ---
 
@@ -234,7 +234,7 @@ text("Today")
 
 Read `font_scale()` to adapt layout that does not follow text automatically, such as switching a row to a column when the text gets large: `.style_when(|| font_scale() > 1.3, |s| s.flex_col())` in Rust, `flexDirection: fontScale() > 1.3 ? "column" : "row"` in TSX.
 
-The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text.
+The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow the whole interface, an embedding app sets its [interface zoom](#interface-zoom).
 
 `set_font_scale(Some(1.3))` (TSX: `setFontScale(1.3)` from `nsh`) shows the app's text at a size of its own, for a text size setting in the app. It is how a desktop app offers one: on macOS, `fontScale()` is otherwise always 1. `font_scale()` reads it at once and every text that allows font scaling is laid out again, as when the user changes the system's setting. It holds when the system's setting changes and over an [embedding app's](#in-an-embedding-app) text size; `None` (`"system"`) follows them again. A scale that is not a finite number above 0 throws a `TypeError` in TSX. The app sets it while it runs: to keep the user's choice, store it and set it again at launch.
 
@@ -333,6 +333,7 @@ An app shown inside a native app that sets its own language has that language fi
 The systems keep a few settings of how the user reads times, weeks and measurements beside the language (Language & Region on iPhone and Mac, regional preferences on Android, Region on Windows):
 
 - `hour_cycle` (TSX: `hourCycle`): 12- or 24-hour time, as `Intl` names its hour cycles: `h12` (`12:30 PM`), `h23` (`00:30`), and the rarer `h11` (`0:30 PM`) and `h24` (`24:30`).
+- `short_date_pattern` (TSX: `shortDatePattern`): the short date format, as an ICU / CLDR date pattern (`M/d/yy`, `dd.MM.y`, `y-MM-dd`). On Linux and the web, which tell no such setting, it is the region's (CLDR's for common languages, else `y-MM-dd`).
 - `first_day_of_week` (TSX: `firstDayOfWeek`): the day weeks start on, a calendar's first column; TSX numbers it as ISO 8601 does, 1 for Monday to 7 for Sunday.
 - `measurement_system` (TSX: `measurementSystem`): `metric`, `us` (feet, miles, pounds, gallons) or `uk` (metric, with miles and pints).
 - `temperature_unit` (TSX: `temperatureUnit`): `celsius` or `fahrenheit`.
@@ -404,6 +405,14 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 ## In an embedding app
 
 An app shown inside a native app follows that app's own settings when it sets them: the embedding APIs' locale and text size (`AppView::set_locale` and `set_font_scale` in Rust on [GPUI](./gpui.md), [macOS](./macos.md), [Linux](./linux.md) and [Windows](./windows.md), `locale` and `fontScale` in Swift on [iOS](./ios.md), `setLocale` and `setFontScale` in Java on [Android](./android.md)) stand in for the system's language and text size. `locale()`, `localeSettings()`'s languages (the embedding app's language first), `Intl`, `fontScale()` and text follow them at once, as they follow a system change, and the system's come back when the embedding app clears them. Use them when the native app lets its users choose a language or a text size of its own. The app's own language and text size (`setLocale`, `setFontScale`) win over the embedding app's while the app sets them.
+
+### Interface zoom
+
+A desktop app that offers an interface zoom (as code editors and browsers do) draws the app larger or smaller as a whole: `AppView::set_ui_scale(1.25)` in Rust on GPUI, macOS, Linux and Windows, `uiScale` in Swift on iOS, `setUiScale` in Java on Android, the `uiScale` option and `player.setUiScale` on the [web](./web.md). Text, spacing, sizes, corner radii, borders, shadows, images and icons grow together, on whole device pixels, so a hairline stays one pixel thick. The scale goes from 0.5 to 3 (1 is the default); a value outside is held to the range, and one that is not a number above 0 counts as 1.
+
+The app needs nothing for it: it keeps laying out in its own points, in a window that many times smaller. `windowSize()` and the size classes read that window, so a wide window zoomed in can reach a narrower breakpoint, as a page does under a browser's zoom; `pixelRatio()` is the display's pixels per point times the scale; positions in events, layouts and scroll offsets are the app's points. A change of the scale lays the app out again where it is: views keep their state and focus, and scroll views keep the content at their start. What the system draws keeps the system's size: menus, alerts, pickers, title bars and the text cursor; a web view's frame grows with the app and its page keeps its own zoom.
+
+Interface zoom and text size are two conventions. The text size is a phone's system setting: it grows text, and boxes sized by their text, and keeps every other length. Interface zoom is a desktop app's setting: it grows the whole interface. They multiply: with a text size of 1.2 and a zoom of 1.25, text is drawn 1.5 times its size. `fontScale()` reads the text size alone.
 
 ## In the background
 
@@ -621,7 +630,8 @@ come from the browser and follow it live.
 
 In a terminal ([the terminal backend](./tui.md)), `platform.idiom` is `"terminal"`, `platform.desktop` is `true` and
 `platform.os` is the machine's own system. `colorScheme()` follows the terminal's background, `reduceMotion()` is
-`true`, and the safe area and the keyboard height are 0.
+`true`, and the keyboard height is 0. The root's bottom safe area is one row while it hosts a
+`ToastStack` and the terminal has at least two rows. All other insets are 0.
 
 ## The app's data directory
 

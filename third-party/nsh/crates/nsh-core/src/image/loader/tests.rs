@@ -483,6 +483,39 @@ fn redirects_never_go_from_https_to_http() {
 }
 
 #[test]
+fn a_new_engines_assets_do_not_find_the_bytes_of_one_that_ended() {
+    let loader = own_loader();
+    let engine = |bytes: &'static [u8]| Context {
+        read_asset: Some(Arc::new(move |_: &str| Ok(bytes.to_vec()))),
+        ..Context::default()
+    };
+    let read = |context: &Context| {
+        let (tx, rx) = mpsc::channel();
+        loader
+            .read(
+                asset(context, "asset:/logo.svg"),
+                context,
+                Priority::Normal,
+                None,
+                Box::new(move |r| tx.send(r.map(|b| b.to_vec())).unwrap()),
+            )
+            .detach();
+        next(&rx)
+    };
+    let first = engine(b"first");
+    assert_eq!(read(&first), Ok(b"first".to_vec()));
+    // The loader's thread lets go of the reader a moment after it answers.
+    while Arc::strong_count(first.read_asset.as_ref().unwrap()) > 1 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(first);
+    // Another engine's reader of the same size takes the freed address, which
+    // names it no more than it named the first.
+    let second = engine(b"second");
+    assert_eq!(read(&second), Ok(b"second".to_vec()));
+}
+
+#[test]
 fn encoded_bytes_are_kept_least_recently_used_out() {
     let mut l3 = Encoded::new(100);
     l3.insert("big", vec![0; 26].into());
@@ -658,6 +691,39 @@ fn resolves_uris() {
 }
 
 #[test]
+fn an_asset_s_query_and_fragment_name_the_same_file() {
+    let http = AssetBase::Http("http://10.0.0.2:8080/assets/".into());
+    let key = |uri, base| resolve(uri, base).map(|l: Location| l.key());
+    // Over HTTP the server is asked for the URI as it is.
+    assert_eq!(
+        key("asset:/img/a.png?v=1", Some(&http)).as_deref(),
+        Some("http://10.0.0.2:8080/assets/img/a.png?v=1")
+    );
+    // In the app's files: the file of the path.
+    let files = std::env::temp_dir().join(format!("nsh-asset-query-{}", std::process::id()));
+    std::fs::create_dir_all(files.join("img")).unwrap();
+    std::fs::write(files.join("img/a.png"), b"png").unwrap();
+    let file = files.join("img").join("a.png");
+    for base in [
+        AssetBase::Directory(files.clone()),
+        AssetBase::Directories(vec![files.join("missing"), files.clone()]),
+    ] {
+        for uri in [
+            "asset:/img/a.png?v=1",
+            "asset:/img/a.png#top",
+            "asset:/img/a.png?v=1#top",
+        ] {
+            assert!(
+                matches!(resolve(uri, Some(&base)), Some(Location::File(ref path)) if *path == file),
+                "{uri} in {base:?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&files);
+    assert_eq!(density("asset:/logo@2x.png?v=1"), 2.0);
+}
+
+#[test]
 fn density_ignores_remote_query_and_fragment() {
     assert_eq!(density("https://example.com/logo@2x.png?v=1.2"), 2.0);
     assert_eq!(
@@ -787,7 +853,11 @@ fn wanted_sizes_pick_buckets_by_natural_size() {
     };
     assert_eq!(want.longest(Natural::Pixels(4000, 3000), 1.0, None), 256);
     assert_eq!(want.longest(Natural::Pixels(120, 90), 1.0, None), 120);
-    // An SVG is drawn at its bucket, whatever its own size.
+    // An SVG in a box past the exact cap (100pt at 2x is 200 device
+    // px here) rasterizes at the bucket (256), whatever its own
+    // size; a large bitmap keeps the bucket above too. At or below
+    // the cap an SVG rasterizes at the box's exact device size (see
+    // decoded.rs tests).
     let icon = Natural::Vector(size(Points(24.0), Points(24.0)));
     assert_eq!(want.longest(icon, 1.0, None), 256);
     assert_eq!(Want::natural(2.0).longest(icon, 1.0, None), 64);

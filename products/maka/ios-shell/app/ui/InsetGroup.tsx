@@ -18,7 +18,7 @@
  */
 
 import { Text, View, token, type JSX } from 'nsh';
-import { spacing, type } from '../theme/tokens';
+import { motion, spacing, type } from '../theme/tokens';
 import { Icon } from './Icon';
 
 export function GroupHeader(props: { title: string; trailing?: JSX.Element; variant?: 'glass' }) {
@@ -262,7 +262,7 @@ export function GroupRow(props: {
           accessibilityState={{ selected: props.selected }}
           accessibilityValue={value()}
           onPress={props.onPress}
-          class="active:bg-row-pressed transition-colors duration-150"
+          class={`active:bg-row-pressed transition-colors duration-${motion.release} motion-reduce:transition-none`}
           activeStyle={
             props.variant === 'glass' ? { backgroundColor: token('glass-action-bg') } : undefined
           }

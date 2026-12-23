@@ -72,6 +72,7 @@ import {
   captionTextStyle,
   ink,
   menuDetailTextStyle,
+  motion,
   PILL,
   quietFocusStyle,
   radius,
@@ -156,7 +157,7 @@ function VariantMethodSwitch(p: {
                   selected={sel()}
                   disabled={p.disabled}
                   onPress={() => !p.disabled && !sel() && p.onChange(c().value)}
-                  style={{ ...tabStyle, transitionDuration: reduceMotion() ? 0 : 120 }}
+                  style={{ ...tabStyle, transitionDuration: reduceMotion() ? 0 : motion.hoverIn }}
                   hoverStyle={{ backgroundColor: sel() ? 'transparent' : stateLayer('hover') }}
                   activeStyle={{
                     backgroundColor: sel() ? 'transparent' : stateLayer('press'),

@@ -69,6 +69,28 @@ export function parseWorkerPillTitle(title: string): WorkerPillTitle {
   };
 }
 
+/** Strip inline Markdown markers so single-line worker pills never leak raw backticks or formatting tokens. */
+export function stripWorkerPillMarkdown(text: string): string {
+  const codeSpans: string[] = [];
+  const protectedText = text.replace(/`+([^`\n]*)`*/g, (_, code: string) => {
+    const index = codeSpans.push(code) - 1;
+    return `\uE000${index}\uE001`;
+  });
+  const cleaned = protectedText
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)/gm, '')
+    .replace(/(?<!\w)\*\*(?=\S)((?:(?!\*\*).)*?)(?<=\S)\*\*(?!\w)/g, '$1')
+    .replace(/(?<![\w.])__(?=\S)((?:(?!__).)*?)(?<=\S)__(?![\w.])/g, '$1')
+    .replace(/(?<!\w)~~(?=\S)((?:(?!~~).)*?)(?<=\S)~~(?!\w)/g, '$1')
+    .replace(/(?<!\w)\*(?=\S)([^*\n]*?)(?<=\S)\*(?!\w)/g, '$1')
+    .replace(/(?<![\w.])_(?=\S)([^_\n]*?)(?<=\S)_(?![\w.])/g, '$1');
+  return cleaned
+    .replace(/\uE000(\d+)\uE001/g, (_, idx: string) => codeSpans[Number(idx)] ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
   const { activity, progress } = worker;
   const detail = progress?.detail;
@@ -124,9 +146,11 @@ export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
     case 'read':
       if (detail) return tr('Reading {detail}', { detail });
       break;
-    case 'summary':
-      if (detail) return detail;
+    case 'summary': {
+      const cleaned = detail ? stripWorkerPillMarkdown(detail) : '';
+      if (cleaned) return cleaned;
       break;
+    }
   }
   return tr('Worker running');
 }

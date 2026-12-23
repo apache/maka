@@ -17,6 +17,9 @@
 //! a scroll of the gallery's Lists (a shadow on every card) was composited
 //! at ~60 of 120 Hz with them. Inset shadows are clipped by their holder's
 //! rounded bounds for the same reason, masked only for differing corners.
+//! The window server also blurs a shadow again whenever its path changes: a
+//! blurred inset shadow whose box changes size is drawn once into a picture
+//! that stretches instead ([`InsetCaster`]).
 //! In-process renderings (`shot`) do not show unmasked outer shadows.
 
 use std::cell::Cell;
@@ -38,7 +41,7 @@ use objc2_app_kit::{
     NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGMutablePath;
+use objc2_core_graphics::{CGImage, CGMutablePath};
 use objc2_foundation::{
     NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSString, ns_string,
 };
@@ -109,7 +112,7 @@ pub(crate) struct Visual {
     /// The holder masked to all but the box, and one caster per shadow.
     shadows: Option<(Retained<CALayer>, Vec<Retained<CAShapeLayer>>)>,
     /// The holder clipped to the padding box, and one caster per shadow.
-    insets: Option<(Retained<CALayer>, Vec<Retained<CAShapeLayer>>)>,
+    insets: Option<(Retained<CALayer>, Vec<InsetCaster>)>,
     gradients: Vec<Retained<CAGradientLayer>>,
     outline: Option<Retained<CAShapeLayer>>,
     /// The black veil `brightness()` below 1 draws.
@@ -123,6 +126,37 @@ pub(crate) struct Visual {
     mask_image: Option<Retained<CAGradientLayer>>,
     /// `clipPath`'s shape layer.
     clip: Option<Retained<CAShapeLayer>>,
+}
+
+/// Draws one inset shadow.
+///
+/// The window server blurs a shadow again each time its path changes, so a
+/// box that changes size every frame (a split being dragged) paid for a blur
+/// of its whole area each time. Away from the corners an inset shadow only
+/// repeats along its edges: once the box changes size under the same shadow,
+/// one picture of the corners draws it at every size, its middle stretched
+/// (`contentsCenter`). A box that keeps its size, or a shadow that animates,
+/// never needs the picture and casts as before.
+struct InsetCaster {
+    /// Casts the shadow from its path, or holds `slice`.
+    layer: Retained<CAShapeLayer>,
+    /// The stretching picture, while it draws the shadow.
+    slice: Option<Retained<CALayer>>,
+    /// What the last pass drew, and the padding box's size then.
+    last: Option<(InsetShape, CGSize)>,
+}
+
+impl AsRef<CALayer> for InsetCaster {
+    fn as_ref(&self) -> &CALayer {
+        &self.layer
+    }
+}
+
+/// All an inset shadow's look depends on but the box's size.
+#[derive(Clone, Copy, PartialEq)]
+struct InsetShape {
+    shadow: BoxShadow,
+    radii: CornerRadii,
 }
 
 /// What draws a view's backdrop.
@@ -1060,7 +1094,7 @@ impl Visual {
                 mask.setPath(Some(&rounded(padding, inner_radii)));
             }
         }
-        resize(casters, shadows.len(), holder, CAShapeLayer::new);
+        resize(casters, shadows.len(), holder, InsetCaster::new);
         // A frame around the box, which the mask hides.
         let content = CGMutablePath::new();
         // SAFETY: valid mutable paths, a null transform.
@@ -1068,7 +1102,15 @@ impl Visual {
             CGMutablePath::add_rect(Some(&content), std::ptr::null(), grow(local, 8.0));
             CGMutablePath::add_rect(Some(&content), std::ptr::null(), local);
         }
-        for (l, s) in casters.iter().zip(shadows.iter().rev()) {
+        for (caster, s) in casters.iter_mut().zip(shadows.iter().rev()) {
+            caster.layer.setFrame(local);
+            let shape = InsetShape {
+                shadow: **s,
+                radii: inner_radii,
+            };
+            if caster.stretch(shape, padding) {
+                continue;
+            }
             let reach = (s.offset_x.0.abs().max(s.offset_y.0.abs())
                 + s.spread.0.abs()
                 + s.blur.0 * 2.0
@@ -1086,8 +1128,7 @@ impl Visual {
                 CGMutablePath::add_rect(Some(&path), std::ptr::null(), grow(local, reach));
             }
             add_reversed(&path, hole, grown(inner_radii, -s.spread));
-            l.setFrame(local);
-            cast(l, &path, &content, s, 0.0, 0.0);
+            cast(&caster.layer, &path, &content, s, 0.0, 0.0);
         }
     }
 
@@ -1615,12 +1656,154 @@ fn cast(
     l.setShadowRadius(s.blur.0 as CGFloat / 2.0);
 }
 
+impl InsetCaster {
+    fn new() -> Self {
+        Self {
+            layer: CAShapeLayer::new(),
+            slice: None,
+            last: None,
+        }
+    }
+
+    /// Draws `shape` in the box `padding` as a stretched picture, if the box
+    /// changes size under it. Returns whether it did; else the caller casts
+    /// the shadow.
+    fn stretch(&mut self, shape: InsetShape, padding: CGRect) -> bool {
+        let same = self
+            .last
+            .replace((shape, padding.size))
+            .is_some_and(|(last, size)| {
+                last == shape && (self.slice.is_some() || size != padding.size)
+            });
+        let edge = shape.edge();
+        let fits = padding.size.width.min(padding.size.height) >= 2.0 * edge + SLICE_MIDDLE;
+        if !(same && fits && shape.shadow.blur > Points::ZERO && edge <= SLICE_EDGE_MAX) {
+            if let Some(slice) = self.slice.take() {
+                slice.removeFromSuperlayer();
+            }
+            return false;
+        }
+        if self.slice.is_none() {
+            let Some(picture) = shape.picture() else {
+                return false;
+            };
+            let slice = CALayer::new();
+            // SAFETY: a CGImage is valid layer contents.
+            unsafe { slice.setContents(Some(picture.as_ref())) };
+            slice.setContentsScale(SLICE_SCALE);
+            let side = 2.0 * edge + SLICE_MIDDLE;
+            slice.setContentsCenter(CGRect::new(
+                CGPoint::new(edge / side, edge / side),
+                CGSize::new(SLICE_MIDDLE / side, SLICE_MIDDLE / side),
+            ));
+            slice.setOpacity((shape.shadow.color.0 & 0xff) as f32 / 255.0);
+            self.layer.setPath(None);
+            self.layer.setShadowPath(None);
+            self.layer.setShadowOpacity(0.0);
+            self.layer.addSublayer(&slice);
+            self.slice = Some(slice);
+        }
+        if let Some(slice) = &self.slice {
+            slice.setFrame(padding);
+        }
+        true
+    }
+}
+
+/// The scale of an inset shadow's picture: a Retina display's, which a
+/// display of a lower scale draws as well, so it outlives a move between
+/// displays.
+const SLICE_SCALE: CGFloat = 2.0;
+/// The stretched middle of the picture, in points.
+const SLICE_MIDDLE: CGFloat = 2.0;
+/// The widest edge a picture is made for, in points: about 650 KB.
+const SLICE_EDGE_MAX: CGFloat = 100.0;
+
+impl InsetShape {
+    /// How far from the box's edges the shadow still differs from its middle
+    /// or from the rest of its edge, in whole points: the corners, and where
+    /// the blur (three deviations, CSS's blur being two) fades out.
+    fn edge(&self) -> CGFloat {
+        let s = &self.shadow;
+        let corner = self
+            .radii
+            .to_array()
+            .iter()
+            .fold(0.0, |m: f32, r| m.max(r.0));
+        // A continuous corner starts up to 1.53 radii from its end.
+        let corner = if self.radii.continuous {
+            corner * 1.6
+        } else {
+            corner
+        };
+        let edge =
+            corner + s.spread.0.abs() + s.offset_x.0.abs().max(s.offset_y.0.abs()) + s.blur.0 * 1.5;
+        edge.ceil() as CGFloat + 1.0
+    }
+
+    /// The shadow in the smallest box that has its four corners and a middle
+    /// to stretch, opaque where it is solid (the layer has the opacity).
+    fn picture(&self) -> Option<CFRetained<CGImage>> {
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
+            CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        let s = &self.shadow;
+        let side = 2.0 * self.edge() + SLICE_MIDDLE;
+        let pixels = (side * SLICE_SCALE) as usize;
+        let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(side, side));
+        let color = cg_color(Color(s.color.0 | 0xff));
+        let hole = offset(
+            grow(bounds, -(s.spread.0 as CGFloat)),
+            s.offset_x.0,
+            s.offset_y.0,
+        );
+        let path = CGMutablePath::new();
+        // The frame is drawn past the picture and only its shadow falls in
+        // it: the frame itself would cover the shadow's soft edge.
+        let away = 4.0 * side;
+        // SAFETY: a constant of CoreGraphics.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+        // SAFETY: CoreGraphics allocates the pixels (null data) of a context
+        // of these dimensions; valid mutable paths, a null transform.
+        unsafe {
+            CGMutablePath::add_rect(Some(&path), std::ptr::null(), grow(bounds, side));
+            add_reversed(&path, hole, grown(self.radii, -s.spread));
+            let cx = CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                pixels,
+                pixels,
+                8,
+                0,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            )?;
+            // Points, y down, as the layer's.
+            CGContext::translate_ctm(Some(&cx), 0.0, pixels as CGFloat);
+            CGContext::scale_ctm(Some(&cx), SLICE_SCALE, -SLICE_SCALE);
+            CGContext::translate_ctm(Some(&cx), -away, 0.0);
+            // Core Graphics takes both in pixels, whatever the transform; its
+            // blur is twice the deviation, as CSS's.
+            CGContext::set_shadow_with_color(
+                Some(&cx),
+                CGSize::new(away * SLICE_SCALE, 0.0),
+                s.blur.0 as CGFloat * SLICE_SCALE,
+                color.as_deref(),
+            );
+            CGContext::set_fill_color_with_color(Some(&cx), color.as_deref());
+            CGContext::add_path(Some(&cx), Some(&path));
+            CGContext::fill_path(Some(&cx));
+            CGBitmapContextCreateImage(Some(&cx))
+        }
+    }
+}
+
 /// Keeps `layers` at `n`, adding new ones from `make` to `parent`.
 fn resize<L: AsRef<CALayer>>(
-    layers: &mut Vec<Retained<L>>,
+    layers: &mut Vec<L>,
     n: usize,
     parent: &CALayer,
-    make: impl Fn() -> Retained<L>,
+    make: impl Fn() -> L,
 ) {
     while layers.len() > n {
         if let Some(l) = layers.pop() {
@@ -1836,6 +2019,98 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// A blurred inset shadow casts from its path until its box changes size
+    /// under it; then one picture stretches, at every later size. A changed
+    /// shadow, a box too small for the corners and a shadow without a blur
+    /// cast again.
+    #[test]
+    fn a_resized_blurred_inset_shadow_stretches_one_picture() {
+        let shadow = BoxShadow {
+            offset_y: px(2.0),
+            blur: px(8.0),
+            color: Color(0x0000_0080),
+            inset: true,
+            ..BoxShadow::default()
+        };
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let mut draw = |shadow: &BoxShadow, w: CGFloat, h: CGFloat| {
+            let local = CGRect::new(CGPoint::ZERO, CGSize::new(w, h));
+            visual.set_insets(&layer, &[shadow], local, CornerRadii::all(px(12.0)), 1.0);
+            let caster = &visual.insets.as_ref().unwrap().1[0];
+            assert_eq!(caster.slice.is_some(), caster.layer.shadowPath().is_none());
+            assert_eq!(sublayer_count(&caster.layer), caster.slice.iter().count());
+            caster.slice.clone()
+        };
+        assert!(draw(&shadow, 300.0, 200.0).is_none());
+        assert!(draw(&shadow, 300.0, 200.0).is_none(), "the same size");
+        let first = draw(&shadow, 310.0, 200.0).expect("a picture once resized");
+        assert_eq!(first.opacity(), 128.0 / 255.0);
+        // The padding box, inside the border.
+        assert_eq!(first.frame().size, CGSize::new(308.0, 198.0));
+        let next = draw(&shadow, 320.0, 240.0).unwrap();
+        assert!(std::ptr::eq(&*first, &*next), "the same picture");
+        assert_eq!(next.frame().size, CGSize::new(318.0, 238.0));
+        assert!(draw(&shadow, 320.0, 30.0).is_none(), "too small");
+
+        let wider = BoxShadow {
+            blur: px(9.0),
+            ..shadow
+        };
+        assert!(draw(&wider, 320.0, 240.0).is_none(), "another shadow");
+        assert!(draw(&wider, 330.0, 240.0).is_some());
+        let sharp = BoxShadow {
+            blur: Points::ZERO,
+            ..shadow
+        };
+        assert!(draw(&sharp, 330.0, 240.0).is_none());
+        assert!(draw(&sharp, 340.0, 240.0).is_none(), "nothing to blur");
+    }
+
+    /// The picture is the shadow alone: half covered at a straight edge (the
+    /// middle of the blur), clear in its middle, the same along the part
+    /// that stretches, and the right way up.
+    #[test]
+    fn an_inset_shadows_picture_fades_from_its_edges() {
+        use objc2_core_graphics::{CGDataProvider, CGImage};
+        let alpha = |offset_y: f32| {
+            let shape = InsetShape {
+                shadow: BoxShadow {
+                    offset_y: px(offset_y),
+                    blur: px(8.0),
+                    color: Color(0xff00_0040),
+                    inset: true,
+                    ..BoxShadow::default()
+                },
+                radii: CornerRadii::all(px(12.0)),
+            };
+            let image = shape.picture().unwrap();
+            let side = CGImage::width(Some(&image));
+            assert_eq!(
+                side,
+                ((2.0 * shape.edge() + SLICE_MIDDLE) * SLICE_SCALE) as usize
+            );
+            let row = CGImage::bytes_per_row(Some(&image));
+            let data = CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref())
+                .unwrap()
+                .to_vec();
+            (side, move |x: usize, y: usize| data[y * row + x * 4 + 3])
+        };
+        let (side, at) = alpha(0.0);
+        let mid = side / 2;
+        for edge in [at(mid, 0), at(mid, side - 1), at(0, mid), at(side - 1, mid)] {
+            assert!((110..=128).contains(&edge), "{edge}");
+        }
+        assert_eq!(at(mid, mid), 0);
+        assert!(at(8, 8) > at(8, mid), "the corner is darker");
+        for y in 0..side {
+            assert_eq!(at(mid - 2, y), at(mid + 1, y), "row {y}");
+        }
+        // Moved down, it is darker at the top.
+        let (side, at) = alpha(4.0);
+        assert!(at(side / 2, 0) > 200 && at(side / 2, side - 1) < 50);
+    }
 
     /// How many sublayers `layer` has.
     fn sublayer_count(layer: &CALayer) -> usize {

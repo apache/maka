@@ -1,7 +1,7 @@
 // Both Web execution hosts preserve app-realm values and nextTick's job order.
 import { Text, View, cleanup, signal } from "nsh";
 import { nextTick } from "process";
-import { Buffer } from "buffer";
+import buffer, { Buffer, atob, btoa, constants } from "buffer";
 
 const unowned = () => {};
 const unownedIdentity = (cleanup(unowned) as unknown) === unowned;
@@ -19,6 +19,7 @@ export default function RuntimeIdentities() {
   return (
     <View style={{ padding: 24 }}>
       <Text>{`Buffer brand: ${Buffer.from("NSH") instanceof Uint8Array}`}</Text>
+      <Text>{`Buffer exports: ${buffer.atob(btoa("nsh")) === "nsh" && atob === buffer.atob && constants === buffer.constants}`}</Text>
       <Text>{`Cleanup identity: ${unownedIdentity && ownedIdentity}`}</Text>
       <Text>{`Callback error: ${error}`}</Text>
       <Text>Ticks: {ticks()}</Text>

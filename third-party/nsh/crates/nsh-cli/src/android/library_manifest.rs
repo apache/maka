@@ -685,8 +685,23 @@ pub(super) fn additions(
     for merging in &queries {
         merging.element.write(&mut additions.queries, 8);
     }
+    let updater_authority = format!("{}.nsh-updater", apk.package);
     for merging in &application {
-        merging.element.write(&mut additions.application, 8);
+        let element = &merging.element;
+        if element.name == "provider" {
+            let name = element.attribute("android:name");
+            let authorities = element.attribute("android:authorities");
+            if name == Some("com.longbridge.nsh.UpdateApkProvider")
+                || authorities.is_some_and(|a| a.split(';').any(|one| one == updater_authority))
+            {
+                bail!(
+                    "{}: `{}` is reserved for NSH's own APK update provider",
+                    merging.from,
+                    element.describe()
+                );
+            }
+        }
+        element.write(&mut additions.application, 8);
     }
     Ok(additions)
 }
@@ -1179,6 +1194,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn libraries_cannot_declare_nsh_update_apk_provider_or_authority() {
+        let placeholders = Placeholders::new("com.example.app", None);
+        let provider = |name: &str, authority: &str| Parts {
+            application: vec![Element {
+                name: "provider".to_owned(),
+                attributes: vec![
+                    ("android:name".to_owned(), name.to_owned()),
+                    ("android:authorities".to_owned(), authority.to_owned()),
+                    ("android:exported".to_owned(), "false".to_owned()),
+                ],
+                children: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let err = additions(
+            &test_apk(),
+            &placeholders,
+            vec![(
+                provider("com.longbridge.nsh.UpdateApkProvider", "com.example.other"),
+                FROM.to_owned(),
+            )],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("reserved for NSH's own APK update provider"),
+            "{err}"
+        );
+
+        let err = additions(
+            &test_apk(),
+            &placeholders,
+            vec![(
+                provider("com.example.OtherProvider", "com.example.app.nsh-updater"),
+                FROM.to_owned(),
+            )],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("reserved for NSH's own APK update provider"),
+            "{err}"
+        );
+    }
+
     /// An app's package without anything else.
     fn test_apk() -> super::super::Apk<'static> {
         static NO_LABELS: std::collections::BTreeMap<String, String> =
@@ -1200,6 +1261,7 @@ mod tests {
             notifications: false,
             microphone: false,
             camera: false,
+            request_install_packages: false,
             libraries: &[],
             library_cache: std::path::Path::new("."),
             manifest_placeholders: None,

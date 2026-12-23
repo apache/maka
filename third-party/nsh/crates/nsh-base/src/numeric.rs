@@ -217,13 +217,11 @@ impl Range {
 }
 
 /// A number's text with its other spellings made ASCII (`gpui-base`'s
-/// `normalize_number_input`): full-width digits, signs and dot, the minus
-/// sign (U+2212) and the ideographic full stop; and a decimal comma (a
-/// full-width one too), which the decimal key of many languages' keyboards
-/// types, read as the decimal point while the text has no point of its own.
-pub(crate) fn normalize_number_text(text: &str) -> String {
-    let ascii: String = text
-        .chars()
+/// `normalize_number_input`): full-width digits, signs, dot and comma, the
+/// minus sign (U+2212) and the ideographic full stop. A decimal comma stays
+/// a comma: this is the text the field shows.
+pub(crate) fn ascii_number_text(text: &str) -> String {
+    text.chars()
         .map(|c| match c {
             '\u{FF10}'..='\u{FF19}' => char::from_u32(c as u32 - 0xFF10 + '0' as u32).unwrap_or(c),
             '\u{FF0B}' => '+',
@@ -232,11 +230,35 @@ pub(crate) fn normalize_number_text(text: &str) -> String {
             '\u{FF0C}' => ',',
             c => c,
         })
-        .collect();
-    if !ascii.contains('.') && ascii.matches(',').count() == 1 {
+        .collect()
+}
+
+/// Whether `text` writes its decimals after a comma, as the decimal key of
+/// many languages' keyboards types it: one comma and no point.
+pub(crate) fn has_decimal_comma(text: &str) -> bool {
+    !text.contains('.') && text.matches(',').count() == 1
+}
+
+/// A number's text made ASCII ([`ascii_number_text`]) with a decimal comma
+/// (a full-width one too) read as the decimal point: the text the field's
+/// number is read from.
+pub(crate) fn normalize_number_text(text: &str) -> String {
+    let ascii = ascii_number_text(text);
+    if has_decimal_comma(&ascii) {
         ascii.replacen(',', ".", 1)
     } else {
         ascii
+    }
+}
+
+/// `text`, a number the input wrote itself (a step, a value held to a
+/// bound, the app's value), with the decimal separator of `like`, the
+/// field's text: a comma when the user typed one, else the point.
+pub(crate) fn with_separator_of(text: String, like: &str) -> String {
+    if has_decimal_comma(&ascii_number_text(like)) {
+        text.replacen('.', ",", 1)
+    } else {
+        text
     }
 }
 
@@ -598,6 +620,10 @@ mod tests {
         assert_eq!(normalize_number_text("－1，5"), "-1.5");
         assert_eq!(normalize_number_text("1,234.5"), "1,234.5");
         assert_eq!(normalize_number_text("1,2,3"), "1,2,3");
+        assert_eq!(ascii_number_text("－1，5"), "-1,5");
+        assert_eq!(with_separator_of("2.5".into(), "1,5"), "2,5");
+        assert_eq!(with_separator_of("2.5".into(), "1.5"), "2.5");
+        assert_eq!(with_separator_of("3".into(), "1,5"), "3");
     }
 
     #[test]

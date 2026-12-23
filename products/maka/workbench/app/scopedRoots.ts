@@ -65,6 +65,7 @@ export type CatalogSession = Pick<
       | 'lastRunTerminal'
       | 'appliedRole'
       | 'backend'
+      | 'groupId'
       | 'parentSessionId'
       | 'ancestorIds'
     >

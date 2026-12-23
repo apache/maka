@@ -90,18 +90,58 @@ pub(super) async fn open(
     let mut command = tokio::process::Command::new(owner.helper_executable());
     #[cfg(unix)]
     command.process_group(0);
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
-        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
-    }
-    let mut child = match command
+    command
         .arg(FRONT_HELPER)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
+        .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    let spawned = {
+        use windows_sys::Win32::{
+            Foundation::ERROR_ACCESS_DENIED,
+            System::{
+                JobObjects::{
+                    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JobObjectExtendedLimitInformation, QueryInformationJobObject,
+                },
+                Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW},
+            },
+        };
+        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                // NULL queries the innermost Job of the calling process.
+                // SAFETY: writable, correctly sized output buffer for this info class.
+                let queried = unsafe {
+                    QueryInformationJobObject(
+                        std::ptr::null_mut(),
+                        JobObjectExtendedLimitInformation,
+                        (&raw mut limits).cast(),
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                // Never couple the supervisor to a kill-on-close Job, and if breakaway
+                // is already permitted, dropping the flag is not a remedy for an access
+                // denial (mirrors products/maka/updater/src/lib.rs).
+                let no_retry = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                    | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+                if queried == 0 || limits.BasicLimitInformation.LimitFlags & no_retry != 0 {
+                    Err(error)
+                } else {
+                    command.creation_flags(CREATE_NO_WINDOW);
+                    command.spawn()
+                }
+            }
+            result => result,
+        }
+    };
+    #[cfg(not(windows))]
+    let spawned = command.spawn();
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => return Err(OpenError::BeforeLaunch(Box::new(owner), provider(error))),
     };

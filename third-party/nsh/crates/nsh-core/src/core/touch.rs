@@ -27,6 +27,8 @@ use crate::{
 pub(super) enum Side {
     Js = 0,
     Rust = 1,
+    /// A drag and drop in progress (`drag.rs`).
+    Drag = 2,
 }
 
 /// The touches the components hear and their responder.
@@ -36,14 +38,19 @@ pub(crate) struct TouchState {
     /// first.
     paths: Vec<(u32, Vec<(NodeId, NodeId)>)>,
     responder: Option<(NodeId, NodeId)>,
-    /// The responder whose `active:` styles hold until its touches end,
+    /// Responders by [`Side`] whose `active:` styles hold until their touches end,
     /// wherever they go, as CSS's `:active` holds until the button is
     /// released ([`Core::hold_pressed`]).
-    pub(super) pressed: Option<NodeId>,
+    pub(super) pressed: [Option<NodeId>; 3],
+    /// Last `(sequence, target_was_live)` evaluated at the start of an
+    /// `EventKind::AuxClick` bubble sequence so `onMouseUp` target removals
+    /// cancel the entire sequence while self-removals inside `onAuxClick` still
+    /// bubble to live outer listeners.
+    pub(super) aux_sequence: Option<(u64, bool)>,
     /// Since the first finger went down, then since the grant.
     gesture: PanGesture,
     /// The responders whose scroll views are blocked, by [`Side`].
-    blocks: [Option<NodeId>; 2],
+    blocks: [Option<NodeId>; 3],
     /// The side that blocked last: it wins while both do.
     newest: usize,
     /// The view whose press (its own or one inside it) was cancelled
@@ -55,7 +62,7 @@ pub(crate) struct TouchState {
 impl TouchState {
     /// The responder whose scroll views are blocked.
     fn blocking(&self) -> Option<NodeId> {
-        self.blocks[self.newest].or(self.blocks[1 - self.newest])
+        self.blocks[self.newest].or_else(|| self.blocks.iter().rev().flatten().next().copied())
     }
 }
 
@@ -336,7 +343,7 @@ impl<M: TextEngine> Core<M> {
         let state = &mut self.components.touch;
         state.responder = Some(target);
         state.gesture = PanGesture::begin(touch);
-        self.hold_pressed(Some(id));
+        self.hold_pressed(Side::Rust, Some(id));
         let event = self.responder_event_now(about, touch);
         self.responder_event(target, |el| el.grant.as_ref(), event);
         self.block_native(Side::Rust, block.then_some(id));
@@ -344,7 +351,7 @@ impl<M: TextEngine> Core<M> {
 
     fn release_responder(&mut self) {
         self.components.touch.responder = None;
-        self.hold_pressed(None);
+        self.hold_pressed(Side::Rust, None);
         self.block_native(Side::Rust, None);
     }
 
@@ -355,6 +362,16 @@ impl<M: TextEngine> Core<M> {
         };
         if let Some(listener) = pick(&el) {
             self.run_listener(host, listener, &event);
+        }
+    }
+
+    /// A drag and drop takes the gesture (`drag.rs`): the components'
+    /// responder, if any, hears it end as when another element takes it.
+    pub(super) fn yield_responder(&mut self, about: &TouchPoint, touch: &TouchEvent) {
+        if let Some(responder) = self.live_responder() {
+            let event = self.responder_event_now(about, touch);
+            self.responder_event(responder, |el| el.terminate.as_ref(), event);
+            self.release_responder();
         }
     }
 
@@ -455,5 +472,42 @@ impl<T: TextEngine> Core<T> {
             }
             _ => false,
         }
+    }
+
+    /// Drops an [`EventKind::AuxClick`] when its receiving view is no longer
+    /// mounted/listening or when its original pressed view was removed before
+    /// the release's `onAuxClick` bubble sequence began (such as inside a
+    /// preceding `onMouseUp` handler).
+    pub(super) fn drop_cancelled_aux_click(
+        &mut self,
+        id: NodeId,
+        kind: EventKind,
+        payload: &EventPayload,
+    ) -> bool {
+        if kind != EventKind::AuxClick {
+            return false;
+        }
+        let EventPayload::AuxClick(aux) = payload else {
+            return false;
+        };
+        if let Some((sequence, target)) = aux.press_target {
+            let target_live = match self.components.touch.aux_sequence {
+                Some((seen, live)) if seen == sequence => live,
+                _ => {
+                    let live = self.aux_node_live(target);
+                    self.components.touch.aux_sequence = Some((sequence, live));
+                    live
+                }
+            };
+            if !target_live {
+                return true;
+            }
+        }
+        !self.aux_node_live(id) || !self.listens(id, EventKind::AuxClick)
+    }
+
+    fn aux_node_live(&self, id: NodeId) -> bool {
+        self.key(id)
+            .is_ok_and(|key| self.nodes[key as usize].created && self.in_tree(key))
     }
 }

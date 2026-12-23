@@ -41,7 +41,6 @@ nsh-engine.workspace = true
 icy_sixel.workspace = true
 ratatui-core.workspace = true
 ratatui-widgets.workspace = true
-unicode-width.workspace = true
 # Image views: decoding (`image.rs`) and the PNG the kitty graphics protocol
 # carries, base64-encoded.
 image = { workspace = true, features = ["gif", "jpeg", "webp"] }

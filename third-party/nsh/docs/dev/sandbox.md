@@ -75,7 +75,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   system notifications and the badge; denied, each function rejects or throws. Also `nsh-extra`'s `Push`, checked in
   each call of its JS face but `available` (`push/mod.rs` `granted`): its token, its hub of deliveries, the
   presentation settings and the delivered notifications are the process's, so a VM without the grant must not reach
-  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `host`
+  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `mediaSession` (`nsh`'s `MediaSession`: publishing Now Playing metadata and playback state and receiving `play` / `pause` / `stop` transport actions; denied, setting `metadata` or `playbackState` or calling `setActionHandler` throws `ERR_ACCESS_DENIED`, while reads still return `null` / `"none"`, and the core also checks `Access::allows_media_session` and `Environment::media_session` before emitting `Command::MediaSession`), `host`
   (`nsh`'s `host`: the embedding app's functions `host.call` may call, names or prefixes ending in `*`, `true` for all;
   names and grants are 1 to 128 of `[A-Za-z0-9_.:-]` without `..` (`access::valid_host_name`), and the core refuses
   the call of any other name before it reads the grants, since hosts may put names in paths or URLs;
@@ -117,7 +117,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
 - What a refusal does: every call JS makes fails with `JsError::access_denied` (`ERR_ACCESS_DENIED`, `permission` the
   capability's key, `resource` what was asked for, `""` when the capability has none), which its promise rejects with.
   The modules check in the call, on the `System` the call gets, so the error is typed and nothing is queued:
-  `Clipboard`'s functions (`runtime/clipboard.rs`), `Picker.pickImages`, `Picker.pickFiles`, `Sound.load` / `new AudioPlayer` (`runtime/audio.rs`), `openUrl` (`runtime/device.rs`,
+  `Clipboard`'s functions (`runtime/clipboard.rs`), `Picker.pickImages`, `Picker.pickFiles`, `FileDialog`'s methods (`runtime/desktop_files.rs`), `Sound.load` / `new AudioPlayer` (`runtime/audio.rs`), `openUrl` (`runtime/device.rs`,
   `open_url::not_granted`) and `Image.getSize` / `prefetch` (`runtime/image.rs`, `resource` the URL). `host.call` is
   refused by the core (the commit's `Command::HostCall`) and by the SDK channel (`nsh-js` `host_channel.rs`) with
   `nsh_core::host_channel::not_granted`. A refused `fetch` rejects as every failed fetch, with a `TypeError`, which
@@ -219,12 +219,14 @@ module's call (its promise rejects: a `TypeError` for the URL, `ERR_ACCESS_DENIE
 the core for Rust callers (`false`, logged once). The embedding app's URL
 handler sees only URLs that passed both (`embedding.md` "The host channel").
 
-The system's file dialogs and file manager for local paths (`nsh_core::file_dialog`: `pick_paths`, `pick_save_path`,
+The system's file dialogs and file manager for local paths (`nsh_core::file_dialog`: `FileDialog`,
 `open_path`, `reveal_path`, `move_to_trash`) are no gate for Rust callers: they are native code that reaches the
 filesystem anyway, and no capability gates them. The dialogs give only what the user chose; the core refuses relative
 paths before the platform sees them. Their JS face, `nsh/desktop`'s `openPath`, `revealPath`, `moveToTrash` and
-`pickSavePath` (`runtime/desktop_files.rs`), checks a capability in its module call, as `openUrl` does: `fs.read`
-for opening and revealing, `fs.write` for the trash (it removes), `picker` for the save dialog.
+`FileDialog` (`runtime/desktop_files.rs`), checks a capability in its module call, as `openUrl` does: `fs.read`
+for opening and revealing, `fs.write` for the trash (it removes), `picker` for `FileDialog` (whose confirmed open paths
+grant run-scoped read access and whose confirmed save path grants run-scoped write and read access to that exact file,
+still bounded by any host grant).
 
 `nsh`'s native SDK transport (`embedding.md` "The host channel") checks `capabilities.host` for calls and
 posts before invoking embedding code, using the same name rules and grants as the platform transport. Its bounds are checked in Rust (`nsh_core::host_channel`, `nsh-js` `host_channel.rs`): event names of 1 to 256 bytes,

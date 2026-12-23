@@ -347,29 +347,28 @@ impl ResizableState {
             })
     }
 
-    /// Resizes the panel at `ix` by treating `ix` as the handle's position
-    /// (the handle between panel `ix` and panel `ix + 1`): what it gains
-    /// comes from the panels after the handle, nearest first, as far as
-    /// their ranges let it (a fixed panel only gives up space to a drag on
-    /// its own handle), and what it gives up goes to the panels after it,
-    /// nearest first, as far as their maximums let them (the handle stops
-    /// where none takes more), taking more from the panels before it
-    /// (fixed ones aside) once it reaches its minimum. The last panel has
-    /// no handle: nothing happens.
+    /// Computes the panel sizes that result from moving the handle after
+    /// panel `ix` so panel `ix` targets `size`, starting from `self.sizes`
+    /// without mutating `self`.
     ///
-    /// The worker behind drags and [`Self::resize_panel`]. Unlike
-    /// `gpui-base`'s, it does not read the panels' laid out sizes first:
-    /// those arrive a frame later here, so a drag reads them once, as it
-    /// starts ([`Self::start_resizing`]).
-    pub(crate) fn resize_panel_at_handle(&mut self, ix: usize, size: Points) {
-        if !size.is_finite() {
+    /// What panel `ix` gains comes from the panels after the handle, nearest
+    /// first, as far as their minimums let it (a fixed panel only gives up
+    /// space to a drag on its own handle); what it gives up goes to the
+    /// panels after it, nearest first, as far as their maximums let them
+    /// (the handle stops where none takes more), taking more from the panels
+    /// before it (fixed ones aside) once it reaches its minimum. The last
+    /// panel has no handle: `out` receives `self.sizes` unchanged.
+    ///
+    /// Writes into `out`, reusing its capacity so a live drag can evaluate
+    /// each cumulative pointer offset from the drag-start snapshot without
+    /// allocating or compounding across moves.
+    pub(crate) fn sizes_at_handle(&self, ix: usize, size: Points, out: &mut Vec<Points>) {
+        out.clear();
+        out.extend_from_slice(&self.sizes);
+        if !size.is_finite() || self.sizes.is_empty() || ix >= self.sizes.len() - 1 {
             return;
         }
-        let old_sizes = self.sizes.clone();
-        let mut ix = ix;
-        if old_sizes.is_empty() || ix >= old_sizes.len() - 1 {
-            return;
-        }
+        let old_sizes = &self.sizes;
         let container_size = self.container;
 
         let move_changed = size - old_sizes[ix];
@@ -382,23 +381,23 @@ impl ResizableState {
         let is_expand = move_changed > Points::ZERO;
 
         let main_ix = ix;
-        let mut new_sizes = old_sizes.clone();
+        let mut cursor = ix;
 
         if is_expand {
-            let mut changed = new_size - old_sizes[ix];
-            new_sizes[ix] = new_size;
+            let mut changed = new_size - old_sizes[main_ix];
+            out[main_ix] = new_size;
 
-            while changed > Points::ZERO && ix < old_sizes.len() - 1 {
-                ix += 1;
+            while changed > Points::ZERO && cursor < old_sizes.len() - 1 {
+                cursor += 1;
                 // A fixed panel only gives up space to a drag on its own
                 // handle.
-                if self.panels[ix].fixed && ix != main_ix + 1 {
+                if self.panels[cursor].fixed && cursor != main_ix + 1 {
                     continue;
                 }
-                let size_range = self.panel_size_range(ix);
-                let available_size = (new_sizes[ix] - size_range.start).max(Points::ZERO);
+                let size_range = self.panel_size_range(cursor);
+                let available_size = (out[cursor] - size_range.start).max(Points::ZERO);
                 let to_reduce = changed.min(available_size);
-                new_sizes[ix] -= to_reduce;
+                out[cursor] -= to_reduce;
                 changed -= to_reduce;
             }
         } else {
@@ -416,22 +415,22 @@ impl ResizableState {
             let new_size = size.clamp(size_range.start, size_range.end);
 
             let mut changed = new_size - size;
-            new_sizes[ix] = new_size;
+            out[main_ix] = new_size;
 
-            while changed > Points::ZERO && ix > 0 {
-                ix -= 1;
-                if self.panels[ix].fixed {
+            while changed > Points::ZERO && cursor > 0 {
+                cursor -= 1;
+                if self.panels[cursor].fixed {
                     continue;
                 }
-                let size_range = self.panel_size_range(ix);
-                let available_size = (new_sizes[ix] - size_range.start).max(Points::ZERO);
+                let size_range = self.panel_size_range(cursor);
+                let available_size = (out[cursor] - size_range.start).max(Points::ZERO);
                 let to_reduce = changed.min(available_size);
                 changed -= to_reduce;
-                new_sizes[ix] -= to_reduce;
+                out[cursor] -= to_reduce;
             }
 
             let mut gained = old_sizes[main_ix] - size - changed;
-            for (j, new_size) in new_sizes.iter_mut().enumerate().skip(main_ix + 1) {
+            for (j, new_size) in out.iter_mut().enumerate().skip(main_ix + 1) {
                 if gained <= Points::ZERO {
                     break;
                 }
@@ -446,12 +445,29 @@ impl ResizableState {
         }
 
         // If the total exceeds the container, the main panel gives way.
-        let total_size = total(new_sizes.iter().copied());
+        let total_size = total(out.iter().copied());
         if total_size > container_size {
             let overflow = total_size - container_size;
-            new_sizes[main_ix] = (new_sizes[main_ix] - overflow).max(size_range.start);
+            out[main_ix] = (out[main_ix] - overflow).max(size_range.start);
         }
+    }
 
+    /// Resizes the panel at `ix` in place by applying [`Self::sizes_at_handle`]
+    /// from the current sizes.
+    ///
+    /// The worker behind [`Self::resize_panel`]. Unlike `gpui-base`'s, it does
+    /// not read the panels' laid out sizes first: those arrive a frame later
+    /// here, so a drag reads them once as it starts ([`Self::start_resizing`])
+    /// and evaluates each move from that snapshot via [`Self::sizes_at_handle`].
+    pub(crate) fn resize_panel_at_handle(&mut self, ix: usize, size: Points) {
+        if !size.is_finite() || self.sizes.is_empty() || ix >= self.sizes.len() - 1 {
+            return;
+        }
+        if size == self.sizes[ix] {
+            return;
+        }
+        let mut new_sizes = Vec::with_capacity(self.sizes.len());
+        self.sizes_at_handle(ix, size, &mut new_sizes);
         for (panel, &size) in self.panels.iter_mut().zip(&new_sizes) {
             panel.size = Some(size);
         }
@@ -827,5 +843,52 @@ mod tests {
             assert!(!state.resize_panel(0, px(bad)));
             assert_eq!(sizes(&state), [150.0, 250.0]);
         }
+    }
+
+    #[test]
+    fn sizes_at_handle_evaluates_from_snapshot_without_mutating() {
+        let mut state = measured(&[394.0, 394.0, 394.0]);
+        state.update_panel(0, Some(px(394.0)), px(48.0)..px(774.0), false);
+        state.update_panel(1, Some(px(394.0)), px(360.0)..px(1086.0), false);
+        state.update_panel(2, Some(px(394.0)), px(48.0)..px(774.0), false);
+
+        let snapshot = state.clone();
+        let mut out = Vec::new();
+
+        // Repeated calls with shrinking offsets never compound onto panel 0.
+        for (target, expected) in [
+            (374.0, [394.0, 374.0, 414.0]),
+            (354.0, [388.0, 360.0, 434.0]),
+            (334.0, [368.0, 360.0, 454.0]),
+            (314.0, [348.0, 360.0, 474.0]),
+            (334.0, [368.0, 360.0, 454.0]),
+            (234.0, [268.0, 360.0, 554.0]),
+            (394.0, [394.0, 394.0, 394.0]),
+        ] {
+            state.sizes_at_handle(1, px(target), &mut out);
+            assert_eq!(
+                out.iter().map(|s| s.0).collect::<Vec<_>>(),
+                expected,
+                "target {target}"
+            );
+        }
+
+        // Expanding across panel 1 into panel 2 and returning to origin restores all panels.
+        for (target, expected) in [
+            (794.0, [774.0, 360.0, 48.0]),
+            (594.0, [594.0, 360.0, 228.0]),
+            (414.0, [414.0, 374.0, 394.0]),
+            (394.0, [394.0, 394.0, 394.0]),
+        ] {
+            state.sizes_at_handle(0, px(target), &mut out);
+            assert_eq!(
+                out.iter().map(|s| s.0).collect::<Vec<_>>(),
+                expected,
+                "target {target}"
+            );
+        }
+
+        // Snapshot state was never mutated.
+        assert_eq!(state, snapshot);
     }
 }
