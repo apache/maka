@@ -77,6 +77,8 @@ function sourceKey(source: PreviewSource, fenced = true) {
       return [source.kind, source.id];
     case 'room':
       return [source.kind, source.messageId, source.attachmentIndex];
+    case 'room_avatar':
+      return [source.kind, source.avatarId];
     case 'history':
       return [
         source.kind,

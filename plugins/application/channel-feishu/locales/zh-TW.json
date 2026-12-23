@@ -26,7 +26,7 @@
   "account.empty": "尚未設定任何飛書 / Lark 機器人。",
   "account.enableButton": "啟用",
   "account.labelInput": "帳號名稱",
-  "account.labelPlaceholder": "選填備註名稱（例如：工程助手機器人）",
+  "account.labelPlaceholder": "選填備註名稱（例如：工程 Agent）",
   "account.noInstallation": "目前 Host 沒有可用的機器人執行個體。",
   "account.removeButton": "移除",
   "account.saveChangesButton": "儲存變更",

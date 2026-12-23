@@ -359,9 +359,9 @@ pub(crate) fn window_of(surface: &Surface, view: &NshView) -> NodeId {
 /// it is in none of the app's own).
 pub(crate) fn window_showing(surface: &Surface, view: &NshView) -> (HWND, f32) {
     match window_of(surface, view) {
-        ROOT_ID => (surface.hwnd(), surface.scale()),
+        ROOT_ID => (surface.display_hwnd(), surface.scale()),
         id => get(surface, id).map_or_else(
-            || (surface.hwnd(), surface.scale()),
+            || (surface.display_hwnd(), surface.scale()),
             |w| (w.hwnd, w.scale.get()),
         ),
     }
@@ -392,7 +392,6 @@ pub(crate) fn hwnd_showing(surface: &Surface, view: &NshView) -> HWND {
 /// The composition the web views and composed components of the window
 /// showing dialog root `id` are in, and its native window: made with the
 /// first of them.
-#[cfg_attr(not(feature = "webview"), allow(dead_code))]
 pub(crate) fn compose(
     surface: &Surface,
     id: NodeId,
@@ -780,6 +779,16 @@ fn main_title(surface: &Surface) -> String {
 fn invalidate(window: &AppWindow) {
     window.damage.whole();
     request_paint(window);
+}
+
+/// The last portal can take a full-window overlay swap chain with it,
+/// including siblings outside the removed view's damage rectangle.
+pub(crate) fn invalidate_owner(surface: &Surface, owner: HWND) {
+    if owner == surface.display_hwnd() {
+        surface.invalidate_main();
+    } else if let Some(window) = surface.windows.borrow().iter().find(|w| w.hwnd == owner) {
+        invalidate(window);
+    }
 }
 
 /// Asks for `view` and its subtree in `window` to be drawn again.

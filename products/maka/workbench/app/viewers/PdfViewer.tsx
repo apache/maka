@@ -393,11 +393,15 @@ export function PdfViewer(props: {
     prev?.dispose();
   };
 
-  const closeSearch = () => {
+  const cancelSearchTimer = () => {
     if (searchTimer !== undefined) {
       clearTimeout(searchTimer);
       searchTimer = undefined;
     }
+  };
+
+  const closeSearch = () => {
+    cancelSearchTimer();
     finding.set(false);
     searchQuery.set('');
     searchMatchIndex.set(0);
@@ -408,10 +412,7 @@ export function PdfViewer(props: {
 
   cleanup(() => {
     mounted = false;
-    if (searchTimer !== undefined) {
-      clearTimeout(searchTimer);
-      searchTimer = undefined;
-    }
+    cancelSearchTimer();
     disposeBridge();
     try {
       webViewRef?.postMessage(JSON.stringify({ type: 'dispose' }));
@@ -623,7 +624,7 @@ export function PdfViewer(props: {
         zoomMode.set(parsed.zoomMode);
         return;
       case 'search_state':
-        if (parsed.docId !== activeDocId) return;
+        if (parsed.docId !== activeDocId || parsed.query !== searchQuery().trim()) return;
         searchMatchIndex.set(parsed.matchIndex);
         searchMatchCount.set(parsed.matchCount);
         searching.set(parsed.searching);
@@ -665,7 +666,10 @@ export function PdfViewer(props: {
 
   const scheduleSearch = (next: string) => {
     searchQuery.set(next);
-    if (searchTimer !== undefined) clearTimeout(searchTimer);
+    searchMatchIndex.set(0);
+    searchMatchCount.set(0);
+    searching.set(Boolean(next.trim()));
+    cancelSearchTimer();
     searchTimer = setTimeout(() => {
       searchTimer = undefined;
       if (!mounted) return;
@@ -912,6 +916,7 @@ export function PdfViewer(props: {
                 value={searchQuery()}
                 onChange={({ value }) => scheduleSearch(value)}
                 onSubmit={() => {
+                  cancelSearchTimer();
                   if (searchMatchCount() > 0) {
                     postToViewer({ type: 'search_navigate', direction: 'next' });
                   } else {

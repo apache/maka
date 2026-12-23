@@ -29,6 +29,7 @@ import {
   Scroll,
   signal,
   Text,
+  untracked,
   View,
   type ViewRef,
 } from 'nsh';
@@ -65,6 +66,7 @@ import {
 import { ToolReader } from './ToolReader';
 import { ProviderSearchCard } from './ProviderSearchCard';
 import { VideoViewCard } from './VideoViewCard';
+import { Presence } from 'nsh/base';
 import {
   Button,
   C,
@@ -73,10 +75,13 @@ import {
   controlHoverStyle,
   controlStyle,
   Disclosure,
+  DisclosureChevron,
   disclosureContentInset,
   disclosureTitleStyle,
   IconButton,
+  IconSwap,
   lineWidth,
+  motion,
   sheetStyle,
   textTooltip,
 } from './ui';
@@ -136,6 +141,11 @@ const statusIcons = {
 function Status(props: { label: string; kind?: StatusKind }) {
   const active = () => props.kind === 'preparing' || props.kind === 'running';
   const silent = () => !props.kind || props.kind === 'success' || props.kind === 'recorded';
+  // Only animate entry if mounted silent first; historical/remounted non-silent rows stay still.
+  const animateEntry = signal(untracked(silent));
+  effect(() => {
+    if (silent()) animateEntry.set(true);
+  });
   const color = () =>
     props.kind === 'error'
       ? C.danger
@@ -156,10 +166,33 @@ function Status(props: { label: string; kind?: StatusKind }) {
         flexShrink: 0,
       }}
     >
-      <If when={!silent()}>
+      <Presence
+        when={!silent()}
+        class={
+          platform.idiom === 'terminal'
+            ? undefined
+            : `transition-[opacity,transform] duration-${motion.indicatorIn} ease-in-out motion-reduce:transition-none`
+        }
+        startingClass={
+          platform.idiom === 'terminal' || !animateEntry() ? undefined : 'opacity-0 scale-[0.75]'
+        }
+        endingClass={
+          platform.idiom === 'terminal'
+            ? undefined
+            : `opacity-0 scale-[0.75] duration-${motion.indicatorOut}`
+        }
+      >
         <If
           when={active() || props.kind === 'error' || props.kind === 'rejected'}
-          else={<Icon name={statusIcons[props.kind as keyof typeof statusIcons]} color={color()} />}
+          else={
+            <IconSwap
+              name={
+                statusIcons[(props.kind as keyof typeof statusIcons) ?? 'pending'] ??
+                'statusPending'
+              }
+              color={color()}
+            />
+          }
         >
           <AgentLoader
             state={() => (active() ? 'working' : 'error')}
@@ -169,7 +202,7 @@ function Status(props: { label: string; kind?: StatusKind }) {
             nudgeY={0}
           />
         </If>
-      </If>
+      </Presence>
     </View>
   );
 }
@@ -856,7 +889,7 @@ export function ToolCard(props: {
             <ShimmerText text={title()} style={captionTextStyle} />
           </If>
           <If when={platform.idiom !== 'terminal'}>
-            <Icon name={props.expanded() ? 'down' : 'right'} size={12} color={C.muted} />
+            <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
           </If>
         </View>
       </Disclosure>

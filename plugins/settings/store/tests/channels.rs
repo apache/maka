@@ -2001,7 +2001,20 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
 
 #[tokio::test]
 async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_autoincrement() {
-    const MIGRATION_0010_SQL: &str = include_str!("../migrations/0010_channels.sql");
+    fn reset_channels_to_v10(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             DROP TABLE channel_media;
+             DROP TABLE channel_outbox;
+             DROP TABLE channel_inbox;
+             DROP TABLE channel_pairings;
+             DROP TABLE channel_accounts;
+             DELETE FROM _sqlx_migrations WHERE version IN (11, 13, 14);",
+        )
+        .unwrap();
+        conn.execute_batch(include_str!("../migrations/0010_channels.sql"))
+            .unwrap();
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let owner = support::root(dir.path());
@@ -2016,17 +2029,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     let db_path = dir.path().join("root/configuration-rust.sqlite");
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             DROP TABLE IF EXISTS channel_media;
-             DROP TABLE channel_outbox;
-             DROP TABLE channel_inbox;
-             DROP TABLE channel_pairings;
-             DROP TABLE channel_accounts;
-             DELETE FROM _sqlx_migrations WHERE version >= 11;",
-        )
-        .unwrap();
-        conn.execute_batch(MIGRATION_0010_SQL).unwrap();
+        reset_channels_to_v10(&conn);
 
         conn.execute(
             "INSERT INTO channel_accounts(
@@ -2275,17 +2278,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     let db_empty = dir_empty.path().join("root/configuration-rust.sqlite");
     {
         let conn = rusqlite::Connection::open(&db_empty).unwrap();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             DROP TABLE IF EXISTS channel_media;
-             DROP TABLE channel_outbox;
-             DROP TABLE channel_inbox;
-             DROP TABLE channel_pairings;
-             DROP TABLE channel_accounts;
-             DELETE FROM _sqlx_migrations WHERE version >= 11;",
-        )
-        .unwrap();
-        conn.execute_batch(MIGRATION_0010_SQL).unwrap();
+        reset_channels_to_v10(&conn);
 
         conn.execute(
             "INSERT INTO channel_accounts(

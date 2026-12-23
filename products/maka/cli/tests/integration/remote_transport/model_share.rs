@@ -452,6 +452,24 @@ async fn direct_only_model_share_eof_cancel_and_shared_direct_listener() {
                 let mut buf = [0u8; 4];
                 stream.read_exact(&mut buf).await.unwrap();
                 assert_eq!(&buf, b"ping");
+                let catalog = lease.subscribe_changes();
+                lease.record_tokens(4).await.unwrap();
+                assert!(!catalog.has_changed().unwrap());
+                stream.write_all(b"used").await.unwrap();
+                stream.flush().await.unwrap();
+                stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"next");
+                lease.record_tokens(8).await.unwrap();
+                assert!(catalog.has_changed().unwrap());
+                let denied = lease.register_execution(
+                    ShareTarget::Model {
+                        connection_id: "c1".into(),
+                        model_id: "m1".into(),
+                    },
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                assert!(matches!(denied, Err(reason) if reason.contains("token budget exhausted")));
+                assert!(!guard.token().is_cancelled());
                 stream.write_all(b"pong").await.unwrap();
                 stream.flush().await.unwrap();
                 let n = stream.read(&mut buf).await.unwrap();
@@ -478,6 +496,7 @@ async fn direct_only_model_share_eof_cancel_and_shared_direct_listener() {
                 note: Some("LAN share".into()),
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: Some(10),
             })
             .await
             .unwrap();
@@ -488,6 +507,7 @@ async fn direct_only_model_share_eof_cancel_and_shared_direct_listener() {
         let preview = consumer.shares.preview(delivery.uri.clone()).await.unwrap();
         assert_eq!(preview.share_id, summary.share_id);
         assert_eq!(preview.note.as_deref(), Some("LAN share"));
+        assert_eq!((preview.token_limit, preview.tokens_used), (Some(10), 0));
         assert!(!preview.expired);
         assert!(!preview.is_self);
 
@@ -520,11 +540,64 @@ async fn direct_only_model_share_eof_cancel_and_shared_direct_listener() {
         stream.flush().await.unwrap();
         let mut reply = [0u8; 4];
         stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"used");
+        let mut changes = consumer.shares.subscribe();
+        loop {
+            changes.borrow_and_update();
+            let source = consumer.shares.list().await.unwrap().sources.remove(0);
+            if source.tokens_used == 4 {
+                assert_eq!(source.state, SourceStatus::Active);
+                break;
+            }
+            changes.changed().await.unwrap();
+        }
+        stream.write_all(b"next").await.unwrap();
+        stream.flush().await.unwrap();
+        stream.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"pong");
         stream.shutdown().await.unwrap();
         timeout(Duration::from_secs(5), eof_seen.notified())
             .await
             .expect("provider should observe client request-side EOF");
+
+        let mut changes = consumer.shares.subscribe();
+        loop {
+            changes.borrow_and_update();
+            let source = consumer.shares.list().await.unwrap().sources.remove(0);
+            if source.state == SourceStatus::Exhausted {
+                assert_eq!((source.tokens_used, source.token_limit), (12, Some(10)));
+                break;
+            }
+            changes.changed().await.unwrap();
+        }
+        assert!(
+            matches!(consumer.shares.open_stream(&expected_route, MODEL_CHANNEL).await,
+            Err(RootCallError::Rejected(message)) if message.contains("token budget exhausted"))
+        );
+        let mut update = UpdateModelShareInput {
+            share_id: summary.share_id,
+            scope: None,
+            note: None,
+            grant_expires_at_ms: None,
+            token_limit: Some(Some(0)),
+        };
+        assert_eq!(
+            provider
+                .shares
+                .update_share(update.clone())
+                .await
+                .unwrap_err(),
+            "tokenLimit must be positive"
+        );
+        update.token_limit = Some(Some(20));
+        let restored = provider.shares.update_share(update).await.unwrap();
+        assert_eq!((restored.tokens_used, restored.token_limit), (12, Some(20)));
+        assert_eq!(online_rx.recv().await.unwrap(), expected_route);
+        let source = consumer.shares.list().await.unwrap().sources.remove(0);
+        assert_eq!(
+            (source.state, source.tokens_used, source.token_limit),
+            (SourceStatus::Active, 12, Some(20))
+        );
 
         let rpc_err = consumer
             .shares
@@ -639,7 +712,8 @@ async fn settings_rpc_keeps_share_uri_out_of_application_operations_and_blocks_r
                     "models": { "mode": "all" },
                     "externalAgents": { "mode": "none" }
                 },
-                "note": "rpc-secret-check"
+                "note": "rpc-secret-check",
+                "tokenLimit": 500000000
             }),
             CallAttachments::new(),
         )
@@ -662,6 +736,9 @@ async fn settings_rpc_keeps_share_uri_out_of_application_operations_and_blocks_r
             panic!("unexpected createModelShareInvite receipt: {create_receipt:?}");
         };
         assert_eq!(cleanup, OperationCleanup::Confirmed);
+        assert_eq!(create_value["tokenLimit"], 500_000_000);
+        assert_eq!(create_value["tokensUsed"], 0);
+        assert_eq!(invite.token_limit, Some(500_000_000));
         let outcome_str = serde_json::to_string(&create_value).unwrap();
         assert!(
             !outcome_str.contains("maka://model/") && !outcome_str.contains(&invite.redeem_secret),
@@ -890,6 +967,7 @@ async fn private_authenticated_relay_single_redeem_and_alpn_isolation() {
                 note: None,
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1002,6 +1080,7 @@ async fn idempotent_retry_after_restart_and_offline_revocation_convergence() {
                 note: Some("retry-test".into()),
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1018,6 +1097,8 @@ async fn idempotent_retry_after_restart_and_offline_revocation_convergence() {
                 routes: invite.routes.clone(),
                 scope_summary: invite.scope_summary.clone(),
                 expires_at_ms: invite.grant_expires_at_ms,
+                token_limit: invite.token_limit,
+                tokens_used: invite.tokens_used,
                 now_ms: now_ms(),
             })
             .await
@@ -1181,6 +1262,7 @@ async fn scope_narrowing_cancels_backpressured_execution_without_affecting_allow
                 note: None,
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1227,6 +1309,7 @@ async fn scope_narrowing_cancels_backpressured_execution_without_affecting_allow
                 scope: Some(narrowed),
                 note: None,
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1237,6 +1320,7 @@ async fn scope_narrowing_cancels_backpressured_execution_without_affecting_allow
                 scope: Some(initial_scope),
                 note: None,
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1378,6 +1462,7 @@ async fn planned_grant_rotation_does_not_interrupt_in_flight_stream() {
                 note: None,
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1579,6 +1664,7 @@ async fn directory_coexistence_preserves_share_route_and_long_offline_route_expi
                 note: None,
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1695,6 +1781,7 @@ async fn shutdown_breaks_listener_cycles_and_reopens_same_root_in_process() {
                 note: Some("cycle-check".into()),
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1755,6 +1842,7 @@ async fn offline_grant_extension_recovers_and_failed_reimport_preserves_active_m
                 note: Some("confirmed-note".into()),
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: Some(short_exp),
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1774,6 +1862,7 @@ async fn offline_grant_extension_recovers_and_failed_reimport_preserves_active_m
                 scope: None,
                 note: Some("live-confirmed-note".into()),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1826,6 +1915,7 @@ async fn offline_grant_extension_recovers_and_failed_reimport_preserves_active_m
                 scope: None,
                 note: Some("extended-note".into()),
                 grant_expires_at_ms: Some(Some(extended_exp)),
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -1952,6 +2042,7 @@ async fn planned_rotation_dual_streams_with_concurrent_events_frame_does_not_des
                 note: Some("initial-note".into()),
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();
@@ -2035,6 +2126,7 @@ async fn planned_rotation_dual_streams_with_concurrent_events_frame_does_not_des
                     scope: None,
                     note: Some(note.into()),
                     grant_expires_at_ms: None,
+                    token_limit: None,
                 })
                 .await
                 .unwrap();
@@ -2208,6 +2300,7 @@ async fn planned_rotation_back_to_back_stream_race_preserves_new_execution() {
                 note: None,
                 invite_ttl_secs: Some(600),
                 grant_expires_at_ms: None,
+                token_limit: None,
             })
             .await
             .unwrap();

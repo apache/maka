@@ -47,15 +47,18 @@ import type { Host } from './host';
 import {
   buildImportLocation,
   groupImportEntries,
+  IMPORT_DEFAULT_PROBES,
   IMPORT_TOOLS,
   importEntryKey,
   importToolSpec,
+  inferImportProbeId,
   mergeCatalogItems,
   parseProbedImportTools,
   probeDefaultImportSources,
   serializeProbedImportTools,
   type ImportBackendClient,
   type ImportCatalogItem,
+  type ImportProbeId,
   type ImportSettingsPageTarget,
   type ImportToolFilter,
   type ImportToolKind,
@@ -711,7 +714,7 @@ export function createImportSettings(
   };
 
   const probedToolsKey = `maka.import.probedTools.v1.${host.rootId}`;
-  const markToolsProbed = async (tools: Iterable<ImportToolKind>) => {
+  const markToolsProbed = async (tools: Iterable<ImportProbeId>) => {
     try {
       const existing = parseProbedImportTools(await Storage.getItem(probedToolsKey));
       for (const tool of tools) existing.add(tool);
@@ -756,7 +759,7 @@ export function createImportSettings(
 
       if (allowProbe) {
         let storageReadable = true;
-        let skipTools = new Set<ImportToolKind>();
+        let skipTools = new Set<ImportProbeId>();
         try {
           skipTools = parseProbedImportTools(await Storage.getItem(probedToolsKey));
         } catch {
@@ -764,10 +767,10 @@ export function createImportSettings(
         }
         if (!alive || myLoadGen !== loadGeneration) return;
         for (const source of currentSources) {
-          skipTools.add(source.location.kind);
+          skipTools.add(inferImportProbeId(source));
         }
         const shouldProbe = storageReadable
-          ? IMPORT_TOOLS.some((tool) => !skipTools.has(tool.kind))
+          ? IMPORT_DEFAULT_PROBES.some((probe) => !skipTools.has(probe.id))
           : currentSources.length === 0;
         if (shouldProbe) {
           const probed = await probeDefaultImportSources(
@@ -780,7 +783,7 @@ export function createImportSettings(
           currentRev = probed.revision;
           currentSources = probed.sources;
           if (storageReadable && probed.probed) {
-            void markToolsProbed(IMPORT_TOOLS.map((tool) => tool.kind));
+            void markToolsProbed(IMPORT_DEFAULT_PROBES.map((probe) => probe.id));
           }
         }
       }
@@ -884,7 +887,8 @@ export function createImportSettings(
 
   const removeSource = async (id: string) => {
     if (busy() || loadingSources()) return;
-    const removedKind = untracked(sources).find((source) => source.id === id)?.location.kind;
+    const removedSource = untracked(sources).find((source) => source.id === id);
+    const removedProbe = removedSource ? inferImportProbeId(removedSource) : null;
     const myLoadGen = loadGeneration;
     batch(() => {
       sourceMutationBusy.set(true);
@@ -899,8 +903,8 @@ export function createImportSettings(
       if (!alive || myLoadGen !== loadGeneration) return;
       if (result.kind === 'sources') {
         sourcesDirty = true;
-        if (removedKind) {
-          void markToolsProbed([removedKind]);
+        if (removedProbe) {
+          void markToolsProbed([removedProbe]);
         }
         batch(() => {
           revision.set(result.revision);

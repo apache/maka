@@ -1067,11 +1067,11 @@ impl<M: TextEngine> Core<M> {
         let mut start = to.clone();
         start.border_radius = old.style.border_radius;
         start.corner_radius = old.style.corner_radius;
-        start.transition = None;
+        start.set_transition(None);
         let mut end = to;
         let mut t = style_transition(&transition);
         t.properties = TransitionProps(TransitionProps::SHAPE);
-        end.transition = Some(t);
+        end.set_transition(Some(t));
         self.mount
             .retain(|m| !matches!(m, MountItem::ViewStyle { id: v, .. } if *v == id));
         self.mount.extend([
@@ -1375,9 +1375,9 @@ impl<M: TextEngine> Core<M> {
         start.opacity = 0.0;
         start.border_radius = old.style.border_radius;
         start.corner_radius = old.style.corner_radius;
-        start.transition = None;
+        start.set_transition(None);
         let mut end = to;
-        end.transition = Some(style_transition(&transition));
+        end.set_transition(Some(style_transition(&transition)));
         self.mount
             .retain(|m| !matches!(m, MountItem::ViewStyle { id: v, .. } if *v == id));
         self.mount.extend([

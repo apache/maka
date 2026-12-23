@@ -246,7 +246,6 @@ export function createGeneralSettings(
       );
     };
     batch(() => {
-      facts.set(null);
       loadError.set(null);
       loading.set(true);
     });

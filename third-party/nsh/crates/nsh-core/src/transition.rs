@@ -165,7 +165,7 @@ impl Live {
         let (cur_tx, cur_ty) = pure_2d_translation(&current.transform)?;
         let (mut dx, mut dy) = (0.0f32, 0.0f32);
         if let Some(st) = &self.style {
-            let non_transform = TransitionProps(st.props.0 & !TransitionProps::TRANSFORM);
+            let non_transform = TransitionProps(st.groups.props() & !TransitionProps::TRANSFORM);
             if differs(&st.from, &st.to, non_transform) {
                 return None;
             }
@@ -190,7 +190,7 @@ impl Live {
         });
         [
             self.frame.as_ref().map(|t| t.timing.end(now)),
-            self.style.as_ref().map(|t| t.timing.end(now)),
+            self.style.as_ref().and_then(|t| t.groups.deadline(now)),
             self.color.0.as_ref().map(|t| t.timing.end(now)),
             self.presence.as_ref().map(|p| p.timing.end(now)),
             keyframes,
@@ -321,7 +321,25 @@ impl Live {
     }
 
     /// Starts what [`restyle`] found.
-    pub fn restyle(&mut self, restyle: Restyle) {
+    pub fn restyle(&mut self, mut restyle: Restyle) {
+        if let (Some(old), Some(new)) = (&self.style, &mut restyle.track)
+            && new.to.additional_transitions.is_some()
+            && old.to.transition == new.to.transition
+            && old.to.additional_transitions == new.to.additional_transitions
+        {
+            for group in new.groups.as_mut_slice() {
+                if let Some(previous) = old
+                    .groups
+                    .as_slice()
+                    .iter()
+                    .find(|g| g.props == group.props)
+                    && !differs(&old.to, &new.to, group.props)
+                {
+                    group.timing = previous.timing;
+                    lerp_style(&mut new.from, &old.from, &old.to, group.props, 0.0);
+                }
+            }
+        }
         self.style = restyle.track;
         if let Some(animation) = restyle.keyframes {
             self.keyframes = animation.map(|animation| KeyframeRun {
@@ -377,7 +395,6 @@ impl Live {
     ) -> Step {
         for timing in [
             self.frame.as_mut().map(|t| &mut t.timing),
-            self.style.as_mut().map(|t| &mut t.timing),
             self.color.0.as_mut().map(|t| &mut t.timing),
             self.presence.as_mut().map(|p| &mut p.timing),
         ]
@@ -385,6 +402,11 @@ impl Live {
         .flatten()
         {
             timing.commit_first_frame(now);
+        }
+        if let Some(track) = &mut self.style {
+            for group in track.groups.as_mut_slice() {
+                group.timing.commit_first_frame(now);
+            }
         }
         self.step(now, frame, style)
     }
@@ -416,15 +438,31 @@ impl Live {
             }
         }
 
-        if let Some(track) = &mut self.style
-            && let Some((p, done)) = track.timing.at(now)
-        {
-            step.restyled = true;
-            if done {
-                *style = std::mem::take(&mut track.to);
+        if let Some(track) = &mut self.style {
+            let StyleTrack { from, to, groups } = track;
+            let finished = match groups {
+                Groups::One(group) => group.timing.at(now).is_some_and(|(p, done)| {
+                    step.restyled = true;
+                    if !done {
+                        lerp_style(style, from, to, group.props, p);
+                    }
+                    done
+                }),
+                Groups::Many(groups) => {
+                    groups.retain_mut(|group| {
+                        let Some((p, done)) = group.timing.at(now) else {
+                            return true;
+                        };
+                        step.restyled = true;
+                        lerp_style(style, from, to, group.props, p);
+                        !done
+                    });
+                    groups.is_empty()
+                }
+            };
+            if finished {
+                *style = std::mem::take(to);
                 self.style = None;
-            } else {
-                lerp_style(style, &track.from, &track.to, track.props, p);
             }
         }
 
@@ -476,6 +514,30 @@ impl Live {
     }
 }
 
+const REDUCED: u8 = TransitionProps::OPACITY | TransitionProps::COLORS;
+
+fn reduced_animation(a: KeyframeAnimation) -> Option<KeyframeAnimation> {
+    match a.keyframes {
+        Keyframes::Pulse | Keyframes::Spin => Some(KeyframeAnimation {
+            keyframes: Keyframes::Pulse,
+            ..a
+        }),
+        Keyframes::Bounce | Keyframes::Ping => None,
+    }
+}
+
+pub(crate) fn reduce_motion(style: &mut ViewStyle) {
+    style.animation = style.animation.and_then(reduced_animation);
+    if let Some(first) = &mut style.transition {
+        first.properties.0 &= REDUCED;
+    }
+    if let Some(more) = &mut style.additional_transitions {
+        for t in Arc::make_mut(more) {
+            t.properties.0 &= REDUCED;
+        }
+    }
+}
+
 fn ms_to_duration(ms: f64) -> std::time::Duration {
     if !ms.is_finite() || ms <= 0.0 {
         return std::time::Duration::ZERO;
@@ -487,9 +549,10 @@ fn ms_to_duration(ms: f64) -> std::time::Duration {
 
 pub(crate) fn settle_time(style: &ViewStyle) -> std::time::Duration {
     let transition = style
-        .transition
+        .transitions()
         .filter(|t| t.properties.0 != 0)
-        .map_or(0.0, |t| f64::from(t.run_ms()) + f64::from(t.delay.max(0.0)));
+        .map(|t| f64::from(t.run_ms()) + f64::from(t.delay.max(0.0)))
+        .fold(0.0, f64::max);
     let keyframes = style.animation.as_ref().map_or(0.0, |a| {
         a.iterations.map_or(0.0, |n| {
             f64::from(a.delay.max(0.0)) + f64::from(n) * f64::from(a.duration.max(0.0))
@@ -535,29 +598,36 @@ pub fn restyle_supported(
 ) -> Option<Restyle> {
     // Keyframes restart only when the animation itself changes, as in CSS.
     let keyframes_changed = style.animation != old.animation;
-    let transition = style.transition.and_then(|t| {
-        let props = TransitionProps(t.properties.0 & supported.0);
-        (!reduce_motion
-            && t.run_ms() + t.delay > 0.0
-            && props.0 != 0
-            && differs(old, style, props)
-            // A view's first style does not transition from the defaults.
-            && *old != ViewStyle::default())
-        .then_some((t, props))
-    });
-    if transition.is_none() && !keyframes_changed {
+    let supported = if reduce_motion {
+        supported.0 & REDUCED
+    } else {
+        supported.0
+    };
+    let groups = Groups::changed(old, style, supported);
+    if groups.is_none() && !keyframes_changed {
         return None;
     }
-    let keyframes = keyframes_changed.then(|| style.animation.filter(|_| !reduce_motion));
-    let track = transition.map(|(t, props)| {
-        let to = style.clone();
-        lerp_style(style, old, &to, props, 0.0);
-        StyleTrack {
-            from: Box::new(old.clone()),
-            to,
-            props,
-            timing: Timing::transition(&t),
+    let keyframes = keyframes_changed.then(|| {
+        if reduce_motion {
+            style.animation.and_then(reduced_animation)
+        } else {
+            style.animation
         }
+    });
+    let track = groups.map(|groups| {
+        let track = StyleTrack {
+            from: Box::new(old.clone()),
+            to: style.clone(),
+            groups,
+        };
+        lerp_style(
+            style,
+            old,
+            &track.to,
+            TransitionProps(track.groups.props()),
+            0.0,
+        );
+        track
     });
     Some(Restyle { track, keyframes })
 }
@@ -682,11 +752,12 @@ pub fn recolor(
     old: &AttributedText,
     text: &AttributedText,
     style: &ViewStyle,
-    reduce_motion: bool,
+    _reduce_motion: bool,
 ) -> Recolor {
-    let transition = style.transition.filter(|t| {
-        !reduce_motion && t.run_ms() + t.delay > 0.0 && t.properties.has(TransitionProps::COLORS)
-    });
+    let transition = style
+        .transitions()
+        .find(|t| t.properties.has(TransitionProps::COLORS) && t.run_ms() + t.delay > 0.0)
+        .copied();
     // Most texts have no transition: their runs are not looked at.
     let Some((t, to)) = transition.and_then(|t| Some((t, text.uniform_color()?))) else {
         return Recolor::default();
@@ -931,8 +1002,64 @@ struct FrameTrack {
 struct StyleTrack {
     from: Box<ViewStyle>,
     to: Box<ViewStyle>,
+    groups: Groups,
+}
+
+struct Group {
     props: TransitionProps,
     timing: Timing,
+}
+
+enum Groups {
+    One(Group),
+    Many(Vec<Group>),
+}
+
+impl Groups {
+    fn changed(old: &ViewStyle, style: &ViewStyle, supported: u8) -> Option<Self> {
+        let mut active = style.transitions().filter_map(|t| {
+            let props = TransitionProps(t.properties.0 & supported);
+            (props.0 != 0 && t.run_ms() + t.delay > 0.0 && differs(old, style, props)).then(|| {
+                Group {
+                    props,
+                    timing: Timing::transition(t),
+                }
+            })
+        });
+        let first = active.next()?;
+        if *old == ViewStyle::default() {
+            return None;
+        }
+        Some(match active.next() {
+            None => Self::One(first),
+            Some(second) => Self::Many([first, second].into_iter().chain(active).collect()),
+        })
+    }
+
+    fn deadline(&self, now: f64) -> Option<f64> {
+        self.as_slice()
+            .iter()
+            .map(|g| g.timing.end(now))
+            .reduce(f64::min)
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Group] {
+        match self {
+            Self::One(g) => std::slice::from_mut(g),
+            Self::Many(groups) => groups,
+        }
+    }
+
+    fn as_slice(&self) -> &[Group] {
+        match self {
+            Self::One(g) => std::slice::from_ref(g),
+            Self::Many(groups) => groups,
+        }
+    }
+
+    fn props(&self) -> u8 {
+        self.as_slice().iter().fold(0, |bits, g| bits | g.props.0)
+    }
 }
 
 struct ColorTrack {
@@ -1204,7 +1331,6 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
     (props.has(TransitionProps::COLORS)
         && (a.background_color != b.background_color
             || a.borders.colors != b.borders.colors
-            || a.outline.color != b.outline.color
             || a.tint_color != b.tint_color))
         || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
         || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
@@ -1223,8 +1349,7 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
         || (props.has(TransitionProps::SHAPE)
             && (a.border_radius != b.border_radius
                 || a.corner_radius != b.corner_radius
-                || a.borders.widths != b.borders.widths
-                || a.outline.width != b.outline.width))
+                || a.borders.widths != b.borders.widths))
 }
 
 /// Writes the values between `from` and `to` that `props` animates into
@@ -1240,7 +1365,6 @@ fn lerp_style(
         out.background_color = lerp_color(from.background_color, to.background_color, t);
         out.borders.colors =
             std::array::from_fn(|i| lerp_color(from.borders.colors[i], to.borders.colors[i], t));
-        out.outline.color = lerp_color(from.outline.color, to.outline.color, t);
         if let (Some(a), Some(b)) = (from.tint_color, to.tint_color) {
             out.tint_color = Some(lerp_color(a, b, t));
         }
@@ -1258,9 +1382,7 @@ fn lerp_style(
         if sa != sb
             && let Some(shadows) = lerp_box_shadows(sa, sb, t)
         {
-            let mut effects = to.effects.as_deref().cloned().unwrap_or_default();
-            effects.box_shadows = shadows;
-            out.effects = Some(Arc::new(effects));
+            Arc::make_mut(out.effects.get_or_insert_with(Default::default)).box_shadows = shadows;
         }
     }
     if props.has(TransitionProps::FILTER)
@@ -1313,7 +1435,6 @@ fn lerp_style(
         out.borders.widths = Edges::from(std::array::from_fn(|i| {
             lerp_points(wa[i], wb[i], t).max(Points::ZERO)
         }));
-        out.outline.width = Points(lerp(from.outline.width.0, to.outline.width.0, t).max(0.0));
     }
 }
 
@@ -2413,6 +2534,130 @@ mod tests {
     }
 
     #[test]
+    fn independent_tracks_finish_and_reverse_from_the_displayed_value() {
+        let mut style = crate::Style::default();
+        style
+            .set(
+                "transition",
+                crate::StyleValue::Str(
+                    "opacity 150ms linear, transform 250ms cubic-bezier(0, 0, 1, 1) 50ms",
+                ),
+            )
+            .unwrap();
+        let old = style.view;
+        let mut next = Box::new(old.clone());
+        next.opacity = 0.0;
+        next.transform
+            .push(TransformKind::TranslateX, 100.0)
+            .unwrap();
+        assert_eq!(settle_time(&next).as_millis(), 300);
+        let mut live = Live::default();
+        let mut frame = Bounds::default();
+        live.restyle(restyle(&old, &mut next, false).unwrap());
+        live.step(0.0, &mut frame, &mut next);
+        assert_eq!(live.deadline(0.0), Some(151.0));
+        live.step_frame(16.0, &mut frame, &mut next);
+        live.step_frame(50.0, &mut frame, &mut next);
+        assert!(close(next.opacity, 2.0 / 3.0));
+        assert_eq!(pure_2d_translation(&next.transform).unwrap().0, 0.0);
+        assert!(!live.step_frame(150.0, &mut frame, &mut next).finished);
+        assert_eq!(next.opacity, 0.0);
+        assert!(close(pure_2d_translation(&next.transform).unwrap().0, 40.0));
+        assert_eq!(live.deadline(150.0), Some(301.0));
+        let mut back = Box::new(old.clone());
+        live.restyle(restyle(&next, &mut back, false).unwrap());
+        assert!(close(pure_2d_translation(&back.transform).unwrap().0, 40.0));
+        live.step(150.0, &mut frame, &mut back);
+        assert!(live.step(450.0, &mut frame, &mut back).finished);
+        assert_eq!(*back, old);
+    }
+
+    #[test]
+    fn changing_only_opacity_does_not_restart_a_moving_transform() {
+        let mut style = crate::Style::default();
+        style
+            .set(
+                "transition",
+                crate::StyleValue::Str("opacity 100ms linear, transform 200ms linear"),
+            )
+            .unwrap();
+        let old = style.view;
+        let mut target = Box::new(old.clone());
+        target
+            .transform
+            .push(TransformKind::TranslateX, 100.0)
+            .unwrap();
+        let mut shown = target.clone();
+        let mut live = Live::default();
+        let mut frame = Bounds::default();
+        live.restyle(restyle(&old, &mut shown, false).unwrap());
+        live.step(0.0, &mut frame, &mut shown);
+        live.step(50.0, &mut frame, &mut shown);
+        target.opacity = 0.0;
+        live.restyle(restyle(&shown, &mut target, false).unwrap());
+        live.step(50.0, &mut frame, &mut target);
+        live.step(150.0, &mut frame, &mut target);
+        assert_eq!(target.opacity, 0.0);
+        assert!(close(
+            pure_2d_translation(&target.transform).unwrap().0,
+            75.0
+        ));
+        assert!(live.step(200.0, &mut frame, &mut target).finished);
+    }
+
+    #[test]
+    fn reduced_motion_keeps_fades_and_loading_feedback_without_movement() {
+        let old = transitioning(TransitionProps::ALL);
+        let mut next = Box::new(old.clone());
+        next.opacity = 0.0;
+        next.transform
+            .push(TransformKind::TranslateX, 100.0)
+            .unwrap();
+        next.border_radius = Points(8.0);
+        next.animation = Some(KeyframeAnimation::new(Keyframes::Spin));
+        let mut live = Live::default();
+        let mut frame = Bounds::default();
+        live.restyle(restyle(&old, &mut next, true).unwrap());
+        live.step(0.0, &mut frame, &mut next);
+        live.step(75.0, &mut frame, &mut next);
+        assert_eq!(next.opacity, 0.5);
+        assert_eq!(pure_2d_translation(&next.transform).unwrap().0, 100.0);
+        assert_eq!(next.border_radius, Points(8.0));
+        live.step(500.0, &mut frame, &mut next);
+        assert_eq!(live.opacity(), 0.5);
+        assert!(live.extra().is_none());
+        next.animation = Some(KeyframeAnimation::new(Keyframes::Bounce));
+        live.restyle(restyle(&old, &mut next, true).unwrap());
+        assert!(live.step(1000.0, &mut frame, &mut next).restyled);
+        assert!(live.step(1150.0, &mut frame, &mut next).finished);
+        assert_eq!(live.opacity(), 1.0);
+    }
+
+    #[test]
+    fn outline_snaps_even_while_the_border_transitions() {
+        let mut old = transitioning(TransitionProps::ALL);
+        let red = Color(0xff0000ff);
+        old.borders.colors[0] = red;
+        let mut next = Box::new(old.clone());
+        next.outline.color = red;
+        next.outline.width = Points(3.0);
+        assert!(restyle(&old, &mut next, false).is_none());
+        assert!(restyle(&next, &mut Box::new(old.clone()), false).is_none());
+
+        next.borders.colors[0] = Color(0x0000ffff);
+        next.borders.widths.top = Points(4.0);
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut next, false).unwrap());
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut next);
+        live.step(75.0, &mut frame, &mut next);
+        assert_eq!(next.outline.width, Points(3.0));
+        assert_eq!(next.outline.color, red);
+        assert_eq!(next.borders.widths.top, Points(2.0));
+        assert_eq!(next.borders.colors[0], Color(0x800080ff));
+    }
+
+    #[test]
     fn a_text_color_transitions() {
         let (red, blue) = (Color::rgba(255, 0, 0, 255), Color::rgba(0, 0, 255, 255));
         // `transition-colors duration-150`, linear.
@@ -2470,7 +2715,7 @@ mod tests {
             &transitioning(TransitionProps::OPACITY),
             false
         ));
-        assert!(!starts(&[red], &[blue], &colors, true));
+        assert!(starts(&[red], &[blue], &colors, true));
         assert!(!starts(&[red], &[red], &colors, false));
         // Several colors take their new ones at once.
         assert!(!starts(&[red, blue], &[blue], &colors, false));

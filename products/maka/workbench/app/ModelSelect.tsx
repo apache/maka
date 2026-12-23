@@ -68,6 +68,7 @@ import {
   composerToolbarChevronSize,
   composerToolbarControlStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontSizes,
   fontWeights,
@@ -161,6 +162,7 @@ export function ModelSelect(props: {
       align="end"
       offset={8}
       margin={8}
+      {...dropdownMotionProps('top', 'end')}
       style={{ minWidth: 0, flexShrink: 1, maxWidth: '100%', alignItems: 'flex-end' }}
       popupStyle={{
         ...floatingStyle(),

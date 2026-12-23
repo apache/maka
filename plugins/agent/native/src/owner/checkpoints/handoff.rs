@@ -22,13 +22,20 @@
 use super::*;
 use maka_agent_facts::{
     durable::UnixMillis,
-    history_snapshot::{Continuation, Origin},
+    history_snapshot::{Continuation, Manifest as HistoryManifest, Origin},
 };
 use maka_agent_state::session_history::snapshot::{Adoption, Snapshot};
 use maka_event_log::{
     root_store::{RootWorkspace, WorkspaceFence, handoff},
     writeback::{Prepared, Statement},
 };
+
+struct PreparedActivation {
+    prepared: handoff::PreparedHandoff,
+    fence: Arc<WorkspaceFence>,
+    source: Snapshot,
+    captured: HistoryManifest,
+}
 
 fn diagnostic(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -149,7 +156,7 @@ impl Owner {
         &self,
         source: &Snapshot,
         manifest: &maka_event_log::checkpoints::Manifest,
-    ) -> Result<(), String> {
+    ) -> Result<HistoryManifest, String> {
         let captured = source.manifest().await.map_err(diagnostic)?;
         let eligible = matches!(&captured.origin, Origin::Canonical { cut }
             if cut.session == manifest.session_id
@@ -161,7 +168,7 @@ impl Owner {
         {
             return Err("agent_checkpoint_source_not_independently_resumable".into());
         }
-        Ok(())
+        Ok(captured)
     }
 
     async fn prepared_handoff(
@@ -169,7 +176,7 @@ impl Owner {
         session: &str,
         operation: &RecoveryRef,
         scope: &Scope,
-    ) -> Result<(handoff::PreparedHandoff, Arc<WorkspaceFence>, Snapshot), String> {
+    ) -> Result<PreparedActivation, String> {
         let preparation = self
             .store
             .checkpoint_handoff_preparation(
@@ -200,14 +207,20 @@ impl Owner {
             .await
             .map_err(diagnostic)?
             .ok_or("agent_checkpoint_prepared_history_unavailable")?;
-        self.validate_handoff_history(&source, preparation.manifest())
+        let captured = self
+            .validate_handoff_history(&source, preparation.manifest())
             .await?;
         let (prepared, fence) = self
             .store
             .verify_checkpoint_handoff(&parent, preparation)
             .await
             .map_err(diagnostic)?;
-        Ok((prepared, Arc::new(fence), source))
+        Ok(PreparedActivation {
+            prepared,
+            fence: Arc::new(fence),
+            source,
+            captured,
+        })
     }
 
     pub async fn prepare_checkpoint(
@@ -354,7 +367,12 @@ impl Owner {
                         .try_ordered(&input.session_id)
                         .map_err(|_| "agent_checkpoint_busy")?,
                 );
-                let (prepared, fence, source) = owner
+                let PreparedActivation {
+                    prepared,
+                    fence,
+                    source,
+                    captured,
+                } = owner
                     .prepared_handoff(&input.session_id, &input.preparation, &scope)
                     .await?;
                 if receipt.head.revision != prepared.head.revision.0
@@ -386,10 +404,7 @@ impl Owner {
                     .prepare_creation_workspace(&owner.prefix, move |_| workspace, None, &writer)
                     .await
                     .map_err(diagnostic)?;
-                let inherited_role: Option<maka_agent_api::role::AppliedRole> = source
-                    .manifest()
-                    .await
-                    .map_err(diagnostic)?
+                let inherited_role: Option<maka_agent_api::role::AppliedRole> = captured
                     .applied_role
                     .map(serde_json::from_value)
                     .transpose()
@@ -442,6 +457,7 @@ impl Owner {
                         &source,
                         &operation,
                         requested,
+                        !captured.loaded_tools.is_empty(),
                     )
                     .await?;
                 let history = owner
