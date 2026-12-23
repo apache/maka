@@ -67,6 +67,27 @@ const MARKER: &str = "nsh";
 /// notification itself, not one of its actions or its dismissal.
 const DEFAULT_ACTION: &str = "com.apple.UNNotificationDefaultActionIdentifier";
 
+/// Native configuration for local notifications, registered before app launch.
+pub struct LocalNotifications {
+    /// Registered category identifier and optional one-shot delay in seconds.
+    pub options: fn(&str) -> Option<(&'static str, Option<std::num::NonZeroU32>)>,
+    /// Map a custom response to a press identifier, or ignore it.
+    pub action: fn(String, &str) -> Option<String>,
+}
+
+static LOCAL: OnceLock<LocalNotifications> = OnceLock::new();
+
+/// Install the app's local category and action hooks before launch.
+///
+/// # Panics
+/// Panics if the app has already installed its hooks.
+pub fn set_local_notifications(local: LocalNotifications) {
+    assert!(
+        LOCAL.set(local).is_ok(),
+        "local notifications already configured"
+    );
+}
+
 thread_local! {
     /// The engine that listens to presses, once the app does.
     static LISTENER: RefCell<Option<EngineControl>> = const { RefCell::new(None) };
@@ -243,11 +264,12 @@ impl Received {
         })
     }
 
-    /// What the user's response `action` to it reports: NSH's own
-    /// notifications report every response, as before; another's only a press
-    /// of the notification itself, not its category's actions or dismissal.
+    /// Custom actions belong to the app that registered the category.
     fn respond(self, action: &str) -> Option<Self> {
         match self {
+            Self::Own(id) if action != DEFAULT_ACTION && LOCAL.get().is_some() => {
+                (LOCAL.get()?.action)(id, action).map(Self::Own)
+            }
             Self::Foreign(_) if action != DEFAULT_ACTION => None,
             received => Some(received),
         }
@@ -587,12 +609,21 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
             }
             let () = msg_send![&*content, setSound: None::<&AnyObject>];
         }
-        let trigger: Option<&AnyObject> = None;
+        let trigger: Option<Retained<AnyObject>> = LOCAL.get()
+            .and_then(|local| (local.options)(&notification.id))
+            .and_then(|(category, delay)| {
+                let () = msg_send![&*content, setCategoryIdentifier: &*NSString::from_str(category)];
+                delay.map(|seconds| {
+                    let class = AnyClass::get(c"UNTimeIntervalNotificationTrigger")
+                        .expect("UserNotifications loaded");
+                    msg_send![class, triggerWithTimeInterval: f64::from(seconds.get()), repeats: false]
+                })
+            });
         let request: Retained<AnyObject> = msg_send![
             request,
             requestWithIdentifier: &*NSString::from_str(&notification.id),
             content: &*content,
-            trigger: trigger
+            trigger: trigger.as_deref()
         ];
         let done = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: an error of the call or nil.
