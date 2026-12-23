@@ -4995,5 +4995,8 @@
   "Enter a positive token count, e.g. 50M.": "Введите положительное число токенов, например 50M.",
   "Share your microphone with this room?": "Включить микрофон для участников этой комнаты?",
   "Share your camera with this room?": "Включить камеру для участников этой комнаты?",
-  "Community plugin": "Плагин сообщества"
+  "Community plugin": "Плагин сообщества",
+  "Run": "Запустить",
+  "Starting": "Запуск",
+  "Continue": "Продолжить"
 }

@@ -22,15 +22,27 @@ import { tr } from './locale';
 import { C, codeTextStyle, lineWidth, radius, secondaryTextStyle } from './ui';
 
 /** One look for every code block: in a reply, and a diagram's source. */
-export const codeBlockActions = () => [
+export const codeBlockActions = (options?: { run?: boolean }) => [
+  ...(options?.run ? [{ id: 'run', label: tr('Run command') }] : []),
   { id: 'wrap', label: tr('Wrap code') },
   { id: 'copy', label: tr('Copy code block') },
 ];
 
 export function CodeBlockAction(props: { action: { id: string; label?: string | null } }) {
+  const label = () =>
+    props.action.id === 'run'
+      ? tr('Run')
+      : props.action.id === 'wrap'
+        ? tr('Wrap code')
+        : (props.action.label ?? props.action.id);
   return (
-    <Text style={[{ ...secondaryTextStyle, color: C.muted }, { userSelect: 'none' }]}>
-      {props.action.id === 'wrap' ? tr('Wrap code') : (props.action.label ?? props.action.id)}
+    <Text
+      style={[
+        { ...secondaryTextStyle, color: props.action.id === 'run' ? C.text : C.muted },
+        { userSelect: 'none' },
+      ]}
+    >
+      {label()}
     </Text>
   );
 }

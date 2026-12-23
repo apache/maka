@@ -4995,5 +4995,8 @@
   "Enter a positive token count, e.g. 50M.": "請輸入正數，例如 50M。",
   "Share your microphone with this room?": "允許向房間分享麥克風嗎？",
   "Share your camera with this room?": "允許向房間分享相機嗎？",
-  "Community plugin": "社群外掛"
+  "Community plugin": "社群外掛",
+  "Run": "執行",
+  "Starting": "啟動中",
+  "Continue": "繼續"
 }

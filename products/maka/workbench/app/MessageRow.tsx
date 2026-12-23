@@ -243,6 +243,8 @@ export function MessageRow({
   openSide,
   quoteMessage,
   commentMessage,
+  runCodeBlocks,
+  continueCommand,
   askSelection,
   canAskSelection,
   scrollTick,
@@ -298,6 +300,10 @@ export function MessageRow({
   quoteMessage?(quote: QuoteRef): boolean;
   /** Quotes a selected passage and focuses its inline comment editor. */
   commentMessage?(quote: QuoteRef): boolean;
+  /** Whether assistant shell code blocks offer the desktop Run action. */
+  runCodeBlocks?: boolean;
+  /** Sends a finished command's result back to the assistant. */
+  continueCommand?(prompt: string): boolean;
   /** Starts a side question from a selected passage of an assistant reply. */
   askSelection?(row: Row, passage: string, anchorTop?: number): boolean | void;
   /** Whether a side question can currently be started from this assistant reply. */
@@ -854,6 +860,8 @@ export function MessageRow({
                               sourceId={sourceId()}
                               openLink={openLink}
                               userScroll={userScroll}
+                              runCodeBlocks={runCodeBlocks}
+                              continueCommand={continueCommand}
                               menu={menu ? withMenu : undefined}
                               selection={selection}
                               marks={marks}

@@ -4995,5 +4995,8 @@
   "Enter a positive token count, e.g. 50M.": "Insira uma quantidade positiva de tokens, por exemplo, 50M.",
   "Share your microphone with this room?": "Compartilhar seu microfone com esta sala?",
   "Share your camera with this room?": "Compartilhar sua câmera com esta sala?",
-  "Community plugin": "Plugin da comunidade"
+  "Community plugin": "Plugin da comunidade",
+  "Run": "Executar",
+  "Starting": "Iniciando",
+  "Continue": "Continuar"
 }

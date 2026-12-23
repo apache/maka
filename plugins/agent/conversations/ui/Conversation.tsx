@@ -5854,6 +5854,14 @@ export function Conversation(props: ConversationProps) {
     if (props.compact) list?.scrollToEnd({ animated: false });
     return 'sent';
   };
+  const continueFromCommand = (prompt: string): boolean => {
+    const failure = submitExternalPrompt(prompt, []);
+    if (failure) {
+      notice.set(failure.reason);
+      return false;
+    }
+    return true;
+  };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
   effect(() => {
     const check = connected() && !archived() && !!workspace();
@@ -8707,6 +8715,8 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
+              runCodeBlocks
+              continueCommand={continueFromCommand}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}

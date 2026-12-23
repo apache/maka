@@ -19,10 +19,13 @@
 
 import type { JSX } from 'nsh';
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
+import type { TextViewCodeBlock } from 'nsh/base';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
 import { hasTextPrefix, messageBytes, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
+import { markdownHasRunnableShellBlock } from './codeBlockRun';
+import { RunnableCodeBlock } from './RunnableCodeBlock';
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
 import { SpecView, markdownExtensions } from './SpecView';
@@ -33,6 +36,7 @@ import { MessageTextView } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
+import { useOptionalHost } from './host';
 import { splitSpecMarkdown } from './spec/session.ts';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
@@ -72,12 +76,17 @@ export function MarkdownBody(props: {
   onMarksMatch?(ids: ReadonlySet<string>): void;
   /** Compact size in the full text color, for a message another agent sent. */
   fullColor?: boolean;
+  /** Whether assistant shell code blocks offer the desktop Run action. */
+  runCodeBlocks?: boolean;
+  /** Sends a finished command's result back to the assistant. */
+  continueCommand?(prompt: string): boolean;
   /** The complete text, read apart from the row, shown in place of the row's own. */
   text?(): string;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
 }) {
   const failure = signal<string | null>(null);
+  const host = useOptionalHost();
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -175,8 +184,26 @@ export function MarkdownBody(props: {
   const readingStyle = () => (props.compact ? secondaryTextStyle : readingTextStyle());
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = props.compact ? 6 : 16;
-
   const ownsSelection = props.selectable !== false;
+  const canRunCode =
+    props.runCodeBlocks === true &&
+    props.interactiveBlocks !== false &&
+    platform.idiom !== 'terminal' &&
+    platform.os !== 'web';
+  const runCodeRenderer = (block: TextViewCodeBlock) => (
+    <RunnableCodeBlock
+      block={() => block}
+      sessionId={props.sessionId}
+      host={host}
+      scope={`${props.sessionId}\u0000${props.sourceId}\u0000${props.row().field}`}
+      color={color}
+      corner={props.compact ? 8 : 12}
+      selectable={ownsSelection}
+      userScroll={props.userScroll}
+      continueCommand={props.continueCommand}
+    />
+  );
+
   const body = (
     <View
       ref={ownsSelection ? (node) => props.selection?.bindArea('markdown', node) : undefined}
@@ -329,6 +356,11 @@ export function MarkdownBody(props: {
                         />
                       )}
                       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
+                      renderCodeBlock={
+                        canRunCode && !isStreaming() && markdownHasRunnableShellBlock(rawMarkdown())
+                          ? runCodeRenderer
+                          : undefined
+                      }
                       codeBlockActions={codeBlockActions()}
                       styles={{
                         root: { ...readingStyle(), color: color() },

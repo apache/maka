@@ -19,6 +19,7 @@
     "../../../products/maka/workbench/app/ComputerPermissionSetupEntry.tsx",
     "../../../products/maka/workbench/app/App.tsx",
     "../../../products/maka/workbench/app/CapabilityRequest.tsx",
+    "../../../products/maka/workbench/tests/fixtures/code-block-run.tsx",
     "../../../products/maka/workbench/tests/fixtures/current-file-reveal.tsx",
     "../../../products/maka/workbench/tests/fixtures/csv-table-viewer.tsx",
     "../../../products/maka/workbench/tests/fixtures/docx-document-viewer.tsx",

@@ -4995,5 +4995,8 @@
   "Enter a positive token count, e.g. 50M.": "正のトークン数を入力してください（例：50M）。",
   "Share your microphone with this room?": "このルームでマイクの音声を共有しますか？",
   "Share your camera with this room?": "このルームでカメラの映像を共有しますか？",
-  "Community plugin": "コミュニティプラグイン"
+  "Community plugin": "コミュニティプラグイン",
+  "Run": "実行",
+  "Starting": "開始中",
+  "Continue": "続行"
 }
