@@ -2189,3 +2189,55 @@ mod private_path_protection_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_model_observation_preserves_fields_without_replaying_the_run() {
+    use serde_json::json;
+    use settings_test_support::{Boundary, MODEL, Script, mock_ai, reply};
+
+    let (script, started, release) = Script::new();
+    let mock = mock_ai(script, |script, _, _| async move {
+        script.pause().await;
+        reply("done")
+    })
+    .await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx.create_session_with_tools("observe", &[]).await;
+    let input = json!({ "sessionId": session });
+    let sent = fx.send(&session, json!("hello")).await;
+    started.await.unwrap();
+    let active = fx.query("observe", input.clone()).await;
+    assert_eq!(active["run"]["state"], "running", "{active}");
+    release.send(()).unwrap();
+    fx.wait_done(&session, &sent).await;
+    let idle = fx.query("observe", input.clone()).await;
+    assert_eq!(idle["latestRunId"], active["run"]["runId"]);
+    assert_eq!(idle["lastCompletedTurnId"], active["run"]["turnId"]);
+    assert_eq!(idle["metrics"]["modelId"], MODEL);
+    assert_eq!(idle["run"], json!(null));
+    assert_eq!(idle["toolSeeds"], json!([]));
+    assert_eq!(idle["compacting"], json!(null));
+
+    let path = fx
+        .root
+        .canonical_path()
+        .join(maka_event_log::root::ROOT_DATABASE);
+    let run = idle["latestRunId"].as_str().unwrap().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open(path).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE agent_facts SET schema_version=-1 WHERE run=? AND sequence IN
+             (SELECT sequence FROM agent_session_history WHERE kind='run_terminated')",
+                [run],
+            )
+            .unwrap(),
+            1
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(fx.query("observe", input).await, idle);
+    fx.shutdown().await;
+}
